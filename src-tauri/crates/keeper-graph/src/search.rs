@@ -222,6 +222,12 @@ impl Replica for UntilReplica {
         self.inner.remote_command(operation_id, request_id, params)
     }
 
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        self.check()?;
+        self.inner
+            .caught_up(&|| gives_up() || self.check().is_err())
+    }
+
     fn sync_now(&self) {
         self.inner.sync_now();
     }

@@ -491,6 +491,8 @@ describe("a list that is scrolled", () => {
     });
     const { port } = await inTheShell({ places });
     await openList();
+    // It is drawn before its first row has the focus, and nobody scrolls in between.
+    await waitFor(() => expect(list()?.contains(document.activeElement)).toBe(true));
     const total = Number(
       document.activeElement?.closest("[aria-setsize]")?.getAttribute("aria-setsize"),
     );
@@ -512,9 +514,15 @@ describe("a list that is scrolled", () => {
     const { port, to, total } = await scrolls();
     const crumb = crumbs();
     const away = total - 10;
-    to(away);
     const root = document.querySelector("[data-places-list]");
-    await waitFor(() => expect(root).toHaveFocus());
+    /** Notch by notch, as a wheel does: a reading of the rows in the midst of one keeps the focused row until the next. */
+    const scrolledAway = () =>
+      waitFor(() => {
+        to(away - 1);
+        to(away);
+        expect(root).toHaveFocus();
+      });
+    await scrolledAway();
     expect(root).toHaveAccessibleName("Places");
     press("p");
     press("Home");
@@ -529,15 +537,13 @@ describe("a list that is scrolled", () => {
       to(0);
       press("Home");
       await waitFor(() => expect(at()).toBe(0));
-      to(away);
-      await waitFor(() => expect(root).toHaveFocus());
+      await scrolledAway();
       press(key);
       await waitFor(() => expect(at()).toBe(index));
     }
     to(0);
     press("Home");
-    to(away);
-    await waitFor(() => expect(root).toHaveFocus());
+    await scrolledAway();
     act(() => void vi.spyOn(performance, "now").mockReturnValue(performance.now() + 5_000));
     press("a");
     await waitFor(() => expect(row(/^Archive/)).toHaveFocus());

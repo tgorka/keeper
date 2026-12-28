@@ -40,7 +40,9 @@ files undo-burst --drive main --device ann.7f20 --from "2026-05-04 10:12" --to "
 Times are in this computer's time zone, to the second, and the last second is included. An hour that came twice when the
 clocks went back is refused: write it with its offset, or use `--from-seq` and `--to-seq`.
 
-Only the whole word `yes`, typed at a terminal, starts it. In a script, through a pipe or with `--json` it only shows.
+Only the whole word `yes`, typed at a terminal, starts it. In a script, through a pipe or with `--json` it only shows,
+and it shows numbers and reasons without the files' names: a program may hand on what it reads, and some of the files may
+be marked private. `--list-to` needs a terminal, too.
 There is no option that answers for you. `--list-to <new file>` writes the whole list to a file only you can read.
 
 ## An example

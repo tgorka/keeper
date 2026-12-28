@@ -3225,6 +3225,37 @@ fn test_args(state: &Path, server_url: &str, database: &str, token_path: PathBuf
     }
 }
 
+/// Why a verb did not go is judged as its answer is: it is not told where it names a file that is left
+/// out, and it is told as it is where it names another.
+#[test]
+fn an_error_that_names_a_file_left_out_is_not_told() {
+    let server = FilesServer::new(DOMAIN);
+    let replica = FilesReplica::new(Arc::clone(&server), "a", "a.c", Role::Owner);
+    let root = server.create_drive("a", "main");
+    server.create_file(
+        "a",
+        &root,
+        "diary.md",
+        &format!("sha256:{}", "0".repeat(64)),
+        4,
+    );
+    let drive = keeper_files_api::ids::drive_key(DOMAIN, "main");
+    let drive = keeper_ports::Unit::of(keeper_files::DRIVE_VARIABLE, &drive);
+    replica.subscribe(drive).expect("the drive's rows");
+    replica.pull();
+    let state = TempDir::new().expect("state");
+    let args = test_args(state.path(), "https://hq.example", DOMAIN, PathBuf::new());
+    let door = keeper_private::Door::unread();
+    let told = |why: &str| {
+        let why = json!({"ok": false, "code": "storage", "error": why});
+        let source = replica.source(DOMAIN);
+        through(&args, &source, &door, &Command::Release, || Err(why)).expect_err("it failed")
+    };
+    assert_eq!(told("storage: main/diary.md is busy")["code"], "private");
+    let other = told("storage: main/picture.png is busy");
+    assert_eq!(other["code"], "storage", "{other}");
+}
+
 #[test]
 fn a_domain_the_person_left_is_refused_locally_and_its_cache_goes() {
     let store = StandIn::start(DOMAIN);

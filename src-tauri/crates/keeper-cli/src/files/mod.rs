@@ -1035,9 +1035,14 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                     .set_release_ttl(drive, *ttl_ms)
                     .map_err(|e| files_failure(&e))?;
             }
-            Ok(
-                json!({ "drive": drive, "card": files.drive_card(drive).map_err(|e| files_failure(&e))? }),
-            )
+            let mut card = json!(files.drive_card(drive).map_err(|e| files_failure(&e))?);
+            // How much of the drive is here counts files that a program is told nothing of.
+            if let Some(card) = card.as_object_mut() {
+                for counted in ["materialized", "materializedBytes", "pinned"] {
+                    card.remove(counted);
+                }
+            }
+            Ok(json!({ "drive": drive, "card": card }))
         }
         Command::Releases { after, limit } => {
             let page = files
@@ -1085,12 +1090,10 @@ fn releases_answer(
 fn through(
     args: &Args,
     source: &Source,
+    door: &keeper_private::Door,
     command: &Command,
     answer: impl FnOnce() -> Result<Value, Value>,
 ) -> Result<Value, Value> {
-    let token = token(args)?;
-    let sources = std::slice::from_ref(source);
-    let door = shut::door_over(&args.state, &args.url, sources, Some(&token));
     let refused = |error: OpError| failure(&error.reason, &error.detail);
     let unknown = |error: ReplicaError| failure("replica", &error.to_string());
     let place = match command {
@@ -1108,9 +1111,18 @@ fn through(
     {
         return Err(refused(shut::refused()));
     }
-    door.without(&args.url, source, answer()?)
-        .map_err(unknown)?
-        .ok_or_else(|| refused(shut::refused()))
+    // Why it did not go may name a file as well as an answer does.
+    let (answer, is_done) = match answer() {
+        Ok(answer) => (answer, true),
+        Err(why) => (why, false),
+    };
+    let told = door.without(&args.url, source, answer).map_err(unknown)?;
+    let told = told.ok_or_else(|| refused(shut::refused()))?;
+    if is_done {
+        Ok(told)
+    } else {
+        Err(told)
+    }
 }
 
 /// A verb not on the catalogue yet, on its own opened domain, as 116.4's
@@ -1162,18 +1174,44 @@ fn run(args: &Args, command: &Command) -> Value {
             | Command::Releases { .. } => None,
             _ => Some(files.on_round().map_err(|e| files_failure(&e))),
         };
-        let mut answer = through(args, &source, command, || answer(&files, command))?;
+        // The files as this verb holds them: what it just put is read where it lies.
+        let judged = FilesBinding {
+            server: args.url.clone(),
+            domain: args.database.clone(),
+            open: opener(
+                url.to_owned(),
+                source.clone(),
+                transfer.clone(),
+                Layout::under(&args.state),
+                args.state.clone(),
+                args.opening.cache_bytes,
+            ),
+        };
+        let door = shut::door(&args.state, vec![judged]);
+        let mut saves = json!({"flushed": flushed});
+        if let Some(flush_error) = flush_error {
+            saves["flush_error"] = flush_error;
+        }
+        // What the round did is about files nobody asked for here, and a number tells of them, too.
+        if let Some(Err(round_error)) = round {
+            saves["round_error"] = round_error;
+        }
+        let unknown = |error: ReplicaError| failure("replica", &error.to_string());
+        let saves = door.without(&args.url, &source, saves).map_err(unknown)?;
+        let saves = saves.and_then(|saves| saves.as_object().cloned());
+        // What became of the saves that waited is said once, so with a refusal as well.
+        let said = |mut answer: Value| {
+            if let (Some(answer), Some(saves)) = (answer.as_object_mut(), saves) {
+                answer.extend(saves);
+            }
+            answer
+        };
+        let mut answer = match through(args, &source, &door, command, || answer(&files, command)) {
+            Ok(answer) => said(answer),
+            Err(why) => return Err(said(why)),
+        };
         answer["ok"] = json!(true);
         answer["at"] = at;
-        answer["flushed"] = json!(flushed);
-        if let Some(flush_error) = flush_error {
-            answer["flush_error"] = flush_error;
-        }
-        match round {
-            Some(Ok(round)) => answer["round"] = json!(round),
-            Some(Err(round_error)) => answer["round_error"] = round_error,
-            None => {}
-        }
         Ok::<Value, Value>(answer)
     })()
     .unwrap_or_else(|answer| answer);
@@ -1736,6 +1774,9 @@ async fn dispatch(
         &door,
     )
     .map_err(|error| failure("start_refused", &error.to_string()))?;
+    if let Some(ms) = deadline_ms {
+        door.ends_at(Instant::now() + Duration::from_millis(ms));
+    }
     let shut = Arc::new(Shut {
         door,
         server: args.url.clone(),

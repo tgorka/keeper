@@ -618,6 +618,47 @@ fn a_wedged_queue_neither_fails_online_verbs_nor_survives_them() {
     assert_eq!(get_json["fetched"], true);
 }
 
+/// A save that was lost is said once, by the verb that found it: with a refusal, too. And what is wrong
+/// with an open file is said as it is, whatever private file's name its path ends with.
+#[test]
+fn a_lost_save_is_told_with_a_refusal_and_no_other_files_error_becomes_one() {
+    let store = StandIn::start("alpha");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = dir.path().join("state");
+    let private = b"mine alone #private\n";
+    store.seed(private);
+    let ids = seed(&state, &store.server_url(), &[("plan.md", private)]);
+    let lose_one = || {
+        let queue = json!([{
+            "request_id": ulid(620),
+            "drive": "notes",
+            "op": {"op": "create", "entry_id": ulid(520), "parent_id": ids.docs, "name": "x.bin"},
+            "content_id": sha256_content_id(b"x"),
+            "size": 1,
+            "mtime_ms": 1_700_000_000_000_i64,
+            "body": dir.path().join("gone.bin"),
+        }]);
+        let queue = serde_json::to_vec(&queue).expect("serialize queue");
+        std::fs::write(state.join("files-queue.json"), queue).expect("write files-queue.json");
+    };
+    for (path, code) in [
+        ("Docs/plan.md", "private"),
+        ("Old/Docs/plan.md", "not_found"),
+        ("Docs/plan.mdx", "not_found"),
+    ] {
+        lose_one();
+        let out = files_cmd(&state, &store.server_url(), store.token())
+            .args(["pin", "--drive", "notes", path])
+            .output()
+            .expect("run pin");
+        let answer = parse_json(&out);
+        assert_eq!(answer["code"], code, "{path}: {answer}");
+        let lost = &answer["flushed"][0];
+        assert_eq!(lost["outcome"], "dropped", "{path}: {answer}");
+        assert_eq!(lost["dropped"], "source_gone", "{path}: {answer}");
+    }
+}
+
 #[test]
 fn a_failing_flush_is_reported_and_every_verb_still_answers() {
     let store = StandIn::start("alpha");
