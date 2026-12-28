@@ -4195,6 +4195,40 @@ fn a_draft_over_an_unknown_ground_goes_beside_the_file() {
     );
 }
 
+/// Words that only a draft has are in no revision and in no queue: the listing says that something waits, and
+/// a delete by revision leaves the file until they are sent.
+#[test]
+fn words_that_only_a_draft_has_are_told_of_and_keep_their_file() {
+    let drive = Drive::new();
+    let listed = || {
+        let page = drive.files.read_only_listing(
+            Some(keeper_files::readonly::Writes::Open),
+            DRIVE,
+            "notes",
+        );
+        let entries = page.expect("a listing").entries;
+        let page = entries.into_iter().find(|one| one.id == drive.page);
+        page.expect("the page")
+    };
+    let before = listed();
+    assert!(!before.unsent);
+    drive.left_in_a_draft("<p id=d>NEVER SENT</p>");
+    assert!(drive.files.pending().expect("the queue").is_empty());
+    let now = listed();
+    assert!(now.unsent);
+    assert_eq!(now.revision, before.revision);
+    let target = keeper_files::Target::Entry(drive.page.clone());
+    let error = drive.files.delete_at(&target, &now.revision, None);
+    let error = error.expect_err("it stays");
+    assert!(
+        matches!(
+            error,
+            keeper_files::FilesError::Changed { waiting: true, .. }
+        ),
+        "{error:?}"
+    );
+}
+
 /// What lies where a file's draft belongs may be another person's, or not be readable now: it stays
 /// as it is, and what this person owes is kept beside it. Can it be read again, there are two of one
 /// person: the last goes on, and the first goes beside the file.
@@ -6238,6 +6272,7 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
     struct PauseAfterStage {
         inner: Arc<dyn ScopedFileTransfer>,
         after_stage_barrier: Arc<Barrier>,
+        b_has_read: Arc<AtomicBool>,
         fail_after_stage: AtomicBool,
     }
 
@@ -6253,10 +6288,12 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
             let staged = self
                 .inner
                 .stage_put(file, media_type, target, handoff, progress)?;
-            // Wait until Flusher B has deleted the local source and is about to race `flush()`,
+            // Wait until the local source is deleted and Flusher B has read `Source` in the queue,
             // while Flusher A still holds `RequestLock` and `files-queue.json` still says `Source`!
             self.after_stage_barrier.wait();
-            std::thread::sleep(Duration::from_millis(60));
+            until("flusher B has read the queue", || {
+                self.b_has_read.load(Ordering::SeqCst)
+            });
             if self.fail_after_stage.swap(false, Ordering::SeqCst) {
                 // Simulate Flusher A stopping right after writing the completed handoff and BEFORE
                 // settling `files-queue.json` to `Placement`/`None`.
@@ -6378,12 +6415,14 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
     drop(offline);
 
     let barrier = Arc::new(Barrier::new(2));
+    let b_has_read = Arc::new(AtomicBool::new(false));
     let flusher_a = Files::new(
         SERVER,
         drive.replica.source("alpha"),
         Some(Arc::new(PauseAfterStage {
             inner: transfer(&drive.world, drive.state.path()),
             after_stage_barrier: Arc::clone(&barrier),
+            b_has_read: Arc::clone(&b_has_read),
             fail_after_stage: AtomicBool::new(true),
         })),
         &layout_a,
@@ -6402,9 +6441,13 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
         // Wait until Flusher A has completed `stage_put` (handoff written on disk, queue still
         // says `Source`, Flusher A still holds `RequestLock`).
         barrier.wait();
-        // Now delete the local source file and start Flusher B concurrently!
+        // Now delete the local source file and start Flusher B concurrently! Only once it has read
+        // the queue does Flusher A go on.
         std::fs::remove_file(&big).expect("delete source");
+        let stop = QueueStop::for_the_next(&layout_a);
         let hb = scope.spawn(|| flusher_b.flush().expect("flusher B"));
+        stop.met("flusher B reads the queue").go_on();
+        b_has_read.store(true, Ordering::SeqCst);
         (ha.join().expect("join A"), hb.join().expect("join B"))
     });
 
@@ -6765,20 +6808,103 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     );
 }
 
-/// Blocker 4 (re-check #4): While `beta`'s delayed departure purge is removing a large `plans/`
-/// tree (having initially seen no other domain), `alpha` publishes its first stamped draft into
-/// `live-drafts/`. `beta`'s purge MUST use domain-scoped cleanup and NEVER delete `alpha`'s newly
-/// stamped draft.
+/// `files-queue.json` as a place where the next to read it stops until the test lets them go on: a
+/// pipe lies there, and whoever opens it to read waits for one who writes. Each stop has a pipe of
+/// its own, so nobody runs into the next one with the last.
 #[cfg(unix)]
-#[test]
-fn delayed_purge_never_deletes_concurrently_stamped_sibling_draft() {
+struct QueueStop {
+    file: PathBuf,
+    /// What the queue holds: what is read of it after the stop, and by everybody else.
+    queue: Vec<u8>,
+}
+
+/// Somebody who stands in a [`QueueStop`].
+#[cfg(unix)]
+struct Stopped {
+    pipe: std::fs::File,
+    queue: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl QueueStop {
+    fn for_the_next(layout: &Layout) -> Self {
+        let file = layout.queue_file.clone();
+        let queue = match std::fs::read(&file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => b"[]".to_vec(),
+            read => read.expect("the queue"),
+        };
+        let pipe = file.with_added_extension("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo").success());
+        std::fs::rename(pipe, &file).expect("the pipe in its place");
+        Self { file, queue }
+    }
+
+    /// Only where a reader stands is there one to write to.
+    fn reader(&self) -> Option<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut options = std::fs::File::options();
+        options.write(true);
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+        options.open(&self.file).ok()
+    }
+
+    fn put_back(&self) {
+        let whole = self.file.with_added_extension("whole");
+        std::fs::write(&whole, &self.queue).expect("the queue as it was");
+        std::fs::rename(whole, &self.file).expect("back in its place");
+    }
+
+    /// Waits until somebody stands here, for `what`. Everybody after them finds the queue as it was.
+    fn met(self, what: &str) -> Stopped {
+        let mut pipe = None;
+        until(what, || {
+            pipe = self.reader();
+            pipe.is_some()
+        });
+        self.put_back();
+        Stopped {
+            pipe: pipe.expect("met"),
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+/// Nobody is left standing where a test failed before they came.
+#[cfg(unix)]
+impl Drop for QueueStop {
+    fn drop(&mut self) {
+        use std::os::unix::fs::FileTypeExt as _;
+        if std::fs::symlink_metadata(&self.file).is_ok_and(|at| at.file_type().is_fifo()) {
+            let late = self.reader();
+            self.put_back();
+            drop(late);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Stopped {
+    /// They read the queue, and go on.
+    fn go_on(mut self) {
+        use std::io::Write as _;
+        self.pipe.write_all(&self.queue).expect("they read it");
+    }
+}
+
+/// `beta`'s purge after its departure looks whether another domain is here, removes `cache/` and
+/// `plans/` where none is, looks once more, and then goes through the queue and the drafts. `alpha`
+/// publishes its first stamped draft when so many of those `looks` have found nobody, and before
+/// any draft is removed: the purge reads the queue in each look and once more behind them, and is
+/// stopped there. It keeps `alpha`'s draft.
+#[cfg(unix)]
+fn purge_meets_a_first_draft_after(looks: usize) {
     use std::os::unix::fs::PermissionsExt as _;
     let server = world();
     let tablet = Tablet::new(&server, "person-a", "tab-1");
     let l = tablet.layout();
     std::fs::create_dir_all(&l.plans_dir).expect("plans");
-    let item = l.plans_dir.join("a");
-    std::fs::write(&item, b"x").expect("plan");
+    std::fs::write(l.plans_dir.join("a"), b"x").expect("plan");
     std::fs::set_permissions(&l.plans_dir, std::fs::Permissions::from_mode(0o500)).expect("block");
     assert!(keeper_files::local::leave(&l, SERVER, "beta").is_err());
     std::fs::set_permissions(&l.plans_dir, std::fs::Permissions::from_mode(0o700))
@@ -6788,27 +6914,58 @@ fn delayed_purge_never_deletes_concurrently_stamped_sibling_draft() {
     away(&server, &tablet, &session);
     assert!(tablet.drafts("json").is_empty());
     std::fs::create_dir_all(&l.cache_dir).expect("cache");
-    for i in 0..6000 {
-        std::fs::hard_link(&item, l.plans_dir.join(i.to_string())).expect("delay");
-    }
-    let path = std::thread::scope(|scope| {
-        let h =
-            scope.spawn(|| keeper_files::local::clear_left(&l, SERVER, "beta").expect("rejoin"));
-        while l.cache_dir.exists() && !h.is_finished() {
-            std::thread::yield_now();
-        }
-        assert!(!h.is_finished(), "no purge race");
+    let published = || {
         append(&session, "alpha initial offline words");
         session.lock().expect("page").suspend();
         let path = tablet.drafts("json").pop().expect("saved");
-        let saved: Value =
-            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        let bytes = std::fs::read(&path).expect("read");
+        let saved: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(saved["domain"], json!("alpha"));
-        assert!(l.plans_dir.exists(), "missed race");
-        h.join().expect("finished");
-        path
+        (path, bytes)
+    };
+    let (path, bytes) = std::thread::scope(|scope| {
+        let stop = QueueStop::for_the_next(&l);
+        let purge = scope.spawn(|| keeper_files::local::clear_left(&l, SERVER, "beta"));
+        let mut purging = stop.met("the purge is in its first look");
+        let mut draft = None;
+        for (look, next) in ["is in its second look", "goes through the queue"]
+            .into_iter()
+            .enumerate()
+        {
+            let stop = QueueStop::for_the_next(&l);
+            purging.go_on();
+            purging = stop.met(&format!("the purge {next}"));
+            // The first look found nobody, or these would be here.
+            assert!(!l.cache_dir.exists() && !l.plans_dir.exists());
+            if look + 1 == looks {
+                draft = Some(published());
+            }
+        }
+        purging.go_on();
+        purge.join().expect("the purge").expect("rejoin");
+        draft.expect("published")
     });
-    assert!(path.exists(), "beta rejoin deleted alpha stamped draft");
+    assert!(!keeper_files::local::has_left(&l, SERVER, "beta"));
+    let kept = std::fs::read(&path).expect("beta rejoin deleted alpha stamped draft");
+    assert_eq!(kept, bytes);
+}
+
+/// Blocker 4 (re-check #4): While `beta`'s delayed departure purge is on its way (having initially
+/// seen no other domain, and with `cache/` and `plans/` gone for that), `alpha` publishes its first
+/// stamped draft into `live-drafts/`. `beta`'s purge MUST use domain-scoped cleanup and NEVER delete
+/// `alpha`'s newly stamped draft.
+#[cfg(unix)]
+#[test]
+fn delayed_purge_never_deletes_concurrently_stamped_sibling_draft() {
+    purge_meets_a_first_draft_after(1);
+}
+
+/// The same draft, published when both looks were over: nothing but the scope of the cleanup keeps
+/// it then.
+#[cfg(unix)]
+#[test]
+fn purge_never_deletes_a_sibling_draft_stamped_after_its_last_look() {
+    purge_meets_a_first_draft_after(2);
 }
 
 /// Blocker 5 (re-check #4): While Flusher A is actively staging a single-PUT upload (holding

@@ -288,6 +288,14 @@ import {
 import { sourcesFake } from "./sources-fake";
 import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
+import {
+  isTwice,
+  twiceCopies,
+  twiceDeleteCall,
+  twiceEntries,
+  twiceLocal,
+  twiceText,
+} from "./two-versions-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
 
@@ -8907,7 +8915,7 @@ function mockDriveCard(domain: string, drive: string, folder: string | null) {
     writeBack: null,
   };
 }
-/** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions, 2 could not be sent. */
+/** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions (`&twice=`), 2 could not be sent. */
 const TROUBLE = {
   queue: {
     count: 38,
@@ -8931,10 +8939,6 @@ const TROUBLE = {
     problem: "failed" as const,
     sentence: "This file could not be sent. keeper tries again.",
   })),
-  conflicts: Array.from(
-    { length: 6 },
-    (_, at) => `Plans/week ${at + 1}.sync-conflict-20261221-1015${10 + at}-mac2.md`,
-  ),
 };
 
 function mockDrivesSync(): DrivesSyncVm {
@@ -9061,7 +9065,7 @@ function mockDrivesSync(): DrivesSyncVm {
                 // On the map (`?river=drives`) a file of it has two versions, to be followed there.
                 conflicts:
                   drivesSyncParam === "trouble"
-                    ? TROUBLE.conflicts
+                    ? twiceCopies()
                     : riverParam === "drives"
                       ? [MOCK_SURVEY_COPY]
                       : [],
@@ -9222,7 +9226,10 @@ const MOCK_READ_ONLY_WRITE =
         reason:
           "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
       };
-type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
+type MockReadOnlyEntry = Omit<
+  ReadOnlyListingVm["entries"][number],
+  "local" | "node" | "tags" | "revision"
+>;
 const MOCK_Q4_ENTRY = "01JGENTRY0000000000000000Q4";
 /** A file of the river's fixture, here so a conflict can lead to its stone. */
 const MOCK_SURVEY = "Work/Survey brief.md";
@@ -9373,9 +9380,11 @@ function madeNote(id: string, path: string, title: string, text: string) {
 }
 
 function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
-  return (MOCK_READ_ONLY_TREE[path] ?? []).map((entry) => ({
+  const listed = path === "Plans" ? twiceEntries() : (MOCK_READ_ONLY_TREE[path] ?? []);
+  return listed.map((entry) => ({
+    revision: "1",
     ...entry,
-    local: mockLocal(entry),
+    local: path === "Plans" ? twiceLocal(entry.path) : mockLocal(entry),
     node:
       entry.id === "ro-plan"
         ? {
@@ -9555,6 +9564,7 @@ function mockOpenListing(path: string): ReadOnlyListingVm {
     label: `${MOCK_OPEN.domain} · ${MOCK_OPEN.drive}`,
     path,
     entries: entries.map((entry) => ({
+      revision: "1",
       ...entry,
       local: mockLocal(entry),
       node: null,
@@ -9926,6 +9936,14 @@ const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => un
     return entry.path;
   },
   files_delete_plan: (payload): DeletePlanVm => {
+    if (isTwice(String(payload.path))) {
+      return {
+        question: `Delete “${String(payload.path).slice("Plans/".length)}”?`,
+        detail: `It is deleted from the drive “${String(payload.drive)}” on every device that holds it. The drive's history keeps the delete, so it can be reversed.`,
+        confirm: "Delete",
+        refusal: null,
+      };
+    }
     if (payload.path === "") {
       return payload.domain === MOCK_EMPTY.domain
         ? mockDriveDeletePlan(MOCK_EMPTY.drive, true)
@@ -10925,6 +10943,7 @@ const RIVER_OPERATIONS = [
   "files.old_versions",
   "files.start_removal",
   "files.copy",
+  "files.delete",
   "graph.edit_version",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
@@ -10952,7 +10971,10 @@ const riverFake = riverTransport({
   linkedFiles: riverParam === "connections",
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
-    const versions = versionsCall(operation, input) ?? oldVersionsCall(operation, input);
+    const versions =
+      versionsCall(operation, input) ??
+      oldVersionsCall(operation, input) ??
+      twiceDeleteCall(operation, input);
     if (versions !== undefined) return versions;
     const run = operation === "graph.cypher" && asked.check !== true;
     if (operation === "graph.cypher" && target?.domain === RIVER_DOMAIN.domain) {
@@ -11705,7 +11727,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     mockOpenLeafEntryId = entryId;
     const contentId = payload.contentId == null ? undefined : String(payload.contentId);
     const text =
-      versionBody(entryId, contentId) ?? mockLeafTexts.get(entryId) ?? riverLeafText(entryId);
+      versionBody(entryId, contentId) ??
+      twiceText(entryId) ??
+      mockLeafTexts.get(entryId) ??
+      riverLeafText(entryId);
     if (text === null) {
       return Promise.reject({
         code: "INVALID_ARGUMENT",

@@ -8,6 +8,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use keeper_accounts_api::Role;
 use keeper_files::module::{answer, put};
+use keeper_files::readonly::{ReadOnlyEntryVm, Writes};
 use keeper_files::{Files, Layout};
 use keeper_files_api::catalogue::PutInput;
 use keeper_files_api::rows::Lifecycle;
@@ -289,6 +290,83 @@ fn a_delete_takes_only_the_revision_that_was_read() {
     assert_eq!(live_names(&world), ["copy.html"]);
     delete(&files, &delete_input(&copy, &now)).expect("at its revision");
     assert!(live_names(&world).is_empty());
+}
+
+/// The file `id` as a person's listing of the drive's top has it.
+fn listed(files: &Files, id: &str) -> ReadOnlyEntryVm {
+    let page = files.read_only_listing(Some(Writes::Open), DRIVE, "");
+    let entries = page.expect("a listing").entries;
+    entries
+        .into_iter()
+        .find(|one| one.id == id)
+        .expect("listed")
+}
+
+/// An agent's edit carries no time, and may be as long as what it replaces: what a person was
+/// shown of the file is then told from what it is now by its revision alone.
+#[test]
+fn a_listing_names_the_revision_a_delete_relies_on() {
+    let world = World::new();
+    let copy = world.file(
+        &world.root,
+        "week 1.sync-conflict-x.md",
+        b"row at first light",
+    );
+    let device = Device::new(&world, "dev.1");
+    let files = device.files(&world);
+    let shown = listed(&files, &copy);
+    assert_eq!(shown.revision, device.revision(&world, &copy));
+
+    let cid = world.store.seed(b"row at early light");
+    world.server.replace_file("agent", &copy, &cid, 18);
+    device.replica.pull();
+    let now = listed(&files, &copy);
+    let looks = |one: &ReadOnlyEntryVm| (one.id.clone(), one.path.clone(), one.size, one.mtime_ms);
+    assert_eq!(looks(&now), looks(&shown));
+    assert_ne!(now.revision, shown.revision);
+    refused(
+        delete(&files, &delete_input(&copy, &shown.revision)),
+        "files.changed",
+    );
+    assert_eq!(live_names(&world), ["week 1.sync-conflict-x.md"]);
+    delete(&files, &delete_input(&copy, &now.revision)).expect("as it is listed now");
+    assert!(live_names(&world).is_empty());
+}
+
+/// What was saved here and is not sent yet is in no revision, so a person's listing says that it waits.
+#[test]
+fn a_listing_says_that_a_save_waits_here() {
+    let world = World::new();
+    let copy = world.file(&world.root, "week 1.sync-conflict-x.md", b"one");
+    let device = Device::new(&world, "dev.1");
+    let files = device.files(&world);
+    let before = listed(&files, &copy);
+    assert!(!before.unsent);
+    device.replica.set_online(false);
+    let saved = json!({"entry": copy, "expected_revision": before.revision});
+    put(&files, &put_input(saved, b"more of it")).expect("it waits");
+    let shown = listed(&files, &copy);
+    assert!(shown.unsent);
+    assert_eq!(shown.revision, before.revision);
+}
+
+/// As it was before the listing told of it: a delete by revision is refused while a save waits.
+#[test]
+fn a_delete_by_revision_is_refused_as_before_while_a_save_waits() {
+    let world = World::new();
+    let copy = world.file(&world.root, "copy.html", b"one");
+    let device = Device::new(&world, "dev.1");
+    let files = device.files(&world);
+    let read = device.revision(&world, &copy);
+    device.replica.set_online(false);
+    let saved = json!({"entry": copy, "expected_revision": read});
+    put(&files, &put_input(saved, b"more of it")).expect("it waits");
+    for online in [false, true] {
+        device.replica.set_online(online);
+        let detail = refused(delete(&files, &delete_input(&copy, &read)), "files.changed");
+        assert_eq!(detail["waiting"], true, "online: {online}");
+    }
+    assert_eq!(live_names(&world), ["copy.html"]);
 }
 
 /// One writes into the file as the other deletes it: whichever comes first, the bytes of an
