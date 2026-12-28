@@ -735,15 +735,7 @@ fn what_is_on_this_disk_is_not_brought_again() {
             assert_eq!(tablet.keeps_a_draft(), more, "of what did not arrive alone");
             drop(replica);
             kill(page, files);
-            reap(&server);
-            let theirs_files = other.start(&server);
-            let theirs = open(&theirs_files);
-            append(&theirs, "<p>meanwhile</p>");
-            until("theirs is there", || {
-                tick(&theirs);
-                let live = server.live_text(PAGE);
-                live.is_some_and(|text| text.contains("meanwhile"))
-            });
+            let (_theirs_files, theirs) = opened_by_others(&server, &other);
 
             server.set_offline(&tablet.token, false);
             let source = tablet.source(&server);
@@ -773,6 +765,221 @@ fn what_is_on_this_disk_is_not_brought_again() {
     }
 }
 
+/// The server closes the file, and others open it anew and write in it.
+fn opened_by_others(server: &LiveTestServer, other: &Tablet) -> (Files, SharedSession) {
+    reap(server);
+    let files = other.start(server);
+    let page = open(&files);
+    append(&page, "<p>meanwhile</p>");
+    until("theirs is there", || {
+        tick(&page);
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains("meanwhile"))
+    });
+    (files, page)
+}
+
+/// What the disk once showed stays known: the app is left a second time, with more typed, and now
+/// the disk does not answer. The draft from then on names what was typed since, and not the act that
+/// was seen to have arrived; also where everything had, and no draft was left.
+#[test]
+fn what_was_seen_to_have_arrived_stays_seen() {
+    let mut wrong = Vec::new();
+    for unanswered in ["the version", "the row"] {
+        for between in [false, true] {
+            let server = LiveTestServer::start("alpha");
+            server.add_file(PAGE, A_PAGE);
+            let tablet = Tablet::new(&server, "person-a", "tab-1");
+            let other = Tablet::new(&server, "person-b", "tab-2");
+            let peer_tablet = Tablet::new(&server, "person-c", "tab-3");
+            let (source, faults, _world) = with_faults(tablet.source(&server));
+            let files = tablet.over(source);
+            let (_, page) = files.join_live(PAGE, None, Duration::from_secs(60));
+            let page = page.expect("a session");
+            let peer_files = peer_tablet.start(&server);
+            let peer = open(&peer_files);
+            let replica = Arc::clone(&page.lock().expect("session").source().replica);
+            act(&page, 1, true);
+            on_this_disk(replica.as_ref(), 1);
+            away_unseen(&server, &tablet, replica.as_ref());
+            if between {
+                // Keep act 2 out of the outbox so pulling a newer row below does not push act 2.
+                faults.no_writes.store(true, Ordering::SeqCst);
+                act(&page, 2, false);
+                page.lock().expect("session").suspend();
+                faults.no_writes.store(false, Ordering::SeqCst);
+            } else {
+                page.lock().expect("session").suspend();
+            }
+            assert_eq!(tablet.keeps_a_draft(), between);
+
+            // Advance the row on disk to a newer version in this same opening so `no_row` really
+            // reaches `read_live_row` with `self.seen` already populated.
+            let seen_version = replica
+                .served_version("files_live", PAGE)
+                .expect("reads")
+                .expect("version");
+            append(&peer, "<p>from peer</p>");
+            until("peer is on server", || {
+                tick(&peer);
+                server
+                    .live_text(PAGE)
+                    .is_some_and(|text| text.contains("from peer"))
+            });
+            drop(peer);
+            drop(peer_files);
+            server.set_offline(&tablet.token, false);
+            until("a newer row is on this disk", || {
+                replica.sync_now();
+                replica
+                    .served_version("files_live", PAGE)
+                    .expect("reads")
+                    .is_some_and(|version| version > seen_version)
+            });
+            away_unseen(&server, &tablet, replica.as_ref());
+
+            let fault = match unanswered {
+                "the version" => &faults.no_version,
+                _ => &faults.no_row,
+            };
+            let before_refused = faults.rows_refused.load(Ordering::SeqCst);
+            fault.store(true, Ordering::SeqCst);
+            act(&page, 3, true);
+            page.lock().expect("session").suspend();
+            fault.store(false, Ordering::SeqCst);
+            assert!(
+                faults.rows_refused.load(Ordering::SeqCst) > before_refused,
+                "{unanswered} not answered, act 2 in between {between}: fault must have been hit"
+            );
+            assert!(tablet.keeps_a_draft());
+            drop(replica);
+            kill(page, files);
+            let (_theirs_files, theirs) = opened_by_others(&server, &other);
+
+            server.set_offline(&tablet.token, false);
+            let source = tablet.source(&server);
+            let replica = Arc::clone(&source.replica);
+            let files = tablet.over(source);
+            until("the old commits were sent", || {
+                replica.sync_now();
+                let writes = replica.row_writes("files_live", PAGE, None);
+                writes.is_ok_and(|writes| writes.pending.is_empty())
+            });
+            let page = join(&files).1;
+            until("the draft is home", || {
+                tick(&page);
+                tick(&theirs);
+                let live = server.live_text(PAGE).expect("open");
+                live.contains("act 3.") && !tablet.keeps_a_draft()
+            });
+            let live = server.live_text(PAGE).expect("open");
+            once(&live, "from peer");
+            once(&live, "meanwhile");
+            let stand = [1, 2, 3].map(|act| live.matches(&format!("act {act}.")).count());
+            if stand != [1, usize::from(between), 1] {
+                wrong.push(format!(
+                    "{unanswered} not answered, act 2 in between {between}: {stand:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// When every edit has already arrived in the row on this disk (before the page's next look),
+/// leaving needs neither a lock file nor a draft: even if `live-drafts/` cannot be written,
+/// nothing is flagged as unkept and no file is created there. Once an unsent edit is typed, the
+/// same unwritable path flags the warning as expected.
+#[test]
+fn nothing_is_written_or_flagged_when_everything_is_on_this_disk() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let (_, page) = files.join_live(PAGE, None, Duration::from_secs(60));
+    let page = page.expect("a session");
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    act(&page, 1, true);
+    on_this_disk(replica.as_ref(), 1);
+    away_unseen(&server, &tablet, replica.as_ref());
+
+    // Block `live-drafts` with a regular file so `claim_new_place` cannot create a directory or
+    // lock file on any platform.
+    let drafts_path = tablet.dir.path().join("files/live-drafts");
+    assert!(!drafts_path.exists());
+    std::fs::write(&drafts_path, b"not a directory").expect("block drafts path");
+
+    page.lock().expect("session").suspend();
+    assert!(drafts_path.is_file(), "no drafts directory or lock created");
+    let after = page.lock().expect("session").edit(&[], false);
+    assert_eq!(
+        after.message, None,
+        "everything arrived on disk; unwritable drafts path must not flag draft_failed"
+    );
+
+    // Negative control: once an unsent edit exists, leaving must attempt to save and raise the
+    // unkept-draft warning against the same blocked path.
+    act(&page, 2, false);
+    page.lock().expect("session").suspend();
+    let warned = page.lock().expect("session").edit(&[], false);
+    assert!(
+        warned.message.is_some(),
+        "unsent edit against blocked drafts path must raise warning"
+    );
+}
+
+/// [`what_is_on_this_disk_is_not_brought_again`] with a page that lives on: the app comes back, and
+/// the row of the next opening is here before the page has heard of the one with its act.
+#[test]
+fn a_page_that_comes_back_does_not_bring_again_what_was_on_this_disk() {
+    let mut wrong = Vec::new();
+    for text in [A_PAGE, A_NOTE] {
+        for more in [false, true] {
+            let server = LiveTestServer::start("alpha");
+            server.add_file(PAGE, text);
+            let tablet = Tablet::new(&server, "person-a", "tab-1");
+            let other = Tablet::new(&server, "person-b", "tab-2");
+            let files = tablet.start(&server);
+            let page = open(&files);
+            let replica = Arc::clone(&page.lock().expect("session").source().replica);
+            let opening = || {
+                let row = replica.served_row("files_live", PAGE).expect("reads");
+                row.and_then(|row| row.values.get("opened_at_ms")?.as_i64())
+            };
+            act(&page, 1, true);
+            on_this_disk(replica.as_ref(), 1);
+            away_unseen(&server, &tablet, replica.as_ref());
+            if more {
+                act(&page, 2, true);
+            }
+            page.lock().expect("session").suspend();
+            assert_eq!(tablet.keeps_a_draft(), more);
+            let before = opening().expect("open");
+            let (_theirs_files, theirs) = opened_by_others(&server, &other);
+            server.set_offline(&tablet.token, false);
+            until("the next opening is on this disk", || {
+                replica.sync_now();
+                opening().is_some_and(|now| now != before)
+            });
+            page.lock().expect("session").came_back();
+            until("nothing is owed", || {
+                tick(&page);
+                tick(&theirs);
+                let live = server.live_text(PAGE).expect("open");
+                let there = live.contains("act 2.") == more && live == self::text(&page);
+                there && !tablet.keeps_a_draft()
+            });
+            let live = server.live_text(PAGE).expect("open");
+            once(&live, "meanwhile");
+            let stand = [1, 2].map(|act| live.matches(&format!("act {act}.")).count());
+            if stand != [1, usize::from(more)] {
+                wrong.push(format!("more {more}, {text:?}: {stand:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A disk that does not answer costs no words: the draft is written as if nobody had looked.
 #[test]
 fn a_draft_is_written_also_when_the_row_cannot_be_read() {
@@ -787,13 +994,13 @@ fn a_draft_is_written_also_when_the_row_cannot_be_read() {
     on_this_disk(replica.as_ref(), 1);
     away_unseen(&server, &tablet, replica.as_ref());
     for (number, fault) in [(2, &faults.no_version), (3, &faults.no_row)] {
-        act(&page, number, true);
         let before = faults.rows_refused.load(Ordering::SeqCst);
         fault.store(true, Ordering::SeqCst);
+        act(&page, number, true);
         page.lock().expect("session").suspend();
         fault.store(false, Ordering::SeqCst);
         let refused = faults.rows_refused.load(Ordering::SeqCst) - before;
-        assert_eq!(refused, 1, "it looked, and was not answered");
+        assert!(refused >= 1, "it looked, and was not answered");
         let draft = std::fs::read_dir(tablet.dir.path().join("files/live-drafts"))
             .expect("drafts")
             .map(|item| item.expect("a draft").path())
@@ -841,11 +1048,19 @@ fn a_row_that_the_page_has_seen_is_not_read_for_a_draft() {
         "each change of the row is another version"
     );
     away_unseen(&server, &tablet, replica.as_ref());
+    let before = faults.rows_read.load(Ordering::SeqCst);
     act(&page, 2, true);
-    assert_eq!(read_by_leaving(), 1, "it came after the last look");
+    assert_eq!(
+        faults.rows_read.load(Ordering::SeqCst) - before,
+        1,
+        "it came after the last look"
+    );
+    assert_eq!(read_by_leaving(), 0, "the draft before has already seen it");
     page.lock().expect("session").sync_from_replica(now_ms());
+    let before = faults.rows_read.load(Ordering::SeqCst);
     act(&page, 3, true);
     assert_eq!(read_by_leaving(), 0, "nothing came since");
+    assert_eq!(faults.rows_read.load(Ordering::SeqCst), before);
     assert!(tablet.keeps_a_draft());
     assert_eq!(replica.served_version("files_live", "another"), Ok(None));
 }
