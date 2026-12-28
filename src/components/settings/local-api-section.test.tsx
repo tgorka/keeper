@@ -619,33 +619,28 @@ describe("LocalApiSection", () => {
     expect(screen.getByText(WIRE_PROPOSALS_EMPTY)).toBeTruthy();
   });
 
-  it("approves and rejects an open proposal", async () => {
+  it("approves one open proposal and rejects another, and sends nothing more of one that is decided", async () => {
     await renderEnabledAndWaitForSubscription();
-
     emit({
       entries: [
-        makeProposal({ proposalId: "p1", revision: "1", status: "open", approvable: true }),
+        makeProposal({ proposalId: "p1", revision: "1" }),
+        makeProposal({ proposalId: "p2", revision: "3" }),
       ],
     });
-
-    const article = screen.getByRole("article", { name: "Proposal p1" });
-    const approveButton = within(article).getByRole("button", { name: "Approve" });
-    const rejectButton = within(article).getByRole("button", { name: "Reject" });
-    expect(isDisabled(approveButton)).toBe(false);
-    expect(isDisabled(rejectButton)).toBe(false);
-
-    fireEvent.click(approveButton);
+    const card = (id: string) => screen.getByRole("article", { name: `Proposal ${id}` });
+    await decide(card("p1"), "Approve");
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", "approve");
     });
-
+    // The list does not say it yet, and it is decided all the same.
+    for (const name of ["Approve", "Reject"]) {
+      expect(isDisabled(within(card("p1")).getByRole("button", { name }))).toBe(true);
+    }
+    await decide(card("p2"), "Reject");
     await waitFor(() => {
-      expect(isDisabled(rejectButton)).toBe(false);
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("p2", "3", "reject");
     });
-    fireEvent.click(rejectButton);
-    await waitFor(() => {
-      expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", "reject");
-    });
+    expect(mockWireProposalDecide).toHaveBeenCalledTimes(2);
   });
 
   it.each([
