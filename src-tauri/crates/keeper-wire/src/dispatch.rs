@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use keeper_runtime::WireDispatcher;
 use keeper_runtime_api::{Door, Hosted, Kind, OpError, Private, Reply};
@@ -61,6 +62,20 @@ pub trait Dispatch: Send + Sync + 'static {
         operation: &str,
         input: Value,
     ) -> BoxFuture<'static, Reply>;
+    /// [`Self::call`] over a connection whose client was started in the T3
+    /// conversation `t3_thread`, by its own word (A2UI/AD-19): told on to a
+    /// `present` handler, and decided by nowhere. A dispatcher that has nothing
+    /// to tell it runs the call without; one that wraps another hands it on.
+    fn call_from(
+        &self,
+        door: Door,
+        _t3_thread: Option<Arc<str>>,
+        call_id: &str,
+        operation: &str,
+        input: Value,
+    ) -> BoxFuture<'static, Reply> {
+        self.call(door, call_id, operation, input)
+    }
     /// A stream.
     fn watch(&self, door: Door, operation: &str, input: Value) -> Stream;
     /// What this caller can see through `door`, sorted by id.
@@ -106,6 +121,17 @@ impl Dispatch for WireDispatcher {
         let operation = operation.to_owned();
         let call_id = call_id.to_owned();
         Box::pin(async move { dispatcher.call(door, &call_id, &operation, input).await })
+    }
+
+    fn call_from(
+        &self,
+        door: Door,
+        t3_thread: Option<Arc<str>>,
+        call_id: &str,
+        operation: &str,
+        input: Value,
+    ) -> BoxFuture<'static, Reply> {
+        Dispatch::call(&self.from_t3(t3_thread), door, call_id, operation, input)
     }
 
     fn watch(&self, door: Door, operation: &str, input: Value) -> Stream {
@@ -279,6 +305,19 @@ impl Dispatch for ContextDispatch {
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
         self.base.describe(door, detail)
     }
+    fn call_from(
+        &self,
+        door: Door,
+        t3_thread: Option<Arc<str>>,
+        id: &str,
+        operation: &str,
+        input: Value,
+    ) -> BoxFuture<'static, Reply> {
+        if context_op(door, operation).is_some() {
+            return self.call(door, id, operation, input);
+        }
+        self.base.call_from(door, t3_thread, id, operation, input)
+    }
     fn call(
         &self,
         door: Door,
@@ -330,6 +369,60 @@ mod context_tests {
             assert!(context_kind(Door::Cli, name).is_none());
             assert!(context_kind(Door::Web, name).is_none());
         }
+    }
+
+    /// A listener's dispatcher that records what each call was told.
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<Option<String>>>);
+
+    impl Dispatch for Told {
+        fn app_version(&self) -> String {
+            String::new()
+        }
+        fn catalogue_digest(&self) -> String {
+            String::new()
+        }
+        fn kind(&self, _: Door, _: &str) -> Option<Kind> {
+            None
+        }
+        fn call(&self, door: Door, id: &str, op: &str, input: Value) -> BoxFuture<'static, Reply> {
+            self.call_from(door, None, id, op, input)
+        }
+        fn call_from(
+            &self,
+            _: Door,
+            t3_thread: Option<Arc<str>>,
+            _: &str,
+            _: &str,
+            _: Value,
+        ) -> BoxFuture<'static, Reply> {
+            let told = t3_thread.as_deref().map(str::to_owned);
+            self.0.lock().expect("a lock").push(told);
+            Box::pin(std::future::ready(Ok(Value::Null)))
+        }
+        fn watch(&self, _: Door, _: &str, _: Value) -> Stream {
+            unreachable!("nothing is followed")
+        }
+        fn describe(&self, _: Door, _: Detail) -> Vec<OperationEntry> {
+            Vec::new()
+        }
+    }
+
+    /// `keeperd`'s listener wraps its dispatcher in the context session's: the
+    /// conversation of a connection comes through it (A2UI/AD-19).
+    #[tokio::test]
+    async fn the_context_session_hands_a_conversation_on() {
+        let base = Arc::new(Told::default());
+        let wrapped = with_context(base.clone(), || Box::new(|_, _| None));
+        let connection = wrapped.connection().expect("a session of its own");
+        for one in [Some("thread-1"), None] {
+            let told = one.map(Arc::from);
+            let sent =
+                connection.call_from(Door::Mcp, told, "", "a2ui.surface_upsert", Value::Null);
+            sent.await.expect("answered");
+        }
+        let heard = base.0.lock().expect("a lock").clone();
+        assert_eq!(heard, [Some("thread-1".to_owned()), None]);
     }
 
     #[test]

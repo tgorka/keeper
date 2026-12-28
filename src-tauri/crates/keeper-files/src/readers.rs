@@ -667,8 +667,7 @@ impl Files {
             let transfer = self.transfer.as_ref().ok_or_else(|| {
                 FilesError::Offline(format!("revision {} is not here", revision.event_id))
             })?;
-            let file = self.cache.path(content_id)?;
-            transfer.download_file(content_id, reference, size, &file, &mut |_| {})?;
+            self.download(&**transfer, content_id, reference, size, &mut |_| {})??;
             self.cache.valid(content_id, size)?.ok_or_else(|| {
                 FilesError::Row(format!(
                     "revision {} did not arrive whole",

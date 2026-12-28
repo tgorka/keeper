@@ -80,6 +80,9 @@ fn unreachable(error: &ClientError) -> ToolError {
 /// The door's side of the socket.
 pub struct Door {
     data_dir: PathBuf,
+    /// The T3 conversation this program was started in, said in each `hello`
+    /// (A2UI/AD-19).
+    t3_thread: Option<String>,
     connection: Mutex<Option<Arc<Client>>>,
 }
 
@@ -88,8 +91,19 @@ impl Door {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             data_dir,
+            t3_thread: None,
             connection: Mutex::new(None),
         }
+    }
+
+    /// The door of a program T3 started in the conversation `t3_thread`.
+    #[must_use]
+    pub fn in_t3(self, t3_thread: Option<String>) -> Self {
+        Self { t3_thread, ..self }
+    }
+
+    async fn connect(&self) -> Result<Client, ClientError> {
+        Client::connect_from(&self.data_dir, CLIENT_NAME, self.t3_thread.as_deref()).await
     }
 
     /// Connect once and check whether the listener (or offline data directory)
@@ -104,7 +118,7 @@ impl Door {
             );
         }
         *connection = None;
-        match Client::connect(&self.data_dir, CLIENT_NAME).await {
+        match self.connect().await {
             Ok(client) => {
                 if let Some(refusal) = crate::modes::Refusal::protection_from_hello(
                     client.server_hello().state.as_deref(),
@@ -134,11 +148,7 @@ impl Door {
             return Ok(Arc::clone(client));
         }
         *connection = None;
-        let client = Arc::new(
-            Client::connect(&self.data_dir, CLIENT_NAME)
-                .await
-                .map_err(|e| unreachable(&e))?,
-        );
+        let client = Arc::new(self.connect().await.map_err(|e| unreachable(&e))?);
         *connection = Some(Arc::clone(&client));
         Ok(client)
     }

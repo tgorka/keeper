@@ -29,6 +29,7 @@ const OPERATIONS: &[&str] = &[
     "a2ui.state_export",
     "a2ui.state_check",
     "a2ui.surface_restore",
+    "a2ui.state_keep",
     "a2ui.kept_list",
     "a2ui.kept_remove",
     "a2ui.typed_keep",

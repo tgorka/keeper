@@ -216,6 +216,8 @@ pub fn door_command(state: &Path, strace: Option<&Path>) -> Command {
     };
     cmd.args(["mcp", "--state"]).arg(state);
     cmd.env_remove("KEEPER_GRAPH_TOKEN");
+    // The tests may be run in a conversation of T3 themselves.
+    cmd.env_remove("T3CODE_THREAD_ID");
     cmd
 }
 
@@ -618,6 +620,8 @@ pub struct Fixture {
     pub launcher: Option<Arc<dyn Launcher>>,
     /// Every call, in order.
     pub calls: Mutex<Vec<Called>>,
+    /// The T3 conversation each call's connection said, in the same order.
+    pub t3_threads: Mutex<Vec<Option<String>>>,
     pub barrier: Option<tokio::sync::Barrier>,
 }
 
@@ -797,6 +801,18 @@ impl Dispatch for FixtureDispatch {
                 _ => Err(OpError::new(ErrorCode::NotFound, "unknown_operation", "")),
             }
         })
+    }
+    fn call_from(
+        &self,
+        door: RtDoor,
+        t3_thread: Option<Arc<str>>,
+        call_id: &str,
+        operation: &str,
+        input: Value,
+    ) -> Answer {
+        let told = t3_thread.as_deref().map(str::to_owned);
+        self.0.t3_threads.lock().unwrap().push(told);
+        self.call(door, call_id, operation, input)
     }
     fn watch(&self, _door: RtDoor, _operation: &str, _input: Value) -> Stream {
         Box::pin(futures_once())

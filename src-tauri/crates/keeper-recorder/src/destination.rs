@@ -82,11 +82,12 @@ impl DestinationProfileRow {
 
 /// This machine's sync profiles, or the reason there are none to be had.
 ///
-/// `Err` carries a sentence for a `warn` line rather than an [`IpcError`],
-/// because "there is no usable `git` on this machine" is not a failure of
-/// whatever asked: the destination degrades to the plain-folder answer and the
-/// recorder keeps working (NFR-34). Only the settings WRITE turns it into a
-/// refusal, and only for a submitted profile id it cannot verify.
+/// `Err` is "nobody knows yet": keeper has just started, and who holds the drives has not
+/// listed them. It carries a sentence for the log rather than an [`IpcError`], because
+/// that is no failure of whatever asked: the destination degrades to the plain-folder
+/// answer, says so ([`MissedDestination::NotListed`]), and the recorder keeps working
+/// (NFR-34). Only the settings WRITE turns it into a refusal, and only for a submitted
+/// profile id it cannot verify.
 pub type DestinationProfileTable = Result<Vec<DestinationProfileRow>, String>;
 
 /// The recordings destination as a resolved DECISION rather than a path (Story
@@ -108,6 +109,34 @@ pub struct RecordingDestination {
     /// only. Resolved from the id on every read, never cached beside it, which is
     /// what makes a rename show up with the same root.
     pub profile_name: Option<String>,
+    /// Why [`Self::root`] is the plain folder although recordings belong elsewhere;
+    /// `None` where they go where they belong. Whoever starts a recording says it.
+    pub missed: Option<MissedDestination>,
+}
+
+/// Why a recording does not go into the synced folder it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissedDestination {
+    /// Which drives this device has is not known yet, so neither is whether one takes
+    /// recordings.
+    NotListed,
+    /// The chosen one is not on this device, is paused, or keeps no recordings any more.
+    NotHere,
+}
+
+impl MissedDestination {
+    /// What the person has to know of a recording that begins in `root` instead. Without a
+    /// full stop, like every warning of a session.
+    pub fn sentence(self, root: &Path) -> String {
+        let why = match self {
+            Self::NotListed => "keeper does not see its drives yet",
+            Self::NotHere => "The drive chosen for recordings takes none on this device now",
+        };
+        format!(
+            "{why}: this recording goes into the folder {}",
+            root.display()
+        )
+    }
 }
 
 /// The EFFECTIVE recordings destination (Story 41.2): the chosen sync profile's
@@ -183,6 +212,11 @@ pub fn resolve_recording_destination(
         kind: RecordingDestinationKind::Folder,
         profile_id: None,
         profile_name: None,
+        missed: None,
+    };
+    let instead = |folder: RecordingDestination, missed| RecordingDestination {
+        missed: Some(missed),
+        ..folder
     };
     let Some(id) = stored_profile_id else {
         // An explicitly chosen folder is an answer; only the absence of BOTH keys
@@ -201,12 +235,13 @@ pub fn resolve_recording_destination(
     let rows = match profiles() {
         Ok(rows) => rows,
         Err(reason) => {
-            tracing::warn!(
+            // Asked at each start of keeper, and the answer comes a moment later.
+            tracing::debug!(
                 %reason,
                 profile = %id,
-                "the synced folders cannot be read, so the chosen one cannot be resolved; recording into the plain folder instead"
+                "the synced folders are not listed, so the chosen one is not resolved yet"
             );
-            return folder;
+            return instead(folder, MissedDestination::NotListed);
         }
     };
     let Some(row) = rows.into_iter().find(|row| row.id == id) else {
@@ -214,21 +249,21 @@ pub fn resolve_recording_destination(
             profile = %id,
             "the chosen synced folder is no longer set up on this machine; recording into the plain folder instead"
         );
-        return folder;
+        return instead(folder, MissedDestination::NotHere);
     };
     if !row.enabled {
         tracing::warn!(
             profile = %id,
             "the chosen synced folder is paused, so nothing recorded there would be committed; recording into the plain folder instead"
         );
-        return folder;
+        return instead(folder, MissedDestination::NotHere);
     }
     let Some(place) = row.recordings else {
         tracing::warn!(
             profile = %id,
             "the chosen synced folder no longer says it holds recordings; recording into the plain folder instead"
         );
-        return folder;
+        return instead(folder, MissedDestination::NotHere);
     };
     // Story 41.7: an absent volume is NOT a fourth degrade. The three above mean
     // "this destination is not a destination any more"; a pendrive in a drawer
@@ -242,6 +277,7 @@ pub fn resolve_recording_destination(
         kind: RecordingDestinationKind::Profile,
         profile_id: Some(row.id),
         profile_name: Some(row.name),
+        missed: None,
     }
 }
 
@@ -267,9 +303,12 @@ pub fn default_recording_destination(
         Err(reason) => {
             tracing::debug!(
                 %reason,
-                "no synced folders to default to; recording into the plain folder"
+                "the synced folders are not listed, so whether one of them is the default is not known yet"
             );
-            return folder;
+            return RecordingDestination {
+                missed: Some(MissedDestination::NotListed),
+                ..folder
+            };
         }
     };
     let mut flagged = rows.into_iter().filter_map(|row| {
@@ -297,6 +336,7 @@ pub fn default_recording_destination(
         kind: RecordingDestinationKind::Profile,
         profile_id: Some(id),
         profile_name: Some(name),
+        missed: None,
     }
 }
 
@@ -399,6 +439,7 @@ pub fn read_recording_settings(
         destination_kind: destination.kind,
         destination_profile_id: destination.profile_id,
         destination_profile_name: destination.profile_name,
+        destination_stands_in: destination.missed.is_some(),
         fps: keeper_core::registry::get_recording_fps(data_dir)
             .map_err(recording_core_error_to_ipc)?,
         codec: keeper_core::registry::get_recording_codec(data_dir)
@@ -501,7 +542,7 @@ impl DestinationRefusal {
                 "the synced folder \"{profile}\" doesn't hold recordings — pick one that does, or record into a plain folder instead"
             ),
             Self::ProfilesUnreadable => {
-                "the synced folders can't be read on this machine, so a synced destination can't be verified — record into a plain folder instead"
+                "keeper doesn't see its synced folders yet, so none of them can be chosen — try again in a moment"
                     .to_owned()
             }
             Self::InsideSyncedFolder {
@@ -555,6 +596,8 @@ pub enum DestinationChoice {
     /// Store this profile id under `recording.destination_profile_id` and clear
     /// the folder key.
     Profile(String),
+    /// Leave both keys: what was handed back is a folder that stands in for the choice.
+    Kept,
 }
 
 /// Decide what a submitted destination becomes, or refuse it — BEFORE anything is
@@ -573,6 +616,9 @@ pub fn destination_choice(
     profiles: &dyn Fn() -> DestinationProfileTable,
 ) -> Result<DestinationChoice, IpcError> {
     match settings.destination_kind {
+        RecordingDestinationKind::Folder if settings.destination_stands_in => {
+            Ok(DestinationChoice::Kept)
+        }
         RecordingDestinationKind::Profile => {
             let id = settings
                 .destination_profile_id
@@ -755,6 +801,7 @@ pub fn write_recording_settings(
             keeper_core::registry::set_recording_destination_dir(data_dir, "")
                 .map_err(recording_core_error_to_ipc)?;
         }
+        DestinationChoice::Kept => {}
     }
     keeper_core::registry::set_recording_fps(data_dir, settings.fps)
         .map_err(recording_core_error_to_ipc)?;
@@ -1210,6 +1257,7 @@ mod tests {
         let mut vm = settings_vm(dir, false);
         vm.destination_kind = RecordingDestinationKind::Profile;
         vm.destination_profile_id = id.map(str::to_owned);
+        vm.destination_stands_in = false;
         vm
     }
 
@@ -1219,6 +1267,7 @@ mod tests {
         vm.destination_kind = RecordingDestinationKind::Folder;
         vm.destination_profile_id = None;
         vm.destination_dir = folder.to_owned();
+        vm.destination_stands_in = false;
         vm
     }
 
@@ -1289,15 +1338,25 @@ mod tests {
         let mut paused = flagged_row("tgd", "tgdrive", "/Volumes/tg");
         paused.enabled = false;
 
-        for (label, table) in [
-            ("un-flagged behind our back", Ok(vec![unflagged])),
-            ("paused", Ok(vec![paused])),
-            ("deleted", Ok(Vec::new())),
+        for (label, table, missed) in [
             (
-                "no engine (no usable git)",
-                Err("git is not available on this machine".to_owned()),
+                "un-flagged behind our back",
+                Ok(vec![unflagged]),
+                MissedDestination::NotHere,
+            ),
+            ("paused", Ok(vec![paused]), MissedDestination::NotHere),
+            ("deleted", Ok(Vec::new()), MissedDestination::NotHere),
+            (
+                "not listed yet",
+                Err("keeper does not see its drives yet".to_owned()),
+                MissedDestination::NotListed,
             ),
         ] {
+            assert_eq!(
+                effective_recording_destination(&dir, &|| table.clone()).missed,
+                Some(missed),
+                "{label}: whoever records says it"
+            );
             let degraded = read_with(&dir, table);
             assert_eq!(
                 degraded.destination_kind,
@@ -1410,10 +1469,10 @@ mod tests {
                 false,
             ),
             (
-                "unverifiable (no usable git)",
+                "unverifiable (not listed yet)",
                 Some("tgd"),
-                Err("git is not available on this machine".to_owned()),
-                vec!["can't be read on this machine"],
+                Err("keeper does not see its drives yet".to_owned()),
+                vec!["doesn't see its synced folders yet"],
                 true,
             ),
         ];
@@ -1765,5 +1824,28 @@ mod tests {
                 .map(|row| &row.id),
             None
         );
+    }
+
+    /// The card read the settings before the drives were listed, and the person changes the
+    /// frame rate later. The folder it hands back is nobody's choice. One that they pick is.
+    #[test]
+    fn a_folder_that_stands_in_for_the_drive_is_never_saved_as_the_choice() {
+        let dir = settings_temp_dir();
+        keeper_core::registry::set_recording_destination_profile(&dir, "tgd").expect("chosen");
+        let mut early = read_with(&dir, Err("not yet".to_owned()));
+        assert!(early.destination_stands_in);
+        early.fps = 15;
+        let saved = write_recording_settings(&dir, &early, false, &|| tgdrive_table());
+        let saved = saved.expect("saved");
+        assert_eq!(saved.fps, 15);
+        assert_eq!(saved.destination_kind, RecordingDestinationKind::Profile);
+        assert_eq!(saved.destination_profile_id.as_deref(), Some("tgd"));
+        assert!(!saved.destination_stands_in);
+
+        early.destination_stands_in = false;
+        early.destination_dir = "/Users/x/Recordings".to_owned();
+        let saved = write_recording_settings(&dir, &early, false, &|| tgdrive_table());
+        assert_eq!(saved.expect("saved").destination_dir, "/Users/x/Recordings");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

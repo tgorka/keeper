@@ -79,6 +79,8 @@ pub mod live_join;
 mod live_tree;
 pub mod local;
 pub mod log;
+#[cfg(test)]
+pub(crate) mod meanwhile;
 pub mod mirror;
 /// The module of keeper's runtime (story 123.7), behind the `module` feature.
 #[cfg(feature = "module")]
@@ -491,7 +493,7 @@ impl Files {
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
-        local::finish_rejoin(layout, &local)?;
+        local::refuse_opening_left(layout, &local)?;
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
@@ -509,12 +511,16 @@ impl Files {
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
+        #[cfg(test)]
+        meanwhile::happens();
+        let cache = Cache::open(&layout.cache_dir)?;
+        local::refuse_left_meanwhile(layout, &membership)?;
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),
                 domain: source.database.clone(),
             },
-            cache: Cache::open(&layout.cache_dir)?,
+            cache,
             queue,
             membership,
             local,

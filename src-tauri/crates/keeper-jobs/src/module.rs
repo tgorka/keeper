@@ -421,6 +421,7 @@ mod tests {
             cancel: full.then(|| "Cancel requested".to_owned()),
             note: full.then(|| "Step 2: checking links".to_owned()),
             can_cancel: !full,
+            made_good: full,
             workflow: full.then(|| WorkflowJobVm {
                 workflow_name: Some("inbox-triage".to_owned()),
                 version: Some("1".to_owned()),
