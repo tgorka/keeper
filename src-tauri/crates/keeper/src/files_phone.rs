@@ -253,7 +253,7 @@ async fn opened(hq: &Hq) {
 /// One round over `hq`'s domains: every drive gets its folder and `placed` is called, and only then
 /// is anything fetched or sent, which may take its time. A domain whose server was not reached since
 /// the start gets the folders alone: its notes are read, and nothing of it is sent.
-#[cfg_attr(desktop, allow(dead_code))]
+#[cfg(any(test, not(desktop)))]
 fn rounds(
     platform: &dyn Platform,
     data_dir: &Path,

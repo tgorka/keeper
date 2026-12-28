@@ -364,6 +364,7 @@ S4 = [
 "fn:hq_ipc::EmbeddedConsentPolicy::new:refuses" = "the rule of the window's own replicas, made by `ensure` with the embedded Hq; daemon mode builds neither"
 "fn:files_drives::FilesHistory::new:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_drives::drive_folder:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
+"fn:files_drives::held_now_of:refuses" = "embedded side of `held_now`, which answers with keeperd's drives first in daemon mode"
 "fn:files_drives::opener:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_ipc::hq:refuses" = "embedded side: the relayed files commands and the drives' drivers; every command relays first and `spawn_round_driver`/`spawn_write_back_driver` return first in daemon mode (keeperd drives the drives)"
 "fn:files_ipc::write_back_domain:refuses" = "embedded only: `spawn_write_back_driver` returns first in daemon mode (keeperd runs write-back)"

@@ -253,6 +253,10 @@ pub(crate) struct HeldNow {
 /// Every held domain's drives with a folder on this device; nothing when the
 /// agents server is not started.
 pub(crate) fn held() -> Vec<HeldDrive> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return daemon::keeperds::drives();
+    }
     held_now().drives
 }
 

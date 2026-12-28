@@ -164,26 +164,9 @@ fn at(drive: String, path: String) -> Target {
     Target::Path { drive, path }
 }
 
-/// Run `call` on `domain` opened with a transfer, off the async runtime.
-async fn with_files<T, F>(domain: String, call: F) -> Result<T, IpcError>
-where
-    T: Send + 'static,
-    F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
-{
-    with_files_of(domain, true, call).await
-}
-
-/// [`with_files`] for a drive's roles, which stand on this device alone: they are read and chosen
-/// before its server was reached, too.
-async fn with_files_here<T, F>(domain: String, call: F) -> Result<T, IpcError>
-where
-    T: Send + 'static,
-    F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
-{
-    with_files_of(domain, false, call).await
-}
-
-async fn with_files_of<T, F>(domain: String, transfer: bool, call: F) -> Result<T, IpcError>
+/// Run `call` on `domain` opened with a `transfer`, off the async runtime; without one for a
+/// drive's roles, which stand on this device alone, and so before its server was reached, too.
+async fn with_files<T, F>(domain: String, transfer: bool, call: F) -> Result<T, IpcError>
 where
     T: Send + 'static,
     F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
@@ -224,7 +207,7 @@ pub async fn files_set_folder(
         roles_changed(&app);
         return Ok(());
     }
-    with_files(domain, move |files| files.set_folder(&drive, &folder)).await?;
+    with_files(domain, true, move |files| files.set_folder(&drive, &folder)).await?;
     roles_changed(&app);
     Ok(())
 }
@@ -241,7 +224,7 @@ pub async fn files_roles(
         "files_roles",
         serde_json::json!({"domain": domain, "drive": drive})
     );
-    with_files_here(domain, move |files| {
+    with_files(domain, false, move |files| {
         files.roles(&drive).map(|roles| roles.0)
     })
     .await
@@ -295,7 +278,7 @@ pub async fn files_set_roles(
         roles_changed(&app);
         return Ok(());
     }
-    with_files_here(domain, move |files| {
+    with_files(domain, false, move |files| {
         files.set_roles_pinned(&drive, &set, crate::files_drives::this_device_use())
     })
     .await?;
@@ -359,7 +342,7 @@ pub async fn files_pin(
         "files_pin",
         serde_json::json!({"domain": domain, "drive": drive, "path": path})
     );
-    with_files(domain, move |files| {
+    with_files(domain, true, move |files| {
         files.pin(&at(drive, path), &mut |_| {})
     })
     .await
@@ -377,7 +360,7 @@ pub async fn files_unpin(
         "files_unpin",
         serde_json::json!({"domain": domain, "drive": drive, "path": path})
     );
-    with_files(domain, move |files| files.unpin(&at(drive, path)))
+    with_files(domain, true, move |files| files.unpin(&at(drive, path)))
         .await
         .map(Relayed::Here)
 }
@@ -393,7 +376,7 @@ pub async fn files_materialize(
         "files_materialize",
         serde_json::json!({"domain": domain, "drive": drive, "path": path})
     );
-    with_files(domain, move |files| {
+    with_files(domain, true, move |files| {
         files.materialize(&at(drive, path), &mut |_| {})
     })
     .await
@@ -411,7 +394,7 @@ pub async fn files_dehydrate(
         "files_dehydrate",
         serde_json::json!({"domain": domain, "drive": drive, "path": path})
     );
-    with_files(domain, move |files| files.dehydrate(&at(drive, path)))
+    with_files(domain, true, move |files| files.dehydrate(&at(drive, path)))
         .await
         .map(Relayed::Here)
 }
@@ -420,7 +403,7 @@ pub async fn files_dehydrate(
 #[tauri::command]
 pub async fn files_release_now(domain: String) -> Result<Relayed<Vec<DriveRelease>>, IpcError> {
     relayed!("files_release_now", serde_json::json!({"domain": domain}));
-    with_files(domain, move |files| files.release(Trigger::Request))
+    with_files(domain, true, move |files| files.release(Trigger::Request))
         .await
         .map(Relayed::Here)
 }
@@ -436,7 +419,7 @@ pub async fn files_set_release_mode(
         "files_set_release_mode",
         serde_json::json!({"domain": domain, "drive": drive, "mode": mode})
     );
-    with_files(domain, move |files| {
+    with_files(domain, true, move |files| {
         files.set_release_mode(&drive, mode.as_ref())
     })
     .await
