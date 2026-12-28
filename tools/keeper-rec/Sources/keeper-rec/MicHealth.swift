@@ -75,21 +75,6 @@ enum MicHealth {
     /// The wire code for "the microphone is delivering digital silence".
     static let silentCode = "micSilent"
 
-    /// How long the microphone must deliver nothing but zero samples before
-    /// the engine says so. A real microphone never produces exact digital
-    /// zero — even a silent room has a noise floor — so a stretch this long
-    /// means a muted input, an input volume of zero, or a device that is not a
-    /// microphone at all (a virtual audio device that became the default).
-    static let silenceSeconds: Double = 8
-
-    /// The warning shown while the microphone records digital silence. Names
-    /// the device when it is known, because the fix is to pick another one.
-    static func silentMessage(deviceName: String?) -> String {
-        let device = deviceName.map { "“\($0)”" } ?? "the microphone"
-        return "\(device) is recording silence — check the microphone in "
-            + "System Settings › Sound › Input"
-    }
-
     /// Whether `bytes` — one buffer of PCM samples in any layout — is digital
     /// silence. All-zero bytes are zero for every integer and IEEE float
     /// sample format, so the check needs no format description. An empty

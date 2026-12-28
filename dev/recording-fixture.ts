@@ -75,6 +75,8 @@ interface Session {
   segments: number;
   folder: string;
   warning: string | null;
+  /** The microphone sends only zeros (`?audio=silent`), until the person says that they know. */
+  alarm?: RecordingStatusVm["alarm"];
 }
 
 function refuse(message: string): never {
@@ -115,6 +117,14 @@ export function recordingMockHandlers(
         live.since = Date.now();
       }
     }, 350);
+    if (audio === "silent") {
+      setTimeout(() => {
+        if (live.since === null) return;
+        live.warning =
+          "“MacBook Air Microphone” sends no sound: your voice is missing. The closed lid switches it off. Open the lid, or choose another microphone in System Settings › Sound › Input";
+        live.alarm = { kind: "micSilent", sinceEpochMs: Date.now(), quiet: false };
+      }, 3_350);
+    }
     if (audio === "lost") {
       setTimeout(() => {
         if (live.since !== null) {
@@ -125,7 +135,7 @@ export function recordingMockHandlers(
     }
     return live;
   };
-  if (audio === "live" || audio === "paused") {
+  if (audio === "live" || audio === "paused" || audio === "silent") {
     const live = begin(`${HOME}/tgdrive/40-media/recordings/2026/2026-12-22 1012 Harbor call`);
     live.state = "recording";
     live.startedAt = Date.now() - 761_000;
@@ -138,7 +148,7 @@ export function recordingMockHandlers(
     if (session === null) {
       return IDLE_RECORDING_STATUS;
     }
-    const { state, recordedMs, since, segments, folder, warning, startedAt } = session;
+    const { state, recordedMs, since, segments, folder, warning, alarm, startedAt } = session;
     const run = since === null ? 0 : Date.now() - since;
     const began = state !== "preflight";
     return {
@@ -148,6 +158,7 @@ export function recordingMockHandlers(
       startedAtEpochMs: began ? startedAt : null,
       outputPath: folder,
       warning,
+      alarm,
       onDiskBytes: (recordedMs + run) * BYTES_A_MS,
       currentSegmentBytes: run * BYTES_A_MS,
       segmentCapMb: 500,
@@ -246,6 +257,10 @@ export function recordingMockHandlers(
         }, 400);
       }
       return null;
+    },
+    recording_quiet_alarm: () => {
+      if (session?.alarm !== undefined) session.alarm = { ...session.alarm, quiet: true };
+      return status();
     },
     recording_acknowledge: () => {
       if (session !== null && ["finalized", "failed"].includes(session.state)) {

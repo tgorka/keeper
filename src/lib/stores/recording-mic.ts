@@ -95,6 +95,20 @@ export function isMicSelectionAvailable(
   return sources.microphones.some((mic) => mic.id === deviceId);
 }
 
+/**
+ * The name of the microphone a start would take now, where it hears nothing: the picked one, or
+ * the system's default, under a closed lid. `null` where it hears, and where nobody says.
+ */
+export function microphoneThatIsOff(
+  deviceId: string | null,
+  sources: RecordingSourcesVm | null,
+): string | null {
+  const taken = sources?.microphones.find((mic) =>
+    deviceId === null ? mic.isDefault === true : mic.id === deviceId,
+  );
+  return taken?.isOff === true ? taken.name : null;
+}
+
 /** Test-only reset: restore the default-on toggle + default input. */
 export function resetRecordingMicForTest(): void {
   recordingMicStore.setState({ micEnabled: true, micDeviceId: null });

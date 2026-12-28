@@ -177,7 +177,7 @@ export function LiveRecordingBlock({
   controls: boolean;
   onEnded: () => void;
 }) {
-  const { status, elapsed, stop } = useRecordingSession();
+  const { status, elapsed, stop, quietAlarm } = useRecordingSession();
   const live = isLiveRecording(status);
   const seenLive = useRef(false);
   if (live) seenLive.current = true;
@@ -202,6 +202,9 @@ export function LiveRecordingBlock({
         }}
         onRestart={onEnded}
         onDismiss={onEnded}
+        onQuietAlarm={() => {
+          void quietAlarm();
+        }}
       />
     </section>
   );
@@ -310,6 +313,7 @@ function RecorderControls({
         onDismiss={() => {
           void acknowledge();
         }}
+        onQuietAlarm={() => {}}
       />
     ) : null;
 

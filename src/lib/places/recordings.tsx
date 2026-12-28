@@ -33,12 +33,14 @@ import {
   type RecordingStatusVm,
   recordingAcknowledge,
   recordingPause,
+  recordingQuietAlarm,
   recordingResume,
   recordingSessionMeta,
   recordingStatus,
   recordingStop,
   revealPath,
 } from "@/lib/ipc/client";
+import type { RecordingAlarmKind } from "@/lib/ipc/gen/RecordingAlarmKind";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
 import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
@@ -121,6 +123,8 @@ export interface RecordingsDo {
   resume(): Promise<string | null>;
   finish(): Promise<string | null>;
   dismiss(): Promise<string | null>;
+  /** The person knows that the microphone is silent, and records on without it. */
+  quiet(): Promise<string | null>;
   reveal(path: string): Promise<string | null>;
   openAll(): null;
   /** Lists only those of a kind, or all of them again. */
@@ -544,6 +548,12 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   };
 }
 
+/** What an alarm is called on a flag. */
+const ALARMS: Record<RecordingAlarmKind, string> = {
+  micSilent: "Microphone silent",
+  nothingHeard: "No sound recorded",
+};
+
 /**
  * The recording that runs now: starting, live, paused or finishing. The reading says which, on the
  * flag and on the stone; the lead says only what it is and where it goes.
@@ -583,6 +593,12 @@ function session(
   const { clock } = status;
   const paused = isPaused(status);
   const stands = warning?.stands === true;
+  // What is being lost right now comes before all else, until the person says that they know.
+  const alarm = status.alarm !== undefined && !status.alarm.quiet ? status.alarm : null;
+  const quiet: PlaceAct[] =
+    alarm === null
+      ? []
+      : [{ id: "quiet", label: "Record without microphone", icon: "mic", run: act.quiet }];
   const finish: PlaceAct = {
     id: "finish",
     label: "Finish and save",
@@ -598,11 +614,13 @@ function session(
   return {
     reading: {
       // Nobody paused it: a person who thinks it goes on has to be told that it does not.
-      tone: stands ? "warn" : "live",
+      tone: stands || alarm !== null ? "warn" : "live",
       text: stands
         ? "Paused by itself"
-        : `${paused ? "Paused" : "Recording"}, ${spokenTime(recordedMs)}`,
-      icon: stands ? "warning" : paused ? "pause" : "mic",
+        : alarm !== null
+          ? ALARMS[alarm.kind]
+          : `${paused ? "Paused" : "Recording"}, ${spokenTime(recordedMs)}`,
+      icon: stands || alarm !== null ? "warning" : paused ? "pause" : "mic",
       clock: clock
         ? { baseMs: clock.recordedMs, sinceMs: clock.runningSinceEpochMs }
         : { baseMs: 0, sinceMs: status.startedAtEpochMs },
@@ -610,11 +628,19 @@ function session(
     },
     // What went wrong comes first, and where it goes after it: the strip on a folder's stone shows
     // the lead alone.
-    lead: warning === null ? whither : sentence(warning.text),
+    lead:
+      alarm !== null && status.warning !== null
+        ? sentence(status.warning)
+        : warning === null
+          ? whither
+          : sentence(warning.text),
     level: paused ? null : level,
-    acts: canPause ? [{ ...flagAct, label: paused ? "Go on" : "Pause" }, finish] : [finish],
+    acts: [
+      ...quiet,
+      ...(canPause ? [{ ...flagAct, label: paused ? "Go on" : "Pause" }, finish] : [finish]),
+    ],
     note:
-      warning !== null
+      warning !== null || alarm !== null
         ? whither
         : clock !== undefined && !clock.canPause
           ? "A recording cannot be paused on this device yet."
@@ -889,6 +915,11 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         recordingAcknowledge().then(
           settle,
           refusal("places.recordings.dismiss", "keeper could not dismiss it"),
+        ),
+      quiet: () =>
+        recordingQuietAlarm().then(
+          settle,
+          refusal("places.recordings.quiet", "keeper could not quiet the alarm"),
         ),
       reveal: (path) =>
         revealPath(path).then(

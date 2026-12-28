@@ -374,6 +374,7 @@ fn run_slot_in(state: RecordingUiState, error: Option<&str>) -> Mutex<Option<Rec
         // `local`, and no engine is ever asked (Story 41.6).
         durability: None,
         pause: None,
+        quiet: keeper_recorder::QuietAlarm::default(),
         writers: None,
         clock: SessionClock::default(),
     }))
@@ -892,6 +893,7 @@ fn recording_sink_indexed(
         archive,
         mic_lost: Box::new(|_: MicLossCause| {}),
         mic_lost_reported: [false; 3],
+        silent: keeper_recorder::silence::SilentTime::default(),
         clock: SessionClock::default(),
         writers: None,
         lock: None,
@@ -1161,6 +1163,64 @@ fn a_session_reports_each_microphone_loss_cause_once() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The finished recording says that nobody was heard: in its manifest, and so on its card,
+/// long after the alarm is gone. One in which somebody was heard all along says nothing.
+#[test]
+fn a_finished_recording_says_how_long_the_microphone_was_silent() {
+    let root = scan_temp_dir("rec-silent-time");
+    for (name, warnings, said) in [("silent", 2, Some(41)), ("heard", 0, None)] {
+        let folder = root.join(name);
+        let (mut sink, _) = mic_loss_sink(&folder);
+        sink.handle(RecordingEvent::PreflightStarted);
+        sink.handle(RecordingEvent::CaptureStarted);
+        for _ in 0..warnings {
+            sink.handle(warning("micSilent"));
+        }
+        sink.handle(RecordingEvent::WarningEnded {
+            code: "micSilent".to_owned(),
+            message: "it sends sound again".to_owned(),
+            seconds: Some(40.5),
+        });
+        sink.handle(RecordingEvent::Stopping);
+        sink.handle(RecordingEvent::Finalized);
+        let written = SessionManifest::load(&folder).expect("the finalized manifest");
+        assert_eq!(written.status, ManifestStatus::Finalized);
+        assert_eq!(written.microphone_silent_seconds, said);
+        let summary = keeper_recorder::session::manifest_summary(&folder, &written);
+        assert_eq!(summary.microphone_silent_seconds, said);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// "Record without microphone" reaches the snapshot and the recorder, and only while there is
+/// something to know of.
+#[tokio::test]
+async fn a_person_who_knows_quiets_the_live_recording() {
+    let slot = run_slot_in(RecordingUiState::Recording, None);
+    let quiet = slot_lock(&slot).as_ref().expect("a run").quiet.clone();
+    let asked = || {
+        let quiet = quiet.clone();
+        async move {
+            tokio::time::timeout(std::time::Duration::from_millis(50), quiet.asked())
+                .await
+                .is_ok()
+        }
+    };
+    crate::ipc::quiet_alarm(&slot);
+    assert!(!asked().await, "nothing is silent");
+
+    let status = Arc::clone(&slot_lock(&slot).as_ref().expect("a run").status);
+    status_lock(&status).alarm = Some(keeper_core::vm::RecordingAlarmVm {
+        kind: keeper_core::vm::RecordingAlarmKind::MicSilent,
+        since_epoch_ms: 1,
+        quiet: false,
+    });
+    crate::ipc::quiet_alarm(&slot);
+    assert!(asked().await);
+    assert!(status_lock(&status).alarm.expect("an alarm").quiet);
+    crate::ipc::quiet_alarm(&Mutex::new(None));
+}
+
 /// Only a microphone warning the machine accepted counts: one before
 /// capture started is rejected, and a camera loss is not a microphone's.
 #[test]
@@ -1362,6 +1422,7 @@ fn durability_slot_indexed(
             archive,
         ))),
         pause: None,
+        quiet: keeper_recorder::QuietAlarm::default(),
         writers: None,
         clock: SessionClock::default(),
     }))
@@ -1486,6 +1547,7 @@ fn a_plain_folder_session_reads_local_and_never_asks_the_engine() {
         destination_dir: folder.clone(),
         durability: None,
         pause: None,
+        quiet: keeper_recorder::QuietAlarm::default(),
         writers: None,
         clock: SessionClock::default(),
     }));
@@ -2106,6 +2168,7 @@ fn note_stub_sink(folder: &Path, session_id: &str, title: Option<&str>) -> Recor
         archive: None,
         mic_lost: Box::new(|_: MicLossCause| {}),
         mic_lost_reported: [false; 3],
+        silent: keeper_recorder::silence::SilentTime::default(),
         clock: SessionClock::default(),
         writers: None,
         lock: None,

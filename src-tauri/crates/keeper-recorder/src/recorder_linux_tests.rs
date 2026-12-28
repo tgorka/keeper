@@ -3,7 +3,7 @@
 //! without GStreamer's plugins skips these and says so.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,32 @@ struct Room {
     /// The same, and its own thread hangs in it, as one does whose sound server hangs.
     first_sticks_after: Option<u32>,
     has_second: bool,
+    /// While it is set, the microphone sends nothing but zeros, as a muted one does.
+    is_muted: Option<Arc<AtomicBool>>,
+    /// The computer plays nothing: its monitor sends zeros.
+    computer_is_quiet: bool,
     opened: AtomicU32,
+}
+
+/// A tone that is all zeros while `is_muted`.
+fn muted_tone(is_muted: &Arc<AtomicBool>) -> Result<gst::Element, String> {
+    let element = tone("! identity name=mutes")?;
+    let is_muted = Arc::clone(is_muted);
+    element
+        .downcast_ref::<gst::Bin>()
+        .and_then(|bin| bin.by_name("mutes"))
+        .and_then(|mutes| mutes.static_pad("src"))
+        .ok_or("no pad")?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data {
+                if is_muted.load(Ordering::SeqCst) {
+                    let mut bytes = buffer.make_mut().map_writable().expect("bytes");
+                    bytes.fill(0);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    Ok(element)
 }
 
 fn tone(chain: &str) -> Result<gst::Element, String> {
@@ -95,6 +120,9 @@ impl SoundServer for Room {
 
     fn microphone(&self, id: &str) -> Result<gst::Element, String> {
         let opened_before = self.opened.fetch_add(1, Ordering::SeqCst) > 0;
+        if let Some(is_muted) = &self.is_muted {
+            return muted_tone(is_muted);
+        }
         if let (false, Some(buffers)) = (opened_before, self.first_sticks_after) {
             return hanging_tone(buffers, Duration::from_secs(10));
         }
@@ -107,6 +135,9 @@ impl SoundServer for Room {
 
     /// Another pitch than the microphone's, so the two can never cancel out.
     fn computer(&self) -> Result<gst::Element, String> {
+        if self.computer_is_quiet {
+            return muted_tone(&Arc::new(AtomicBool::new(true)));
+        }
         tone_at(997, "")
     }
 
@@ -613,6 +644,53 @@ async fn a_microphone_that_stops_sending_is_opened_again() {
         Some("The microphone stopped sending sound, recording goes on from First microphone")
     );
     done.agree_on(1.0 + ran);
+}
+
+/// A muted microphone sends zeros without an end, and no sound server says that it is one.
+/// The person is told after three seconds, by what is lost: their voice, or every sound.
+/// A person who then speaks is told that they are heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_microphone_that_sends_only_zeros_is_said_out_loud() {
+    let Some(format) = format_here() else { return };
+    let heard = |computer, computer_is_quiet| async move {
+        let place = tempfile::tempdir().expect("place");
+        let is_muted = Arc::new(AtomicBool::new(true));
+        let room = Room {
+            is_muted: Some(Arc::clone(&is_muted)),
+            computer_is_quiet,
+            ..Room::default()
+        };
+        let mut params = params(&place.path().join("s"), format);
+        params.system_audio = computer;
+        let from = Instant::now();
+        let live = Live::start(room, params, format);
+        live.until_so("a warning", |live| live.warning().is_some())
+            .await;
+        assert!(from.elapsed() >= crate::silence::FROM_THE_START);
+        assert_eq!(live.state(), SessionState::Recording, "it records on");
+        is_muted.store(false, Ordering::SeqCst);
+        let ended = |event: &RecordingEvent| matches!(event, RecordingEvent::WarningEnded { .. });
+        live.until_so("an end", |live| {
+            live.kept.lock().expect("kept").events.iter().any(ended)
+        })
+        .await;
+        let done = live.finish().await;
+        assert_eq!(done.state, SessionState::Finalized);
+        let said = done.events.iter().filter_map(|event| match event {
+            RecordingEvent::Warning { code, .. } => Some(code.clone()),
+            RecordingEvent::WarningEnded { code, seconds, .. } => {
+                assert!(seconds.is_some_and(|seconds| (3.0..10.0).contains(&seconds)));
+                Some(format!("{code} ended"))
+            }
+            _ => None,
+        });
+        said.collect::<Vec<_>>()
+    };
+    let (alone, beside, both) =
+        tokio::join!(heard(false, false), heard(true, false), heard(true, true));
+    assert_eq!(alone, ["nothingHeard", "micSilent ended"]);
+    assert_eq!(beside, ["micSilent", "micSilent ended"]);
+    assert_eq!(both, ["nothingHeard", "micSilent ended"]);
 }
 
 /// And one whose thread hangs passes nothing on, not even the end: what it gave until then

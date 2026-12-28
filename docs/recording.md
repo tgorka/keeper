@@ -65,7 +65,8 @@ numbering, so a recording made here opens there.
   the default one with a warning. With none left it is paused, and *Go on* picks up
   whatever microphone is there by then. One that is still listed and sends nothing
   for three seconds, or whose sound server does not answer, counts as gone too. A
-  pause nobody asked for is always notified. The computer's sound that goes away twice
+  pause nobody asked for is always notified. One that sends only zeros is not gone:
+  [it is said out loud](#when-the-microphone-sends-no-sound). The computer's sound that goes away twice
   in ten seconds is given up; the microphone goes on alone.
 - **A disk that fills up** (or any write that fails) ends the recording as failed, and
   what was written until then is kept: the file is judged by the rule for a crash. A
@@ -170,12 +171,45 @@ notice — measured on macOS 27 by destroying the default input mid-session.
 Before the watchdog, the rest of that recording had no microphone at all and
 nothing said so.
 
-A microphone that delivers nothing but exact zeros for eight seconds — a muted
-input, input volume at zero, or a virtual audio device that became the system
-default — raises *“device” is recording silence* while you are still
-recording. A real microphone never produces exact digital silence, so this is
-the one way a wrong default input can show itself; keeper does not switch away
-from it on its own.
+## When the microphone sends no sound
+
+A microphone that delivers nothing but exact zeros records nobody: a laptop's own
+one while the lid is closed, a muted input, input volume at zero, or a virtual
+audio device that became the system default. A real microphone in a quiet room
+still hisses and never produces exact digital silence, so a quiet room raises no
+alarm. In December 2026 two talks were recorded that way, 115 and 30 minutes
+long, after one notification and an amber line that nobody saw. So keeper says it
+loudly, and says it again:
+
+- **When.** Three seconds after the start, for a microphone that has given no
+  sound at all since it was opened; six on Bluetooth, which sends zeros while it
+  connects. One that was heard before is waited for longer, eight seconds (twenty
+  with echo cancellation, and on Linux, where what takes the noise out of a voice
+  may send zeros between two sentences). A microphone that went away and that no
+  other one took the place of counts as silent too.
+- **How.** A sound, a notification, the menu bar (another glyph, with *Microphone
+  silent* beside it) and a red block in the recording's banner. macOS may keep
+  notifications back while the screen is recorded, so the notification is never
+  all there is. `keeper-rec` plays the sound itself: what its own process plays is
+  the one thing left out of the computer's sound, so the alarm is not in the
+  recording. On Linux nothing plays, because it would be recorded.
+- **Again every two minutes**, until the microphone is heard, or you press
+  **Record without microphone** in the banner, on the map or in the menu bar. Then
+  the banner goes back to an amber line, and it is quiet until the microphone was
+  heard and is lost again.
+- **No sound at all.** When the computer has played nothing since either, it says
+  *No sound is being recorded*.
+
+- **Before the start.** With the lid closed and the laptop's own microphone
+  chosen, or being the system default, the Recording view says so under the
+  picker, and *Start* asks first: open the lid, choose another microphone, or
+  record without one. A start from the menu bar or by a hotkey is not held up by
+  a question nobody may see: it records, and the alarm comes at once.
+- **Afterwards.** The finished recording says for how long the microphone sent no
+  sound, on its card and in its manifest (`microphoneSilentSeconds`).
+
+keeper never changes the microphone on its own. In the log it is `micSilent` or
+`nothingHeard`; the end of it is written there too.
 
 ## Audio processing
 

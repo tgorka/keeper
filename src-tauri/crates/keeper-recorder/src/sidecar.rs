@@ -29,13 +29,15 @@ use keeper_core::vm::{RecordingCapabilitiesVm, RecordingSourcesVm, TccPermission
 use keeper_recordings::recording::{
     capabilities_request, list_sources_request, parse_capabilities_result, parse_event, parse_log,
     parse_request_camera_result, parse_request_microphone_result,
-    parse_request_screen_recording_result, parse_sources_result, request_camera_request,
-    request_microphone_request, request_screen_recording_request, response_id,
-    response_protocol_version, start_recording_request, stop_recording_request,
+    parse_request_screen_recording_result, parse_sources_result, quiet_mic_alarm_request,
+    request_camera_request, request_microphone_request, request_screen_recording_request,
+    response_id, response_protocol_version, start_recording_request, stop_recording_request,
     verify_protocol_version, RecordingEvent, SessionParams, SidecarLogLevel,
 };
 
 use keeper_recordings::session_lock::SessionLock;
+
+use crate::silence::QuietAlarm;
 
 /// The logical sidecar name for the first-party Swift capture sidecar (Story 16.1).
 /// Resolved per-arch next to the executable via [`Platform::sidecar_path`]
@@ -95,6 +97,10 @@ const REQUEST_MICROPHONE_REQUEST_ID: u64 = 6;
 /// (Story 20.1).
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 const REQUEST_CAMERA_REQUEST_ID: u64 = 7;
+
+/// The id of the one-line `quietMicAlarm` request; its answer is not waited for.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+const QUIET_MIC_ALARM_REQUEST_ID: u64 = 8;
 
 /// The bound on one permission pre-flight round-trip against the sidecar (Story
 /// 16.5; closes the deferred unbounded-`request_response` spinner risk). The
@@ -411,6 +417,8 @@ pub struct DesktopRecorder {
     /// What says that a session is still written ([`keeper_recordings::session_lock`]): the sidecar
     /// inherits it, and may outlive this process.
     lock: Option<Arc<SessionLock>>,
+    /// How the person says that they know of a silent microphone.
+    quiet: QuietAlarm,
     waits: Waits,
 }
 
@@ -442,15 +450,17 @@ impl DesktopRecorder {
         Self {
             platform,
             lock: None,
+            quiet: QuietAlarm::default(),
             waits: Waits::default(),
         }
     }
 
-    /// The same recorder, for the one session that `lock` is of.
-    pub fn for_session(&self, lock: Option<Arc<SessionLock>>) -> Self {
+    /// The same recorder, for the one session that `lock` is of and `quiet` speaks to.
+    pub fn for_session(&self, lock: Option<Arc<SessionLock>>, quiet: QuietAlarm) -> Self {
         Self {
             platform: Arc::clone(&self.platform),
             lock,
+            quiet,
             waits: self.waits,
         }
     }
@@ -582,6 +592,10 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
                     ask_to_stop(&mut stdin).await;
                     continue;
                 }
+                () = self.quiet.asked() => {
+                    say(&mut stdin, &quiet_mic_alarm_request(QUIET_MIC_ALARM_REQUEST_ID)).await;
+                    continue;
+                }
                 () = tokio::time::sleep_until(by), if !heard => {
                     by = tokio::time::Instant::now() + self.waits.end;
                     if !stopped {
@@ -622,6 +636,11 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
                         target: "keeper::recording",
                         code = %code,
                         "recording warning: {message}"
+                    ),
+                    RecordingEvent::WarningEnded { code, message, .. } => tracing::warn!(
+                        target: "keeper::recording",
+                        code = %code,
+                        "recording warning is over: {message}"
                     ),
                     RecordingEvent::Failed { message } => {
                         tracing::error!(target: "keeper::recording", "recording failed: {message}");
@@ -719,9 +738,14 @@ impl keeper_recordings::recording::Recorder for DesktopRecorder {
 /// broken and the session is ending anyway.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn ask_to_stop(stdin: &mut tokio::process::ChildStdin) {
+    say(stdin, &stop_recording_request(STOP_RECORDING_REQUEST_ID)).await;
+}
+
+/// One request to a sidecar that runs; whether it hears it is not waited for.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn say(stdin: &mut tokio::process::ChildStdin, request: &str) {
     use tokio::io::AsyncWriteExt as _;
-    let stop_line = format!("{}\n", stop_recording_request(STOP_RECORDING_REQUEST_ID));
-    let _ = stdin.write_all(stop_line.as_bytes()).await;
+    let _ = stdin.write_all(format!("{request}\n").as_bytes()).await;
     let _ = stdin.flush().await;
 }
 
@@ -759,7 +783,7 @@ pub struct MobileRecorder;
 
 impl MobileRecorder {
     /// As the desktop's: there is no session to lock here.
-    pub fn for_session(&self, _lock: Option<Arc<SessionLock>>) -> Self {
+    pub fn for_session(&self, _lock: Option<Arc<SessionLock>>, _quiet: QuietAlarm) -> Self {
         Self
     }
 
@@ -898,6 +922,49 @@ mod tests {
             assert_eq!(events.lock().expect("events").is_empty(), stopped);
             assert_eq!(asked.exists(), !stopped);
         }
+    }
+
+    /// The person says that they know: the sidecar is asked, each time, while it records.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_person_who_knows_is_heard_by_the_sidecar() {
+        let place = tempfile::tempdir().expect("place");
+        let script = "#!/bin/sh\nread start\necho '{\"event\":\"state\",\"state\":\"preflight\"}'\n\
+             echo '{\"event\":\"state\",\"state\":\"recording\"}'\nn=0\nwhile read line; do\n\
+             case \"$line\" in *quietMicAlarm*) n=$((n+1)); echo \
+             \"{\\\"event\\\":\\\"warningEnded\\\",\\\"code\\\":\\\"micSilent\\\",\\\"message\\\":\\\"$n\\\",\\\"seconds\\\":$n}\";;\n\
+             *stop*) exit 0;; esac\ndone\n";
+        let sidecar = FakeSidecar::write("knows", script);
+        let quiet = QuietAlarm::default();
+        let recorder = DesktopRecorder::new(Arc::new(TestPlatform(Some(sidecar.0.clone()))))
+            .for_session(None, quiet.clone());
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let session = recorder.run_session(
+            audio_from_a_microphone(place.path()),
+            async move {
+                let _ = stopped.await;
+            },
+            Box::new(move |event| drop(tell.send(event))),
+        );
+        let person = async move {
+            let mut ended = Vec::new();
+            while ended.len() < 2 {
+                match told.recv().await.expect("a word") {
+                    RecordingEvent::CaptureStarted => quiet.ask(),
+                    RecordingEvent::WarningEnded { seconds, .. } => {
+                        ended.push(seconds);
+                        quiet.ask();
+                    }
+                    _ => {}
+                }
+            }
+            let _ = stop.send(());
+            ended
+        };
+        let (session, ended) = tokio::join!(session, person);
+        session.expect("ended");
+        assert_eq!(ended, [Some(1.0), Some(2.0)]);
     }
 
     #[cfg(unix)]

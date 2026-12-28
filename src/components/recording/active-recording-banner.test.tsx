@@ -2,8 +2,11 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ActiveRecordingBanner,
+  BANNER_ALARM_TITLES,
   BANNER_DISMISS_LABEL,
   BANNER_DURABILITY_TESTID,
+  BANNER_QUIET_LABEL,
+  BANNER_QUIETED,
   BANNER_RESTART_LABEL,
   BANNER_STOP_LABEL,
   BANNER_STOPPING_LABEL,
@@ -13,6 +16,7 @@ import {
   DURABILITY_REJECTED_LABEL,
 } from "@/components/recording/active-recording-banner";
 import type { RecordingDurabilityState, RecordingStatusVm } from "@/lib/ipc/client";
+import type { RecordingAlarmKind } from "@/lib/ipc/gen/RecordingAlarmKind";
 
 /**
  * Mock `matchMedia` so `(prefers-reduced-motion: reduce)` reports `reduced`
@@ -59,6 +63,7 @@ function renderBanner(overrides: Partial<RecordingStatusVm> = {}, elapsed = "12:
   const onStop = vi.fn();
   const onRestart = vi.fn();
   const onDismiss = vi.fn();
+  const onQuietAlarm = vi.fn();
   const status: RecordingStatusVm = { ...LIVE, ...overrides };
   const view = render(
     <ActiveRecordingBanner
@@ -67,9 +72,10 @@ function renderBanner(overrides: Partial<RecordingStatusVm> = {}, elapsed = "12:
       onStop={onStop}
       onRestart={onRestart}
       onDismiss={onDismiss}
+      onQuietAlarm={onQuietAlarm}
     />,
   );
-  return { onStop, onRestart, onDismiss, ...view };
+  return { onStop, onRestart, onDismiss, onQuietAlarm, ...view };
 }
 
 describe("ActiveRecordingBanner", () => {
@@ -91,6 +97,7 @@ describe("ActiveRecordingBanner", () => {
           onStop={vi.fn()}
           onRestart={vi.fn()}
           onDismiss={vi.fn()}
+          onQuietAlarm={vi.fn()}
         />,
       );
       expect(container).toBeEmptyDOMElement();
@@ -107,6 +114,7 @@ describe("ActiveRecordingBanner", () => {
           onStop={vi.fn()}
           onRestart={vi.fn()}
           onDismiss={vi.fn()}
+          onQuietAlarm={vi.fn()}
         />,
       );
       expect(screen.getByText("Recording")).toBeInTheDocument();
@@ -182,6 +190,38 @@ describe("ActiveRecordingBanner", () => {
     expect(stop).toBeDisabled();
   });
 
+  // --- The alarm: something is being lost right now -------------------------
+
+  const SILENT = "“MacBook Air Microphone” sends no sound: your voice is missing.";
+  const alarm = (kind: RecordingAlarmKind, quiet = false) => ({
+    warning: SILENT,
+    alarm: { kind, sinceEpochMs: 1_700_000_100_000, quiet },
+  });
+
+  it.each(["micSilent", "nothingHeard"] as const)("says in red that %s, with one press", (kind) => {
+    const { onQuietAlarm, onStop, container } = renderBanner(alarm(kind));
+    const said = screen.getByRole("alert");
+    expect(said).toHaveTextContent(BANNER_ALARM_TITLES[kind]);
+    expect(said).toHaveTextContent(SILENT);
+    expect(screen.getByTestId("recording-alarm").className).toContain("bg-recording-red");
+    // One thing is said once: the amber line gives way to it.
+    expect(screen.queryByTestId("recording-warning")).toBeNull();
+    const banner = container.querySelector('[data-slot="active-recording-banner"]');
+    expect(banner?.className).toContain("border-recording-red");
+    fireEvent.click(screen.getByRole("button", { name: BANNER_QUIET_LABEL }));
+    expect(onQuietAlarm).toHaveBeenCalledTimes(1);
+    expect(onStop).not.toHaveBeenCalled();
+  });
+
+  it("is an amber line again once the person knows, which says so", () => {
+    renderBanner(alarm("micSilent", true));
+    expect(screen.queryByTestId("recording-alarm")).toBeNull();
+    expect(screen.queryByRole("button", { name: BANNER_QUIET_LABEL })).toBeNull();
+    expect(screen.getByTestId("recording-warning")).toHaveTextContent(
+      `${BANNER_QUIETED} ${SILENT}`,
+    );
+  });
+
   // --- The sticky warning variant (Story 19.4) -----------------------------
 
   it("renders the amber warning variant while status.warning is set", () => {
@@ -193,6 +233,7 @@ describe("ActiveRecordingBanner", () => {
         onStop={vi.fn()}
         onRestart={vi.fn()}
         onDismiss={vi.fn()}
+        onQuietAlarm={vi.fn()}
       />,
     );
     const banner = container.querySelector('[data-slot="active-recording-banner"]');
@@ -214,6 +255,7 @@ describe("ActiveRecordingBanner", () => {
         onStop={vi.fn()}
         onRestart={vi.fn()}
         onDismiss={vi.fn()}
+        onQuietAlarm={vi.fn()}
       />,
     );
     const banner = container.querySelector('[data-slot="active-recording-banner"]');
@@ -234,6 +276,7 @@ describe("ActiveRecordingBanner", () => {
         onStop={vi.fn()}
         onRestart={vi.fn()}
         onDismiss={vi.fn()}
+        onQuietAlarm={vi.fn()}
       />,
     );
     for (const state of ["rotating", "recording", "stopping"] as const) {
@@ -244,6 +287,7 @@ describe("ActiveRecordingBanner", () => {
           onStop={vi.fn()}
           onRestart={vi.fn()}
           onDismiss={vi.fn()}
+          onQuietAlarm={vi.fn()}
         />,
       );
       expect(screen.getByRole("alert")).toHaveTextContent(MIC_WARNING);
@@ -364,6 +408,7 @@ describe("ActiveRecordingBanner", () => {
         onStop={vi.fn()}
         onRestart={vi.fn()}
         onDismiss={vi.fn()}
+        onQuietAlarm={vi.fn()}
       />,
     );
     const live = container.querySelector('[aria-live="assertive"]');
@@ -428,6 +473,7 @@ describe("ActiveRecordingBanner", () => {
         onStop={vi.fn()}
         onRestart={vi.fn()}
         onDismiss={vi.fn()}
+        onQuietAlarm={vi.fn()}
       />,
     );
     expect(screen.queryByTestId(BANNER_DURABILITY_TESTID)).not.toBeInTheDocument();
@@ -463,6 +509,7 @@ describe("ActiveRecordingBanner", () => {
         onStop={vi.fn()}
         onRestart={vi.fn()}
         onDismiss={vi.fn()}
+        onQuietAlarm={vi.fn()}
       />,
     );
     const live = container.querySelector('[aria-live="assertive"]');

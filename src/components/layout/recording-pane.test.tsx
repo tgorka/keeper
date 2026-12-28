@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/lib/ipc/client", () => ({
   recordingPermission: vi.fn(),
@@ -15,6 +15,7 @@ vi.mock("@/lib/ipc/client", () => ({
   recordingStatus: vi.fn(),
   // The banner's Dismiss acknowledges a terminal outcome (Story 18.4).
   recordingAcknowledge: vi.fn(),
+  recordingQuietAlarm: vi.fn(),
   // The Audio card's mic Switch fires this lazily on enable (Story 19.3).
   requestMicrophonePermission: vi.fn(() => Promise.resolve("granted")),
   // The Webcam card's Switch fires this lazily on enable (Story 20.1).
@@ -114,11 +115,13 @@ import {
   BANNER_DISMISS_LABEL,
   BANNER_RESTART_LABEL,
 } from "@/components/recording/active-recording-banner";
+import { LID_TITLE, LID_WITHOUT_LABEL, lidSentence } from "@/components/recording/lid-question";
 import {
   ADVANCED_TOGGLE_TESTID,
   FPS_SELECT_TESTID,
 } from "@/components/recording/recording-advanced-controls";
 import {
+  MIC_OFF_TESTID,
   MIC_SWITCH_TESTID,
   SYSTEM_AUDIO_LABEL,
   SYSTEM_AUDIO_SWITCH_TESTID,
@@ -147,7 +150,7 @@ import {
   SEGMENT_SIZE_LABEL,
 } from "@/components/settings/recording-settings-controls";
 import { TRANSCRIBE_A_FILE_LABEL } from "@/components/transcription/transcribe-a-file";
-import { clearRecordingSessionMove } from "@/hooks/use-recording-session";
+import { clearRecordingSessionMove, IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import type {
   NoteSpaceVm,
   NoteVaultVm,
@@ -156,6 +159,7 @@ import type {
   RecordingSummaryVm,
 } from "@/lib/ipc/client";
 import {
+  listRecordingSources,
   notesSpaces,
   notesSpaceTouch,
   openCameraSettings,
@@ -175,6 +179,7 @@ import {
   requestScreenRecordingPermission,
   revealPath,
 } from "@/lib/ipc/client";
+import type { RecordingDeviceVm } from "@/lib/ipc/gen/RecordingDeviceVm";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { notesFiltersStore, resetNotesFiltersStoreForTest } from "@/lib/stores/notes-filters";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
@@ -185,8 +190,16 @@ import {
   resetCaptureSourcesForTest,
 } from "@/lib/stores/recording-capture-sources";
 import { recordingMetaStore } from "@/lib/stores/recording-meta";
-import { resetRecordingMicForTest, setMicEnabled } from "@/lib/stores/recording-mic";
-import { resetRecordingSourceForTest, selectRecordingTarget } from "@/lib/stores/recording-source";
+import {
+  resetRecordingMicForTest,
+  setMicDeviceId,
+  setMicEnabled,
+} from "@/lib/stores/recording-mic";
+import {
+  recordingSources,
+  resetRecordingSourceForTest,
+  selectRecordingTarget,
+} from "@/lib/stores/recording-source";
 import { resetRecordingWebcamForTest, setWebcamEnabled } from "@/lib/stores/recording-webcam";
 
 /** The empty "Next session" form, for resetting the module-level store. */
@@ -466,6 +479,64 @@ describe("RecordingPane", () => {
     expect(
       screen.queryByRole("button", { name: REQUEST_PERMISSION_LABEL }),
     ).not.toBeInTheDocument();
+  });
+
+  // --- The closed lid -------------------------------------------------------
+
+  /** The view, granted, with these microphones; the answer presses Start. */
+  async function withMicrophones(microphones: RecordingDeviceVm[]) {
+    mockFetch.mockResolvedValue(GRANTED);
+    mockStart.mockResolvedValue({ ...IDLE_RECORDING_STATUS, sessionId: "one", linked: false });
+    const list = vi.mocked(listRecordingSources);
+    const before = list.getMockImplementation();
+    onTestFinished(() => {
+      if (before !== undefined) list.mockImplementation(before);
+    });
+    list.mockResolvedValue({
+      displays: [
+        { id: 1, width: 3456, height: 2234, isMain: true, pixelWidth: 3456, pixelHeight: 2234 },
+      ],
+      applications: [],
+      microphones,
+      cameras: [],
+    });
+    render(<RecordingPane />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: START_RECORDING_LABEL })).toBeEnabled(),
+    );
+    await waitFor(() => expect(recordingSources()?.microphones).toEqual(microphones));
+    return () => fireEvent.click(screen.getByRole("button", { name: START_RECORDING_LABEL }));
+  }
+  const OWN = { id: "own", name: "MacBook Air Microphone", isDefault: true, isOff: true };
+
+  it("asks before it records with a microphone the closed lid has switched off", async () => {
+    const press = await withMicrophones([OWN, { id: "usb", name: "Desk" }]);
+    expect(screen.getByTestId(MIC_OFF_TESTID)).toHaveTextContent(lidSentence(OWN.name));
+
+    press();
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(LID_TITLE);
+    expect(mockStart).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Not yet" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(mockStart).not.toHaveBeenCalled();
+
+    // It is a question and no refusal: a person may want it without their voice.
+    press();
+    fireEvent.click(await screen.findByRole("button", { name: LID_WITHOUT_LABEL }));
+    await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
+    const [, , microphone, device] = mockStart.mock.calls[0];
+    expect([microphone, device]).toEqual([false, null]);
+  });
+
+  it("asks nothing where the microphone hears, or another one is picked", async () => {
+    const press = await withMicrophones([OWN, { id: "usb", name: "Desk" }]);
+    act(() => setMicDeviceId("usb"));
+    expect(screen.queryByTestId(MIC_OFF_TESTID)).toBeNull();
+    press();
+    await waitFor(() => expect(mockStart).toHaveBeenCalledTimes(1));
+    const [, , microphone, device] = mockStart.mock.calls[0];
+    expect([microphone, device]).toEqual([true, "usb"]);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
   it("request → granted flips the row and unlocks Start", async () => {

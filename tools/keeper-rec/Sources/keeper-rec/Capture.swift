@@ -231,12 +231,18 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
     /// word (measured on macOS 27: no stream error, no disconnect
     /// notification reaching this process) — the only signal is the silence.
     private var micWatchdogTimer: DispatchSourceTimer?
-    /// Host uptime at which the current unbroken run of all-zero mic buffers
-    /// began, or `nil` while the microphone is delivering sound.
-    private var micSilentSince: Double?
-    /// Whether the current run of digital silence has been reported, so one
-    /// run raises one warning and sound coming back re-arms it.
-    private var micSilenceWarned = false
+    /// Whether the microphone sends sound or only zeros, and what of it was said
+    /// (on `mediaQueue`).
+    private var micSilence = MicSilence()
+    /// Whether the device feeding the mic track is the laptop's own microphone:
+    /// a closed lid switches that one off.
+    private var activeMicIsBuiltIn = false
+    /// Host uptime of the last buffer of the computer's sound that was not all
+    /// zeros, on `mediaQueue`; `nil` while there was none.
+    private var lastComputerSoundUptime: Double?
+    /// The sound of the alarm, played by this process so that it stays out of
+    /// the recording.
+    private let alarmSound = AlarmSound()
 
     // MARK: - Acoustic echo cancellation (Story 22.7)
 
@@ -1304,8 +1310,13 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
     /// Record which device feeds the mic track: its uniqueID for
     /// `MicHealth.decide`, its name for the log and the silence warning.
     private func noteMicDevice(uid: String?) {
+        let device = uid.flatMap { AVCaptureDevice(uniqueID: $0) }
         activeMicDeviceId = uid
-        activeMicDeviceName = uid.flatMap { AVCaptureDevice(uniqueID: $0)?.localizedName }
+        activeMicDeviceName = device?.localizedName
+        activeMicIsBuiltIn = device?.isBuiltIn ?? false
+        micSilence.opened(
+            isBluetooth: device?.isBluetooth ?? false,
+            isOff: device?.isSwitchedOffByTheLid ?? false)
     }
 
     /// The mic as a log line names it: `“MacBook Air Microphone” (BuiltIn…)`.
@@ -1349,44 +1360,75 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
     /// One watchdog check, on `mediaQueue`. Quiet while the mic is already
     /// lost (the fallback's own first sample re-arms it) and before the
     /// session is anchored (a warning is only legal on a live session).
+    ///
+    /// A lost one that nothing took the place of sends no zeros either, and
+    /// the person's voice is as missing: the alarm counts it as silent.
     private func micWatchdogTick() {
-        guard !stopping, !micLost, sessionStarted,
-            MicHealth.isStalled(
-                lastSampleUptime: lastMicSampleUptime, now: ProcessInfo.processInfo.systemUptime)
-        else { return }
+        guard !stopping, sessionStarted else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if micLost {
+            mindMicSilence(isSilent: true, now: now)
+            return
+        }
+        guard MicHealth.isStalled(lastSampleUptime: lastMicSampleUptime, now: now) else { return }
         handleMicLost(removedDeviceId: nil, cause: .stalled)
     }
 
-    /// Follow runs of digital silence on the mic feed (on `mediaQueue`) and
-    /// say so once per run that lasts `MicHealth.silenceSeconds`: a warning
-    /// the person sees while still recording, and a `keeper.log` line. A real
-    /// microphone is never exactly zero, so this is the one symptom a wrong
-    /// default input (a virtual device) or a muted input cannot hide.
+    /// Follow runs of digital silence on the mic feed (on `mediaQueue`) and say
+    /// so while the person can still do something about it: a warning they see,
+    /// a sound they hear, and a `keeper.log` line, again and again until it is
+    /// heard or they say that they know. A real microphone is never exactly
+    /// zero, so this is the one symptom a closed lid, a wrong default input (a
+    /// virtual device) or a muted input cannot hide.
     private func trackMicSilence(_ sampleBuffer: CMSampleBuffer, now: Double) {
         guard let silent = isDigitalSilence(sampleBuffer) else { return }
-        guard silent else {
-            if micSilenceWarned {
-                emitLog(.warn, "microphone \(describeMic()) is sending sound again")
-            }
-            micSilentSince = nil
-            micSilenceWarned = false
-            return
+        mindMicSilence(isSilent: silent, now: now)
+    }
+
+    private func mindMicSilence(isSilent: Bool, now: Double) {
+        let said = micSilence.hear(
+            isSilent: isSilent, now: now, mayWarn: sessionStarted,
+            isCancelled: echoCancellationActive)
+        switch said {
+        case .raised:
+            let began = micSilence.began ?? now
+            let isNothingHeard = MicSilence.isNothingHeard(
+                began: began, lastComputerSound: lastComputerSoundUptime)
+            emitLog(
+                .warn,
+                "microphone \(describeMic()) has delivered only digital silence for "
+                    + "\(Int(now - began)) s\(isNothingHeard ? ", and the computer no sound" : "")")
+            emitEvent([
+                "event": "warning",
+                "code": isNothingHeard ? MicSilence.nothingHeardCode : MicSilence.code,
+                "message": MicSilence.message(
+                    deviceName: activeMicDeviceName, isBuiltIn: activeMicIsBuiltIn,
+                    isLidClosed: Lid.isClosed, isNothingHeard: isNothingHeard),
+            ])
+            alarmSound.play()
+        case .ended(let seconds):
+            alarmSound.stop()
+            emitLog(.warn, "microphone \(describeMic()) is sending sound again")
+            emitEvent([
+                "event": "warningEnded",
+                "code": MicSilence.code,
+                "message": MicSilence.endedMessage(
+                    deviceName: activeMicDeviceName, seconds: seconds),
+                "seconds": seconds,
+            ])
+        case nil:
+            break
         }
-        let since = micSilentSince ?? now
-        micSilentSince = since
-        guard !micSilenceWarned, sessionStarted, now - since >= MicHealth.silenceSeconds else {
-            return
+    }
+
+    /// The person knows that the microphone is silent and records without it
+    /// (the host's `quietMicAlarm`): nothing is said of it until it is heard again.
+    func quietMicAlarm() {
+        guard isActive else { return }
+        mediaQueue.async { [self] in
+            micSilence.quiet()
+            alarmSound.stop()
         }
-        micSilenceWarned = true
-        emitLog(
-            .warn,
-            "microphone \(describeMic()) has delivered only digital silence for "
-                + "\(Int(now - since)) s")
-        emitEvent([
-            "event": "warning",
-            "code": MicHealth.silentCode,
-            "message": MicHealth.silentMessage(deviceName: activeMicDeviceName),
-        ])
     }
 
     /// Whether every byte of the sample's PCM is zero; `nil` when the buffer
@@ -2379,6 +2421,9 @@ final class CaptureEngine: NSObject, SCStreamDelegate, SCStreamOutput,
         of type: SCStreamOutputType
     ) {
         guard sampleBuffer.isValid, !stopping, let current else { return }
+        if type == .audio, isDigitalSilence(sampleBuffer) == false {
+            lastComputerSoundUptime = ProcessInfo.processInfo.systemUptime
+        }
         switch type {
         case .screen:
             // Only complete frames carry image data (idle/suspended frames do not).
