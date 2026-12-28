@@ -83,7 +83,7 @@ export function SavedListRow({
   };
 
   return (
-    <li onFocus={onHere} className={cn("rounded-md", part !== null && "bg-secondary/40")}>
+    <li onFocus={onHere} className={cn("rounded-md", part !== null && "bg-muted/40")}>
       <div className="flex min-w-0 items-center gap-1">
         <button
           type="button"
@@ -124,13 +124,13 @@ export function SavedListRow({
             id={`${id}-more`}
             type="button"
             variant="ghost"
-            size="icon-sm"
+            size="icon"
             data-saved-more={key}
             tabIndex={tabbable || part !== null ? 0 : -1}
             aria-label={`More for ${row.name}${row.at === null ? "" : ` at ${clockTime(row.at)}`}`}
             aria-expanded={part !== null}
             onClick={() => show(part === null ? "more" : null)}
-            className="text-muted-foreground pointer-coarse:size-11"
+            className="text-muted-foreground pointer-coarse:min-h-11"
           >
             <Ellipsis aria-hidden />
           </Button>

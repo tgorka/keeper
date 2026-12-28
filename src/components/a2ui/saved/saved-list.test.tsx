@@ -357,7 +357,7 @@ describe("another name", () => {
     await begin();
     drive.loseNextChange("cut");
     await rename("First sweep", "Second sweep");
-    expect(await said(/it does not know whether it was renamed/)).toBeVisible();
+    expect(await said(/it does not know whether “First sweep” was renamed/)).toBeVisible();
     expect(document.body).not.toHaveTextContent("Nothing was renamed");
   });
 
@@ -366,7 +366,9 @@ describe("another name", () => {
     const id = row("First sweep").dataset.savedRow?.split(":").pop() ?? "";
     drive.change("harbor", id, null);
     await rename("First sweep", "Second sweep");
-    expect(await said(/is not there any more\. Somebody moved or removed it/)).toBeVisible();
+    expect(
+      await said(/“First sweep” is not there any more\. Somebody moved or removed it/),
+    ).toBeVisible();
     await listed(4);
     expect(document.activeElement).toBe(rows()[0]);
   });
@@ -583,7 +585,7 @@ describe("what stays out of sight", () => {
     const field = within(item("First sweep")).getByLabelText("New name");
     fireEvent.change(field, { target: { value: "Heron morning" } });
     await act(async () => fireEvent.submit(field.closest("form") as HTMLElement));
-    await said(/does not know whether it was renamed/);
+    await said(/does not know whether “First sweep” was renamed/);
     await more("At sunrise");
     await press("Delete", item("At sunrise"));
     await said(/Nothing was deleted/);

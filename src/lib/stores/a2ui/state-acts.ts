@@ -365,10 +365,9 @@ export type Act = "rename" | "remove" | "back";
 const DID: Record<Act, string> = { rename: "renamed", remove: "deleted", back: "brought back" };
 
 /** Why, where it takes a sentence of its own. That nothing was done is certain with each of them. */
-const WHY: Record<Exclude<WhyNot, "taken" | "bad_name" | "gone">, string> = {
+const WHY: Record<Exclude<WhyNot, "taken" | "bad_name" | "gone" | "changed">, string> = {
   offline: "The drive cannot be reached right now.",
   unread: "keeper could not read this drive.",
-  changed: "Somebody changed this state meanwhile.",
   behind: "The drive has something newer than this device.",
   forbidden: "The drive does not let you do this.",
   not_held: "The drive is not on this device any more.",
@@ -376,21 +375,27 @@ const WHY: Record<Exclude<WhyNot, "taken" | "bad_name" | "gone">, string> = {
   refused: "The drive refused it.",
 };
 
-/** Why `act` was not done, or that nobody knows. */
-export function outcomeSentence(act: Act, outcome: Exclude<Outcome, { kind: "done" }>): string {
+/** Why `act` was not done, or that nobody knows. `state`: what it is called where its row does not say it. */
+export function outcomeSentence(
+  act: Act,
+  outcome: Exclude<Outcome, { kind: "done" }>,
+  state = "this state",
+): string {
   const did = DID[act];
   if (outcome.kind === "unknown") {
-    return `keeper got no clear answer, so it does not know whether it was ${did}.`;
+    return `keeper got no clear answer, so it does not know whether ${state} was ${did}.`;
   }
   switch (outcome.why) {
     case "taken":
       return act === "back"
-        ? "Another file has its name now, so it cannot come back."
+        ? `Another file has the name of ${state} now, so it cannot come back.`
         : "This name is taken. Give it another one.";
     case "bad_name":
       return "The drive does not take this name. Give it another one.";
     case "gone":
-      return "This state is not there any more. Somebody moved or removed it.";
+      return `${state === "this state" ? "This state" : state} is not there any more. Somebody moved or removed it.`;
+    case "changed":
+      return `Somebody changed ${state} meanwhile. Nothing was ${did}.`;
     default:
       return `${WHY[outcome.why]} Nothing was ${did}.${outcome.why === "behind" ? " Try again in a moment." : ""}`;
   }

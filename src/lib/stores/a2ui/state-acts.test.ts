@@ -162,7 +162,9 @@ describe("a new name", () => {
     const outcome = await renameState(drive, sweep, "Second sweep");
     expect(outcome).toEqual({ kind: "unknown" });
     if (outcome.kind === "done") throw new Error("done");
-    expect(outcomeSentence("rename", outcome)).toMatch(/does not know whether it was renamed/);
+    expect(outcomeSentence("rename", outcome)).toMatch(
+      /does not know whether this state was renamed/,
+    );
     memory.setOffline(false);
     expect((await renameState(drive, sweep, "Second sweep")).kind).toBe("done");
     const moves = memory.calls.filter(({ operation }) => operation === "files.move");
@@ -220,7 +222,7 @@ describe("a new name", () => {
       "INTERNAL",
       "storage",
       "",
-      "keeper got no clear answer, so it does not know whether it was renamed.",
+      "keeper got no clear answer, so it does not know whether this state was renamed.",
     ],
   ])("refused with %s %s %s says %s", async (code, reason, message, sentence) => {
     const rename = async () => {
@@ -230,6 +232,14 @@ describe("a new name", () => {
     if (outcome.kind === "done") throw new Error("done");
     expect(outcomeSentence("rename", outcome)).toBe(sentence);
     expect(paths()).toContain(at("0712-First-sweep"));
+  });
+
+  it("names the state where its row does not say which it is", () => {
+    const of = (why: "gone" | "changed") =>
+      outcomeSentence("remove", { kind: "not", why }, "“Tides”");
+    expect(of("gone")).toBe("“Tides” is not there any more. Somebody moved or removed it.");
+    expect(of("changed")).toBe("Somebody changed “Tides” meanwhile. Nothing was deleted.");
+    expect(outcomeSentence("remove", { kind: "not", why: "gone" })).toMatch(/^This state is not/);
   });
 
   it("does not blame the connection where this device's own copy cannot be read", async () => {
@@ -299,7 +309,7 @@ describe("a removal", () => {
     const outcome = await bringBack(drive, sweep, event);
     expect(outcome).toEqual({ kind: "not", why: "taken" });
     if (outcome.kind === "done") throw new Error("done");
-    expect(outcomeSentence("back", outcome)).toMatch(/Another file has its name now/);
+    expect(outcomeSentence("back", outcome)).toMatch(/Another file has the name of this state now/);
     expect(memory.files("harbor")[at("0712-first-sweep")]).toBe("theirs");
   });
 });

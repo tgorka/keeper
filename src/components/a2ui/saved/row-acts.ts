@@ -76,11 +76,10 @@ export function useRowActs({
     row: FileState,
     outcome: Exclude<Outcome, { kind: "done" }>,
   ): Promise<string | null> => {
-    const sentence = outcomeSentence(act, outcome);
     const stands = outcome.kind === "not" && !["gone", "changed", "behind"].includes(outcome.why);
-    if (stands) return sentence;
+    if (stands) return outcomeSentence(act, outcome);
     await reload();
-    say({ text: sentence });
+    say({ text: outcomeSentence(act, outcome, quoted(row.name)) });
     goTo(rowKey(row));
     return null;
   };
@@ -97,7 +96,7 @@ export function useRowActs({
       outcome.kind === "unknown" || outcome.why === "offline"
         ? { undo: () => back(row, event), undoLabel: "Undo" }
         : {};
-    say({ text: outcomeSentence("back", outcome), ...again });
+    say({ text: outcomeSentence("back", outcome, quoted(row.name)), ...again });
   };
 
   return {
