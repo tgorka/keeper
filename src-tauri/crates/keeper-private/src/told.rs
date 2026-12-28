@@ -255,16 +255,25 @@ impl Sight<'_> {
     }
 
     /// Whether the object is of a version nobody has judged, of a file that can
-    /// hold a tag.
+    /// hold a tag. A change that says what the file was called before or after
+    /// it is judged by that name as well as by today's.
     fn unread_version(&self, fields: &Map<String, Value>, inherited_holds_none: bool) -> bool {
         let of = |key: &str| fields.get(key).and_then(Value::as_str);
         let name = of("name").or_else(|| self.entry_name(fields));
         let size = fields.get("size").and_then(Value::as_u64);
         let holds_none = inherited_holds_none || self.entry_holds_none(fields);
-        ["content_id", "before_content_id", "after_content_id"]
-            .into_iter()
-            .filter_map(of)
-            .any(|content| self.content_blocked(content, name, size, holds_none))
+        let named = |side: &str| fields.get(side)?.get("name")?.as_str();
+        [
+            ("content_id", None),
+            ("before_content_id", named("before_value")),
+            ("after_content_id", named("after_value")),
+        ]
+        .into_iter()
+        .filter_map(|(key, called)| Some((of(key)?, called)))
+        .any(|(content, called)| {
+            let blocked = |name| self.content_blocked(content, name, size, holds_none);
+            blocked(name) || (called.is_some() && blocked(called))
+        })
     }
 
     /// On a `replace` file-history op whose new `after_content_id` is open,

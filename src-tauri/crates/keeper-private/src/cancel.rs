@@ -64,6 +64,11 @@ pub(crate) fn is_over() -> bool {
     })
 }
 
+/// When the first of the active deadlines on this thread is over, where there is any.
+pub(crate) fn ends() -> Option<Instant> {
+    ACTIVE.with(|stack| stack.borrow().iter().map(|deadline| deadline.at).min())
+}
+
 /// Whether anything on this thread runs under a deadline, over or not: who
 /// waits for somebody else under one looks at it again and again.
 #[must_use]

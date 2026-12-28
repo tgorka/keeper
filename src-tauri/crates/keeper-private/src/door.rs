@@ -91,29 +91,45 @@ const FETCH_LOOKS: Duration = Duration::from_secs(2);
 /// How long the earlier texts of a file are read for one preview, where the caller set no end.
 const HISTORY_LOOKS: Duration = Duration::from_secs(20);
 /// What the server answers of files one by one, so that one that is left out for being unread is missed.
+/// The text a proposal would write is not among what is read: nothing here has a way to it.
 const NAME_FILES: [&str; 4] = [
     "files.history",
     "files.unreviewed",
     "files.proposals",
     "files.proposal",
 ];
-/// How long texts are read for one such answer: well within what a caller on the socket waits.
+/// How long texts are read for one such answer, and half of what its caller still waits at most where
+/// that is known. No text is asked for after it, but one that is on its way is waited for. An answer of
+/// several pages is asked for page by page, each with this much: a caller on the socket, which gives up
+/// after 30 s, may have to ask twice for a long one on a device that has read little.
 const PAGE_LOOKS: Duration = Duration::from_secs(10);
+/// A server that is there says sooner than this that it has a text no longer. What takes longer and
+/// brings nothing is lost.
+const SAYS_NO: Duration = Duration::from_secs(1);
 /// How long no answer waits for texts again after one lost [`FETCH_LOOKS`] on such as did not come.
 const LOST_RESTS: Duration = Duration::from_secs(10);
+/// How many texts that did not come are remembered, to be asked for after all others.
+const GONE_MOST: usize = 4096;
 
 /// What the texts of one answer may still cost.
 struct Budget {
     until: Instant,
-    /// How long was waited for texts that did not come.
+    /// How long was waited for a server that did not answer.
     lost: Duration,
+    /// The files' texts that did not come for this answer: none is asked for twice. By the file too, for
+    /// the server may lend a text for one and not for another that has the same.
+    missed: HashSet<(String, String)>,
 }
 
 impl Budget {
-    fn begin() -> Self {
+    /// One for a caller that waits until `ends`, where that is known.
+    fn begin(ends: Option<Instant>) -> Self {
+        let now = Instant::now();
+        let half = ends.map(|at| at.saturating_duration_since(now) / 2);
         Self {
-            until: Instant::now() + PAGE_LOOKS,
+            until: now + half.map_or(PAGE_LOOKS, |half| half.min(PAGE_LOOKS)),
             lost: Duration::ZERO,
+            missed: HashSet::new(),
         }
     }
 }
@@ -269,6 +285,8 @@ struct Inner {
     rests: Mutex<Option<Instant>>,
     /// When an answer's texts were given up, for too long was waited for some that did not come.
     lost: Mutex<Option<Instant>>,
+    /// The texts that did not come when they were asked for last.
+    gone: Mutex<HashSet<String>>,
     /// When whoever opened this door stops waiting ([`Door::ends_at`]).
     ends: OnceLock<Instant>,
     /// Notes a person let into one conversation. Nothing fills it
@@ -305,6 +323,7 @@ impl Door {
                 away: Mutex::default(),
                 rests: Mutex::default(),
                 lost: Mutex::default(),
+                gone: Mutex::default(),
                 ends: OnceLock::new(),
                 agreed: Vec::new(),
             }),
@@ -1302,9 +1321,21 @@ impl Inner {
         texts.iter().all(|unread| self.judged.has(&unread.content))
     }
 
+    /// When whoever asks now stops waiting, where that is known.
+    fn ends(&self) -> Option<Instant> {
+        let ends = self.ends.get().copied();
+        ends.into_iter().chain(cancel::ends()).min()
+    }
+
+    /// Whether the server let an answer wait in vain a moment ago.
+    fn is_away(&self) -> bool {
+        lock(&self.lost).is_some_and(|at| at.elapsed() < LOST_RESTS)
+    }
+
     /// Judge those of `texts` nobody has judged, each brought from the server where it is not here, as
-    /// long as `budget` lasts. One that does not come keeps no other back; only the time that is lost on
-    /// such does, for then the server is away. Whether any was waited for.
+    /// long as `budget` lasts. One the server has no longer keeps no other back, and is asked for after
+    /// them the next time; only the time that is lost on a server that does not answer does. Whether any
+    /// was waited for.
     fn bring_page(
         &self,
         server: &str,
@@ -1313,13 +1344,19 @@ impl Inner {
         budget: &mut Budget,
     ) -> bool {
         let mut is_late = false;
-        for unread in texts {
+        let (last, first): (Vec<&Unread>, Vec<&Unread>) = {
+            let gone = lock(&self.gone);
+            let is_gone = |unread: &&Unread| gone.contains(&unread.content);
+            texts.iter().partition(is_gone)
+        };
+        for unread in first.into_iter().chain(last) {
             let bound = MOST.min(unread.max_bytes);
             // One that is too long, or nobody knows how long, is not read.
             let Some(size) = unread.size.filter(|size| *size <= bound) else {
                 continue;
             };
-            if self.judged.has(&unread.content) {
+            let asked_for = (unread.entry.clone(), unread.content.clone());
+            if self.judged.has(&unread.content) || budget.missed.contains(&asked_for) {
                 continue;
             }
             if self.is_over() || Instant::now() >= budget.until {
@@ -1335,12 +1372,22 @@ impl Inner {
                 .texts
                 .here(at, &unread.content, bound)
                 .filter(|bytes| crate::judged::content_id(bytes) == unread.content);
-            let is_away = lock(&self.lost).is_some_and(|at| at.elapsed() < LOST_RESTS);
-            if bytes.is_none() && !is_away {
+            if bytes.is_none() && !self.is_away() {
                 let asked = Instant::now();
                 bytes = self.texts.fetch(at, &unread.content, size, bound);
-                if bytes.is_none() {
-                    budget.lost += asked.elapsed();
+                let took = asked.elapsed();
+                let mut gone = lock(&self.gone);
+                if bytes.is_some() {
+                    gone.remove(&unread.content);
+                } else {
+                    if gone.len() >= GONE_MOST {
+                        gone.clear();
+                    }
+                    gone.insert(unread.content.clone());
+                    budget.missed.insert(asked_for);
+                    if took >= SAYS_NO {
+                        budget.lost += took;
+                    }
                     if budget.lost > FETCH_LOOKS {
                         *lock(&self.lost) = Some(Instant::now());
                     }
@@ -1395,7 +1442,7 @@ impl Inner {
                 .here(at, &unread.content, bound)
                 .filter(|bytes| crate::judged::content_id(bytes) == unread.content);
             if bytes.is_none() {
-                if lock(&self.rests).is_some_and(|at| at.elapsed() < RESTS) {
+                if self.is_away() || lock(&self.rests).is_some_and(|at| at.elapsed() < RESTS) {
                     break;
                 }
                 let size = unread.size.unwrap_or(bound);
@@ -1649,7 +1696,11 @@ fn texts_in(value: &Value, hidden: &Hidden, found: &mut Vec<Unread>) {
                 let (Some((entry, meta)), Some(content)) = (meta, of(key)) else {
                     continue;
                 };
+                // A move says no size: it is today's where the text is.
                 let side = fields.get(side);
+                let known = meta
+                    .size
+                    .filter(|_| meta.content.as_deref() == Some(content));
                 let name = side.and_then(|side| side.get("name")?.as_str());
                 let name = name.unwrap_or(&meta.name);
                 if meta.file && crate::hidden::can_hold_a_tag(name) {
@@ -1658,7 +1709,7 @@ fn texts_in(value: &Value, hidden: &Hidden, found: &mut Vec<Unread>) {
                         drive: None,
                         parent: None,
                         content: content.to_owned(),
-                        size: side.and_then(|side| side.get("size")?.as_u64()),
+                        size: side.and_then(|side| side.get("size")?.as_u64()).or(known),
                         max_bytes: crate::hidden::max_bytes_for(name),
                     });
                 }
@@ -2282,8 +2333,6 @@ impl Lesser {
         }
         if !to_warm.is_empty() {
             cancel::check()?;
-            let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
-            to_warm.retain(|(unread, _)| !labelled.contains(&unread.entry));
             let local_batch: Vec<Unread> = to_warm.iter().map(|(u, _)| u.clone()).collect();
             let looked = self
                 .door
@@ -2291,14 +2340,15 @@ impl Lesser {
             if looked.cancelled {
                 return Err(cancel::too_long());
             }
-            // First every text the page itself names, for its event is left out without it.
+            // None of a file with another domain's label is asked for. First every text the page itself
+            // names, for its event is left out without it.
+            let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
             let (asked, still_unread): (Vec<Unread>, Vec<Unread>) = to_warm
                 .into_iter()
                 .filter(|(u, roles)| {
-                    self.door
-                        .judged
-                        .open_for_roles(*roles, &u.content, u.size)
-                        .is_none()
+                    let judged = &self.door.judged;
+                    !labelled.contains(&u.entry)
+                        && judged.open_for_roles(*roles, &u.content, u.size).is_none()
                 })
                 .map(|(u, _)| u)
                 .partition(|u| named.contains(&u.content));
@@ -2306,20 +2356,22 @@ impl Lesser {
                 .bring_page(&self.server, &self.domain, &asked, budget);
             if !still_unread.is_empty() {
                 cancel::check()?;
-                self.door.bring(
+                self.door.bring_for(
                     &self.server,
                     &self.domain,
                     &still_unread,
                     FETCH_MOST,
                     FETCHES,
+                    budget.until.saturating_duration_since(Instant::now()),
                 );
             }
             cancel::check()?;
-            // The rows may have moved in that time, whether a text came or not.
+            // The rows may have moved in that time, whether a text came or not. What was left out before
+            // stays out: nobody looked at what it was called earlier.
             hidden = self
                 .door
                 .current(&self.server, &self.domain, self.inner.as_ref())?;
-            also = hidden_among(self.inner.as_ref(), &hidden, named)?;
+            also.extend(hidden_among(self.inner.as_ref(), &hidden, named)?);
         }
 
         Ok(rows
@@ -2817,8 +2869,10 @@ impl Replica for Lesser {
         for value in rows.iter().flat_map(Map::values) {
             all_ids(value, &mut ids);
         }
-        let mut budget = Budget::begin();
+        let mut budget = Budget::begin(self.door.ends());
         let mut hidden = hidden;
+        // What is private now stays out of this answer, also where its row goes while texts are read.
+        let private: Vec<String> = ids.intersection(&hidden.private).cloned().collect();
         if NAME_FILES.contains(&operation_id) {
             hidden = self.read_named(hidden, &ids, &mut budget)?;
         }
@@ -2829,7 +2883,8 @@ impl Replica for Lesser {
             }
             hidden = self.read_texts(hidden, older, &mut budget)?;
         }
-        let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
+        let mut also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
+        also.extend(private);
         cancel::check()?;
         if operation_id == "context.evidence_snapshot" {
             return Ok(rows

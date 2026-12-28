@@ -2,8 +2,9 @@
 //! replica, nothing of a note that is left out is in the answer.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use keeper_ports::{Replica as _, Source};
 use keeper_testkit::tables::Tables;
@@ -2135,85 +2136,435 @@ fn a_page_of_events_has_every_open_file_at_the_first_call() {
 /// them come first.
 #[test]
 fn a_text_that_is_gone_keeps_no_other_file_out_of_the_page() {
-    let world = World::new();
-    let page = many_changed(&world, 12, &[]);
-    for n in 0..4 {
-        for text in [format!("Old {n}\n"), format!("New {n}\n")] {
-            let mut there = world.shelf.there.lock().expect("there");
-            there.remove(&content_id(text.as_bytes()));
+    // Each is asked for once in an answer, whatever the page needs it for. The older texts of a file
+    // whose own is gone are of use to what nobody has reviewed alone.
+    for (operation, at_first, again) in [("files.history", 20, 4), ("files.unreviewed", 24, 8)] {
+        let world = World::new();
+        let page = many_changed(&world, 12, &[]);
+        for n in 0..4 {
+            for text in [format!("Old {n}\n"), format!("New {n}\n")] {
+                let mut there = world.shelf.there.lock().expect("there");
+                there.remove(&content_id(text.as_bytes()));
+            }
         }
-    }
-    let left: Vec<usize> = (9..=24).collect();
-    for asked in ["the first time", "and again"] {
-        let told = told_of(&world.door, &world, "files.history", &page);
-        assert_eq!(told, left, "{asked}");
+        let left: Vec<usize> = (9..=24).collect();
+        for asked in [at_first, at_first + again] {
+            let told = told_of(&world.door, &world, operation, &page);
+            assert_eq!(told, left, "{operation}");
+            let fetched = world.shelf.fetched.load(Ordering::SeqCst);
+            assert_eq!(fetched, asked, "{operation}");
+        }
     }
 }
 
-/// A file whose rows say another domain's words are in it is not brought here, by none of its texts.
+/// A shelf whose every fetch is told to somebody before.
+struct Watched<F>(Arc<Shelf>, F);
+
+impl<F: Fn(&str) + Send + Sync> Texts for Watched<F> {
+    fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+        self.0.here(at, content, most)
+    }
+    fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {
+        (self.1)(content);
+        self.0.fetch(at, content, size, most)
+    }
+}
+
+/// Texts are asked for in half the time their caller waits, so that an answer comes. The next one goes on
+/// with those nobody has asked for yet.
 #[test]
-fn no_text_of_a_labelled_file_is_asked_for() {
+fn a_caller_that_waits_less_has_a_shorter_answer_and_the_next_goes_on() {
+    let world = World::new();
+    let page = many_changed(&world, 12, &[]);
+    world.shelf.there.lock().expect("there").clear();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let slow = move |content: &str| {
+        seen.lock().expect("asked").push(content.to_owned());
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), slow)));
+    let ask = || {
+        let until = Instant::now() + Duration::from_secs(3);
+        let off = Arc::new(AtomicBool::new(false));
+        crate::with_deadline(until, off, || {
+            told_of(&door, &world, "files.history", &page)
+        });
+        std::mem::take(&mut *asked.lock().expect("asked"))
+    };
+    let first = ask();
+    assert!((1..12).contains(&first.len()), "{}", first.len());
+    let next = ask();
+    assert!(!first.contains(&next[0]), "a text that is gone comes last");
+}
+
+/// A server that lets one text wait in vain is not asked for the others, by this answer or the next.
+#[test]
+fn a_server_that_does_not_answer_is_not_waited_for_text_by_text() {
     let world = World::new();
     let page = many_changed(&world, 3, &[]);
-    world.tables.put(
-        "files_entry_sources",
-        json!({"id": id("f1"), "domain": DOMAIN, "revision": "1", "sources": "[\"other\"]"}),
-    );
-    let told = told_of(&world.door, &world, "files.history", &page);
-    assert_eq!(told, [1, 2, 5, 6]);
-    assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 4);
+    world.shelf.there.lock().expect("there").clear();
+    // What is here is told all the same, but for the text that does not come.
+    let mut here = world.shelf.here.lock().expect("here");
+    here.insert(content_id(b"New 0\n"), b"New 0\n".to_vec());
+    drop(here);
+    let stuck = |_: &str| std::thread::sleep(Duration::from_millis(2100));
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), stuck)));
+    for _ in 0..2 {
+        assert_eq!(told_of(&door, &world, "files.history", &page), [2]);
+        assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 1);
+    }
+    // Nor by what reads the whole drive.
+    let left = door.read_all(SERVER, &world.source, Duration::from_secs(1));
+    assert_eq!(left.expect("the rows"), 2);
+    assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 1);
+}
+
+/// One that says soon that it has a text no longer is there: that it says so often keeps no file out.
+#[test]
+fn many_texts_that_are_gone_are_not_a_server_that_is_away() {
+    let world = World::new();
+    let page = many_changed(&world, 21, &[]);
+    for n in 0..21 {
+        let (old, new) = (format!("Old {n}\n"), format!("New {n}\n"));
+        let mut here = world.shelf.here.lock().expect("here");
+        here.insert(content_id(new.as_bytes()), new.into_bytes());
+        drop(here);
+        if n < 20 {
+            let mut there = world.shelf.there.lock().expect("there");
+            there.remove(&content_id(old.as_bytes()));
+        }
+    }
+    let no = |_: &str| std::thread::sleep(Duration::from_millis(110));
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), no)));
+    let told = told_of(&door, &world, "files.unreviewed", &page);
+    assert!(told.ends_with(&[41, 42]), "{told:?}");
+}
+
+/// A file whose rows say another domain's words are in it is not brought here, by none of its texts. What
+/// is here of it is read.
+#[test]
+fn no_text_of_a_labelled_file_is_asked_for() {
+    for (here, told, fetched) in [
+        (vec![], vec![1, 2, 5, 6], 4),
+        (vec!["New 1\n"], vec![1, 2, 4, 5, 6], 4),
+        (vec!["New 1\n", "Old 1\n"], vec![1, 2, 3, 4, 5, 6], 4),
+    ] {
+        let world = World::new();
+        let page = many_changed(&world, 3, &[]);
+        for text in &here {
+            let mut held = world.shelf.here.lock().expect("here");
+            held.insert(content_id(text.as_bytes()), text.as_bytes().to_vec());
+        }
+        world.tables.put(
+            "files_entry_sources",
+            json!({"id": id("f1"), "domain": DOMAIN, "revision": "1", "sources": "[\"other\"]"}),
+        );
+        let answer = told_of(&world.door, &world, "files.history", &page);
+        assert_eq!(answer, told, "{here:?}");
+        assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), fetched);
+    }
 }
 
 /// While one text is waited for, a round may bring the mark of another file: that one is told no more,
-/// although nothing was read that says so, and the text did not come.
+/// although nothing was read that says so, and the text did not come. So it is whether the page waits for
+/// the text a file has or for one it had.
 #[test]
 fn a_mark_that_comes_while_a_text_is_waited_for_counts() {
-    struct Marks(Arc<Tables>, Arc<Shelf>, AtomicUsize);
-    impl Texts for Marks {
-        fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
-            self.1.here(at, content, most)
-        }
-        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
-            if self.2.fetch_add(1, Ordering::SeqCst) == 0 {
-                for (table, row) in shut("f0") {
-                    self.0.put(&table, row);
-                }
+    for operation in ["files.history", "files.unreviewed"] {
+        for is_older in [false, true] {
+            let world = World::new();
+            let page = many_changed(&world, 2, &[]);
+            world.shelf.there.lock().expect("there").clear();
+            let mut held = vec!["Old 0\n", "New 0\n"];
+            held.extend(is_older.then_some("New 1\n"));
+            for text in held {
+                let mut here = world.shelf.here.lock().expect("here");
+                here.insert(content_id(text.as_bytes()), text.as_bytes().to_vec());
             }
+            let is_armed = Arc::new(AtomicBool::new(false));
+            let (tables, armed) = (world.tables.clone(), is_armed.clone());
+            let mark = move |_: &str| {
+                if armed.swap(false, Ordering::SeqCst) {
+                    for (table, row) in shut("f0") {
+                        tables.put(&table, row);
+                    }
+                }
+            };
+            let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), mark)));
+            // Both texts of the first file are judged here, so that nothing is after this.
+            let told = told_of(&door, &world, operation, &page);
+            assert!(told.starts_with(&[1, 2]), "{operation}: {told:?}");
+            is_armed.store(true, Ordering::SeqCst);
+            let told = told_of(&door, &world, operation, &page);
+            assert!(!is_armed.load(Ordering::SeqCst), "nothing was waited for");
+            assert!(told.iter().all(|seq| *seq > 2), "{operation}: {told:?}");
+        }
+    }
+}
+
+/// A file that is left out when the page is looked at stays out of this answer, although its mark goes away
+/// while a text is waited for: what it was called before was not looked at, and its text not read.
+#[test]
+fn a_mark_that_goes_while_a_text_is_waited_for_opens_no_earlier_name() {
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        let mut page = many_changed(&world, 1, &[]);
+        world.named("d", "d.bin", "docs", "Dear diary #private\n", false);
+        world.shelf.there.lock().expect("there").clear();
+        let mut here = world.shelf.here.lock().expect("here");
+        here.insert(content_id(b"New 0\n"), b"New 0\n".to_vec());
+        drop(here);
+        for (table, row) in shut("d") {
+            world.tables.put(&table, row);
+        }
+        let (eid, docs) = (id("d"), id("docs"));
+        let text = b"Dear diary #private\n";
+        let cid = content_id(text);
+        let made = op_create_file(&eid, &docs, "diary.md", &cid, text.len());
+        let moved = op_move_file(&eid, &docs, 1, 2, "diary.md", "d.bin", &cid);
+        let events = page["events"].as_array_mut().expect("events");
+        events.push(history_ev(3, &id("ev3"), json!([made])));
+        events.push(history_ev(4, &id("ev4"), json!([moved])));
+        page["scanned_through"] = json!("4");
+        let tables = world.tables.clone();
+        let unmark = move |_: &str| tables.run("DELETE FROM kg_node_tags");
+        let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), unmark)));
+        for asked in ["while its mark goes", "and after"] {
+            *world.tables.remote.lock().expect("remote") = vec![page.clone()];
+            let params = json!({"version": 1, "after": "0", "limit": 100, "filter": {}});
+            let lesser = door.source(SERVER, &world.source);
+            let rows = lesser.replica.remote_query(operation, params);
+            let told = json!(rows.expect("an answer")).to_string();
+            assert!(world.shelf.fetched.load(Ordering::SeqCst) > 0);
+            assert!(!told.contains("diary"), "{operation}, {asked}: {told}");
+        }
+    }
+}
+
+/// The page of these changes, each an event of its own.
+fn page_of(ops: Vec<Value>) -> Row {
+    let numbered = ops.into_iter().zip(1_u128..);
+    let events: Vec<Value> = numbered
+        .map(|(op, seq)| history_ev(seq, &id(&format!("ev{seq}")), json!([op])))
+        .collect();
+    let through = events.len().to_string();
+    let page = json!({"events": events, "scanned_through": through});
+    page.as_object().cloned().expect("page")
+}
+
+/// A private file's row may go while a text is waited for. Then nothing here says any more that it is
+/// private, and the answer that was begun with it leaves it out all the same.
+#[test]
+fn a_private_file_whose_row_goes_meanwhile_stays_out() {
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        let mut page = many_changed(&world, 1, &[]);
+        world.shelf.there.lock().expect("there").clear();
+        world.named("s", "papers.pdf", "docs", "%PDF", false);
+        for (table, row) in shut("s") {
+            world.tables.put(&table, row);
+        }
+        let made = op_create_file(
+            &id("s"),
+            &id("docs"),
+            "divorce.pdf",
+            &content_id(b"%PDF"),
+            4,
+        );
+        let events = page["events"].as_array_mut().expect("events");
+        events.push(history_ev(3, &id("ev3"), json!([made])));
+        page["scanned_through"] = json!("3");
+        let (tables, eid) = (world.tables.clone(), id("s"));
+        let go = move |_: &str| {
+            tables.run(&format!("DELETE FROM files_entries WHERE id = '{eid}'"));
+        };
+        let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), go)));
+        let told = told_of(&door, &world, operation, &page);
+        assert!(world.shelf.fetched.load(Ordering::SeqCst) > 0);
+        assert!(!told.contains(&3), "{operation}: {told:?}");
+    }
+}
+
+/// A change of a file is told only where its text is open by every name it is known by: today's, and those
+/// the change says. One whose row has not come here is not told by what the change calls it.
+#[test]
+fn a_change_is_judged_by_todays_name_and_by_its_own() {
+    let old = "Dear diary #private\n";
+    let (cid, docs) = (content_id(old.as_bytes()), id("docs"));
+    let made = |name: &str| op_create_file(&id("d"), &docs, name, &cid, old.len());
+    let told = |world: &World, ops| told_of(&world.door, world, "files.unreviewed", &page_of(ops));
+    for is_there in [false, true] {
+        let world = World::new();
+        world.folder("docs", "root", "Docs");
+        world.named("d", "d.md", "docs", "Now open\n", true);
+        if is_there {
+            let mut there = world.shelf.there.lock().expect("there");
+            there.insert(cid.clone(), old.as_bytes().to_vec());
+        }
+        assert!(told(&world, vec![made("affair")]).is_empty(), "{is_there}");
+    }
+    let world = World::new();
+    let moved = op_move_file(&id("d"), &docs, 1, 2, "divorce.pdf", "papers.pdf", &cid);
+    assert!(told(&world, vec![made("divorce.pdf"), moved]).is_empty());
+}
+
+/// What is open is told: a recording and its new name, a note's new name also where that holds no tag, a
+/// folder's, and a change of a private text into an open one, without the text it had.
+#[test]
+fn what_is_open_is_told_with_its_names() {
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        world.folder("docs", "root", "Docs");
+        world.named("m", "mic.wav", "docs", "RIFF", false);
+        world.named("y", "plan.yaml", "docs", "a: 1\n", false);
+        world.named("r", "r.md", "docs", "After\n", true);
+        let before = "Before #private\n";
+        let mut here = world.shelf.here.lock().expect("here");
+        here.insert(content_id(before.as_bytes()), before.as_bytes().to_vec());
+        drop(here);
+        let of = |text: &str| content_id(text.as_bytes());
+        let (wav, plan, docs) = (of("RIFF"), of("a: 1\n"), id("docs"));
+        let mut folder = op_move_file(&docs, &id("root"), 1, 2, "Old docs", "Docs", "x");
+        folder["before_content_id"] = Value::Null;
+        folder["after_content_id"] = Value::Null;
+        let page = page_of(vec![
+            op_create_file(&id("m"), &docs, "take.wav", &wav, 4),
+            op_move_file(&id("m"), &docs, 1, 2, "take.wav", "mic.wav", &wav),
+            op_move_file(&id("y"), &docs, 1, 2, "plan.txt", "plan.yaml", &plan),
+            op_create_file(&id("r"), &docs, "r.md", &of(before), before.len()),
+            op_replace_file(&id("r"), 1, 2, &of(before), before.len(), &of("After\n"), 6),
+            folder,
+        ]);
+        let mut open = vec![1, 2, 3, 5, 6];
+        if operation == "files.history" {
+            // How these two began is on no page here, so nobody can say what they were called.
+            open.retain(|seq| ![3, 6].contains(seq));
+        }
+        let told = told_of(&world.door, &world, operation, &page);
+        assert_eq!(told, open, "{operation}");
+    }
+}
+
+/// Two files with one text: that the server does not lend it for the first says nothing of the second.
+#[test]
+fn a_text_is_asked_for_by_each_file_that_has_it() {
+    struct ByEntry(Arc<Shelf>, String);
+    impl Texts for ByEntry {
+        fn here(&self, _: At<'_>, _: &str, _: u64) -> Option<Vec<u8>> {
             None
+        }
+        fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {
+            (at.entry != self.1).then(|| self.0.fetch(at, content, size, most))?
         }
     }
     for operation in ["files.history", "files.unreviewed"] {
         let world = World::new();
-        let page = many_changed(&world, 2, &[]);
-        // The first file is read already, by both its texts.
-        for text in ["Old 0\n", "New 0\n"] {
-            let mut here = world.shelf.here.lock().expect("here");
-            here.insert(content_id(text.as_bytes()), text.as_bytes().to_vec());
-        }
-        let marks = Marks(
-            world.tables.clone(),
-            world.shelf.clone(),
-            AtomicUsize::new(0),
-        );
-        let door = Door::new(None, Arc::new(marks));
-        let told = told_of(&door, &world, operation, &page);
-        assert!(told.is_empty(), "{operation}: {told:?}");
+        world.folder("docs", "root", "Docs");
+        let made = ["a", "b"].map(|name| {
+            world.named(name, &format!("{name}.md"), "docs", "Same\n", false);
+            let cid = content_id(b"Same\n");
+            op_create_file(&id(name), &id("docs"), &format!("{name}.md"), &cid, 5)
+        });
+        let door = Door::new(None, Arc::new(ByEntry(world.shelf.clone(), id("a"))));
+        let told = told_of(&door, &world, operation, &page_of(made.to_vec()));
+        assert_eq!(told, [1, 2], "{operation}");
     }
 }
 
-/// What waits to be decided names files as the history does.
+/// The texts a page does not name itself are read in what is left of the half as well: the answer comes
+/// before its caller has gone.
+#[test]
+fn a_short_wait_is_enough_for_older_texts_that_are_not_on_the_page() {
+    let world = World::new();
+    world.folder("docs", "root", "Docs");
+    let text = |n: usize| format!("Version {n}\n");
+    let of = |n: usize| content_id(text(n).as_bytes());
+    world.named("h", "h.md", "docs", &text(13), true);
+    let made = op_create_file(&id("h"), &id("docs"), "h.md", &of(1), text(1).len());
+    let mut ops = vec![made];
+    for n in 1..13 {
+        let mut there = world.shelf.there.lock().expect("there");
+        there.insert(of(n), text(n).into_bytes());
+        let (rev, sizes) = (n as u128, [text(n).len(), text(n + 1).len()]);
+        let to = of(n + 1);
+        ops.push(op_replace_file(
+            &id("h"),
+            rev,
+            rev + 1,
+            &of(n),
+            sizes[0],
+            &to,
+            sizes[1],
+        ));
+    }
+    for n in 0..6 {
+        let (name, now) = (format!("w{n}"), format!("Unread {n}\n"));
+        world.named(&name, &format!("{name}.md"), "docs", &now, false);
+        let cid = content_id(now.as_bytes());
+        ops.push(op_create_file(
+            &id(&name),
+            &id("docs"),
+            &format!("{name}.md"),
+            &cid,
+            now.len(),
+        ));
+    }
+    let replica = Arc::new(ScriptedHistoryReplica {
+        tables: world.tables.clone(),
+        events: Mutex::new(page_of(ops)["events"].as_array().cloned().expect("events")),
+        head_seq: Mutex::new(19),
+        empty_refresh: Mutex::new(false),
+        trace: Mutex::new(Vec::new()),
+        restore_on_second_page: Mutex::new(None),
+        malformed_limit_49: Mutex::new(false),
+    });
+    let slow = |_: &str| std::thread::sleep(Duration::from_millis(600));
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), slow)));
+    let source = Source {
+        replica,
+        ..world.source.clone()
+    };
+    let ends = Instant::now() + Duration::from_secs(4);
+    door.ends_at(ends);
+    let asked = json!({"version": 1, "after": "12", "limit": 50, "filter": {}});
+    let lesser = door.source(SERVER, &source);
+    let rows = lesser.replica.remote_query("files.history", asked);
+    let rows = rows.expect("an answer");
+    assert!(Instant::now() < ends, "nobody waits for it any more");
+    assert!(!rows[0]["events"].as_array().expect("events").is_empty());
+}
+
+/// What waits to be decided names files as the history does. A text it would write is judged by nobody, as
+/// it cannot be had here, so such a proposal is left out.
 #[test]
 fn a_proposal_is_told_with_the_file_nobody_has_read_yet() {
     let world = World::new();
-    many_changed(&world, 2, &[1]);
-    let row = |n: usize| {
-        let row = json!({"proposal_id": id(&format!("p{n}")), "entry_id": id(&format!("f{n}"))});
-        row.as_object().cloned().expect("a row")
+    many_changed(&world, 3, &[1]);
+    let proposal = |n: usize, change: Value| {
+        json!({"id": id(&format!("r{n}")), "proposal_id": id(&format!("p{n}")), "domain": DOMAIN,
+            "revision": "1", "status": "open", "digest": "d", "change": {"operations": [change]},
+            "reviewers": ["person:ana"], "proposer_actor": "agent:a", "source_labels": [],
+            "created_at_ms": 1})
     };
-    *world.tables.remote.lock().expect("remote") = vec![row(0), row(1)];
+    let moved = |n: usize| {
+        proposal(
+            n,
+            json!({"op": "move", "id": id(&format!("f{n}")), "parent_id": id("docs"),
+                "name": "Else.md", "expected_revision": "2"}),
+        )
+    };
+    let written = proposal(
+        2,
+        json!({"op": "replace", "id": id("f2"), "content_id": content_id(b"Next\n"), "size": 5,
+            "expected_revision": "2"}),
+    );
+    let page = json!({"proposals": [moved(0), moved(1), written], "next": null});
+    *world.tables.remote.lock().expect("remote") = vec![page.as_object().cloned().expect("a page")];
     let lesser = world.lesser();
     let told = lesser.replica.remote_query("files.proposals", json!({}));
-    assert_eq!(told.expect("the proposals"), [row(0)]);
+    let told = told.expect("the proposals");
+    assert_eq!(told[0]["proposals"], json!([moved(0)]));
 }
 
 #[test]
