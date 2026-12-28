@@ -92,11 +92,12 @@ const FETCH_LOOKS: Duration = Duration::from_secs(2);
 const HISTORY_LOOKS: Duration = Duration::from_secs(20);
 /// How long a preview waits for the rows here to come as far as the server's.
 const CATCH_UP: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
-/// The rows a preview is judged by: which files there are and where they lie, and the marks the
-/// graph gives them.
-const JUDGED_BY: [(&str, &str); 2] = [
+/// The rows a preview is judged by: which files there are and where they lie, the marks the graph
+/// gives them, and for a preview of the graph those it once gave.
+const JUDGED_BY: [(&str, &str); 3] = [
     ("files_head", "files_domain"),
     ("kg_nodes", keeper_graph_protocol::scope::GRAPH_VARIABLE),
+    ("kg_events", keeper_graph_protocol::scope::HISTORY_VARIABLE),
 ];
 /// How long nothing is asked for after the server gave nothing.
 const RESTS: Duration = Duration::from_secs(1);
@@ -2249,7 +2250,7 @@ impl Lesser {
 
     /// Wait until the rows here are as new as the server's were when this was asked: a place or a
     /// mark that has not come yet would let through what is private by now.
-    fn catch_up(&self) -> Result<(), ReplicaError> {
+    fn catch_up(&self, operation_id: &str) -> Result<(), ReplicaError> {
         let started = Instant::now();
         let is_late = || self.door.is_over() || started.elapsed() > CATCH_UP;
         let is_caught_up = self.inner.caught_up(&is_late)?;
@@ -2257,7 +2258,12 @@ impl Lesser {
         if !is_caught_up {
             return Err(unread("this device is not as far as the server yet"));
         }
-        for (table, variable) in JUDGED_BY {
+        // A one-shot command about files holds no ledger of the graph, and asks nothing of it.
+        let judged_by = match operation_id {
+            "graph.preview_reversal" => &JUDGED_BY[..],
+            _ => &JUDGED_BY[..2],
+        };
+        for (table, variable) in judged_by {
             if !self.inner.granted(table, variable)?.contains(&self.domain) {
                 return Err(unread(
                     "this device does not hold what tells private files apart",
@@ -2304,7 +2310,7 @@ impl Lesser {
         let Some(row) = rows.into_iter().next() else {
             return Err(private());
         };
-        self.catch_up()?;
+        self.catch_up(operation_id)?;
         let mut hidden = self
             .door
             .current(&self.server, &self.domain, self.inner.as_ref())?;

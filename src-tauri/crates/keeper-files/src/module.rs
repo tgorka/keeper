@@ -1065,8 +1065,8 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
 }
 
 /// `verb`'s answer beside what every files answer carries: first the queue
-/// is committed (`flushed`, or `flush_error`), then the round runs (`round`,
-/// or `round_error`), as 116.4's verbs did.
+/// is committed (`flushed`, or `flush_error`), then the round runs
+/// (`round_error`, where it failed), as 116.4's verbs did.
 ///
 /// # Errors
 /// `verb`'s own error; the queue's and the round's are part of the answer.
@@ -1099,9 +1099,9 @@ pub fn call(
     if let Some(flush_error) = flush_error {
         answer["flush_error"] = flush_error;
     }
-    match round {
-        Ok(round) => answer["round"] = round.told(),
-        Err(error) => answer["round_error"] = failure_answer(&error),
+    // What it did is about files nobody asked for here, and a number tells of them, too.
+    if let Err(error) = round {
+        answer["round_error"] = failure_answer(&error);
     }
     Ok(answer)
 }

@@ -5241,3 +5241,65 @@ fn a_private_files_path_is_in_no_list_of_an_answer() {
     }});
     assert_eq!(told, Some(open));
 }
+
+/// In a list of paths a file of the drive's root stands by its name alone, and why something failed
+/// is a sentence like any other.
+#[test]
+fn a_private_file_of_the_root_is_in_no_list_of_paths_and_in_no_error() {
+    let world = World::new();
+    world.named("dwill", "testament", "root", "Words.\n", true);
+    world.named("dopen", "readme", "root", "Words.\n", true);
+    for (table, row) in shut("dwill") {
+        world.tables.put(&table, row);
+    }
+    let without = |answer: Value| {
+        let told = world.door.without(SERVER, &world.source, answer);
+        told.expect("the rows are read")
+    };
+    let told = without(json!({"pinned": {
+        "arrived": ["testament", "readme"],
+        "left_out": ["Testament"],
+        "tags": ["testament"],
+    }}));
+    let open = json!({"pinned": {"arrived": ["readme"], "left_out": [], "tags": ["testament"]}});
+    assert_eq!(told, Some(open));
+    world.named("dshut", "shut.md", "root", "Words. #private\n", true);
+    let failed = |key: &str| json!({"round_error": {"ok": false, key: "shut.md is left out"}});
+    for key in ["detail", "error"] {
+        assert_eq!(without(failed(key)), None, "{key}");
+    }
+}
+
+/// What waited here to be sent may be private, and nobody can tell before its row has come back
+/// and its text was read.
+#[test]
+fn what_was_just_sent_is_told_only_where_it_is_known_to_be_open() {
+    let world = World::new();
+    world.named("dopen", "open.md", "root", "Words.\n", true);
+    world.named("dshut", "shut.md", "root", "Words. #private\n", true);
+    world.named(
+        "daway",
+        "away.md",
+        "root",
+        "Words nobody read here.\n",
+        false,
+    );
+    let sent = |entry: &str, text: &str| {
+        json!({"entry_id": id(entry), "content_id": content_id(text.as_bytes()),
+            "outcome": "sent", "size": text.len()})
+    };
+    let open = sent("dopen", "Words.\n");
+    let answer = json!({"flushed": [
+        open,
+        sent("dshut", "Words. #private\n"),
+        sent("daway", "Words nobody read here.\n"),
+        sent("nobody", "Words. #private\n"),
+        // A save that is lost is said, and not which one it was.
+        {"entry_id": id("nobody"), "content_id": content_id(b"a"), "size": 1,
+            "outcome": "dropped", "dropped": "source_gone"},
+    ], "drive": "notes"});
+    let told = world.door.without(SERVER, &world.source, answer);
+    let lost = json!({"outcome": "dropped", "dropped": "source_gone"});
+    let expected = json!({"flushed": [open, lost], "drive": "notes"});
+    assert_eq!(told.expect("the rows are read"), Some(expected));
+}

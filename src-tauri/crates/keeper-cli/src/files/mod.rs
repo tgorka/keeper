@@ -1035,9 +1035,14 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                     .set_release_ttl(drive, *ttl_ms)
                     .map_err(|e| files_failure(&e))?;
             }
-            Ok(
-                json!({ "drive": drive, "card": files.drive_card(drive).map_err(|e| files_failure(&e))? }),
-            )
+            let mut card = json!(files.drive_card(drive).map_err(|e| files_failure(&e))?);
+            // How much of the drive is here counts files that a program is told nothing of.
+            if let Some(card) = card.as_object_mut() {
+                for counted in ["materialized", "materializedBytes", "pinned"] {
+                    card.remove(counted);
+                }
+            }
+            Ok(json!({ "drive": drive, "card": card }))
         }
         Command::Releases { after, limit } => {
             let page = files
@@ -1167,16 +1172,15 @@ fn run(args: &Args, command: &Command) -> Value {
             if let Some(flush_error) = flush_error {
                 answer["flush_error"] = flush_error;
             }
-            match round {
-                Some(Ok(round)) => answer["round"] = round.told(),
-                Some(Err(round_error)) => answer["round_error"] = round_error,
-                None => {}
+            // What it did is about files nobody asked for here, and a number tells of them, too.
+            if let Some(Err(round_error)) = round {
+                answer["round_error"] = round_error;
             }
+            answer["flushed"] = json!(flushed);
             Ok(answer)
         })?;
         answer["ok"] = json!(true);
         answer["at"] = at;
-        answer["flushed"] = json!(flushed);
         Ok::<Value, Value>(answer)
     })()
     .unwrap_or_else(|answer| answer);

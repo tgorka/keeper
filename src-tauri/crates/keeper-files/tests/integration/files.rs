@@ -1529,18 +1529,18 @@ fn an_entry_s_text_is_fetched_once_and_never_when_too_large() {
     }
 }
 
-/// A round brings what was pinned long ago. A verb tells of it in numbers: whoever called it asked
-/// about none of those files.
+/// A round brings what was pinned long ago. A verb says nothing of it, not how much it was either:
+/// whoever called it asked about none of those files.
 #[cfg(feature = "module")]
 #[test]
-fn a_verb_tells_of_its_round_in_numbers() {
+fn a_verb_says_nothing_of_what_its_round_brought() {
     let world = World::new();
     let dev = device(&world, "ana", "ana.1");
+    let docs = Target::Entry(world.docs.clone());
     let folder = TempDir::new().expect("tempdir");
     dev.files
         .set_folder("notes", folder.path())
         .expect("a folder for the drive");
-    let docs = Target::Entry(world.docs.clone());
     dev.files.pin(&docs, &mut |_| {}).expect("pinned");
     let text = b"nobody asked about this one";
     let cid = world.store.seed(text);
@@ -1549,10 +1549,10 @@ fn a_verb_tells_of_its_round_in_numbers() {
         .server
         .create_file("owner", &world.docs, "unasked.md", &cid, size);
     dev.replica.sync_now();
-    let answer =
-        keeper_files::module::call(&dev.files, |_| Ok(serde_json::json!({}))).expect("it answers");
-    let round = answer["round"].as_object().expect("a round");
-    assert!(round.values().all(serde_json::Value::is_number), "{answer}");
-    assert_eq!(answer["round"]["arrived"], 1, "{answer}");
-    assert!(!answer.to_string().contains("unasked"), "{answer}");
+    let nothing = |_: &Files| Ok(serde_json::json!({}));
+    let answer = keeper_files::module::call(&dev.files, nothing).expect("it answers");
+    let brought = folder.path().join("Docs/unasked.md");
+    assert_eq!(std::fs::read(brought).expect("the round brought it"), text);
+    let expected = serde_json::json!({"at": answer["at"], "flushed": []});
+    assert_eq!(answer, expected);
 }

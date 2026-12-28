@@ -17,10 +17,37 @@ use crate::judged::Judgements;
 const PAGING: [&str; 5] = ["after", "before", "cursor", "next", "previous"];
 
 /// Sentences keeper or an agent wrote, which name a file by its path in words.
-const SENTENCES: [&str; 5] = ["detail", "error_sentence", "note", "sentence", "summary"];
+const SENTENCES: [&str; 6] = [
+    "detail",
+    "error",
+    "error_sentence",
+    "note",
+    "sentence",
+    "summary",
+];
 
 /// Lists of words: a tag may be called as a folder is.
 const WORDS: [&str; 2] = ["tag", "tags"];
+
+/// Lists of paths, where a file in a drive's root stands by its name alone. In any other list only
+/// what looks like a path is taken for one.
+const PATHS: [&str; 9] = [
+    "arrived",
+    "conflict_copies",
+    "failed",
+    "kept_aside",
+    "left_out",
+    "local_edits",
+    "rehashed",
+    "released",
+    "removed",
+];
+
+/// What became of the saves that waited on this device, a list of reports. A file of them whose row
+/// has not come here, or whose text nobody has read, is one nobody can tell of.
+const SENT: &str = "flushed";
+/// How a save ends that is lost: that is said also where it cannot be said which one it was.
+const LOST: [&str; 2] = ["dropped", "refused"];
 
 /// The longest text looked at for being a path.
 const LONGEST_PATH: usize = 4096;
@@ -96,11 +123,11 @@ impl Sight<'_> {
     /// Whether `value`, a member of a list, is the path of what is left out or of something in
     /// it: such a list tells files by their paths alone. A pair, a path and what became of it,
     /// goes whole.
-    fn is_path_out(&self, value: &Value) -> bool {
+    fn is_path_out(&self, key: &str, value: &Value) -> bool {
         let is_out = |value: &Value| {
             value.as_str().is_some_and(|text| {
                 text.len() <= LONGEST_PATH
-                    && text.contains(['/', '.'])
+                    && (PATHS.contains(&key) || text.contains(['/', '.']))
                     && !text.contains('\n')
                     && self.hidden.at_path(None, text).is_some()
             })
@@ -275,7 +302,7 @@ impl Sight<'_> {
         match value {
             Value::String(text) => self.text("", text),
             Value::Array(all) => all.iter().any(|value| {
-                (!WORDS.contains(&key) && self.is_path_out(value))
+                (!WORDS.contains(&key) && self.is_path_out(key, value))
                     || self.tells_in(key, value, inherited_holds_none)
             }),
             Value::Object(fields) => {
@@ -299,11 +326,14 @@ impl Sight<'_> {
     }
 
     fn without_in(&self, key: &str, value: Value, inherited_holds_none: bool) -> Option<Value> {
+        if key == SENT && !self.from_elsewhere {
+            return Some(self.sent(value));
+        }
         match value {
             Value::String(text) if self.text("", &text) => None,
             Value::Array(all) => Some(Value::Array(
                 all.into_iter()
-                    .filter(|value| WORDS.contains(&key) || !self.is_path_out(value))
+                    .filter(|value| WORDS.contains(&key) || !self.is_path_out(key, value))
                     .filter_map(|value| self.without_in(key, value, inherited_holds_none))
                     .collect(),
             )),
@@ -317,6 +347,34 @@ impl Sight<'_> {
             }
             other => Some(other),
         }
+    }
+
+    /// The reports of [`SENT`] on files that are known here and open, and of the others that one was
+    /// lost.
+    fn sent(&self, reports: Value) -> Value {
+        let strict = Sight {
+            also: self.also.clone(),
+            from_elsewhere: true,
+            ..*self
+        };
+        let lost = |report: &Value| {
+            let outcome = report.get("outcome")?.as_str()?;
+            let why = report.get("dropped").and_then(Value::as_str);
+            let mut told = Map::new();
+            told.insert("outcome".to_owned(), Value::from(outcome));
+            if let Some(why) = why {
+                told.insert("dropped".to_owned(), Value::from(why));
+            }
+            LOST.contains(&outcome).then_some(Value::Object(told))
+        };
+        let Value::Array(reports) = reports else {
+            return Value::Array(Vec::new());
+        };
+        let told = reports.into_iter().filter_map(|report| {
+            let lost = lost(&report);
+            strict.without(report).or(lost)
+        });
+        Value::Array(told.collect())
     }
 
     fn fields(
