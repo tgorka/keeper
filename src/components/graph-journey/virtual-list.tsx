@@ -21,6 +21,8 @@ import {
   useState,
 } from "react";
 
+import { came } from "./came";
+
 /** The most rows mounted at once. */
 export const MAX_MOUNTED = 30;
 /** Rows mounted above and below the ones in view. */
@@ -158,7 +160,14 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     if (el === null) return;
     el.scrollTop = initial.current;
     setScrollTop(el.scrollTop);
-    const measure = () => setHeight(el.clientHeight);
+    let at = Number.NaN;
+    const measure = () => {
+      setHeight(el.clientHeight);
+      // What came above it pushed it down, with every row of it.
+      const { top } = el.getBoundingClientRect();
+      if (top !== at) came(el);
+      at = top;
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
@@ -224,6 +233,15 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
         top = el.scrollTop;
       }
       setScrollTop(top);
+      // A row that was seen is gone from where it was, and another lies under the pointer.
+      for (let i = was.rows.at(was.top); i < was.items.length; i += 1) {
+        const y = was.rows.top(i) - was.top;
+        if (y > viewport) break;
+        const now = items[rows.at(y + top + 1)];
+        if (now !== undefined && keyOf(now) === keyOf(was.items[i])) continue;
+        came(el);
+        break;
+      }
     }
     laid.current = { items, rows, top };
     held.current = focused;

@@ -36,6 +36,7 @@ import {
   type RefObject,
   useCallback,
   useContext,
+  useRef,
   useState,
 } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
@@ -45,6 +46,7 @@ import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 import { ASK_ABOUT } from "./ask-gate";
 import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
+import { useCame } from "./came";
 import { DriveLookContext, DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-words";
 import { Highlighted } from "./finder";
@@ -199,6 +201,8 @@ export function RiverStoneFace({
   onRowContextMenu,
   onVariants,
 }: RiverStoneFaceProps) {
+  const li = useRef<HTMLLIElement>(null);
+  useCame(li);
   const { results, searching: filtering } = finder;
   const showFilterBar = filterOpen || filtering;
   const stoneTotal = stone.entries + stone.collections;
@@ -386,6 +390,7 @@ export function RiverStoneFace({
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: the full-cutout button handles keyboard activation.
     <li
+      ref={li}
       className={cn("journey-stone journey-stone-expanded", hasChildren && "journey-stone-mixed")}
       data-stone={stone.node.id}
       data-stone-title={stone.node.title}
