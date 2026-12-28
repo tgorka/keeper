@@ -178,14 +178,12 @@ import {
   keptOf,
   keptReading,
   lookedAt,
-  newSearch,
-  readOnStone,
   UNREAD,
   useKeptSearches,
 } from "./places/kept-search";
 import { type PlaceKey, placeKey, pointerStep } from "./places/keys";
 import { linksOf } from "./places/links";
-import { askingFirst, PINS_PLACE, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
+import { PINS_PLACE, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
 import { PinnedLine } from "./places/pinned-line";
 import { flagOf, type Here, pinKey } from "./places/pins";
 import type { PinActs } from "./places/pins-stone";
@@ -2015,7 +2013,14 @@ export default function RiverView({
   /** The kept search whose answer stands. */
   const keptHere = answered === null ? null : keptOf(kept, askedFor(answered));
   const wantsFresh = useRef(false);
-  const fresh = useFreshHits(answered, keptHere, answers, search.loadMore, wantsFresh);
+  const fresh = useFreshHits(
+    answered,
+    keptHere,
+    answers,
+    search.loadMore,
+    wantsFresh,
+    answerStone?.narrowFresh,
+  );
   /** What the search stone shows: all of the answer, or what is new in it. */
   const found = fresh.shown;
   const cypher = search.question.how === "cypher";
@@ -2513,20 +2518,23 @@ export default function RiverView({
   const { light, setLight, motion, toggleMotion } = ambience;
   const { recent } = search;
   const askNow = useRef<(question: SearchQuestion) => void>(() => {});
-  const forgetSearch = useMemo(
-    () =>
-      askingFirst(
-        (id) => {
-          const { pins = [], more = [] } = port?.doc.get() ?? {};
-          return [...pins, ...more].some((pin) => pin?.kind === "search" && pin.id === id);
-        },
-        async (id) => {
-          await port?.change({ kind: "forgetSearch", id });
-          return null;
-        },
-      ),
-    [port],
-  );
+  const forgetSearch = useMemo(() => {
+    let ask: ((id: string) => unknown) | null = null;
+    return (id: string) => {
+      ask ??=
+        FEATURE_STONE.get()?.askingFirst(
+          (searchId) => {
+            const { pins = [], more = [] } = port?.doc.get() ?? {};
+            return [...pins, ...more].some((pin) => pin?.kind === "search" && pin.id === searchId);
+          },
+          async (searchId) => {
+            await port?.change({ kind: "forgetSearch", id: searchId });
+            return null;
+          },
+        ) ?? null;
+      return ask?.(id);
+    };
+  }, [port]);
   // Nobody asked for it, so its failure is the log's.
   const waysBack = usePressed(WAYS_BACK, frame !== null, { refuse: NEVER });
   /** The stone of the kept history, once it is here and where one is kept. */
@@ -2543,7 +2551,8 @@ export default function RiverView({
         commands: doc.commands,
         recent,
         keep: async (question: SearchQuestion) => {
-          await port?.change({ kind: "keepSearch", search: newSearch(question) });
+          const made = stone?.newSearch(question);
+          if (made !== undefined) await port?.change({ kind: "keepSearch", search: made });
           return null;
         },
         forget: forgetSearch,
@@ -2638,8 +2647,8 @@ export default function RiverView({
   const keptId = keptHere?.id ?? null;
   /** What stands on the stone, as its own reading: newer than the last check of it may be. */
   const onStone = useRef<KeptAnswer | null>(null);
-  if (keptId !== null && answered !== null && atlas !== null) {
-    onStone.current = readOnStone(atlas, answered, shown.hidden);
+  if (keptId !== null && answered !== null && atlas !== null && answerStone !== null) {
+    onStone.current = answerStone.readOnStone(atlas, answered, shown.hidden);
   }
   // One just kept, for the first time or again, was looked at a moment ago: all of it is known, as
   // soon as all of it was read. These are the ones being told so.
@@ -3190,7 +3199,6 @@ export default function RiverView({
       (pin) => places.held(pin),
       places.change,
       pinning.toggle,
-      newSearch,
     );
 
   const feature = usePressed(
@@ -5416,16 +5424,19 @@ export default function RiverView({
                   }
                   bare={
                     feature !== null && places.inFolder !== null
-                      ? (at) => (
-                          <feature.FolderRows
-                            {...at}
-                            key={places.inFolder?.id}
-                            place={places.inFolder as PlaceVm}
-                            whole={places.byId.get(places.inFolder?.id ?? "")}
-                            driveOf={(at) => driveNamed(atlas, at)}
-                            onTarget={goTarget}
-                          />
-                        )
+                      ? (at) => {
+                          const here = places.inFolder as PlaceVm;
+                          return (
+                            <feature.FolderRows
+                              {...at}
+                              key={here.id}
+                              place={here}
+                              whole={places.byId.get(here.id)}
+                              driveOf={(d) => driveNamed(atlas, d)}
+                              onTarget={goTarget}
+                            />
+                          );
+                        }
                       : undefined
                   }
                   review={

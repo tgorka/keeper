@@ -18,6 +18,7 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import type {
@@ -30,6 +31,7 @@ import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 import type { AnswerCopyProps, AnswerTools } from "./answer-table";
 import { type CypherApart, domainOf, type FinderHit, type SearchHit } from "./atlas";
+import { useCame } from "./came";
 import { Chip } from "./chips";
 import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
@@ -39,6 +41,7 @@ import { openNodeWindow } from "./new-window";
 import type { FileOpenMode } from "./open-file-mode";
 import type { Pin, PlacesChange, SavedSearch } from "./places/contract";
 import { KeepSearch } from "./places/keep-search";
+import { linkOf, newSearch } from "./places/kept-search";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceMark, type Referring } from "./reference";
 import { FOUND_IN } from "./river-edges";
@@ -59,7 +62,38 @@ import {
 
 /** What keeps the answer under a name stands on this stone alone: it comes with it. */
 export { FreshSwitch } from "./places/fresh-switch";
+export { readOnStone } from "./places/kept-search";
 export { KeepSearch };
+
+const isThere = (hit: SearchHit | null): hit is SearchHit => hit !== null;
+
+/** An answer narrowed to what is new in it (epic-journey-places, E06-REQ-31). */
+export function narrowFresh(answer: SearchAnswer, links: ReadonlySet<string>): SearchAnswer {
+  const isNew = (hit: SearchHit | null) => hit !== null && links.has(linkOf(hit) ?? "");
+  // A row of a table is new with any thing in it that is, and all in it can be opened.
+  const table = answer.table?.map((part) => ({
+    ...part,
+    rows: part.rows.filter((row) => row.some((cell) => cell.hits.some(isNew))),
+  }));
+  const hits =
+    table === undefined
+      ? answer.hits.filter(isNew)
+      : table.flatMap(({ rows }) => rows.flat().flatMap((cell) => cell.hits.filter(isThere)));
+  return {
+    ...answer,
+    hits,
+    about: table === undefined ? hits : hits.filter(isNew),
+    table: table?.filter(({ rows }) => rows.length > 0) ?? null,
+    // A table counts its rows, and one new node may stand in several. Of a drive that is still
+    // searched there is none to see yet.
+    count:
+      table?.reduce((sum, { rows }) => sum + rows.length, 0) ??
+      (answer.slow.length > 0 ? hits.length : links.size),
+    drives: [...new Set(hits.map(({ drive }) => drive.domain))],
+    more: false,
+    rest: false,
+  };
+}
 
 /** Build the Keep-search control for a standing answer stone. */
 export function keepSearchControl(
@@ -68,14 +102,13 @@ export function keepSearchControl(
   held: (pin: Pin) => unknown,
   change: (change: PlacesChange) => unknown,
   togglePin: (what: { pin: Pin; title: string }) => Promise<unknown>,
-  makeSearch: (question: SearchQuestion, name: string) => SavedSearch,
 ) {
   return (
     <KeepSearch
       question={question}
       kept={keptHere}
       pinned={keptHere !== null && held({ kind: "search", id: keptHere.id }) !== null}
-      onKeep={(name) => change({ kind: "keepSearch", search: makeSearch(question, name) })}
+      onKeep={(name) => change({ kind: "keepSearch", search: newSearch(question, name) })}
       onForget={() =>
         keptHere === null ? null : change({ kind: "forgetSearch", id: keptHere.id })
       }
@@ -250,8 +283,11 @@ export function SearchStone(props: SearchStoneProps) {
     answer.problem === null &&
     answer.count === 0 &&
     answer.slow.length === 0;
+  const li = useRef<HTMLLIElement>(null);
+  useCame(li);
   return (
     <li
+      ref={li}
       className={cn(
         "journey-stone journey-stone-expanded journey-search-stone",
         props.mixed && "journey-stone-mixed",

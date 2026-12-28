@@ -6,8 +6,9 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { lateClick } from "@/test/late-click";
-import { crumbs, opened, rig, river, settle } from "@/test/river-map-rig";
+import { crumbs, goTo, opened, rig, river, settle } from "@/test/river-map-rig";
 import { growRiver, resetRiverFixture, shapeRiver } from "../../../dev/river-fixture";
+import { placesFixture } from "../../../dev/river-places-fixture";
 import { SEEN_MS } from "./came";
 import { FEATURE_STONE } from "./pressed";
 
@@ -115,4 +116,58 @@ it("opens a file by its double click though the first one chose it", async () =>
   fireEvent.doubleClick(file, { detail: 2 });
   expect(heard).toHaveBeenCalledOnce();
   expect(screen.queryAllByRole("alert")).toEqual([]);
+});
+
+it("hears no click on a right-bank stone the wheel just brought, and opens it once seen", async () => {
+  await begin();
+  const firstBank = () => document.querySelector<HTMLElement>('[data-place="right"][data-stone]');
+  const titleOf = (el: HTMLElement | null) => el?.dataset.stoneTitle;
+  const before = titleOf(firstBank());
+  expect(before).toBeTruthy();
+
+  fireEvent.wheel(firstBank() as HTMLElement, { deltaY: 120 });
+  await waitFor(() => expect(titleOf(firstBank())).not.toBe(before));
+  const after = titleOf(firstBank()) as string;
+  const btn = () => firstBank()?.querySelector<HTMLElement>("[data-stone-button]") as HTMLElement;
+
+  // Made right after the wheel, before the stone that came under the pointer could be seen.
+  lateClick(btn(), 0, 1);
+  await settle(100);
+  expect(crumbs()).toEqual(["All drives"]);
+
+  // Made before the wheel on a busy page and heard only after the stone has stood in sight.
+  await settle(SEEN_MS + 60);
+  lateClick(btn(), SEEN_MS + 250, 1);
+  await settle(100);
+  expect(crumbs()).toEqual(["All drives"]);
+
+  // A deliberate click made once the new stone has stood in sight (> SEEN_MS) opens it.
+  lateClick(btn(), 0, 1);
+  await isAt("All drives", after);
+});
+
+it("hears no late click on a feature stone made before it stood", async () => {
+  rig();
+  shapeRiver();
+  const run = vi.fn(async () => null);
+  const places = placesFixture(0).map((one) =>
+    one.id !== "notifications"
+      ? one
+      : {
+          ...one,
+          folders: [],
+          face: { ...one.face, acts: [{ id: "see-all", label: "Mark all seen", run }] },
+        },
+  );
+  await opened({ places });
+  await settle(SEEN_MS + 60);
+  goTo("Notifications");
+  const actBtn = await screen.findByRole("button", { name: "Mark all seen" });
+  lateClick(actBtn, 0, 1);
+  await settle(60);
+  expect(run).not.toHaveBeenCalled();
+
+  await settle(SEEN_MS + 60);
+  lateClick(actBtn, 0, 1);
+  await waitFor(() => expect(run).toHaveBeenCalledOnce());
 });

@@ -43,6 +43,7 @@ import {
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
+import { useCame } from "../came";
 import { DriveMark } from "../drive-marks";
 import {
   edgeMiddle,
@@ -78,6 +79,8 @@ import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } 
 /** What stands on the map's own stones comes with the stone, not with the map. */
 export { FolderRows } from "./folder-rows";
 export { historyRows } from "./history-rows";
+export { newSearch } from "./kept-search";
+export { askingFirst } from "./own";
 export { searchesFace, settingsFace } from "./own-faces";
 export { pinsFace } from "./pins-stone";
 export { standRoom } from "./room-stone";
@@ -823,6 +826,7 @@ function DrawnStone({
   const [Face, setFace] = useState<ComponentType<DrawnFaceProps> | null>(null);
   const [failed, setFailed] = useState(false);
   const stone = useRef<HTMLLIElement>(null);
+  useCame(stone);
   // Also of one that is left before its face came, a visit knows that it was a drawn one.
   // biome-ignore lint/correctness/useExhaustiveDependencies: as it comes to stand.
   useEffect(() => onKept?.({ ...NEITHER, at: kept?.at ?? NAMELESS }), []);
@@ -1149,6 +1153,7 @@ function Stone({
   };
 
   const stone = useRef<HTMLLIElement>(null);
+  useCame(stone);
   const body = useRef<HTMLDivElement>(null);
   const latestFace = useRef(face);
   latestFace.current = face;
@@ -1611,6 +1616,82 @@ const ROCKS = [
   { cutout: "rock-grass", floor: "floor-lichen" },
 ] as const;
 
+/** One neighbour on a feature's right bank. */
+function BankLink({
+  link,
+  box,
+  rock,
+  onTarget,
+  driveOf,
+  onKeyDown,
+}: FromPlace & {
+  link: PlaceLink;
+  box: Rect;
+  rock: (typeof ROCKS)[number];
+  onKeyDown(event: KeyboardEvent<HTMLElement>): void;
+}) {
+  const li = useRef<HTMLLIElement>(null);
+  useCame(li, box.left, box.top);
+  const drive = link.drive == null ? undefined : driveOf(link.drive);
+  const go = (event: MouseEvent) => {
+    event.stopPropagation();
+    onTarget(link.target);
+  };
+  return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: the keys are the button's; the whole rock takes the pointer, as every stone's does.
+    <li
+      ref={li}
+      className="journey-stone place-link"
+      data-place="right"
+      data-placed=""
+      style={box}
+      onClick={go}
+    >
+      <CutOut name={rock.cutout} className="journey-cutout" sizes="20vw" />
+      <CutOut name={rock.floor} className="journey-floor" sizes="20vw" />
+      <div className="journey-label" data-scrim="scrim">
+        {/* Where the map has no room for the edge's name, the stone says it. */}
+        <p className="place-link-verb" aria-hidden>
+          {link.verb}
+        </p>
+        <h3 className="journey-title">
+          <button
+            type="button"
+            className="journey-stone-button"
+            data-place-link={link.id}
+            onClick={go}
+            onKeyDown={onKeyDown}
+          >
+            <span className="sr-only">{link.verb}: </span>
+            <PlaceGlyph icon={link.icon} className="journey-kind" />
+            <span className="journey-title-text" dir="auto" title={link.title}>
+              {link.title}
+            </span>
+          </button>
+        </h3>
+        {(link.detail || drive !== undefined) && (
+          <p className="journey-counts place-link-detail">
+            {drive !== undefined && (
+              <>
+                <span className="sr-only">
+                  in {drive.domain}
+                  {link.detail && ", "}
+                </span>
+                <DriveMark drive={drive} />
+              </>
+            )}
+            {link.detail && (
+              <span className="place-link-said" dir="auto" title={link.detail}>
+                {link.detail}
+              </span>
+            )}
+          </p>
+        )}
+      </div>
+    </li>
+  );
+}
+
 /** Its neighbours on the right bank, in `boxes`' order. One without a box is not drawn. */
 export function PlaceBank({
   links,
@@ -1634,67 +1715,19 @@ export function PlaceBank({
     event.stopPropagation();
     all[to]?.focus();
   };
-  return links.slice(0, boxes.length).map((link, index) => {
-    const rock = ROCKS[index % ROCKS.length];
-    const drive = link.drive == null ? undefined : driveOf(link.drive);
-    const go = (event: MouseEvent) => {
-      event.stopPropagation();
-      onTarget(link.target);
-    };
-    return (
-      // biome-ignore lint/a11y/useKeyWithClickEvents: the keys are the button's; the whole rock takes the pointer, as every stone's does.
-      <li
+  return links
+    .slice(0, boxes.length)
+    .map((link, index) => (
+      <BankLink
         key={link.id}
-        className="journey-stone place-link"
-        data-place="right"
-        data-placed=""
-        style={boxes[index]}
-        onClick={go}
-      >
-        <CutOut name={rock.cutout} className="journey-cutout" sizes="20vw" />
-        <CutOut name={rock.floor} className="journey-floor" sizes="20vw" />
-        <div className="journey-label" data-scrim="scrim">
-          {/* Where the map has no room for the edge's name, the stone says it. */}
-          <p className="place-link-verb" aria-hidden>
-            {link.verb}
-          </p>
-          <h3 className="journey-title">
-            <button
-              type="button"
-              className="journey-stone-button"
-              data-place-link={link.id}
-              onClick={go}
-              onKeyDown={move}
-            >
-              <span className="sr-only">{link.verb}: </span>
-              <PlaceGlyph icon={link.icon} className="journey-kind" />
-              <span className="journey-title-text" dir="auto" title={link.title}>
-                {link.title}
-              </span>
-            </button>
-          </h3>
-          {(link.detail || drive !== undefined) && (
-            <p className="journey-counts place-link-detail">
-              {drive !== undefined && (
-                <>
-                  <span className="sr-only">
-                    in {drive.domain}
-                    {link.detail && ", "}
-                  </span>
-                  <DriveMark drive={drive} />
-                </>
-              )}
-              {link.detail && (
-                <span className="place-link-said" dir="auto" title={link.detail}>
-                  {link.detail}
-                </span>
-              )}
-            </p>
-          )}
-        </div>
-      </li>
-    );
-  });
+        link={link}
+        box={boxes[index]}
+        rock={ROCKS[index % ROCKS.length]}
+        onTarget={onTarget}
+        driveOf={driveOf}
+        onKeyDown={move}
+      />
+    ));
 }
 
 /** How much of a rock's width its words take: an edge ends where they begin. */
