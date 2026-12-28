@@ -489,7 +489,6 @@ fn a_save_after_a_conflict_moved_aside_is_never_removed() {
     assert!(kept, "the save is still on this disk");
 }
 
-/// The owner deletes `id` on the server.
 /// The person saves from the map while a pass is at work and has the folder's file of
 /// that name in its hands, a new one or a changed one. Neither is dropped for the
 /// other: the folder's waits, and is kept beside it once that save is over.
@@ -535,6 +534,7 @@ fn a_save_from_the_map_during_a_pass_is_not_dropped_for_the_folders_file() {
     }
 }
 
+/// The owner deletes `id` on the server.
 fn delete_on_server(world: &World, id: &str) {
     on_server(world, id, "delete");
 }

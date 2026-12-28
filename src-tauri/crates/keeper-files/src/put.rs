@@ -40,7 +40,10 @@ use crate::command::{
 };
 use crate::editor::Unmarked;
 use crate::queue::{Again, Pending, PendingBody, PendingOp};
-use crate::writeback::{in_temp, ChangeSent, FAILED_SENTENCE, TEMP_SENTENCE, UNHEARD_SENTENCE};
+use crate::writeback::{
+    in_temp, ChangeSent, WriteBackProblem, FAILED_SENTENCE, KEPT_BESIDE_SENTENCE, TEMP_SENTENCE,
+    UNHEARD_SENTENCE,
+};
 use crate::{Files, FilesError, Target};
 
 /// How many conflict copies one put may need before it gives up (each is
@@ -193,6 +196,9 @@ enum Parent {
     /// bring a folder back for.
     Dropped(Dropped),
 }
+
+/// What the card tells of a waiting put: its drive, its path there, and in which words.
+type Told = (String, String, WriteBackProblem, &'static str);
 
 /// How a send ended.
 enum Sent {
@@ -382,7 +388,8 @@ impl Files {
             Relies::Nothing => Relies::Unsaid,
             other => other,
         };
-        self.put_planned_relying(file, drive, op, None, written, progress, &|| true, relies)
+        let from = (file, None);
+        self.put_planned_relying(from, drive, op, None, written, progress, &|| true, relies)
             .map(Some)
     }
 
@@ -683,7 +690,7 @@ impl Files {
         still: &dyn Fn() -> bool,
     ) -> Result<PutReport, FilesError> {
         self.put_planned_relying(
-            file,
+            (file, None),
             drive,
             op,
             conflict_of,
@@ -697,7 +704,7 @@ impl Files {
     #[allow(clippy::too_many_arguments)] // One put, each part of it once.
     fn put_planned_relying(
         &self,
-        file: &Path,
+        (file, holds): (&Path, Option<&str>),
         drive: String,
         op: PendingOp,
         conflict_of: Option<String>,
@@ -728,6 +735,9 @@ impl Files {
         if relies == Relies::Unsaid {
             // Before a mark is taken off or a byte goes up for it; and again as it is queued.
             let content = || {
+                if let Some(holds) = holds {
+                    return Ok(holds.to_owned());
+                }
                 let read = crate::cache::digest_file(file);
                 let (hex, _) = read.map_err(|error| FilesError::storage("put", &error))?;
                 Ok(format!("sha256:{hex}"))
@@ -1032,7 +1042,7 @@ impl Files {
     }
 
     /// `put` waits on, for `error`. The log hears of it once and not with every
-    /// pass, and the card once it lasts ([`Files::refused_places`]).
+    /// pass, and the card once it lasts ([`Files::told_places`]).
     fn note_trouble(&self, put: &Pending, error: &FilesError) {
         let word = word_of(error);
         let mut trouble = self.trouble();
@@ -2261,7 +2271,7 @@ impl Files {
     #[allow(clippy::too_many_arguments)] // One put, each part of it once.
     pub(crate) fn put_from_folder(
         &self,
-        file: &Path,
+        file: (&Path, Option<&str>),
         drive: String,
         op: PendingOp,
         conflict_of: Option<String>,
@@ -2638,10 +2648,11 @@ impl Files {
     }
 
     /// The drive and drive-relative path of each waiting put the person is to
-    /// hear of, and in which words: a refused copy, and any that keeps failing
-    /// or whose end nobody tells. Where it writes, through its folder as the
-    /// manifest last held it, live or not.
-    pub(crate) fn refused_places(&self) -> Result<Vec<(String, String, &'static str)>, FilesError> {
+    /// hear of, and in which words: a refused copy, any that keeps failing or
+    /// whose end nobody tells, and what they saved while it is on its way as a
+    /// copy. Where it writes, through its folder as the manifest last held it,
+    /// live or not.
+    pub(crate) fn told_places(&self) -> Result<Vec<Told>, FilesError> {
         let mut places = Vec::new();
         let now = self.now();
         for pending in self.queue.load()? {
@@ -2652,10 +2663,16 @@ impl Files {
                 .get(&pending.request_id)
                 .filter(|noted| crate::queue::lasts(noted.times, noted.since_ms, now))
                 .map(|noted| noted.word.clone());
-            let sentence = match noted {
-                Some(word) if !refused && word == UNANSWERED => UNHEARD_SENTENCE,
+            let is_kept_beside = pending.conflict_of.is_some() && pending.is_typed();
+            let (problem, sentence) = match noted {
+                Some(word) if !refused && word == UNANSWERED => {
+                    (WriteBackProblem::Failed, UNHEARD_SENTENCE)
+                }
+                None if !refused && is_kept_beside => {
+                    (WriteBackProblem::WaitingForNetwork, KEPT_BESIDE_SENTENCE)
+                }
                 None if !refused => continue,
-                _ => FAILED_SENTENCE,
+                _ => (WriteBackProblem::Failed, FAILED_SENTENCE),
             };
             let (parent_id, name) = pending.place();
             let Some(parent) = self.entry(parent_id)? else {
@@ -2669,7 +2686,7 @@ impl Files {
             } else {
                 format!("{path}/{name}")
             };
-            places.push((pending.drive.clone(), rel, sentence));
+            places.push((pending.drive.clone(), rel, problem, sentence));
         }
         Ok(places)
     }

@@ -12,7 +12,9 @@ use base64::Engine as _;
 use keeper_accounts_api::Role;
 use keeper_files::module::{answer, put};
 use keeper_files::readonly::Writes;
-use keeper_files::writeback::{WriteBack, WriteBackProblem};
+use keeper_files::writeback::{
+    WriteBack, WriteBackProblem, KEPT_BESIDE_SENTENCE, UNDER_ANOTHER_NAME_SENTENCE,
+};
 use keeper_files::{Files, Layout, Relies, Target, PHONE_FETCH_BUDGET_BYTES};
 use keeper_files_api::rows::{Lifecycle, Operation};
 use keeper_ports::{Replica, ReplicaError};
@@ -21,7 +23,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
-use crate::phone::{transfer, Knobs, World, DRIVE, SERVER_URL};
+use crate::phone::{transfer, Knobs, World, DRIVE, SERVER_URL, SETTLE};
 
 const DOMAIN: &str = "alpha";
 const OLD: &str = "the first line\n";
@@ -559,6 +561,8 @@ fn live_with(world: &World, text: &str) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fate {
     EverythingAway,
+    /// The server is there, and the store it sends the bytes to is not.
+    StoreAway,
     ChangeStanding,
     RefusedForGood,
     PutOff,
@@ -590,6 +594,7 @@ macro_rules! the_folder_over_a_waiting_save {
 
 the_folder_over_a_waiting_save! {
     held_everything_away: EverythingAway, HeldTheFile;
+    held_store_away: StoreAway, HeldTheFile;
     held_change_standing: ChangeStanding, HeldTheFile;
     held_refused_for_good: RefusedForGood, HeldTheFile;
     held_put_off: PutOff, HeldTheFile;
@@ -597,6 +602,7 @@ the_folder_over_a_waiting_save! {
     held_heard_while_it_is_written: HeardWhileItIsWritten, HeldTheFile;
     held_unknown_not_accepted: UnknownNotAccepted, HeldTheFile;
     never_held_everything_away: EverythingAway, NeverHeldIt;
+    never_held_store_away: StoreAway, NeverHeldIt;
     never_held_change_standing: ChangeStanding, NeverHeldIt;
     never_held_refused_for_good: RefusedForGood, NeverHeldIt;
     never_held_put_off: PutOff, NeverHeldIt;
@@ -610,6 +616,7 @@ impl Fate {
     fn befalls(self, world: &World, dev: &Device, map: String, over: Arc<AtomicBool>) {
         match self {
             Self::EverythingAway => return dev.stands(world, Stands::Away),
+            Self::StoreAway => return world.store.set_reachable(false),
             Self::ChangeStanding => return dev.stands(world, Stands::Unsent),
             Self::RefusedForGood => {
                 let breaks = move |params: &Value| params.to_string().contains(&map);
@@ -755,6 +762,280 @@ fn written_in_the_folder(fate: Fate, folder: Folder) {
             "{cell}: the map's words are a version"
         );
     }
+}
+
+/// Everything else of a pass, while two files of the folder wait behind saves from the map that come to
+/// no end: each of these is a test of its own.
+macro_rules! a_file_that_waits_holds_back_nothing_else {
+    ($($cell:ident: $fate:ident;)*) => {
+        mod a_file_that_waits_holds_back_nothing_else {
+            use super::{everything_else_goes_on, Fate};
+            $(#[test] fn $cell() { everything_else_goes_on(Fate::$fate); })*
+        }
+    };
+}
+
+a_file_that_waits_holds_back_nothing_else! {
+    store_away: StoreAway;
+    put_off: PutOff;
+    unknown_accepted: UnknownAccepted;
+    unknown_not_accepted: UnknownNotAccepted;
+}
+
+fn everything_else_goes_on(fate: Fate) {
+    // What needs the store waits for it with the saves. Where no answer is heard, the pass ends at the first
+    // command without one, whatever waits: one deletion is all that can be seen to go there.
+    let has_store = fate != Fate::StoreAway;
+    let hears = fate != Fate::UnknownAccepted;
+    let world = World::new();
+    let second = world.server.create_drive("owner", "second");
+    let of = |name: &str| world.file(&world.root, name, OLD.as_bytes());
+    let [a, z, gone, moved, edited, theirs, left, idle] = [
+        "a.md",
+        "z.md",
+        "gone.md",
+        "moved.md",
+        "edited.md",
+        "theirs.md",
+        "left.md",
+        "idle.md",
+    ]
+    .map(of);
+    let gone_there = world.file(&second, "gone.md", OLD.as_bytes());
+    let dev = device(&world, true);
+    let there = TempDir::new().expect("a second folder");
+    dev.files.set_folder("second", there.path()).expect("bound");
+    for id in [
+        &a,
+        &z,
+        &gone,
+        &moved,
+        &edited,
+        &theirs,
+        &left,
+        &idle,
+        &gone_there,
+    ] {
+        dev.files
+            .materialize(&entry(id), &mut |_| {})
+            .expect("here");
+        if *id != idle {
+            dev.files.pin(&entry(id), &mut |_| {}).expect("pinned");
+        }
+    }
+    // Two passes to the time a file takes to settle, so that two files can be out of step.
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(SETTLE);
+    let mut step = || {
+        dev.knobs.advance(SETTLE / 2);
+        let report = dev.files.write_back(&mut wb).expect("a pass");
+        if hears {
+            let _ = dev.files.on_round();
+        }
+        report.drive(DRIVE).expect("the drive").clone()
+    };
+    for _ in 0..4 {
+        step();
+    }
+    let map = format!("{OLD}from the map\n");
+    dev.opened(&a);
+    dev.opened(&z);
+    let over = Arc::new(AtomicBool::new(false));
+    fate.befalls(&world, &dev, sha(map.as_bytes()), over);
+    for id in [&a, &z] {
+        dev.saves(id, &map, &dev.got(id)).expect("kept");
+    }
+    fs::write(dev.path("a.md"), "a program's a\n").expect("written");
+    step();
+    fs::write(dev.path("z.md"), "a program's z\n").expect("written");
+    for _ in 0..3 {
+        step();
+    }
+    let both_wait = |report: &keeper_files::writeback::DriveWriteBack, when: &str| {
+        for name in ["a.md", "z.md"] {
+            let mut lines = report.problems.iter().filter(|line| line.path == name);
+            let waits = lines.any(|line| line.problem == WriteBackProblem::AfterASave);
+            assert!(waits, "{fate:?}: {name} {when}: {report:?}");
+        }
+        assert!(report.settling.is_empty(), "{fate:?} {when}: {report:?}");
+    };
+    for n in 1..=3 {
+        both_wait(&step(), &format!("in pass {n}"));
+    }
+
+    fs::remove_file(dev.path("gone.md")).expect("deleted");
+    if hears {
+        fs::remove_file(there.path().join("gone.md")).expect("deleted");
+        fs::write(dev.path("edited.md"), "edited\n").expect("written");
+        fs::write(dev.path("fresh.md"), "fresh\n").expect("written");
+        dev.files.set_release_ttl(DRIVE, 1).expect("a clock");
+        fs::rename(dev.path("moved.md"), dev.path("named.md")).expect("moved");
+        let newer = world.store.seed(b"theirs\n");
+        world.server.replace_file("owner", &theirs, &newer, 7);
+        world.server.delete_entry("owner", &left);
+        dev.replica.pull();
+    }
+    for _ in 0..if hears { 8 } else { 2 } {
+        step();
+    }
+    let is_live = |id: &str| world.server.entry(id).expect("known").lifecycle == Lifecycle::Live;
+    assert!(!is_live(&gone), "{fate:?}: deleted here");
+    let on_disk = |name: &str| fs::read_to_string(dev.path(name)).ok();
+    if hears && has_store {
+        assert_eq!(live_with(&world, "edited\n"), 1, "{fate:?}: changed here");
+        assert_eq!(live_with(&world, "fresh\n"), 1, "{fate:?}: made here");
+        assert_eq!(on_disk("idle.md"), None, "{fate:?}: let go");
+        let brought = on_disk("theirs.md");
+        assert_eq!(brought.as_deref(), Some("theirs\n"), "{fate:?}: brought");
+    }
+    if hears {
+        assert!(!is_live(&gone_there), "{fate:?}: deleted in another drive");
+        let named = world.server.entry(&moved).expect("known").name;
+        assert_eq!(named, "named.md", "{fate:?}: moved here");
+        assert_eq!(on_disk("left.md"), None, "{fate:?}: deleted elsewhere");
+    }
+    both_wait(&step(), "at the end");
+    let saves = dev.files.pending().expect("queue");
+    let saves = saves
+        .iter()
+        .filter(|put| put.content_id == sha(map.as_bytes()));
+    assert_eq!(saves.count(), 2, "{fate:?}: both saves still stand");
+    assert_eq!(on_disk("a.md").as_deref(), Some("a program's a\n"));
+    assert_eq!(on_disk("z.md").as_deref(), Some("a program's z\n"));
+}
+
+/// The save that goes first keeps failing: the card names the file that waits and the save that fails,
+/// each in its line, and the way out it names is one.
+#[test]
+fn the_card_names_what_waits_what_fails_and_the_way_out() {
+    let world = World::new();
+    let id = world.file(&world.root, "a.md", OLD.as_bytes());
+    let dev = device(&world, true);
+    dev.files
+        .materialize(&entry(&id), &mut |_| {})
+        .expect("here");
+    dev.pass();
+    dev.opened(&id);
+    let map = format!("{OLD}from the map\n");
+    let over = Arc::new(AtomicBool::new(false));
+    Fate::PutOff.befalls(&world, &dev, sha(map.as_bytes()), over);
+    dev.saves(&id, &map, &dev.got(&id)).expect("kept");
+    fs::write(dev.path("a.md"), "the program's\n").expect("written");
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(0);
+    let mut lines = Vec::new();
+    for _ in 0..6 {
+        dev.knobs.advance(60 * 60 * 1_000);
+        let report = dev.files.write_back(&mut wb).expect("a pass");
+        lines.clone_from(&report.drive(DRIVE).expect("the drive").problems);
+    }
+    let of = |problem| {
+        let lines = lines.iter().filter(move |line| line.problem == problem);
+        lines.map(|line| (line.path.as_str(), line.sentence.as_str()))
+    };
+    let waits: Vec<_> = of(WriteBackProblem::AfterASave).collect();
+    assert_eq!(waits.len(), 1, "{lines:?}");
+    assert_eq!(waits[0].0, "a.md");
+    let fails: Vec<_> = of(WriteBackProblem::Failed).collect();
+    assert_eq!(fails.len(), 1, "{lines:?}");
+    assert_eq!(fails[0].0, "a.md");
+    assert!(
+        fails[0].1.ends_with(UNDER_ANOTHER_NAME_SENTENCE),
+        "{lines:?}"
+    );
+
+    fs::rename(dev.path("a.md"), dev.path("mine.md")).expect("under another name");
+    dev.pass();
+    assert_eq!(live_with(&world, "the program's\n"), 1, "it went at once");
+    assert_eq!(
+        on_the_server(&world, &[OLD], &id),
+        OLD,
+        "and passed nothing"
+    );
+}
+
+/// A save the server refused for good gives way to what the folder has, and goes beside it: while it is on
+/// its way the card says where the words are.
+#[test]
+fn the_card_says_where_a_refused_save_went() {
+    let world = World::new();
+    let id = world.file(&world.root, "a.md", OLD.as_bytes());
+    let dev = device(&world, true);
+    dev.files
+        .materialize(&entry(&id), &mut |_| {})
+        .expect("here");
+    dev.pass();
+    dev.opened(&id);
+    let map = format!("{OLD}from the map\n");
+    let over = Arc::new(AtomicBool::new(false));
+    Fate::RefusedForGood.befalls(&world, &dev, sha(map.as_bytes()), over);
+    dev.saves(&id, &map, &dev.got(&id)).expect("kept");
+    fs::write(dev.path("a.md"), "the program's\n").expect("written");
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(0);
+    let mut told = Vec::new();
+    for _ in 0..3 {
+        let report = dev.files.write_back(&mut wb).expect("a pass");
+        told.extend(report.drive(DRIVE).expect("the drive").problems.clone());
+    }
+    let queue = dev.files.pending().expect("queue");
+    let copy = queue.iter().find(|put| put.conflict_of.is_some());
+    let name = copy.expect("it waits as a copy").place().1.to_owned();
+    let line = told.iter().find(|line| line.path == name);
+    let line = line.expect("the copy is named");
+    assert_eq!(line.sentence, KEPT_BESIDE_SENTENCE, "{told:?}");
+}
+
+/// The bytes this thread read so far, of any file.
+#[cfg(target_os = "linux")]
+fn read_so_far() -> u64 {
+    let io = fs::read_to_string("/proc/thread-self/io").expect("what the kernel counts");
+    let read = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+    read.expect("rchar").parse().expect("a number")
+}
+
+/// A large file is read to see that it changed, and to send it: asking what waits for it costs no reading
+/// where nothing does, and one that waits is read once, not in every pass.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_file_is_read_no_more_often_for_what_may_wait() {
+    const LARGE: usize = 4 << 20;
+    let world = World::new();
+    let id = world.file(&world.root, "a.bin", &vec![b'a'; LARGE]);
+    let dev = device(&world, true);
+    dev.files
+        .materialize(&entry(&id), &mut |_| {})
+        .expect("here");
+    dev.pass();
+    dev.stands(&world, Stands::Away);
+    // With no way to the store nothing goes up: what is read is read to look at it.
+    let away = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        None,
+        &Layout::under(dev.state.path()),
+    )
+    .expect("files")
+    .with_probes(dev.knobs.probes());
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(0);
+    let mut read_in = |passes: usize| {
+        let before = read_so_far();
+        for _ in 0..passes {
+            let _ = away.write_back(&mut wb).expect("a pass");
+        }
+        (read_so_far() - before) as f64 / LARGE as f64
+    };
+    let _ = read_in(2);
+    fs::write(dev.path("a.bin"), vec![b'b'; LARGE]).expect("written");
+    let times = read_in(2);
+    assert!((1.9..2.5).contains(&times), "read {times} times");
+    let queue = away.pending().expect("queue");
+    assert_eq!(queue.len(), 1, "{queue:?}");
+
+    // Words from the map go first now, and the folder's file waits for them.
+    dev.saves(&id, "typed\n", &dev.got(&id)).expect("kept");
+    fs::write(dev.path("a.bin"), vec![b'c'; LARGE]).expect("written");
+    let times = read_in(2);
+    assert!((0.9..1.5).contains(&times), "read {times} times to wait");
+    let times = read_in(6);
+    assert!(times < 0.5, "read {times} times while it waits");
 }
 
 /// No save from the map at all: a program writes a file whose folder never had it, and the server does not
