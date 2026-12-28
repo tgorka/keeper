@@ -5,6 +5,7 @@
  */
 import { fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
+import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { PlacesList } from "@/components/graph-journey/places/places-list";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import { AppShell } from "@/components/layout/app-shell";
@@ -41,6 +42,8 @@ export interface ShellAsked {
   hides?: string[];
   can?: Partial<CapabilitiesVm>;
   more?: Partial<JourneyShell>;
+  /** Places beside the fixture's. */
+  also?: PlaceVm[];
   drives?: Parameters<typeof rig>[0];
   beside?: ReactNode;
 }
@@ -51,6 +54,7 @@ export function drawShell({
   hides = [],
   can = {},
   more = {},
+  also = [],
   drives,
   beside,
 }: ShellAsked = {}) {
@@ -60,6 +64,7 @@ export function drawShell({
   const places = [
     { ...recorded, reading: { tone: "quiet" as const, text: "10 saved" } },
     ...others,
+    ...also,
   ];
   giveShell({
     ...shellWith(placesPort(places, docFixture(0))),

@@ -2,10 +2,14 @@
  * What the River's map and the room over it say to each other through the shell (D-123). Types, and what the shell's own parts ask:
  * neither the map nor the room imports the other.
  */
+import { createContext, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type { MultiStoneSpec } from "@/lib/places/stone-room";
 import type { Rect } from "./room";
+
+/** What stands at the right of a bar that covers the map's: the line and `Places`. A view with a bar of its own puts it there; `null` without a map. */
+export const BarEnd = createContext<ReactNode>(null);
 
 /** The room's side of it, the same one for as long as the map stands. */
 export interface RoomDoor {
@@ -92,6 +96,8 @@ export interface RoomOnRiver {
   readonly stones?: MultiStoneSpec;
   /** It has full screen: nothing of the map is seen or heard. */
   readonly covered: boolean;
+  /** It is no step of Back and Forward: the conversation, which is only larger here than on its stone (D-122). */
+  readonly apart?: true;
   readonly door: RoomDoor;
 }
 

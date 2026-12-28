@@ -3,10 +3,12 @@
  * Inside T3's client every key is T3's; the shell hears F6, Shift+F6, F11 and Shift+F11 there.
  *
  * Alt is the app's own key on Linux alone, and AltGr, which writes ą and ł, is none (`chord.ts`). A key
- * that is held, or composes a letter, or is typed in a field, does nothing here, nor under a dialog.
+ * that is held, or composes a letter, or is typed in a field, does nothing here, nor under a dialog, nor
+ * while the map's list of places or its search stands over the view.
  */
 import { useEffect, useRef } from "react";
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
+import { viewIsUnderMap } from "@/lib/room/river-state";
 import { open } from "./sidebar/acts";
 
 export const isField = (target: EventTarget | null): boolean =>
@@ -33,7 +35,7 @@ export function useCompanionKeys(keys: CompanionKeys): void {
   latest.current = keys;
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.defaultPrevented || underDialog()) return;
+      if (event.isComposing || event.defaultPrevented || underDialog() || viewIsUnderMap()) return;
       const { key, shiftKey, altKey, ctrlKey, metaKey, repeat, target } = event;
       if (key === "F6" && !altKey && !ctrlKey && !metaKey) {
         event.preventDefault();

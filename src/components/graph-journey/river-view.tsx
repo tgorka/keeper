@@ -2377,7 +2377,7 @@ export default function RiverView({
       placeTitle: (id) => placesNow.current.get(id)?.title ?? "a place",
       placeIsHere: (id) => placesNow.current.has(id),
       drives: atlas?.drives.map(driveKey).join() ?? "",
-      room: room === null ? null : { view: room.view, title: room.title },
+      room: room === null || room.apart ? null : { view: room.view, title: room.title },
       leavingRoomForMap,
       requested: askedOfRiver,
       isRoomHere: (view) => rooms?.isHere(view) ?? room?.door.open !== undefined,

@@ -4,6 +4,10 @@
  * the id of the primary view, which stays the view's: whatever sets a view opens its room, and setting the River closes it.
  *
  * Where the map failed the view is drawn as it always was, and the room's own code comes with the first view that needs it.
+ *
+ * The companion's own view stands over the map too, in the whole window and under a bar of its own (D-120, D-122): the list of all places
+ * opens over it as over a room in full screen, and the map under it reads what needs the person. It is one mount whatever becomes of the
+ * map, for T3 Code's native view is laid over a rectangle of it, and somebody writes there.
  */
 import {
   Component,
@@ -28,6 +32,7 @@ import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { keepQuiet } from "@/lib/quiet";
 import {
+  BarEnd,
   type RoomDoor,
   type RoomGround,
   type RoomOnRiver,
@@ -57,6 +62,7 @@ import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { hasHeldKeys, refocusOnceReleased } from "@/lib/stores/companion-inside";
 import { hiddenViews } from "@/lib/stores/hidden-views";
 import {
+  COMPANION_VIEW,
   holdViewDoor,
   type PrimaryView,
   primaryViewStore,
@@ -119,11 +125,26 @@ export interface GroundProps {
   view: { id: RoomView; title: string } | null;
   /** The view as it is drawn anywhere. */
   pane: ReactNode;
+  /** The companion's own view, in the place of `view` and `pane`. */
+  whole?: ReactNode;
+  /** `false`: there is no map to stand over, and only `whole` is drawn. */
+  map?: boolean;
   /** What becomes of the map under full screen: a test asks for the other one. */
   under?: UnderFullScreen;
 }
 
-export function Ground({ view, pane, under = UNDER_FULL_SCREEN }: GroundProps) {
+/** What the map is told of the companion's view. Its rock, while the list of places stands over it, is one of a single column. */
+const WHOLE = { id: COMPANION_VIEW, title: "Companion" };
+const WHOLE_ASKS: RoomAsked = { width: 640 };
+type Over = RoomView | typeof COMPANION_VIEW;
+
+export function Ground({
+  view,
+  pane,
+  whole = null,
+  map = true,
+  under = UNDER_FULL_SCREEN,
+}: GroundProps) {
   const [roomFailed, setRoomFailed] = useState(false);
   const [mapFailed, setMapFailed] = useState(false);
   const id = view?.id ?? null;
@@ -172,6 +193,8 @@ export function Ground({ view, pane, under = UNDER_FULL_SCREEN }: GroundProps) {
     <Standing
       view={view}
       pane={pane}
+      whole={whole}
+      map={map && !(mapFailed && whole !== null)}
       under={under}
       onMapFailed={onMapFailed}
       onRoomFailed={onRoomFailed}
@@ -212,30 +235,35 @@ function isRoomHere(view: string): boolean {
 function Standing({
   view,
   pane,
+  whole,
+  map,
   under,
   onMapFailed,
   onRoomFailed,
 }: Required<GroundProps> & { onMapFailed(failed: boolean): void; onRoomFailed(): void }) {
-  const id = view?.id ?? null;
-  const roomIdRef = useRef<RoomView | null>(id);
+  const isWhole = whole !== null;
+  const over: { id: Over; title: string } | null = isWhole ? WHOLE : view;
+  const id = over?.id ?? null;
+  const roomIdRef = useRef<Over | null>(id);
   roomIdRef.current = id;
   // Mirror `<Ground>`'s live mount state so Linux `Alt+1..5` yield to River flags only
-  // while `river-view.tsx` is actually mounted to handle them (never in Settings/Keeperbook/Companion).
+  // while `river-view.tsx` is actually mounted to handle them (never in Keeperbook).
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
   useLayoutEffect(() => {
+    if (!map) return;
     riverGroundStore.getState().setMounted(true);
+    return () => riverGroundStore.getState().setMounted(false);
+  }, [map]);
+  useLayoutEffect(() => {
     riverGroundStore.setState({
       focus: () => {
         if (room.current !== null) room.current.focus();
         else findOpener(null, ground.current)?.focus({ preventScroll: true });
       },
     });
-    return () => {
-      riverGroundStore.getState().setMounted(false);
-      riverGroundStore.setState({ focus: null });
-    };
+    return () => riverGroundStore.setState({ focus: null });
   }, []);
   const walkHandlers = useRef<RoomWalkHandlers | null>(null);
   const roomPlaces = useRef(new Map<string, RoomPlaceIds>());
@@ -248,7 +276,7 @@ function Standing({
     [],
   );
   const [size, setSize] = useState<RoomSize | null>(null);
-  const [need, setNeed] = useState<{ of: RoomView; px: number } | null>(null);
+  const [need, setNeed] = useState<{ of: Over; px: number } | null>(null);
 
   // ── What the room was opened by ──
 
@@ -453,6 +481,8 @@ function Standing({
       isHere: isRoomHere,
       mayLeave: (commit, stays) => {
         if (roomIdRef.current === null) commit();
+        // It is no step of its own, so the step does not lead off it by itself.
+        else if (roomIdRef.current === COMPANION_VIEW) leave(commit, stays);
         else pass(commit, { toMap: false, plain: false, stays });
       },
       show: (target) => {
@@ -470,7 +500,7 @@ function Standing({
       },
       reportMapPlace: (snapshot) => setWindowMapPlace(snapshot),
     }),
-    [pass, runKeepingDrafts, overView],
+    [pass, leave, runKeepingDrafts, overView],
   );
   const openList = useCallback(() => overView(walkHandlers.current?.list), [overView]);
   const onBack = useCallback(() => {
@@ -492,7 +522,8 @@ function Standing({
     for (const key of roomPlaces.current.keys()) {
       if (key !== id) roomPlaces.current.delete(key);
     }
-    setWindowRoom(id, id === null ? undefined : roomPlaces.current.get(id));
+    if (id === null || !isRoomView(id)) setWindowRoom(null);
+    else setWindowRoom(id, roomPlaces.current.get(id));
   }, [id]);
   useEffect(
     () => () => {
@@ -505,16 +536,16 @@ function Standing({
 
   // ── The map under it ──
 
-  const asked: RoomAsked | null = view === null ? null : ROOMS[view.id];
+  const asked: RoomAsked | null = isWhole ? WHOLE_ASKS : view === null ? null : ROOMS[view.id];
   const needPx = need?.of === id ? need.px : 0;
   const width = asked === null ? 0 : Math.max(asked.width, needPx);
   const prefer = asked?.prefer;
   const height = asked?.height;
   const stones = needPx > 0 ? undefined : asked?.stones;
   // What is asked for over the view, the search or the list of places, is the map's: full screen makes way for it too.
-  const covered = id !== null && size === "full" && !makesWay;
+  const covered = id !== null && (isWhole || size === "full") && !makesWay;
   isCovered.current = covered;
-  const title = view?.title ?? "";
+  const title = over?.title ?? "";
   const onRiver = useMemo<RoomOnRiver | null>(
     () =>
       id === null
@@ -527,16 +558,25 @@ function Standing({
             ...(height === undefined ? {} : { height }),
             ...(stones === undefined ? {} : { stones }),
             covered,
+            ...(isWhole ? { apart: true } : {}),
             door,
           },
-    [id, title, width, prefer, height, stones, covered, door],
+    [id, title, width, prefer, height, stones, covered, isWhole, door],
   );
   useEffect(() => (covered ? keepQuiet() : undefined), [covered]);
-  const onStone = id !== null && size === "stone";
+  const onStone = view !== null && size === "stone";
   useLayoutEffect(() => {
     roomOnStoneStore.setState({ onStone });
     return () => roomOnStoneStore.setState({ onStone: false });
   }, [onStone]);
+  const end = useMemo(
+    () => (
+      <Suspense fallback={null}>
+        <RoomEnd onPlaces={openList} />
+      </Suspense>
+    ),
+    [openList],
+  );
 
   return (
     <div
@@ -548,7 +588,7 @@ function Standing({
         pressed.current = on === null ? null : { on, at: performance.now() };
       }}
     >
-      {!(covered && under === "unmounted") && (
+      {map && !(covered && under === "unmounted") && (
         <div
           className={cn("flex min-h-0 min-w-0 flex-1", covered && "invisible")}
           inert={covered}
@@ -572,11 +612,7 @@ function Standing({
               onForward={onForward}
               onPlace={onPlace}
               onSize={setSize}
-              end={
-                <Suspense fallback={null}>
-                  <RoomEnd onPlaces={openList} />
-                </Suspense>
-              }
+              end={end}
               onNeed={(px) =>
                 setNeed((was) => (was?.of === view.id && was.px === px ? was : { of: view.id, px }))
               }
@@ -586,6 +622,76 @@ function Standing({
           </Suspense>
         </RoomBoundary>
       )}
+      {isWhole && (
+        <Whole handle={room} makesWay={makesWay} onLeave={onLeave}>
+          <BarEnd value={map ? end : null}>{whole}</BarEnd>
+        </Whole>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The box of the companion's view: as large as the ground, over the map, and out of reach while something of the map's is unfolded over
+ * it. A native view that lies on a part of it goes by that (`agents-inside/slot.ts`), so nothing in it is mounted again.
+ */
+function Whole({
+  handle,
+  makesWay,
+  onLeave,
+  children,
+}: {
+  handle: RefObject<RoomHandle | null>;
+  makesWay: boolean;
+  onLeave(): void;
+  children: ReactNode;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const lastIn = useRef<HTMLElement | null>(null);
+  const now = useRef({ makesWay, onLeave });
+  now.current = { makesWay, onLeave };
+  useLayoutEffect(() => {
+    const mine: RoomHandle = {
+      box: () => box.current,
+      ask: () => null,
+      // The step before it on the map is where the map stands: Back leads there, and no further.
+      within: () => {
+        now.current.onLeave();
+        return true;
+      },
+      back: () => now.current.onLeave(),
+      // Once what stood over it has gone.
+      focus: () =>
+        void requestAnimationFrame(() => {
+          const last = lastIn.current;
+          const at = box.current?.contains(last)
+            ? last
+            : box.current?.querySelector<HTMLElement>("[data-view-home]");
+          at?.focus({ preventScroll: true });
+        }),
+      owns: ({ target }) =>
+        !now.current.makesWay && target instanceof Node && box.current?.contains(target) === true,
+    };
+    handle.current = mine;
+    return () => {
+      if (handle.current === mine) handle.current = null;
+    };
+  }, [handle]);
+  return (
+    <div
+      ref={box}
+      data-whole=""
+      data-hidden={makesWay ? "" : undefined}
+      inert={makesWay}
+      className={cn(
+        "absolute inset-0 z-[21] flex min-h-0 min-w-0 bg-background",
+        makesWay && "invisible",
+      )}
+      onFocusCapture={(event) => {
+        lastIn.current = event.target;
+      }}
+    >
+      {children}
     </div>
   );
 }

@@ -40,6 +40,7 @@ import { COMPANION_PLACE_ID } from "@/lib/places/requested-place";
 import { LEAST_VIEW } from "@/lib/places/stone-room";
 import { companionStore, useCompanion } from "@/lib/stores/companion";
 import {
+  COMPANION_VIEW,
   companionInsideStore,
   detachCompanion,
   inView,
@@ -48,6 +49,7 @@ import {
   stoneAnew,
   useCompanionInside,
 } from "@/lib/stores/companion-inside";
+import { usePrimaryView } from "@/lib/stores/primary-view";
 import { cn } from "@/lib/utils";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import { BAR_BUTTON, CompanionWays, NOT_DETACHED } from "./companion-ways";
@@ -292,6 +294,9 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   } | null>(null);
 
   useLayoutEffect(standOnStone, []);
+  // The map stands under the whole window too, and this with it. The client is laid over one of the two: that one alone speaks to the
+  // shell, or the word of this one, that it is out of sight, would be the last and take the client off the screen.
+  const inWhole = usePrimaryView() === COMPANION_VIEW;
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -564,9 +569,9 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   const left = useCompanionInside((s) => s.left);
   const heard = useRef(left);
   useEffect(() => {
-    if (left !== heard.current && left !== null) regions[1].enter();
+    if (left !== heard.current && left !== null && !inWhole) regions[1].enter();
     heard.current = left;
-  }, [left, regions]);
+  }, [left, regions, inWhole]);
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       const { key, shiftKey, altKey, ctrlKey, metaKey, repeat, isComposing } = event;
@@ -642,12 +647,14 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
         <CompanionWays full={false} onDetach={detach} />
       </header>
       <div ref={slotHost} className="stone-slot">
-        <CompanionSlot
-          ref={slot}
-          brings={false}
-          taken={listing || confirming !== null}
-          least={LEAST_VIEW}
-        />
+        {!inWhole && (
+          <CompanionSlot
+            ref={slot}
+            brings={false}
+            taken={listing || confirming !== null}
+            least={LEAST_VIEW}
+          />
+        )}
         {listing && (
           <Links
             links={links}

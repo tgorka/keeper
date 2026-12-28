@@ -290,13 +290,18 @@ export function AppShell() {
   // window below 768px keeps River mounted (allowing FileWorkspace's narrow switcher, C1-REQ-19)
   // rather than dropping the person into PhoneShell's Inbox. Reduced-capability mobile builds
   // still always use PhoneShell (AD-189).
-  // The companion's own view takes the menu's place too, so no module contributes it (D-120).
+  // The shell draws the companion's own view, and no module contributes it (D-120).
   const companionHere = useOpensHere() && primaryView === COMPANION_VIEW;
   const phoneLayout =
     phone &&
     (isReducedCapabilityPlatform(capabilityState) || (view?.id !== "journey" && !companionHere));
+  const room =
+    !companionHere && activeView !== undefined && isRoomView(activeView.id)
+      ? { id: activeView.id, title: activeView.title }
+      : null;
   // The side menu is hidden where `Places` holds all of it, unless this device's person wants it; never where nothing else leads out.
-  const menuShows = useSideMenuShows(inGround);
+  // The companion's own view stands over the River too, and has `Places` in its bar.
+  const menuShows = useSideMenuShows(inGround || (companionHere && riverHere));
   useSideMenuShortcut(!phoneLayout);
   const menuSaid = useSideMenu((s) => s.said);
   // Whether ANY panel is holding something (Story 59.13).
@@ -477,17 +482,12 @@ export function AppShell() {
                   />
                 </SystemHints.Provider>
               )}
-              {companionHere ? (
-                <LazyCompanionView />
-              ) : inGround ? (
+              {companionHere || inGround ? (
+                // One element through all of them: the map is one mount, and the conversation is, whatever becomes of the map.
                 <Ground
-                  view={
-                    isRoomView(activeView.id)
-                      ? { id: activeView.id, title: activeView.title }
-                      : null
-                  }
+                  view={room}
                   pane={
-                    activeView.id === RIVER_VIEW ? null : activeView.component === null ? (
+                    room === null ? null : activeView?.component == null ? (
                       <ChatsRoom />
                     ) : (
                       <>
@@ -500,6 +500,8 @@ export function AppShell() {
                       </>
                     )
                   }
+                  whole={companionHere ? <LazyCompanionView /> : null}
+                  map={riverHere || !companionHere}
                 />
               ) : view === undefined ? (
                 <ChatsRoom />
