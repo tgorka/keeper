@@ -8,7 +8,9 @@ use keeper_graph_api::{Cypher, GraphCypherProblemVm, GraphCypherVm, SearchIndex}
 use keeper_ports::Source;
 use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::Value as Json;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tracing::field::DisplayValue;
 
 use super::{MAX_ROWS, PARAMS};
 
@@ -19,6 +21,8 @@ pub(crate) static RUNS: Places = Places::of(3);
 pub(crate) static CHECKS: Places = Places::of(8);
 /// How long a query waits for its turn, of the seconds it has in all.
 pub(crate) const TURN: Duration = Duration::from_secs(2);
+/// From here on a query is slow, and the log says where its time went.
+const SLOW: Duration = Duration::from_millis(500);
 
 /// So many at once, and the others wait, the first of them first. One place
 /// is kept for the person at this device: agents and others on the socket ask
@@ -147,8 +151,61 @@ pub(super) fn nothing(source: &Source, revision: u64) -> GraphCypherVm {
     }
 }
 
+/// What the log calls a query: the first eight digits of its text's SHA-256, always the same for
+/// the same text. One that is only checked has no name there: it is asked again with every few
+/// letters typed, and so short a text can be guessed from its digits.
+fn called(input: &Cypher) -> Option<DisplayValue<String>> {
+    (!input.check).then(|| {
+        let digest = Sha256::digest(&input.query);
+        tracing::field::display(
+            digest[..4]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    })
+}
+
+fn ms(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One line for a query that took long: how long it waited for its turn, then for the graph to
+/// be in memory, then ran. The second counts the reading of any other domain's graph it waited
+/// behind. `at` is when it was asked, had its turn and had the graph, or was told it has none.
+pub(super) fn tell_if_slow(source: &Source, input: &Cypher, at: [Instant; 3]) {
+    let [begun, entered, ready] = at;
+    if begun.elapsed() < SLOW {
+        return;
+    }
+    tracing::info!(
+        target: "keeper::graph",
+        domain = %source.database,
+        query = called(input),
+        check = input.check,
+        waited_ms = ms(entered.duration_since(begun)),
+        graph_ms = ms(ready.duration_since(entered)),
+        ran_ms = ms(ready.elapsed()),
+        "a slow query"
+    );
+}
+
+/// One line for a graph that took long to read into memory, with its own time alone.
+pub(super) fn tell_if_slowly_read(domain: &str, took: Duration, read: bool) {
+    if took >= SLOW {
+        tracing::info!(target: "keeper::graph", domain = %domain, took_ms = ms(took), read, "a graph slowly read into memory");
+    }
+}
+
 /// Too many queries run already. No words of this one are at fault.
 fn busy(source: &Source, input: &Cypher, begun: Instant) -> GraphCypherVm {
+    tracing::info!(
+        target: "keeper::graph",
+        domain = %source.database,
+        query = called(input),
+        check = input.check,
+        "a query got no turn"
+    );
     let mut vm = nothing(source, source.replica.state().rows);
     let end = keeper_cypher::utf16(&input.query, input.query.len());
     vm.problem = Some(GraphCypherProblemVm {
