@@ -128,7 +128,7 @@ import { menuPoint, type RiverMenuEntry, wantsNativeContextMenu } from "./contex
 import { useDriveIcons } from "./drive-icons";
 import { type DriveLook, DriveLookContext } from "./drive-marks";
 import { useFilePress } from "./file-press";
-import { heard, wholeOf } from "./heard";
+import { heard, pressedNow, underWay, wholeOf } from "./heard";
 import { LaterInboxDrop } from "./inbox-drop-later";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import {
@@ -2884,7 +2884,7 @@ export default function RiverView({
       leave(asked, may, go, stays);
     });
   };
-  const goNodeLink = async (
+  const landAt = async (
     link: string,
     onMissing?: () => void,
     open?: RequestRiverNodeOptions["open"],
@@ -2922,6 +2922,19 @@ export default function RiverView({
       viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
     }
     return located || null;
+  };
+  /**
+   * What was pressed for a file shows that until the file's frame stands. By now only where the file lies was
+   * looked up: its stone is still gone to, and the frame loaded.
+   */
+  const goNodeLink: typeof landAt = (link, onMissing, open, bare) => {
+    const pressed = open ? pressedNow() : null;
+    const going = landAt(link, onMissing, open, bare);
+    void underWay(
+      going.then((at) => (at === null ? undefined : OPEN_FILE.load())),
+      pressed,
+    );
+    return going;
   };
   /** The file itself, as its own press opens it, over the stone of a feature it is a row of. */
   const goFile = async (link: string, through: string | null) => {
@@ -3006,7 +3019,7 @@ export default function RiverView({
         void goLink(target.link, through);
         return;
       case "file":
-        void goFile(target.link, through);
+        void underWay(goFile(target.link, through));
         return;
       case "place":
         target.first?.();
