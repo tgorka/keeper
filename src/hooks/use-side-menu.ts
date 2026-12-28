@@ -5,8 +5,9 @@
 import { type FocusEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { readChord, underDialog } from "@/lib/chord";
+import { drawnStore } from "@/lib/places/published";
 import { riverGroundStore, useRiverState } from "@/lib/room/river-state";
-import { toggleSideMenu } from "@/lib/side-menu";
+import { tellOfHiddenMenu, toggleSideMenu } from "@/lib/side-menu";
 import { MAP_COMES_MS, sideMenuShows, sideMenuStore, useSideMenu } from "@/lib/stores/side-menu";
 
 /** `inGround`: what the person is in stands over the map (`ground.tsx`), whose bars have `Places`. */
@@ -35,7 +36,24 @@ export function useSideMenuShows(inGround: boolean): boolean {
     sideMenuStore.setState({ stands, forced });
     return () => sideMenuStore.setState({ stands: false, forced: false });
   }, [stands, forced]);
+  useFirstTime(river === "there" && !stands);
   return stands;
+}
+
+/** Whoever comes up without the menu is told once, as soon as the map has drawn and somebody can see it. */
+function useFirstTime(hidden: boolean): void {
+  const told = useSideMenu((s) => s.told);
+  const drawn = useStore(drawnStore, (s) => s.drawn);
+  const due = hidden && drawn && !told;
+  useEffect(() => {
+    if (!due) return;
+    const tell = () => {
+      if (document.visibilityState !== "hidden") tellOfHiddenMenu();
+    };
+    tell();
+    document.addEventListener("visibilitychange", tell);
+    return () => document.removeEventListener("visibilitychange", tell);
+  }, [due]);
 }
 
 /**

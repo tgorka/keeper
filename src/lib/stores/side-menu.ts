@@ -35,9 +35,10 @@ export function sideMenuShows({ setting, river, inGround, notYetMs }: SideMenuAs
 }
 
 export const SIDE_MENU_COOKIE = "keeper_side_menu";
-const KEPT = ["shown"] as const;
+/** `told`: this device was told once that the menu is hidden and how it comes back, or somebody here has moved it by themselves. */
+const KEPT = ["shown", "told"] as const;
 type Kept = Record<(typeof KEPT)[number], boolean>;
-const FRESH: Kept = { shown: false };
+const FRESH: Kept = { shown: false, told: false };
 
 const readKept = (): Kept => readFoldFlags(readCookies(), SIDE_MENU_COOKIE, KEPT, FRESH);
 
@@ -63,7 +64,14 @@ export const useSideMenu = <T>(select: (state: SideMenuState) => T): T =>
 /** The person chose it; `said` where what they pressed does not say so itself. */
 export function showSideMenu(shown: boolean, said = ""): void {
   sideMenuStore.setState({ shown, said });
-  persistFold(foldFlagsCookie(SIDE_MENU_COOKIE, KEPT, { shown }));
+  toldOfSideMenu();
+}
+
+/** Writes the choice too: it is one cookie. */
+export function toldOfSideMenu(): void {
+  sideMenuStore.setState({ told: true });
+  const { shown } = sideMenuStore.getState();
+  persistFold(foldFlagsCookie(SIDE_MENU_COOKIE, KEPT, { shown, told: true }));
 }
 
 /** Test-only: as a window that has just come up reads it. */

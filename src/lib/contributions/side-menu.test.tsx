@@ -4,6 +4,7 @@
  */
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SidebarPane } from "@/components/layout/sidebar-pane";
 
@@ -33,12 +34,15 @@ vi.mock("@/components/keeperbook/keeperbook-view", () => ({
   default: () => <section aria-label="The shelf" />,
 }));
 
+import { AppToaster } from "@/components/layout/app-toaster";
 import { BackgroundSection } from "@/components/settings/settings-dialog";
 import { readCookies } from "@/components/ui/cookie-writer";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { AccountVm } from "@/lib/ipc/client";
+import { drawnStore } from "@/lib/places/published";
 import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { chooseRoomSize } from "@/lib/room/rooms";
+import { FIRST_TIME_MS } from "@/lib/side-menu";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
 import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
@@ -88,7 +92,9 @@ beforeEach(() => {
   menu.drawn = 0;
 });
 afterEach(() => {
+  toast.dismiss();
   cleanup();
+  drawnStore.setState({ drawn: false });
   vi.useRealTimers();
   sideMenuKept();
   resetSidebarFoldForTest();
@@ -139,6 +145,66 @@ describe("a start", () => {
   });
 });
 
+describe("the first time", () => {
+  const notice = () => toast.getToasts().find(({ id }) => id === "side-menu");
+  const told = () => screen.queryByText(/^The side menu is hidden\. Places has every view/);
+  /** The map says that it has drawn through the port of its places. */
+  const start = () => drawShell({ beside: <AppToaster />, says: true });
+
+  it("says once on a device that the menu is hidden and how it comes back, and goes by itself", async () => {
+    const first = start();
+    await mapStands();
+    expect(await screen.findByText(/^The side menu is hidden/)).toHaveTextContent(
+      "The side menu is hidden. Places has every view, and Alt Shift B brings the menu back.",
+    );
+    expect(notice()).toMatchObject({ duration: FIRST_TIME_MS });
+    toast.dismiss();
+    first.unmount();
+    readSideMenuForTest();
+    start();
+    await mapStands();
+    await settle();
+    expect(told()).toBeNull();
+    expect(sideMenu()).toBeNull();
+  });
+
+  it("brings the menu back by its button, as it was folded, and for good", async () => {
+    const fold = { menu: true, groups: { spaces: true, networks: false } };
+    // biome-ignore lint/suspicious/noDocumentCookie: arranging cookie state is this test's subject
+    document.cookie = sidebarFoldCookie(fold);
+    start();
+    await mapStands();
+    fireEvent.click(await screen.findByRole("button", { name: "Show it" }));
+    expect(sideMenu()).toHaveClass("w-12");
+    expect(readSidebarFold(document.cookie)).toEqual(fold);
+    readSideMenuForTest();
+    expect(sideMenuStore.getState()).toMatchObject({ shown: true, told: true });
+  });
+
+  it("is not said where the menu stands, nor to whoever has moved it", async () => {
+    sideMenuKept(true);
+    start();
+    await mapStands();
+    await settle();
+    expect(told()).toBeNull();
+    menuChord();
+    await settle();
+    expect(sideMenu()).toBeNull();
+    expect(told()).toBeNull();
+  });
+
+  it("waits for a window that somebody can see", async () => {
+    const seen = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    start();
+    await mapStands();
+    await settle();
+    expect(told()).toBeNull();
+    seen.mockReturnValue("visible");
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    expect(await screen.findByText(/^The side menu is hidden/)).toBeInTheDocument();
+  });
+});
+
 describe("shown and hidden again", () => {
   it("by the chord, Options and the setting, with one state in all three and after a restart", async () => {
     const both = () =>
@@ -179,7 +245,7 @@ describe("shown and hidden again", () => {
     await mapStands();
     fireEvent.click(setting());
     expect(sideMenu()).toBeNull();
-    expect(readCookies()).toContain("shown%3A0");
+    expect(readCookies()).toContain("shown%3A0%7Ctold%3A1");
   });
 
   it("from a text field too, and not where an editor took the key, a key is held or a question stands", async () => {

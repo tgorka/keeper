@@ -7,6 +7,7 @@ import {
   showSideMenu,
   sideMenuShows,
   sideMenuStore,
+  toldOfSideMenu,
 } from "./side-menu";
 
 const EARLY = 0;
@@ -65,6 +66,16 @@ describe("the choice", () => {
     showSideMenu(false);
     readSideMenuForTest();
     expect(sideMenuStore.getState().shown).toBe(false);
+  });
+
+  it("counts whoever made it as told of the menu, and being told as no choice", () => {
+    expect(sideMenuStore.getState().told).toBe(false);
+    toldOfSideMenu();
+    readSideMenuForTest();
+    expect(sideMenuStore.getState()).toMatchObject({ shown: false, told: true });
+    showSideMenu(true);
+    readSideMenuForTest();
+    expect(sideMenuStore.getState()).toMatchObject({ shown: true, told: true });
   });
 
   it("is hidden where the jar holds what no build wrote", () => {

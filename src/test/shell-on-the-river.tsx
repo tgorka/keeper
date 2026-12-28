@@ -12,7 +12,7 @@ import { AppShell } from "@/components/layout/app-shell";
 import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import NeedsLine from "@/lib/contributions/needs-line";
 import type { CapabilitiesVm } from "@/lib/ipc/client";
-import { publishedStore } from "@/lib/places/published";
+import { publishedStore, showPlaces } from "@/lib/places/published";
 import { toggleSideMenu } from "@/lib/side-menu";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
@@ -46,6 +46,8 @@ export interface ShellAsked {
   also?: PlaceVm[];
   drives?: Parameters<typeof rig>[0];
   beside?: ReactNode;
+  /** Whether the map says what it shows, by which keeper knows that it has drawn. */
+  says?: boolean;
 }
 
 /** Draws keeper, and does not wait for the map: the first drawing is what some of its tests are about. */
@@ -57,6 +59,7 @@ export function drawShell({
   also = [],
   drives,
   beside,
+  says = false,
 }: ShellAsked = {}) {
   rig(drives);
   const [recorded, ...others] = placesFixture(0);
@@ -66,8 +69,9 @@ export function drawShell({
     ...others,
     ...also,
   ];
+  const port = placesPort(places, docFixture(0));
   giveShell({
-    ...shellWith(placesPort(places, docFixture(0))),
+    ...shellWith(says ? { ...port, showing: showPlaces } : port),
     placesList: async () => PlacesList,
     Line: NeedsLine,
     Accounts: AccountsInOptions,
