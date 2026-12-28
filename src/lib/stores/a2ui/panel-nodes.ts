@@ -247,7 +247,7 @@ async function followOnce(
   asked: readonly string[],
 ): Promise<Followed> {
   const owner = ownerNow();
-  if (owner.principal === null) return { page: false, nodes: false };
+  if (owner.principal === null || !place.writable) return { page: false, nodes: false };
   const { drive } = place;
   const graph = graphOf(core, place, owner.still);
   const page = await writePage(files, graph, place, folder).then(
@@ -331,6 +331,7 @@ export async function nodeChanged(
   node: string,
   to: { readonly title: string } | "gone",
 ): Promise<boolean> {
+  if (!place.writable) return false;
   try {
     const edit: GraphEditVm =
       to === "gone"

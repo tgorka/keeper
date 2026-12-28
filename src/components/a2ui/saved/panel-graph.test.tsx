@@ -353,4 +353,35 @@ describe("a saved panel in the graph, through the window", () => {
     await press(/^Saved states/);
     await waitFor(async () => expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS));
   });
+
+  it("issues no file or graph writes on a read-only drive, even when an owed entry remains", async () => {
+    world({ ...HARBOR, writable: false });
+    const { text: exported } = await store.transport.call("a2ui.state_export", {
+      surface_id: BIRDS_ID,
+    });
+    const entry = drive.write(
+      "harbor",
+      "files/panels/Dawn-bird-count/2026-06-18-0712-Dawn.panel.json",
+      exported,
+    );
+    const { oweNode } = await import("@/lib/stores/a2ui/nodes-owed");
+    oweNode(entry, [REEDS]);
+    const calls: string[] = [];
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" || op === "graph.edit") calls.push(op);
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await strip();
+    await press(/^Saved states/);
+    await row("Dawn");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(calls).toEqual([]);
+    expect(
+      graph.nodeAt("files/panels/Dawn-bird-count/2026-06-18-0712-Dawn.panel.json"),
+    ).toBeUndefined();
+  });
 });
