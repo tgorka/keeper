@@ -453,6 +453,11 @@ impl LocalStore {
         &self.domain
     }
 
+    /// The server its domain is of.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
     /// How often the domain was left on this device, by whichever process.
     pub(crate) fn departures(&self) -> Result<i64, FilesError> {
         departures(&*self.conn()?, &self.departures_key()).map_err(db_err)

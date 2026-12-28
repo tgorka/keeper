@@ -32,6 +32,7 @@ use sha2::{Digest as _, Sha256};
 use keeper_files_api::live_file::LiveTextSplice;
 
 use crate::live_editor::{apply_splices_to_str, diff_texts, splices_of_ops, Sent};
+use crate::local::laid_by::LaidBy;
 use crate::local::LocalStore;
 use crate::queue::{Pending, PendingBody, PendingOp};
 use crate::{Files, FilesError, Layout, Membership};
@@ -127,6 +128,13 @@ impl LiveDraft {
             self.membership_unverified,
             current_departures,
         )
+    }
+
+    /// Whether it holds something that the server may not have.
+    pub(crate) fn holds_unsent(&self) -> bool {
+        !self.ground_is_sure
+            || self.text != self.synced_text
+            || !(self.sent.is_empty() && self.commits.is_empty())
     }
 
     /// Whether this draft is provably from an earlier (departed) generation and may be purged.
@@ -803,13 +811,7 @@ impl LiveDrafts {
             return None;
         }
         if fresh.is_stale(current) {
-            if is_copy {
-                Self::remove(&path.with_extension(WORDS));
-                Self::remove(path);
-            } else {
-                Self::remove(path);
-                try_remove_unused_lock(&draft_lock_path(path), path);
-            }
+            self.clear_stale(path, &fresh, is_copy);
             return None;
         }
         fresh.belongs_to(current).then_some(fresh)
@@ -834,13 +836,28 @@ impl LiveDrafts {
         if !self.draft_owned_by_us(&fresh, domain, is_shared) || !fresh.is_stale(current) {
             return;
         }
-        if is_copy {
-            Self::remove(&path.with_extension(WORDS));
-            Self::remove(path);
+        self.clear_stale(path, &fresh, is_copy);
+    }
+
+    /// Take the draft at `path`, of an earlier membership, out of the way of this one: laid by when
+    /// it holds something unsent, and else deleted. One that could not be laid by stays.
+    fn clear_stale(&self, path: &Path, draft: &LiveDraft, is_copy: bool) {
+        if is_copy || draft.holds_unsent() {
+            if let Err(error) = self.lay_by(path) {
+                tracing::warn!(%error, "files: a draft from before a departure was not laid by");
+                return;
+            }
         } else {
             Self::remove(path);
+        }
+        if !is_copy {
             try_remove_unused_lock(&draft_lock_path(path), path);
         }
+    }
+
+    fn lay_by(&self, path: &Path) -> Result<(), FilesError> {
+        let state = self.dir.parent().unwrap_or(Path::new(""));
+        LaidBy::of_store(&Layout::under(state), &self.store).take_draft(path)
     }
 
     fn draft_owned_by_us(&self, draft: &LiveDraft, domain: &str, is_shared: bool) -> bool {
@@ -963,7 +980,8 @@ impl LiveDrafts {
                 continue;
             }
             if draft.is_stale(current) {
-                owned.remove();
+                // The next purge takes it out of the way.
+                owned.release_lock_only();
                 continue;
             }
             if draft.entry_id == entry_id && draft.actor == actor && draft.belongs_to(current) {
@@ -1266,15 +1284,11 @@ impl LiveDrafts {
             };
             self.draft_owned_by_us(draft, domain, is_shared)
         };
-        for path in self.with_ending("json") {
-            if read(&path).is_some_and(|draft| is_ours_and_stale(&draft)) {
-                Self::remove(&path);
-            }
-        }
-        for path in self.with_ending(ASIDE) {
-            if read(&path).is_some_and(|draft| is_ours_and_stale(&draft)) {
-                Self::remove(&path.with_extension(WORDS));
-                Self::remove(&path);
+        for (ending, is_copy) in [("json", false), (ASIDE, true)] {
+            for path in self.with_ending(ending) {
+                if let Some(draft) = read(&path).filter(|draft| is_ours_and_stale(draft)) {
+                    self.clear_stale(&path, &draft, is_copy);
+                }
             }
         }
         for path in self.with_ending("lock") {
@@ -1378,7 +1392,10 @@ impl LiveDrafts {
         }
         if let Some(membership) = &known {
             if matches!(membership.is_held(), Ok(false)) {
-                owned.remove_file_only();
+                // Whoever laid the domain's drafts by may have been here before this one was written.
+                if let Err(error) = self.lay_by(owned.path()) {
+                    tracing::warn!(%error, "files: a draft of a left domain was not laid by");
+                }
                 self.mark_departed();
                 return Err(FilesError::Storage(
                     "live draft: the domain was left".into(),
@@ -2101,8 +2118,7 @@ impl Files {
                     continue;
                 }
                 if fresh.is_stale(current) {
-                    LiveDrafts::remove(&path.with_extension(WORDS));
-                    LiveDrafts::remove(&path);
+                    drafts.clear_stale(&path, &fresh, true);
                     continue;
                 }
                 if !fresh.belongs_to(current) {

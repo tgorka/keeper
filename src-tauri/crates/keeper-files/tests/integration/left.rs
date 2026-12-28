@@ -1,5 +1,6 @@
 //! A domain that is left while a file of it is on its way, and opened by somebody who looked it up
 //! before: over a stand-in store that serves the file whole, nothing of it stays on this device.
+//! What the person wrote and had not sent does, and goes out when they are let in again.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,10 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keeper_accounts_api::Role;
-use keeper_files::local::{clear_left, has_left, leave};
+use keeper_files::local::{clear_left, has_left, leave, sweep, waiting_of_left};
 use keeper_files::quiet::{Outcome, Refusals, Sought};
-use keeper_files::{Files, FilesError, Layout, Target};
+use keeper_files::{Files, FilesError, Layout, PutOutcome, Target};
 use keeper_files_api::local::LocalRefusal;
+use keeper_files_api::rows::Entry;
 use keeper_ports::transfer::{
     DownloadReference, Downloaded, PlacementPlan, Progress, ScopedFileTransfer, SignedUrl,
     StagedPut, UploadTarget, Uploaded,
@@ -19,6 +21,7 @@ use keeper_ports::{LinkState, Replica, ReplicaError, Source, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
 use keeper_testkit::files::{FilesReplica, FilesServer};
 use keeper_testkit::store::StandIn;
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 const SERVER: &str = "http://stand-in";
@@ -166,6 +169,8 @@ struct Device {
     content: String,
     before: Arc<Once>,
     whole: Arc<AtomicBool>,
+    server: Arc<FilesServer>,
+    transfer: Arc<Meanwhile>,
 }
 
 impl Device {
@@ -176,7 +181,7 @@ impl Device {
         let root = server.create_drive("owner", DRIVE);
         let size = u64::try_from(BODY.len()).expect("a size");
         let entry = server.create_file("owner", &root, "a.md", &content, size);
-        let replica = FilesReplica::new(server, "ana", "ana.1", Role::Editor);
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
         for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
             replica.subscribe(unit).expect("subscribe");
         }
@@ -196,8 +201,9 @@ impl Device {
             whole: Arc::clone(&whole),
         });
         let layout = Layout::under(state.path());
+        let going: Arc<dyn ScopedFileTransfer> = Arc::clone(&transfer) as _;
         let files =
-            Files::new(SERVER, replica.source(DOMAIN), Some(transfer), &layout).expect("opens");
+            Files::new(SERVER, replica.source(DOMAIN), Some(going), &layout).expect("opens");
         files.subscribe_drives().expect("drives");
         replica.pull();
         Self {
@@ -209,6 +215,8 @@ impl Device {
             content,
             before,
             whole,
+            server,
+            transfer,
         }
     }
 
@@ -389,4 +397,141 @@ fn a_download_that_a_rejoin_overtook_stays() {
         .iter()
         .any(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"waits to be sent"));
     assert!(staged, "what waits is here");
+}
+
+const WRITTEN: &[u8] = b"written without a connection";
+
+impl Device {
+    /// Save `WRITTEN` as a new file while the server is away: it waits.
+    fn save_offline(&self) {
+        self.replica.set_online(false);
+        let staged = self.files.stage_bytes(WRITTEN).expect("staged");
+        let target = Target::Path {
+            drive: DRIVE.to_owned(),
+            path: "mine.md".to_owned(),
+        };
+        let put = self.files.put(&staged, &target, &mut |_| {});
+        assert_eq!(put.expect("saved here").outcome, PutOutcome::Queued);
+    }
+
+    /// The files of the domain, opened again as keeper does when a server lists it.
+    fn opened_again(&self) -> Files {
+        let (layout, source) = (self.layout(), self.replica.source(DOMAIN));
+        clear_left(&layout, SERVER, DOMAIN).expect("listed");
+        let transfer: Arc<dyn ScopedFileTransfer> = Arc::clone(&self.transfer) as _;
+        Files::new(SERVER, source, Some(transfer), &layout).expect("opens")
+    }
+
+    /// How many live files of the server hold what was written.
+    fn arrived(&self) -> usize {
+        let hash = format!("sha256:{:x}", Sha256::digest(WRITTEN));
+        let entries = self.server.entries();
+        let holds = |entry: &&Entry| entry.content_id.as_deref() == Some(hash.as_str());
+        entries.iter().filter(holds).count()
+    }
+
+    fn places_of(&self, bytes: &[u8]) -> Vec<PathBuf> {
+        let holds = |path: &PathBuf| std::fs::read(path).is_ok_and(|found| found == bytes);
+        let there = everything_in(self.state.path());
+        there.into_iter().filter(holds).collect()
+    }
+}
+
+/// The drive is missing from one answer of the server and is there again in the next: a save that
+/// waited meanwhile arrives, and once.
+#[test]
+fn a_save_that_waits_arrives_once_after_its_drive_was_gone_for_one_answer() {
+    let device = Device::new();
+    device.save_offline();
+    let layout = device.layout();
+    leave(&layout, SERVER, DOMAIN).expect("left");
+    assert_eq!(waiting_of_left(&layout, SERVER, DOMAIN), 1);
+
+    let files = device.opened_again();
+    assert_eq!(waiting_of_left(&layout, SERVER, DOMAIN), 0);
+    assert_eq!(files.pending().expect("the queue").len(), 1);
+    assert_eq!(device.arrived(), 0, "the server is still away");
+    device.replica.set_online(true);
+    for _ in 0..2 {
+        files.flush().expect("sent");
+        device.replica.pull();
+        assert_eq!(device.arrived(), 1);
+    }
+    assert!(files.pending().expect("the queue").is_empty());
+}
+
+/// The drive does not come back: what waits lies where nobody of the domain reads, through every
+/// answer and every start, and is not sent. The rest of the domain's files is gone.
+#[test]
+fn a_save_of_a_drive_that_does_not_come_back_stays_laid_by_and_unsent() {
+    let device = Device::new();
+    device.get().expect("a body in the cache");
+    device.save_offline();
+    let layout = device.layout();
+    leave(&layout, SERVER, DOMAIN).expect("left");
+    device.replica.set_online(true);
+    for _ in 0..3 {
+        // A start opens nothing of it, and an answer without the drive sweeps.
+        sweep(&layout, SERVER, DOMAIN).expect("swept");
+        late(&layout, device.replica.source(DOMAIN));
+        assert!(
+            device.files.flush().is_err(),
+            "whoever had it open sends nothing"
+        );
+        assert_eq!(waiting_of_left(&layout, SERVER, DOMAIN), 1);
+        let places = device.places_of(WRITTEN);
+        assert_eq!(places.len(), 1, "{places:?}");
+        assert!(places[0].starts_with(device.state.path().join("laid-by")));
+        assert!(device.places_of(BODY).is_empty(), "another's file is gone");
+        assert!(!layout.cache_dir.exists() && !layout.queue_file.exists());
+    }
+    device.replica.pull();
+    assert_eq!(device.arrived(), 0);
+}
+
+/// Left, back, and left again before anything could be sent: it is still one save, whole.
+#[test]
+fn a_save_that_is_laid_by_twice_is_one_save() {
+    let device = Device::new();
+    device.save_offline();
+    let layout = device.layout();
+    for _ in 0..3 {
+        leave(&layout, SERVER, DOMAIN).expect("left");
+        assert_eq!(waiting_of_left(&layout, SERVER, DOMAIN), 1);
+        device.opened_again();
+        assert_eq!(device.places_of(WRITTEN).len(), 1);
+    }
+    let files = device.opened_again();
+    device.replica.set_online(true);
+    files.flush().expect("sent");
+    device.replica.pull();
+    assert_eq!(device.arrived(), 1);
+}
+
+/// A crash between any two steps of the way back or the way out: the save is found in both places,
+/// or its bytes in one and its line of the queue in the other. It arrives, and once.
+#[test]
+fn a_crash_on_the_way_makes_neither_none_nor_two_of_it() {
+    for (keeps_queue, keeps_body) in [(true, false), (false, true), (true, true)] {
+        let device = Device::new();
+        device.save_offline();
+        let layout = device.layout();
+        let queue = std::fs::read(&layout.queue_file).expect("the queue");
+        let body = device.places_of(WRITTEN).remove(0);
+        leave(&layout, SERVER, DOMAIN).expect("left");
+        if keeps_queue {
+            std::fs::write(&layout.queue_file, queue).expect("not taken out yet");
+        }
+        if keeps_body {
+            std::fs::create_dir_all(body.parent().expect("a folder")).expect("made");
+            std::fs::write(&body, WRITTEN).expect("not taken out yet");
+        }
+        let files = device.opened_again();
+        assert_eq!(files.pending().expect("the queue").len(), 1);
+        device.replica.set_online(true);
+        files.flush().expect("sent");
+        device.replica.pull();
+        assert_eq!(device.arrived(), 1);
+        assert_eq!(waiting_of_left(&layout, SERVER, DOMAIN), 0);
+    }
 }

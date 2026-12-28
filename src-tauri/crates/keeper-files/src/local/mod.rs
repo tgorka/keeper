@@ -31,6 +31,7 @@
 //! later call refuses with one sentence; materialized files stay in their
 //! folders as plain files.
 
+pub(crate) mod laid_by;
 pub mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -629,6 +630,8 @@ struct DraftCleanupInfo {
     domain: Option<String>,
     membership: Option<i64>,
     ambiguous_owner: bool,
+    /// It holds something that the server may not have.
+    unsent: bool,
 }
 
 enum DraftCleanupRead {
@@ -684,6 +687,7 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
         crate::live_draft::DraftRead::Absent => DraftCleanupRead::Missing,
         crate::live_draft::DraftRead::Unreadable => DraftCleanupRead::Unreadable,
         crate::live_draft::DraftRead::Open(draft) => DraftCleanupRead::Present(DraftCleanupInfo {
+            unsent: draft.holds_unsent(),
             entry_id: draft.entry_id,
             domain: draft.domain,
             membership: draft.membership,
@@ -718,19 +722,14 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
         opened_at_ms: i64,
         #[allow(dead_code)]
         opened_by_actor: String,
-        #[allow(dead_code)]
         synced_text: String,
         #[serde(default)]
-        #[allow(dead_code)]
         ground_is_sure: bool,
         #[serde(default)]
-        #[allow(dead_code)]
         sent: Vec<CompleteDraftStep>,
-        #[allow(dead_code)]
         text: String,
         #[allow(dead_code)]
         crdt: String,
-        #[allow(dead_code)]
         commits: Vec<String>,
         #[serde(default)]
         domain: Option<String>,
@@ -778,6 +777,9 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
     }
     match serde_json::from_slice::<CompleteLiveDraft>(&bytes) {
         Ok(draft) => DraftCleanupRead::Present(DraftCleanupInfo {
+            unsent: !draft.ground_is_sure
+                || draft.text != draft.synced_text
+                || !(draft.sent.is_empty() && draft.commits.is_empty()),
             entry_id: draft.entry_id,
             domain: draft.domain,
             membership: draft.membership,
@@ -1291,11 +1293,13 @@ fn purge_domain_drafts(
                     kept_any = true;
                     continue;
                 }
-                if is_copy {
-                    remove_file(&path.with_extension("words"))?;
-                    remove_file(&path)?;
+                // What the server may not have is on no other device: it is laid by.
+                if is_copy || info.unsent {
+                    laid_by::LaidBy::of_store(layout, store).take_draft(&path)?;
                 } else {
                     remove_file(&path)?;
+                }
+                if is_json {
                     crate::queue::try_remove_unused_lock(&path.with_added_extension("lock"), &path);
                 }
             }
@@ -1356,6 +1360,8 @@ fn purge_for_departure_locked(
     generation: i64,
 ) -> Result<(), FilesError> {
     if !is_shared_layout(layout, store) {
+        // The cache has the bytes of what waits to be sent.
+        crate::queue::Queue::new(layout.queue_file.clone()).lay_by_locked(store, generation)?;
         remove_tree(&layout.cache_dir)?;
         remove_tree(&layout.plans_dir)?;
     }
@@ -1472,7 +1478,13 @@ pub(crate) fn refuse_opening_left(layout: &Layout, store: &LocalStore) -> Result
 /// they are is asked again under the lock: a rejoin takes the marker off under it, and then they
 /// are the member's, as they are another domain's that shares them.
 fn sweep_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
-    if !layout.local_db.is_file() || !(layout.cache_dir.exists() || layout.plans_dir.exists()) {
+    let came_back = [
+        &layout.cache_dir,
+        &layout.plans_dir,
+        &layout.queue_file,
+        &layout.live_drafts_dir(),
+    ];
+    if !layout.local_db.is_file() || !came_back.into_iter().any(|path| path.exists()) {
         return Ok(());
     }
     #[cfg(test)]
@@ -1481,8 +1493,25 @@ fn sweep_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
     if store.left()?.is_none() || is_shared_layout(layout, store) {
         return Ok(());
     }
+    lay_by_late(layout, store)?;
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)
+}
+
+/// Lay by what was written into the queue or a draft by somebody who began before the departure
+/// and had not heard of it. The caller holds `files-queue.json.lock`, and the domain has `layout`
+/// to itself.
+fn lay_by_late(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
+    let generation = store.departures()?;
+    let queue = crate::queue::Queue::new(layout.queue_file.clone());
+    queue.lay_by_locked(store, generation)?;
+    let drafts = layout.live_drafts_dir();
+    queue.purge_domain_entries_locked(store, false, Some(generation), false, true, &drafts)?;
+    if let Err(error) = purge_domain_drafts(layout, store, false, Some(generation), false, true) {
+        // One that does not read stays where it is, and stands in nobody's way.
+        tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+    }
+    Ok(())
 }
 
 /// Refuse an opening whose domain was left while it made its directories: `membership` was read
@@ -1506,10 +1535,19 @@ pub(crate) fn refuse_left_meanwhile(
 /// cross-process lifecycle lock before a rejoined domain writes or reads its queue/drafts. Only
 /// for whoever knows from the server that the domain is this person's again.
 fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<(), FilesError> {
+    let laid_by = laid_by::LaidBy::of_store(layout, store);
     if store.purge_pending()?.is_none()
         && store.fence_pending()?.is_none()
         && store.left()?.is_none()
     {
+        if laid_by.is_there() {
+            // It could not all be given back before, or somebody late laid it by since.
+            let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+            let membership = crate::Membership::now(store)?;
+            if membership.is_held()? {
+                laid_by.give_back(store.domain(), membership.departures())?;
+            }
+        }
         return Ok(());
     }
     let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
@@ -1523,6 +1561,17 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
     } else {
         store.departures()?
     };
+    // The domain is the person's again, and what they wrote before goes out like any other work of
+    // theirs. A failure keeps nobody out of the domain: it stays laid by until the next time.
+    let given_back = (|| {
+        if !is_shared_layout(layout, store) {
+            lay_by_late(layout, store)?;
+        }
+        laid_by.give_back(store.domain(), generation)
+    })();
+    if let Err(error) = given_back {
+        tracing::warn!(%error, "files: what was laid by of a domain was not all given back");
+    }
     if !store.clear_left_if_generation(generation)? && store.left()?.is_some() {
         return Err(local(LocalRefusal::Left {
             domain: store.domain().to_owned(),
@@ -1537,11 +1586,15 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
 }
 
 /// Delete this device's state of a domain the person left (114.5's "left",
-/// DF/AD-13): the cache directory, the upload plans, the waiting puts and
-/// their handoffs, and its rows of `materialized`, `pins` and `pending`; the
-/// store remembers the domain was left, so every later call refuses with
+/// DF/AD-13): the cache directory, the upload plans and its rows of
+/// `materialized`, `pins` and `pending`; the store remembers the domain was
+/// left, so every later call refuses with
 /// [`keeper_files_api::local::LEFT_SENTENCE`]. Files in a drive's folder stay
 /// where they are.
+///
+/// What the person wrote and had not sent is not deleted: the waiting puts with
+/// their bytes and the live drafts are laid by ([`waiting_of_left`]), closed to
+/// everybody, until [`clear_left`] gives them back.
 pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
     // A domain this device never opened for files has nothing here; nothing
     // is created for it, not even a mark: its name would stay on the disk.
@@ -1588,7 +1641,19 @@ pub fn has_left(layout: &Layout, server: &str, domain: &str) -> bool {
             .is_ok_and(|left| left.is_some())
 }
 
-/// Clear a recorded departure when this device rejoins the domain (119.1).
+/// How many changes this device keeps laid by of `domain`, which it left before they were sent.
+#[must_use]
+pub fn waiting_of_left(layout: &Layout, server: &str, domain: &str) -> u32 {
+    let laid_by = laid_by::LaidBy::of(layout, server, domain);
+    if laid_by.is_there() {
+        laid_by.count()
+    } else {
+        0
+    }
+}
+
+/// Clear a recorded departure when this device rejoins the domain (119.1), and give back what was
+/// laid by of it.
 ///
 /// # Errors
 ///

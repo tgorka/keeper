@@ -112,6 +112,10 @@ describe("AgentsDomains (114.5-AC1, AC3, AC4, AC6, AC9)", () => {
     expect(leftNote({ ...kept, unsent: 0 })).toMatch(/with 1 graph change not yet sent/);
     expect(leftNote({ ...kept, graphIntents: 0 })).toMatch(/with 2 writes not yet sent/);
     expect(leftNote({ ...deleted, kept: true })).toMatch(/could not be counted/);
+    expect(leftNote({ ...deleted, kept: false, unsentFiles: 1 })).toMatch(
+      /^Its copy was deleted from this device\..* 1 change to its files was not sent: put aside/,
+    );
+    expect(leftNote({ ...kept, unsentFiles: 3 })).toMatch(/3 changes to its files were not sent/);
   });
 
   it("reads, is empty, renders nothing unconnected, and says when it cannot read", async () => {

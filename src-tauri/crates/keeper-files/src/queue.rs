@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use keeper_ports::transfer::{PlacementPlan, StagedPut, UploadTarget};
 use serde::{Deserialize, Serialize};
 
+use crate::local::laid_by::LaidBy;
 use crate::FilesError;
 
 /// What a waiting put writes.
@@ -491,8 +492,8 @@ impl Queue {
         }
     }
 
-    /// Written only as long as the domain is held: what waited when it was left goes nowhere, also
-    /// not when the domain is joined again.
+    /// Written only as long as the domain is held: what waited when it was left is laid by, and goes
+    /// out when the domain is joined again ([`crate::local::clear_left`]).
     #[must_use]
     pub(crate) fn of(mut self, membership: crate::Membership) -> Self {
         self.membership = Some(membership);
@@ -746,7 +747,31 @@ impl Queue {
         Ok(self.filter_loaded(all))
     }
 
+    /// Lay by what waits of `store`'s domain from before its departure `generation`, with the bytes
+    /// in the cache, which goes next. The caller holds [`QueueLock`], and the domain has this queue
+    /// to itself. The puts themselves are taken out by [`Self::purge_domain_entries_locked`].
+    pub(crate) fn lay_by_locked(
+        &self,
+        store: &crate::local::LocalStore,
+        generation: i64,
+    ) -> Result<(), FilesError> {
+        let mut waiting = self.load_raw()?;
+        waiting.retain(|put| {
+            !put.ambiguous_owner && crate::membership_is_stale(put.membership, generation)
+        });
+        LaidBy::of_store(&self.layout_for_check(), store).take_puts(&waiting, false)
+    }
+
+    /// Lay by the puts of an earlier membership that are found in the queue of this one: somebody
+    /// late wrote them. The cache is this membership's, so their bytes are copied out of it.
+    fn lay_stale_by(&self, stale: &[Pending]) -> Result<(), FilesError> {
+        self.membership.as_ref().map_or(Ok(()), |membership| {
+            LaidBy::of_store(&self.layout_for_check(), membership.local()).take_puts(stale, true)
+        })
+    }
+
     /// Purge entries owned by `store.domain()` while the caller already holds [`QueueLock`].
+    /// They are laid by first.
     /// When `stale_before` is `Some(generation)`, removes only entries with
     /// `membership_is_stale(entry.membership, generation)`; when `None` (during `fence_left`),
     /// removes all entries positively owned by `store.domain()`.
@@ -832,6 +857,7 @@ impl Queue {
         if removed.is_empty() && !marked_ambiguous {
             return Ok(0);
         }
+        LaidBy::of_store(&self.layout_for_check(), store).take_puts(&removed, is_shared)?;
         if keep.is_empty() && !is_shared {
             match std::fs::remove_file(&self.file) {
                 Ok(()) => {}
@@ -889,6 +915,7 @@ impl Queue {
         if stale.is_empty() {
             return Ok(0);
         }
+        self.lay_stale_by(&stale)?;
         let combined: Vec<Pending> = other_domains.into_iter().chain(newer).chain(mine).collect();
         if combined.is_empty() && !is_shared {
             match std::fs::remove_file(&self.file) {
@@ -986,6 +1013,7 @@ impl Queue {
                 entry.membership = Some(current);
             }
         }
+        self.lay_stale_by(&stale)?;
         let combined: Vec<Pending> = other_domains.into_iter().chain(newer).chain(mine).collect();
         self.write_atomic(combined.iter(), self.membership.as_ref())?;
         if !stale.is_empty() {
@@ -1034,7 +1062,7 @@ impl Queue {
         }
     }
 
-    fn write_atomic<'a>(
+    pub(crate) fn write_atomic<'a>(
         &self,
         pending: impl IntoIterator<Item = &'a Pending>,
         membership: Option<&crate::Membership>,

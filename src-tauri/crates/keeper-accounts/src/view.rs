@@ -114,6 +114,11 @@ pub struct LeftDomainVm {
     /// Graph changes asked for here the server has not resolved.
     #[serde(default)]
     pub graph_intents: u32,
+    /// Changes to files, notes and pages that were not sent when it was left.
+    /// They are laid by on this device, whether or not the copy is kept.
+    #[serde(default, skip_serializing_if = "is_none_of_them")]
+    #[ts(optional, as = "Option<u32>")]
+    pub unsent_files: u32,
     /// The copy, with those writes, is still on this device.
     #[serde(default)]
     pub kept: bool,
@@ -124,6 +129,12 @@ pub struct LeftDomainVm {
     pub unopened: bool,
     #[ts(type = "number")]
     pub left_at_ms: i64,
+}
+
+// serde hands every field over by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_none_of_them(count: &u32) -> bool {
+    *count == 0
 }
 
 /// What a left domain's copy holds that only this device has.
@@ -226,6 +237,7 @@ impl DomainsVm {
                 kind,
                 unsent: unsent.outbox,
                 graph_intents: unsent.graph_intents,
+                unsent_files: 0,
                 kept: unopened || unsent.keeps_copy(),
                 unopened,
                 left_at_ms: at_ms,
@@ -233,7 +245,7 @@ impl DomainsVm {
         );
         let mut deleted = 0;
         self.left.retain(|left| {
-            if left.kept {
+            if left.kept || left.unsent_files > 0 {
                 return true;
             }
             deleted += 1;
@@ -251,6 +263,19 @@ impl DomainsVm {
         for left in self.left.iter_mut().filter(|left| left.name == name) {
             left.unopened = true;
         }
+    }
+
+    /// Say of each left domain how many changes to files it has laid by, as
+    /// `count` finds them now; one that it cannot look at keeps the last
+    /// number. Whether that is news.
+    pub fn count_unsent_files(&mut self, count: impl Fn(&str) -> Option<u32>) -> bool {
+        let mut news = false;
+        for left in &mut self.left {
+            let found = count(&left.name).unwrap_or(left.unsent_files);
+            news |= found != left.unsent_files;
+            left.unsent_files = found;
+        }
+        news
     }
 
     /// Whether `name` was left with a copy that did not open.
@@ -482,6 +507,7 @@ mod tests {
                 kind: DomainKind::Group,
                 unsent: 3,
                 graph_intents: 1,
+                unsent_files: 0,
                 kept: true,
                 unopened: false,
                 left_at_ms: 2,
@@ -511,6 +537,33 @@ mod tests {
         }
         assert!(vm.is_kept("crew"));
         assert_eq!(vm.left.len(), LEFT_KEPT + 1);
+    }
+
+    /// A domain whose copy is gone stays in the list as long as changes to its files are laid by.
+    #[test]
+    fn a_left_domain_with_changes_laid_by_stays_in_the_list() {
+        let mut vm = DomainsVm::default();
+        vm.discovered(&[entry("crew", DomainKind::Group)], 1);
+        vm.leave("crew", Unsent::default(), 2);
+        assert!(!vm.count_unsent_files(|_| Some(0)));
+        assert!(vm.count_unsent_files(|name| (name == "crew").then_some(3)));
+        assert!(!vm.count_unsent_files(|_| None), "the last number stays");
+        for at in 0..(LEFT_KEPT as i64 + 5) {
+            vm.leave(&format!("gone{at}"), Unsent::default(), 10 + at);
+        }
+        let kept = serde_json::to_string(&vm).expect("json");
+        let mut vm: DomainsVm = serde_json::from_str(&kept).expect("reads");
+        let crew = vm.left.iter().find(|left| left.name == "crew");
+        assert_eq!(
+            crew.map(|left| (left.unsent_files, left.kept)),
+            Some((3, false))
+        );
+        assert!(
+            !kept.contains("\"unsentFiles\":0"),
+            "as before where nothing waits"
+        );
+        vm.discovered(&[entry("crew", DomainKind::Group)], 30);
+        assert!(vm.left.iter().all(|left| left.name != "crew"));
     }
 
     /// A copy that did not open when its domain was left stays known as one,

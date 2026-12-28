@@ -1412,6 +1412,22 @@ impl Files {
         }
     }
 
+    /// The domain was left: the handoff goes with the put it is of. One whose put still waits in the
+    /// queue is that put's, and is laid by with it or was given back with it; nobody needs another.
+    fn let_go_of_handoff(&self, handoff: &Path) {
+        let Ok(_lock) = crate::queue::lock_queue_file(&self.layout.queue_file) else {
+            return;
+        };
+        let queue = crate::queue::Queue::new(self.layout.queue_file.clone());
+        let Ok(waiting) = queue.load_raw() else {
+            return;
+        };
+        let is_its = |put: &Pending| queue.handoff(&put.request_id) == handoff;
+        if !waiting.iter().any(is_its) {
+            let _ = crate::queue::Queue::release_handoff(handoff);
+        }
+    }
+
     /// Verify `self.membership` is still held at its original generation. If the domain departed
     /// (`Ok(false)`), clean up both `handoff` and `req_lock` and fail closed; if the membership
     /// check itself fails transiently (`Err`), fail closed without deleting `handoff`.
@@ -1423,7 +1439,7 @@ impl Files {
         match self.membership.is_held() {
             Ok(true) => Ok(req_lock),
             Ok(false) => {
-                let _ = crate::queue::Queue::release_handoff(handoff);
+                self.let_go_of_handoff(handoff);
                 req_lock.remove();
                 Err(FilesError::Storage("the domain was left".into()))
             }
@@ -1434,7 +1450,7 @@ impl Files {
     /// Clean up both `handoff` and `req_lock` when the domain has confirmed departure.
     fn cleanup_if_departed(&self, handoff: &Path, req_lock: crate::queue::RequestLock) {
         if matches!(self.membership.is_held(), Ok(false)) {
-            let _ = crate::queue::Queue::release_handoff(handoff);
+            self.let_go_of_handoff(handoff);
             req_lock.remove();
         }
     }

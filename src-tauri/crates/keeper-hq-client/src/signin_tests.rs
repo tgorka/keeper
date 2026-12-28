@@ -3800,6 +3800,7 @@ async fn round15_starvation_forget_race_settle_cancel_admission_and_actor_rollba
             kind: keeper_accounts_api::DomainKind::Personal,
             unsent: 0,
             graph_intents: 0,
+            unsent_files: 0,
             kept: true,
             unopened: false,
             left_at_ms: 1,

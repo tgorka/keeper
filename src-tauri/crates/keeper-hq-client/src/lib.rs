@@ -3386,6 +3386,10 @@ impl Hq {
             drop_results.push((name.clone(), drop_ok, replica_retained));
         }
         let any_retained = drop_results.iter().any(|(_, _, exists)| *exists);
+        if !left.is_empty() || crashed_domains_changed {
+            self.count_unsent_files(&data_dir, &server, &pairing.actor_id)
+                .await;
+        }
         let domains_saved = if !left.is_empty() || crashed_domains_changed || any_retained {
             match self.persist_domains(&data_dir, &server, Some(generation)) {
                 Ok(true) => true,
@@ -3479,7 +3483,8 @@ impl Hq {
                 })
                 .collect();
             // The files of one it does not list are opened by nobody: what came back after the
-            // departure, from a transfer that was killed for one, goes here. Where no mark is and no
+            // departure, from a transfer that was killed for one, goes here, but for what the person
+            // wrote, which is laid by. Where no mark is and no
             // replica but one that was kept for what it holds unsent, somebody late opened files
             // that were never opened before, and the departure had found nothing to mark: it is
             // made up for. Beside a copy that did not open nothing goes, for nobody can tell what
@@ -3515,7 +3520,8 @@ impl Hq {
                 .collect();
             let server_name = server.as_str().to_owned();
             let cleared = tokio::task::spawn_blocking(move || {
-                use keeper_files::local::{has_left, leave, sweep};
+                use keeper_files::local::{has_left, leave, sweep, waiting_of_left};
+                let mut waiting = Vec::new();
                 for (domain, state_dir, gone) in others {
                     let layout = keeper_files::Layout::under(&state_dir);
                     let swept = if gone && !has_left(&layout, &server_name, &domain) {
@@ -3526,6 +3532,9 @@ impl Hq {
                     if let Err(error) = swept {
                         tracing::warn!(%error, database = domain.as_str(), "a left domain's files state could not be swept");
                     }
+                    if waiting_of_left(&layout, &server_name, &domain) > 0 {
+                        waiting.push(domain);
+                    }
                 }
                 for (domain, state_dir) in listed {
                     let layout = keeper_files::Layout::under(&state_dir);
@@ -3535,10 +3544,41 @@ impl Hq {
                         tracing::warn!(%error, database = domain.as_str(), "a listed domain's left files marker could not be cleared");
                     }
                 }
+                waiting
             })
             .await;
-            if let Err(error) = cleared {
-                tracing::warn!(%error, "the domains' files states were not looked at");
+            match cleared {
+                Err(error) => {
+                    tracing::warn!(%error, "the domains' files states were not looked at");
+                }
+                Ok(waiting) => {
+                    let mut news = false;
+                    {
+                        let mut inner = lock(&self.inner);
+                        if inner.generation != generation {
+                            return Ok(());
+                        }
+                        // Whoever wrote there late is told of it, too.
+                        let left_at = sessions::now_ms();
+                        for name in waiting {
+                            if inner.domains.left.iter().all(|left| left.name != name) {
+                                inner.domains.leave(&name, Unsent::default(), left_at);
+                                news = true;
+                            }
+                        }
+                    }
+                    news |= self
+                        .count_unsent_files(&data_dir, &server, &pairing.actor_id)
+                        .await;
+                    if news {
+                        if let Err(error) =
+                            self.persist_domains(&data_dir, &server, Some(generation))
+                        {
+                            tracing::warn!(%error, "how many changes wait in left domains was not written down");
+                        }
+                        self.publish();
+                    }
+                }
             }
         }
         let specs = {
@@ -4029,6 +4069,44 @@ impl Hq {
         self.follow_figures();
         // A replica's rows or the replicas themselves changed.
         self.touch();
+    }
+
+    /// Look how many changes to files each left domain has laid by. Whether that is news.
+    async fn count_unsent_files(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        actor: &str,
+    ) -> bool {
+        let states: Vec<(String, std::path::PathBuf)> = lock(&self.inner)
+            .domains
+            .left
+            .iter()
+            .filter(|left| databases::is_safe_replica_path(data_dir, server, &left.name, actor))
+            .map(|left| {
+                let state = databases::files_state(data_dir, server, &left.name, actor);
+                (left.name.clone(), state)
+            })
+            .collect();
+        let server_name = server.as_str().to_owned();
+        let counted = tokio::task::spawn_blocking(move || {
+            let count = |(name, state): (String, std::path::PathBuf)| {
+                let layout = keeper_files::Layout::under(&state);
+                let waiting = keeper_files::local::waiting_of_left(&layout, &server_name, &name);
+                (name, waiting)
+            };
+            states.into_iter().map(count).collect::<BTreeMap<_, _>>()
+        })
+        .await;
+        match counted {
+            Ok(counted) => lock(&self.inner)
+                .domains
+                .count_unsent_files(|name| counted.get(name).copied()),
+            Err(error) => {
+                tracing::warn!(%error, "what waits in left domains was not counted");
+                false
+            }
+        }
     }
 
     /// Serialize every `domains.json` write through `self.domains_kept`,
