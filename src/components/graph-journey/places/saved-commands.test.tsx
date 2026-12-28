@@ -7,6 +7,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { applied } from "@/lib/places/kept";
+import { itsTurn } from "@/test/letter-turn";
 import {
   answer,
   back,
@@ -451,6 +452,7 @@ describe("the row Command (E02-REQ-13, 14)", () => {
       fireEvent.click(screen.getByRole("button", { name: /^Pinned\. Unpin Messages/ }));
     });
     fireEvent.keyDown(screen.getByRole("heading", { name: "Messages" }), { key: "i" });
+    await itsTurn();
     expect(panel()).toBeNull();
   });
 
