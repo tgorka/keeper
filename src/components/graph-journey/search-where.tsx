@@ -2,23 +2,17 @@
  * The chips of the unfolded search bar: where it searches and what it leaves out (E05-REQ-02). The
  * unfolding loads them (`FACE_FILTER` in `pressed.ts`), so the map's first load does not carry them.
  */
-import { useLayoutEffect, useRef } from "react";
+import { useRef } from "react";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { domainOf, driveKey, type TagOption } from "./atlas";
 import { AddChip, Chip, TagChip } from "./chips";
 import { DriveMark } from "./drive-marks";
-import {
-  type Added,
-  addTagFilter,
-  BANDS,
-  KINDS,
-  removeTagFilter,
-  toggleTagFilter,
-  withNamedProperty,
-} from "./find-rules";
+import { type Added, BANDS, withNamedProperty } from "./find-rules";
+import { KINDS } from "./find-words";
 import { PRIORITY_LABEL } from "./layout";
 import type { SearchQuestion } from "./search-question";
 import { TagInput } from "./tag-input";
+import { useTagChips } from "./use-tag-chips";
 
 /** The drives to choose from: those on the map, and those `question` names though they are not. */
 function drivesOffered(
@@ -61,38 +55,17 @@ export function SearchWhere({
   const excludedTags = question.excludedTags ?? [];
   const latest = useRef(properties);
   latest.current = properties;
-  const latestTags = useRef({ tags, excludedTags });
-  latestTags.current = { tags, excludedTags };
-  const whereRef = useRef<HTMLDivElement>(null);
-  const refocusTag = useRef<string | null>(null);
-  useLayoutEffect(() => {
-    const tag = refocusTag.current;
-    if (tag === null) return;
-    refocusTag.current = null;
-    const buttons = whereRef.current?.querySelectorAll<HTMLButtonElement>("[data-tag-toggle]");
-    if (buttons === undefined) return;
-    for (const button of buttons) {
-      if (button.dataset.tagToggle === tag) {
-        button.focus({ preventScroll: true });
-        break;
-      }
-    }
-  });
   const cypher = question.how === "cypher";
   const change = (part: Partial<SearchQuestion>) => {
     onNotice(null);
     onChange(part);
   };
-  const addTag = (raw: string, exclude?: boolean) => {
-    const cur = latestTags.current;
-    const next = addTagFilter(cur, raw, exclude);
-    if (next.tags !== cur.tags || next.excludedTags !== cur.excludedTags) {
-      latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
-      change({ tags: next.tags, excludedTags: next.excludedTags });
-    }
-    onNotice(next.notice);
-    return next.notice === null;
-  };
+  const {
+    box,
+    add,
+    toggle: switchTag,
+    remove,
+  } = useTagChips({ tags, excludedTags }, change, onNotice);
   const offered = drivesOffered(question, drives);
   const asked = question.drives ?? drives.map(driveKey);
   const toggle = (key: string) => {
@@ -109,7 +82,7 @@ export function SearchWhere({
   return (
     // biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset.
     <div
-      ref={whereRef}
+      ref={box}
       role="group"
       aria-label="Where to search"
       className="journey-search-where"
@@ -183,23 +156,8 @@ export function SearchWhere({
               key={`#${tag}`}
               tag={tag}
               excluded={false}
-              onToggle={() => {
-                const active = document.activeElement;
-                const hadFocus = active instanceof HTMLElement && active.dataset.tagToggle === tag;
-                const cur = latestTags.current;
-                const next = toggleTagFilter(cur, tag, false);
-                if (next.tags !== cur.tags || next.excludedTags !== cur.excludedTags) {
-                  if (hadFocus) refocusTag.current = tag;
-                  latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
-                  change({ tags: next.tags, excludedTags: next.excludedTags });
-                }
-                onNotice(next.notice);
-              }}
-              onRemove={() => {
-                const next = removeTagFilter(latestTags.current, tag, false);
-                latestTags.current = next;
-                change(next);
-              }}
+              onToggle={() => switchTag(tag, false)}
+              onRemove={() => remove(tag, false)}
             />
           ))}
           {excludedTags.map((tag) => (
@@ -207,23 +165,8 @@ export function SearchWhere({
               key={`-#${tag}`}
               tag={tag}
               excluded
-              onToggle={() => {
-                const active = document.activeElement;
-                const hadFocus = active instanceof HTMLElement && active.dataset.tagToggle === tag;
-                const cur = latestTags.current;
-                const next = toggleTagFilter(cur, tag, true);
-                if (next.tags !== cur.tags || next.excludedTags !== cur.excludedTags) {
-                  if (hadFocus) refocusTag.current = tag;
-                  latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
-                  change({ tags: next.tags, excludedTags: next.excludedTags });
-                }
-                onNotice(next.notice);
-              }}
-              onRemove={() => {
-                const next = removeTagFilter(latestTags.current, tag, true);
-                latestTags.current = next;
-                change(next);
-              }}
+              onToggle={() => switchTag(tag, true)}
+              onRemove={() => remove(tag, true)}
             />
           ))}
           {properties.map((pair) => (
@@ -243,7 +186,7 @@ export function SearchWhere({
             excludedTags={excludedTags}
             loadTags={loadTags}
             surface="search"
-            onAdd={addTag}
+            onAdd={add}
           />
           <AddChip
             label="Only with a property"

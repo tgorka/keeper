@@ -94,7 +94,7 @@ of `Filter inside …`, or chooses a row under `Places`, and never pins or steps
 
 **What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
 recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
-there); one that was paused by itself; a drive that is offline for long, was not read, or has files
+there), or, where it hears nothing, `Microphone silent` or `No sound recorded` with `Stop`; one that was paused by itself; a drive that is offline for long, was not read, or has files
 that were not sent; incognito for every chat. A file in two versions waits without harm, so the line does not say it: the flag of Sync, its
 row under `Places` and the notices do, and the stone of Sync says over such files what happened and what a press does. A press leads there. On an ordinary day nothing stands there. On a map narrower than
 1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it. A view in full screen has it in
