@@ -111,13 +111,14 @@ function SignOutDialog({
   // hook's toast — the account row unmounts before the purge resolves, so a
   // dialog-local error would never be seen.
   const [error, setError] = useState<string | null>(null);
-  // When the question came, and when its red button became the other one. Either stands where the menu that asked, or a button of the
-  // dialog's own, had been a moment ago: the second click of two answers nothing here.
+  // When the question came, and when its buttons became the others. They stand where the menu that asked, or a button of the dialog's
+  // own, had been a moment ago: the second click of two answers nothing here, and turns nothing back.
   const cameAt = useRef(0);
   useLayoutEffect(() => {
     if (open || armed) cameAt.current = Date.now();
   }, [open, armed]);
-  const isForAnother = ({ detail }: MouseEvent) => detail > 0 && meantForAnother(cameAt.current);
+  const isForAnother = (event: MouseEvent) =>
+    event.detail > 0 && meantForAnother(cameAt.current, event);
   const userId = account.userId;
   // Guard against a degenerate empty `userId`: an empty confirm field must never
   // enable the destructive action.
@@ -228,7 +229,8 @@ function SignOutDialog({
                   type="button"
                   variant="outline"
                   disabled={signingOut}
-                  onClick={() => {
+                  onClick={(event) => {
+                    if (isForAnother(event)) return;
                     // Reversible: return to the keep-archive choice in place.
                     setArmed(false);
                     setTypedIdentity("");
@@ -258,7 +260,8 @@ function SignOutDialog({
                   type="button"
                   variant="secondary"
                   disabled={signingOut}
-                  onClick={() => {
+                  onClick={(event) => {
+                    if (isForAnother(event)) return;
                     setArmed(true);
                     setError(null);
                   }}

@@ -186,7 +186,7 @@ function Item({
       onClick={(event: MouseEvent) => {
         event.stopPropagation();
         // The second press of two was meant for the row that unfolded, and not for what came under the pointer.
-        if (event.detail > 0 && meantForAnother(grewAt.current)) return;
+        if (event.detail > 0 && meantForAnother(grewAt.current, event)) return;
         if (aria.role === "menuitem" || !aria["aria-disabled"]) onPress();
       }}
     >
