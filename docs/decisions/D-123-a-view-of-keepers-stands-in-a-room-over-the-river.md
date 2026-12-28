@@ -207,6 +207,19 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   while the bar is unfolded, and the view is asked to go only by Enter, by the way down to the answer or by a press on it: before, a pause
   in the writing was enough, and its question came in the middle of a word. Refused: the same key for the palette over a room, for it had
   two meanings a step apart.
+- **What only the menu held has a home (Story 4.2: E04-REQ-03, E04-REQ-02).** The menu mounted the dialogs its foot opened, so without it
+  those ways would have led nowhere and said nothing. `AccountDialogs` stands beside the shell's other dialogs and is mounted once;
+  `account-dialogs.ts` says which question stands and about which account, by its id. One question at a time: accounts that come and go change
+  neither it nor whose it is, and it goes with its account. What can be done is data (`account-acts.ts`), which the menu's rows and
+  the group `Accounts` of Options draw. **No act signs out, forgets or deletes: it asks, and a person answers.** No surface of an agent's reaches
+  the acts, the questions or their commands (`a2ui-walls.test.ts`). The group is the shell's (`JourneyShell.Accounts`), drawn
+  among the map's items by the entry `part` of its menu. Its rows are the accounts there were at the press, so that none takes another's place
+  under the pointer, and it hears no second press of two.
+  The filter of Chats stands at the head of the list, by the menu's own groups over the same stores; a filter by account has a chip like the
+  others, for only the menu's row said it was on. The line learned the keeper account and Chats, in the words of the menu's foot.
+  **Incognito is never out of sight:** `besideNeed` puts it beside whatever else has the line, and turning it off is shown only once that was
+  kept. No connection comes before a sync in trouble, for it goes by itself; a file in two versions may wait for days, and Sync's row and flag
+  go on saying it. The menu is as it was and says all of it too.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

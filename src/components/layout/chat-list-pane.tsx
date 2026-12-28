@@ -425,6 +425,11 @@ function MatrixChatListPane() {
   // `visibleRooms` (Rust order; never re-sorted). Extends the existing Esc
   // filter-clearing handler with a second Esc clearing the focused-row ring.
   const onListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    // The filter's groups lie outside the list in the page, and React brings their keys here all the same:
+    // Escape closes them, and takes nothing of what was chosen there.
+    if (!e.currentTarget.contains(e.target as Node)) {
+      return;
+    }
     // Esc: clear any active filter first, else clear the focused-row ring. Handled
     // container-wide (independent of the main-list scope check below) so Esc from a
     // filter chip still clears the filter.

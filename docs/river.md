@@ -71,7 +71,7 @@ or mutating state when a room refuses to leave, and a room hidden by this device
 for the stone a view has full screen from the start.
 
 **Everything is in one list.** `Places` beside the path opens it on the stone: the views of keeper in the order of the menu, then
-every other place on the map, each once and with what it has to say. A press leads to the stone of a thing that has one, else to its
+every other place on the map, a pinned conversation under its own name among them, each once and with what it has to say. A press leads to the stone of a thing that has one, else to its
 view; `Full screen` beside such a row, or **Shift Enter**, opens the view of a thing that has both in full screen, this once: the size you
 chose for it stays. `River` is no row in it: `Back to river` is that way. The arrows, `Home`, `End` and the first
 letters move in it, also once you have scrolled, and then from what is in view; the row you used last has the focus the next time. `Escape`,
@@ -92,10 +92,24 @@ the companion's own view, and without a River, the key opens the palette; T3 Cod
 
 **What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
 recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
-there); one that was paused by itself; a drive that is offline for long, was not read, or has files in
-two versions or not sent; incognito for every chat. A press leads there. On an ordinary day nothing stands there. On a map narrower than
-1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it. A view in full screen has it in
+there); one that was paused by itself; your keeper account, when you have to sign in again or it was blocked; no connection to your chats; a
+drive that is offline for long, was not read, or has files in
+two versions or not sent; settings that are of yesterday, for your account cannot be reached; incognito for every chat. A press leads there:
+to the account in Settings, or to Chats, which are tried again. **Incognito stays in sight whatever else there is to say**: it stands beside
+the other thing, in words. On an ordinary day nothing stands there. On a map narrower than
+1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it, and incognito a second one. A view in full screen has it in
 its own bar, beside `Places`. That button says to who hears the screen how many places need them.
+
+**Your accounts are in `Options`**, in a group of their own before the look of the map. Each has a row that says when it is `syncing`,
+`offline` or `needs verification`, and unfolds, by a press or by `→`, into what can be done with it: filter the chats by it, Settings, verify this
+device, what keeper can sync of a Beeper account, incognito for it alone, and last `Sign out…`. Under the accounts stand `Add account`,
+`Share this setup` where you are signed in to a keeper account, `Incognito for everyone`, `Do not disturb`, and `Exit full screen` while
+the window is in it. Signing out asks as it does from the menu, about the account you pressed, and deleting an archive goes on asking for the
+account's name to be typed. `Options` signs nobody out by itself. The menu has all of it too. A node's own window, a phone and a tablet have no such group.
+
+**Chats are filtered at the head of their own list.** `Filter` offers your accounts, Spaces and Networks, one of each at a time, and it
+is the same filter as the menu's: what you choose in one is chosen in the other. What is on stands under it as a chip, whose cross takes that one
+away; `Escape` in the list takes all of them. The folded list leads to it as well.
 
 **Settings stays on the River.** Opening the Settings stone lists the categories available on this device after any
 unapplied-setting warnings and their folder links, keeping the map's light, motion and pinned flags at the top level.
