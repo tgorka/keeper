@@ -465,7 +465,7 @@ describe("AccountFooter", () => {
     });
   });
 
-  it("offers no Cancel while it signs out, and closes when that failed", async () => {
+  it("offers no Cancel while it signs out, and says when that failed", async () => {
     accountsStore.getState().hydrateAll([alice]);
     let fail: () => void = () => {};
     signOutHandler.mockImplementation(
@@ -481,6 +481,8 @@ describe("AccountFooter", () => {
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     fail();
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Could not sign out.");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   });
 

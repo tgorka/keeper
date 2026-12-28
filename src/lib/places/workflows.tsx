@@ -305,7 +305,8 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
           if (turn.current === mine) {
             setMode((prev) => (prev.kind === "answer" ? { ...prev, error: msg } : prev));
           }
-          return msg;
+          // Told where another question may be open by now.
+          return turn.current === mine ? msg : `Your answer to “${current.name}”: ${msg}`;
         }
       },
 
@@ -330,6 +331,9 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
         const mine = turn.current;
         const went = (workflow: string) =>
           turn.current === mine ? null : `“${workflow}” had already been sent when you cancelled.`;
+        // A failure that comes once the question was left says whose it is.
+        const failed = (workflow: string, msg: string) =>
+          turn.current === mine ? msg : `“${workflow}”: ${msg}`;
 
         if (target === LOCAL_TARGET) {
           const localWorkflows = localVmRef.current?.workflows ?? [];
@@ -371,7 +375,7 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
             if (turn.current === mine) {
               setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
             }
-            return msg;
+            return failed(workflow, msg);
           }
         }
 
@@ -431,7 +435,7 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
             if (turn.current === mine) {
               setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
             }
-            return msg;
+            return failed(workflow, msg);
           }
           clearStartDraft(target);
           const said = went(workflow);
@@ -442,7 +446,7 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
           if (turn.current === mine) {
             setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
           }
-          return msg;
+          return failed(workflow, msg);
         }
       },
 

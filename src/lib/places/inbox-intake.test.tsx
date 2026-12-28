@@ -561,7 +561,9 @@ describe("taking an upload into the inbox back", () => {
     await act(async () => {
       said = await face()?.acts[0].run();
     });
-    expect(said).toBe("The stop did not arrive, so it goes on. Press it again.");
+    // On the question itself, so that it goes with what there is to stop.
+    expect(said).toBeNull();
+    expect(face()?.note).toBe("The stop did not arrive, so it goes on. Press it again.");
     expect(face()?.lead).toBe(PLAN.summary);
     expect(face()?.acts[0].off).toBeNull();
   });
@@ -619,5 +621,34 @@ describe("taking an upload into the inbox back", () => {
       return;
     }
     expect(said).toBe("“The spec” had already been sent when you cancelled. Added.");
+  });
+
+  it("names the address whose sending failed after the cancel", async () => {
+    render(<InboxPlace at={[ALPHA]} />);
+    await waitFor(() => expect(face()?.acts.some((a) => a.id === "add-address")).toBe(true));
+    await press("add-address");
+    act(() => face()?.fields?.[0].change("https://example.org/spec"));
+    act(() => face()?.fields?.[1].change("The spec"));
+    const answer = mocks.call.getMockImplementation() as (...args: unknown[]) => Promise<unknown>;
+    let fail: () => void = () => {};
+    mocks.call.mockImplementation((op: string, input: Record<string, unknown>) =>
+      op === "graph.edit"
+        ? new Promise((_, no) => {
+            fail = () => no({ code: "x", message: "The connection broke." });
+          })
+        : answer(op, input),
+    );
+    let said: unknown;
+    await act(async () => {
+      const add = face()?.acts.find((a) => a.id === "add-address-submit");
+      void Promise.resolve(add?.run()).then((sentence) => {
+        said = sentence;
+      });
+    });
+    act(() => face()?.cancel?.());
+    await act(async () => fail());
+    await waitFor(() =>
+      expect(said).toMatch(/^“The spec” had already been sent when you cancelled\. /),
+    );
   });
 });
