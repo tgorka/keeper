@@ -87,13 +87,21 @@ impl CompanionHost {
         state: Option<StateHandle>,
         server: Option<Arc<dyn CompanionServer>>,
     ) -> Self {
+        Self::at_clock(state, server, Arc::new(SystemClock))
+    }
+
+    fn at_clock(
+        state: Option<StateHandle>,
+        server: Option<Arc<dyn CompanionServer>>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let has_server = server.is_some();
         let drives = Arc::new(HqDrives::default());
         let companion = Companion::new(Lent {
             server,
             switch: Arc::new(StateSwitch(state.clone())),
             redactor: Arc::new(KeeperRedactor),
-            clock: Arc::new(SystemClock),
+            clock,
             history: Arc::new(StateHistory(state)),
             drives: Arc::clone(&drives) as Arc<dyn Drives>,
         });
@@ -142,10 +150,11 @@ impl CompanionHost {
 
     /// Pure replica file/graph visibility changed: invalidate companion
     /// neighbour work and raise the companion drives revision without waking
-    /// the companion history sweep.
+    /// the companion history sweep, and without forgetting which conversations
+    /// were found: anybody's edit of any note comes here.
     pub(crate) fn visibility_changed(&self) {
         self.drives.discard_about_map_entry();
-        self.companion.neighbours_rebound();
+        self.companion.neighbours_rows_changed();
         let _ = self.companion.notices().drives_moved();
     }
 

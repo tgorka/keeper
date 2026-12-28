@@ -143,7 +143,13 @@ pub(crate) fn decode_snapshot(
         .get("projection")
         .filter(|value| value.is_object())
         .ok_or(CompanionError::Protocol)?;
-    decode_projection(expected_thread_id, expected_project_id, projection)
+    let mut facts = decode_projection(expected_thread_id, expected_project_id, projection)?;
+    // A server that sends only the latest part counts its positions from there.
+    if flag_indicates_partial(frame) {
+        facts.partial = true;
+        facts.subjects_partial = true;
+    }
+    Ok(facts)
 }
 
 /// Decode one thread `projection` object into [`NeighbourFacts`], strictly
@@ -184,12 +190,21 @@ pub(crate) fn decode_projection(
             &mut partial,
         )
     };
-    let (note_tokens, explicit_subjects) = extract_note_tokens_and_subjects(
+    let (note_tokens, mut explicit_subjects) = extract_note_tokens_and_subjects(
         expected_thread_id,
         actual_thread_id,
         &recent_visible,
         &mut partial,
     );
+    let mut subjects_partial = false;
+    match opening_subject(expected_thread_id, actual_thread_id, projection) {
+        Ok(None) => {}
+        Ok(Some(opening)) if explicit_subjects.iter().any(|had| had.uri == opening.uri) => {}
+        Ok(Some(opening)) if explicit_subjects.len() < limits::NEIGHBOUR_NOTE_TOKENS => {
+            explicit_subjects.push(opening);
+        }
+        Ok(Some(_)) | Err(OpeningUnread) => subjects_partial = true,
+    }
 
     Ok(NeighbourFacts {
         worktree,
@@ -197,6 +212,7 @@ pub(crate) fn decode_projection(
         pulls,
         note_tokens,
         explicit_subjects,
+        subjects_partial,
         partial,
     })
 }
@@ -795,6 +811,64 @@ pub(crate) fn direct_user_message<'a>(
         },
         None => DirectUserMessage::OmittedOrMissingText,
     }
+}
+
+/// The beginning of a conversation is not in what was read of it.
+#[derive(Debug)]
+struct OpeningUnread;
+
+/// What the person's first message says the conversation is about: the snapshot
+/// holds the whole of it, of which only the latest items are looked at for
+/// anything else ([`select_recent_visible_items`]).
+///
+/// # Errors
+///
+/// [`OpeningUnread`] where that message is missing or came without its text, so
+/// it may have named something.
+fn opening_subject(
+    expected_thread_id: &str,
+    envelope_thread_id: &str,
+    projection: &Value,
+) -> Result<Option<AboutSubjectLink>, OpeningUnread> {
+    if has_projection_truncation_flag(projection) {
+        return Err(OpeningUnread);
+    }
+    let items = match projection.get("visibleTurnItems") {
+        Some(Value::Array(items)) => items.as_slice(),
+        None | Some(Value::Null)
+            if projection
+                .get("turnItems")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty) =>
+        {
+            &[]
+        }
+        _ => return Err(OpeningUnread),
+    };
+    let mut positioned: Vec<(u64, &Value)> = items
+        .iter()
+        .filter_map(|entry| Some((entry.get("position")?.as_u64()?, entry)))
+        .collect();
+    positioned.sort_by_key(|(position, _)| *position);
+    let mut next = 0;
+    for (position, entry) in positioned {
+        if position > next {
+            return Err(OpeningUnread);
+        }
+        next = position.saturating_add(1);
+        match direct_user_message(expected_thread_id, envelope_thread_id, entry) {
+            DirectUserMessage::Text { text, .. } => {
+                return Ok(crate::subject::parse_about_subject(text));
+            }
+            DirectUserMessage::OmittedOrMissingText => return Err(OpeningUnread),
+            DirectUserMessage::NotDirectUser => {}
+        }
+    }
+    // An entry without a position may have been that message.
+    if usize::try_from(next).is_ok_and(|read| read < items.len()) {
+        return Err(OpeningUnread);
+    }
+    Ok(None)
 }
 
 fn extract_note_tokens_and_subjects(

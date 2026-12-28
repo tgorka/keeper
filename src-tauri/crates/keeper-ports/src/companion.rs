@@ -1353,8 +1353,14 @@ pub struct NeighbourFacts {
     pub note_tokens: Vec<NeighbourNoteToken>,
     /// Validated canonical explicit node subjects parsed from line 1 of
     /// completed local direct-user messages, newest first and deduplicated by
-    /// canonical URI (Story 3.4); omitted from [`std::fmt::Debug`].
+    /// canonical URI (Story 3.4); omitted from [`std::fmt::Debug`]. The first
+    /// such message's is among them however long the conversation is.
     pub explicit_subjects: Vec<AboutSubjectLink>,
+    /// Whether that first message, where the person says what the conversation
+    /// is about, could not be read, or more was named than is kept: what the
+    /// conversation is about is then not fully known. A part missing further on
+    /// makes the rest `partial`, not this.
+    pub subjects_partial: bool,
     /// `true` when any snapshot bound cut entries or the server reported omitted text/files.
     pub partial: bool,
 }
@@ -1366,6 +1372,7 @@ impl std::fmt::Debug for NeighbourFacts {
             .field("checkpoint_files", &self.checkpoint_files.len())
             .field("pulls", &self.pulls.len())
             .field("note_tokens", &self.note_tokens.len())
+            .field("subjects_partial", &self.subjects_partial)
             .field("partial", &self.partial)
             .finish()
     }
@@ -1725,6 +1732,7 @@ mod tests {
                 node_id: "SENTINEL-NODE".to_owned(),
                 uri: "keeper://d/SENTINEL-DOMAIN/node/SENTINEL-NODE".to_owned(),
             }],
+            subjects_partial: false,
             partial: true,
         };
         let printed = format!("{facts:?}");

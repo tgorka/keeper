@@ -1334,6 +1334,84 @@ fn visible_turn_items_cap_512_keeps_newest_and_marks_partial() {
     );
 }
 
+/// What a conversation is about is said in its first message, which is read
+/// however long the conversation is. Only where that message is missing, or
+/// came without its text, is it not known; what is missing further on is not
+/// asked here.
+#[test]
+fn what_a_long_conversation_is_about_is_read_at_its_beginning() {
+    const ABOUT: &str = "About \"Spec\" (keeper://d/work/node/n1):\n\nWhat is missing?";
+    let at = "2026-12-22T10:00:00.000Z";
+    let message = |position, text: &str| synthetic_user_item(position, THREAD_ID, "web", text, at);
+    let conversation = |first: &str| -> Vec<Value> {
+        let mut items: Vec<Value> = (0..700).map(|n| message(n, "go on")).collect();
+        // The agent's own words may come before the person's.
+        items[0]["item"]["createdBy"] = json!("agent");
+        items[1] = message(1, first);
+        items
+    };
+    let read = |items: Vec<Value>, more: Value| {
+        let mut frame = snapshot_frame(json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": items,
+        }));
+        frame["hasMoreHistory"] = more;
+        let facts = decode_snapshot(THREAD_ID, PROJECT_ID, &frame).expect("decodes");
+        let subjects: Vec<String> = facts
+            .explicit_subjects
+            .iter()
+            .map(|subject| subject.node_id.clone())
+            .collect();
+        (subjects, facts.subjects_partial, facts.partial)
+    };
+    let named = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+
+    assert_eq!(
+        read(conversation(ABOUT), Value::Null),
+        (named(&["n1"]), false, true)
+    );
+    assert_eq!(
+        read(conversation("Good morning"), Value::Null),
+        (named(&[]), false, true)
+    );
+    // Named again later, it is one subject, and a later one comes before it.
+    let mut again = conversation(ABOUT);
+    again[600] = message(600, ABOUT);
+    assert_eq!(read(again, Value::Null), (named(&["n1"]), false, true));
+    let mut later = conversation(ABOUT);
+    later[600] = message(600, &ABOUT.replace("n1", "n2"));
+    assert_eq!(
+        read(later, Value::Null),
+        (named(&["n2", "n1"]), false, true)
+    );
+    // However long the message itself is.
+    let long = format!("{ABOUT}{}", "x".repeat(17 * 1024));
+    assert_eq!(
+        read(conversation(&long), Value::Null),
+        (named(&["n1"]), false, true)
+    );
+    // A gap, or a text that did not come, after the beginning.
+    let mut gap = conversation(ABOUT);
+    gap.remove(300);
+    gap[650]["item"]["textOmitted"] = json!(true);
+    assert_eq!(read(gap, Value::Null), (named(&["n1"]), false, true));
+
+    // The beginning did not come: not at all, not its text, not in its place, or
+    // the server counts from where it began to send.
+    let unread = (named(&[]), true, true);
+    assert_eq!(read(conversation(ABOUT).split_off(2), Value::Null), unread);
+    let mut hole = conversation(ABOUT);
+    hole.remove(0);
+    assert_eq!(read(hole, Value::Null), unread);
+    let mut cut = conversation(ABOUT);
+    cut[1]["item"]["textOmitted"] = json!(true);
+    assert_eq!(read(cut, Value::Null), unread);
+    let (subjects, not_known, partial) = read(conversation("go on"), json!(true));
+    assert_eq!((subjects, not_known, partial), unread);
+    // Nobody wrote anything yet.
+    assert_eq!(read(Vec::new(), Value::Null), (named(&[]), false, false));
+}
+
 /// Caps `checkpoints` at 128, `checkpointScopes` at 128 (suppressing file joins
 /// on truncated join tables), and returned `checkpoint_files` at 128, marking
 /// `partial = true` on every cut.

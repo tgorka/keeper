@@ -1106,6 +1106,13 @@ async fn the_run_starts_and_stops_with_the_switch() {
     settle().await;
     bench.switch.turn(false);
     soon(waiting).await.expect("told of the stop");
+    // What the start had still to tell may have come first.
+    soon(async {
+        while companion.environment().is_some() || companion.health().of(DRIVE).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     assert_eq!(companion.environment(), None);
     companion.listing(|listing| {
         assert_eq!(listing.threads().count(), 0);
