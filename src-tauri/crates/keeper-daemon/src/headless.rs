@@ -139,8 +139,6 @@ pub enum HeadlessError {
     /// This data directory is locked by protection; use [`LockedHeadless`] (D-118).
     Locked,
     State(StateError),
-    /// `a2ui/a2ui.db` did not open.
-    A2ui(String),
     Start(StartError),
     /// A shell-hosted module of the manifest has no catalogue here.
     NoCatalogue(&'static str),
@@ -153,7 +151,6 @@ impl std::fmt::Display for HeadlessError {
             Self::Embedded => f.write_str("daemon mode is off for this data directory"),
             Self::Locked => f.write_str("keeper's data on this device is locked"),
             Self::State(error) => write!(f, "wire/state.db: {error}"),
-            Self::A2ui(error) => write!(f, "{A2UI_DB}: {error}"),
             Self::Start(error) => write!(f, "keeper's modules did not start: {error}"),
             Self::NoCatalogue(module) => write!(f, "no catalogue for module {module}"),
             Self::Serve(error) => write!(f, "keeper's socket did not start: {error}"),
@@ -968,16 +965,17 @@ const UPLOAD_STOP_WAIT: Duration = Duration::from_secs(10);
 const A2UI_FLUSH: Duration = Duration::from_secs(2);
 
 /// Open the A2UI store into `owned.store` (KD/AD-11): at once, local only,
-/// with no `a2ui.sync_target` set (`Err` fails the start); with one set, in
-/// the background, through the target's domain once keeperd's `Hq` links it
-/// within [`crate::a2ui_sync::LINK_WAIT`], else local only with one warning
-/// (E05-REQ-11).
+/// with no `a2ui.sync_target` set; with one set, in the background, through the
+/// target's domain once keeperd's `Hq` links it within
+/// [`crate::a2ui_sync::LINK_WAIT`], else local only with one warning
+/// (E05-REQ-11). A store that does not open, one of a newer keeper above all, stops
+/// no start: `a2ui.*` answers `a2ui_store_failed` and the rest of keeperd runs.
 fn open_a2ui(
     data_dir: &Path,
     store: &Arc<StateStore>,
     hq: Option<&DaemonHq>,
     owned: &Arc<A2uiOwned>,
-) -> Result<(), HeadlessError> {
+) {
     let settings = keeper_a2ui::SyncSettings::parse(store.a2ui_sync().0.as_deref(), None);
     let hq = hq.map(DaemonHq::hq);
     let owner = crate::desktop::typed_owner_provider(
@@ -995,10 +993,14 @@ fn open_a2ui(
             Arc::new(keeper_a2ui::SystemClock),
             None,
             owner,
-        )
-        .map_err(|error| HeadlessError::A2ui(error.to_string()))?;
-        let _ = owned.store.set(composed.store);
-        return Ok(());
+        );
+        match composed {
+            Ok(composed) => {
+                let _ = owned.store.set(composed.store);
+            }
+            Err(error) => did_not_open(owned, &error),
+        }
+        return;
     }
     let (dir, state, running) = (data_dir.to_path_buf(), Arc::clone(store), Arc::clone(owned));
     let task = tokio::spawn(async move {
@@ -1052,11 +1054,7 @@ fn open_a2ui(
         let composed = match opened {
             Ok(Some(Ok(composed))) => composed,
             Ok(None) => return,
-            Ok(Some(Err(error))) => {
-                running.failed.store(true, Ordering::Release);
-                tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store did not open; agents cannot draw surfaces");
-                return;
-            }
+            Ok(Some(Err(error))) => return did_not_open(&running, &error),
             Err(error) => {
                 running.failed.store(true, Ordering::Release);
                 tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store's opening did not finish");
@@ -1086,7 +1084,12 @@ fn open_a2ui(
         }
     });
     *owned.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
-    Ok(())
+}
+
+/// Go on without agents' surfaces, and say why in the log.
+fn did_not_open(owned: &A2uiOwned, error: &keeper_a2ui::A2uiError) {
+    owned.failed.store(true, Ordering::Release);
+    tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store did not open; agents cannot draw surfaces");
 }
 
 /// How keeperd was started, and what it owns: whether `daemon.mode` must say
@@ -1472,7 +1475,7 @@ impl Headless {
             backend: Mutex::new(None),
             stopping: watch::channel(false).0,
         });
-        open_a2ui(&data_dir, &store, hq.as_ref(), &a2ui)?;
+        open_a2ui(&data_dir, &store, hq.as_ref(), &a2ui);
         // Story E05 S2 (D-3, the security review): in daemon mode keeperd's
         // `wire/state.db` holds the agents server's settings and nothing the
         // window reports at its attach changes them (its `keeper.db` may be

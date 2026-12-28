@@ -131,7 +131,8 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   core to hold `keeper.lock` (keeperd, or the app embedding it) copies them once from `keeper.db`, read-only, and never
   reads `keeper.db` for them again: both modes read the same switches (story E02 S3). It also owns
   `<data dir>/a2ui/a2ui.db`, the one store of agent panels: an agent draws with no window open, and the window reads
-  the panels when it attaches. With no replica to sync through, the panels stay on this device in daemon mode, and
+  the panels when it attaches. Where that store does not open, as one of a newer keeper after a way back, everything
+  else runs, `a2ui.*` answers `UNAVAILABLE` (to the window with the reason `a2ui_store_failed`) and the window says it once (D-125). With no replica to sync through, the panels stay on this device in daemon mode, and
   Settings says they sync again when keeper's background service opens your domains. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
   proposal list are operations of module `wire` (`wire.settings`, `wire.settings_set`, `wire.proposals`,
   `wire.proposal_decide`) that only keeper's own window may call: every door answers `NOT_FOUND`, the bytes of an
@@ -188,7 +189,7 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   embeds: it says "keeper's background service is not answering." and offers Restart, the service manager's restart,
   never a kill.
 - **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
-  `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`, `a2ui/a2ui.db`) on stderr.
+  `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`, `a2ui/a2ui.db` and its copies) on stderr.
 - **As a service** (story E03 S1, `docs/linux.md` § keeper's background service): `--service` is how the person's
   service manager starts it. The enabled unit (or the loaded LaunchAgent) is daemon mode, so `daemon.mode` is neither
   read nor written: it serves whatever `daemon.mode` says. The lock still comes first, so a running embedded keeper

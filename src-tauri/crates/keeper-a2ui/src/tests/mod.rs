@@ -3,6 +3,7 @@
 //! benchmark. Shared helpers live here.
 
 mod bench;
+mod copies;
 mod fuzz;
 mod kept;
 #[cfg(feature = "module")]
