@@ -20,7 +20,7 @@ vi.mock("@/lib/open-setting", () => ({ openSetting: vi.fn(), openProposedTexts: 
 import { PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { NOT_SHOWN, WIRE_CHANGED_SINCE_PROPOSED } from "@/components/settings/change-record";
 import { GONE, NOT_NAMED, STANDS } from "@/components/settings/changes-stone-body";
-import { DECIDED } from "@/components/settings/decide-change";
+import { DECIDED, READ_FIRST } from "@/components/settings/decide-change";
 import { KIND_NOT_KNOWN, TOO_LARGE, TOUCHES_RULES } from "@/lib/changes/words";
 import {
   proposedTextFolders,
@@ -399,8 +399,11 @@ describe("one change, whole on the stone", () => {
     expect(sent()).toEqual([["p1", "1", "reject"]]);
   });
 
-  it("can be rejected, and only that, where the list has no room for it", async () => {
-    await show(change("p1", { operations: [], approvable: false, leftOut: true }));
+  it.each([
+    false,
+    true,
+  ])("can be rejected, and only that, where the list has no room for it (approvable: %s)", async (approvable) => {
+    await show(change("p1", { operations: [], approvable, leftOut: true }));
     expect(rows()).toEqual(["A change that is too large to show here"]);
     expect((await open("p1")).getByText(TOO_LARGE)).toBeInTheDocument();
     expect(button("Approve")).toBeDisabled();
@@ -723,6 +726,42 @@ describe("where a person stands", () => {
     expect(sent()).toEqual([]);
     await calmly("Approve");
     expect(sent()).toHaveLength(1);
+  });
+});
+
+describe("a card longer than what shows of it", () => {
+  /** The card is 1,000 pixels long and begins at `top`, with its buttons near its end; the window shows 768. */
+  const long = (top: number) =>
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.closest("[data-over-card]") !== null) return new DOMRect(0, 2_000, 400, 30);
+      const isButtons = this.querySelector(":scope > button") !== null || this.matches("button");
+      return isButtons ? new DOMRect(0, top + 900, 400, 36) : new DOMRect(0, top, 400, 1_000);
+    });
+  afterEach(() => void vi.restoreAllMocks());
+
+  it("is not approved before all of it was in sight, says so, and can be rejected", async () => {
+    // Somebody jumped to its end: the first part was never there.
+    const rects = long(-300);
+    await show(change("p1"));
+    const card = await open("p1");
+    await waitFor(() => expect(button("Reject")).not.toHaveAttribute("aria-disabled"), {
+      timeout: 3_000,
+    });
+    expect(button("Approve")).toHaveAttribute("aria-disabled", "true");
+    expect(card.queryByText(READ_FIRST)).toBeNull();
+    fireEvent.click(button("Approve"));
+    expect(card.getByRole("alert")).toHaveTextContent(READ_FIRST);
+    expect(sent()).toEqual([]);
+    // It is read from its top, and then it can be approved and nothing is said any more.
+    rects.mockRestore();
+    long(0);
+    await waitFor(() => expect(card.queryByText(READ_FIRST)).toBeNull(), { timeout: 3_000 });
+    vi.restoreAllMocks();
+    long(-300);
+    await calmly("Approve");
+    expect(sent()).toEqual([["p1", "1", "approve"]]);
   });
 });
 
