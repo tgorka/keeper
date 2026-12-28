@@ -2648,6 +2648,11 @@ export default function RiverView({
   onPlaceRef.current = onPlace;
   const shownHiddenRef = useRef(shown.hidden);
   shownHiddenRef.current = shown.hidden;
+  /** They stay where they are: what is on its way does not come, nor what a step back would put back with it. */
+  const stayHere = () => {
+    walk.landing.current = null;
+    river.stay();
+  };
 
   /**
    * Navigate to a node of the map once any open file has approved leaving. A drive that is hidden comes
@@ -2663,7 +2668,7 @@ export default function RiverView({
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
     const there = isStone(atlasRef.current, liveFrame.focus, to);
     // A travel still on its way would take them from here as it lands.
-    if (there && river.asked.focus !== shown.focus) river.stay();
+    if (there && river.asked.focus !== shown.focus) stayHere();
     if (drive !== undefined && shownHiddenRef.current.includes(driveKey(drive))) {
       river.toggleDrive(drive);
     }
@@ -3458,7 +3463,7 @@ export default function RiverView({
     openLeaf,
     atlas,
     revisit: river.revisit,
-    stay: river.stay,
+    stay: stayHere,
     door: file.door,
     ask: search.ask,
     endSearch: search.end,
