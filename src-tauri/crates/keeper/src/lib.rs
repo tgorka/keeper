@@ -208,9 +208,11 @@ mod ink_android;
 mod tls_android;
 #[cfg(target_os = "android")]
 mod voice_android;
-// How long the phrase is listened for without keeper on the screen; the rule is
+// How long the phrase is listened for without the person; the rule is
 // `keeper_recordings::voice::away`.
-#[cfg(target_os = "ios")]
+#[cfg(target_os = "macos")]
+mod mac_session;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 mod voice_away;
 #[cfg(target_os = "ios")]
 mod voice_ios;
@@ -1448,7 +1450,7 @@ pub fn run_with(mode: Mode) {
             transcribe_ipc::install(app.handle());
             #[cfg(target_os = "ios")]
             voice_notify::install(app.handle());
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
             voice_away::begin();
             // Push (98.1): keeper is in front now, so this phone's pusher may
             // be registered once iOS gives the token.
