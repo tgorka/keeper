@@ -1,11 +1,21 @@
 /**
  * What can be done with an account of the person's and with all of them, as data (all-in-river E04-REQ-03). The rows of the menu
- * (`account-footer.tsx`) and Options of the map (`account-options.ts`) draw the same acts from here.
+ * (`account-footer.tsx`) and Options of the map (`accounts-in-options.tsx`) draw the same acts from here.
  *
- * Nothing here signs anybody out, forgets or deletes: such an act asks (`account-dialogs.ts`), about the account that was pressed,
+ * Nothing here signs anybody out, forgets or deletes: such an act asks (`account-dialogs.tsx`), about the account that was pressed,
  * and only the person answers. No surface of an agent's reaches this module (`a2ui-walls.test.ts`).
  */
-import { LogOut, type LucideIcon, MoonStar, QrCode, Settings, VenetianMask } from "lucide-react";
+import {
+  LogOut,
+  type LucideIcon,
+  Minimize2,
+  MoonStar,
+  QrCode,
+  Settings,
+  ShieldAlert,
+  VenetianMask,
+} from "lucide-react";
+import { exitFullscreen } from "@/hooks/use-fullscreen";
 import { isBeeperAccount } from "@/lib/beeper";
 import { logFailure } from "@/lib/failure";
 import {
