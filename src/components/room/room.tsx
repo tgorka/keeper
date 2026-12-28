@@ -380,7 +380,8 @@ export default function RoomOverRiver(props: RoomProps) {
       leadToOpen: ({ domain, node, entryId }: EntryRef) => {
         const open = leafDraftsStore.getState().openLeaf;
         if (open?.place.drive.domain !== domain) return false;
-        const matchesNode = node !== undefined && (open.place.id === node || open.node.id === node);
+        const its = [open.place.id, open.node.id, open.found?.place.id];
+        const matchesNode = node !== undefined && its.includes(node);
         const matchesEntry = entryId !== undefined && open.entryId === entryId;
         if (!matchesNode && !matchesEntry) return false;
         latest.current.onLeave("elsewhere");

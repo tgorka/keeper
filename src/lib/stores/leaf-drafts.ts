@@ -45,6 +45,13 @@ export interface KeptOpenLeaf {
   path: readonly GraphRiverNodeVm[];
   /** Resolved drive entry id once `LeafViewer` has read `locator.entry_id`. */
   entryId?: string;
+  /**
+   * The map had no node for it when it was opened: `node` and `place` hold its {@link LeafKey} in place of a
+   * node's id (`src/lib/leaf-key.ts`), and no act on a node may use them.
+   */
+  bare?: true;
+  /** What the map has got for a `bare` one since. */
+  found?: Pick<KeptOpenLeaf, "node" | "place" | "path">;
 }
 
 export function leafDraftKey(domain: string, entryId: string): string {
@@ -88,8 +95,11 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
         state.openLeaf.place.drive.domain === openLeaf.place.drive.domain &&
         state.openLeaf.place.id === openLeaf.place.id
       ) {
+        // One that was opened by its entry may have another by now: a save made it again.
         const keptEntryId =
-          openLeaf.entryId === undefined ? state.openLeaf.entryId : openLeaf.entryId;
+          openLeaf.entryId === undefined || openLeaf.bare
+            ? state.openLeaf.entryId
+            : openLeaf.entryId;
         const keptNode =
           openLeaf.node.id === openLeaf.place.id &&
           state.openLeaf.node.id !== state.openLeaf.place.id
@@ -117,7 +127,8 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
       ) {
         return state;
       }
-      const resolvedNodeId = nextNodeId ?? open.node.id;
+      // The name of a `bare` one stays: its node is found by the entry.
+      const resolvedNodeId = open.bare ? open.node.id : (nextNodeId ?? open.node.id);
       if (open.entryId === entryId && open.node.id === resolvedNodeId) {
         return state;
       }
@@ -132,7 +143,11 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
   renameOpenLeaf: (domain, nodeId, name) =>
     set((state) => {
       const open = state.openLeaf;
-      if (open === null || open.place.drive.domain !== domain || open.node.id !== nodeId) {
+      if (
+        open === null ||
+        open.place.drive.domain !== domain ||
+        (open.found ?? open).node.id !== nodeId
+      ) {
         return state;
       }
       return { openLeaf: { ...open, node: { ...open.node, title: name } } };
@@ -141,12 +156,12 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
     const { openLeaf, drafts, comments } = get();
     if (openLeaf === null) return null;
     const domain = openLeaf.place.drive.domain;
-    const id = openLeaf.node.id;
-    const hasDraft = Object.values(drafts).some(
-      (entry) => entry.domain === domain && entry.nodeId === id,
-    );
+    const isIts = (entry: { domain: string; nodeId: string; entryId: string }) =>
+      entry.domain === domain &&
+      (openLeaf.bare ? entry.entryId === openLeaf.entryId : entry.nodeId === openLeaf.node.id);
+    const hasDraft = Object.values(drafts).some(isIts);
     const hasComments = Object.values(comments).some(
-      (entry) => entry.domain === domain && entry.nodeId === id && entry.items.length > 0,
+      (entry) => isIts(entry) && entry.items.length > 0,
     );
     return hasDraft || hasComments ? openLeaf : null;
   },

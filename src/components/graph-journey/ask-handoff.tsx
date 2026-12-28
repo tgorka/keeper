@@ -17,9 +17,11 @@ import type {
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { leafKey } from "@/lib/leaf-key";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
 import { givesFocusBack } from "@/lib/places/question-focus";
 import { currentPlaceViewActionId } from "@/lib/places/requested-place";
+import type { KeptOpenLeaf } from "@/lib/stores/leaf-drafts";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { askAbout } from "./ask-about";
 import {
@@ -66,8 +68,7 @@ const SYNTH = new Set(["", SEARCH_STONE, "journey-place", "journey-came-from"]);
 const isSamePlace = (a: Place, b: Place): boolean =>
   a.drive.server === b.drive.server && a.drive.domain === b.drive.domain && a.id === b.id;
 
-export const leafKeyOf = (leaf: OpenLeaf): string =>
-  `${leaf.place.drive.server}\0${leaf.place.drive.domain}\0${leaf.place.id}`;
+export const leafKeyOf: (leaf: OpenLeaf) => string = leafKey;
 
 export const askFileHint = (domain: string, linux: boolean): string =>
   askAboutHint({ domain, linux });
@@ -84,6 +85,8 @@ export interface OpenViewerOptions {
   place?: Place;
   /** Re-checked right before committing `file.open(next)` (including inside deferred `file.leave`). */
   guard?: () => boolean;
+  /** A file the map has no node for (`src/lib/leaf-key.ts`), in place of a node of the map's. */
+  bare?: KeptOpenLeaf;
   /** Stay-open leave approval already completed for this transition: verify `guard()` then commit directly without closing source on refusal. */
   preApproved?: boolean;
 }

@@ -26,6 +26,8 @@ import { underDialog } from "@/lib/chord";
 import { coreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { knownLeaf } from "@/lib/leaf-key";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
 import { MayChange } from "@/lib/viewers/may-change";
@@ -38,6 +40,7 @@ import type { JourneyShell } from "../shell-port";
 import type { TalkState } from "../talk/talk-host";
 import type { RiverFocus } from "../use-river";
 import { FileBar, type FrameFileControl } from "./file-bar";
+import { followEntry } from "./follow-entry";
 import { createFrameStore } from "./frame-store";
 import { openMade } from "./open-made";
 import type { FileDoor, FileLeaveOptions, OpenFileState, OpenLeaf } from "./use-open-file";
@@ -163,6 +166,8 @@ function Frame(props: OpenFileProps) {
   const stale = useRef(false);
   /** Another file that is to take this one's place. */
   const waits = useRef<(() => void) | null>(null);
+  /** What the map learnt of this one. */
+  const learnt = useRef<(() => void) | null>(null);
   const [, again] = useReducer((n: number) => n + 1, 0);
 
   const [store] = useState(() => {
@@ -357,6 +362,28 @@ function Frame(props: OpenFileProps) {
     };
   }, [onAskAboutFile, linuxAskShortcuts]);
 
+  // ── What the map learns of a file it had no node for ──
+
+  const isBare = knownLeaf(leaf) === null;
+  useEffect(() => {
+    if (!isBare) return;
+    const { drive } = latest.current.leaf.place;
+    return followEntry({
+      drive,
+      // A save may have made it again as another entry.
+      entryId: () => leafDraftsStore.getState().openLeaf?.entryId ?? null,
+      nodeOfEntry: async (domain, entry) =>
+        (await latest.current.shell.nodeOfEntry?.(domain, entry)) ?? null,
+      onLink: (link) => latest.current.onLink(link),
+      onNode: ({ node, path }, id) => {
+        const { file, leaf } = latest.current;
+        const found = { node: { ...node, id }, place: { drive, id }, path };
+        learnt.current = () => file.learn({ ...leaf, row: node.id, found });
+        again();
+      },
+    });
+  }, [isBare]);
+
   // ── The box ──
 
   const onlyFull = useSyncExternalStore(store.subscribe, () => store.said().onlyFull === true);
@@ -385,7 +412,7 @@ function Frame(props: OpenFileProps) {
     const lifted = () => {
       if (!down.current) return;
       down.current = false;
-      if (stale.current || waits.current !== null) again();
+      if (stale.current || waits.current !== null || learnt.current !== null) again();
     };
     window.addEventListener("pointerup", lifted, true);
     window.addEventListener("pointercancel", lifted, true);
@@ -394,6 +421,11 @@ function Frame(props: OpenFileProps) {
       window.removeEventListener("pointercancel", lifted, true);
     };
   }, []);
+  useEffect(() => {
+    if (learnt.current === null || down.current || busy) return;
+    learnt.current();
+    learnt.current = null;
+  });
   useEffect(() => {
     if (waits.current === null || down.current || busy) return;
     const go = waits.current;
@@ -490,6 +522,7 @@ function Frame(props: OpenFileProps) {
 
   // ── What the viewer does through its host ──
 
+  const known = knownLeaf(leaf);
   /** Deleted: its step goes from the walk once the file is closed. */
   const gone = useRef<JourneyActionOutcome | null>(null);
   const viewer = (hooks: WorkspaceHooks) => (
@@ -498,7 +531,8 @@ function Frame(props: OpenFileProps) {
         <shell.LeafViewer
           domain={leaf.place.drive}
           node={leaf.node}
-          path={leaf.path}
+          path={(known ?? leaf).path}
+          entry={leaf.bare && { id: leaf.entryId ?? "", node: known?.node ?? null }}
           embedded
           frame={store.host}
           playsMedia={shell.playsMedia}
@@ -510,10 +544,10 @@ function Frame(props: OpenFileProps) {
             ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
             : {})}
           onOpenInWindow={
-            windows
+            windows && known !== null
               ? () => {
                   pass(closed);
-                  void openFileWindow(leaf.node, shell.openWindow ?? null);
+                  void openFileWindow(known.node, shell.openWindow ?? null);
                 }
               : undefined
           }

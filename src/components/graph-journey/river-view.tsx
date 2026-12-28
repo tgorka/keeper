@@ -68,6 +68,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import { type BareEntry, bareLeaf, isSameLeaf, keptLeaf, knownLeaf, leafKey } from "@/lib/leaf-key";
 import {
   agentShown,
   registerRiverShowHost,
@@ -252,8 +253,7 @@ import { WritingStone } from "./writing-stone";
 const samePlace = (a: Place, b: Place): boolean =>
   a.drive.server === b.drive.server && a.drive.domain === b.drive.domain && a.id === b.id;
 
-const leafKeyOf = (leaf: OpenLeaf | null): string | null =>
-  leaf === null ? null : `${leaf.place.drive.server}\0${leaf.place.drive.domain}\0${leaf.place.id}`;
+const leafKeyOf = (leaf: OpenLeaf | null): string | null => leaf && leafKey(leaf);
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
@@ -2389,7 +2389,7 @@ export default function RiverView({
   const mapSavedId = found === null ? null : (keptHere?.id ?? null);
   const mapHasAnswer = found !== null;
   const openFileDomain = openLeaf?.place.drive.domain ?? null;
-  const openFileNode = openLeaf?.node.id ?? null;
+  const openFileNode = (openLeaf && knownLeaf(openLeaf)?.node.id) ?? null;
   const bankOffset = river.bankOffset;
   useEffect(() => {
     rooms?.reportMapPlace?.({
@@ -2742,6 +2742,16 @@ export default function RiverView({
     },
     [],
   );
+  /**
+   * `go` once the open file lets them. It may think long, and they may write in it by then: it is closed only
+   * once it is sure they go.
+   */
+  const leaveFor = (asked: number, may: () => boolean, go: () => void, stays: () => void) => {
+    const door = file.door.current;
+    if (door === null) go();
+    else
+      door.ask(() => (asked === walk.ticket() && may() ? door.closeApproved(go) : stays()), stays);
+  };
   const followNodeLink = async (
     link: string,
     onMissing?: () => void,
@@ -2766,7 +2776,7 @@ export default function RiverView({
     // An address outside keeper is opened by a press alone, and here nobody pressed it.
     const opens = Boolean(open) && node.kind !== "Collection" && node.source === undefined;
     // Open before them already: there is nothing to leave for it.
-    const leaf = openShown.current;
+    const leaf = openShown.current && knownLeaf(openShown.current);
     if (
       opens &&
       leaf !== null &&
@@ -2819,22 +2829,65 @@ export default function RiverView({
           };
         }
       };
-      const door = file.door.current;
-      if (door === null) go();
-      // It may think long, and they may write in it by then: it is closed only once it is sure they go.
-      else
-        door.ask(
-          () => (asked === walk.ticket() && may() ? door.closeApproved(go) : stays()),
-          stays,
-        );
+      leaveFor(asked, may, go, stays);
+    });
+  };
+  /**
+   * A file the map has no node for: over the stone of its folder, which `folder` leads to, or where that is not
+   * on the map either over the one they stand on.
+   */
+  const followEntry = async (
+    entry: BareEntry,
+    folder: string,
+    onMissing?: () => void,
+    open?: RequestRiverNodeOptions["open"],
+  ): Promise<LocatedRiverNode | null> => {
+    const drive = atlasRef.current?.drives.find(({ domain }) => domain === entry.domain);
+    if (drive === undefined) {
+      if (onMissing === undefined) setRefusal(ASTRAY.away);
+      else onMissing();
+      return null;
+    }
+    const may = () => typeof open !== "function" || open();
+    let bare = bareLeaf(entry, drive);
+    // Open already, also under an answer: it is brought before them as it is, and is not asked to go.
+    const { openLeaf } = leafDraftsStore.getState();
+    const isOpen = openLeaf !== null && isSameLeaf(openLeaf, bare);
+    if (isOpen) bare = openLeaf;
+    let here = isOpen || folder === "";
+    if (!here) {
+      const there = await followNodeLink(
+        folder,
+        () => {
+          here = true;
+        },
+        may,
+      );
+      if (there === null && !here) return null;
+      if (there !== null) bare.path = frameRef.current?.path ?? [];
+    }
+    const asked = here ? walk.press() : walk.ticket();
+    return new Promise((done) => {
+      const go = () => {
+        if (asked !== walk.ticket() || !may()) return done(null);
+        // What stands over the map, as a room's chat, would lie over the file.
+        setOpened(null);
+        openedNow.current(undefined, undefined, "inside", null, { bare });
+        done({ ...drive, node: bare.place.id, title: bare.node.title });
+      };
+      if (isOpen) go();
+      else leaveFor(asked, may, go, () => done(null));
     });
   };
   const goNodeLink = async (
     link: string,
     onMissing?: () => void,
     open?: RequestRiverNodeOptions["open"],
+    bare?: BareEntry,
   ) => {
-    const located = await followNodeLink(link, onMissing, open);
+    const located = await (bare === undefined
+      ? followNodeLink(link, onMissing, open)
+      : followEntry(bare, link, onMissing, open));
     // A room that was left for it gave the focus to nobody, for where it led would have it.
     if (located === null && document.activeElement === document.body) {
       viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
@@ -3233,7 +3286,7 @@ export default function RiverView({
     room !== null
       ? null
       : filed
-        ? (openLeaf?.node ?? null)
+        ? openLeaf && (openLeaf.found ?? openLeaf).node
         : placeHere !== null || standing
           ? (picked?.placed?.node ?? null)
           : before;
@@ -3473,7 +3526,7 @@ export default function RiverView({
     /** The very file they had open before stays as it is, with what they wrote in it. */
     const stays = (snap: AgentRiverSnap): boolean => {
       const { openLeaf: open } = agentShowRef.current;
-      return open !== null && snap.openLeaf !== null && samePlace(open.place, snap.openLeaf.place);
+      return open !== null && isSameLeaf(open, snap.openLeaf);
     };
     const leave = (raw: unknown, go: () => void) => {
       if (stays(raw as AgentRiverSnap)) return go();
@@ -3676,7 +3729,9 @@ export default function RiverView({
   ): boolean => {
     if (frame === null || atlas === null) return false;
     if (options?.guard !== undefined && !options.guard()) return false;
+    const bare = options?.bare;
     const node =
+      bare?.node ??
       target ??
       (selectedRow === null
         ? undefined
@@ -3694,7 +3749,9 @@ export default function RiverView({
     }
     const placesOfNode = atlas.placesOf(node.id);
     const wanted = options?.place;
-    const place = wanted ? placesOfNode.find((one) => samePlace(one, wanted)) : placesOfNode[0];
+    const place =
+      bare?.place ??
+      (wanted ? placesOfNode.find((one) => samePlace(one, wanted)) : placesOfNode[0]);
     if (place === undefined) return false;
     const holder =
       stoneOfRow(frame, node.id)?.node.id ?? (selection?.id === node.id ? selection.holder : null);
@@ -3717,9 +3774,10 @@ export default function RiverView({
           ? beforeMenu.current
           : (mapRef.current?.querySelector<HTMLElement>('[aria-current="true"]') ?? null);
     const next = {
+      ...bare,
       node: { ...node, id: place.id },
       place,
-      path: resolvedPath,
+      path: bare?.path ?? resolvedPath,
       row: standing
         ? (found?.hits.find(({ placed }) => placed?.node.id === node.id)?.id ?? null)
         : node.id,
@@ -3736,15 +3794,19 @@ export default function RiverView({
     let committed = false;
     const put = (checked = false) => {
       if (!checked && options?.guard !== undefined && !options.guard()) return;
-      if (next.step)
+      if (next.step && bare) walk.leave();
+      else if (next.step)
         walk.leave(standing ? next.row : (through ?? node.id), picks && !linked ? its : undefined);
-      if (picks && (selectedRow !== node.id || linked)) setSelection(its);
-      file.open(next);
-      fileOpened.current?.(node);
+      // One the map has no node for has no row to pick.
+      if (picks && (selectedRow !== node.id || linked)) setSelection(bare ? null : its);
+      // One that was open under an answer keeps the name it was opened by.
+      file.open(isOpen && openLeaf?.bare ? { ...next, ...keptLeaf(openLeaf) } : next);
+      if (!bare) fileOpened.current?.(node);
       committed = true;
     };
     // The same file, which an answer hid: it is not left, it stands before the answer now.
-    if (openLeaf === null || !samePlace(openLeaf.place, place)) {
+    const isOpen = openLeaf !== null && isSameLeaf(openLeaf, next);
+    if (!isOpen) {
       if (options?.preApproved) {
         if (options.guard !== undefined && !options.guard()) return false;
         rawFile.door.current = null;
@@ -4603,7 +4665,7 @@ export default function RiverView({
       ({ request, row, file }) =>
         request.focus?.split("+").includes(outcome.nodeId) === true ||
         row?.id === outcome.nodeId ||
-        file?.node.id === outcome.nodeId,
+        (file && (file.found ?? file).node.id) === outcome.nodeId,
     );
     const at = frame.path.findIndex((crumb) => crumb.id === outcome.nodeId);
     if (at <= 0) return false;
@@ -5534,7 +5596,9 @@ export default function RiverView({
             onOpen={openViewer}
             refuse={setRefusal}
             onAskAboutFile={
-              askAvailable ? (opts) => queueAsk({ kind: "leaf", leaf: openLeaf }, opts) : undefined
+              askAvailable && knownLeaf(openLeaf) !== null
+                ? (opts) => queueAsk({ kind: "leaf", leaf: openLeaf }, opts)
+                : undefined
             }
             askHint={askHandoff?.askFileHint(openLeaf.place.drive.domain, linuxAskShortcuts)}
             linuxAskShortcuts={linuxAskShortcuts}

@@ -17,6 +17,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { isSameLeaf } from "@/lib/leaf-key";
 import type { AtlasFrame } from "../atlas";
 import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
@@ -523,7 +524,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       const run = () => {
         const cur = now.current;
         const here = capture();
-        const open = cur.view.file(true)?.node.id;
+        const open = cur.view.file(true);
         const stack = way === "goBack" ? cur.visits.all().back : cur.visits.all().forward;
         const start = chosen === undefined ? stack.length - 1 : stack.indexOf(chosen);
         let target: Visit | null = null;
@@ -541,10 +542,10 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         }
         // To a room, or off an answer/room to the file already open underneath, that file is not left.
         const needAway =
-          open !== undefined &&
+          open !== null &&
           target !== null &&
           target.stand.at !== "room" &&
-          target.file?.node.id !== open;
+          !isSameLeaf(target.file ?? null, open);
         if (!needAway) {
           take(way, chosen);
           return;

@@ -4,6 +4,7 @@
  * (`open-file.tsx`).
  */
 import { useCallback, useMemo, useRef, useState } from "react";
+import { isSameLeaf, keptLeaf } from "@/lib/leaf-key";
 import { type KeptOpenLeaf, leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import type { FileRoom } from "@/lib/viewers/file-frame";
 import type { Rect } from "../layout";
@@ -68,6 +69,8 @@ export interface OpenFileState {
   /** Whether it stands before the person, given the answer that stands, if any. */
   shown(answer: SearchQuestion | null): boolean;
   open(leaf: OpenLeaf | null): void;
+  /** What became known of the open file, with the name it has: nothing of it is mounted anew. */
+  learn(leaf: OpenLeaf | null): void;
   want(room: FileRoom): void;
   setFace(face: FileFace | null): void;
   /** A dialog of the viewer's is open. */
@@ -96,20 +99,21 @@ export function useOpenFile(detached: boolean): OpenFileState {
   const [modal, setModal] = useState(false);
   const [hidden, setHidden] = useState(false);
   const door = useRef<FileDoor | null>(null);
-  const open = useCallback(
+  const learn = useCallback(
     (next: OpenLeaf | null) => {
-      if (!detached) {
-        const { node, place, path } = next ?? {};
-        leafDraftsStore
-          .getState()
-          .setOpenLeaf(node && place && path ? { node, place, path } : null);
-      }
-      want("stone");
-      setModal(false);
-      setHidden(false);
+      if (!detached) leafDraftsStore.getState().setOpenLeaf(next && keptLeaf(next));
       setLeaf(next);
     },
     [detached],
+  );
+  const open = useCallback(
+    (next: OpenLeaf | null) => {
+      want("stone");
+      setModal(false);
+      setHidden(false);
+      learn(next);
+    },
+    [learn],
   );
   const leave = useCallback((go: () => void, stays?: () => void) => {
     if (door.current === null) go();
@@ -128,6 +132,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
         leaf !== null &&
         (answer === null || (leaf.over !== null && asks(leaf.over) === asks(answer))),
       open,
+      learn,
       want,
       setFace,
       setModal,
@@ -140,7 +145,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
           unless?.(...to) ? go(...to) : leave(() => go(...to)),
       owns: (event) => door.current?.owns(event) ?? false,
     }),
-    [leaf, room, face, modal, hidden, open, leave],
+    [leaf, room, face, modal, hidden, open, learn, leave],
   );
 }
 
@@ -149,13 +154,13 @@ export function walkFile({ leaf, open, leave }: OpenFileState, shown: boolean) {
   return {
     file: (under: boolean): KeptFile | null => {
       if (leaf === null || !leaf.step || !(under || shown)) return null;
-      const { node, place, path, over, row } = leaf;
-      return { node, place, path, over, row };
+      const { over, row } = leaf;
+      return { ...keptLeaf(leaf), over, row };
     },
     openFile: (kept: KeptFile | null) => {
       if (kept === null) {
         if (leaf?.step) open(null);
-      } else if (kept.node.id !== leaf?.node.id || !leaf.step) {
+      } else if (!leaf?.step || !isSameLeaf(kept, leaf)) {
         open({ ...kept, returnTo: null, step: true });
       }
     },

@@ -7,7 +7,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, journeyHoldClose } from "@/lib/ipc/client";
 import { createPageModel } from "@/lib/keeperbook/page-model";
+import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settle } from "@/test/river-map-rig";
 import { LeafViewer } from "../leaf-viewer";
 import {
@@ -429,6 +432,44 @@ describe("a page beside what else there is", () => {
     await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
     const made = [...drive.files.values()].find(({ path }) => path.includes("Untitled 1"));
     expect(made?.text).not.toContain("<svg ");
+  }, 30_000);
+
+  it("keeps the page and the stroke under the pen as the map learns of its file (E03-REQ-01)", async () => {
+    let known = false;
+    const { transport } = await atBook({
+      nodeOfEntry: async (_domain, entry) => (known ? `kbn-${entry}` : null),
+    });
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const path = `wiki/notebooks/${book()}/North ridge.page.html`;
+    act(() => {
+      landOnRiverNodeNow("", {
+        open: true,
+        bare: { domain: "neuradrive", entryId: idOf("north"), path },
+      });
+    });
+    await waitFor(() => expect(room()).toBe("stone"));
+    await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+    await screen.findByRole("button", { name: "Undo" });
+    const was = paper();
+    const found = () => leafDraftsStore.getState().openLeaf?.found;
+    pen("pointerdown", 100, 1);
+    pen("pointermove", 140, 1);
+    known = true;
+    act(() => transport.emit());
+    await settle(600);
+    // Nothing of the frame changes under the pen.
+    expect(found()).toBeUndefined();
+    expect(paper()).toBe(was);
+    pen("pointermove", 180, 1);
+    pen("pointerup", 180, 0);
+    await waitFor(() => expect(found()?.place.id).toBe(`kbn-${idOf("north")}`));
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
+    await settle(200);
+    expect(paper()).toBe(was);
+    fireEvent.click(inBar("More"));
+    expect(await screen.findByRole("menuitem", { name: /^Rename/ })).toBeInTheDocument();
+    resetRequestedPlaceForTest();
   }, 30_000);
 
   it("leaves whoever left it while its new page was made, without a connection too", async () => {
