@@ -617,9 +617,13 @@ describe("one change, whole on the stone", () => {
     act(() => changesDrill.open("p2", "p2"));
     await act(async () => answer(came));
     expect(changesDrill.store.getState().at).toBe("p2");
-    expect(plain(document.body.textContent)).toContain(
-      `Rename the folder “Quay” to “North quay”: ${says}`,
-    );
+    const said = `Rename the folder “Quay” to “North quay”: ${says}`;
+    expect(plain(document.body.textContent)).toContain(said);
+    // For as long as that one waits, and no longer.
+    say(change("p1"), change("p2", { operations: [archive("Tides")] }), change("p3"));
+    expect(plain(document.body.textContent)).toContain(said);
+    say(change("p1", { status: "approved" }), change("p2", { operations: [archive("Tides")] }));
+    expect(plain(document.body.textContent)).not.toContain(says);
   });
 
   it("does not greet with an answer that came after the person left the stone", async () => {

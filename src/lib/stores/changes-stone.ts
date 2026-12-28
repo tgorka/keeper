@@ -12,5 +12,10 @@ export const CHANGES_PLACE_ID = "changes";
 export const changesDrill = drillOf<string>(CHANGES_PLACE_ID);
 
 /** `Approved: Archive “Old plan”`, or what came of an answer to a change that is not open any more, until the stone is left. */
-export const lastDecidedStore = createStore<{ says: string | null }>(() => ({ says: null }));
+export const lastDecidedStore = createStore<{ says: string | null; of?: string }>(() => ({
+  says: null,
+}));
+/** Say it; `of`: the key of a change that waits all the same, and it is true for as long as that does. */
+export const sayDecided = (says: string | null, of?: string): void =>
+  lastDecidedStore.setState({ says, of });
 export const useLastDecided = (): string | null => useStore(lastDecidedStore, ({ says }) => says);

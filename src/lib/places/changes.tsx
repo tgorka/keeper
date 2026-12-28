@@ -27,7 +27,12 @@ import {
 import { countLabel } from "@/lib/count-label";
 import type { WireProposalsVm, WireProposalVm } from "@/lib/ipc/client";
 import type { ProposedFoldersVm } from "@/lib/ipc/gen/ProposedFoldersVm";
-import { changesDrill, CHANGES_PLACE_ID as ID, lastDecidedStore } from "@/lib/stores/changes-stone";
+import {
+  changesDrill,
+  CHANGES_PLACE_ID as ID,
+  lastDecidedStore,
+  sayDecided,
+} from "@/lib/stores/changes-stone";
 import {
   keyOf,
   type ProposedChangesState,
@@ -237,7 +242,7 @@ const go: ChangesGo = {
   back: () => changesDrill.back(),
   leave() {
     changesDrill.leave();
-    lastDecidedStore.setState({ says: null });
+    sayDecided(null);
   },
   again() {
     readProposalsAgain();
@@ -270,6 +275,12 @@ export function ChangesPlace() {
   const { at: open, returnTo } = useDrill(changesDrill);
   const last = useStore(lastDecidedStore, ({ says }) => says);
   const coming = useComing();
+  // Said of a change that waited all the same: once it does no more, that is over.
+  useEffect(() => {
+    const { of } = lastDecidedStore.getState();
+    const waits = (one: WireProposalVm) => one.status === "open" && keyOf(one) === of;
+    if (of !== undefined && !proposals.value?.entries.some(waits)) sayDecided(null);
+  }, [proposals]);
   // The place goes with its last change, but not from under a person.
   const [left, setLeft] = useState(0);
   const here = useMemo<ChangesGo>(

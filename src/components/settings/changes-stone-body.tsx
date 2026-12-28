@@ -38,7 +38,7 @@ import { proposalsSignal, useSignal } from "@/lib/places/signals";
 import {
   CHANGES_PLACE_ID,
   changesDrill,
-  lastDecidedStore,
+  sayDecided,
   useLastDecided,
 } from "@/lib/stores/changes-stone";
 import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
@@ -103,10 +103,10 @@ function goOn(from: WireProposalVm, decision: Decision, came: NonNullable<Came>)
     return;
   const name = spoken(changeSaid(from).head);
   const state = proposedChangesStore.getState();
-  if (came === "decided") lastDecidedStore.setState({ says: `${SAID[decision]}: ${name}` });
+  if (came === "decided") sayDecided(`${SAID[decision]}: ${name}`);
   else if (!isHere) {
     const why = came === "refused" ? state.refused[keyOf(from)] : NOT_CONFIRMED;
-    lastDecidedStore.setState({ says: `${name}: ${why}` });
+    sayDecided(`${name}: ${why}`, keyOf(from));
   }
   if (!isHere || came !== "decided") return;
   const entries = proposalsSignal.get().value?.entries ?? [];
@@ -137,7 +137,7 @@ function ChangeCard({ proposal }: { proposal: WireProposalVm }) {
   );
   // Decided somewhere else while it stood here: what was said of the one before is over.
   useEffect(() => {
-    if (!isOpen && !isDecided) lastDecidedStore.setState({ says: null });
+    if (!isOpen && !isDecided) sayDecided(null);
   }, [isOpen, isDecided]);
 
   return (
