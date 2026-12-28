@@ -28,7 +28,7 @@ import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { splitEnding } from "@/lib/keeperbook/page-naming";
-import { followPresses, meantForAnother } from "@/lib/presses";
+import { type Click, followPresses, meantForAnother } from "@/lib/presses";
 import { keptAddress, programScheme } from "@/lib/sources/program";
 import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
 import type { Place } from "./atlas";
@@ -197,6 +197,8 @@ export function JourneyActionDialog({
   const askedTurn = useRef(turn);
   /** When `Delete` could first be pressed: a press begun before that, or the second of two, was for what stood there. */
   const deletableAt = useRef(0);
+  /** The click that sends the form, which says itself when it was made. */
+  const clicked = useRef<Click | undefined>(undefined);
   useEffect(followPresses, []);
   const [files, setFiles] = useState<readonly File[]>([]);
   /** Absolute paths chosen via the desktop OS picker (files or folders, streamed by path). */
@@ -406,7 +408,7 @@ export function JourneyActionDialog({
       (planningDelete ||
         deletePlan === null ||
         deletePlan.refusal !== null ||
-        meantForAnother(deletableAt.current))
+        meantForAnother(deletableAt.current, clicked.current))
     ) {
       return;
     }
@@ -656,7 +658,13 @@ export function JourneyActionDialog({
           </button>
         </header>
 
-        <form onSubmit={onSubmit} className="journey-action-form">
+        <form
+          onSubmit={onSubmit}
+          onClickCapture={(event) => {
+            clicked.current = event;
+          }}
+          className="journey-action-form"
+        >
           {places.length > 1 && notice === null && (
             <fieldset className="journey-action-drives" disabled={busy}>
               <legend className="journey-action-label">Drive</legend>

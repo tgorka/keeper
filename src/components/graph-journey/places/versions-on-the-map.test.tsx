@@ -28,6 +28,7 @@ import {
   overviewFixture,
   versionThere,
 } from "@/test/drives-sync-fixture";
+import { lateClick } from "@/test/late-click";
 import { onAWideMap, standsOn } from "@/test/places-list-rig";
 import { inTheShell } from "@/test/river-in-the-shell-rig";
 import { back, crumbs, settle } from "@/test/river-map-rig";
@@ -135,6 +136,19 @@ describe("a copy on the stone of Sync", () => {
     // Never by where it lies: something else may be called so by then.
     expect(files.delete).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("does not go by a second click that a busy page hears late, and goes though a palm lies on the screen", async () => {
+    lies(PLAN, COPY);
+    const { yes, clock, atMs } = await asked();
+    clock.mockReturnValue(atMs + RIPE_MS + 100);
+    lateClick(yes(), RIPE_MS + 50);
+    await settle();
+    expect(deleted).not.toHaveBeenCalled();
+    fireEvent.pointerDown(document.body, { pointerId: 9 });
+    clock.mockReturnValue(atMs + RIPE_MS * 3);
+    lateClick(yes(), 0, 1);
+    await waitFor(() => expect(deleted).toHaveBeenCalledOnce());
   });
 
   it("does not go by a key that is held since before the question could be answered", async () => {
