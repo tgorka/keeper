@@ -6,8 +6,11 @@
  * - `place=slot` stands the panel in the journey's finder slot; `width` is the strip's in pixels.
  * - `drive=none|old|offline|unknown` is what no drive can be saved to for; `drive=group` holds a group's alone.
  * - `states=0` begins with nothing saved; `light` shows the day's theme.
+ * - `states=20` is a long list, on the own drive and on a group's; `big=2` gives each file that many MiB, to measure with,
+ *   and `long` long names.
  *
- * What a panel of another keeper or a damaged one looks like is among the kept states.
+ * What a panel of another keeper or a damaged one looks like is among the kept states, and in the list of every
+ * panel two that could not be kept.
  */
 import "@/index.css";
 import "@/components/graph-journey/river.css";
@@ -18,7 +21,12 @@ import { PanelStrip } from "@/components/layout/panel-strip";
 import { Toaster } from "@/components/ui/sonner";
 import { installCoreClient } from "@/lib/core";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
-import { createMemoryDrive, type MemoryDomain } from "@/lib/stores/a2ui/memory-drive";
+import {
+  createMemoryDrive,
+  MEMORY_SERVER,
+  type MemoryDomain,
+} from "@/lib/stores/a2ui/memory-drive";
+import { rememberPlace } from "@/lib/stores/a2ui/saved-places";
 import { resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
@@ -104,10 +112,61 @@ async function history(): Promise<void> {
   drawn(birds(7, 3, 16));
 }
 
+const LONG_NAMES = [
+  "What-the-northern-hide-counted-between-low-tide-and-breakfast",
+  "Rohrsängerbestandsaufnahmeprotokoll-vor-dem-ersten-Regen",
+  "First-sweep",
+];
+const NAMES = ["At-sunrise", "First-sweep", "After-the-mist", "Low-tide", "Rain-over-the-reeds"];
+
+/** `count` states of one morning, most on the own drive, some on a group's, three on this device. */
+async function long(count: number): Promise<void> {
+  const names = params.has("long") ? LONG_NAMES : NAMES;
+  const mebibytes = Number(params.get("big")) || 0;
+  const filler = Array.from({ length: mebibytes * 12_400 }, (_, n) => ({
+    ring: `A${100_000 + n}`,
+    wing: n % 90,
+    seen: n % 7 === 0,
+  }));
+  for (let n = 0; n < count; n += 1) {
+    const clock = `0${6 + Math.floor(n / 12)}:${String((n % 12) * 5).padStart(2, "0")}`;
+    store.setNow(at(clock));
+    drawn(birds(2 + Math.floor(n / 2), 1 + Math.floor(n / 3), 8 + n));
+    if (n >= count - 3) {
+      await call("a2ui.state_keep", { surface_id: BIRDS_ID });
+      continue;
+    }
+    const { text } = await call("a2ui.state_export", { surface_id: BIRDS_ID });
+    const file = JSON.parse(text) as { state: Record<string, unknown> };
+    if (filler.length > 0)
+      file.state.rings = filler.map((one, m) => (m === n ? { ...one, wing: -1 } : one));
+    const name = `2026-06-18-${clock.replace(":", "")}-${names[n % names.length]}`;
+    drive.write(
+      n % 6 === 5 ? "marshwatch" : "harbor",
+      `files/panels/Dawn-bird-count/${name}.panel.json`,
+      filler.length > 0 ? `${JSON.stringify(file, null, 2)}\n` : text,
+    );
+  }
+}
+
 async function begin(): Promise<void> {
-  if (params.get("states") !== "0") await history();
+  const states = params.get("states");
+  if (Number(states) > 0) {
+    await rememberPlace({
+      ...{ server: MEMORY_SERVER, domain: "marshwatch", drive: "marshwatch", label: "" },
+      ...{ own: false, readers: [], writable: true },
+    });
+    await long(Number(states));
+  } else if (states !== "0") await history();
   else drawn(birds(2, 1, 8));
   store.setNow(at("07:52"));
+  store.saved.leave({
+    surface_id: "tides",
+    title: "Tide table",
+    bytes: 36_400_000,
+    why: "too_large",
+  });
+  store.saved.leave({ surface_id: "old", bytes: 41_000, why: "not_written" });
   resetA2uiAppForTest(store.transport);
   startA2uiSurfaces();
   if (slot === undefined) {

@@ -23,6 +23,8 @@ import {
 } from "@/lib/stores/a2ui/saved-names";
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
 import { logSaved } from "@/lib/stores/a2ui/saved-states";
+import { fileKey, marksHeld, marksOf } from "@/lib/stores/a2ui/state-marks";
+import A2UI_LIMITS from "../../../../syncular/limits.json";
 
 /** What is asked of a drive here. */
 export type StateFiles = Pick<PageFiles, "list" | "folder" | "put" | "bring" | "text">;
@@ -35,7 +37,17 @@ export interface FileState {
   readonly name: string;
   readonly at: Date | null;
   readonly path: string;
+  /** The version of the entry; a new name is one too. */
+  readonly revision: string;
+  /** What it holds, whatever it is called. */
+  readonly contentId: string | null;
+  /** In bytes, where the drive says. */
+  readonly size: number | null;
 }
+
+/** Whether a listing says already that a file is too large to be a saved state: it is not fetched then. */
+export const isTooLarge = ({ size }: { readonly size: number | null }): boolean =>
+  size !== null && size > A2UI_LIMITS.a2uiKeptFileMaxBytes;
 
 /** How many folders of other names are looked into for a panel whose title changed since. */
 const OTHER_FOLDERS = 30;
@@ -46,10 +58,13 @@ const MOST_OF_A_NAME = 50;
 
 /** The panel each folder is of, by the folder's entry: a file never changes, so it is read once. */
 const panelOfFolder = new Map<string, string>();
+/** The files that name no panel. */
+const nobodys = new Set<string>();
 
 /** Test-only: forget which folder is whose. */
 export function forgetFoldersForTest(): void {
   panelOfFolder.clear();
+  nobodys.clear();
 }
 
 const newestFirst = (a: FileEntry, b: FileEntry): number =>
@@ -58,10 +73,11 @@ const newestFirst = (a: FileEntry, b: FileEntry): number =>
 const statesIn = (entries: readonly FileEntry[]): FileEntry[] =>
   entries.filter(({ dir, name }) => !dir && isSavedPanel(name)).sort(newestFirst);
 
-const shown = (place: DrivePlace, { id, name, path, changedMs }: FileEntry): FileState => {
+const shown = (place: DrivePlace, entry: FileEntry): FileState => {
+  const { id, name, path, changedMs, revision, contentId, size } = entry;
   const told = readFileName(name);
   const at = told.at ?? (changedMs > 0 ? new Date(changedMs) : null);
-  return { from: "drive", id, place, name: told.name, at, path };
+  return { from: "drive", id, place, name: told.name, at, path, revision, contentId, size };
 };
 
 /** A saved state's text, brought to this device where it is not here yet. */
@@ -70,30 +86,47 @@ export async function textOf(files: StateFiles, id: string): Promise<string> {
   return files.text(id);
 }
 
-function panelIn(text: string): string | null {
+/** What a file's text holds; `null` where that is no JSON. */
+export function jsonOf(text: string): unknown {
   try {
-    const file: unknown = JSON.parse(text);
-    const id =
-      typeof file === "object" && file !== null ? (file as { panel_id?: unknown }).panel_id : null;
-    return typeof id === "string" ? id : null;
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }
 }
 
-/** Whose folder `folder` is, by one of its `states`; `null` where none can be read. */
+function panelIn(file: unknown): string | null {
+  const id =
+    typeof file === "object" && file !== null ? (file as { panel_id?: unknown }).panel_id : null;
+  return typeof id === "string" ? id : null;
+}
+
+/** Whose folder `folder` is, by one of its `states`; `null` where none can be read. `wanted` is looked for. */
 async function panelOf(
   files: StateFiles,
   folder: FileEntry,
   states: readonly FileEntry[],
+  wanted: string,
 ): Promise<string | null> {
   const known = panelOfFolder.get(folder.id);
   if (known !== undefined) return known;
   let offline: unknown = null;
-  for (const { id } of states.slice(0, TRIES)) {
+  // Too large ones are no saved states, however many somebody laid in front.
+  for (const entry of states.filter((one) => !isTooLarge(one)).slice(0, TRIES)) {
+    if (nobodys.has(fileKey(entry))) continue;
     try {
-      const found = panelIn(await textOf(files, id));
-      if (found === null) continue;
+      const file = jsonOf(await textOf(files, entry.id));
+      const found = panelIn(file);
+      if (found === null) {
+        nobodys.add(fileKey(entry));
+        continue;
+      }
+      // Read for its panel, it is not read again to say what changed.
+      if (found === wanted) {
+        marksHeld(fileKey(entry), () => marksOf(file)).catch((error: unknown) =>
+          logSaved("a2ui.saved_compare", error),
+        );
+      }
       panelOfFolder.set(folder.id, found);
       return found;
     } catch (error: unknown) {
@@ -135,7 +168,7 @@ export async function folderOf(
   for (const folder of [...first, ...others]) {
     const states = statesIn((await files.list({ drive, path: folder.path })) ?? []);
     try {
-      if ((await panelOf(files, folder, states)) !== panelId) continue;
+      if ((await panelOf(files, folder, states, panelId)) !== panelId) continue;
     } catch (error: unknown) {
       failed = error;
       continue;
@@ -209,6 +242,9 @@ export type SaveEnd =
    */
   | { readonly kind: "unknown"; readonly open: OpenSave; readonly taken: boolean };
 
+/** The list reads these of a file that was just sent. */
+const UNREAD = { revision: "", contentId: null, size: null };
+
 const fold = (name: string) => name.normalize("NFC").toLowerCase();
 
 /** Whether the file at `path` is by its name the one sent as `sent`, or a copy a drive laid beside that. */
@@ -226,7 +262,9 @@ async function freeFolder(files: StateFiles, { place, panelId }: NewState, wante
     if (!taken.dir) continue;
     const states = statesIn((await files.list({ drive, path: taken.path })) ?? []);
     // An empty one is of a save that did not come to its end.
-    if (states.length === 0 || (await panelOf(files, taken, states)) === panelId) return taken.path;
+    if (states.length === 0 || (await panelOf(files, taken, states, panelId)) === panelId) {
+      return taken.path;
+    }
   }
   throw new FileRefusal("exists", "every number of this folder's name is taken");
 }
@@ -276,7 +314,7 @@ async function attempt(
   const saved = (id: string, where: string): SaveEnd => ({
     kind: "saved",
     place,
-    state: { from: "drive", id, place, name, at, path: where },
+    state: { from: "drive", id, place, name, at, path: where, ...UNREAD },
   });
   const waiting = (how: { proposed?: boolean; queued?: boolean; refused?: string }): SaveEnd => ({
     kind: "waiting",
@@ -356,7 +394,15 @@ export async function askAgain(
   });
   if (own !== null && own !== "taken") {
     const { place, name, at } = open;
-    const state: FileState = { from: "drive", id: own.id, place, name, at, path: own.path };
+    const state: FileState = {
+      from: "drive",
+      id: own.id,
+      place,
+      name,
+      at,
+      path: own.path,
+      ...UNREAD,
+    };
     return { kind: "saved", place, state };
   }
   const unknown: SaveEnd = { kind: "unknown", open, taken: own === "taken" };

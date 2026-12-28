@@ -36,6 +36,8 @@ export interface DrivePlace {
   readonly own: boolean;
   /** Who reads it; `null` while its directory is not on this device. */
   readonly readers: readonly Reader[] | null;
+  /** The person may change what is on it. */
+  readonly writable: boolean;
 }
 
 /** Why no drive takes a panel now. */
@@ -100,8 +102,9 @@ async function drivesHere(client: Pick<CoreClient, "call">) {
       label: alone.length > 1 ? `${domainName} › ${apart(drive, NAME_SHOWN)}` : domainName,
       own: isOwn(known),
       readers: readers ?? null,
+      writable: write.writable,
     };
-    return [{ place, known, writable: write.writable }];
+    return [{ place, known }];
   });
   drives.sort(
     (a, b) =>
@@ -120,7 +123,7 @@ export async function savePlaces(client: Pick<CoreClient, "call">): Promise<Save
   if (drives.length === 0) return none("not_connected");
   const said = drives.filter(({ known }) => known.savedPanelsOutside === true);
   if (said.length === 0) return none("old_server");
-  const writable = said.filter((one) => one.writable);
+  const writable = said.filter(({ place }) => place.writable);
   if (writable.length === 0) return none("not_writable");
   const places = writable.map(({ place }) => place).filter(({ readers }) => readers !== null);
   return places.length === 0 ? none("readers_unknown") : { places, why: null };
@@ -131,6 +134,20 @@ export async function readPlaces(client: Pick<CoreClient, "call">): Promise<read
   const { drives } = await drivesHere(client);
   const used = chosenLast()?.used ?? [];
   return drives.map(({ place }) => place).filter((one) => one.own || used.includes(placeKey(one)));
+}
+
+/**
+ * Whose `place` is by what its server says now: the person's own alone, or read by others too. `unknown` where the
+ * directory is not of now, whatever it said another time.
+ */
+export async function whoseNow(
+  client: Pick<CoreClient, "call">,
+  place: DrivePlace,
+): Promise<"own" | "others" | "unknown"> {
+  const { state, drives } = await drivesHere(client);
+  const now = drives.find((one) => placeKey(one.place) === placeKey(place));
+  if (state !== "current" || now === undefined || now.place.readers === null) return "unknown";
+  return now.place.own ? "own" : "others";
 }
 
 /** Who can read a file on `place`, as a sentence; `secluded`: it is kept from agents. */

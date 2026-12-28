@@ -14,6 +14,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,7 +24,8 @@ import { SavedOrigin } from "@/components/a2ui/panel-origin";
 import { Button } from "@/components/ui/button";
 import { coreClient } from "@/lib/core";
 import type { SavedPart, StateCheckOutput } from "@/lib/core/gen/modules/a2ui";
-import { textOf, whyNotRead } from "@/lib/stores/a2ui/saved-files";
+import { FileRefusal } from "@/lib/keeperbook/session/page-files";
+import { isTooLarge, textOf, whyNotRead } from "@/lib/stores/a2ui/saved-files";
 import { apart } from "@/lib/stores/a2ui/saved-names";
 import {
   checked,
@@ -41,8 +43,9 @@ import {
 import { differencesOf, valuesOf } from "@/lib/stores/a2ui/saved-values";
 import { a2uiApp, holdBeside, slotOfSurface } from "@/lib/stores/a2ui-app";
 import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
+import type { Gate } from "./gate";
 import type { Notice } from "./panel-bar";
-import { sayBeside } from "./say";
+import { sayBeside, sayOver } from "./say";
 import { fullTime } from "./times";
 import { filesOf, type SavedRow } from "./use-panel-states";
 
@@ -66,6 +69,8 @@ type Read =
 
 async function sourceOf(row: SavedRow): Promise<StateSource> {
   if (row.from === "device") return { kept_id: row.id };
+  // The listing knows it before anything is fetched.
+  if (isTooLarge(row)) throw new FileRefusal("too_large", "larger than a saved state");
   return { text: await textOf(filesOf(coreClient(), row.place), row.id) };
 }
 
@@ -226,11 +231,14 @@ const Side = ({ value }: { value: string | null }) =>
   value === null ? <Word>none</Word> : <bdi>{value}</bdi>;
 
 export function SavedRead({
+  gate,
   row,
   surfaceId,
   onBack,
   onDone,
 }: {
+  /** A restore is an act as a deletion is: one at a time. */
+  gate: Gate;
   row: SavedRow;
   /** The panel it is read at; `null` in the list of every panel. */
   surfaceId: string | null;
@@ -261,16 +269,31 @@ export function SavedRead({
   const there = useStore(a2uiApp().store, ({ surfaces }) => surfaces[here ?? ""] !== undefined);
   const notDrawn = answer === null ? null : whyNotDrawn(answer);
 
+  const alive = useRef(false);
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   const act = async (what: "beside" | "here", run: () => Promise<void>) => {
     if (doing !== null) return;
     setDoing(what);
     setRefused(null);
     try {
-      await run();
+      await gate.alone(run);
     } catch (error: unknown) {
       logSaved("a2ui.surface_restore", error);
-      const why = what === "here" ? whyNotReplaced : whyNot;
-      setRefused(why(error, "keeper could not restore it."));
+      const why = (what === "here" ? whyNotReplaced : whyNot)(
+        error,
+        "keeper could not restore it.",
+      );
+      // Where this state is closed by now, it is said over the window.
+      if (!alive.current) {
+        void sayOver({ text: `“${apart(row.name)}” was not restored. ${why}` });
+        return;
+      }
+      setRefused(why);
       // What is there now may be another state, or this one may be gone.
       again();
     } finally {
@@ -435,7 +458,7 @@ export function SavedRead({
                   <div className="flex flex-wrap gap-2">
                     <Button
                       type="button"
-                      disabled={doing !== null}
+                      disabled={doing !== null || gate.busy}
                       aria-busy={doing === "beside"}
                       onClick={() => void beside()}
                     >
@@ -445,7 +468,7 @@ export function SavedRead({
                       <Button
                         type="button"
                         variant="outline"
-                        disabled={doing !== null}
+                        disabled={doing !== null || gate.busy}
                         aria-busy={doing === "here"}
                         aria-describedby={keeps}
                         onClick={() =>

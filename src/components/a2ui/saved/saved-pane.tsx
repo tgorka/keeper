@@ -8,6 +8,7 @@
 import { type KeyboardEvent, useCallback, useRef, useState } from "react";
 import type { HostLayout } from "@/components/a2ui/surface-host";
 import { cn } from "@/lib/utils";
+import type { Gate } from "./gate";
 import type { Notice } from "./panel-bar";
 import { SaveForm } from "./save-form";
 import { SavedList } from "./saved-list";
@@ -31,6 +32,8 @@ export interface StatesProps {
   readonly onView: (view: SavedView) => void;
   readonly onClose: () => void;
   readonly onNotice: (notice: Notice | null) => void;
+  /** One act at a time, of the bar's. */
+  readonly gate: Gate;
 }
 
 /** Where a pane stands: in a slot under the bar, else on the right of the drawing or over all of it. */
@@ -49,7 +52,7 @@ function paneClass({ layout, beside, view }: Pick<StatesProps, "layout" | "besid
 }
 
 export default function SavedPane(props: StatesProps) {
-  const { surfaceId, title, view, states, onView, onClose, onNotice } = props;
+  const { surfaceId, title, view, states, onView, onClose, onNotice, gate } = props;
   /** The row the list goes back to. */
   const [at, setAt] = useState<string | null>(null);
   const listed = useRef<HTMLDivElement>(null);
@@ -94,6 +97,8 @@ export default function SavedPane(props: StatesProps) {
               at={at}
               shown={view.kind === "list"}
               surfaceId={surfaceId}
+              say={onNotice}
+              gate={gate}
               onOpen={(row) => {
                 setAt(rowKey(row));
                 onNotice(null);
@@ -103,6 +108,7 @@ export default function SavedPane(props: StatesProps) {
           </div>
           {view.kind === "read" && (
             <SavedRead
+              gate={gate}
               key={rowKey(view.row)}
               row={view.row}
               surfaceId={surfaceId}

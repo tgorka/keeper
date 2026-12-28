@@ -134,7 +134,7 @@ export interface MemoryA2uiTransport {
   /** Seed stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
   seedTyped(surfaceId: string, typed: Record<string, unknown>, ownerKey?: string): void;
   /** The states kept on this device, and what a test does to them. */
-  saved: Pick<MemorySaved, "keep" | "kept" | "damage" | "forgetNext">;
+  saved: Pick<MemorySaved, "keep" | "kept" | "damage" | "forgetNext" | "leave">;
   /** The clock of what is saved; the wall's until it is set. */
   setNow(ms: number): void;
 }
@@ -455,6 +455,9 @@ export function createMemoryA2uiTransport(
       if (Object.keys(typed).length === 0) map.delete(surfaceId);
       else map.set(surfaceId, JSON.parse(JSON.stringify(typed)) as Record<string, unknown>);
     },
+    owner: () => currentOwner,
+    typists: (surfaceId) =>
+      [...typedByOwner].filter(([, map]) => map.has(surfaceId)).map(([owner]) => owner),
     draw(surfaceId, panel, beside, origins) {
       const existing = surfaces.get(surfaceId);
       dismissed.delete(surfaceId);

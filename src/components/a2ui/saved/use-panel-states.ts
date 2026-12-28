@@ -14,13 +14,19 @@ import {
   whyNotRead,
 } from "@/lib/stores/a2ui/saved-files";
 import { type DrivePlace, placeKey, readPlaces } from "@/lib/stores/a2ui/saved-places";
-import { type DeviceState, deviceStates, logSaved } from "@/lib/stores/a2ui/saved-states";
+import {
+  type DeviceState,
+  type DeviceStates,
+  deviceStates,
+  logSaved,
+} from "@/lib/stores/a2ui/saved-states";
 
 export type SavedRow = DeviceState | FileState;
 
 export interface DeviceGroup {
   readonly states: readonly DeviceState[];
   readonly typedDropped: number;
+  readonly left: DeviceStates["left"];
 }
 
 export interface DriveGroup {
@@ -114,8 +120,8 @@ export function usePanelStates(
       const mine = asked.current.device;
       let read: Pick<PanelStates, "panelId" | "device">;
       try {
-        const { panelId, states: kept, typedDropped } = await deviceStates(surfaceId);
-        read = { panelId, device: { states: kept, typedDropped } };
+        const { panelId, states: kept, typedDropped, left } = await deviceStates(surfaceId);
+        read = { panelId, device: { states: kept, typedDropped, left } };
       } catch (error: unknown) {
         logSaved("a2ui.kept_list", error);
         read = { panelId: null, device: "failed" };

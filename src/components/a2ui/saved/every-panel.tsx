@@ -4,30 +4,23 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { toast } from "sonner";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import type { Notice } from "./panel-bar";
+import { useGate } from "./gate";
+import { NoticeLine, useNotice } from "./notice-line";
 import { SavedList } from "./saved-list";
 import { SavedRead } from "./saved-read";
-import { wayTo } from "./say";
+import { sayOver } from "./say";
 import { rowKey, type SavedRow, usePanelStates } from "./use-panel-states";
-
-/** What was done, over the window; with the way to the panel where it is not on the screen. */
-async function say({ text, undo, surfaceId }: Notice): Promise<void> {
-  if (undo) {
-    toast(text, { action: { label: "Undo", onClick: () => void undo() } });
-    return;
-  }
-  const show = surfaceId === undefined ? null : await wayTo(surfaceId);
-  toast(text, show === null ? undefined : { action: show });
-}
 
 function EveryPanel({ onGone }: { onGone: () => void }) {
   const [open, setOpen] = useState(true);
   const [row, setRow] = useState<SavedRow | null>(null);
   const [at, setAt] = useState<string | null>(null);
+  // Closed, it says nothing any more, though it stands a moment longer.
+  const [notice, say] = useNotice(open);
   const states = usePanelStates(null, "", 0);
+  const gate = useGate();
   // Read when the key comes: the dialog's layer may hold the handler of an earlier drawing.
   const reading = useRef(false);
   reading.current = row !== null;
@@ -39,7 +32,12 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
       <DialogContent
         className="group/pane flex h-[min(640px,80vh)] flex-col gap-3 overflow-hidden p-0 [--pane-ground:var(--popover)] sm:max-w-3xl"
         onEscapeKeyDown={(event) => {
-          // The innermost first: from an open state back to the list.
+          // The innermost first: what is open under a row closes there, then an open state goes back to the list.
+          const from = event.target instanceof Element ? event.target : null;
+          if (from?.closest("[data-saved-list]")?.querySelector("[data-saved-part]")) {
+            event.preventDefault();
+            return;
+          }
           if (!reading.current) return;
           event.preventDefault();
           setRow(null);
@@ -52,34 +50,39 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
           </DialogDescription>
         </div>
         <div
-          className={cn(
-            "flex min-h-0 flex-1 flex-col border-t border-border",
-            row !== null && "hidden",
-          )}
+          className={cn("flex min-h-0 flex-1 flex-col", row === null && "border-t border-border")}
         >
-          <SavedList
-            states={states}
-            at={at}
-            shown={row === null}
-            surfaceId={null}
-            onOpen={(next) => {
-              setAt(rowKey(next));
-              setRow(next);
-            }}
-          />
+          {/* Over both: what was begun in the list may end while a state is read. */}
+          <NoticeLine notice={notice} gate={gate} />
+          <div className={cn("flex min-h-0 flex-1 flex-col", row !== null && "hidden")}>
+            <SavedList
+              states={states}
+              at={at}
+              shown={row === null}
+              surfaceId={null}
+              say={say}
+              gate={gate}
+              onOpen={(next) => {
+                say(null);
+                setAt(rowKey(next));
+                setRow(next);
+              }}
+            />
+          </div>
+          {row !== null && (
+            <SavedRead
+              gate={gate}
+              key={rowKey(row)}
+              row={row}
+              surfaceId={null}
+              onBack={() => setRow(null)}
+              onDone={(notice) => {
+                setOpen(false);
+                if (notice !== null) void sayOver(notice);
+              }}
+            />
+          )}
         </div>
-        {row !== null && (
-          <SavedRead
-            key={rowKey(row)}
-            row={row}
-            surfaceId={null}
-            onBack={() => setRow(null)}
-            onDone={(notice) => {
-              setOpen(false);
-              if (notice !== null) void say(notice);
-            }}
-          />
-        )}
       </DialogContent>
     </Dialog>
   );
