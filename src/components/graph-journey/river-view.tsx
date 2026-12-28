@@ -3023,7 +3023,7 @@ export default function RiverView({
         walk.toUnder();
         return;
       case "elsewhere":
-        target.run();
+        target.run(through);
     }
   };
   /** The row picked on a feature's stone: what a target there is left through. */

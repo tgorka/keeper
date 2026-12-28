@@ -180,8 +180,8 @@ export type PlaceTarget =
   | { to: "delete"; request: DeleteRequest }
   /** Off this stone to the map under it, as Escape leads. */
   | { to: "under" }
-  /** Somewhere the map does not draw: a chat, a settings section, another window. */
-  | { to: "elsewhere"; run(): void };
+  /** Somewhere the map does not draw: a chat, a settings section, another window. `row`: the one it was pressed on. */
+  | { to: "elsewhere"; run(row?: string | null): void };
 
 /** Something a stone can do. */
 export interface PlaceAct {

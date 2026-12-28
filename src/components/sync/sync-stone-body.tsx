@@ -18,7 +18,7 @@ import { myDevicesSignal } from "@/lib/places/devices-signal";
 import { lookUpAll, readSyncAgain, syncAnswers, syncSignal, useSignal } from "@/lib/places/signals";
 import { type SyncAt, syncDrill } from "@/lib/places/sync";
 import { conflictsOf, listedDrives } from "@/lib/places/sync-state";
-import { versionRows } from "@/lib/places/two-versions";
+import { versionRows, versionsLead } from "@/lib/places/two-versions";
 import { typesElsewhere } from "@/lib/typing";
 
 /** What stands beside a refusal: the figures below it are not of now. */
@@ -69,14 +69,17 @@ export function SyncStoneBody({ bodyKey, onTarget }: PlaceBodyProps) {
         versions={(drive) => {
           const one = listedDrives(read).find((it) => it.domain === found && it.drive === drive);
           return one === undefined ? null : (
-            <Versions
-              label={`${SYNC_CONFLICT_TITLE}: ${one.name}`}
-              files={conflictsOf(domain.domain, drive).map((conflict) =>
-                versionRows(conflict, read, one, mine?.devices ?? []),
-              )}
-              all={shown?.drive === drive.drive && shown.conflicts === true}
-              onTarget={onTarget}
-            />
+            <>
+              <p>{versionsLead(read, [one])}</p>
+              <Versions
+                label={`${SYNC_CONFLICT_TITLE}: ${one.name}`}
+                files={conflictsOf(domain.domain, drive).map((conflict) =>
+                  versionRows(conflict, read, one, mine?.devices ?? []),
+                )}
+                all={shown?.drive === drive.drive && shown.conflicts === true}
+                onTarget={onTarget}
+              />
+            </>
           );
         }}
       />

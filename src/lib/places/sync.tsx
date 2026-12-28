@@ -18,7 +18,6 @@ import type {
   PlaceTie,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
-import { SYNC_CONFLICT_LEAD } from "@/components/sync/conflict-copies";
 import type { SyncShown } from "@/components/sync/drives-sync-panel";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
@@ -186,7 +185,7 @@ function filesUnder(
           },
         ];
   return [
-    ...(versions?.(read, one, CONFLICTS_SHOWN) ?? []),
+    ...(versions?.rows(read, one, CONFLICTS_SHOWN) ?? []),
     // They stand in the account of the drive, all of them.
     ...more("conflicts", versions === null ? 0 : conflicts - CONFLICTS_SHOWN, "in two versions"),
     ...refused.slice(0, CONFLICTS_LISTED).map(
@@ -268,7 +267,6 @@ export function syncVm(
   const off = able.length === 0 ? "No drive can be synced now." : null;
   const opened = open === null ? undefined : drives.find((one) => isAt(one, open));
   const conflicts = onTheMap(read, drives);
-  const twice = drives.some(({ domain, drive }) => drive && conflictsOf(domain.domain, drive)[0]);
   const follows = followed?.(of) ?? null;
   const links: PlaceLink[] = [
     ...(opened === undefined ? conflicts : onTheMap(read, [opened]))
@@ -292,8 +290,8 @@ export function syncVm(
     },
   ];
   const list: PlaceFace = {
-    // The rows say `Two versions`: what that is and what to do with it stands over them.
-    lead: failed ?? (twice ? SYNC_CONFLICT_LEAD : vm?.serverSentence) ?? null,
+    // What two versions are, and what to do with them, stands over the rows that have them.
+    lead: failed ?? versions?.lead(read, drives) ?? vm?.serverSentence ?? null,
     acts: [
       {
         id: "now",

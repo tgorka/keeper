@@ -15,7 +15,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
-import { SYNC_CONFLICT_LEAD } from "@/components/sync/conflict-copies";
+import { SYNC_CONFLICT_LEAD, SYNC_CONFLICT_LEAD_LEFT } from "@/components/sync/conflict-copies";
 import {
   filesReadonlyList,
   filesReadonlyRoots,
@@ -147,6 +147,15 @@ describe("syncVm", () => {
     const twice = { ...NOT_READ, vm: conflicted(BRIEF) };
     expect(lead(twice)).toBe(SYNC_CONFLICT_LEAD);
     expect(SYNC_CONFLICT_LEAD).toMatch(/both versions are kept/);
+    // Where the file itself is gone, nothing over its copy speaks of deleting that.
+    const gone = { title: "brief.md", link: null, folderLink: null, entry: null };
+    const left = (there: string[]) => ({
+      ...twice,
+      originals: { [BRIEF_KEY]: { ...gone, there: there.map((path) => versionThere(path)) } },
+    });
+    expect(lead(left([BRIEF]))).toBe(SYNC_CONFLICT_LEAD_LEFT);
+    expect(SYNC_CONFLICT_LEAD_LEFT).not.toMatch(/delete/);
+    expect(lead(left(["10-projects/harbor/brief.md", BRIEF]))).toBe(SYNC_CONFLICT_LEAD);
     // On the stone of a drive without any, nothing is said of another's.
     expect(lead(twice, ["tgdrive"])).not.toBe(SYNC_CONFLICT_LEAD);
     expect(lead({ ...NOT_READ, vm: conflicted() })).toBe(twice.vm.serverSentence);

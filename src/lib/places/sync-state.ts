@@ -66,21 +66,19 @@ export const folderOf = (path: string): string => path.slice(0, Math.max(path.la
 const COPY_MARK = ".sync-conflict-";
 
 /**
- * The paths the conflict copy at `path` may have been copied from, as `keeper_paths::conflict`'s
- * `originals_of` answers them: with its extension and without, because a device's name may hold a
- * dot. They are only ever looked for in a listing, never used to reach a file.
+ * The path the conflict copy at `path` was copied from: its name without the mark (`keeper_paths::conflict`), or `null` where it is no
+ * copy. What stands behind its last dot is the file's ending, unless that is the end of a device's id (`ana.1a2b3c4d`, with `-2` for a
+ * second copy, and cut where the whole is longer than 32): then the file has none. It is only looked for in a listing, never used to
+ * reach a file.
  */
-export function originalsOf(path: string): string[] {
-  const folder = folderOf(path);
-  const name = fileName(path);
-  const at = name.indexOf(COPY_MARK);
-  if (at <= 0) return [];
-  const stem = name.slice(0, at);
-  const rest = name.slice(at + COPY_MARK.length);
-  const dot = rest.lastIndexOf(".");
-  const extension = dot < 0 ? "" : rest.slice(dot + 1);
-  const names = extension === "" ? [stem] : [`${stem}.${extension}`, stem];
-  return names.map((one) => (folder === "" ? one : `${folder}/${one}`));
+export function originalOf(path: string): string | null {
+  const at = path.indexOf(COPY_MARK, path.lastIndexOf("/") + 1);
+  if (at <= path.lastIndexOf("/") + 1) return null;
+  const rest = path.slice(at + COPY_MARK.length);
+  const [ending = ""] = /\.[^.]+$/.exec(rest) ?? [];
+  const id = /^\.([\da-f]+)(-\d+)?$/.exec(ending);
+  const isId = id !== null && (id[1].length === 8 || rest.length - (id[2] ?? "").length === 48);
+  return path.slice(0, at) + (isId ? "" : ending);
 }
 
 /** When a conflict copy was made: the UTC stamp in its name. */
@@ -96,7 +94,7 @@ export interface Conflict {
   key: string;
   domain: string;
   drive: string;
-  /** Where the original most likely is; {@link Original} says where it was found. */
+  /** Where the one that kept its name lies, if it is there. */
   path: string;
   /** Its conflict copies. */
   copies: string[];
@@ -108,7 +106,7 @@ export interface Conflict {
 export function conflictsOf(domain: string, drive: DriveSyncVm): Conflict[] {
   const byPath = new Map<string, Conflict>();
   for (const copy of drive.card.writeBack?.conflicts ?? []) {
-    const path = originalsOf(copy)[0] ?? copy;
+    const path = originalOf(copy) ?? copy;
     const atMs = copiedAtMs(copy);
     const known = byPath.get(path);
     if (known === undefined) {

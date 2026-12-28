@@ -9,6 +9,7 @@
  */
 import type { FileToDelete } from "@/components/graph-journey/drive-actions";
 import type { PlaceAct, PlaceRow, PlaceTarget } from "@/components/graph-journey/places/contract";
+import { SYNC_CONFLICT_LEAD, SYNC_CONFLICT_LEAD_LEFT } from "@/components/sync/conflict-copies";
 import { bareLeaf } from "@/lib/bare-leaf";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
@@ -21,7 +22,7 @@ import { platformStore } from "@/lib/stores/platform";
 import { followedStore, SAID_MS, type VersionsOf } from "./followed";
 import { leadTo } from "./leads";
 import { landOnRiverNodeNow } from "./requested-place";
-import { lookAgain, readSyncAgain } from "./signals";
+import { lookAgain } from "./signals";
 import {
   type Conflict,
   conflictLead,
@@ -42,6 +43,8 @@ export const DELETE_LABEL = "Delete…";
 export const WENT = "This version is not there any more. The list was read again.";
 export const CHANGED =
   "This version has changed since it was listed. The list was read again: look at it before you go on.";
+export const UNSENT =
+  "What was written into this version on this device is not sent yet, so it stays. Try again once it is.";
 export const NOT_LOOKED =
   "keeper could not look whether this version is still as it was listed. Try again.";
 export const LAST_LEFT = "This is the only version of this file that is left, so it stays.";
@@ -102,8 +105,12 @@ function refuse(text: string | null): void {
   if (text !== null) said = setTimeout(() => followedStore.setState({ refused: null }), SAID_MS);
 }
 
+const isSame = (one: ReadOnlyEntryVm, other: ReadOnlyEntryVm): boolean =>
+  one.id === other.id && one.path === other.path;
+
+/** By its revision: what an agent or the live editor writes carries no time, and may be as long as what was there. */
 const isAsListed = (now: ReadOnlyEntryVm, was: ReadOnlyEntryVm): boolean =>
-  now.id === was.id && now.size === was.size && now.mtimeMs === was.mtimeMs;
+  isSame(now, was) && now.revision === was.revision;
 
 /**
  * What the folder has this moment, and whether `version` still is what its row says: nothing is opened or
@@ -114,7 +121,7 @@ async function lookNow({ domain, drive, key }: Conflict, { entry: was }: Version
   const now = entries.find(({ path }) => path === was.path);
   const why = now === undefined ? WENT : isAsListed(now, was) ? null : CHANGED;
   if (why !== null) void lookAgain(key);
-  return { entries, why };
+  return { entries, now, why };
 }
 
 /** Opens the version over the stone its row is on, whether or not the map has a node for it. */
@@ -137,61 +144,83 @@ function opens(conflict: Conflict, version: VersionThere): PlaceTarget {
   const inFiles = () => openInFiles({ domain, drive, folder: folderOf(path), entryId });
   return {
     to: "elsewhere",
-    run() {
+    run(row) {
       // Whoever goes on meanwhile is not called back.
       const still = asking();
       void sure().then((is) => {
         if (!is || !still()) return;
-        const bare = { domain, entryId, path };
+        const bare = { domain, entryId, path, row };
         if (!landOnRiverNodeNow("", { open: true, bare, onMissing: inFiles })) inFiles();
       });
     },
   };
 }
 
-/** The versions at `paths` as one names them in a sentence, and that they stay. */
-function staysWords(paths: readonly string[], kept: string, devices: readonly HqDeviceVm[]) {
-  const names = paths.map((path) => {
-    if (path === kept) return `“${fileName(path)}”`;
-    const name = versionFrom(path, kept, devices);
-    return name.charAt(0).toLowerCase() + name.slice(1);
-  });
-  const last = names.pop() ?? "";
-  const all = names.length === 0 ? last : `${names.join(", ")} and ${last}`;
-  return `${all.charAt(0).toUpperCase()}${all.slice(1)} ${names.length === 0 ? "stays" : "stay"}.`;
+const upper = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
+const hourOf = (atMs: number): string =>
+  new Date(atMs).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+
+/** What each copy is called, and when it was set aside where that alone tells it from another of the same name. */
+function namesOf(copies: readonly string[], kept: string, devices: readonly HqDeviceVm[]) {
+  const names = copies.map((copy) => versionFrom(copy, kept, devices));
+  return new Map(
+    copies.map((copy, at) => {
+      const atMs = copiedAtMs(copy);
+      const alike = atMs !== null && names.filter((name) => name === names[at]).length > 1;
+      return [copy, { name: names[at], aside: alike ? `set aside at ${hourOf(atMs)}` : null }];
+    }),
+  );
+}
+type Names = ReturnType<typeof namesOf>;
+
+/** The version at `path` as one speaks of it in a sentence: by the name its row has. */
+function spoken(path: string, names: Names): string {
+  const { name, aside } = names.get(path) ?? { name: fileName(path), aside: null };
+  return aside === null ? `“${name}”` : `“${name}”, ${aside},`;
 }
 
-/** The map's own question for `copy`. It goes only as it was listed, and while another of `versions` lies in the folder. */
+/** That `versions` stay. */
+function staysWords(versions: readonly ReadOnlyEntryVm[], names: Names): string {
+  const all = versions.map(({ path }) => spoken(path, names));
+  const last = all.pop() ?? "";
+  return all.length === 0 ? `${last} stays.` : `${all.join(", ")} and ${last} stay.`;
+}
+
+/**
+ * The map's own question for `copy`. It goes only as it was listed, and while another of `versions` lies in the folder: the very
+ * entry, for something else may be called so by now.
+ */
 function deletes(
   read: SyncRead,
   { domain }: ListedDrive,
   conflict: Conflict,
   copy: VersionThere,
   versions: readonly VersionThere[],
-  devices: readonly HqDeviceVm[],
+  names: Names,
 ): PlaceAct {
-  const { drive, copies } = conflict;
-  const { path, id: entryId, name } = copy.entry;
+  const { drive, key } = conflict;
+  const { path, id: entryId, name, revision } = copy.entry;
   const at = { server: read.vm?.server ?? "", domain: domain.domain };
   const { node } = bareLeaf({ domain: domain.domain, entryId, path }, at);
   const id = (copy.link === null ? undefined : parseKeeperLink(copy.link)?.node) ?? node.id;
-  const others = versions.filter((one) => one !== copy).map(({ entry }) => entry.path);
-  const kept = others.find((one) => !copies.includes(one)) ?? conflict.path;
+  const others = versions.filter((one) => one !== copy).map(({ entry }) => entry);
   const file: FileToDelete = {
     entryId,
     drive,
     path,
     name,
+    revision,
     bare: copy.link === null,
+    question: `Delete ${spoken(path, names)} of “${fileName(conflict.path)}”?`,
     async check() {
-      const { entries, why } = await lookNow(conflict, copy);
+      const { entries, now, why } = await lookNow(conflict, copy);
       if (why !== null) return { refusal: why };
-      const left = others.filter((one) => entries.some((entry) => entry.path === one));
-      return left.length === 0
-        ? { refusal: LAST_LEFT }
-        : { stays: staysWords(left, kept, devices) };
+      if (now?.unsent) return { refusal: UNSENT };
+      const left = others.filter((one) => entries.some((entry) => isSame(entry, one)));
+      if (left.length < others.length) void lookAgain(key);
+      return left.length === 0 ? { refusal: LAST_LEFT } : { stays: staysWords(left, names) };
     },
-    gone: () => void readSyncAgain(),
+    lookAgain: () => void lookAgain(key),
   };
   return {
     id: "delete",
@@ -204,6 +233,12 @@ function deletes(
     run: () => null,
   };
 }
+
+/** What is to be known of the text of a version before it is opened or compared. */
+const textWords = ({ behind, unsent }: ReadOnlyEntryVm): string => {
+  if (unsent) return ", not all of it sent yet";
+  return behind === undefined ? "" : ", its newest text not here yet";
+};
 
 /** A file in two versions: the one that kept its name, and its copies under it, the newest first. */
 export function versionRows(
@@ -230,13 +265,13 @@ export function versionRows(
   // A phone's map deletes nothing (D-116).
   const mayDelete = platformStore.getState().disclosure === null;
   const newest = [...copies].sort((a, b) => (copiedAtMs(b) ?? 0) - (copiedAtMs(a) ?? 0));
-  const names = newest.map((copy) => versionFrom(copy, kept?.entry.path ?? conflict.path, devices));
+  const names = namesOf(newest, conflict.path, devices);
   return [
     {
       ...look,
       id,
       title,
-      detail: folder === "" ? said : `${said}, in ${folder}`,
+      detail: `${folder === "" ? said : `${said}, in ${folder}`}${kept ? textWords(kept.entry) : ""}`,
       icon: "conflict",
       tone: "warn",
       atMs: kept?.entry.mtimeMs ?? null,
@@ -244,16 +279,14 @@ export function versionRows(
       target:
         there === undefined ? leadTo(conflictLead(conflict, read)) : kept && opens(conflict, kept),
     },
-    ...newest.map((path, at): PlaceRow => {
-      const atMs = copiedAtMs(path);
+    ...newest.map((path): PlaceRow => {
+      const { name, aside } = names.get(path) ?? { name: ANOTHER_VERSION, aside: null };
       const copy = there?.find(({ entry }) => entry.path === path);
-      const alike = atMs !== null && names.filter((name) => name === names[at]).length > 1;
-      const time = { hour: "2-digit", minute: "2-digit" } as const;
       const acts: PlaceAct[] = [];
       // What lies in a page's file is no matter of the person's.
       if (copy !== undefined && kept !== undefined && !isPageName(kept.entry.path)) {
         const { drive } = conflict;
-        const pair = { domain, drive, kept: kept.entry, copy: copy.entry, from: names[at] };
+        const pair = { domain, drive, kept: kept.entry, copy: copy.entry, from: name };
         const what = { module: "sync", id: pairId(pair), title };
         acts.push({
           id: "compare",
@@ -264,19 +297,17 @@ export function versionRows(
         });
       }
       if (copy !== undefined && there !== undefined && there.length > 1 && mayDelete) {
-        acts.push(deletes(read, one, conflict, copy, there, devices));
+        acts.push(deletes(read, one, conflict, copy, there, names));
       }
       return {
         ...look,
         inset: 2,
         id: `${id}/${fileName(path)}`,
-        title: names[at],
+        title: name,
         // What tells two of them apart stands first: a narrow row cuts the end.
-        detail: alike
-          ? `Set aside at ${new Date(atMs).toLocaleTimeString(undefined, time)}, beside ${title}`
-          : `Beside ${title}`,
+        detail: `${aside === null ? "Beside" : `${upper(aside)}, beside`} ${title}${copy ? textWords(copy.entry) : ""}`,
         icon: "file",
-        atMs,
+        atMs: copiedAtMs(path),
         target: copy && opens(conflict, copy),
         acts,
       };
@@ -284,12 +315,26 @@ export function versionRows(
   ];
 }
 
-/** The first `most` files in two versions of a drive, the newest first, each with its versions together. */
-export const versionsWith =
-  (devices: readonly HqDeviceVm[]): VersionsOf =>
-  (read, one, most) =>
+/** What stands over the files in two versions of `drives`: of deleting nothing where one of them is not here any more itself. */
+export function versionsLead(read: SyncRead, drives: readonly ListedDrive[]): string | null {
+  const twice = drives.flatMap(({ domain, drive }) =>
+    drive === null ? [] : conflictsOf(domain.domain, drive),
+  );
+  if (twice.length === 0) return null;
+  const isGone = ({ key, path }: Conflict) => {
+    const there = read.originals[key]?.there ?? [];
+    return there.length > 0 && !there.some(({ entry }) => entry.path === path);
+  };
+  return twice.some(isGone) ? SYNC_CONFLICT_LEAD_LEFT : SYNC_CONFLICT_LEAD;
+}
+
+/** The files in two versions as the stone lists them, the newest first, each with its versions together. */
+export const versionsWith = (devices: readonly HqDeviceVm[]): VersionsOf => ({
+  rows: (read, one, most) =>
     one.drive === null
       ? []
       : conflictsOf(one.domain.domain, one.drive)
           .slice(0, most)
-          .flatMap((conflict) => versionRows(conflict, read, one, devices));
+          .flatMap((conflict) => versionRows(conflict, read, one, devices)),
+  lead: versionsLead,
+});

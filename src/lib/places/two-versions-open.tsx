@@ -22,6 +22,8 @@ export const PAIR_WORDS: TwoWords = {
   compared: COPY_WORDS,
   read: { here: "Read the file", outside: "Read the copy" },
   which: { here: "The file", outside: "The copy" },
+  // Both are on this device: nothing is brought.
+  reading: "Comparing both versions…",
   missing: "The copy is not in this drive any more.",
 };
 export const PAIR_UNREACHABLE =

@@ -88,6 +88,8 @@ export interface TwoWords {
   /** The buttons that read one of them whole, and what stands over it then. */
   read: Record<Side, string>;
   which: Record<Side, string>;
+  /** While the two are read. */
+  reading: string;
   /** Said where the second is not on this device. */
   missing: string;
 }
@@ -96,6 +98,7 @@ const OUTSIDE_WORDS: TwoWords = {
   compared: SIDE_WORDS,
   read: READ_LABEL,
   which: { here: "Here", outside: "Outside" },
+  reading: "Bringing both texts to this device…",
   missing: NO_OUTSIDE_SENTENCE,
 };
 
@@ -291,7 +294,7 @@ export function TwoTexts(props: TwoTextsProps) {
           <p className="px-3 py-2 text-sm">{words.missing}</p>
         ) : read.kind === "comparing" ? (
           <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
-            Bringing both texts to this device…
+            {words.reading}
           </p>
         ) : read.kind === "failed" ? (
           <p role="alert" className="px-3 py-2 text-sm">

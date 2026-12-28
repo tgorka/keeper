@@ -34,6 +34,7 @@ import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
 import type { Place } from "./atlas";
 import {
   type AddedPage,
+  AsksAnew,
   actionErrorSentence,
   addDriveFiles,
   addWebPage,
@@ -190,6 +191,10 @@ export function JourneyActionDialog({
   const [notice, setNotice] = useState<string | null>(null);
   const [deletePlan, setDeletePlan] = useState<DeleteNodePlan | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
+  /** The question on the screen holds no more: the next press asks it anew, and `turn` counts how often it was. */
+  const [asksAnew, setAsksAnew] = useState(false);
+  const [turn, setTurn] = useState(0);
+  const askedTurn = useRef(turn);
   /** When `Delete` could first be pressed: a press begun before that, or the second of two, was for what stood there. */
   const deletableAt = useRef(0);
   useEffect(followPresses, []);
@@ -229,6 +234,7 @@ export function JourneyActionDialog({
     setNotice(null);
     setDeletePlan(null);
     setPlanningDelete(false);
+    setAsksAnew(false);
     if (request.kind === "variant") {
       const typed = () => inputRef.current !== null && inputRef.current.value !== filled.current;
       setBeside(null);
@@ -303,7 +309,10 @@ export function JourneyActionDialog({
     // and ask Rust for the exact delete plan.
     let live = true;
     setPlanningDelete(true);
-    if (!again) requestAnimationFrame(() => cancelRef.current?.focus());
+    // Also when it is asked anew: the button that did it would answer the new question.
+    if (!again || askedTurn.current !== turn)
+      requestAnimationFrame(() => cancelRef.current?.focus());
+    askedTurn.current = turn;
     const { node, file } = request;
     void planDeleteJourneyNode(client, domain, { ...node, id: target }, filesShell, file).then(
       (plan) => {
@@ -321,7 +330,7 @@ export function JourneyActionDialog({
     return () => {
       live = false;
     };
-  }, [request, client, domain, target, filesShell]);
+  }, [request, client, domain, target, filesShell, turn]);
 
   const adds = request?.kind === "create-file" || request?.kind === "add-files";
   useEffect(() => {
@@ -382,10 +391,16 @@ export function JourneyActionDialog({
               ? `Rename “${request.currentName}”`
               : request.kind === "variant"
                 ? `Make a variant of ${request.node.title}`
-                : deletePlan?.question || `Delete “${request.node.title}”?`;
+                : deletePlan?.question ||
+                  request.file?.question ||
+                  `Delete “${request.node.title}”?`;
 
   const submit = async (now: boolean) => {
     if (busyRef.current || notice !== null) return;
+    if (asksAnew) {
+      setTurn((count) => count + 1);
+      return;
+    }
     if (
       request.kind === "delete" &&
       (planningDelete ||
@@ -559,14 +574,18 @@ export function JourneyActionDialog({
         filesShell,
         request.file,
       );
-      onComplete({
-        kind: "deleted",
-        nodeId: request.node.id,
-        isCollection: request.node.kind === "Collection",
-        proposed: deleted.proposed,
-      });
+      // What the node stands for is still there: the map goes on as it is.
+      if (deleted.isOtherNode !== true || request.file?.bare) {
+        onComplete({
+          kind: "deleted",
+          nodeId: request.node.id,
+          isCollection: request.node.kind === "Collection",
+          proposed: deleted.proposed,
+        });
+      }
       finish(deleted.notice);
     } catch (err: unknown) {
+      setAsksAnew(err instanceof AsksAnew);
       setError(
         actionErrorSentence(
           err,
@@ -912,7 +931,9 @@ export function JourneyActionDialog({
             >
               {busy && <Loader2 className="size-3.5 journey-spin" aria-hidden />}
               {request.kind === "delete"
-                ? "Delete"
+                ? asksAnew
+                  ? "Ask once more"
+                  : "Delete"
                 : request.kind === "rename"
                   ? "Rename"
                   : request.kind === "add-files" || adding

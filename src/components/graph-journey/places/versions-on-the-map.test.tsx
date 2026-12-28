@@ -1,6 +1,6 @@
 /** A file in two versions on the real stone of Sync: a copy goes by the map's own question, and not while it is the last one. */
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
@@ -13,7 +13,7 @@ vi.mock("@/lib/contributions/journey-shell", async () => ({
   DesktopJourneyView: (await import("@/test/map-in-shell")).MapInShell,
 }));
 
-import { filesReadonlyList } from "@/lib/ipc/client";
+import { filesReadonlyList, filesSyncOverview } from "@/lib/ipc/client";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { requestRiverPlace } from "@/lib/places/requested-place";
 import { syncVm } from "@/lib/places/sync";
@@ -30,11 +30,13 @@ import { onAWideMap, standsOn } from "@/test/places-list-rig";
 import { inTheShell } from "@/test/river-in-the-shell-rig";
 import { back, crumbs, settle } from "@/test/river-map-rig";
 import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
+import { STAYS_OTHER } from "../drive-actions";
 
 onAWideMap();
 
 const PLAN = "plans/week 1.md";
 const COPY = "plans/week 1.sync-conflict-20261221-101500-mac2.md";
+const OLDER = "plans/week 1.sync-conflict-20261220-101500-shed-pc.md";
 const [{ server, domain }] = RIVER_DRIVES;
 const at = (path: string) => versionThere(path);
 const lies = (...paths: string[]) =>
@@ -42,14 +44,19 @@ const lies = (...paths: string[]) =>
     entries: paths.map((path) => at(path).entry),
   } as never);
 
-const place = (link: string | null = null) => {
-  const drives = [driveFixture("main", { conflicts: [COPY] })];
-  const vm = { ...overviewFixture(domainFixture(domain, { drives })), server };
+const vmOf = (...conflicts: string[]) => {
+  const drives = [driveFixture("main", { conflicts })];
+  return { ...overviewFixture(domainFixture(domain, { drives })), server };
+};
+const place = (link: string | null = null, more: string[] = []) => {
   const original = { title: "week 1.md", link: null, folderLink: null, entry: null };
   const originals = {
-    [`${domain}/main/${PLAN}`]: { ...original, there: [at(PLAN), versionThere(COPY, { link })] },
+    [`${domain}/main/${PLAN}`]: {
+      ...original,
+      there: [at(PLAN), versionThere(COPY, { link }), ...more.map(at)],
+    },
   };
-  const sync = syncVm({ ...NOT_READ, vm, originals }, [], () => null, {
+  const sync = syncVm({ ...NOT_READ, vm: vmOf(COPY, ...more), originals }, [], () => null, {
     versions: versionsWith([]),
   });
   if (sync === null) throw new Error("no Sync");
@@ -65,39 +72,112 @@ const files = {
   })),
   delete: vi.fn(async () => undefined),
 };
-const stand = async (more = {}, link: string | null = null) => {
-  await inTheShell({ places: [place(link)], more: { files, ...more } as never });
+/** The deletes the drive was asked for. */
+const deleted = vi.fn((_: unknown) => ({ outcome: "accepted" }));
+const answer = (operation: string, input: unknown) =>
+  operation === "files.delete" ? deleted(input) : undefined;
+const stand = async (more = {}, link: string | null = null, copies: string[] = []) => {
+  await inTheShell({
+    places: [place(link, copies)],
+    more: { files, ...more } as never,
+    drives: { answer } as never,
+  });
   act(() => requestRiverPlace("sync"));
   return screen.findByRole("list", { name: "Sync entries" });
 };
 const dialog = () => screen.findByRole("dialog", { name: /^Delete/ });
+/** The question for the copy once it can be answered, on a clock that stands: however slow the machine is, the next press comes at once. */
+async function asked(more: string[] = []) {
+  const rows = await stand({}, null, more);
+  const atMs = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(atMs);
+  // The newest copy stands first.
+  fireEvent.click(within(rows).getAllByRole("button", { name: "Delete…" })[0]);
+  const asks = await dialog();
+  await waitFor(() => expect(asks).toHaveTextContent(/stays?\./));
+  const yes = () => within(asks).getByRole("button", { name: /^(Delete|Ask once more)/ });
+  return { asks, yes, clock, atMs };
+}
 
 beforeEach(() => void vi.clearAllMocks());
+afterEach(() => void vi.restoreAllMocks());
 
 describe("a copy on the stone of Sync", () => {
   it("goes by the map's own question", async () => {
     lies(PLAN, COPY);
-    const rows = await stand();
-    expect(within(rows).getByText("The version that was on mac2")).toBeInTheDocument();
-    // However slow the machine is, the second click of two comes at once.
-    const asked = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(asked);
-    fireEvent.click(within(rows).getByRole("button", { name: "Delete…" }));
-    const asks = await dialog();
-    await waitFor(() => expect(asks).toHaveTextContent(`Delete “${COPY}”?`));
+    const { asks, yes, clock, atMs } = await asked();
+    // It is called what its row calls it, with the file's name beside it.
+    expect(screen.getByText("The version that was on mac2")).toBeInTheDocument();
+    expect(asks).toHaveTextContent("Delete “The version that was on mac2” of “week 1.md”?");
     // Which of the two stays is said, and Cancel has the keys.
     expect(asks).toHaveTextContent("“week 1.md” stays.");
     expect(document.activeElement).toHaveTextContent("Cancel");
-    const yes = within(asks).getByRole("button", { name: /^Delete/ });
     // The second click of two was for what stood there before.
+    fireEvent.click(yes());
+    await settle();
+    expect(deleted).not.toHaveBeenCalled();
+    clock.mockReturnValue(atMs + RIPE_MS);
+    expect(yes()).toBeEnabled();
+    fireEvent.click(yes());
+    await waitFor(() =>
+      expect(deleted).toHaveBeenCalledExactlyOnceWith({
+        target: { server, domain },
+        entry: `e:${COPY}`,
+        expected_revision: "3",
+      }),
+    );
+    // Never by where it lies: something else may be called so by then.
+    expect(files.delete).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("does not go by a key that is held since before the question could be answered", async () => {
+    lies(PLAN, COPY);
+    const rows = await stand();
+    const atMs = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(atMs);
+    const press = within(rows).getByRole("button", { name: "Delete…" });
+    fireEvent.click(press);
+    const asks = await dialog();
+    fireEvent.keyDown(document.activeElement ?? press, { key: "Enter", code: "Enter" });
+    clock.mockReturnValue(atMs + 1);
+    await waitFor(() => expect(asks).toHaveTextContent("“week 1.md” stays."));
+    clock.mockReturnValue(atMs + 10 * RIPE_MS);
+    const yes = within(asks).getByRole("button", { name: /^Delete/ });
+    yes.focus();
+    // It repeats, and a button is pressed by each repeat.
+    fireEvent.keyDown(yes, { key: "Enter", code: "Enter", repeat: true });
     fireEvent.click(yes);
     await settle();
-    expect(files.delete).not.toHaveBeenCalled();
-    clock.mockReturnValue(asked + RIPE_MS);
-    expect(yes).toBeEnabled();
+    expect(deleted).not.toHaveBeenCalled();
+    fireEvent.keyUp(yes, { key: "Enter", code: "Enter" });
+    await act(async () => void (await new Promise((done) => setTimeout(done, RIPE_MS + 20))));
     fireEvent.click(yes);
-    await waitFor(() => expect(files.delete).toHaveBeenCalledExactlyOnceWith(domain, "main", COPY));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(deleted).toHaveBeenCalledOnce());
+  });
+
+  it("is asked for once more by the same button where another one stays than was said", async () => {
+    lies(PLAN, COPY, OLDER);
+    const { asks, yes, clock, atMs } = await asked([OLDER]);
+    expect(asks).toHaveTextContent("“week 1.md” and “The version that was on shed-pc” stay.");
+    clock.mockReturnValue(atMs + RIPE_MS);
+    // The older copy went meanwhile.
+    lies(PLAN, COPY);
+    fireEvent.click(yes());
+    expect(await within(asks).findByRole("alert")).toHaveTextContent(STAYS_OTHER);
+    expect(yes()).toHaveTextContent("Ask once more");
+    fireEvent.click(yes());
+    await waitFor(() => expect(asks).toHaveTextContent("“week 1.md” stays."));
+    expect(within(asks).queryByRole("alert")).toBeNull();
+    expect(yes()).toHaveTextContent(/^Delete$/);
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("Cancel"));
+    // The second click of two does not answer what it asked for.
+    fireEvent.click(yes());
+    await settle();
+    expect(deleted).not.toHaveBeenCalled();
+    clock.mockReturnValue(atMs + 2 * RIPE_MS);
+    fireEvent.click(yes());
+    await waitFor(() => expect(deleted).toHaveBeenCalledOnce());
   });
 
   it("stays while it is the last version, and is told so", async () => {
@@ -124,10 +204,39 @@ describe("a copy on the stone of Sync", () => {
     expect(standsOn()).toBe("sync");
   });
 
+  it.each([
+    ["without a node", null],
+    ["with one", { id: RIVER_IDS.harborWalk, title: "week 1", lifecycle: "active" }],
+  ])("%s, opened in the account of its drive, leads Back to its row there", async (_, node) => {
+    const copy = { ...at(COPY).entry, node } as never;
+    vi.mocked(filesReadonlyList).mockResolvedValue({ entries: [at(PLAN).entry, copy] } as never);
+    vi.mocked(filesSyncOverview).mockResolvedValue(vmOf(COPY));
+    const open = { domain, drive: "main", file: null, conflicts: true };
+    const read = { ...NOT_READ, vm: vmOf(COPY) };
+    const sync = syncVm(read, [], () => null, { versions: versionsWith([]), open });
+    if (sync === null) throw new Error("no Sync");
+    const LeafViewer = () => <p>The words of the copy.</p>;
+    await inTheShell({ places: [sync], more: { files, LeafViewer } as never });
+    act(() => requestRiverPlace("sync"));
+    const account = await screen.findByRole("article");
+    const row = () =>
+      account.querySelector<HTMLElement>(
+        `button[data-place-row$="${CSS.escape(COPY.slice("plans/".length))}"]`,
+      );
+    await waitFor(() => expect(row()).not.toBeNull());
+    // A press gives a button no focus in a Mac's webview.
+    fireEvent.click(row() as HTMLElement);
+    await screen.findByText("The words of the copy.");
+    fireEvent.click(back());
+    await waitFor(() => expect(screen.queryByText("The words of the copy.")).toBeNull());
+    await waitFor(() => expect(row()).toHaveFocus());
+    expect(standsOn()).toBe("sync");
+  });
+
   it("with a node is opened by the map only while it is what its row says", async () => {
     const link = nodeLink(domain, RIVER_IDS.harborWalk);
     vi.mocked(filesReadonlyList).mockResolvedValue({
-      entries: [at(PLAN).entry, { ...at(COPY).entry, size: 41 }],
+      entries: [at(PLAN).entry, { ...at(COPY).entry, revision: "4" }],
     } as never);
     await stand({ LeafViewer: () => <p>The words of the copy.</p> }, link);
     const row = () =>

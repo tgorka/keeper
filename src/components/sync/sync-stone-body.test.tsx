@@ -47,6 +47,7 @@ import {
   queueFixture,
   versionThere,
 } from "@/test/drives-sync-fixture";
+import { SYNC_CONFLICT_LEAD_LEFT } from "./conflict-copies";
 import { DRIVES_SYNC_REVEAL_LABEL } from "./drives-sync-panel";
 import { AS_READ_LAST } from "./sync-stone-body";
 
@@ -292,6 +293,19 @@ describe("a drive on the Sync stone", () => {
     expect(filesSyncReveal).toHaveBeenCalledExactlyOnceWith("makidrive", "main");
     act(() => capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES }));
     expect(within(drive).queryByRole("button", { name: reveal })).toBeNull();
+  });
+
+  it("says over a copy whose file is gone that it is what is left, and nothing of deleting it", async () => {
+    const copy = "slip/plan.sync-conflict-20261221-101510-mac2.md";
+    vi.mocked(filesReadonlyList).mockResolvedValue({
+      entries: [versionThere(copy).entry],
+    } as never);
+    const drives = [driveFixture("main", { conflicts: [copy] })];
+    await stand(overviewFixture(domainFixture("makidrive", { displayName: "Makidrive", drives })));
+    const drive = await press("drive:makidrive/main", "Makidrive");
+    expect(await within(drive).findByText(SYNC_CONFLICT_LEAD_LEFT)).toBeInTheDocument();
+    expect(within(drive).queryByText(/delete/i)).toBeNull();
+    expect(within(drive).getByText("Not here any more, in slip")).toBeInTheDocument();
   });
 
   it("leads from a file in two versions where its row on the list leads", async () => {

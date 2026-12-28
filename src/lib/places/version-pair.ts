@@ -31,6 +31,19 @@ export const pairOf = (id: string): VersionPair | null =>
 export const NOT_HERE_NOT_READ =
   "Not every version of this file is on this device, and none is fetched for a comparison.";
 
-/** Why the texts of `versions` are not compared: none is fetched for that. `null` where all are here. */
-export const whyNotRead = (versions: readonly Pick<ReadOnlyEntryVm, "local">[]): string | null =>
-  versions.every(({ local }) => local.state.kind === "materialized") ? null : NOT_HERE_NOT_READ;
+/** A file can be on this device with the bytes of an older version, until the newest have come. */
+export const NEWEST_NOT_READ =
+  "The newest text of one of them has not come to this device yet, and none is fetched for a comparison.";
+
+/** The server has not got what was saved here, and a comparison is between contents that it has. */
+export const UNSENT_NOT_READ =
+  "What was written into one of them on this device is not sent yet, so a comparison would leave it out.";
+
+/** Why the texts of `versions` are not compared: none is fetched for that. `null` where the newest of each is here. */
+export function whyNotRead(
+  versions: readonly Pick<ReadOnlyEntryVm, "local" | "behind" | "unsent">[],
+): string | null {
+  if (versions.some(({ local }) => local.state.kind !== "materialized")) return NOT_HERE_NOT_READ;
+  if (versions.some(({ unsent }) => unsent)) return UNSENT_NOT_READ;
+  return versions.some(({ behind }) => behind !== undefined) ? NEWEST_NOT_READ : null;
+}

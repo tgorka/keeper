@@ -22,8 +22,13 @@ export interface Followed {
 /** By the drives it is asked of; `null`: of all. */
 export type FollowedOf = (domains: readonly string[] | null) => Followed;
 
-/** The rows of the first `most` files in two versions of a drive, each file with its versions together. */
-export type VersionsOf = (read: SyncRead, one: ListedDrive, most: number) => PlaceRow[];
+/** What the stone has of the files in two versions. */
+export interface VersionsOf {
+  /** The rows of the first `most` of a drive, each file with its versions together. */
+  rows(read: SyncRead, one: ListedDrive, most: number): PlaceRow[];
+  /** What stands over them; `null` where no file of `drives` has two. */
+  lead(read: SyncRead, drives: readonly ListedDrive[]): string | null;
+}
 
 export const followedStore = createStore<{
   of: FollowedOf | null;

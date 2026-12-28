@@ -32,11 +32,12 @@ import {
   CHANGED,
   LAST_LEFT,
   NOT_LOOKED,
+  UNSENT,
   versionFrom,
   versionsWith,
   WENT,
 } from "./two-versions";
-import { NOT_HERE_NOT_READ, pairOf } from "./version-pair";
+import { NEWEST_NOT_READ, NOT_HERE_NOT_READ, pairOf, UNSENT_NOT_READ } from "./version-pair";
 
 const device = (clientId: string, name: string, thisDevice = false): HqDeviceVm => ({
   clientId,
@@ -80,7 +81,7 @@ const readOf = (conflicts: string[], versions?: VersionThere[], writable = true)
   },
 });
 const rowsOf = (read: SyncRead, most = 9): PlaceRow[] =>
-  versionsWith(DEVICES)(read, listedDrives(read)[0], most);
+  versionsWith(DEVICES).rows(read, listedDrives(read)[0], most);
 const act = (row: PlaceRow, id: string) => row.acts?.find((one) => one.id === id);
 /** What the folder has now. */
 const lies = (...now: (string | Partial<ReadOnlyEntryVm>)[]) =>
@@ -117,8 +118,6 @@ describe("whose a copy is", () => {
     const from = (copy: string, kept: string) => versionFrom(copy, kept, DEVICES);
     const mark = "sync-conflict-20261221-101500-ana.9f8e7d6c";
     expect(from(`Makefile.${mark}`, "Makefile")).toBe("The version from Ana's Mac");
-    // Before anybody looked, the end of the id is taken for an ending.
-    expect(from(`Makefile.${mark}`, "Makefile.9f8e7d6c")).toBe("The version from Ana's Mac");
     expect(from(`Ridge.page.${mark}.html`, "Ridge.page.html")).toBe("The version from Ana's Mac");
   });
 
@@ -148,13 +147,13 @@ describe("a file in two versions", () => {
     lies(PLAN, HERE, THERE);
     const { target } = rows[2];
     if (target?.to !== "elsewhere") throw new Error("it opens nothing");
-    target.run();
+    target.run("the row");
     await vi.waitFor(() => expect(land).toHaveBeenCalledOnce());
     expect(land).toHaveBeenCalledWith(
       "",
       expect.objectContaining({
         open: true,
-        bare: { domain: "alpha", entryId: `e:${HERE}`, path: HERE },
+        bare: { domain: "alpha", entryId: `e:${HERE}`, path: HERE, row: "the row" },
       }),
     );
   });
@@ -207,7 +206,7 @@ describe("a version that is no more what its row says", () => {
     expect(await press(rows, 1)).toBe(true);
     expect(refused()).toBeNull();
     land.mockClear();
-    lies(PLAN, { path: HERE, size: 41 });
+    lies(PLAN, { path: HERE, revision: "4" });
     expect(await press(rows, 1)).toBe(false);
     expect(refused()).toBe(CHANGED);
     lies(PLAN);
@@ -272,7 +271,13 @@ describe("what can be done with a copy", () => {
     const { kind, places, file } = target.request;
     expect(kind).toBe("delete");
     expect(places?.[0].drive).toEqual({ server: SYNC_SERVER, domain: "alpha" });
-    expect(file).toMatchObject({ entryId: `e:${HERE}`, drive: "main", path: HERE, bare: true });
+    expect(file).toMatchObject({
+      entryId: `e:${HERE}`,
+      drive: "main",
+      path: HERE,
+      revision: "3",
+      bare: true,
+    });
     const noded = readOf([HERE], [there(PLAN), there(HERE, "keeper://d/alpha/node/n-2")]);
     const its = act(rowsOf(noded)[1], "delete")?.target;
     expect(its).toMatchObject({ request: { places: [{ id: "n-2" }], file: { bare: false } } });
@@ -286,6 +291,9 @@ describe("what can be done with a copy", () => {
 
     lies(PLAN, HERE);
     expect(await fileOf(read).check()).toEqual({ stays: "“week 1.md” stays." });
+    // Something else has the name of the one that went.
+    lies({ path: PLAN, id: "another entry of that name" }, HERE);
+    expect(await fileOf(read).check()).toEqual({ refusal: LAST_LEFT });
     // The other was deleted meanwhile, wherever that was.
     lies(HERE, "plans/week 2.md");
     expect(await fileOf(read).check()).toEqual({ refusal: LAST_LEFT });
@@ -299,15 +307,36 @@ describe("what can be done with a copy", () => {
     lies(PLAN, HERE, THERE);
     // The newest is the first copy.
     expect(await fileOf(three).check()).toEqual({
-      stays: "“week 1.md” and the version from this device stay.",
+      stays: "“week 1.md” and “The version from this device” stay.",
     });
     lies(HERE, THERE);
-    expect(await fileOf(three).check()).toEqual({ stays: "The version from this device stays." });
+    expect(await fileOf(three).check()).toEqual({ stays: "“The version from this device” stays." });
+  });
+
+  it("asks by the name its row has, with the hour where two have one, and the file's beside it", async () => {
+    expect(fileOf(read).question).toBe("Delete “The version from this device” of “week 1.md”?");
+    const later = copyOf("ana.0a1b2c3d", "20261221-150000");
+    const alike = readOf([HERE, later], [there(PLAN), there(HERE), there(later)]);
+    const hours = rowsOf(alike)
+      .slice(1)
+      .map(({ detail }) => /^Set aside at (.+), beside Week 1$/.exec(detail ?? "")?.[1]);
+    expect(new Set(hours).size).toBe(2);
+    expect(fileOf(alike).question).toBe(
+      `Delete “The version from this device”, set aside at ${hours[0]}, of “week 1.md”?`,
+    );
+    lies(PLAN, HERE, later);
+    expect(await fileOf(alike).check()).toEqual({
+      stays: `“week 1.md” and “The version from this device”, set aside at ${hours[1]}, stay.`,
+    });
   });
 
   it("deletes nothing that is another than the row says", async () => {
-    lies(PLAN, { path: HERE, mtimeMs: 6 });
+    // An agent's edit has no time, and may be as long as what was there: only the revision tells.
+    lies(PLAN, { path: HERE, revision: "4" });
     expect(await fileOf(read).check()).toEqual({ refusal: CHANGED });
+    // What was saved here and waits to be sent is in no revision.
+    lies(PLAN, { path: HERE, unsent: true });
+    expect(await fileOf(read).check()).toEqual({ refusal: UNSENT });
     lies(PLAN, { path: HERE, id: "another entry of that name" });
     expect(await fileOf(read).check()).toEqual({ refusal: CHANGED });
     lies(PLAN);
@@ -325,6 +354,25 @@ describe("what can be done with a copy", () => {
     const away = { ...there(HERE).entry.local, state: { kind: "virtual" as const } };
     expect(off({}, { local: away })).toBe(NOT_HERE_NOT_READ);
     expect(off({ local: away })).toBe(NOT_HERE_NOT_READ);
+  });
+
+  it("says on the row that the newest text of a version is not here, or not sent, and compares neither", () => {
+    const said = (kept: Partial<ReadOnlyEntryVm>, copy: Partial<ReadOnlyEntryVm>) => {
+      const rows = rowsOf(readOf([HERE], [versionThere(PLAN, kept), versionThere(HERE, copy)]));
+      return [rows[0].detail, rows[1].detail, act(rows[1], "compare")?.off];
+    };
+    const [kept, copy] = ["Kept its name, in plans", "Beside Week 1"];
+    expect(said({}, {})).toEqual([kept, copy, null]);
+    expect(said({}, { behind: "2" })).toEqual([
+      kept,
+      `${copy}, its newest text not here yet`,
+      NEWEST_NOT_READ,
+    ]);
+    expect(said({ unsent: true }, {})).toEqual([
+      `${kept}, not all of it sent yet`,
+      copy,
+      UNSENT_NOT_READ,
+    ]);
   });
 
   it("is off with its reason where the drive is only read, and is not there on a phone", () => {

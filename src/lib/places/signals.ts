@@ -58,7 +58,6 @@ import {
   type OfflineRun,
   type Original,
   offlineRuns,
-  originalsOf,
   type SyncRead,
   type VersionThere,
 } from "./sync-state";
@@ -240,7 +239,7 @@ export const SYNC_NOT_READ = "The drives on this device could not be read.";
 
 /** How many files in two versions a drive's row lists, and so how many are looked up. */
 export const CONFLICTS_LISTED = 20;
-/** A file in two versions is looked for again after this long: a node may have been made, or a version is gone. */
+/** A file that had no node is looked for again after this long: one may have been made. So is any whose versions stand on the screen. */
 const LOOK_AGAIN_MS = 60_000;
 
 // Kept past the signal: how long a drive has been offline and where a file is do not start over
@@ -339,7 +338,11 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
 /** The copies that were looked for: with another one, or one less, a file is looked up again. */
 const copiesOf = (conflict: Conflict): string => conflict.copies.join("\n");
 
-/** The conflicts of `vm` that were not looked up as they are now, or not for a while: any version may go or change. */
+/** Whether the versions of a file stand before the person, on the stone of Sync or in a drive's account: those say what is so now. */
+const versionsStand = (): boolean =>
+  document.querySelector('[data-place-row^="conflict:"]') !== null;
+
+/** The conflicts of `vm` that were not looked up yet, or had other copies, or were looked up a while ago and may be otherwise. */
 function toLookUp(vm: DrivesSyncVm): Conflict[] {
   const listed = vm.domains.flatMap(({ domain, drives }) =>
     drives.flatMap((drive) =>
@@ -350,9 +353,11 @@ function toLookUp(vm: DrivesSyncVm): Conflict[] {
   const keys = new Set(listed.map(({ key }) => key));
   for (const key of found.keys()) if (!keys.has(key)) found.delete(key);
   const before = Date.now() - LOOK_AGAIN_MS;
+  const stand = versionsStand();
   return listed.filter((conflict) => {
     const known = found.get(conflict.key);
-    return known?.of !== copiesOf(conflict) || known.atMs < before;
+    if (known?.of !== copiesOf(conflict)) return true;
+    return known.atMs < before && (stand || known.original?.link == null);
   });
 }
 
@@ -384,13 +389,13 @@ async function findInFolder(
   conflicts: readonly Conflict[],
 ): Promise<void> {
   const { entries } = await filesReadonlyListAll(domain, drive, folder);
-  const at = (path: string) => entries.find((entry) => entry.path === path);
+  // A folder is no version of a file, whatever it is called.
+  const at = (path: string) =>
+    entries.find((entry) => entry.path === path && entry.kind !== "folder");
   // Asked for once, and only when a file has no node of its own.
   let folderNode: Promise<{ link: string } | null> | undefined;
   for (const conflict of conflicts) {
-    const file = originalsOf(conflict.copies[0])
-      .map(at)
-      .find((entry) => entry !== undefined);
+    const file = at(conflict.path);
     const shown = file ?? at(conflict.copies[0]);
     const node = file === undefined ? null : await nodeOf(domain, file);
     const there: VersionThere[] = [];

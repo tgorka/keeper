@@ -17,7 +17,6 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { FoldToggle, useFold } from "@/components/layout/list-fold";
 import {
-  SYNC_CONFLICT_LEAD,
   SYNC_CONFLICT_NOTE,
   SYNC_CONFLICT_SENTENCE,
   SYNC_CONFLICT_TITLE,
@@ -458,10 +457,7 @@ function DriveSync({
                   <p className="text-muted-foreground">{SYNC_CONFLICT_NOTE}</p>
                 </>
               ) : (
-                <>
-                  <p>{SYNC_CONFLICT_LEAD}</p>
-                  {versions(drive)}
-                </>
+                versions(drive)
               )}
             </div>
           )}

@@ -1,14 +1,14 @@
 /** `Compare` on a file in two versions: the file and its copy, line by line, in the frame a conflict of two sources has (D-95). */
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import { type CoreClient, coreClient, resetCoreClientForTest } from "@/lib/core";
 import type { CompareAnswer, FileVersion } from "@/lib/core/gen/operations";
 import { filesReadonlyList } from "@/lib/ipc/client";
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import { versionThere } from "@/test/drives-sync-fixture";
 import { SyncOpen } from "./sync-open";
-import { PAIR_NOT_READ, PAIR_UNREACHABLE, PAIR_WENT } from "./two-versions-open";
-import { NOT_HERE_NOT_READ, pairId } from "./version-pair";
+import { PAIR_NOT_READ, PAIR_UNREACHABLE, PAIR_WENT, PAIR_WORDS } from "./two-versions-open";
+import { NEWEST_NOT_READ, NOT_HERE_NOT_READ, pairId } from "./version-pair";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
@@ -130,12 +130,34 @@ describe("a file and its copy", () => {
       [KEPT, { ...COPY, local: { ...COPY.local, state: { kind: "virtual" } } }],
       NOT_HERE_NOT_READ,
     ],
+    // The question for the newest revision has just brought word of it.
+    ["the newest text of one has not come yet", [KEPT, { ...COPY, behind: "2" }], NEWEST_NOT_READ],
   ])("are not read where %s", async (_, entries, said) => {
     answers(() => ({ newest: "1", versions: [] }));
     lie(...entries);
     opens();
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(said));
     expect(compared()).toBe(false);
+  });
+
+  it("are said to be compared meanwhile, for nothing is brought", async () => {
+    answers(() => ({ newest: "1", versions: [] }));
+    let compare = (_: unknown) => {};
+    const waits = new Promise((done) => {
+      compare = done;
+    });
+    const { call } = coreClient();
+    resetCoreClientForTest({
+      call: async (operation: string, input: never) => {
+        if (operation === "files.compare") await waits;
+        return call(operation as never, input);
+      },
+    } as unknown as CoreClient);
+    opens();
+    expect(await screen.findByText(PAIR_WORDS.reading)).toHaveRole("status");
+    expect(document.body).not.toHaveTextContent(/bringing/i);
+    compare(null);
+    expect(await screen.findByText(/only in the copy/)).toBeVisible();
   });
 
   it.each([

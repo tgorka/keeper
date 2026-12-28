@@ -154,9 +154,13 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   server, which the directory of the person's devices turns into a name, or a device's name where the notes' editor set aside what lay there.
   What neither answers is `Another version`, never a guess. A copy often has no node, so `PlaceTarget` has `delete` with the drive's own file,
   and the map's dialog takes it (`FileToDelete`): it looks at the folder before it asks and again as it is answered, names what stays, and
-  refuses the last version. A press on a version asks the folder first as well (`sure`). Two versions are compared by the comparison of D-95
-  (`TwoTexts`), between the newest contents of their entries. Refused: settling a conflict in one press, which would choose for the person
-  which words are lost; and one press for several files.
+  refuses the last version. The listing carries each file's `revision`, and `files.delete` is asked with the row's own entry and that
+  revision (`expected_revision`): what an agent or the live editor writes has no time of its own and may be as long as what was there, and a
+  node may stand for another file by now. A press on a version asks the folder first as well (`sure`). Versions are files: a folder of that
+  name is none, nor is a file without the copy's ending. Two versions are compared by the comparison of D-95 (`TwoTexts`), between the newest
+  contents of their entries, and only where this device has those (`behind`, `unsent`). Refused: settling a conflict in one press, which would
+  choose for the person which words are lost; one press for several files; and a promise that the last version stays whoever deletes at the
+  same moment, for the server knows of files and not of versions of one.
 - **Drafts that wait open whole on a stone (all-in-river Epic 3, Story 3.2: E03-REQ-04).** The place `drafts` lists what programs on
   this computer drafted and what the person did not send, and opens one in the stone's lazy body: `DraftedCard` of Approvals for
   a program's, a card with the whole text for the person's own. **No approval is given from a place** still holds of a row, a
