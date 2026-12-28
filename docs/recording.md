@@ -375,9 +375,13 @@ pointing at that folder falls back to the plain folder above.
 A recording that falls back says so from its first moment, in its banner and by a
 notification, with the folder it goes into. As keeper starts, a moment passes
 until it knows its drives. A recording begun just then, by a hotkey or from the
-menu bar, waits up to three seconds for them. If they are still not known, it
-records into the plain folder and says that too: a recording that begins is worth
-more than one that does not.
+menu bar, waits up to three seconds for them. If they are still not known, as
+when the agents server is out of reach, it records into the plain folder and says
+that too: a recording that begins is worth more than one that does not. Changing
+another recording setting meanwhile never changes where recordings go.
+
+A drive brings what other computers record into it, unfinished sessions among
+them. keeper finishes after a crash only the sessions this computer began.
 
 ### The whole path, in one card
 

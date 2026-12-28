@@ -1582,12 +1582,12 @@ pub(crate) async fn bound_for(
             effective_recording_destination(&data_dir, &|| destination_profile_table(&platform))
         })
     };
+    let until = tokio::time::Instant::now() + DRIVES_WITHIN;
     let mut destination = resolve().await?;
-    if destination.missed == Some(MissedDestination::NotListed) {
-        let until = tokio::time::Instant::now() + DRIVES_WITHIN;
-        while !drives_are_listed() && tokio::time::Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    while destination.missed == Some(MissedDestination::NotListed)
+        && tokio::time::Instant::now() < until
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
         destination = resolve().await?;
     }
     if let Some(missed) = destination.missed {
@@ -1600,15 +1600,6 @@ pub(crate) async fn bound_for(
     }
     start.destination = Some(destination);
     Ok(start)
-}
-
-/// Whether [`destination_profile_table`] can say which drives there are.
-fn drives_are_listed() -> bool {
-    #[cfg(desktop)]
-    return crate::files_drives::are_listed();
-    // No folder of a drive is a destination there, now or later.
-    #[cfg(not(desktop))]
-    true
 }
 
 /// What this start records, settled once and before there is a session: the switches as
@@ -2920,13 +2911,13 @@ pub(crate) fn effective_destination_dir(data_dir: &Path, platform: &Arc<dyn Plat
 /// machine where sync works at all).
 #[cfg(desktop)]
 fn destination_profile_table(_platform: &Arc<dyn Platform>) -> DestinationProfileTable {
-    if !crate::files_drives::are_listed() {
+    // Asked before the drives themselves: those that come in between are among them.
+    let are_all = crate::files_drives::are_listed();
+    let held = crate::files_drives::held();
+    if held.is_empty() && !are_all {
         return Err("keeper does not see its drives yet".to_owned());
     }
-    Ok(crate::files_drives::held()
-        .iter()
-        .filter_map(files_destination_row)
-        .collect())
+    Ok(held.iter().filter_map(files_destination_row).collect())
 }
 
 /// A `keeper-files` drive as a recordings destination: its `recordings`
@@ -3061,19 +3052,30 @@ pub(crate) fn unseen_roots(platform: &Arc<dyn Platform>) -> Vec<PathBuf> {
 pub(crate) fn recordings_drives_changed(app: &tauri::AppHandle) {
     use tauri::Manager as _;
     let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    // A thread of its own, as at the start: it may come back to a session for a long time.
+    std::thread::spawn(move || {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        let roots = unseen_roots(&state.platform);
+        let handles = RecordingsIndexHandles::of(&state);
+        let Ok(data_dir) = handles.platform.data_dir() else {
+            return;
+        };
+        let roots = unseen_roots(&handles.platform);
         if roots.is_empty() {
             return;
         }
-        for root in &roots {
-            repair_below(&state, root);
-        }
         let trigger = RecordingsIndexTrigger::because("a drive that holds recordings was listed");
         spawn_recordings_index_rebuild(&state, trigger);
+        let nothing = BTreeSet::new();
+        let mut later = crate::unfinished_recordings::Look::default();
+        for root in &roots {
+            let looked =
+                repair_and_tell(&state, &handles, &data_dir, Repair::Below(root), &nothing);
+            later.waits |= looked.waits;
+            later.hindered.extend(looked.hindered);
+        }
+        come_back_to_the_unfinished(&state, &handles, &data_dir, later);
     });
 }
 
@@ -3113,11 +3115,13 @@ fn repair(
     let resting = crate::unfinished_recordings::resting(data_dir, now);
     let records = |folder: &Path| plain_lock(&state.reserved_recording_folders).contains(folder);
     let left_alone = |folder: &Path| resting.contains(folder) || records(folder);
+    let device = device_ulid(data_dir).ok();
     let asked = |records| Asked {
         locks: &locks,
         records,
         // The Mac's recorder is a program of its own.
         outlives: cfg!(target_os = "macos"),
+        device: device.as_deref(),
     };
     let mut looked = crate::unfinished_recordings::Look::default();
     // First those that are known by their own folders, wherever they are.
@@ -3329,7 +3333,7 @@ fn run_recordings_index_rebuild(handles: &RecordingsIndexHandles, trigger: Recor
         // A refresh that walked no root, or could not rebuild one, has not
         // matched the index to the folders, so it must not count as the day's
         // reconcile. Nor has one that did not know the drives.
-        let walked = !plans.is_empty() && drives_are_listed();
+        let walked = !plans.is_empty() && destination_profile_table(&handles.platform).is_ok();
         let sink = |step: RecordingsIndexStep| match step {
             RecordingsIndexStep::Rebuild { plan, probe } => {
                 let mut request = keeper_recordings::archive_recordings::RebuildRequest::new(

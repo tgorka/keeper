@@ -96,6 +96,9 @@ pub(crate) mod keeperds {
     type OnChange = Arc<dyn Fn() + Send + Sync>;
 
     static HELD: Mutex<Option<Held>> = Mutex::new(None);
+    /// Whether keeperd's domains are settled ([`super::super::is_settled`]), and the drives
+    /// kept here were read after that.
+    static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static ON_CHANGE: Mutex<Option<OnChange>> = Mutex::new(None);
 
     fn lock() -> std::sync::MutexGuard<'static, Option<Held>> {
@@ -115,10 +118,14 @@ pub(crate) mod keeperds {
             .unwrap_or_default()
     }
 
-    /// Whether keeperd has said which drives it holds: before that, that a drive is not
-    /// among [`drives`] says nothing.
+    /// Whether [`drives`] are all there are: before that, that a drive is not among them
+    /// says nothing.
     pub(crate) fn are_listed() -> bool {
-        lock().is_some()
+        SETTLED.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn settle(is_settled: bool) {
+        SETTLED.store(is_settled, std::sync::atomic::Ordering::Release);
     }
 
     /// `domain`'s `files_writes` as keeperd last said it.
@@ -199,6 +206,7 @@ pub(crate) async fn refresh_held() -> Result<bool, keeper_core::vm::IpcError> {
 /// keep each list `files_held` streams ([`keeperds::keep`] runs the change
 /// hook when it differs).
 pub(crate) fn follow_held() {
+    tauri::async_runtime::spawn(follow_domains());
     tauri::async_runtime::spawn(async move {
         loop {
             let followed = crate::relay::run("files_held", serde_json::json!({}), move |item| {
@@ -232,4 +240,44 @@ pub(crate) fn inline_names(held: &HeldDrive, query: &str) -> Result<(Vec<String>
     )
     .map_err(|error| error.message)?;
     Ok((found.paths, found.capped))
+}
+
+/// Follow whether keeperd's domains are settled, for as long as the window is attached. The
+/// drives are read once more before that is said ([`keeperds::are_listed`]).
+async fn follow_domains() {
+    let (told, mut states) = tokio::sync::watch::channel(false);
+    let hear = async move {
+        loop {
+            let told = told.clone();
+            let _ = crate::relay::run("hq_domains", serde_json::json!({}), move |item| {
+                match serde_json::from_value::<keeper_accounts::view::DomainsVm>(item) {
+                    Ok(domains) => {
+                        told.send_replace(super::is_settled(domains.state));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "files: keeperd's domains did not read");
+                    }
+                }
+                true
+            })
+            .await;
+            if crate::shell_mode::channel().is_none_or(|channel| channel.is_closed()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    };
+    let keep = async move {
+        while states.changed().await.is_ok() {
+            let is_settled = *states.borrow_and_update();
+            while is_settled && refresh_held().await.is_err() {
+                if crate::shell_mode::channel().is_none_or(|channel| channel.is_closed()) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            keeperds::settle(is_settled);
+        }
+    };
+    tokio::join!(hear, keep);
 }

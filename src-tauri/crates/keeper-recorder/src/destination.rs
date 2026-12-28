@@ -439,6 +439,7 @@ pub fn read_recording_settings(
         destination_kind: destination.kind,
         destination_profile_id: destination.profile_id,
         destination_profile_name: destination.profile_name,
+        destination_stands_in: destination.missed.is_some(),
         fps: keeper_core::registry::get_recording_fps(data_dir)
             .map_err(recording_core_error_to_ipc)?,
         codec: keeper_core::registry::get_recording_codec(data_dir)
@@ -541,7 +542,7 @@ impl DestinationRefusal {
                 "the synced folder \"{profile}\" doesn't hold recordings — pick one that does, or record into a plain folder instead"
             ),
             Self::ProfilesUnreadable => {
-                "the synced folders can't be read on this machine, so a synced destination can't be verified — record into a plain folder instead"
+                "keeper doesn't see its synced folders yet, so none of them can be chosen — try again in a moment"
                     .to_owned()
             }
             Self::InsideSyncedFolder {
@@ -595,6 +596,8 @@ pub enum DestinationChoice {
     /// Store this profile id under `recording.destination_profile_id` and clear
     /// the folder key.
     Profile(String),
+    /// Leave both keys: what was handed back is a folder that stands in for the choice.
+    Kept,
 }
 
 /// Decide what a submitted destination becomes, or refuse it — BEFORE anything is
@@ -613,6 +616,9 @@ pub fn destination_choice(
     profiles: &dyn Fn() -> DestinationProfileTable,
 ) -> Result<DestinationChoice, IpcError> {
     match settings.destination_kind {
+        RecordingDestinationKind::Folder if settings.destination_stands_in => {
+            Ok(DestinationChoice::Kept)
+        }
         RecordingDestinationKind::Profile => {
             let id = settings
                 .destination_profile_id
@@ -795,6 +801,7 @@ pub fn write_recording_settings(
             keeper_core::registry::set_recording_destination_dir(data_dir, "")
                 .map_err(recording_core_error_to_ipc)?;
         }
+        DestinationChoice::Kept => {}
     }
     keeper_core::registry::set_recording_fps(data_dir, settings.fps)
         .map_err(recording_core_error_to_ipc)?;
@@ -1250,6 +1257,7 @@ mod tests {
         let mut vm = settings_vm(dir, false);
         vm.destination_kind = RecordingDestinationKind::Profile;
         vm.destination_profile_id = id.map(str::to_owned);
+        vm.destination_stands_in = false;
         vm
     }
 
@@ -1259,6 +1267,7 @@ mod tests {
         vm.destination_kind = RecordingDestinationKind::Folder;
         vm.destination_profile_id = None;
         vm.destination_dir = folder.to_owned();
+        vm.destination_stands_in = false;
         vm
     }
 
@@ -1460,10 +1469,10 @@ mod tests {
                 false,
             ),
             (
-                "unverifiable (no usable git)",
+                "unverifiable (not listed yet)",
                 Some("tgd"),
-                Err("git is not available on this machine".to_owned()),
-                vec!["can't be read on this machine"],
+                Err("keeper does not see its drives yet".to_owned()),
+                vec!["doesn't see its synced folders yet"],
                 true,
             ),
         ];
@@ -1815,5 +1824,28 @@ mod tests {
                 .map(|row| &row.id),
             None
         );
+    }
+
+    /// The card read the settings before the drives were listed, and the person changes the
+    /// frame rate later. The folder it hands back is nobody's choice. One that they pick is.
+    #[test]
+    fn a_folder_that_stands_in_for_the_drive_is_never_saved_as_the_choice() {
+        let dir = settings_temp_dir();
+        keeper_core::registry::set_recording_destination_profile(&dir, "tgd").expect("chosen");
+        let mut early = read_with(&dir, Err("not yet".to_owned()));
+        assert!(early.destination_stands_in);
+        early.fps = 15;
+        let saved = write_recording_settings(&dir, &early, false, &|| tgdrive_table());
+        let saved = saved.expect("saved");
+        assert_eq!(saved.fps, 15);
+        assert_eq!(saved.destination_kind, RecordingDestinationKind::Profile);
+        assert_eq!(saved.destination_profile_id.as_deref(), Some("tgd"));
+        assert!(!saved.destination_stands_in);
+
+        early.destination_stands_in = false;
+        early.destination_dir = "/Users/x/Recordings".to_owned();
+        let saved = write_recording_settings(&dir, &early, false, &|| tgdrive_table());
+        assert_eq!(saved.expect("saved").destination_dir, "/Users/x/Recordings");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

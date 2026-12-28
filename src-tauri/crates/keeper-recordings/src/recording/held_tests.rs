@@ -42,6 +42,7 @@ fn a_look_holds_the_session_it_means_or_nothing() {
                 locks: &locks,
                 records: &no_folder_is_active,
                 outlives,
+                device: None,
             },
         )
     };
@@ -65,6 +66,7 @@ fn a_look_holds_the_session_it_means_or_nothing() {
         locks: &locks,
         records: &no_folder_is_active,
         outlives: false,
+        device: None,
     };
     let held = HeldSession::open(&folder, Some(ID), &Writer::Ask(asked)).expect("free");
     assert!(matches!(
@@ -124,4 +126,52 @@ fn a_look_holds_the_session_it_means_or_nothing() {
     other.write().expect("written");
     assert_eq!(look_in(&folder, false), Unfinished::Live);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The Mac records into the drive, and its manifest is here before any sound of it. No lock
+/// of it is here either, and nothing changes: to this machine it looks forgotten.
+#[test]
+fn a_session_that_another_machine_records_is_left_to_it() {
+    let base = tempfile::tempdir().expect("place");
+    let made_by = |device: &str, name: &str| {
+        let mut manifest = SessionManifest::create(
+            base.path().join(name),
+            CaptureTarget::audio_only(),
+            SessionDevices {
+                system_audio: true,
+                microphone: true,
+                camera: false,
+            },
+        )
+        .expect("session folder");
+        manifest.meta = Some(SessionMeta {
+            session_id: Some(format!("{device}-01JZZZZZZZZZZZZZZZZZZZZZZZ")),
+            ..SessionMeta::default()
+        });
+        manifest.write().expect("written");
+        manifest.folder().to_path_buf()
+    };
+    let (mine, theirs) = (made_by("HERE", "mine"), made_by("MAC", "theirs"));
+    let before = std::fs::read(theirs.join("manifest.json")).expect("read");
+    for outlives in [false, true] {
+        let asked = Asked {
+            locks: &Locks::within(base.path().join("locks")),
+            records: &|_| false,
+            outlives,
+            device: Some("HERE"),
+        };
+        let found = recover_orphaned_sessions(base.path(), asked);
+        assert!(!found.finished.contains(&theirs));
+        assert!(found.live.is_empty() && found.hindered.is_empty());
+        assert_eq!(
+            std::fs::read(theirs.join("manifest.json")).expect("read"),
+            before
+        );
+    }
+    let mine = SessionManifest::load(&mine).expect("manifest");
+    assert_ne!(
+        mine.status,
+        ManifestStatus::Recording,
+        "its own is finished"
+    );
 }

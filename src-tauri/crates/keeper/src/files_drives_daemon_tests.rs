@@ -592,3 +592,137 @@ async fn a_recording_whose_drives_are_never_listed_says_where_it_goes() {
     assert_eq!(start.destination.expect("settled").root, chosen);
     assert_eq!(start.warning, None);
 }
+
+/// `tgdrive`'s drive `tg`, its folder and its recordings here, as an earlier run of keeper
+/// left them; and its id.
+async fn left_by_an_earlier_run(dir: &std::path::Path) -> String {
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let hq = keeper_daemon::test_support::holding_linked(
+        dir,
+        "tgdrive",
+        keeper_daemon::test_support::seed_a_drive,
+    )
+    .await;
+    let (one, folder) = (Arc::clone(&hq), dir.join("tg"));
+    let id = blocking(move || {
+        let files = keeper_daemon::ports::open_files_with(&one, "tgdrive", false, false).unwrap();
+        files.set_folder("tg", &folder).unwrap();
+        let mut roles = keeper_files_api::roles::DriveRoles::default();
+        roles.set("recordings", "media/recordings").unwrap();
+        files.set_roles("tg", &roles).unwrap();
+        files.held_drives().unwrap()[0].reference.drive_id()
+    })
+    .await;
+    hq.shutdown().await;
+    id
+}
+
+/// The same agents server client started anew, and its server not reached yet.
+async fn started_out_of_reach(
+    dir: &std::path::Path,
+) -> (
+    Arc<keeper_hq_client::Hq>,
+    Arc<keeper_daemon::test_support::Discovers>,
+) {
+    let discovers = keeper_daemon::test_support::Discovers::open();
+    discovers.fall_silent();
+    let routes = Arc::clone(&discovers);
+    let hq = keeper_daemon::test_support::holding_tgdrive_routed(dir, |_| {}, routes as _).await;
+    (hq, discovers)
+}
+
+/// The server has not answered in this run, so no drive is open, and an empty list of them
+/// says nothing: a recording says that, and not that the drive takes none. Once it has
+/// answered, recordings go into the drive.
+async fn recordings_wait_for_the_servers_word(
+    own: &std::path::Path,
+    id: &str,
+    discovers: &keeper_daemon::test_support::Discovers,
+) {
+    use crate::ipc::{bound_for, SessionStart};
+
+    let platform: Arc<dyn keeper_core::platform::Platform> =
+        Arc::new(crate::account_ipc::sync_tests::Folder(own.to_owned()));
+    for chosen in ["", id] {
+        keeper_core::registry::set_recording_destination_profile(own, chosen).unwrap();
+        let start = bound_for(&platform, SessionStart::nothing_asked())
+            .await
+            .expect("begins");
+        assert_eq!(start.destination.expect("settled").profile_id, None);
+        let warning = start.warning.expect("said");
+        assert!(
+            warning.starts_with("keeper does not see its drives yet"),
+            "{warning}"
+        );
+    }
+    discovers.speak_again();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !blocking(|| super::are_listed() && !held().is_empty()).await {
+        assert!(std::time::Instant::now() < deadline, "the drive opened");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for chosen in [id, ""] {
+        keeper_core::registry::set_recording_destination_profile(own, chosen).unwrap();
+        let start = bound_for(&platform, SessionStart::nothing_asked())
+            .await
+            .expect("begins");
+        let destination = start.destination.expect("settled");
+        assert_eq!(destination.profile_id.as_deref(), Some(id));
+        assert_eq!(start.warning, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_whose_keeperd_has_not_reached_its_server_knows_no_drives_yet() {
+    let (dir, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let id = left_by_an_earlier_run(dir.path()).await;
+    let (hq, discovers) = started_out_of_reach(dir.path()).await;
+    let headless = keeper_daemon::test_support::keeperd_over(dir.path(), hq, &[]).await;
+    attach(&headless).await;
+    super::daemon::refresh_held()
+        .await
+        .expect("keeperd answers");
+    super::daemon::follow_held();
+    recordings_wait_for_the_servers_word(own.path(), &id, &discovers).await;
+    drop(headless.stop().await);
+}
+
+/// The same without keeperd.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keeper_that_has_not_reached_its_server_knows_no_drives_yet() {
+    let (dir, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let id = left_by_an_earlier_run(dir.path()).await;
+    let (hq, discovers) = started_out_of_reach(dir.path()).await;
+    crate::hq_ipc::serve_for_test(&hq);
+    // The start came back, as it does before the server has answered.
+    crate::hq_ipc::init_shell();
+    assert!(!crate::hq_ipc::in_daemon_mode());
+    recordings_wait_for_the_servers_word(own.path(), &id, &discovers).await;
+    hq.shutdown().await;
+}
+
+/// Nothing else would notice if one of these lines went: they stand in the window's start
+/// and in a command, which take an app.
+#[test]
+fn whoever_starts_or_opens_keeper_asks_for_the_drives() {
+    for (file, line) in [
+        (
+            include_str!("shell_mode.rs"),
+            "crate::ipc::recordings_drives_changed(&rescan);",
+        ),
+        (
+            include_str!("files_ipc.rs"),
+            "crate::ipc::recordings_drives_changed(app);",
+        ),
+        (
+            include_str!("ipc/recording.rs"),
+            "start = bound_for(&state.platform, start).await?;",
+        ),
+        (
+            include_str!("ipc/recording.rs"),
+            "&& destination_profile_table(&handles.platform).is_ok();",
+        ),
+    ] {
+        assert_eq!(file.matches(line).count(), 1, "{line}");
+    }
+}

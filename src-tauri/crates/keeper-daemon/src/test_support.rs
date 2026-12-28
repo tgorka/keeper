@@ -643,6 +643,12 @@ impl Discovers {
         self.silent.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// It answers again.
+    pub fn speak_again(&self) {
+        self.silent
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// From the next discovery on, the domain's files are kept at `origin`.
     pub fn keep_files_at(&self, origin: String) {
         *self
