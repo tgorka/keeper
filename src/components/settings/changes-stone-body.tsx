@@ -8,7 +8,7 @@
  * Loaded ONLY by the press, through `import()` from `src/lib/places/changes.tsx`.
  */
 import { TriangleAlert } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
 import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
 import {
   HandIn,
@@ -224,7 +224,8 @@ function Says({ words }: { words: Words }) {
   return keyedItems(words, (piece) => (typeof piece === "string" ? piece : piece.quote)).map(
     ({ key, item }) =>
       typeof item === "string" ? (
-        <span key={key}>{item}</span>
+        // Text beside text: in elements of their own the words would be read out as one.
+        <Fragment key={key}>{item}</Fragment>
       ) : (
         <QuotedData key={key} text={item.quote} />
       ),

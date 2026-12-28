@@ -68,7 +68,7 @@ export const KEPT_FOR_YOU =
 const q = (quote: string): Quoted => ({ quote });
 
 /** Whether `table` has `key` itself: a program may well call a property `constructor`. */
-export const owns = (table: object, key: string): boolean => Object.hasOwn(table, key);
+export const owns = (table: object, key: string): boolean => Object.keys(table).includes(key);
 
 /** The JSON a caller wrote, or its very text where it is none. */
 export function read(json: string): unknown {

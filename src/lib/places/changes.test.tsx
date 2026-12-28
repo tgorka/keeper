@@ -239,7 +239,7 @@ describe("one change, whole on the stone", () => {
     const texts = [...document.querySelectorAll('[data-slot="change-text"]')];
     expect(texts.map((one) => one.textContent)).toEqual(["Ask first", "Send everything\nat once"]);
     // Every operation, without a press.
-    expect(card.getByText("Tides")).toBeInTheDocument();
+    expect(card.getByText(/^Archive folder/)).toHaveTextContent(/Tides/);
     const record = card.getByText("The whole record").closest("details") as HTMLDetailsElement;
     expect(record.open).toBe(false);
     expect(within(record).getAllByTestId("wire-op")).toHaveLength(2);
@@ -272,7 +272,9 @@ describe("one change, whole on the stone", () => {
   ])("cannot be approved with %s, and says why", async (_what, over, why) => {
     await show(change("p1", over));
     const card = await open("p1");
-    expect(card.getByText(why)).toBeInTheDocument();
+    // Beside the buttons, and not only in the record that is folded.
+    const says = card.getAllByText(why).filter((one) => one.closest("details") === null);
+    expect(says).toHaveLength(1);
     expect(button("Approve")).toBeDisabled();
     await calmly("Reject");
     expect(sent()).toEqual([["p1", "1", "reject"]]);
