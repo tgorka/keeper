@@ -17,6 +17,7 @@ import { askGraph } from "@/lib/ask-graph";
 import type { CoreClient } from "@/lib/core";
 import type { GraphEditVm } from "@/lib/core/gen/operations";
 import { type FileEntry, pageFiles, refusalOf } from "@/lib/keeperbook/session/page-files";
+import { ownerNow } from "@/lib/keeperbook/session/principal";
 import { isUntold, OUTSIDE_TITLE, owedOf, paid } from "@/lib/stores/a2ui/nodes-owed";
 import {
   ABOUT_MAX,
@@ -45,11 +46,13 @@ type Core = Pick<CoreClient, "call">;
 
 const ID = /^[A-Za-z0-9-]{1,64}$/;
 
-function graphOf(core: Core, { server, domain }: DrivePlace) {
+function graphOf(core: Core, { server, domain }: DrivePlace, still: () => boolean = () => true) {
   const target = { server, domain };
   /** What an edit came to; `null` where the graph, or its server, said no. */
   const edit = async (edit: GraphEditVm): Promise<{ readonly node: string | null } | null> => {
+    if (!still()) return null;
     const answer = await core.call("graph.edit", { target, edit });
+    if (!still()) return null;
     if (answer.ok) return { node: answer.created_node ?? null };
     // Its sentence may name a node.
     logSaved("a2ui.node_edit", new Error("refused"));
@@ -242,8 +245,10 @@ async function followOnce(
   folder: string,
   asked: readonly string[],
 ): Promise<Followed> {
+  const owner = ownerNow();
+  if (owner.principal === null) return { page: false, nodes: false };
   const { drive } = place;
-  const graph = graphOf(core, place);
+  const graph = graphOf(core, place, owner.still);
   const page = await writePage(files, graph, place, folder).then(
     () => true,
     (error: unknown) => {
@@ -284,7 +289,7 @@ async function followOnce(
       await tie(graph, node, about);
       if (pageNode !== null) await tie(graph, pageNode, about);
       // Without the page's node its edges are owed still.
-      if (pageNode !== null || about.length === 0) paid(entry.id);
+      if (owner.still() && (pageNode !== null || about.length === 0)) paid(entry.id);
     }
     return { page, nodes };
   } catch (error: unknown) {

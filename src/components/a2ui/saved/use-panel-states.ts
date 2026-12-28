@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
+import { onPrincipal, principalNow, principalSettled } from "@/lib/keeperbook/session/principal";
 import { isUntold } from "@/lib/stores/a2ui/nodes-owed";
 import {
   everyFolder,
@@ -34,14 +35,17 @@ export function forgetFollowUpsForTest(): void {
 }
 
 /** The folders in which a node is missing that this device owes, or that is the person's own to have. */
-function foldersToFollow(drives: readonly DriveGroup[]): (readonly [DrivePlace, string])[] {
+function foldersToFollow(
+  who: string,
+  drives: readonly DriveGroup[],
+): (readonly [DrivePlace, string])[] {
   const now = performance.now();
   const found = new Map<string, readonly [DrivePlace, string]>();
   for (const { place, states } of drives) {
     for (const state of states) {
       if (!state.nodeFollows && !(place.own && isUntold(state))) continue;
       const folder = state.path.slice(0, state.path.lastIndexOf("/"));
-      const key = `${placeKey(place)} ${folder}`;
+      const key = `${who} ${placeKey(place)} ${folder}`;
       const before = lookedAfter.get(key);
       const rests = before !== undefined && now - before < AGAIN_MS;
       if (!rests && found.size < AT_ONCE) found.set(key, [place, folder]);
@@ -53,7 +57,9 @@ function foldersToFollow(drives: readonly DriveGroup[]): (readonly [DrivePlace, 
 
 /** Makes the nodes that are missing, as an earlier save or a start left them; whether there was one to make. */
 async function followUp(client: CoreClient, drives: readonly DriveGroup[]): Promise<boolean> {
-  const todo = foldersToFollow(drives);
+  const who = principalSettled() ? principalNow() : null;
+  if (who === null) return false;
+  const todo = foldersToFollow(who, drives);
   if (todo.length === 0) return false;
   const { panelFollows } = await import("@/lib/stores/a2ui/panel-nodes");
   await Promise.all(todo.map(([place, folder]) => panelFollows(client, place, folder)));
@@ -189,7 +195,7 @@ export function usePanelStates(
       if (mine === asked.current.drives) {
         tell(there);
         void followUp(coreClient(), there.drives ?? [])
-          .then((done) => (done ? reload() : undefined))
+          .then((done) => (done && mine === asked.current.drives ? reload() : undefined))
           .catch((error: unknown) => logSaved("a2ui.nodes", error));
       }
       const read = { ...here, ...there };
@@ -199,8 +205,12 @@ export function usePanelStates(
   }, [surfaceId]);
   useEffect(() => {
     void reload();
+    const stop = onPrincipal((who) => {
+      if (who !== null) void reload();
+    });
     const mine = asked.current;
     return () => {
+      stop();
       mine.device += 1;
       mine.drives += 1;
     };

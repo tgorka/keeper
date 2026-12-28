@@ -14,6 +14,44 @@ import type { GraphEditVm } from "@/lib/core/gen/operations";
 import type { CoreError } from "@/lib/ipc/gen/CoreError";
 import { MEMORY_SERVER, type MemoryDrive } from "@/lib/stores/a2ui/memory-drive";
 import { isSavedPanel } from "@/lib/stores/a2ui/saved-names";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
+
+/**
+ * Test/study helper: settles both Rust identity mirrors for `actorId`, or resets them to unsettled/pending when
+ * `actorId === null` (`"nobody"` settles as unpaired).
+ */
+export function setPrincipalForTest(actorId: string | null, server = MEMORY_SERVER): void {
+  if (actorId === null) {
+    accountStore.setState({
+      vm: NO_ACCOUNT,
+      mirrorStatus: "pending",
+      awaitingSubscription: true,
+      mirrorRetryNonce: 0,
+    });
+    hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
+    return;
+  }
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  accountStore.getState().setSubscribedVm({
+    ...NO_ACCOUNT,
+    configured: false,
+    state: "none",
+    revision: 1,
+  });
+  hqHolderStore
+    .getState()
+    .setHolder(
+      actorId === "nobody"
+        ? { kind: "nobody" }
+        : { kind: "person", server, actorId, clientId: `${actorId}-c1` },
+    );
+}
 
 export interface MemoryNode {
   readonly id: string;

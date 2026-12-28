@@ -31,7 +31,11 @@ import { writeCookie } from "@/components/ui/cookie-writer";
 import { Toaster } from "@/components/ui/sonner";
 import { resetCoreClientForTest } from "@/lib/core";
 import { createMemoryDrive, type MemoryDrive } from "@/lib/stores/a2ui/memory-drive";
-import { createMemoryGraph, type MemoryGraph } from "@/lib/stores/a2ui/memory-graph";
+import {
+  createMemoryGraph,
+  type MemoryGraph,
+  setPrincipalForTest,
+} from "@/lib/stores/a2ui/memory-graph";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
 import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
 import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
@@ -119,6 +123,7 @@ const more = async (name: string) =>
 const nodeOf = (title: string) => graph.nodes.find((node) => node.title === title);
 
 beforeEach(() => {
+  setPrincipalForTest("ann");
   resetPanelsStoreForTest();
   forgetFoldersForTest();
   forgetSavesForTest();
@@ -129,6 +134,7 @@ beforeEach(() => {
   world();
 });
 afterEach(() => {
+  setPrincipalForTest(null);
   resetA2uiAppForTest();
   resetCoreClientForTest();
 });
@@ -236,5 +242,29 @@ describe("a saved panel in the graph, through the window", () => {
     await waitFor(() => expect(node?.active).toBe(true));
     expect(graph.nodes.filter(({ title }) => title === "Dawn")).toHaveLength(1);
     expect(graph.links).toHaveLength(2);
+  });
+
+  it("waits until identity mirrors settle before following up, preserving owed edges across startup", async () => {
+    const view = await strip();
+    graph.setMood("refuse");
+    await save("Dawn");
+    expect(nodeOf("Dawn")).toBeUndefined();
+    // Restart before identity mirrors have settled (`principalNow() === null`).
+    view.unmount();
+    forgetSaidForTest();
+    forgetFollowUpsForTest();
+    forgetSavesForTest();
+    setPrincipalForTest(null);
+    graph.setMood("well");
+    await strip();
+    // Nothing ran while nobody was known: no node yet, and Ann's owed cookie is intact.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(nodeOf("Dawn")).toBeUndefined();
+    expect(document.cookie).toContain(REEDS);
+    // Mirrors settle to Ann: follow-up runs once and creates the node with Ann's owed edges.
+    act(() => setPrincipalForTest("ann"));
+    await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    expect(new Set(graph.links.map(([, to]) => to))).toEqual(new Set([REEDS]));
   });
 });

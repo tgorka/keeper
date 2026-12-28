@@ -1,6 +1,9 @@
 /**
  * The saved states whose nodes do not stand whole yet (D-125): what this device still owes the graph for the person at
  * work, by ids alone. It outlives the window, so the nodes are made after a restart too (`panel-nodes.ts`).
+ *
+ * Fails closed when nobody is signed in or identity mirrors have not settled (`principalNow() === null`): nothing is
+ * owed, read, or paid then, and another person's cookie entries are never touched.
  */
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { principalNow } from "@/lib/keeperbook/session/principal";
@@ -13,7 +16,7 @@ export const isUntold = ({ node }: { readonly node: { readonly title: string } |
   node === null || node.title === OUTSIDE_TITLE;
 
 /** A state that was saved here and whose node does not stand whole yet, with the nodes the person was shown then. */
-interface Owed {
+export interface Owed {
   readonly by: string;
   readonly entry: string;
   readonly about: readonly string[];
@@ -24,11 +27,12 @@ const COOKIE = "keeper_a2ui_nodes_owed";
 const COOKIE_MAX = 3000;
 const YEAR = 60 * 60 * 24 * 365;
 
-/** A mark of who is at work, from which nobody is read back. */
-function me(): string {
+/** A mark of who is at work, from which nobody is read back; `null` while nobody is known. */
+function me(): string | null {
+  const who = principalNow();
+  if (who === null) return null;
   let sum = 0x811c9dc5;
-  for (const char of principalNow() ?? "")
-    sum = Math.imul(sum ^ (char.codePointAt(0) ?? 0), 0x01000193) >>> 0;
+  for (const char of who) sum = Math.imul(sum ^ (char.codePointAt(0) ?? 0), 0x01000193) >>> 0;
   return sum.toString(16);
 }
 
@@ -52,19 +56,26 @@ function keepOwed(owed: readonly Owed[]): void {
 
 const IN_A_COOKIE = /^[A-Za-z0-9-]+$/;
 
-/** The node of the state `entry`, just saved, is owed, with edges to `about`. */
+/** The node of the state `entry`, just saved, is owed, with edges to `about`. No-op while nobody is known. */
 export function oweNode(entry: string, about: readonly string[]): void {
-  if (!IN_A_COOKIE.test(entry)) return;
-  const others = owedNow().filter((one) => one.entry !== entry);
+  const by = me();
+  if (by === null || !IN_A_COOKIE.test(entry)) return;
+  const others = owedNow().filter((one) => !(one.entry === entry && one.by === by));
   const shown = about.filter((id) => IN_A_COOKIE.test(id));
-  keepOwed([...others, { by: me(), entry, about: shown }]);
+  keepOwed([...others, { by, entry, about: shown }]);
 }
 
-/** What is owed of `entry` to whoever is at work now. */
+/** What is owed of `entry` to whoever is at work now; `undefined` while nobody is known. */
 export const owedOf = (entry: string): Owed | undefined => {
   const by = me();
-  return owedNow().find((one) => one.entry === entry && one.by === by);
+  return by === null ? undefined : owedNow().find((one) => one.entry === entry && one.by === by);
 };
-/** Its node stands whole. */
-export const paid = (entry: string): void =>
-  keepOwed(owedNow().filter((one) => one.entry !== entry));
+
+/** Its node stands whole for whoever is at work now; leaves other people's entries untouched. */
+export const paid = (entry: string): void => {
+  const by = me();
+  if (by === null) return;
+  const before = owedNow();
+  const after = before.filter((one) => !(one.entry === entry && one.by === by));
+  if (after.length !== before.length) keepOwed(after);
+};

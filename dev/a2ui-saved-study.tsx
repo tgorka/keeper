@@ -29,7 +29,7 @@ import {
   MEMORY_SERVER,
   type MemoryDomain,
 } from "@/lib/stores/a2ui/memory-drive";
-import { createMemoryGraph } from "@/lib/stores/a2ui/memory-graph";
+import { createMemoryGraph, setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
 import { rememberPlace } from "@/lib/stores/a2ui/saved-places";
 import { resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
@@ -61,6 +61,7 @@ if (how === "none") drive.setState("notConnected");
 if (how === "offline") drive.setState("offline");
 const domainOfGraph = how === "group" ? MARSH.name : HARBOR.name;
 const graph = createMemoryGraph(drive, domainOfGraph);
+setPrincipalForTest("wren");
 if (params.get("graph") === "refuse") graph.setMood("refuse");
 installCoreClient(graph.client);
 

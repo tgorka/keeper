@@ -1,9 +1,9 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
 import { createMemoryDrive, MEMORY_SERVER } from "@/lib/stores/a2ui/memory-drive";
-import { createMemoryGraph } from "@/lib/stores/a2ui/memory-graph";
-import { OUTSIDE_TITLE, oweNode } from "@/lib/stores/a2ui/nodes-owed";
+import { createMemoryGraph, setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
+import { OUTSIDE_TITLE, owedOf, oweNode, paid } from "@/lib/stores/a2ui/nodes-owed";
 import { nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import { forgetFoldersForTest, saveState } from "@/lib/stores/a2ui/saved-files";
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
@@ -50,9 +50,13 @@ function begin(own = true) {
 const cookie = () => /keeper_a2ui_nodes_owed=([^;]*)/.exec(document.cookie)?.[1] ?? "";
 
 beforeEach(() => {
+  setPrincipalForTest("ann");
   writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
   forgetFoldersForTest();
   forgetSaidForTest();
+});
+afterEach(() => {
+  setPrincipalForTest(null);
 });
 
 describe("what follows a saved panel (D-125)", () => {
@@ -288,5 +292,44 @@ describe("what follows a saved panel (D-125)", () => {
     expect(cookie()).toMatch(/^[0-9A-Za-z._-]+$/);
     expect(cookie()).toContain(node(111));
     expect(cookie()).not.toContain(node(100));
+  });
+
+  it("owes, pays and follows nothing while nobody is known, and leaves another person's cookie untouched", async () => {
+    const { drive, graph, follow } = begin();
+    const entry = drive.write("harbor", `${FOLDER}/2026-06-18-0600-First-sweep.panel.json`, text());
+    const target = graph.add({ id: node(1) }).id;
+    oweNode(entry, [target]);
+    const annCookie = cookie();
+    expect(owedOf(entry)?.about).toEqual([target]);
+
+    // While nobody is known (pending or unpaired): nothing is owed, read, paid or followed up.
+    for (const nobody of [null, "nobody"] as const) {
+      setPrincipalForTest(nobody);
+      oweNode(entry, [node(2)]);
+      expect(owedOf(entry)).toBeUndefined();
+      paid(entry);
+      expect(cookie()).toBe(annCookie);
+      expect(await follow([entry])).toEqual({ page: false, nodes: false });
+      expect(graph.nodeAt(`${FOLDER}/2026-06-18-0600-First-sweep.panel.json`)).toBeUndefined();
+    }
+
+    // Another person signing in neither reads nor wipes Ann's owed entry, even on the same entry.
+    setPrincipalForTest("ben");
+    expect(owedOf(entry)).toBeUndefined();
+    oweNode(entry, [node(2)]);
+    expect(owedOf(entry)?.about).toEqual([node(2)]);
+    paid(entry);
+    expect(owedOf(entry)).toBeUndefined();
+    expect(cookie()).toBe(annCookie);
+
+    // Ann back: her owed entry and edge are still intact and complete on follow-up.
+    setPrincipalForTest("ann");
+    expect(owedOf(entry)?.about).toEqual([target]);
+    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(graph.links).toContainEqual([
+      graph.nodeAt(`${FOLDER}/2026-06-18-0600-First-sweep.panel.json`)?.id,
+      target,
+    ]);
+    expect(cookie()).toBe("");
   });
 });
