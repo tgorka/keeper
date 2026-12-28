@@ -90,6 +90,8 @@ const FETCH_MOST: u64 = 1024 * 1024;
 const FETCH_LOOKS: Duration = Duration::from_secs(2);
 /// How long the earlier texts of a file are read for one preview, where the caller set no end.
 const HISTORY_LOOKS: Duration = Duration::from_secs(20);
+/// What the server answers of files one by one, so that one that is left out for being unread is missed.
+const NAME_FILES: [&str; 3] = ["files.history", "files.unreviewed", "files.releases"];
 /// How long a preview waits for the rows here to come as far as the server's.
 const CATCH_UP: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 /// The rows a preview is judged by: which files there are and where they lie, the marks the graph
@@ -1922,6 +1924,7 @@ impl Lesser {
         params: &Value,
         mut hidden: Arc<Hidden>,
         also: &HashSet<String>,
+        named: &HashSet<String>,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         // A valid `files.history` response carries exactly one `HistoryPage`
         // row (`keeper-files/src/command.rs:151`); reject empty or multi-row
@@ -2169,7 +2172,8 @@ impl Lesser {
                 return Err(cancel::too_long());
             }
             let mut warmed = looked.judged;
-            let still_unread: Vec<Unread> = to_warm
+            // First every text the page itself names, for its event is left out without it.
+            let (asked, still_unread): (Vec<Unread>, Vec<Unread>) = to_warm
                 .into_iter()
                 .filter(|(u, roles)| {
                     self.door
@@ -2178,7 +2182,8 @@ impl Lesser {
                         .is_none()
                 })
                 .map(|(u, _)| u)
-                .collect();
+                .partition(|u| named.contains(&u.content));
+            warmed |= self.read_texts(&asked)?;
             if !still_unread.is_empty() {
                 cancel::check()?;
                 warmed |= self.door.bring(
@@ -2203,6 +2208,49 @@ impl Lesser {
                 filter_files_history(row, params, &hidden, &self.door.judged, also, &histories)
             })
             .collect())
+    }
+
+    /// `hidden` once the files among `ids` that nobody has read yet are read, wherever their texts
+    /// are: what the server tells of such a file is left out for that alone, and nothing says so.
+    fn read_named(
+        &self,
+        hidden: Arc<Hidden>,
+        ids: &HashSet<String>,
+    ) -> Result<Arc<Hidden>, ReplicaError> {
+        let unread = hidden.unread.iter();
+        let mut named: Vec<Unread> = unread
+            .filter(|unread| ids.contains(&unread.entry))
+            .cloned()
+            .collect();
+        if named.is_empty() {
+            return Ok(hidden);
+        }
+        // One of another domain's label is not brought here at all.
+        let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
+        named.retain(|unread| !labelled.contains(&unread.entry));
+        if !self.read_texts(&named)? {
+            return Ok(hidden);
+        }
+        self.door
+            .current(&self.server, &self.domain, self.inner.as_ref())
+    }
+
+    /// Read those of `texts` that are not too long to be judged, for as long as the caller waits.
+    /// Whether any was read.
+    fn read_texts(&self, texts: &[Unread]) -> Result<bool, ReplicaError> {
+        let fits = |unread: &&Unread| {
+            let size = unread.size.unwrap_or(0);
+            size <= MOST.min(unread.max_bytes) && !self.door.judged.has(&unread.content)
+        };
+        let texts: Vec<Unread> = texts.iter().filter(fits).cloned().collect();
+        if texts.is_empty() {
+            return Ok(false);
+        }
+        self.door.bring_all(&self.server, &self.domain, &texts);
+        cancel::check()?;
+        Ok(texts
+            .iter()
+            .any(|unread| self.door.judged.has(&unread.content)))
     }
 
     /// Warm `unread` batches locally first (`read_here`) and then via bounded
@@ -2650,6 +2698,10 @@ impl Replica for Lesser {
         for value in rows.iter().flat_map(Map::values) {
             all_ids(value, &mut ids);
         }
+        let hidden = match NAME_FILES.contains(&operation_id) {
+            true => self.read_named(hidden, &ids)?,
+            false => hidden,
+        };
         let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
         cancel::check()?;
         if operation_id == "context.evidence_snapshot" {
@@ -2659,7 +2711,7 @@ impl Replica for Lesser {
                 .collect());
         }
         if operation_id == "files.history" {
-            return self.filter_history_rows(rows, &params, hidden, &also);
+            return self.filter_history_rows(rows, &params, hidden, &also, &ids);
         }
         let sight = Sight {
             hidden: &hidden,

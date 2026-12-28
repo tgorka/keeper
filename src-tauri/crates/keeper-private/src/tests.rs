@@ -2059,6 +2059,57 @@ fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_page
     assert_eq!(run_case(false, true, 2), vec![9, 12]);
 }
 
+/// A one-shot command has read nothing yet. The page of the history it asks for is told whole all the
+/// same but for what is private: every file it names is read first, the ones with an older text too.
+#[test]
+fn a_page_of_the_history_has_every_open_file_at_the_first_call() {
+    let world = World::new();
+    world.folder("docs", "root", "Docs");
+    let mut events = vec![];
+    let mut seq = 0_u128;
+    let mut told = vec![];
+    for n in 0..12 {
+        let (name, eid) = (format!("f{n}"), id(&format!("f{n}")));
+        let is_open = n != 5;
+        let (before, now) = match is_open {
+            true => (format!("Old {n}.\n"), format!("New {n}.\n")),
+            false => (format!("Old {n} #private\n"), format!("New {n} #private\n")),
+        };
+        world.named(&name, &format!("{name}.md"), "docs", &now, false);
+        let (old, new) = (content_id(before.as_bytes()), content_id(now.as_bytes()));
+        let there = &world.shelf.there;
+        there
+            .lock()
+            .expect("there")
+            .insert(old.clone(), before.as_bytes().to_vec());
+        let made = op_create_file(&eid, &id("docs"), &format!("{name}.md"), &old, before.len());
+        let changed = op_replace_file(&eid, 1, 2, &old, before.len(), &new, now.len());
+        for op in [made, changed] {
+            seq += 1;
+            let event = id(&format!("ev{seq}"));
+            events.push(history_ev(seq, &event, json!([op])));
+            if is_open {
+                told.push(seq.to_string());
+            }
+        }
+    }
+    let page = json!({"events": events, "scanned_through": seq.to_string()});
+    *world.tables.remote.lock().expect("remote") = vec![page.as_object().cloned().expect("page")];
+    let asked = json!({"version": 1, "after": "0", "limit": 100, "filter": {}});
+    let lesser = world.lesser();
+    let rows = lesser.replica.remote_query("files.history", asked);
+    let rows = rows.expect("the history");
+    let seqs: Vec<String> = rows[0]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| event["event"]["seq"].as_str().expect("seq").to_owned())
+        .collect();
+    assert_eq!(seqs, told);
+    // Both texts of each open file, and the one that says that the other is private; nothing twice.
+    assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 23);
+}
+
 #[test]
 fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops() {
     let tables = held();
