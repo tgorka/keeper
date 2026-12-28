@@ -92,16 +92,15 @@ describe("the walk", () => {
     }
   });
 
-  it("resolves every dispatcher call each window's page makes", () => {
-    for (const entry of [
-      "src/print-main.tsx",
-      "src/voice-main.tsx",
-      "src/capture-main.tsx",
-      "src/journey-main.tsx",
-      "src/messages-main.tsx",
-    ]) {
-      expect(windowCommands(entry).unresolved, entry).toEqual([]);
-    }
+  // One test for each window: all five in one ran out of its time on a loaded machine.
+  it.each([
+    "src/print-main.tsx",
+    "src/voice-main.tsx",
+    "src/capture-main.tsx",
+    "src/journey-main.tsx",
+    "src/messages-main.tsx",
+  ])("resolves every dispatcher call the page of %s makes", (entry) => {
+    expect(windowCommands(entry).unresolved).toEqual([]);
   });
 
   it("reaches through a subscription and a function passed as a value", () => {
