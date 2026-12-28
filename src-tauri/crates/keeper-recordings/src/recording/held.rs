@@ -293,6 +293,7 @@ impl HeldSession {
         ended_at: Option<String>,
     ) -> bool {
         self.manifest.segments.clone_from(&heard.segments);
+        self.manifest.microphone_silent_seconds = heard.microphone_silent_seconds;
         if ended_at.is_some() {
             self.manifest.ended_at = ended_at;
         }

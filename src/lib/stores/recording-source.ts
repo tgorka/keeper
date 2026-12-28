@@ -247,6 +247,11 @@ export function setScreenRecordingAccess(access: ScreenRecordingAccess): void {
   }
 }
 
+/** The mirrored source list as it is now, for a press (or `null` before the first poll). */
+export function recordingSources(): RecordingSourcesVm | null {
+  return recordingSourceStore.getState().sources;
+}
+
 /** React selector hook: the mirrored source list (or `null` before the first poll). */
 export function useRecordingSources(): RecordingSourcesVm | null {
   return useStore(recordingSourceStore, (state) => state.sources);

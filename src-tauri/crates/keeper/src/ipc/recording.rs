@@ -60,6 +60,7 @@ use keeper_recorder::session::{
     is_same_directory, manifest_summary, recording_session_live_error, scan_recovered_sessions,
     session_acknowledgement_key, session_relative_key,
 };
+use keeper_recorder::silence::SilentTime;
 use keeper_recorder::status::{
     apply_disk_guard_action, fail_recording_snapshot, fold_recording_event, resolve_capture_target,
     LiveFolderReservation, DISK_GUARD_POLL,
@@ -67,7 +68,7 @@ use keeper_recorder::status::{
 #[cfg(desktop)]
 use keeper_recorder::status::{QUIT_FINALIZE_TIMEOUT, QUIT_KILL_JOIN_TIMEOUT};
 use keeper_recorder::writers::Writers;
-use keeper_recorder::PauseControl;
+use keeper_recorder::{PauseControl, QuietAlarm};
 #[cfg(desktop)]
 use keeper_recordings::archive_recordings::recordings::relative_session_path;
 use keeper_recordings::archive_recordings::recordings::DurabilityProbe;
@@ -1177,6 +1178,8 @@ pub(crate) struct RecordingSink {
     /// silence and loss re-arm when audio returns — and the count is of
     /// sessions that lost the microphone for a cause, not of warning lines.
     pub(crate) mic_lost_reported: [bool; 3],
+    /// How long its microphone was silent, for the manifest.
+    pub(crate) silent: SilentTime,
     /// The recorded time the snapshot carries, pauses left out.
     pub(crate) clock: SessionClock,
     /// Who can still write its files, where this process knows it.
@@ -1223,6 +1226,7 @@ impl RecordingSink {
             return;
         }
         self.clock.fold(&said, &self.status);
+        self.silent.hear(&said, keeper_recorder::epoch_ms_now());
         // Only a warning the machine accepted counts: one before capture
         // started or after the session settled is not a recording's loss.
         let first = mic_loss.filter(|&cause| !self.mic_lost_reported[cause as usize]);
@@ -1339,6 +1343,8 @@ impl RecordingSink {
         // (ISO-8601 with offset, host-owned clock). EVERY terminal rebuilds the
         // segment list from disk — disk is authoritative (final segment, DW-992
         // backfill, real sizes) — before that write.
+        self.manifest.microphone_silent_seconds =
+            self.silent.seconds(keeper_recorder::epoch_ms_now());
         let Some(closed) = self.close() else {
             tracing::warn!("recording manifest: this session is not finished yet");
             crate::note_recording_ipc::finish(&self.manifest, false);
@@ -1533,6 +1539,7 @@ pub async fn recording_start(
         destination: None,
         audio_extension: "m4a",
         pause: None,
+        quiet: QuietAlarm::default(),
         writers: None,
         warning: None,
     };
@@ -1542,7 +1549,8 @@ pub async fn recording_start(
     }
     let warning = start.warning.clone();
     let recorder = Arc::clone(&state.recorder);
-    let recorder = move |lock| Arc::new(recorder.for_session(lock));
+    let quiet = start.quiet.clone();
+    let recorder = move |lock| Arc::new(recorder.for_session(lock, quiet));
     let started = start_recording_session(app, &state, telemetry.inner(), start, recorder).await?;
     if let Some(warning) = warning {
         // Started from the tray or by a hotkey there may be no window to read it in.
@@ -1644,6 +1652,8 @@ pub(crate) struct SessionStart {
     pub audio_extension: &'static str,
     /// How it is paused, when its recorder can.
     pub pause: Option<PauseControl>,
+    /// How its recorder is told that the person knows of a silent microphone.
+    pub quiet: QuietAlarm,
     /// Who can write the session's files, where its recorder runs in this process.
     pub writers: Option<Writers>,
     /// What the person has to know of this session from its first moment.
@@ -1895,6 +1905,7 @@ fn begin_recording_session<R: Recorder + Send + Sync + 'static>(
         destination,
         audio_extension,
         pause,
+        quiet,
         writers,
         warning,
     } = start;
@@ -2235,6 +2246,7 @@ fn begin_recording_session<R: Recorder + Send + Sync + 'static>(
         // A new session starts clean (Story 19.4): the sticky warning slot is
         // reset here and ONLY here — the sink below never writes `None` back.
         warning,
+        alarm: None,
         // Byte figures are read-time (filled by `recording_snapshot`) and the
         // cap is surfaced from the run (Story 18.3) — the stored snapshot the
         // driver keeps carries zeros, never inventing size or a cap here.
@@ -2335,6 +2347,7 @@ fn begin_recording_session<R: Recorder + Send + Sync + 'static>(
             archive: task_archive,
             mic_lost: Box::new(move |cause| task_telemetry.capture_mic_lost(cause)),
             mic_lost_reported: [false; 3],
+            silent: SilentTime::default(),
             clock: task_clock,
             writers: task_writers.clone(),
             lock: made.lock.clone(),
@@ -2471,6 +2484,7 @@ fn begin_recording_session<R: Recorder + Send + Sync + 'static>(
             // folder, which never asks the engine anything.
             durability,
             pause,
+            quiet,
             writers,
             clock,
         });
@@ -2555,6 +2569,18 @@ pub(crate) fn live_pause_control(state: &AppState) -> Option<Option<PauseControl
     let run = guard.as_ref()?;
     let live = status_lock(&run.status).state.is_live();
     live.then(|| run.pause.clone())
+}
+
+/// The person knows that the microphone of the live session is silent, and records without
+/// it: the snapshot says so, and its recorder says it no more until it was heard again.
+/// Shared by the [`recording_quiet_alarm`] command and the tray's item. Nothing to be known
+/// is no error: the sound may have come back as it was pressed.
+pub(crate) fn quiet_alarm(slot: &Mutex<Option<RecordingRun>>) {
+    if let Some(run) = slot_lock(slot).as_ref() {
+        if keeper_recorder::status::quiet_recording_alarm(&run.status) {
+            run.quiet.ask();
+        }
+    }
 }
 
 /// Fire the graceful stop trigger of the live recording session, if any (Story
@@ -2767,6 +2793,15 @@ pub async fn recording_acknowledge(
     state: State<'_, AppState>,
 ) -> Result<RecordingStatusVm, IpcError> {
     acknowledge_recording_slot(&state.recording_run);
+    recording_snapshot_off_runtime(&state).await
+}
+
+/// Go on without the microphone that is silent ([`quiet_alarm`]).
+#[tauri::command]
+pub async fn recording_quiet_alarm(
+    state: State<'_, AppState>,
+) -> Result<RecordingStatusVm, IpcError> {
+    quiet_alarm(&state.recording_run);
     recording_snapshot_off_runtime(&state).await
 }
 

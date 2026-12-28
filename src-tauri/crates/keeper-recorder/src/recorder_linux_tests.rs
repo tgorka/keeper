@@ -3,7 +3,7 @@
 //! without GStreamer's plugins skips these and says so.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use tokio::sync::oneshot;
 
 use super::{Format, LinuxAudioRecorder, Microphone, Sound, SoundServer};
 use crate::pause::{Loudness, PauseControl};
+use crate::silence::QuietAlarm;
 
 /// A room with tones in it. `first` breaks after so many buffers of ten milliseconds,
 /// and is then gone from the list, as an unplugged microphone is.
@@ -30,7 +31,32 @@ struct Room {
     /// The same, and its own thread hangs in it, as one does whose sound server hangs.
     first_sticks_after: Option<u32>,
     has_second: bool,
+    /// While it is set, the microphone sends nothing but zeros, as a muted one does.
+    is_muted: Option<Arc<AtomicBool>>,
+    /// The computer plays nothing: its monitor sends zeros.
+    computer_is_quiet: bool,
     opened: AtomicU32,
+}
+
+/// A tone that is all zeros while `is_muted`.
+fn muted_tone(is_muted: &Arc<AtomicBool>) -> Result<gst::Element, String> {
+    let element = tone("! identity name=mutes")?;
+    let is_muted = Arc::clone(is_muted);
+    element
+        .downcast_ref::<gst::Bin>()
+        .and_then(|bin| bin.by_name("mutes"))
+        .and_then(|mutes| mutes.static_pad("src"))
+        .ok_or("no pad")?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data {
+                if is_muted.load(Ordering::SeqCst) {
+                    let mut bytes = buffer.make_mut().map_writable().expect("bytes");
+                    bytes.fill(0);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    Ok(element)
 }
 
 fn tone(chain: &str) -> Result<gst::Element, String> {
@@ -75,7 +101,11 @@ impl SoundServer for Room {
         let mut microphones = Vec::new();
         if !first_is_gone {
             microphones.push(Microphone {
-                id: "first".to_owned(),
+                // A device by its name, and no program that takes the noise out.
+                id: match self.is_muted {
+                    Some(_) => "alsa_input.first".to_owned(),
+                    None => "first".to_owned(),
+                },
                 name: "First microphone".to_owned(),
                 is_default: true,
             });
@@ -95,6 +125,9 @@ impl SoundServer for Room {
 
     fn microphone(&self, id: &str) -> Result<gst::Element, String> {
         let opened_before = self.opened.fetch_add(1, Ordering::SeqCst) > 0;
+        if let Some(is_muted) = &self.is_muted {
+            return muted_tone(is_muted);
+        }
         if let (false, Some(buffers)) = (opened_before, self.first_sticks_after) {
             return hanging_tone(buffers, Duration::from_secs(10));
         }
@@ -107,6 +140,9 @@ impl SoundServer for Room {
 
     /// Another pitch than the microphone's, so the two can never cancel out.
     fn computer(&self) -> Result<gst::Element, String> {
+        if self.computer_is_quiet {
+            return muted_tone(&Arc::new(AtomicBool::new(true)));
+        }
         tone_at(997, "")
     }
 
@@ -161,6 +197,7 @@ struct Kept {
 struct Live {
     writers: crate::writers::Writers,
     control: PauseControl,
+    quiet: QuietAlarm,
     stop: Option<oneshot::Sender<()>>,
     kept: Arc<Mutex<Kept>>,
     driver: tokio::task::JoinHandle<()>,
@@ -196,7 +233,9 @@ impl Live {
         let loudness = control.loudness();
         let (stop, stopped) = oneshot::channel::<()>();
         let told = Arc::clone(&kept);
-        let recorder = LinuxAudioRecorder::new(Arc::new(room), format, requests, loudness);
+        let quiet = QuietAlarm::default();
+        let recorder = LinuxAudioRecorder::new(Arc::new(room), format, requests, loudness)
+            .hushed_by(quiet.clone());
         let writers = recorder.writers();
         let driver = tokio::spawn(async move {
             recorder
@@ -247,6 +286,7 @@ impl Live {
         Self {
             writers,
             control,
+            quiet,
             stop: Some(stop),
             kept,
             driver,
@@ -269,6 +309,15 @@ impl Live {
     async fn until(&self, state: SessionState) {
         self.until_so(&format!("{state:?}"), |live| live.state() == state)
             .await;
+    }
+
+    /// Until the recorder has said it so many times.
+    async fn until_said(&self, what: &str, times: usize, is_it: fn(&RecordingEvent) -> bool) {
+        self.until_so(what, |live| {
+            let kept = live.kept.lock().expect("kept");
+            kept.events.iter().filter(|event| is_it(event)).count() >= times
+        })
+        .await;
     }
 
     async fn until_so(&self, what: &str, so: impl Fn(&Self) -> bool) {
@@ -613,6 +662,113 @@ async fn a_microphone_that_stops_sending_is_opened_again() {
         Some("The microphone stopped sending sound, recording goes on from First microphone")
     );
     done.agree_on(1.0 + ran);
+}
+
+/// A microphone that is muted, and the switch that unmutes it.
+fn muted_room() -> (Room, Arc<AtomicBool>) {
+    let is_muted = Arc::new(AtomicBool::new(true));
+    let room = Room {
+        is_muted: Some(Arc::clone(&is_muted)),
+        ..Room::default()
+    };
+    (room, is_muted)
+}
+
+/// The answer of the recorder to a person who knows.
+fn is_known(event: &RecordingEvent) -> bool {
+    matches!(event, RecordingEvent::WarningChanged { quiet: true, .. })
+}
+
+fn is_alarm(event: &RecordingEvent) -> bool {
+    matches!(event, RecordingEvent::Warning { .. })
+}
+
+fn is_over(event: &RecordingEvent) -> bool {
+    matches!(event, RecordingEvent::WarningEnded { .. })
+}
+
+/// What the recorder counted at last.
+fn silent_seconds(events: &[RecordingEvent]) -> f64 {
+    let said = events.iter().rev().find_map(|event| match event {
+        RecordingEvent::SilentSoFar { seconds } => Some(*seconds),
+        _ => None,
+    });
+    said.expect("a count")
+}
+
+/// A muted microphone sends zeros without an end, and no sound server says that it is one.
+/// The person is told after three seconds, by what is lost: their voice, or every sound.
+/// A person who then speaks is told that they are heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_microphone_that_sends_only_zeros_is_said_out_loud() {
+    let Some(format) = format_here() else { return };
+    let heard = |computer, computer_is_quiet| async move {
+        let place = tempfile::tempdir().expect("place");
+        let (room, is_muted) = muted_room();
+        let room = Room {
+            computer_is_quiet,
+            ..room
+        };
+        let mut params = params(&place.path().join("s"), format);
+        params.system_audio = computer;
+        let from = Instant::now();
+        let live = Live::start(room, params, format);
+        live.until_said("an alarm", 1, is_alarm).await;
+        assert!(from.elapsed() >= crate::silence::FROM_THE_START);
+        assert_eq!(live.state(), SessionState::Recording, "it records on");
+        // The person knows, and the recorder says that it heard them.
+        live.quiet.ask();
+        live.until_said("an answer", 1, is_known).await;
+        is_muted.store(false, Ordering::SeqCst);
+        live.until_said("an end", 1, is_over).await;
+        let done = live.finish().await;
+        assert_eq!(done.state, SessionState::Finalized);
+        let silent = silent_seconds(&done.events);
+        assert!((3.0..15.0).contains(&silent), "{silent}");
+        let said = done.events.iter().filter_map(|event| match event {
+            RecordingEvent::Warning { code, .. } => Some(code.clone()),
+            RecordingEvent::WarningEnded { code, .. } => Some(format!("{code} ended")),
+            _ => None,
+        });
+        said.collect::<Vec<_>>()
+    };
+    let (alone, beside, both) =
+        tokio::join!(heard(false, false), heard(true, false), heard(true, true));
+    assert_eq!(alone, ["nothingHeard", "micSilent ended"]);
+    assert_eq!(beside, ["micSilent", "micSilent ended"]);
+    assert_eq!(both, ["nothingHeard", "micSilent ended"]);
+}
+
+/// Nothing is heard in a pause, so what the person said of the silence holds after it: it is
+/// shown again, once it is three seconds of the new run, and nobody is called.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_person_knows_of_a_silence_holds_over_a_pause() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let (room, is_muted) = muted_room();
+    let live = Live::start(room, params(&place.path().join("s"), format), format);
+    live.until_said("an alarm", 1, is_alarm).await;
+    live.quiet.ask();
+    live.until_said("an answer", 1, is_known).await;
+    live.control.pause().await.expect("paused");
+    let before = silent_seconds(&live.kept.lock().expect("kept").events);
+    assert!((3.0..15.0).contains(&before), "{before}");
+    seconds(2.0).await;
+    live.control.resume().await.expect("goes on");
+    let from = Instant::now();
+    live.until_said("the same", 2, is_known).await;
+    // Its microphone may have been open for a moment before this was answered.
+    assert!(
+        from.elapsed() >= Duration::from_millis(2_500),
+        "{:?}",
+        from.elapsed()
+    );
+    is_muted.store(false, Ordering::SeqCst);
+    live.until_said("an end", 1, is_over).await;
+    let done = live.finish().await;
+    assert_eq!(done.events.iter().filter(|one| is_alarm(one)).count(), 1);
+    let silent = silent_seconds(&done.events) - before;
+    assert!((3.0..15.0).contains(&silent), "without the pause: {silent}");
 }
 
 /// And one whose thread hangs passes nothing on, not even the end: what it gave until then

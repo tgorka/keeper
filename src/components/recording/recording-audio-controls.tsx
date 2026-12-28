@@ -37,6 +37,7 @@
  * the card is not `active` (a live session already bound its processor, and the
  * setter rejects a change).
  */
+import { TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Label } from "@/components/ui/label";
 import {
@@ -49,6 +50,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { logFailure } from "@/lib/failure";
 import { requestMicrophonePermission, type TccPermission } from "@/lib/ipc/client";
+import { LID_TITLE, lidSentence } from "@/lib/recording-lid";
 import { setSystemAudioEnabled, useSystemAudioEnabled } from "@/lib/stores/recording-audio";
 import {
   ensureCaptureSourcesHydrated,
@@ -56,6 +58,7 @@ import {
 } from "@/lib/stores/recording-capture-sources";
 import {
   isMicSelectionAvailable,
+  microphoneThatIsOff,
   setMicDeviceId,
   setMicEnabled,
   useMicDeviceId,
@@ -98,6 +101,9 @@ export const MIC_OFF_NOTE = "The microphone is off. The recording will have no v
 
 /** The device picker's always-first default option. */
 export const MIC_DEFAULT_DEVICE_LABEL = "System default input";
+
+/** The line that says that the chosen microphone hears nothing now. */
+export const MIC_OFF_TESTID = "recording-mic-off";
 
 /** The honest granted caption after the lazy permission request. */
 export const MIC_PERMISSION_GRANTED_NOTE =
@@ -161,6 +167,7 @@ export function RecordingAudioControls({
   const deviceId = useMicDeviceId();
   const sources = useRecordingSources();
   const microphones = sources?.microphones ?? [];
+  const off = micOn ? microphoneThatIsOff(deviceId, sources) : null;
   // Story 22.7: echo cancellation is a PERSISTED pre-recording setting (unlike
   // the ephemeral mic toggle beside it), so it binds to the same shared
   // `recording-settings` mirror Settings → Recording and the Advanced group
@@ -324,6 +331,14 @@ export function RecordingAudioControls({
           ))}
         </SelectContent>
       </Select>
+      {off !== null && (
+        <p data-testid={MIC_OFF_TESTID} className="flex items-start gap-1.5 text-held text-xs">
+          <TriangleAlert aria-hidden="true" className="mt-px size-3.5 shrink-0" />
+          <span>
+            {LID_TITLE}. {lidSentence(off)}
+          </span>
+        </p>
+      )}
       {/* Echo cancellation (Story 22.7): the one persisted setting on this
           card. Sits under the device picker because it is a property of the
           mic feed, and greys out for the same reasons the picker does. */}

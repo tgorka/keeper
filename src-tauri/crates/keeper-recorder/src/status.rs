@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keeper_core::platform::Platform;
-use keeper_core::vm::{RecordingStatusVm, RecordingTargetVm, RecordingUiState};
+use keeper_core::vm::{RecordingAlarmVm, RecordingStatusVm, RecordingTargetVm, RecordingUiState};
 use keeper_recordings::recording::{
     ApplicationTarget, CaptureTarget, DiskGuardAction, RecordingEvent, RecordingSession,
     SessionState,
@@ -115,10 +115,13 @@ pub fn recording_ui_state(state: SessionState) -> RecordingUiState {
 /// half of the notify-once dedup.
 ///
 /// Onset detection happens under the snapshot lock (compare-then-set): the
-/// notification fires only when `error` / `warning` transitions `None → Some`.
-/// A sticky warning that repeats (last-write-wins message update, Story 19.4)
-/// updates the text but never re-fires, unless it says that the session is paused:
-/// nothing is recorded until somebody comes. The `platform.notify` call itself runs
+/// notification fires only when `error` transitions `None → Some`, and when `warning`
+/// says something else than it said. One that is merely repeated never re-fires, unless
+/// it says that the session is paused: nothing is recorded until somebody comes.
+///
+/// An alarm ([`alarm_of`](keeper_recordings::recording::alarm_of)) is told every time: its
+/// recorder repeats it as often as a person has to hear it. What it changes of one that stands
+/// is shown and not told. The `platform.notify` call itself runs
 /// AFTER the lock is released — a slow/blocking notifier must never stall the
 /// snapshot readers (tray tick, status poll, quit finalize).
 pub fn fold_recording_event(
@@ -136,7 +139,24 @@ pub fn fold_recording_event(
     // mid-session, and NOT gated on `state == failed` (the session stays live;
     // the tray + banner render the warning beside the normal recording state).
     let warning = match &event {
-        RecordingEvent::Warning { message, .. } => Some(message.clone()),
+        RecordingEvent::Warning { code, message } => Some((
+            keeper_recordings::recording::alarm_of(code),
+            message.clone(),
+        )),
+        _ => None,
+    };
+    let changed = match &event {
+        RecordingEvent::WarningChanged {
+            code,
+            message,
+            quiet,
+        } => {
+            keeper_recordings::recording::alarm_of(code).map(|kind| (kind, message.clone(), *quiet))
+        }
+        _ => None,
+    };
+    let ended = match &event {
+        RecordingEvent::WarningEnded { message, .. } => Some(message.clone()),
         _ => None,
     };
     let started = matches!(event, RecordingEvent::CaptureStarted);
@@ -144,11 +164,12 @@ pub fn fold_recording_event(
     if machine.apply(event).is_err() {
         return false;
     }
-    // Going on ends the warning that said why the session waited: the snapshot's goes
-    // with it, unless it is another one's by now (the disk guard's).
+    // Going on ends the warning that said why the session waited, and an alarm the one that
+    // said the last alarm was over: the snapshot's goes with it, unless it is another one's
+    // by now (the disk guard's).
     let settled = warned.filter(|_| machine.warning().is_none());
     // A session that waits for the person has to say so whatever it said before; one
-    // that goes on says its first warning and keeps the rest on the snapshot.
+    // that goes on says each thing once.
     let waits = machine.state() == SessionState::Paused;
     let (fault_onset, warning_onset) = {
         let mut snapshot = status_lock(status);
@@ -165,26 +186,65 @@ pub fn fold_recording_event(
         if settled.is_some() && snapshot.warning == settled {
             snapshot.warning = None;
         }
-        let warning_onset = warning.and_then(|message| {
-            let onset = snapshot.warning.is_none() || waits;
-            snapshot.warning = Some(message.clone());
-            onset.then_some(message)
+        let alarm = |snapshot: &mut RecordingStatusVm, kind, message, quiet| {
+            let before = snapshot.alarm.take();
+            snapshot.alarm = Some(RecordingAlarmVm {
+                kind,
+                message,
+                since_epoch_ms: before.map_or_else(epoch_ms_now, |one| one.since_epoch_ms),
+                quiet,
+            });
+        };
+        let warning_onset = warning.and_then(|(kind, message)| {
+            let onset = snapshot.warning.as_ref() != Some(&message) || waits;
+            match kind {
+                // It is said again, so its recorder has not heard that the person knows.
+                Some(kind) => alarm(&mut snapshot, kind, message.clone(), false),
+                None => snapshot.warning = Some(message.clone()),
+            }
+            (onset || kind.is_some()).then_some((kind, message))
         });
+        if let Some((kind, message, quiet)) = changed {
+            alarm(&mut snapshot, kind, message, quiet);
+        }
+        if ended.is_some() {
+            snapshot.alarm = None;
+            // Good news takes the place of no warning that still holds.
+            if snapshot.warning.is_none() {
+                snapshot.warning = ended;
+            }
+        }
+        // Where nothing is recorded, nothing is lost.
+        if waits || snapshot.state.is_terminal() {
+            snapshot.alarm = None;
+        }
         (fault_onset, warning_onset)
     };
     // The triad's native-notification leg (Story 18.4), outside the lock:
-    // exactly once per fault onset, exactly once per warning onset. Bypasses
+    // exactly once per fault onset and per warning, every time for an alarm. Bypasses
     // DND / per-Network mute inside the entry itself (see keeper-core::notify).
     if let Some(reason) = fault_onset {
         keeper_recordings::recording::notify_recording_fault(platform, &reason);
     }
-    if let Some(message) = warning_onset {
-        if waits {
+    if let Some((alarm, message)) = warning_onset {
+        if let Some(kind) = alarm {
+            keeper_recordings::recording::notify_recording_alarm(platform, kind, &message);
+        } else if waits {
             keeper_recordings::recording::notify_recording_paused(platform, &message);
         } else {
             keeper_recordings::recording::notify_recording_warning(platform, &message);
         }
     }
+    true
+}
+
+/// The person knows of the alarm and goes on: the snapshot says so. Whether there was one.
+pub fn quiet_recording_alarm(status: &Mutex<RecordingStatusVm>) -> bool {
+    let mut snapshot = status_lock(status);
+    let Some(alarm) = snapshot.alarm.as_mut() else {
+        return false;
+    };
+    alarm.quiet = true;
     true
 }
 
@@ -319,7 +379,7 @@ pub(crate) mod tests {
     use crate::error::recording_core_error_to_ipc;
     use crate::session::tests::reserved_set;
     use keeper_core::error::{CoreError, RecordingError};
-    use keeper_core::vm::NotifyTarget;
+    use keeper_core::vm::{NotifyTarget, RecordingAlarmKind};
     use keeper_recordings::recording::{
         evaluate_destination, plan_disk_guard_action, DiskGuardLatch, RECORDING_MIN_FREE_BYTES,
         RECORDING_WARN_FREE_BYTES,
@@ -509,11 +569,11 @@ pub(crate) mod tests {
         assert_eq!(platform.calls().len(), 1, "no double notification");
     }
 
-    /// Warning onset (Story 19.4 leg closed by 18.4): the FIRST sticky warning
-    /// notifies once; a repeat while `warning` is already `Some` updates the
-    /// last-write-wins message but never re-fires.
+    /// Warning onset (Story 19.4 leg closed by 18.4): each thing said notifies once. A
+    /// repeat never re-fires, and what comes after it is news: that the fallback found no
+    /// microphone either was once told by a line in the window alone.
     #[test]
-    fn warning_onset_notifies_once_and_sticky_repeat_never_refires() {
+    fn a_warning_notifies_once_and_the_next_one_too() {
         let platform = CapturingPlatform::new();
         let (mut machine, status) = live_fold_harness(&platform);
         assert!(fold_recording_event(
@@ -537,8 +597,15 @@ pub(crate) mod tests {
         assert_eq!(calls.len(), 1, "one notification on warning onset");
         assert_eq!(calls[0].0, "Recording warning");
 
-        // A later warning updates the sticky message (last-write-wins) but the
-        // slot is already `Some` — no second notification.
+        let lost = |message: &str| RecordingEvent::Warning {
+            code: "micLost".to_owned(),
+            message: message.to_owned(),
+        };
+        let said = lost("microphone disconnected — using system default input");
+        assert!(fold_recording_event(&mut machine, &status, &platform, said));
+        assert_eq!(platform.calls().len(), 1, "a repeat never re-fires");
+
+        // A later warning updates the sticky message (last-write-wins), and is told.
         assert!(fold_recording_event(
             &mut machine,
             &status,
@@ -552,7 +619,145 @@ pub(crate) mod tests {
             status_lock(&status).warning.as_deref(),
             Some("microphone disconnected — no microphone input")
         );
-        assert_eq!(platform.calls().len(), 1, "sticky repeat never re-fires");
+        assert_eq!(platform.calls().len(), 2, "another warning is told");
+    }
+
+    fn silent(code: &str) -> RecordingEvent {
+        RecordingEvent::Warning {
+            code: code.to_owned(),
+            message: "“Mic” sends no sound".to_owned(),
+        }
+    }
+
+    /// A silent microphone is told each time its recorder says it, although it says the
+    /// same: the person did not hear it the first time. Until they say that they know, or
+    /// the sound is back.
+    #[test]
+    fn an_alarm_is_told_each_time_and_ends_with_the_sound() {
+        let platform = CapturingPlatform::new();
+        let (mut machine, status) = live_fold_harness(&platform);
+        let mut fold = |event| fold_recording_event(&mut machine, &status, &platform, event);
+        // Another warning before it hides nothing.
+        assert!(fold(RecordingEvent::Warning {
+            code: "micStalled".to_owned(),
+            message: "microphone stopped sending sound — using system default input".to_owned(),
+        }));
+        assert!(!quiet_recording_alarm(&status), "there is none yet");
+        for times in 1..=3 {
+            assert!(fold(silent("micSilent")));
+            let snapshot = status_lock(&status).clone();
+            let alarm = snapshot.alarm.expect("an alarm");
+            assert_eq!(alarm.kind, RecordingAlarmKind::MicSilent);
+            assert!(!alarm.quiet);
+            assert_eq!(alarm.message, "“Mic” sends no sound");
+            // Each keeps its own sentence.
+            assert!(snapshot
+                .warning
+                .is_some_and(|said| said.starts_with("microphone stopped")));
+            assert_eq!(platform.calls().len(), 1 + times);
+        }
+        assert_eq!(platform.calls()[1].0, "Your voice is not being recorded");
+
+        let since = |status: &Mutex<RecordingStatusVm>| {
+            let alarm = status_lock(status).alarm.clone();
+            alarm.map(|alarm| (alarm.since_epoch_ms, alarm.quiet))
+        };
+        let (began, _) = since(&status).expect("an alarm");
+        assert!(quiet_recording_alarm(&status));
+        assert_eq!(since(&status), Some((began, true)));
+
+        // Now the computer is silent as well. It is one loss, and worse than they knew.
+        assert!(fold(silent("nothingHeard")));
+        let alarm = status_lock(&status).alarm.clone().expect("an alarm");
+        assert_eq!(alarm.kind, RecordingAlarmKind::NothingHeard);
+        assert_eq!((alarm.since_epoch_ms, alarm.quiet), (began, false));
+        assert_eq!(platform.calls()[4].0, "No sound is being recorded");
+
+        // The computer plays again, and the person knows: that is shown, and calls nobody.
+        // Its recorder says so too where the press and a repeat crossed.
+        for quiet in [false, true] {
+            assert!(fold(RecordingEvent::WarningChanged {
+                code: "micSilent".to_owned(),
+                message: "“Mic” sends no sound, your voice is missing".to_owned(),
+                quiet,
+            }));
+            let snapshot = status_lock(&status).clone();
+            let alarm = snapshot.alarm.expect("an alarm");
+            assert_eq!(alarm.kind, RecordingAlarmKind::MicSilent);
+            assert_eq!((alarm.since_epoch_ms, alarm.quiet), (began, quiet));
+            assert!(alarm.message.ends_with("your voice is missing"));
+        }
+        assert_eq!(platform.calls().len(), 5);
+
+        assert!(fold(RecordingEvent::WarningEnded {
+            code: "micSilent".to_owned(),
+            message: "“Mic” sends sound again".to_owned(),
+        }));
+        let snapshot = status_lock(&status).clone();
+        assert_eq!(snapshot.alarm, None);
+        assert!(snapshot
+            .warning
+            .is_some_and(|said| said.starts_with("microphone stopped")));
+        assert_eq!(platform.calls().len(), 5, "good news interrupts nobody");
+    }
+
+    /// That the sound is back is said where nothing else is, until it is lost again. The
+    /// guard over the disk writes into the snapshot alone, and says its warning once.
+    #[test]
+    fn good_news_takes_the_place_of_no_warning_that_holds() {
+        let platform = CapturingPlatform::new();
+        let (mut machine, status) = live_fold_harness(&platform);
+        let mut fold = |event| fold_recording_event(&mut machine, &status, &platform, event);
+        let back = || RecordingEvent::WarningEnded {
+            code: "micSilent".to_owned(),
+            message: "“Mic” sends sound again".to_owned(),
+        };
+        let warning = || status_lock(&status).warning.clone();
+        for _ in 0..2 {
+            assert!(fold(silent("micSilent")));
+            assert_eq!(warning(), None);
+            assert!(fold(back()));
+            assert_eq!(warning().as_deref(), Some("“Mic” sends sound again"));
+        }
+        status_lock(&status).warning = Some("Low disk space".to_owned());
+        for event in [silent("micSilent"), back(), silent("micSilent"), back()] {
+            assert!(fold(event));
+            assert_eq!(warning().as_deref(), Some("Low disk space"));
+        }
+        let computer = "The computer's sound cannot be recorded";
+        assert!(fold(RecordingEvent::Warning {
+            code: "computerLost".to_owned(),
+            message: computer.to_owned(),
+        }));
+        for event in [silent("micSilent"), back(), silent("micSilent")] {
+            assert!(fold(event));
+            assert_eq!(warning().as_deref(), Some(computer));
+        }
+    }
+
+    /// No alarm outlives what it is about.
+    #[test]
+    fn a_recording_that_waits_or_is_over_has_no_alarm() {
+        for ending in [
+            RecordingEvent::Paused,
+            RecordingEvent::Failed {
+                message: "gone".to_owned(),
+            },
+        ] {
+            let platform = CapturingPlatform::new();
+            let (mut machine, status) = live_fold_harness(&platform);
+            for event in [silent("micSilent"), ending] {
+                assert!(fold_recording_event(
+                    &mut machine,
+                    &status,
+                    &platform,
+                    event
+                ));
+            }
+            let snapshot = status_lock(&status).clone();
+            assert_eq!(snapshot.alarm, None);
+            assert_eq!(snapshot.warning, None, "nor does its sentence stay behind");
+        }
     }
 
     /// A warning then a fault fire one notification EACH (independent onsets) —
