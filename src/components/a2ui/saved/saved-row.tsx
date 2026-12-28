@@ -85,11 +85,14 @@ export function SavedListRow({
   };
   const done = (end: RowEnd) => {
     if (end === HELD) return;
-    if (end === null) return show(null);
     if (!stands.current) {
-      const text = end === "ask" ? row.from === "drive" && askedFirst(row) : end.late;
-      return say(text === false ? null : { text });
+      // Another row may have opened by now: that one is left as it is.
+      if (end === "ask") {
+        if (row.from === "drive") say({ text: askedFirst(row) });
+      } else if (end !== null) say({ text: end.late });
+      return;
     }
+    if (end === null) return show(null);
     // Others read the drive by now, or nobody can say that they do not.
     if (end === "ask") show("ask");
     else setFailed(end.why);

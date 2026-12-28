@@ -639,6 +639,17 @@ describe("a list that is slow to be read again", () => {
     expect(row("First sweep")).toBeVisible();
   });
 
+  it("nor does the end of an act close what is open under another row by now", async () => {
+    await begin();
+    const letGo = hold("files.delete");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await more("After the mist");
+    await letGo();
+    expect(await said(words("“First sweep” is deleted from Harbor."))).toBeVisible();
+    expect(button("Rename…", item("After the mist"))).toBeVisible();
+  });
+
   it("nor does a question take the focus from a person who types elsewhere by now", async () => {
     await begin();
     drive.setDomains([{ ...HARBOR, readers: ["Wren", "Teal"] }]);
