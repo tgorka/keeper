@@ -210,7 +210,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
             <hr key={entry.id} className="journey-context-sep" />
           ) : entry.kind === "part" ? (
             <entry.Part key={entry.id} leave={leave} />
-          ) : entry.kind === "later" ? null : (
+          ) : entry.kind === "later" || entry.kind === "awaited" ? null : (
             <button
               key={entry.id}
               type="button"

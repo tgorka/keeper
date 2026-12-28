@@ -13,6 +13,7 @@ import {
   type ReactNode,
   Suspense,
   useEffect,
+  useMemo,
 } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
@@ -23,7 +24,6 @@ import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { MenuMeanwhile } from "@/components/layout/menu-meanwhile";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { closeThisWindow } from "@/lib/close-report";
-import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import {
   companionShell,
   desktopConversation,
@@ -156,12 +156,15 @@ const LateLine = lazy(async (): Promise<{ default: ComponentType }> => {
 });
 const loadPlacesList = async () =>
   (await import("@/components/graph-journey/places/places-list")).PlacesList;
-/** The list is drawn by then, and has taken what was typed for it: else it was not wanted any more, or did not come. */
+/** The list is drawn by then, and has taken what was typed for it: else it was not wanted any more. */
 const DRAWN_MS = 300;
 /** By a press: what is typed until the list is there chooses a row of it, and is no key of the map's. */
 const placesList = () => {
   const over = awaitField();
-  return loadPlacesList().finally(() => void setTimeout(over, DRAWN_MS));
+  const list = loadPlacesList();
+  // One that does not come leaves nothing for the field that had the cursor before.
+  list.then(() => void setTimeout(over, DRAWN_MS), over);
+  return list;
 };
 
 /** Not every webview tells when it is idle: then this long after the map has drawn. */
@@ -188,6 +191,15 @@ function Line() {
       <LateLine />
     </Suspense>
   ) : null;
+}
+
+/** Loads what a menu waits for before it is asked for: once the map has drawn, and the window has nothing to do. The press asks again for what did not come. */
+function AheadOfPress({ load }: { load(): Promise<unknown> }) {
+  const drawn = useStore(drawnStore, (s) => s.drawn);
+  useEffect(() => {
+    if (drawn) return whenIdle(() => void load().catch(logFailure("journey.aheadOfPress")));
+  }, [drawn, load]);
+  return null;
 }
 
 /** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
@@ -309,7 +321,6 @@ export const desktopJourneyShell: JourneyShell = {
   placesList,
   coverRiver,
   Line,
-  Accounts: AccountsInOptions,
   sideMenu: {
     shown: () => sideMenuStore.getState().shown,
     toggle: toggleSideMenu,
@@ -386,7 +397,6 @@ export const phoneJourneyShell: JourneyShell = {
   ),
   placesList: undefined,
   Line: undefined,
-  Accounts: undefined,
   sideMenu: undefined,
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
@@ -431,7 +441,6 @@ export const detachedJourneyShell: JourneyShell = {
   nodeOfEntry: undefined,
   placesList: undefined,
   Line: undefined,
-  Accounts: undefined,
   sideMenu: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
@@ -456,7 +465,13 @@ export const detachedJourneyShell: JourneyShell = {
  * one shows the same flags for what is on the map, and none of a feature's: their feeds read what the
  * window gate keeps to the app window (JP/AD-3).
  */
-export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
+export function DesktopJourneyView({
+  accounts,
+  ...props
+}: Omit<JourneyViewProps, "shell"> & {
+  /** The person's accounts for Options, from the window whose dialogs ask about them: no other loads them. */
+  accounts?: JourneyShell["accounts"];
+}) {
   useEffect(() => {
     let live = true;
     void uiOpenFilesInWindowGet()
@@ -469,13 +484,14 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
     };
   }, []);
   const phone = onPhone();
+  const appShell = useMemo(() => ({ ...desktopJourneyShell, accounts }), [accounts]);
   const shell = props.detached
     ? detachedJourneyShell
     : phone
       ? platformStore.getState().tablet
         ? tabletJourneyShell
         : phoneJourneyShell
-      : desktopJourneyShell;
+      : appShell;
   const Feeds = phone ? phonePlaceFeeds() : placeFeeds();
   const defaultRecovery = phone ? baseJourneyRecovery : desktopJourneyRecovery;
   return (
@@ -486,6 +502,7 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
         recovery={props.detached ? undefined : (props.recovery ?? defaultRecovery)}
         meanwhile={props.detached ? undefined : <MenuMeanwhile />}
       />
+      {shell.accounts && <AheadOfPress load={shell.accounts} />}
       {!props.detached && (
         <FeedsBoundary>
           <Suspense fallback={null}>

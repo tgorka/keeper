@@ -145,12 +145,19 @@
   color: var(--needs-warn);
 }
 
-/* Beside a recording with its clock and `Stop` the mask stands by itself there, called by its name. */
+/* Where the words of both have no room the mask stands without its own, called by its name: beside a recording with its clock and `Stop`
+ * sooner than beside the rest. */
 @container (max-width: 1400px) {
   .journey-topline
-    > .needs-line:is([data-what="recording"], [data-what="stands"])
+    > .needs-line:is([data-what="recording"], [data-what="silent"], [data-what="stands"])
     .needs-beside
     .needs-words {
+    display: none;
+  }
+}
+
+@container (max-width: 1299px) {
+  .journey-topline > .needs-line .needs-beside .needs-words {
     display: none;
   }
 }

@@ -2,8 +2,9 @@
 //! replica, nothing of a note that is left out is in the answer.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use keeper_ports::{Replica as _, Source};
 use keeper_testkit::tables::Tables;
@@ -42,6 +43,17 @@ fn id(name: &str) -> String {
     format!("01J{}{name}", "0".repeat(23 - name.len()))
 }
 
+/// The rows of a device that holds the domain.
+fn held() -> Arc<Tables> {
+    let tables = Tables::new();
+    tables
+        .granted
+        .lock()
+        .expect("granted")
+        .push(DOMAIN.to_owned());
+    Arc::new(tables)
+}
+
 struct World {
     tables: Arc<Tables>,
     shelf: Arc<Shelf>,
@@ -51,7 +63,7 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let (tables, shelf) = (Arc::new(Tables::new()), Arc::new(Shelf::default()));
+        let (tables, shelf) = (held(), Arc::new(Shelf::default()));
         let world = Self {
             door: Door::new(None, shelf.clone()),
             source: Source {
@@ -113,7 +125,11 @@ impl World {
     }
 
     fn node_of(&self, name: &str, kind: &str) {
-        self.node(name, kind, json!({}));
+        self.node_with(name, kind, json!({}));
+    }
+
+    fn node_with(&self, name: &str, kind: &str, more: Value) {
+        self.node(name, kind, more);
         self.tables.put(
             "kg_file_refs",
             json!({"entry_id": id(name), "graph": DOMAIN, "node_id": id(&format!("n{name}")),
@@ -150,6 +166,11 @@ impl World {
 
     /// The five notes every table is looked through with.
     fn five() -> Self {
+        Self::five_with(&json!({}))
+    }
+
+    /// The same, each with a node of these `properties`.
+    fn five_with(properties: &Value) -> Self {
         let world = Self::new();
         world.folder("folder", "root", "folder");
         for (name, text, here) in [
@@ -160,7 +181,7 @@ impl World {
             ("open", OPEN, true),
         ] {
             world.file(name, "folder", text, here);
-            world.node_of(name, "Resource");
+            world.node_with(name, "Resource", json!({"properties": properties}));
             world.tag(name, "work");
             world.tag(name, &format!("only{name}"));
         }
@@ -377,6 +398,24 @@ fn a_mark_on_a_folder_or_a_collection_covers_what_lies_in_it() {
         &json!({"drive": "notes", "path": "a.md", "to": "folder/a.md"}),
         true
     ));
+}
+
+/// That a text is the person's own writing (`keeper:written`) is one thing, and that nobody else is
+/// to read it another: a note that loses the first, or never had it, is as closed as before.
+#[test]
+fn a_private_note_is_closed_whether_or_not_it_is_marked_as_the_persons_own_writing() {
+    for properties in [
+        json!({}),
+        json!({"keeper:written": false}),
+        json!({"keeper:written": true}),
+    ] {
+        let world = World::five_with(&properties);
+        for table in ["files_entries", "kg_nodes", "kg_edges", "kg_file_refs"] {
+            quiet(&format!("{table}, {properties}"), &world.all(table));
+        }
+        assert!(world.sees("open"), "{properties}");
+        assert!(world.ids("kg_nodes").contains(&id("nopen")));
+    }
 }
 
 #[test]
@@ -1366,6 +1405,10 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
         self.tables.sync_now();
     }
 
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, keeper_ports::ReplicaError> {
+        self.tables.caught_up(gives_up)
+    }
+
     fn state(&self) -> keeper_ports::ReplicaState {
         self.tables.state()
     }
@@ -1523,6 +1566,26 @@ fn op_move_file(
     })
 }
 
+/// Decision-15 contract-faithful file `delete` op helper for history tests.
+fn op_delete_file(eid: &str, before_rev: u128, cid: &str) -> Value {
+    json!({
+        "id": "01OP0000000000000000000000/0",
+        "domain": DOMAIN,
+        "event_id": "01OP0000000000000000000000",
+        "ordinal": 0,
+        "page_key": "mine/2025-11",
+        "entity_type": "entry",
+        "entity_id": eid,
+        "operation": "delete",
+        "before_revision": before_rev.to_string(),
+        "after_revision": (before_rev + 1).to_string(),
+        "before_value": {"lifecycle": "live"},
+        "after_value": {"lifecycle": "deleted"},
+        "before_content_id": cid,
+        "after_content_id": cid,
+    })
+}
+
 /// Decision-15 contract-faithful file `replace` op helper for history tests.
 #[allow(clippy::too_many_arguments)]
 fn op_replace_file(
@@ -1562,7 +1625,7 @@ fn op_replace_file(
 
 #[test]
 fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh() {
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     let shelf = Arc::new(Shelf::default());
     let door = Door::new(None, shelf.clone());
 
@@ -1865,7 +1928,7 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
 #[test]
 fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_pages() {
     let run_case = |restore_mid_refresh: bool, malformed_initial: bool, extra_moves: u128| {
-        let tables = Arc::new(Tables::new());
+        let tables = held();
         let shelf = Arc::new(Shelf::default());
         let door = Door::new(None, shelf.clone());
 
@@ -2024,9 +2087,584 @@ fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_page
     assert_eq!(run_case(false, true, 2), vec![9, 12]);
 }
 
+/// The files `f0` to `f<many - 1>`, each made and changed once, none of their texts here, and the page of
+/// the server's history that has all of it. The files in `private` have the mark in both texts.
+fn many_changed(world: &World, many: usize, private: &[usize]) -> Row {
+    world.folder("docs", "root", "Docs");
+    let mut events = vec![];
+    for n in 0..many {
+        let (name, eid) = (format!("f{n}"), id(&format!("f{n}")));
+        let mark = if private.contains(&n) {
+            " #private"
+        } else {
+            ""
+        };
+        let (before, now) = (format!("Old {n}{mark}\n"), format!("New {n}{mark}\n"));
+        world.named(&name, &format!("{name}.md"), "docs", &now, false);
+        let (old, new) = (content_id(before.as_bytes()), content_id(now.as_bytes()));
+        let mut there = world.shelf.there.lock().expect("there");
+        there.insert(old.clone(), before.clone().into_bytes());
+        drop(there);
+        let made = op_create_file(&eid, &id("docs"), &format!("{name}.md"), &old, before.len());
+        let changed = op_replace_file(&eid, 1, 2, &old, before.len(), &new, now.len());
+        for op in [made, changed] {
+            let seq = events.len() as u128 + 1;
+            events.push(history_ev(seq, &id(&format!("ev{seq}")), json!([op])));
+        }
+    }
+    let through = events.len().to_string();
+    let page = json!({"events": events, "scanned_through": through});
+    page.as_object().cloned().expect("page")
+}
+
+/// The numbers of the events `door` tells of `page`, asked for by `operation`.
+fn told_of(door: &Door, world: &World, operation: &str, page: &Row) -> Vec<usize> {
+    *world.tables.remote.lock().expect("remote") = vec![page.clone()];
+    let asked = json!({"version": 1, "after": "0", "limit": 100, "filter": {}});
+    let lesser = door.source(SERVER, &world.source);
+    let rows = lesser.replica.remote_query(operation, asked);
+    let rows = rows.expect("an answer");
+    let events = rows[0]["events"].as_array().expect("events").iter();
+    events
+        .map(|event| {
+            let seq = event["event"]["seq"].as_str().expect("seq");
+            seq.parse().expect("a number")
+        })
+        .collect()
+}
+
+/// A one-shot command has read nothing yet. The page of the history it asks for is told whole all the
+/// same but for what is private: every file it names is read first, the ones with an older text too. So
+/// is what nobody has reviewed.
+#[test]
+fn a_page_of_events_has_every_open_file_at_the_first_call() {
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        let page = many_changed(&world, 12, &[5]);
+        let open: Vec<usize> = (1..=24).filter(|seq| ![11, 12].contains(seq)).collect();
+        assert_eq!(
+            told_of(&world.door, &world, operation, &page),
+            open,
+            "{operation}"
+        );
+        // Nothing is fetched twice, and of the private file not more than says that it is.
+        let fetched = world.shelf.fetched.load(Ordering::SeqCst);
+        assert!((23..=24).contains(&fetched), "{operation}: {fetched}");
+        assert_eq!(
+            told_of(&world.door, &world, operation, &page),
+            open,
+            "{operation}"
+        );
+        assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), fetched);
+    }
+}
+
+/// Texts the server has no longer keep their own files out of the page, and no other, however many of
+/// them come first.
+#[test]
+fn a_text_that_is_gone_keeps_no_other_file_out_of_the_page() {
+    // Each is asked for once in an answer, whatever the page needs it for. The older texts of a file
+    // whose own is gone are of use to what nobody has reviewed alone.
+    for (operation, at_first, again) in [("files.history", 20, 4), ("files.unreviewed", 24, 8)] {
+        let world = World::new();
+        let page = many_changed(&world, 12, &[]);
+        for n in 0..4 {
+            for text in [format!("Old {n}\n"), format!("New {n}\n")] {
+                let mut there = world.shelf.there.lock().expect("there");
+                there.remove(&content_id(text.as_bytes()));
+            }
+        }
+        let left: Vec<usize> = (9..=24).collect();
+        for asked in [at_first, at_first + again] {
+            let told = told_of(&world.door, &world, operation, &page);
+            assert_eq!(told, left, "{operation}");
+            let fetched = world.shelf.fetched.load(Ordering::SeqCst);
+            assert_eq!(fetched, asked, "{operation}");
+        }
+    }
+}
+
+/// A shelf whose every fetch is told to somebody before.
+struct Watched<F>(Arc<Shelf>, F);
+
+impl<F: Fn(&str) + Send + Sync> Texts for Watched<F> {
+    fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+        self.0.here(at, content, most)
+    }
+    fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {
+        (self.1)(content);
+        self.0.fetch(at, content, size, most)
+    }
+}
+
+/// Texts are asked for in half the time their caller waits, so that an answer comes. The next one goes on
+/// with those nobody has asked for yet.
+#[test]
+fn a_caller_that_waits_less_has_a_shorter_answer_and_the_next_goes_on() {
+    let world = World::new();
+    let page = many_changed(&world, 12, &[]);
+    world.shelf.there.lock().expect("there").clear();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let slow = move |content: &str| {
+        seen.lock().expect("asked").push(content.to_owned());
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), slow)));
+    let ask = || {
+        let until = Instant::now() + Duration::from_secs(3);
+        let off = Arc::new(AtomicBool::new(false));
+        crate::with_deadline(until, off, || {
+            told_of(&door, &world, "files.history", &page)
+        });
+        std::mem::take(&mut *asked.lock().expect("asked"))
+    };
+    let first = ask();
+    assert!((1..12).contains(&first.len()), "{}", first.len());
+    let next = ask();
+    assert!(!first.contains(&next[0]), "a text that is gone comes last");
+}
+
+/// A server that lets one text wait in vain is not asked for the others, by this answer or the next.
+#[test]
+fn a_server_that_does_not_answer_is_not_waited_for_text_by_text() {
+    let world = World::new();
+    let page = many_changed(&world, 3, &[]);
+    world.shelf.there.lock().expect("there").clear();
+    // What is here is told all the same, but for the text that does not come.
+    let mut here = world.shelf.here.lock().expect("here");
+    here.insert(content_id(b"New 0\n"), b"New 0\n".to_vec());
+    drop(here);
+    let stuck = |_: &str| std::thread::sleep(Duration::from_millis(2100));
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), stuck)));
+    for _ in 0..2 {
+        assert_eq!(told_of(&door, &world, "files.history", &page), [2]);
+        assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 1);
+    }
+    // Nor by what reads the whole drive.
+    let left = door.read_all(SERVER, &world.source, Duration::from_secs(1));
+    assert_eq!(left.expect("the rows"), 2);
+    assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 1);
+}
+
+/// One that says soon that it has a text no longer is there: that it says so often keeps no file out.
+#[test]
+fn many_texts_that_are_gone_are_not_a_server_that_is_away() {
+    let world = World::new();
+    let page = many_changed(&world, 21, &[]);
+    for n in 0..21 {
+        let (old, new) = (format!("Old {n}\n"), format!("New {n}\n"));
+        let mut here = world.shelf.here.lock().expect("here");
+        here.insert(content_id(new.as_bytes()), new.into_bytes());
+        drop(here);
+        if n < 20 {
+            let mut there = world.shelf.there.lock().expect("there");
+            there.remove(&content_id(old.as_bytes()));
+        }
+    }
+    let no = |_: &str| std::thread::sleep(Duration::from_millis(110));
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), no)));
+    let told = told_of(&door, &world, "files.unreviewed", &page);
+    assert!(told.ends_with(&[41, 42]), "{told:?}");
+}
+
+/// A file whose rows say another domain's words are in it is not brought here, by none of its texts. What
+/// is here of it is read.
+#[test]
+fn no_text_of_a_labelled_file_is_asked_for() {
+    for (here, told, fetched) in [
+        (vec![], vec![1, 2, 5, 6], 4),
+        (vec!["New 1\n"], vec![1, 2, 4, 5, 6], 4),
+        (vec!["New 1\n", "Old 1\n"], vec![1, 2, 3, 4, 5, 6], 4),
+    ] {
+        let world = World::new();
+        let page = many_changed(&world, 3, &[]);
+        for text in &here {
+            let mut held = world.shelf.here.lock().expect("here");
+            held.insert(content_id(text.as_bytes()), text.as_bytes().to_vec());
+        }
+        world.tables.put(
+            "files_entry_sources",
+            json!({"id": id("f1"), "domain": DOMAIN, "revision": "1", "sources": "[\"other\"]"}),
+        );
+        let answer = told_of(&world.door, &world, "files.history", &page);
+        assert_eq!(answer, told, "{here:?}");
+        assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), fetched);
+    }
+}
+
+/// While one text is waited for, a round may bring the mark of another file: that one is told no more,
+/// although nothing was read that says so, and the text did not come. So it is whether the page waits for
+/// the text a file has or for one it had.
+#[test]
+fn a_mark_that_comes_while_a_text_is_waited_for_counts() {
+    for operation in ["files.history", "files.unreviewed"] {
+        for is_older in [false, true] {
+            let world = World::new();
+            let page = many_changed(&world, 2, &[]);
+            world.shelf.there.lock().expect("there").clear();
+            let mut held = vec!["Old 0\n", "New 0\n"];
+            held.extend(is_older.then_some("New 1\n"));
+            for text in held {
+                let mut here = world.shelf.here.lock().expect("here");
+                here.insert(content_id(text.as_bytes()), text.as_bytes().to_vec());
+            }
+            let is_armed = Arc::new(AtomicBool::new(false));
+            let (tables, armed) = (world.tables.clone(), is_armed.clone());
+            let mark = move |_: &str| {
+                if armed.swap(false, Ordering::SeqCst) {
+                    for (table, row) in shut("f0") {
+                        tables.put(&table, row);
+                    }
+                }
+            };
+            let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), mark)));
+            // Both texts of the first file are judged here, so that nothing is after this.
+            let told = told_of(&door, &world, operation, &page);
+            assert!(told.starts_with(&[1, 2]), "{operation}: {told:?}");
+            is_armed.store(true, Ordering::SeqCst);
+            let told = told_of(&door, &world, operation, &page);
+            assert!(!is_armed.load(Ordering::SeqCst), "nothing was waited for");
+            assert!(told.iter().all(|seq| *seq > 2), "{operation}: {told:?}");
+        }
+    }
+}
+
+/// A file that is left out when the page is looked at stays out of this answer, although its mark goes away
+/// while a text is waited for: what it was called before was not looked at, and its text not read.
+#[test]
+fn a_mark_that_goes_while_a_text_is_waited_for_opens_no_earlier_name() {
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        let mut page = many_changed(&world, 1, &[]);
+        world.named("d", "d.bin", "docs", "Dear diary #private\n", false);
+        world.shelf.there.lock().expect("there").clear();
+        let mut here = world.shelf.here.lock().expect("here");
+        here.insert(content_id(b"New 0\n"), b"New 0\n".to_vec());
+        drop(here);
+        for (table, row) in shut("d") {
+            world.tables.put(&table, row);
+        }
+        let (eid, docs) = (id("d"), id("docs"));
+        let text = b"Dear diary #private\n";
+        let cid = content_id(text);
+        let made = op_create_file(&eid, &docs, "diary.md", &cid, text.len());
+        let moved = op_move_file(&eid, &docs, 1, 2, "diary.md", "d.bin", &cid);
+        let events = page["events"].as_array_mut().expect("events");
+        events.push(history_ev(3, &id("ev3"), json!([made])));
+        events.push(history_ev(4, &id("ev4"), json!([moved])));
+        page["scanned_through"] = json!("4");
+        let tables = world.tables.clone();
+        let unmark = move |_: &str| tables.run("DELETE FROM kg_node_tags");
+        let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), unmark)));
+        for asked in ["while its mark goes", "and after"] {
+            *world.tables.remote.lock().expect("remote") = vec![page.clone()];
+            let params = json!({"version": 1, "after": "0", "limit": 100, "filter": {}});
+            let lesser = door.source(SERVER, &world.source);
+            let rows = lesser.replica.remote_query(operation, params);
+            let told = json!(rows.expect("an answer")).to_string();
+            assert!(world.shelf.fetched.load(Ordering::SeqCst) > 0);
+            assert!(!told.contains("diary"), "{operation}, {asked}: {told}");
+        }
+    }
+}
+
+/// Files whose texts are gone are asked about first and again at every call. They leave time for the older
+/// text of an open file on the same page, also where its caller does not wait long.
+#[test]
+fn files_nobody_can_read_leave_time_for_the_older_text_of_an_open_one() {
+    let world = World::new();
+    let mut page = many_changed(&world, 6, &[]);
+    world.named("h", "h.md", "docs", "H new\n", true);
+    let (old, new) = (content_id(b"H old\n"), content_id(b"H new\n"));
+    let mut there = world.shelf.there.lock().expect("there");
+    there.clear();
+    there.insert(old.clone(), b"H old\n".to_vec());
+    drop(there);
+    let made = op_create_file(&id("h"), &id("docs"), "h.md", &old, 6);
+    let changed = op_replace_file(&id("h"), 1, 2, &old, 6, &new, 6);
+    let events = page["events"].as_array_mut().expect("events");
+    events.push(history_ev(13, &id("ev13"), json!([made])));
+    events.push(history_ev(14, &id("ev14"), json!([changed])));
+    page["scanned_through"] = json!("14");
+    let slow = |_: &str| std::thread::sleep(Duration::from_millis(400));
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), slow)));
+    let until = Instant::now() + Duration::from_secs(3);
+    let ask = || told_of(&door, &world, "files.history", &page);
+    let told = crate::with_deadline(until, Arc::new(AtomicBool::new(false)), ask);
+    assert_eq!(told, [13, 14]);
+}
+
+/// The page of these changes, each an event of its own.
+fn page_of(ops: Vec<Value>) -> Row {
+    let numbered = ops.into_iter().zip(1_u128..);
+    let events: Vec<Value> = numbered
+        .map(|(op, seq)| history_ev(seq, &id(&format!("ev{seq}")), json!([op])))
+        .collect();
+    let through = events.len().to_string();
+    let page = json!({"events": events, "scanned_through": through});
+    page.as_object().cloned().expect("page")
+}
+
+/// A private file's row may go while a text is waited for. Then nothing here says any more that it is
+/// private, and the answer that was begun with it leaves it out all the same.
+#[test]
+fn a_private_file_whose_row_goes_meanwhile_stays_out() {
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        let mut page = many_changed(&world, 1, &[]);
+        world.shelf.there.lock().expect("there").clear();
+        world.named("s", "papers.pdf", "docs", "%PDF", false);
+        for (table, row) in shut("s") {
+            world.tables.put(&table, row);
+        }
+        let made = op_create_file(
+            &id("s"),
+            &id("docs"),
+            "divorce.pdf",
+            &content_id(b"%PDF"),
+            4,
+        );
+        let events = page["events"].as_array_mut().expect("events");
+        events.push(history_ev(3, &id("ev3"), json!([made])));
+        page["scanned_through"] = json!("3");
+        let (tables, eid) = (world.tables.clone(), id("s"));
+        let go = move |_: &str| {
+            tables.run(&format!("DELETE FROM files_entries WHERE id = '{eid}'"));
+        };
+        let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), go)));
+        let told = told_of(&door, &world, operation, &page);
+        assert!(world.shelf.fetched.load(Ordering::SeqCst) > 0);
+        assert!(!told.contains(&3), "{operation}: {told:?}");
+    }
+}
+
+/// So it is with a file nobody had read when the answer was begun: no change and no proposal names it, though
+/// an earlier text was open. If its text is found to be open as well, nothing here says any more what it is.
+#[test]
+fn an_unread_file_whose_row_goes_meanwhile_stays_out() {
+    let before = "Plans\n";
+    let of = |text: &str| content_id(text.as_bytes());
+    let texts = ["Dear diary #private\n", "Dear diary\n"];
+    let cases = crate::door::NAME_FILES.map(|operation| texts.map(|now| (operation, now)));
+    for (operation, now) in cases.into_iter().flatten() {
+        let world = World::new();
+        world.folder("docs", "root", "Docs");
+        world.named("s", "papers.md", "docs", now, false);
+        let mut here = world.shelf.here.lock().expect("here");
+        here.insert(of(before), before.as_bytes().to_vec());
+        drop(here);
+        let made = op_create_file(&id("s"), &id("docs"), "divorce.md", &of(before), 6);
+        let changed = op_replace_file(&id("s"), 1, 2, &of(before), 6, &of(now), now.len());
+        let moved = json!({"op": "move", "id": id("s"), "parent_id": id("docs"),
+            "name": "divorce.md", "expected_revision": "2"});
+        let page = if operation.starts_with("files.proposal") {
+            let page = json!({"proposals": [{"id": id("r"), "proposal_id": id("p"),
+                "change": {"operations": [moved]}}], "next": null});
+            page.as_object().cloned().expect("page")
+        } else {
+            page_of(vec![made, changed])
+        };
+        let (tables, eid) = (world.tables.clone(), id("s"));
+        let go = move |_: &str| {
+            tables.run(&format!("DELETE FROM files_entries WHERE id = '{eid}'"));
+        };
+        let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), go)));
+        *world.tables.remote.lock().expect("remote") = vec![page];
+        let asked = json!({"version": 1, "after": "0", "limit": 100, "filter": {}});
+        let lesser = door.source(SERVER, &world.source);
+        let rows = lesser.replica.remote_query(operation, asked);
+        let told = json!(rows.expect("an answer")).to_string();
+        assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 1, "{operation}");
+        let is_told = told.contains("divorce") || told.contains(&id("s"));
+        assert!(!is_told, "{operation}: {told}");
+    }
+}
+
+/// A change of a file is told only where its text is open by every name it is known by: today's, and those
+/// the change says. One whose row has not come here is not told by what the change calls it.
+#[test]
+fn a_change_is_judged_by_todays_name_and_by_its_own() {
+    let old = "Dear diary #private\n";
+    let (cid, docs) = (content_id(old.as_bytes()), id("docs"));
+    let made = |name: &str| op_create_file(&id("d"), &docs, name, &cid, old.len());
+    let told = |world: &World, ops| told_of(&world.door, world, "files.unreviewed", &page_of(ops));
+    for is_there in [false, true] {
+        let world = World::new();
+        world.folder("docs", "root", "Docs");
+        world.named("d", "d.md", "docs", "Now open\n", true);
+        if is_there {
+            let mut there = world.shelf.there.lock().expect("there");
+            there.insert(cid.clone(), old.as_bytes().to_vec());
+        }
+        assert!(told(&world, vec![made("affair")]).is_empty(), "{is_there}");
+    }
+    let world = World::new();
+    let moved = op_move_file(&id("d"), &docs, 1, 2, "divorce.pdf", "papers.pdf", &cid);
+    assert!(told(&world, vec![made("divorce.pdf"), moved]).is_empty());
+}
+
+/// What is open is told: a recording and its new name, a note's new name also where that holds no tag, a
+/// folder's, and a change of a private text into an open one, without the text it had.
+#[test]
+fn what_is_open_is_told_with_its_names() {
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        world.folder("docs", "root", "Docs");
+        world.named("m", "mic.wav", "docs", "RIFF", false);
+        world.named("y", "plan.yaml", "docs", "a: 1\n", false);
+        world.named("r", "r.md", "docs", "After\n", true);
+        let before = "Before #private\n";
+        let mut here = world.shelf.here.lock().expect("here");
+        here.insert(content_id(before.as_bytes()), before.as_bytes().to_vec());
+        drop(here);
+        let of = |text: &str| content_id(text.as_bytes());
+        let (wav, plan, docs) = (of("RIFF"), of("a: 1\n"), id("docs"));
+        let mut folder = op_move_file(&docs, &id("root"), 1, 2, "Old docs", "Docs", "x");
+        folder["before_content_id"] = Value::Null;
+        folder["after_content_id"] = Value::Null;
+        let page = page_of(vec![
+            op_create_file(&id("m"), &docs, "take.wav", &wav, 4),
+            op_move_file(&id("m"), &docs, 1, 2, "take.wav", "mic.wav", &wav),
+            op_move_file(&id("y"), &docs, 1, 2, "plan.txt", "plan.yaml", &plan),
+            op_create_file(&id("r"), &docs, "r.md", &of(before), before.len()),
+            op_replace_file(&id("r"), 1, 2, &of(before), before.len(), &of("After\n"), 6),
+            folder,
+        ]);
+        let mut open = vec![1, 2, 3, 5, 6];
+        if operation == "files.history" {
+            // How these two began is on no page here, so nobody can say what they were called.
+            open.retain(|seq| ![3, 6].contains(seq));
+        }
+        let told = told_of(&world.door, &world, operation, &page);
+        assert_eq!(told, open, "{operation}");
+    }
+}
+
+/// Two files with one text: that the server does not lend it for the first says nothing of the second.
+#[test]
+fn a_text_is_asked_for_by_each_file_that_has_it() {
+    struct ByEntry(Arc<Shelf>, String);
+    impl Texts for ByEntry {
+        fn here(&self, _: At<'_>, _: &str, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+        fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {
+            (at.entry != self.1).then(|| self.0.fetch(at, content, size, most))?
+        }
+    }
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        world.folder("docs", "root", "Docs");
+        let made = ["a", "b"].map(|name| {
+            world.named(name, &format!("{name}.md"), "docs", "Same\n", false);
+            let cid = content_id(b"Same\n");
+            op_create_file(&id(name), &id("docs"), &format!("{name}.md"), &cid, 5)
+        });
+        let door = Door::new(None, Arc::new(ByEntry(world.shelf.clone(), id("a"))));
+        let told = told_of(&door, &world, operation, &page_of(made.to_vec()));
+        assert_eq!(told, [1, 2], "{operation}");
+    }
+}
+
+/// The texts a page does not name itself are read in what is left of the half as well: the answer comes
+/// before its caller has gone.
+#[test]
+fn a_short_wait_is_enough_for_older_texts_that_are_not_on_the_page() {
+    let world = World::new();
+    world.folder("docs", "root", "Docs");
+    let text = |n: usize| format!("Version {n}\n");
+    let of = |n: usize| content_id(text(n).as_bytes());
+    world.named("h", "h.md", "docs", &text(13), true);
+    let made = op_create_file(&id("h"), &id("docs"), "h.md", &of(1), text(1).len());
+    let mut ops = vec![made];
+    for n in 1..13 {
+        let mut there = world.shelf.there.lock().expect("there");
+        there.insert(of(n), text(n).into_bytes());
+        let (rev, sizes) = (n as u128, [text(n).len(), text(n + 1).len()]);
+        let to = of(n + 1);
+        ops.push(op_replace_file(
+            &id("h"),
+            rev,
+            rev + 1,
+            &of(n),
+            sizes[0],
+            &to,
+            sizes[1],
+        ));
+    }
+    for n in 0..6 {
+        let (name, now) = (format!("w{n}"), format!("Unread {n}\n"));
+        world.named(&name, &format!("{name}.md"), "docs", &now, false);
+        let cid = content_id(now.as_bytes());
+        ops.push(op_create_file(
+            &id(&name),
+            &id("docs"),
+            &format!("{name}.md"),
+            &cid,
+            now.len(),
+        ));
+    }
+    let replica = Arc::new(ScriptedHistoryReplica {
+        tables: world.tables.clone(),
+        events: Mutex::new(page_of(ops)["events"].as_array().cloned().expect("events")),
+        head_seq: Mutex::new(19),
+        empty_refresh: Mutex::new(false),
+        trace: Mutex::new(Vec::new()),
+        restore_on_second_page: Mutex::new(None),
+        malformed_limit_49: Mutex::new(false),
+    });
+    let slow = |_: &str| std::thread::sleep(Duration::from_millis(600));
+    let door = Door::new(None, Arc::new(Watched(world.shelf.clone(), slow)));
+    let source = Source {
+        replica,
+        ..world.source.clone()
+    };
+    let ends = Instant::now() + Duration::from_secs(4);
+    door.ends_at(ends);
+    let asked = json!({"version": 1, "after": "12", "limit": 50, "filter": {}});
+    let lesser = door.source(SERVER, &source);
+    let rows = lesser.replica.remote_query("files.history", asked);
+    let rows = rows.expect("an answer");
+    assert!(Instant::now() < ends, "nobody waits for it any more");
+    assert!(!rows[0]["events"].as_array().expect("events").is_empty());
+}
+
+/// What waits to be decided names files as the history does. A text it would write is judged by nobody, as
+/// it cannot be had here, so such a proposal is left out.
+#[test]
+fn a_proposal_is_told_with_the_file_nobody_has_read_yet() {
+    let world = World::new();
+    many_changed(&world, 3, &[1]);
+    let proposal = |n: usize, change: Value| {
+        json!({"id": id(&format!("r{n}")), "proposal_id": id(&format!("p{n}")), "domain": DOMAIN,
+            "revision": "1", "status": "open", "digest": "d", "change": {"operations": [change]},
+            "reviewers": ["person:ana"], "proposer_actor": "agent:a", "source_labels": [],
+            "created_at_ms": 1})
+    };
+    let moved = |n: usize| {
+        proposal(
+            n,
+            json!({"op": "move", "id": id(&format!("f{n}")), "parent_id": id("docs"),
+                "name": "Else.md", "expected_revision": "2"}),
+        )
+    };
+    let written = proposal(
+        2,
+        json!({"op": "replace", "id": id("f2"), "content_id": content_id(b"Next\n"), "size": 5,
+            "expected_revision": "2"}),
+    );
+    let page = json!({"proposals": [moved(0), moved(1), written], "next": null});
+    *world.tables.remote.lock().expect("remote") = vec![page.as_object().cloned().expect("a page")];
+    let lesser = world.lesser();
+    let told = lesser.replica.remote_query("files.proposals", json!({}));
+    let told = told.expect("the proposals");
+    assert_eq!(told[0]["proposals"], json!([moved(0)]));
+}
+
 #[test]
 fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops() {
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     let shelf = Arc::new(Shelf::default());
     let door = Door::new(None, shelf.clone());
 
@@ -2941,7 +3579,7 @@ fn warm_here_judges_local_files_in_batches_without_fetching_and_honors_stop() {
 
     let home = tempfile::tempdir().expect("home");
     let db = home.path().join("private.db");
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     let shelf = Arc::new(Shelf::default());
     let door = Door::new(Some(&db), shelf.clone());
     let source = Source {
@@ -3087,7 +3725,7 @@ fn foreground_hidden_does_not_double_scan_or_thrash_after_hitting_looks_budget()
         }
     }
 
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     tables.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3173,7 +3811,7 @@ fn concurrent_warming_during_foreground_read_here_does_not_leave_open_file_hidde
 
     let text = "Open note published concurrently.\n".to_owned();
     let cid = content_id(text.as_bytes());
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     tables.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3219,7 +3857,7 @@ fn warm_here_yields_cooperatively_over_uncached_files_and_reports_persist_failur
     use std::sync::atomic::AtomicBool;
 
     let home = tempfile::tempdir().expect("home");
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     tables.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3276,7 +3914,7 @@ fn warm_here_yields_cooperatively_over_uncached_files_and_reports_persist_failur
     std::fs::create_dir(&blocked_dir).expect("dir");
     let local_text = "Readable open note\n";
     let local_cid = content_id(local_text.as_bytes());
-    let tables2 = Arc::new(Tables::new());
+    let tables2 = held();
     tables2.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3602,7 +4240,7 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
         }
     }
 
-    let tables = Arc::new(Tables::new());
+    let tables = held();
     tables.put(
         "files_entries",
         json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
@@ -3675,4 +4313,1812 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
         .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
         .expect("deadline guard must be popped on panic");
     assert_eq!(rows.len(), 10);
+}
+
+#[test]
+fn names_a_change_warms_unread_open_files_and_refuses_private_ones() {
+    let world = World::new();
+    world.folder("folder", "root", "folder");
+    world.file("open", "folder", OPEN, false);
+    world.node_of("open", "Resource");
+    world.file("secret", "folder", "secret #private\n", false);
+    world.node_of("secret", "Resource");
+
+    let ev_open = id("evopen");
+    let ev_priv = id("evpriv");
+    world.tables.put(
+        "kg_events",
+        json!({"id": ev_open, "graph": DOMAIN, "graph_seq": "1", "op_count": 1}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": format!("{ev_open}/0"), "event_id": ev_open, "ordinal": 0, "graph": DOMAIN,
+            "entity_type": "node", "entity_id": id("nopen"), "operation": "create",
+            "after_value": json!({"id": id("nopen"), "title": "open"}).to_string()}),
+    );
+    world.tables.put(
+        "kg_events",
+        json!({"id": ev_priv, "graph": DOMAIN, "graph_seq": "2", "op_count": 1}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": format!("{ev_priv}/0"), "event_id": ev_priv, "ordinal": 0, "graph": DOMAIN,
+            "entity_type": "node", "entity_id": id("nsecret"), "operation": "create",
+            "after_value": json!({"id": id("nsecret"), "title": "secret"}).to_string()}),
+    );
+
+    assert!(
+        !world
+            .door
+            .names_a_change(SERVER, &world.source, &json!({"event_id": ev_open}))
+            .expect("names_a_change open"),
+        "unread open file referenced by event must be fetched, judged open, and admitted"
+    );
+    assert!(
+        world
+            .door
+            .names_a_change(SERVER, &world.source, &json!({"event_id": ev_priv}))
+            .expect("names_a_change private"),
+        "private file referenced by event must still fail closed"
+    );
+}
+
+#[test]
+fn read_all_skips_labelled_and_oversized_unread_files() {
+    let world = World::new();
+    world.folder("folder", "root", "folder");
+    world.file("labelled", "folder", "labelled open text\n", false);
+    world.tables.put(
+        "files_entry_sources",
+        json!({"id": id("labelled"), "sources": "[\"gmail\"]"}),
+    );
+    let sizeless_cid = content_id(b"sizeless open text\n");
+    world.tables.put(
+        "files_entries",
+        json!({"id": id("sizeless"), "parent_id": id("folder"), "name": "sizeless.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": sizeless_cid, "size": Value::Null}),
+    );
+    let big_cid = content_id(b"oversized-placeholder");
+    world.tables.put(
+        "files_entries",
+        json!({"id": id("big"), "parent_id": id("folder"), "name": "big.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": big_cid, "size": (crate::judged::MOST + 1)}),
+    );
+    world.file("small", "folder", OPEN, false);
+
+    let left = world
+        .door
+        .read_all(SERVER, &world.source, std::time::Duration::from_secs(2))
+        .expect("read_all");
+    assert_eq!(left, 2, "labelled and sizeless stay unread");
+    assert!(world.sees("small"), "small open file behind them is judged");
+    assert!(!world.sees("labelled"), "labelled file is never fetched");
+    assert!(!world.sees("sizeless"), "sizeless file stays hidden");
+    assert!(!world.sees("big"), "oversized file stays hidden");
+    assert_eq!(
+        world.shelf.fetched.load(Ordering::SeqCst),
+        1,
+        "only the small eligible file was fetched"
+    );
+}
+
+#[test]
+fn names_a_change_refuses_mixed_open_and_private_events() {
+    let world = World::five();
+    let ev_mixed = id("evmixed");
+    world.tables.put(
+        "kg_events",
+        json!({"id": ev_mixed, "graph": DOMAIN, "graph_seq": "10", "op_count": 2}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": format!("{ev_mixed}/0"), "event_id": ev_mixed, "ordinal": 0, "graph": DOMAIN,
+            "entity_type": "node", "entity_id": id("nopen"), "operation": "create",
+            "after_value": json!({"id": id("nopen"), "title": "open"}).to_string()}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": format!("{ev_mixed}/1"), "event_id": ev_mixed, "ordinal": 1, "graph": DOMAIN,
+            "entity_type": "node", "entity_id": id("nprops"), "operation": "create",
+            "after_value": json!({"id": id("nprops"), "title": "props"}).to_string()}),
+    );
+    assert!(
+        world
+            .door
+            .names_a_change(SERVER, &world.source, &json!({"event_id": ev_mixed}))
+            .expect("names_a_change mixed"),
+        "mixed event touching both an open and a private node must be refused"
+    );
+}
+
+#[test]
+fn read_all_fails_closed_on_double_encoded_sources_and_dedupes_shared_content() {
+    let world = World::new();
+    world.folder("folder", "root", "folder");
+    world.file("double", "folder", "double encoded text\n", false);
+    world.tables.put(
+        "files_entry_sources",
+        json!({"id": id("double"), "sources": "\"[]\""}),
+    );
+    world.file("dup1", "folder", OPEN, false);
+    world.file("dup2", "folder", OPEN, false);
+
+    let left = world
+        .door
+        .read_all(SERVER, &world.source, std::time::Duration::from_secs(2))
+        .expect("read_all");
+    assert_eq!(left, 1, "double-encoded sources entry stays unread");
+    assert!(world.sees("dup1") && world.sees("dup2"));
+    assert!(!world.sees("double"));
+    assert_eq!(
+        world.shelf.fetched.load(Ordering::SeqCst),
+        1,
+        "shared content_id is fetched at most once in a batch"
+    );
+}
+
+#[test]
+fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
+    let world = World::five();
+    let assert_private = |op: &str, params: Value, rows: Vec<serde_json::Map<String, Value>>| {
+        *world.tables.remote.lock().expect("remote") = rows;
+        let err = world
+            .lesser()
+            .replica
+            .remote_query(op, params)
+            .expect_err("private or malformed preview_reversal must reject");
+        assert!(
+            matches!(
+                err,
+                keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+            ),
+            "{op}: expected private rejection, got {err:?}"
+        );
+    };
+
+    // Purely private graph.preview_reversal
+    let graph_priv = json!({
+        "target_event_id": id("evpriv"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evpriv"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nprops"), "operation": "delete"}]
+        }
+    })
+    .as_object()
+    .expect("preview")
+    .clone();
+    assert_private("graph.preview_reversal", json!({}), vec![graph_priv]);
+
+    // Mixed (open + private) graph.preview_reversal with real wire `Expected` (`id`)
+    let graph_mixed = json!({
+        "target_event_id": id("evmix"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [
+            {"entity_type": "node", "id": id("nopen"), "revision": "1", "lifecycle_revision": "1"},
+            {"entity_type": "node", "id": id("nprops"), "revision": "1", "lifecycle_revision": "1"}
+        ],
+        "plan": {
+            "target_event_id": id("evmix"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "2",
+            "retained": [],
+            "ops": [
+                {"entity_type": "node", "entity_id": id("nopen"), "operation": "delete"},
+                {"entity_type": "node", "entity_id": id("nprops"), "operation": "delete"}
+            ]
+        }
+    })
+    .as_object()
+    .expect("mixed")
+    .clone();
+    assert_private("graph.preview_reversal", json!({}), vec![graph_mixed]);
+
+    // Unheard node ULIDs via wire `id` in `expected`, `detail.entity` (file_ref conflict), and `$ref`
+    let graph_unheard_expected = json!({
+        "target_event_id": id("evunh1"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [
+            {"entity_type": "node", "id": id("nheard"), "revision": "1", "lifecycle_revision": "1"}
+        ],
+        "plan": {
+            "target_event_id": id("evunh1"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "2",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    })
+    .as_object()
+    .expect("unheard expected")
+    .clone();
+    assert_private(
+        "graph.preview_reversal",
+        json!({}),
+        vec![graph_unheard_expected],
+    );
+
+    let graph_unheard_conflict_entity = json!({
+        "target_event_id": id("evunh2"),
+        "outcome": "conflict",
+        "reason": null,
+        "detail": {
+            "entity": {"entity_type": "node", "id": id("nheard")},
+            "precondition": "file_ref",
+            "current_revision": "1"
+        },
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evunh2"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "2",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    })
+    .as_object()
+    .expect("unheard conflict")
+    .clone();
+    assert_private(
+        "graph.preview_reversal",
+        json!({}),
+        vec![graph_unheard_conflict_entity],
+    );
+
+    let graph_unheard_ref = json!({
+        "target_event_id": id("evunh3"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evunh3"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "2",
+            "retained": [],
+            "ops": [{
+                "entity_type": "node",
+                "entity_id": id("nopen"),
+                "operation": "update",
+                "before_value": {
+                    "properties": {
+                        "ref": {"$ref": {"entity_type": "node", "id": id("nheard")}}
+                    }
+                }
+            }]
+        }
+    })
+    .as_object()
+    .expect("unheard ref")
+    .clone();
+    assert_private("graph.preview_reversal", json!({}), vec![graph_unheard_ref]);
+
+    // Malformed missing/null/non-array `plan` / `plan.ops` fail closed on both previews
+    for bad_graph in [
+        json!({"target_event_id": id("evbad1"), "outcome": "ready", "expected": []}),
+        json!({"target_event_id": id("evbad2"), "outcome": "ready", "expected": [], "plan": null}),
+        json!({"target_event_id": id("evbad3"), "outcome": "ready", "expected": [], "plan": {"ops": "bad"}}),
+    ] {
+        assert_private(
+            "graph.preview_reversal",
+            json!({}),
+            vec![bad_graph.as_object().expect("obj").clone()],
+        );
+    }
+    for bad_files in [
+        json!({"target_event_id": id("evfbad1"), "status": "ready"}),
+        json!({"target_event_id": id("evfbad2"), "status": "ready", "plan": null}),
+        json!({"target_event_id": id("evfbad3"), "status": "ready", "plan": []}),
+        json!({"target_event_id": id("evfbad4"), "status": "ready", "plan": "bad"}),
+    ] {
+        assert_private(
+            "files.preview_reversal",
+            json!({}),
+            vec![bad_files.as_object().expect("obj").clone()],
+        );
+    }
+
+    // Real keeper_files_api::reversal::Preview shape: purely private, mixed, and unheard WireOp
+    let files_priv = json!({
+        "target_event_id": id("evfpriv"),
+        "status": "ready",
+        "plan": [{"op": "delete", "id": id("props"), "expected_revision": "1"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("files priv")
+    .clone();
+    assert_private("files.preview_reversal", json!({}), vec![files_priv]);
+
+    let files_mixed = json!({
+        "target_event_id": id("evfmix"),
+        "status": "ready",
+        "plan": [
+            {"op": "delete", "id": id("open"), "expected_revision": "1"},
+            {"op": "delete", "id": id("props"), "expected_revision": "1"}
+        ],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("files mixed")
+    .clone();
+    assert_private("files.preview_reversal", json!({}), vec![files_mixed]);
+
+    let files_unheard = json!({
+        "target_event_id": id("evfunh"),
+        "status": "ready",
+        "plan": [{"op": "delete", "id": id("nheard"), "expected_revision": "1"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("files unheard")
+    .clone();
+    assert_private("files.preview_reversal", json!({}), vec![files_unheard]);
+
+    // Purely open graph.preview_reversal passes through untouched
+    let graph_open = json!({
+        "target_event_id": id("evgopen"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [
+            {"entity_type": "node", "id": id("nopen"), "revision": "1", "lifecycle_revision": "1"}
+        ],
+        "plan": {
+            "target_event_id": id("evgopen"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    })
+    .as_object()
+    .expect("graph open")
+    .clone();
+    *world.tables.remote.lock().expect("remote") = vec![graph_open.clone()];
+    let open_graph = world
+        .lesser()
+        .replica
+        .remote_query(
+            "graph.preview_reversal",
+            json!({"version": 1, "context_id": null, "event_id": id("evgopen")}),
+        )
+        .expect("open graph.preview_reversal passes");
+    assert_eq!(open_graph.len(), 1);
+
+    // Absent event in files.preview_reversal passes through (not falsely rejected as private)
+    let absent_ev = id("evabsent");
+    let files_absent = json!({
+        "target_event_id": absent_ev,
+        "status": "conflict",
+        "plan": [],
+        "code": "conflict",
+        "detail": {"entity_id": absent_ev, "precondition": "absent"}
+    })
+    .as_object()
+    .expect("absent")
+    .clone();
+    *world.tables.remote.lock().expect("remote") = vec![files_absent.clone()];
+    let got_absent = world
+        .lesser()
+        .replica
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": absent_ev}),
+        )
+        .expect("absent-event files.preview_reversal must pass through");
+    assert_eq!(got_absent.len(), 1);
+
+    // Entry-absent conflict (3-key detail / unheard entry_id) is still rejected as private
+    let files_unheard_absent = json!({
+        "target_event_id": absent_ev,
+        "status": "conflict",
+        "plan": [],
+        "code": "conflict",
+        "detail": {"entity_id": id("nheard"), "precondition": "absent", "current_revision": "1"}
+    })
+    .as_object()
+    .expect("unheard absent")
+    .clone();
+    assert_private(
+        "files.preview_reversal",
+        json!({"version": 1, "event_id": absent_ev}),
+        vec![files_unheard_absent],
+    );
+
+    // Multi-row and zero-row preview responses both fail closed
+    assert_private(
+        "graph.preview_reversal",
+        json!({}),
+        vec![graph_open.clone(), graph_open],
+    );
+    assert_private("graph.preview_reversal", json!({}), Vec::new());
+    assert_private("files.preview_reversal", json!({}), Vec::new());
+}
+
+#[test]
+fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
+    let tables = held();
+    let shelf = Arc::new(Shelf::default());
+    let door = Door::new(None, shelf.clone());
+
+    let root = id("root");
+    let renamed_id = id("renpriv");
+    let open_id = id("openrev");
+
+    let priv_bytes = b"Secret #private\n";
+    let bin_bytes = b"\x89PNG\r\n\x1a\nopen";
+    let open_v1 = b"Open revision 1\n";
+    let open_v2 = b"Open revision 2\n";
+    let priv_cid = content_id(priv_bytes);
+    let bin_cid = content_id(bin_bytes);
+    let open_v1_cid = content_id(open_v1);
+    let open_v2_cid = content_id(open_v2);
+
+    for (cid, bytes) in [
+        (&priv_cid, priv_bytes.as_slice()),
+        (&bin_cid, bin_bytes.as_slice()),
+        (&open_v1_cid, open_v1.as_slice()),
+        (&open_v2_cid, open_v2.as_slice()),
+    ] {
+        shelf
+            .there
+            .lock()
+            .expect("there")
+            .insert(cid.clone(), bytes.to_vec());
+    }
+
+    tables.put(
+        "files_entries",
+        json!({"id": root, "parent_id": root, "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    // Entry 1: was `note.md` with `#private`, renamed to `note.bin`, then replaced with open bytes.
+    tables.put(
+        "files_entries",
+        json!({"id": renamed_id, "parent_id": root, "name": "note.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": bin_cid, "size": bin_bytes.len()}),
+    );
+    // Entry 2: `open.md` created at v1 and replaced with v2; neither revision judged yet.
+    tables.put(
+        "files_entries",
+        json!({"id": open_id, "parent_id": root, "name": "open.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": open_v2_cid, "size": open_v2.len()}),
+    );
+
+    let ev_priv_replace = id("evren3");
+    let ev_open_replace = id("evopn2");
+    let replica = Arc::new(ScriptedHistoryReplica {
+        tables: tables.clone(),
+        events: Mutex::new(vec![
+            history_ev(
+                1,
+                &id("evren1"),
+                json!([op_create_file(
+                    &renamed_id,
+                    &root,
+                    "note.md",
+                    &priv_cid,
+                    priv_bytes.len(),
+                )]),
+            ),
+            history_ev(
+                2,
+                &id("evren2"),
+                json!([op_move_file(
+                    &renamed_id,
+                    &root,
+                    1,
+                    2,
+                    "note.md",
+                    "note.bin",
+                    &priv_cid,
+                )]),
+            ),
+            history_ev(
+                3,
+                &ev_priv_replace,
+                json!([op_replace_file(
+                    &renamed_id,
+                    2,
+                    3,
+                    &priv_cid,
+                    priv_bytes.len(),
+                    &bin_cid,
+                    bin_bytes.len(),
+                )]),
+            ),
+            history_ev(
+                4,
+                &id("evopn1"),
+                json!([op_create_file(
+                    &open_id,
+                    &root,
+                    "open.md",
+                    &open_v1_cid,
+                    open_v1.len(),
+                )]),
+            ),
+            history_ev(
+                5,
+                &ev_open_replace,
+                json!([op_replace_file(
+                    &open_id,
+                    1,
+                    2,
+                    &open_v1_cid,
+                    open_v1.len(),
+                    &open_v2_cid,
+                    open_v2.len(),
+                )]),
+            ),
+        ]),
+        head_seq: Mutex::new(5),
+        empty_refresh: Mutex::new(false),
+        trace: Mutex::new(Vec::new()),
+        restore_on_second_page: Mutex::new(None),
+        malformed_limit_49: Mutex::new(false),
+    });
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica,
+        actor: "ana".to_owned(),
+        client: "cli".to_owned(),
+    };
+    let lesser = door.source(SERVER, &source);
+
+    // Case 1 (historical rename bypass): restoring `priv_cid` onto `note.bin` MUST reject as private.
+    *tables.remote.lock().expect("remote") = vec![json!({
+        "target_event_id": ev_priv_replace,
+        "status": "ready",
+        "plan": [{
+            "op": "replace",
+            "id": renamed_id,
+            "expected_revision": "3",
+            "content_id": priv_cid,
+            "size": priv_bytes.len(),
+        }],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("preview")
+    .clone()];
+    let err = lesser
+        .replica
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": ev_priv_replace}),
+        )
+        .expect_err("restoring formerly-markdown private content onto .bin must reject");
+    assert!(
+        matches!(
+            err,
+            keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+        ),
+        "expected private rejection, got {err:?}"
+    );
+
+    // Case 2 (cold open historical revision): restoring unjudged open v1 onto unjudged open v2
+    // warms both revisions and passes.
+    *tables.remote.lock().expect("remote") = vec![json!({
+        "target_event_id": ev_open_replace,
+        "status": "ready",
+        "plan": [{
+            "op": "replace",
+            "id": open_id,
+            "expected_revision": "2",
+            "content_id": open_v1_cid,
+            "size": open_v1.len(),
+        }],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("preview")
+    .clone()];
+    let rows = lesser
+        .replica
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": ev_open_replace}),
+        )
+        .expect("cold open historical Replace must warm and pass");
+    assert_eq!(rows.len(), 1);
+
+    // Case 3: a history that is empty, or ends before the plan's revision, proves nothing.
+    let trunc_id = id("trncprv");
+    let trunc_ev = id("evtrn2");
+    tables.put(
+        "files_entries",
+        json!({"id": trunc_id, "parent_id": root, "name": "x.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": priv_cid, "size": priv_bytes.len()}),
+    );
+    // 3a. Empty history page for `trunc_id` -> Restore MUST reject as private.
+    *tables.remote.lock().expect("remote") = vec![json!({
+        "target_event_id": trunc_ev,
+        "status": "ready",
+        "plan": [{"op": "restore", "id": trunc_id, "expected_revision": "2"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("preview")
+    .clone()];
+    let err = lesser
+        .replica
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": trunc_ev}),
+        )
+        .expect_err("empty files.history must fail closed on files.preview_reversal");
+    assert!(matches!(
+        err,
+        keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+    ));
+
+    // 3b. Lagging/truncated history (only rev 1 `x.bin`, missing rev 2..4 where it was `.md`)
+    // with `expected_revision: "4"` -> MUST reject as private.
+    let fresh_door = Door::new(None, shelf.clone());
+    let trunc_replica = Arc::new(ScriptedHistoryReplica {
+        tables: tables.clone(),
+        events: Mutex::new(vec![history_ev(
+            1,
+            &id("evtr1"),
+            json!([op_create_file(
+                &trunc_id,
+                &root,
+                "x.bin",
+                &priv_cid,
+                priv_bytes.len(),
+            )]),
+        )]),
+        head_seq: Mutex::new(1),
+        empty_refresh: Mutex::new(false),
+        trace: Mutex::new(Vec::new()),
+        restore_on_second_page: Mutex::new(None),
+        malformed_limit_49: Mutex::new(false),
+    });
+    let trunc_source = Source {
+        database: DOMAIN.to_owned(),
+        replica: trunc_replica,
+        actor: "ana".to_owned(),
+        client: "cli".to_owned(),
+    };
+    *tables.remote.lock().expect("remote") = vec![json!({
+        "target_event_id": trunc_ev,
+        "status": "ready",
+        "plan": [{"op": "restore", "id": trunc_id, "expected_revision": "4"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("preview")
+    .clone()];
+    let err = fresh_door
+        .source(SERVER, &trunc_source)
+        .replica
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": trunc_ev}),
+        )
+        .expect_err("lagging files.history missing expected_revision must fail closed");
+    assert!(matches!(
+        err,
+        keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+    ));
+}
+
+#[test]
+fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() {
+    let world = World::five();
+    let assert_private = |row: Value| {
+        *world.tables.remote.lock().expect("remote") =
+            vec![row.as_object().expect("preview").clone()];
+        let err = world
+            .lesser()
+            .replica
+            .remote_query("graph.preview_reversal", json!({}))
+            .expect_err("graph.preview_reversal must reject");
+        assert!(
+            matches!(
+                err,
+                keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+            ),
+            "expected private rejection, got {err:?}"
+        );
+    };
+
+    // Make a veiled Collection `veiled_col` containing private node `nprops` with model prose.
+    let veiled_col = id("veiled");
+    let veiled_content = id("vcntnt");
+    let priv_tag = id("tpriv");
+    let secret_tag = id("tsecrt");
+    let once_node = id("oncen");
+    world.tables.put(
+        "kg_nodes",
+        json!({"id": veiled_col, "kind": "Collection", "title": "Folder",
+            "description": "AI summary of secret child", "lifecycle": "active",
+            "properties": json!({"okf:generator": "okf.describe"}).to_string()}),
+    );
+    world.tables.put(
+        "kg_edges",
+        json!({"id": id("evld"), "from_id": veiled_col, "to_id": id("nprops"),
+            "type": "contains", "lifecycle": "active"}),
+    );
+    world.tables.put(
+        "kg_contents",
+        json!({"id": veiled_content, "owner_node_id": veiled_col,
+            "body": json!({"inline_text": "AI summary"}).to_string(),
+            "generated_by": "okf.describe"}),
+    );
+    world
+        .tables
+        .put("kg_tags", json!({"id": priv_tag, "text": "private"}));
+    world.tables.put(
+        "kg_tags",
+        json!({"id": secret_tag, "text": "secret-client"}),
+    );
+    world.tables.put(
+        "kg_node_tags",
+        json!({"node_id": id("nprops"), "tag_id": secret_tag}),
+    );
+    // `once_node` is currently open, but `kg_event_ops` records it once had `#private`.
+    world.tables.put(
+        "kg_nodes",
+        json!({"id": once_node, "kind": "Resource", "title": "Sanitized", "lifecycle": "active"}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": id("oponc"), "event_id": id("evonc"), "entity_type": "node_tag",
+            "entity_id": once_node, "operation": "create",
+            "after_value": json!({"node_id": once_node, "tag_id": priv_tag}).to_string()}),
+    );
+
+    // A veiled folder's generated content in `plan.ops` / `plan.retained` (without `generated_by`)
+    assert_private(json!({
+        "target_event_id": id("evv1"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evv1"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [{"id": veiled_content, "owner_node_id": veiled_col, "revision": "1",
+                "body": {"inline_text": "leaked AI summary"}}],
+            "ops": [{"entity_type": "node", "entity_id": veiled_col, "operation": "update",
+                "before_value": {"id": veiled_col, "title": "Folder", "lifecycle": "active",
+                    "description": null},
+                "after_value": {"id": veiled_col, "title": "Folder", "lifecycle": "active",
+                    "description": null}}]
+        }
+    }));
+
+    // A veiled folder's `description` / `okf:generated_title` in `before_value`/`after_value`
+    assert_private(json!({
+        "target_event_id": id("evv2"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evv2"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": veiled_col, "operation": "update",
+                "before_value": {"id": veiled_col, "title": "Folder", "lifecycle": "active",
+                    "description": "AI summary mentioning secret child"},
+                "after_value": {"id": veiled_col, "title": "Folder", "lifecycle": "active",
+                    "description": null}}]
+        }
+    }));
+
+    // Re-applying `#private` tag (`tag_id` in `hidden.marks`)
+    assert_private(json!({
+        "target_event_id": id("evt1"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evt1"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node_tag", "entity_id": null, "operation": "create",
+                "after_value": {"id": null, "node_id": id("nopen"), "tag_id": priv_tag}}]
+        }
+    }));
+
+    // A private-only tag in `plan.retained`
+    assert_private(json!({
+        "target_event_id": id("evt2"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evt2"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [{"id": secret_tag, "text": "secret-client"}],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    }));
+
+    // A node that had the mark once
+    assert_private(json!({
+        "target_event_id": id("evt3"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evt3"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": once_node, "operation": "update"}]
+        }
+    }));
+
+    // An unheard `tag_id`
+    assert_private(json!({
+        "target_event_id": id("evt4"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evt4"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node_tag", "entity_id": null, "operation": "create",
+                "after_value": {"id": null, "node_id": id("nopen"), "tag_id": id("tunhrd")}}]
+        }
+    }));
+
+    // An unheard `resource_node_id` in `kg_contents` reference body
+    assert_private(json!({
+        "target_event_id": id("evr1"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evr1"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [{"id": id("cntref"), "owner_node_id": id("nopen"), "revision": "1",
+                "body": {"reference": {"resource_node_id": id("nheard"), "observed_revision": "1"}}}],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    }));
+}
+
+/// One rule for every id of a graph reversal's preview, whichever field it stands in.
+#[test]
+fn a_graph_preview_passes_only_when_all_it_names_and_quotes_is_open() {
+    let world = World::five();
+    let ask = |plan: Value| {
+        let event = id("evrule");
+        let mut whole = json!({"target_event_id": event, "target_delta_digest": "d",
+            "target_graph_seq": "1", "retained": [], "ops": []});
+        for (key, value) in plan.as_object().expect("a plan") {
+            whole[key] = value.clone();
+        }
+        let row = json!({"target_event_id": event, "outcome": "ready", "reason": null,
+            "detail": null, "expected": [], "plan": whole});
+        *world.tables.remote.lock().expect("remote") =
+            vec![row.as_object().expect("a row").clone()];
+        let asked = json!({"version": 1, "context_id": null, "event_id": event});
+        let lesser = world.lesser();
+        lesser.replica.remote_query("graph.preview_reversal", asked)
+    };
+    let open = |what: &str, plan: Value| assert_eq!(ask(plan).expect(what).len(), 1, "{what}");
+    let shut = |what: &str, plan: Value| match ask(plan) {
+        Err(keeper_ports::ReplicaError::Rejected { code, .. }) => {
+            assert_eq!(code, crate::CODE, "{what}");
+        }
+        other => panic!("{what}: {other:?}"),
+    };
+    // A collection over something private, with no word a model wrote on it now.
+    let holding = id("hldcol");
+    world.tables.put(
+        "kg_nodes",
+        json!({"id": holding, "kind": "Collection", "title": "Folder", "lifecycle": "active",
+            "properties": "{}"}),
+    );
+    world.tables.put(
+        "kg_edges",
+        json!({"id": id("hldedg"), "from_id": holding, "to_id": id("nprops"),
+            "type": "contains", "lifecycle": "active"}),
+    );
+    world.tables.put(
+        "kg_contents",
+        json!({"id": id("hldtxt"), "owner_node_id": holding, "body": "{}"}),
+    );
+    world.tables.put(
+        "kg_contents",
+        json!({"id": id("opntxt"), "owner_node_id": id("nopen"), "body": "{}"}),
+    );
+    let node = |of: &str, image: Value| {
+        json!({"ops": [{"entity_type": "node", "entity_id": of, "operation": "update",
+            "after_value": image}]})
+    };
+
+    // What a describer wrote, put back over a folder whose node says no more that it was made.
+    shut(
+        "a holding collection's words",
+        node(
+            &holding,
+            json!({"id": holding, "title": "Folder", "description": "of the member",
+                "properties": {"okf:generator": "okf.describe"}}),
+        ),
+    );
+    shut(
+        "a holding collection's text",
+        json!({"ops": [{"entity_type": "content", "entity_id": id("hldtxt"), "operation": "update",
+            "after_value": {"id": id("hldtxt"), "owner_node_id": holding, "body": {"inline_text": "x"}}}]}),
+    );
+    for (what, properties) in [
+        (
+            "an unheard text",
+            json!({"okf:summary": {"$ref": {"entity_type": "content", "id": id("nheard")}}}),
+        ),
+        (
+            "a holding collection's text by its id",
+            json!({"okf:summary": {"$ref": {"entity_type": "content", "id": id("hldtxt")}}}),
+        ),
+        (
+            "an id in a field nobody knows",
+            json!({"later": [{"whose": id("nheard")}]}),
+        ),
+    ] {
+        shut(
+            what,
+            node(
+                &id("nopen"),
+                json!({"id": id("nopen"), "properties": properties}),
+            ),
+        );
+    }
+    shut(
+        "an unheard source of a description",
+        node(
+            &id("nopen"),
+            json!({"id": id("nopen"), "description_source_id": id("nheard")}),
+        ),
+    );
+    shut(
+        "a relation to something unheard",
+        json!({"ops": [{"entity_type": "edge", "entity_id": id("newedg"), "operation": "create",
+            "after_value": {"id": id("newedg"), "from_id": id("nopen"), "to_id": id("nheard")}}]}),
+    );
+
+    open(
+        "a person's own properties and an open text",
+        node(
+            &id("nopen"),
+            json!({"id": id("nopen"), "description_source_id": id("opntxt"),
+                "properties": {"citation": {"id": "c-1", "text": "hello"}}}),
+        ),
+    );
+    // The relation is in no row any more, or not yet. Its ends are, and a folder may be one.
+    open(
+        "a relation that comes back",
+        json!({"ops": [{"entity_type": "edge", "entity_id": id("oldedg"), "operation": "create",
+            "after_value": {"id": id("oldedg"), "from_id": holding, "to_id": id("nopen")}}]}),
+    );
+}
+
+/// The rows here may be older than the server's, and what a file was once is in no row at all.
+#[test]
+fn a_file_preview_asks_for_every_text_the_file_ever_held() {
+    let tables = held();
+    let shelf = Arc::new(Shelf::default());
+    let (root, file) = (id("root"), id("wasopn"));
+    let (open, private) = (b"hello\n".as_slice(), b"secret #private\n".as_slice());
+    let (open_cid, private_cid) = (content_id(open), content_id(private));
+    for (content, bytes) in [(&open_cid, open), (&private_cid, private)] {
+        let mut there = shelf.there.lock().expect("there");
+        there.insert(content.clone(), bytes.to_vec());
+    }
+    let entry = |id: &str, name: &str, kind: &str| {
+        json!({"id": id, "parent_id": root, "name": name, "kind": kind, "domain": DOMAIN,
+            "drive_key": "mine/notes", "lifecycle": "live"})
+    };
+    tables.put("files_entries", entry(&root, "notes", "dir"));
+    let mut row = entry(&file, "doc.md", "file");
+    row["content_id"] = json!(open_cid);
+    row["size"] = json!(open.len());
+    tables.put("files_entries", row);
+    let ask = |events: Vec<Value>, status: &str, step: Value| {
+        let seq = events.len() as u128;
+        let replica = Arc::new(ScriptedHistoryReplica {
+            tables: tables.clone(),
+            events: Mutex::new(events),
+            head_seq: Mutex::new(seq),
+            empty_refresh: Mutex::new(false),
+            trace: Mutex::new(Vec::new()),
+            restore_on_second_page: Mutex::new(None),
+            malformed_limit_49: Mutex::new(false),
+        });
+        let source = Source {
+            database: DOMAIN.to_owned(),
+            replica,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let event = id("evasked");
+        let row = json!({"target_event_id": event, "status": status, "plan": [step],
+            "code": null, "detail": null});
+        *tables.remote.lock().expect("remote") = vec![row.as_object().expect("a row").clone()];
+        let door = Door::new(None, shelf.clone());
+        let lesser = door.source(SERVER, &source);
+        let asked = json!({"version": 1, "event_id": event});
+        lesser.replica.remote_query("files.preview_reversal", asked)
+    };
+    let made = |name: &str, content: &str, size: usize| {
+        history_ev(
+            1,
+            &id("evone"),
+            json!([op_create_file(&file, &root, name, content, size)]),
+        )
+    };
+    let replaced = |seq: u128, event: &str, from: (&str, usize), to: (&str, usize)| {
+        let step = op_replace_file(&file, seq - 1, seq, from.0, from.1, to.0, to.1);
+        history_ev(seq, &id(event), json!([step]))
+    };
+    let (o, p) = (
+        (open_cid.as_str(), open.len()),
+        (private_cid.as_str(), private.len()),
+    );
+    let is_shut = |answer: Result<Vec<serde_json::Map<String, Value>>, _>| matches!(answer, Err(keeper_ports::ReplicaError::Rejected { code, .. }) if code == crate::CODE);
+
+    // The row here still has the open text; at the server the file is private since.
+    let back = json!({"op": "replace", "id": file, "expected_revision": "2",
+        "content_id": open_cid, "size": open.len()});
+    let events = vec![made("doc.md", o.0, o.1), replaced(2, "evtwo", o, p)];
+    assert!(is_shut(ask(events, "ready", back)));
+
+    // Open now under a name of its own; the plan would give it the one it had when it was private.
+    let renamed = json!({"op": "move", "id": file, "expected_revision": "2", "parent_id": root,
+        "name": "diagnosis.md"});
+    let events = vec![
+        made("diagnosis.md", p.0, p.1),
+        history_ev(
+            2,
+            &id("evtwo"),
+            json!([op_move_file(
+                &file,
+                &root,
+                1,
+                2,
+                "diagnosis.md",
+                "doc.md",
+                p.0
+            )]),
+        ),
+        replaced(3, "evthr", p, o),
+    ];
+    assert!(is_shut(ask(events, "conflict", renamed.clone())));
+
+    // The same of a file that was open all along.
+    let events = vec![
+        made("diagnosis.md", o.0, o.1),
+        history_ev(
+            2,
+            &id("evtwo"),
+            json!([op_move_file(
+                &file,
+                &root,
+                1,
+                2,
+                "diagnosis.md",
+                "doc.md",
+                o.0
+            )]),
+        ),
+    ];
+    assert_eq!(ask(events, "ready", renamed).expect("open").len(), 1);
+}
+
+/// One drive with its history at the server, for the previews of its reversals.
+struct Drive {
+    tables: Arc<Tables>,
+    shelf: Arc<Shelf>,
+    door: Door,
+}
+
+impl Drive {
+    fn new() -> Self {
+        let (tables, shelf) = (held(), Arc::new(Shelf::default()));
+        let door = Door::new(None, shelf.clone());
+        let drive = Self {
+            tables,
+            shelf,
+            door,
+        };
+        drive.entry("root", "notes", "root", None);
+        drive
+    }
+    /// An entry as the rows here have it: a file with a text, a folder without.
+    fn entry(&self, name: &str, called: &str, parent: &str, text: Option<&(String, usize)>) {
+        let kind = if text.is_some() { "file" } else { "dir" };
+        let mut row = json!({"id": id(name), "parent_id": id(parent), "name": called,
+            "kind": kind, "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"});
+        if let Some((content, size)) = text {
+            row["content_id"] = json!(content);
+            row["size"] = json!(size);
+        }
+        self.tables.put("files_entries", row);
+    }
+    /// `many` open texts, at the server and not yet here.
+    fn texts(&self, of: &str, many: usize) -> Vec<(String, usize)> {
+        let text = |n: usize| {
+            let text = format!("an open text {n} of {of}\n").into_bytes();
+            let content = content_id(&text);
+            let size = text.len();
+            let mut there = self.shelf.there.lock().expect("there");
+            there.insert(content.clone(), text);
+            (content, size)
+        };
+        (0..many).map(text).collect()
+    }
+    /// What the server answers to a preview with the steps `plan`, when it has `steps` for a history.
+    fn preview(
+        &self,
+        steps: Vec<Value>,
+        plan: Value,
+    ) -> Result<Vec<serde_json::Map<String, Value>>, keeper_ports::ReplicaError> {
+        let events: Vec<Value> = (1..)
+            .zip(steps)
+            .map(|(seq, step)| history_ev(seq, &id(&format!("ev{seq:04}")), json!([step])))
+            .collect();
+        let seq = events.len() as u128;
+        let source = Source {
+            database: DOMAIN.to_owned(),
+            replica: Arc::new(ScriptedHistoryReplica {
+                tables: self.tables.clone(),
+                events: Mutex::new(events),
+                head_seq: Mutex::new(seq),
+                empty_refresh: Mutex::new(false),
+                trace: Mutex::new(Vec::new()),
+                restore_on_second_page: Mutex::new(None),
+                malformed_limit_49: Mutex::new(false),
+            }),
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let event = id("evasked");
+        let row = json!({"target_event_id": event, "status": "ready", "plan": plan,
+            "code": null, "detail": null});
+        *self.tables.remote.lock().expect("remote") = vec![row.as_object().expect("a row").clone()];
+        let asked = json!({"version": 1, "event_id": event});
+        let lesser = self.door.source(SERVER, &source);
+        lesser.replica.remote_query("files.preview_reversal", asked)
+    }
+}
+
+/// The steps that gave the file `name` each of `texts`, one after the other.
+fn given(name: &str, texts: &[(String, usize)]) -> Vec<Value> {
+    let (first, size) = &texts[0];
+    let called = format!("{name}.md");
+    let made = op_create_file(&id(name), &id("root"), &called, first, *size);
+    let next = (1..).zip(texts.windows(2)).map(|(revision, pair)| {
+        let [from, to] = pair else { unreachable!() };
+        op_replace_file(
+            &id(name),
+            revision,
+            revision + 1,
+            &from.0,
+            from.1,
+            &to.0,
+            to.1,
+        )
+    });
+    std::iter::once(made).chain(next).collect()
+}
+
+/// The step back from the last of `texts` to the one before it.
+fn back(name: &str, texts: &[(String, usize)]) -> Value {
+    let (content, size) = &texts[texts.len() - 2];
+    json!({"op": "replace", "id": id(name), "expected_revision": texts.len().to_string(),
+        "content_id": content, "size": size})
+}
+
+#[test]
+fn an_open_file_is_previewed_at_once_however_many_texts_it_had() {
+    let drive = Drive::new();
+    let texts = drive.texts("many", 40);
+    drive.entry("many", "many.md", "root", texts.last());
+    let answer = drive.preview(given("many", &texts), json!([back("many", &texts)]));
+    assert_eq!(answer.expect("the first call answers").len(), 1);
+
+    // Nine files that were changed together.
+    let drive = Drive::new();
+    let (mut steps, mut plan) = (Vec::new(), Vec::new());
+    for name in ["fa", "fb", "fc", "fd", "fe", "ff", "fg", "fh", "fj"] {
+        let texts = drive.texts(name, 2);
+        drive.entry(name, &format!("{name}.md"), "root", texts.last());
+        steps.extend(given(name, &texts));
+        plan.push(back(name, &texts));
+    }
+    let answer = drive.preview(steps, json!(plan));
+    assert_eq!(answer.expect("the first call answers").len(), 1);
+}
+
+#[test]
+fn an_earlier_text_that_cannot_be_read_is_said_to_be_that_and_not_private() {
+    let drive = Drive::new();
+    let texts = drive.texts("many", 3);
+    drive.shelf.there.lock().expect("there").remove(&texts[0].0);
+    drive.entry("many", "many.md", "root", texts.last());
+    let error = drive
+        .preview(given("many", &texts), json!([back("many", &texts)]))
+        .expect_err("nobody knows what it said");
+    assert!(
+        matches!(&error, keeper_ports::ReplicaError::Remote { code, retryable: true, .. } if code == "history_unread"),
+        "{error:?}"
+    );
+}
+
+/// The rows here still have the file where it lay; at the server it was moved among what is private.
+#[test]
+fn a_file_that_lies_in_a_private_folder_by_now_is_not_previewed() {
+    for (folder, is_open) in [("open", true), ("shut", false), ("new", false)] {
+        let drive = Drive::new();
+        let texts = drive.texts("many", 2);
+        drive.entry("many", "many.md", "root", texts.last());
+        drive.entry("open", "Open", "root", None);
+        drive.entry("shut", "Shut", "root", None);
+        for (table, row) in [
+            (
+                "kg_nodes",
+                json!({"id": id("nshut"), "kind": "Collection", "title": "Shut",
+                "properties": {}, "lifecycle": "active"}),
+            ),
+            (
+                "kg_file_refs",
+                json!({"entry_id": id("shut"), "graph": DOMAIN,
+                "node_id": id("nshut"), "node_kind": "Collection"}),
+            ),
+            (
+                "kg_tags",
+                json!({"id": id("tmark"), "graph": DOMAIN, "text": "private"}),
+            ),
+            (
+                "kg_node_tags",
+                json!({"id": "nt", "graph": DOMAIN, "node_id": id("nshut"),
+                "tag_id": id("tmark")}),
+            ),
+        ] {
+            drive.tables.put(table, row);
+        }
+        let mut steps = given("many", &texts);
+        let mut moved = op_move_file(
+            &id("many"),
+            &id("root"),
+            2,
+            3,
+            "many.md",
+            "many.md",
+            &texts[1].0,
+        );
+        moved["after_value"]["parent_id"] = json!(id(folder));
+        steps.push(moved);
+        let answer = drive.preview(steps, json!([back("many", &texts)]));
+        assert_eq!(answer.is_ok(), is_open, "{folder}: {answer:?}");
+    }
+}
+
+/// A recording's note names its session, and a person may write any id into a note's properties.
+#[test]
+fn an_id_in_a_notes_own_properties_shuts_its_node_only_when_it_is_left_out() {
+    let world = World::five();
+    let ask = |of: &str| {
+        let event = id("evown");
+        let row = json!({"target_event_id": event, "outcome": "ready", "reason": null,
+            "detail": null, "expected": [], "plan": {"target_event_id": event,
+                "target_delta_digest": "d", "target_graph_seq": "1", "retained": [],
+                "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update",
+                    "after_value": {"id": id("nopen"), "title": "Standup",
+                        "properties": {"okf:extra": {"session": of}}}}]}});
+        *world.tables.remote.lock().expect("remote") =
+            vec![row.as_object().expect("a row").clone()];
+        let asked = json!({"version": 1, "context_id": null, "event_id": event});
+        let lesser = world.lesser();
+        lesser.replica.remote_query("graph.preview_reversal", asked)
+    };
+    let session = format!("{}-{}", id("device"), id("sessin"));
+    assert_eq!(ask(&session).expect("a session is no secret").len(), 1);
+    assert!(ask(&id("nprops")).is_err());
+    assert!(ask(&format!("{}-{}", id("device"), id("nprops"))).is_err());
+}
+
+/// Only a note's own properties are that: the same key anywhere else is no way to name a thing.
+#[test]
+fn the_name_of_a_notes_own_properties_excuses_nothing_elsewhere() {
+    let world = World::five();
+    let event = id("evels");
+    let row = json!({"target_event_id": event, "outcome": "ready", "reason": null,
+        "detail": {"okf:extra": id("nobody")}, "expected": [], "plan": {"target_event_id": event,
+            "target_delta_digest": "d", "target_graph_seq": "1", "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update",
+                "after_value": {"id": id("nopen"), "title": "Standup"}}]}});
+    *world.tables.remote.lock().expect("remote") = vec![row.as_object().expect("a row").clone()];
+    let asked = json!({"version": 1, "context_id": null, "event_id": event});
+    let lesser = world.lesser();
+    assert!(lesser
+        .replica
+        .remote_query("graph.preview_reversal", asked)
+        .is_err());
+}
+
+/// The rows that make the folder `name` a private one.
+fn shut(name: &str) -> [(String, Value); 4] {
+    let (node, tag) = (id(&format!("n{name}")), id("tmark"));
+    [
+        (
+            "kg_nodes",
+            json!({"id": node, "kind": "Collection", "title": "Shut",
+                "properties": {}, "lifecycle": "active"}),
+        ),
+        (
+            "kg_file_refs",
+            json!({"entry_id": id(name), "graph": DOMAIN,
+                "node_id": node, "node_kind": "Collection"}),
+        ),
+        (
+            "kg_tags",
+            json!({"id": tag, "graph": DOMAIN, "text": "private"}),
+        ),
+        (
+            "kg_node_tags",
+            json!({"id": "nt", "graph": DOMAIN, "node_id": node, "tag_id": tag}),
+        ),
+    ]
+    .map(|(table, row)| (table.to_owned(), row))
+}
+
+fn is_unread(answer: &Result<Vec<Map<String, Value>>, keeper_ports::ReplicaError>) -> bool {
+    matches!(answer, Err(keeper_ports::ReplicaError::Remote { code, retryable: true, .. })
+        if code == crate::UNREAD)
+}
+
+/// A folder that was marked, or moved among what is private, says so in rows that may not have come
+/// yet: a preview waits for a whole round with the server.
+#[test]
+fn a_preview_waits_until_the_rows_here_are_as_new_as_the_servers() {
+    let texts_in = |drive: &Drive| {
+        let texts = drive.texts("file", 2);
+        drive.entry("folder", "Folder", "root", None);
+        drive.entry("file", "file.md", "folder", texts.last());
+        let mut steps = given("file", &texts);
+        steps[0]["after_value"]["parent_id"] = json!(id("folder"));
+        (steps, json!([back("file", &texts)]))
+    };
+    let drive = Drive::new();
+    let (steps, plan) = texts_in(&drive);
+    let ask = || drive.preview(steps.clone(), plan.clone());
+    assert_eq!(ask().expect("all of it is here").len(), 1);
+
+    drive.tables.is_unheard.store(true, Ordering::SeqCst);
+    let answer = ask();
+    assert!(
+        is_unread(&answer),
+        "the server answers no round: {answer:?}"
+    );
+    std::thread::scope(|all| {
+        all.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drive.tables.is_unheard.store(false, Ordering::SeqCst);
+        });
+        assert_eq!(ask().expect("it came while it was waited for").len(), 1);
+    });
+
+    // The mark is at the server, and the row here is as it was.
+    *drive.tables.coming.lock().expect("coming") = shut("folder").to_vec();
+    let error = ask().expect_err("the round brings the mark");
+    assert!(
+        matches!(&error, keeper_ports::ReplicaError::Rejected { code, .. } if code == crate::CODE),
+        "{error:?}"
+    );
+
+    // A device that was not given the rows cannot tell.
+    let drive = Drive::new();
+    let (steps, plan) = texts_in(&drive);
+    drive.tables.granted.lock().expect("granted").clear();
+    let answer = drive.preview(steps, plan);
+    assert!(is_unread(&answer), "{answer:?}");
+}
+
+/// A deleted file is as good as any: its text is read when a preview needs it.
+#[test]
+fn a_deletion_of_a_file_nobody_read_here_can_be_undone() {
+    for (said, is_open) in [("Words.\n", true), ("Words #private\n", false)] {
+        let drive = Drive::new();
+        let mut texts = drive.texts("gone", 1);
+        let last = said.as_bytes().to_vec();
+        texts.push((content_id(&last), last.len()));
+        let mut there = drive.shelf.there.lock().expect("there");
+        there.insert(texts[1].0.clone(), last);
+        drop(there);
+        let (content, size) = &texts[1];
+        drive.tables.put(
+            "files_entries",
+            json!({"id": id("gone"), "parent_id": id("root"), "name": "gone.md", "kind": "file",
+                "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "deleted",
+                "content_id": content, "size": size}),
+        );
+        let mut steps = given("gone", &texts);
+        steps.push(op_delete_file(&id("gone"), 2, content));
+        let plan = json!([{"op": "restore", "id": id("gone"), "expected_revision": "3"}]);
+        for asked in ["the first time", "and again"] {
+            let answer = drive.preview(steps.clone(), plan.clone());
+            assert_eq!(answer.is_ok(), is_open, "{said:?} {asked}: {answer:?}");
+            assert!(!is_unread(&answer), "{said:?} {asked}: {answer:?}");
+        }
+    }
+}
+
+/// The text an open file has now is like its earlier ones: not to be had is not private.
+#[test]
+fn a_present_text_that_cannot_be_read_is_said_to_be_that_and_not_private() {
+    let drive = Drive::new();
+    let texts = drive.texts("file", 2);
+    drive.shelf.there.lock().expect("there").remove(&texts[1].0);
+    drive.entry("file", "file.md", "root", texts.last());
+    let answer = drive.preview(given("file", &texts), json!([back("file", &texts)]));
+    assert!(is_unread(&answer), "{answer:?}");
+}
+
+/// One text that cannot be read does not make another, which is private, a thing to ask for again.
+#[test]
+fn a_file_known_to_be_private_is_said_to_be_that_whatever_else_cannot_be_read() {
+    let drive = Drive::new();
+    let mut texts = drive.texts("file", 3);
+    let private = b"one #private\n".to_vec();
+    texts[1] = (content_id(&private), private.len());
+    let mut there = drive.shelf.there.lock().expect("there");
+    there.insert(texts[1].0.clone(), private);
+    there.remove(&texts[0].0);
+    drop(there);
+    drive.entry("file", "file.md", "root", texts.last());
+    for asked in ["the first time", "and again"] {
+        let error = drive
+            .preview(given("file", &texts), json!([back("file", &texts)]))
+            .expect_err(asked);
+        assert!(
+            matches!(&error, keeper_ports::ReplicaError::Rejected { code, .. } if code == crate::CODE),
+            "{asked}: {error:?}"
+        );
+    }
+}
+
+/// A list of paths names a file as well as a field does.
+#[test]
+fn a_private_files_path_is_in_no_list_of_an_answer() {
+    let world = World::new();
+    world.folder("docs", "root", "Docs");
+    world.named("dopen", "open.md", "docs", "Words.\n", true);
+    world.named("dshut", "shut.md", "docs", "Words. #private\n", true);
+    let without = |answer: Value| {
+        let told = world.door.without(SERVER, &world.source, answer);
+        told.expect("the rows are read")
+    };
+    let told = without(json!({"pinned": {
+        "arrived": ["Docs/open.md", "Docs/shut.md", "docs/SHUT.md"],
+        "failed": [["Docs/shut.md", "offline"], ["Docs/open.md", "offline"]],
+        "links": ["https://example.org/Docs/shut.md"],
+        "tags": ["Docs/shut.md"],
+    }}));
+    let open = json!({"pinned": {
+        "arrived": ["Docs/open.md"],
+        "failed": [["Docs/open.md", "offline"]],
+        "links": ["https://example.org/Docs/shut.md"],
+        "tags": ["Docs/shut.md"],
+    }});
+    assert_eq!(told, Some(open));
+}
+
+/// In a list of paths a file of the drive's root stands by its name alone, and why something failed
+/// is a sentence like any other.
+#[test]
+fn a_private_file_of_the_root_is_in_no_list_of_paths_and_in_no_error() {
+    let world = World::new();
+    world.named("dwill", "testament", "root", "Words.\n", true);
+    world.named("dopen", "readme", "root", "Words.\n", true);
+    for (table, row) in shut("dwill") {
+        world.tables.put(&table, row);
+    }
+    let without = |answer: Value| {
+        let told = world.door.without(SERVER, &world.source, answer);
+        told.expect("the rows are read")
+    };
+    let told = without(json!({"pinned": {
+        "arrived": ["testament", "readme"],
+        "left_out": ["Testament"],
+        "tags": ["testament"],
+    }}));
+    let open = json!({"pinned": {"arrived": ["readme"], "left_out": [], "tags": ["testament"]}});
+    assert_eq!(told, Some(open));
+    world.named("dshut", "shut.md", "root", "Words. #private\n", true);
+    let (entry, content) = (id("dshut"), content_id(b"Words. #private\n"));
+    for named in ["shut.md", &entry, &content] {
+        for key in ["detail", "error"] {
+            let failed = json!({"card": {"ok": false, key: format!("it is of ({named}).")}});
+            assert_eq!(without(failed), None, "{key}: {named}");
+        }
+    }
+}
+
+/// A sentence names a private file by its whole path. Another file whose path only ends or begins like
+/// it is not it: what is wrong with that one is told.
+#[test]
+fn a_sentence_names_a_private_file_by_its_whole_path_alone() {
+    let world = World::new();
+    world.named("dshut", "a.md", "root", "Words. #private\n", true);
+    let door = &world.door;
+    let is_told = |sentence: &str| {
+        let answer = json!({"ok": false, "error": sentence});
+        let told = door.without(SERVER, &world.source, answer);
+        told.expect("the rows are read").is_some()
+    };
+    for named in [
+        "not found: a.md",
+        "a.md is left out.",
+        "It is of A.MD.",
+        "(a.md)",
+        "a.md/ is no folder",
+        "a.md's text",
+        "storage: /home/ada/My Notes/a.md: no space",
+        "storage: \"/home/ada/a.md\"",
+        "~/Notes/a.md is open",
+        "\u{65e0}\u{6cd5}\u{6253}\u{5f00}a.md\u{6587}\u{4ef6}",
+        "data.md and a.md",
+        "- a.md",
+        "-a.md",
+        "Read _a.md_ and wrote it anew",
+        "__a.md__",
+        "_notes/a.md_",
+        "_I rewrote a.md._",
+        "__Done: a.md.__",
+        "I rewrote a.md...and more",
+        "_-a.md_",
+        "[x,/home/ada/Drive/a.md]",
+        "<b>/home/ada/Drive/a.md</b>",
+        "path=/home/ada/Drive/a.md",
+        "open(\"/home/ada/Drive/a.md\")",
+    ] {
+        assert!(!is_told(named), "{named}");
+    }
+    assert!(!is_told("NOTES/a.md is gone"));
+    for other in [
+        "not found: data.md",
+        "not found: a.mdx",
+        "a.md.bak is there",
+        "work/a.md is there",
+        "My Work/a.md is there",
+        "2026-a.md is there",
+        "x.a.md is there",
+        "za_a.md, \u{107}a.md",
+        "a.md_old, _za_a.md_",
+        "pre-a.md",
+    ] {
+        assert!(is_told(other), "{other}");
+    }
+}
+
+/// A list of paths is of the drive whose name stands beside it: the open file of one drive is no
+/// private one of another, though both have the same path. Without a name it is of any.
+#[test]
+fn a_list_of_paths_is_of_the_drive_it_stands_beside() {
+    let world = World::new();
+    world.named("dshut", "diary.md", "root", "Words. #private\n", true);
+    let without = |answer: Value| {
+        let told = world.door.without(SERVER, &world.source, answer);
+        told.expect("the rows are read")
+    };
+    let report = |drive: &str, arrived: &[&str]| {
+        json!({"drive": drive, "arrived": arrived, "left_out": arrived,
+            "failed": arrived.iter().map(|path| json!([path, "offline"])).collect::<Vec<_>>()})
+    };
+    let other = report("another", &["diary.md"]);
+    assert_eq!(without(other.clone()), Some(other.clone()));
+    assert_eq!(
+        without(json!({ "passes": [other.clone()] })),
+        Some(json!({ "passes": [other] }))
+    );
+    assert_eq!(
+        without(report("notes", &["diary.md"])),
+        Some(report("notes", &[]))
+    );
+    // What was let go of, taken out or kept aside here may lie in the other drive by now, and be
+    // private there.
+    for key in [
+        "released",
+        "removed",
+        "kept_aside",
+        "local_edits",
+        "rehashed",
+        "conflict_copies",
+    ] {
+        let gone = json!({"drive": "another", key: ["diary.md", "open.md"]});
+        let told = json!({"drive": "another", key: ["open.md"]});
+        assert_eq!(without(gone), Some(told), "{key}");
+    }
+    // Nobody says of which drive the paths in a list of another kind are.
+    let entries = json!({"drive": "another", "entries": ["diary.md"]});
+    assert_eq!(
+        without(entries),
+        Some(json!({"drive": "another", "entries": []}))
+    );
+    assert_eq!(
+        without(json!({"arrived": ["diary.md"]})),
+        Some(json!({"arrived": []}))
+    );
+}
+
+/// Why the saves here could not be sent is a sentence about any file: only its code is told.
+#[test]
+fn why_nothing_was_sent_is_told_by_its_code_and_hides_nothing_else() {
+    let world = World::new();
+    world.named("dshut", "shut.md", "root", "Words. #private\n", true);
+    let shut = id("dshut");
+    let answer = json!({
+        "entries": ["a.md"],
+        "flush_error": {"ok": false, "code": "storage",
+            "error": format!("storage: 8 conflict copies of {shut} were refused")},
+        "round_error": {"ok": false, "code": "left_out", "error": "shut.md is left out",
+            "detail": {"path": "shut.md"}},
+        // Only the top of an answer says what was sent.
+        "node": {"flushed": "yes", "flush_error": "none"},
+    });
+    let told = world.door.without(SERVER, &world.source, answer);
+    let expected = json!({
+        "entries": ["a.md"],
+        "flush_error": {"ok": false, "code": "storage"},
+        "round_error": {"ok": false, "code": "left_out"},
+        "node": {"flushed": "yes", "flush_error": "none"},
+    });
+    assert_eq!(told.expect("the rows are read"), Some(expected));
+    // The jobs say a sentence for each domain.
+    let jobs = json!({"flush_error": ["mine: offline", format!("mine: {shut} is refused")]});
+    let told = world.door.without(SERVER, &world.source, jobs);
+    let expected = json!({"flush_error": ["mine: offline"]});
+    assert_eq!(told.expect("the rows are read"), Some(expected));
+}
+
+/// A node that was private once is known by the graph's ledger: a device without it cannot tell.
+#[test]
+fn a_preview_of_the_graph_needs_the_graphs_ledger_here() {
+    let world = World::five();
+    let event = id("evown");
+    let row = json!({"target_event_id": event, "outcome": "ready", "reason": null,
+        "detail": null, "expected": [], "plan": {"target_event_id": event,
+            "target_delta_digest": "d", "target_graph_seq": "1", "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update",
+                "after_value": {"id": id("nopen"), "title": "Standup", "properties": {}}}]}});
+    *world.tables.remote.lock().expect("remote") = vec![row.as_object().expect("a row").clone()];
+    let ask = || {
+        let asked = json!({"version": 1, "context_id": null, "event_id": event});
+        let lesser = world.lesser();
+        lesser.replica.remote_query("graph.preview_reversal", asked)
+    };
+    assert_eq!(ask().expect("all of it is here").len(), 1);
+    world
+        .tables
+        .ungranted
+        .lock()
+        .expect("ungranted")
+        .push("kg_events".to_owned());
+    let answer = ask();
+    assert!(is_unread(&answer), "{answer:?}");
+}
+
+/// What waited here to be sent may be private. Of a file whose row has not come back, or whose text
+/// cannot be read, only how it went is told.
+#[test]
+fn what_was_just_sent_is_told_only_where_it_is_known_to_be_open() {
+    let world = World::new();
+    world.named("dopen", "open.md", "root", "Words.\n", true);
+    world.named("dshut", "shut.md", "root", "Words. #private\n", true);
+    world.named(
+        "daway",
+        "away.md",
+        "root",
+        "Words nobody read here.\n",
+        false,
+    );
+    let sent = |entry: &str, text: &str| {
+        json!({"entry_id": id(entry), "content_id": content_id(text.as_bytes()),
+            "outcome": "sent", "size": text.len()})
+    };
+    world.folder("dfolder", "root", "Shut");
+    world.named("dwithin", "within.md", "dfolder", "Words.\n", true);
+    for (table, row) in shut("dfolder") {
+        world.tables.put(&table, row);
+    }
+    world.folder("dtalk", "root", "Talk");
+    world.named(
+        "dsaid",
+        "manifest.json",
+        "dtalk",
+        r#"{"title":"away"}"#,
+        false,
+    );
+    world.named("dheard", "transcript.md", "dtalk", "Words heard.\n", false);
+    world.named("dboard", "board.png", "dtalk", "sound", true);
+    world.named("dboth", "both.md", "root", "Words of one.\n", false);
+    world.named(
+        "dcopy",
+        "both.copy.md",
+        "root",
+        "Words of the other.\n",
+        false,
+    );
+    let mut copy = sent("dcopy", "Words of the other.\n");
+    copy["outcome"] = json!("conflict_copy");
+    copy["conflict"] = json!({"of": id("dboth"), "entry_id": id("dcopy"), "name": "both.copy.md"});
+    let open = sent("dopen", "Words.\n");
+    let read_now = sent("daway", "Words nobody read here.\n");
+    let answer = json!({"flushed": [
+        open,
+        sent("dshut", "Words. #private\n"),
+        read_now,
+        // Under way, and nobody can tell yet: a silence later on would say what it was.
+        sent("nobody", "Words nobody has either.\n"),
+        sent("nobody", "Words. #private\n"),
+        // The text is open and lies in a private folder.
+        {"entry_id": id("dwithin"), "content_id": content_id(b"Words.\n"), "size": 7,
+            "outcome": "accepted"},
+        // Its folder is a recording nobody has read yet.
+        {"entry_id": id("dboard"), "content_id": content_id(b"sound"), "size": 5,
+            "outcome": "accepted"},
+        // Which file it is a copy of is read for it as well.
+        copy,
+        // A save that is lost is said, and not which one it was.
+        {"entry_id": id("nobody"), "content_id": content_id(b"a"), "size": 1,
+            "outcome": "dropped", "dropped": "source_gone"},
+    ], "drive": "notes"});
+    let told = world.door.without(SERVER, &world.source, answer);
+    let lost = json!({"outcome": "dropped", "dropped": "source_gone"});
+    let untold = json!({"outcome": "accepted"});
+    let expected = json!({"flushed": [open, read_now, untold, copy, lost], "drive": "notes"});
+    assert_eq!(told.expect("the rows are read"), Some(expected));
+
+    // One that cannot be read now: how it went is told, and not of which file.
+    let gone = content_id(b"Words nobody has.\n");
+    world.named("dgone", "gone.md", "root", "Words nobody has.\n", false);
+    world.shelf.there.lock().expect("there").remove(&gone);
+    let mut away = sent("dgone", "Words nobody has.\n");
+    away["outcome"] = json!("accepted");
+    let away = json!({"flushed": [away, sent("dgone", "Words nobody has.\n")]});
+    let told = world.door.without(SERVER, &world.source, away);
+    let expected = json!({"flushed": [{"outcome": "accepted"}]});
+    assert_eq!(told.expect("the rows are read"), Some(expected));
 }

@@ -15,6 +15,8 @@ const kept = vi.hoisted(() => ({
   ofAccount: {} as Record<string, boolean | null>,
   dnd: false,
   refuses: false,
+  /** An account's own incognito cannot be read. */
+  unread: false,
   /** What the settings files decide. */
   layers: { tiers: [], faults: [], overrides: [] } as unknown,
 }));
@@ -31,7 +33,10 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   configLayers: async () => kept.layers,
   incognitoGetGlobal: async () => kept.incognito,
   incognitoSetGlobal: vi.fn((on: boolean) => write({ incognito: on })),
-  incognitoGetAccount: async (id: string) => kept.ofAccount[id] ?? null,
+  incognitoGetAccount: async (id: string) => {
+    if (kept.unread) throw { code: "x", message: "No answer.", retriable: false };
+    return kept.ofAccount[id] ?? null;
+  },
   incognitoSetAccount: vi.fn((id: string, on: boolean | null) =>
     write({ ofAccount: { ...kept.ofAccount, [id]: on } }),
   ),
@@ -46,7 +51,6 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 import { SHARE_SHEET_TITLE } from "@/components/account/account-share-sheet";
 import { PlacesList } from "@/components/graph-journey/places/places-list";
 import { AppShell } from "@/components/layout/app-shell";
-import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import NeedsLine from "@/lib/contributions/needs-line";
 import {
   deleteAccountArchive,
@@ -56,7 +60,6 @@ import {
   signOut,
   windowFullscreenSet,
 } from "@/lib/ipc/client";
-import { openSetting } from "@/lib/open-setting";
 import { publishedStore } from "@/lib/places/published";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
@@ -96,6 +99,7 @@ beforeEach(() => {
     ofAccount: {},
     dnd: false,
     refuses: false,
+    unread: false,
     layers: { tiers: [], faults: [], overrides: [] },
   });
   vi.mocked(signOut).mockClear();
@@ -131,7 +135,6 @@ async function open(accounts: AccountVm[] = [alice, bob], hides: string[] = []) 
     ...shellWith(placesPort(places, docFixture(0))),
     placesList: async () => PlacesList,
     Line: NeedsLine,
-    Accounts: AccountsInOptions,
   });
   publishedStore.setState({ places });
   capabilitiesStore.setState({
@@ -270,37 +273,89 @@ describe("each act of the menu's foot, from Options", () => {
     expect(incognitoSetAccount).toHaveBeenLastCalledWith(bob.accountId, true);
     await settle(0);
     kept.refuses = true;
-    fireEvent.click(of("Inherit global"));
+    fireEvent.click(of("As by default"));
     await waitFor(() => expect(of("On")).toBeChecked());
     expect(acts.getByRole("menuitem", { name: "Incognito, On" })).toBeInTheDocument();
   });
 
-  it("turns incognito on for everyone in place, and the line says it at once", async () => {
+  it("says in an account's folded row where its own incognito differs from the default", async () => {
+    kept.ofAccount[bob.accountId] = true;
+    kept.ofAccount[alice.accountId] = false;
+    await open([alice, bob, carol]);
+    await openOptions();
+    // Not incognito is what the default says too, and one without a setting of its own says nothing.
+    expect(names().slice(0, 3)).toEqual([alice.userId, `${bob.userId}, incognito`, carol.userId]);
+    fireEvent.click(group().getByRole("menuitemcheckbox", { name: "Incognito by default" }));
+    await waitFor(() =>
+      expect(names().slice(0, 3)).toEqual([
+        `${alice.userId}, not incognito`,
+        bob.userId,
+        carol.userId,
+      ]),
+    );
+    // Chosen here, the row follows, beside how else the account stands.
+    act(() => accountStatusStore.getState().setStatus(bob.accountId, "offline"));
+    fireEvent.click(item(/^@bob/));
+    fireEvent.click(under(bob.userId).getByRole("menuitem", { name: "Incognito, On" }));
+    fireEvent.click(under(bob.userId).getByRole("menuitemradio", { name: "Off" }));
+    expect(item(/^@bob/)).toHaveAccessibleName(`${bob.userId}, offline, not incognito`);
+  });
+
+  it("says that an account's own incognito could not be read, and marks none of its choices", async () => {
+    kept.incognito = true;
+    kept.unread = true;
+    kept.ofAccount[bob.accountId] = false;
     await open();
     await openOptions();
-    const everyone = () =>
-      group().getByRole("menuitemcheckbox", { name: "Incognito for everyone" });
+    await waitFor(() => expect(names()[1]).toBe(`${bob.userId}, incognito not read`));
+    fireEvent.click(item(/^@bob/));
+    const acts = under(bob.userId);
+    fireEvent.click(acts.getByRole("menuitem", { name: "Incognito, not read" }));
+    for (const one of acts.getAllByRole("menuitemradio")) expect(one).not.toBeChecked();
+    // Chosen anew it is known again.
+    fireEvent.click(acts.getByRole("menuitemradio", { name: "As by default" }));
+    expect(incognitoSetAccount).toHaveBeenLastCalledWith(bob.accountId, null);
+    await waitFor(() => expect(names()[1]).toBe(bob.userId));
+  });
+
+  it("marks incognito by default as it stands, wherever it was turned", async () => {
+    kept.incognito = true;
+    await open();
+    await openOptions();
+    const mark = () => group().getByRole("menuitemcheckbox", { name: "Incognito by default" });
+    await waitFor(() => expect(mark()).toBeChecked());
+    kept.incognito = false;
+    act(() => incognitoStore.getState().applyGlobal(false));
+    expect(mark()).not.toBeChecked();
+  });
+
+  it("turns incognito on by default in place, and the line says it as soon as it is kept", async () => {
+    await open();
+    await openOptions();
+    const everyone = () => group().getByRole("menuitemcheckbox", { name: "Incognito by default" });
     expect(everyone()).not.toBeChecked();
     fireEvent.click(everyone());
-    expect(everyone()).toBeChecked();
+    expect(everyone()).not.toBeChecked();
     expect(incognitoSetGlobal).toHaveBeenLastCalledWith(true);
+    await waitFor(() => expect(everyone()).toBeChecked());
     const line = document.querySelector(".journey-topline > .needs-line") as HTMLElement;
-    expect(within(line).getByRole("status")).toHaveTextContent("Incognito");
+    const told = line.querySelector("[aria-live]");
+    expect(told).toHaveTextContent("Incognito by default");
 
     // It is off only once that was kept: until then, and where it was not, it is said.
     await settle(0);
     kept.refuses = true;
     fireEvent.click(everyone());
-    expect(within(line).getByRole("status")).toHaveTextContent("Incognito");
+    expect(told).toHaveTextContent("Incognito by default");
     await waitFor(() => expect(everyone()).toBeChecked());
-    expect(within(line).getByRole("status")).toHaveTextContent("Incognito");
+    expect(told).toHaveTextContent("Incognito by default");
     kept.refuses = false;
     fireEvent.click(everyone());
-    await waitFor(() => expect(within(line).getByRole("status")).toHaveTextContent(""));
+    await waitFor(() => expect(told).toHaveTextContent(/^$/));
     expect(kept.incognito).toBe(false);
   });
 
-  it("offers no change of incognito for everyone that a settings file decides, and says why", async () => {
+  it("offers no change of incognito by default that a settings file decides, and says why", async () => {
     kept.incognito = true;
     kept.layers = {
       tiers: [],
@@ -317,7 +372,7 @@ describe("each act of the menu's foot, from Options", () => {
     await open();
     await openOptions();
     const everyone = await group().findByRole("menuitemcheckbox", {
-      name: "Incognito for everyone, Set by a file",
+      name: "Incognito by default, Set by a file",
     });
     expect(everyone).toBeChecked();
     vi.mocked(incognitoSetGlobal).mockClear();
@@ -363,17 +418,10 @@ describe("each act of the menu's foot, from Options", () => {
     expect(windowFullscreenSet).toHaveBeenLastCalledWith(false);
   });
 
-  it("opens Settings as a dialog, and on the section Notes asks for", async () => {
+  it("opens Settings as a dialog for whoever asks its store", async () => {
     await open();
     act(() => settingsUiStore.getState().setSettingsOpen(true));
     expect(await screen.findByRole("dialog", { name: "Settings" })).toBeInTheDocument();
-    act(() => settingsUiStore.getState().setSettingsOpen(false));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull());
-    // What the button of Notes' search does (`note-filter-bar.tsx`).
-    act(() => void openSetting("notes-search"));
-    await waitFor(() =>
-      expect(document.querySelector('[data-place-stone="settings"]')).not.toBeNull(),
-    );
   });
 });
 
@@ -387,7 +435,7 @@ describe("the group Accounts", () => {
       `${alice.userId}, syncing`,
       `${bob.userId}, offline`,
       "Add account",
-      "Incognito for everyone",
+      "Incognito by default",
       "Do not disturb",
     ]);
     act(() => accountStatusStore.getState().setStatus(alice.accountId, "online"));
@@ -424,6 +472,53 @@ describe("the group Accounts", () => {
     await settle(520);
     fireEvent.click(acts.getByRole("menuitem", { name: "Sign out…" }), { detail: 1 });
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+  });
+
+  it("hears no second press either where rows went: one that folded, or an account that is gone", async () => {
+    await open([alice, bob, carol]);
+    const acts = await unfold(carol);
+    fireEvent.click(acts.getByRole("menuitem", { name: /^Incognito/ }));
+    const row = item(/^@alice/);
+    await settle(520);
+    // What was under it goes, and the account's own rows with it.
+    fireEvent.click(item(/^@carol/), { detail: 1 });
+    expect(item(/^@carol/)).toHaveAttribute("aria-expanded", "false");
+    vi.mocked(dndSetGlobal).mockClear();
+    const dnd = group().getByRole("menuitemcheckbox", { name: "Do not disturb" });
+    fireEvent.click(dnd, { detail: 2 });
+    expect(dndSetGlobal).not.toHaveBeenCalled();
+    await settle(520);
+    fireEvent.click(dnd, { detail: 1 });
+    expect(dndSetGlobal).toHaveBeenCalledOnce();
+
+    fireEvent.click(row, { detail: 1 });
+    await settle(520);
+    act(() => accountsStore.getState().removeAccount(alice.accountId));
+    fireEvent.click(item(/^@bob/), { detail: 1 });
+    expect(item(/^@bob/)).toHaveAttribute("aria-expanded", "false");
+    await settle(520);
+    fireEvent.click(item(/^@bob/), { detail: 1 });
+    expect(item(/^@bob/)).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("hears the first press at once: the rows the menu begins with moved nothing", async () => {
+    await open();
+    await openOptions();
+    fireEvent.click(item(/^@bob/), { detail: 1 });
+    expect(item(/^@bob/)).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it.each(["Enter", " "])("turns a switch once while a key (%j) is held on it", async (key) => {
+    await open();
+    await openOptions();
+    const dnd = group().getByRole("menuitemcheckbox", { name: "Do not disturb" });
+    vi.mocked(dndSetGlobal).mockClear();
+    dnd.focus();
+    // As a browser does: each repeat presses the button, unless the key was taken.
+    for (let n = 0; n < 6; n += 1)
+      if (fireEvent.keyDown(dnd, { key, repeat: n > 0 })) fireEvent.click(dnd, { detail: 0 });
+    fireEvent.keyUp(dnd, { key });
+    expect(vi.mocked(dndSetGlobal).mock.calls).toEqual([[true]]);
   });
 
   it("hangs from the button however long the menu is, so that the second press of two closes it", async () => {

@@ -20,7 +20,7 @@ import {
   standsOn,
 } from "@/test/places-list-rig";
 import { goToView, inTheShell, mayLeave, roomBox } from "@/test/river-in-the-shell-rig";
-import { back, opened, rig, river, settle } from "@/test/river-map-rig";
+import { back, gate, opened, rig, river, settle } from "@/test/river-map-rig";
 import { PlacesList, type PlacesListProps } from "./places-list";
 
 vi.mock("@/lib/contributions/journey-shell", async () => ({
@@ -163,6 +163,50 @@ describe("the first press, while the list is still on its way", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(roomBox()).not.toHaveAttribute("data-hidden");
     await waitFor(() => expect(words()).toHaveFocus());
+  });
+});
+
+describe("the first press, from a stone or before there is one", () => {
+  const onStone = () => river().querySelector<HTMLElement>("[data-stone-button]") as HTMLElement;
+
+  it.each<[string, (fail: () => Promise<void>) => unknown]>([
+    ["it is taken back", () => press("Escape")],
+    ["the list does not come", (fail) => fail()],
+  ])("gives the focus back to the stone where %s", async (_, ends) => {
+    let fail = (_: Error) => {};
+    const placesList = () => new Promise<never>((_, not) => (fail = not));
+    await inTheShell({ more: { placesList, say: vi.fn() } });
+    act(() => onStone().focus());
+    fireEvent.click(button());
+    await settle();
+    // What a browser does with the focus in what goes out of reach.
+    expect(onStone().closest("[inert]")).not.toBeNull();
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    await ends(() => act(async () => fail(new Error("offline"))));
+    await waitFor(() => expect(onStone()).toHaveFocus());
+    expect(onStone().closest("[inert]")).toBeNull();
+  });
+
+  it("covers also a map that is drawn only after it", async () => {
+    const drives = gate(() => true);
+    drives.shut();
+    const going = inTheShell({ gate: drives });
+    await waitFor(() => button());
+    expect(document.querySelector(".journey-plane")).toBeNull();
+    fireEvent.click(button());
+    await settle();
+    await drives.open();
+    await act(async () => void (await going));
+    const stone = await waitFor(() => {
+      const el = document.querySelector('[data-place="river"]');
+      if (el === null) throw new Error("not drawn yet");
+      return el;
+    });
+    await screen.findByRole("list", { name: "Places" });
+    expect(stone).toHaveAttribute("inert");
+    press("Escape");
+    await waitFor(() => expect(list()).toBeNull());
+    expect(stone).not.toHaveAttribute("inert");
   });
 });
 

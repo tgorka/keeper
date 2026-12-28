@@ -50,8 +50,6 @@ import {
   honorRemoteDeletions,
   hotkeyGet,
   hotkeySet,
-  incognitoGetGlobal,
-  incognitoSetGlobal,
   iosOpenAppSettings,
   launchAtLoginGet,
   launchAtLoginSet,
@@ -81,7 +79,11 @@ import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useSettingLocked } from "@/lib/stores/config-layers";
 import { useEncryptionStatus } from "@/lib/stores/encryption-status";
-import { incognitoStore } from "@/lib/stores/incognito";
+import {
+  readIncognitoDefault,
+  turnIncognitoDefault,
+  useGlobalIncognito,
+} from "@/lib/stores/incognito";
 import { keyBackupStore, useKeyBackupStatus } from "@/lib/stores/key-backup";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { ANDROID_FACTS, DESKTOP_FACTS } from "@/lib/stores/platform";
@@ -867,66 +869,32 @@ export function BackgroundSection({ open }: { open: boolean }) {
 }
 
 /**
- * Privacy section (Story 8.1): the global Incognito default `Switch`, bound to
- * `incognitoSetGlobal`. Reads its initial state via `incognitoGetGlobal()` on open and
- * mirrors the new value into the incognito store so open chats reflect it. On a persist
- * failure the toggle reverts (honest — never claims a state that was not saved).
+ * Privacy section (Story 8.1): the global Incognito default `Switch`, by the same store and the same
+ * two calls as Options and the palette (`stores/incognito.ts`), which open chats follow. It turns once
+ * the change was kept (honest — never claims a state that was not saved).
  */
 export function PrivacySection({ open }: { open: boolean }) {
-  // `undefined` = still loading; otherwise the resolved global default.
-  const [enabled, setEnabled] = useState<boolean | undefined>(undefined);
+  // The store's: what is kept, wherever it was turned. The switch waits until that was asked.
+  const enabled = useGlobalIncognito();
+  const [asked, setAsked] = useState(false);
   const incognitoLocked = useSettingLocked("incognito.global");
   const undoSendLocked = useSettingLocked("undo_send.window");
   const undoSendAgentLocked = useSettingLocked("undo_send.agent_window");
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
-    setEnabled(undefined);
-    let cancelled = false;
-    void incognitoGetGlobal()
-      .then((value) => {
-        if (!cancelled) {
-          setEnabled(value);
-        }
-      })
-      .catch((raw: unknown) => {
-        logFailure("settings.incognitoGetGlobal")(raw);
-        if (!cancelled) {
-          setEnabled(false);
-        }
-      });
+    if (!open) return;
+    setAsked(false);
+    let live = true;
+    void readIncognitoDefault().then(() => {
+      if (live) setAsked(true);
+    });
     return () => {
-      cancelled = true;
+      live = false;
     };
   }, [open]);
 
-  // Monotonic token so a failed persist only reverts when no newer toggle superseded it.
-  const writeId = useRef(0);
-
-  const onCheckedChange = (next: boolean) => {
-    writeId.current += 1;
-    const id = writeId.current;
-    const prev = enabled ?? false;
-    setEnabled(next);
-    // Mirror the new global into the store immediately for the global selector, then
-    // bump the policy version once the write lands so any open chat re-reads its fully
-    // resolved effective state (the chip/ring reconcile without a room reopen).
-    incognitoStore.getState().applyGlobal(next);
-    void incognitoSetGlobal(next)
-      .then(() => {
-        incognitoStore.getState().bumpPolicyVersion();
-      })
-      .catch((raw: unknown) => {
-        logFailure("settings.incognitoSetGlobal")(raw);
-        if (id === writeId.current) {
-          setEnabled(prev);
-          incognitoStore.getState().applyGlobal(prev);
-          incognitoStore.getState().bumpPolicyVersion();
-        }
-      });
-  };
+  const onCheckedChange = (next: boolean) =>
+    void turnIncognitoDefault(next).catch(logFailure("settings.incognitoSetGlobal"));
 
   // Undo-Send windows in seconds (Story 8.3; per room kind since Story 101.3):
   // `undefined` = still loading, else the resolved 0..=60 value (0 sends at once).
@@ -952,8 +920,8 @@ export function PrivacySection({ open }: { open: boolean }) {
           <FileControlled settingKey="incognito.global" />
           <Switch
             id="incognito-global"
-            checked={enabled ?? false}
-            disabled={enabled === undefined || incognitoLocked}
+            checked={enabled}
+            disabled={!asked || incognitoLocked}
             onCheckedChange={onCheckedChange}
           />
         </div>

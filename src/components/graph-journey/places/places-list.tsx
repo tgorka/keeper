@@ -139,7 +139,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     if (typed.length === 0) return;
     let at = rows.findIndex(({ key }) => key === wanted);
     for (const key of typed) {
-      if (key === "Enter" && at >= 0) return go(rows[at], false);
+      if (key === "Enter" && at >= 0) return queueMicrotask(() => go(rows[at], false));
       at = rowFrom(key, at) ?? at;
     }
     if (at >= 0) stand(at);

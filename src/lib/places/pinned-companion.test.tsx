@@ -123,7 +123,7 @@ describe("the row in Places (all-in-river E04-REQ-03)", () => {
     return <output>{rows.map((row) => `${row.place}: ${nameOf(row)}`).join("\n")}</output>;
   }
 
-  it("is there under the conversation's own name while one is pinned, and leads to its stone", () => {
+  it("is there under the conversation's own name while one is pinned, for the menu alone had it", () => {
     const pin = (label: string | null) =>
       act(() =>
         resetPinnedCompanionForTest(

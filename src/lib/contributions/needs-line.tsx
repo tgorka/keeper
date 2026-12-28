@@ -12,6 +12,7 @@ import {
   CloudOff,
   LogIn,
   Mic,
+  MicOff,
   ShieldAlert,
   TriangleAlert,
   VenetianMask,
@@ -31,7 +32,7 @@ import { useStore } from "zustand";
 import { useAccountStatusShown } from "@/components/account/account-status-line";
 import { formatElapsed } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
-import { incognitoGetGlobal, syncNow } from "@/lib/ipc/client";
+import { syncNow } from "@/lib/ipc/client";
 import { openSetting } from "@/lib/open-setting";
 import { needing } from "@/lib/places/all-places";
 import { useAllPlaces } from "@/lib/places/all-places-here";
@@ -43,13 +44,14 @@ import { syncSignal, useSignal } from "@/lib/places/signals";
 import { followPresses, meantForAnother } from "@/lib/presses";
 import { OFFLINE_PILL_TEXT, useShellOffline } from "@/lib/stores/account-status";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
-import { incognitoStore, useGlobalIncognito } from "@/lib/stores/incognito";
+import { readIncognitoDefault, useGlobalIncognito } from "@/lib/stores/incognito";
 
 /** Below this much of map there is no room for the words beside Options. */
 export const LINE_NEEDS_PX = 1_150;
 
 const ICON = {
   recording: Mic,
+  silent: MicOff,
   stands: TriangleAlert,
   // As the foot of the menu has them.
   "sign-in": LogIn,
@@ -66,6 +68,7 @@ const iconOf = ({ what, clock }: Need) =>
 /** Where it leads, in words. */
 const WAY = {
   recording: "Go to Recordings",
+  silent: "Go to Recordings",
   stands: "Go to Recordings",
   "sign-in": "Go to the account",
   blocked: "Go to the account",
@@ -95,12 +98,7 @@ async function stop({ stop }: Need): Promise<void> {
 export default function NeedsLine() {
   useEffect(() => showAlso([THE_LINE]), []);
   // Settings and the open chat keep it from here on; until one of them has asked, nobody knows it.
-  useEffect(() => {
-    void incognitoGetGlobal().then(
-      (on) => incognitoStore.getState().applyGlobal(on),
-      logFailure("places.incognito"),
-    );
-  }, []);
+  useEffect(() => void readIncognitoDefault(), []);
   const places = useStore(publishedStore, (s) => s.places);
   const recordings = places.find(({ id }) => id === "recordings");
   const sync = useSignal(syncSignal);
@@ -236,11 +234,16 @@ function Said({
   const onFocus = (event: FocusEvent<HTMLElement>) => {
     held.current = event.currentTarget;
   };
+  const incognito = [need, beside].find((one) => one?.what === "incognito");
   return (
     <>
       {/* It stood before its words came, so they are heard, once for each change. */}
       <p ref={status} role="status" className="sr-only">
-        {need?.text ?? ""}
+        {need === null || need === incognito ? "" : need.text}
+      </p>
+      {/* By itself: it is told as it comes, and not again when it has the line or gives it up. */}
+      <p className="sr-only" aria-live="polite">
+        {incognito?.text}
       </p>
       {need !== null && Icon !== null && (
         <>
@@ -263,22 +266,18 @@ function Said({
           </span>
         </>
       )}
-      {/* Told once as it comes, also where the map is too narrow to show it: the words above are another thing's meanwhile. */}
-      <span className="sr-only" aria-live="polite">
-        {beside?.text}
-      </span>
       {beside !== null && (
         <>
           <button
             type="button"
             className="needs-beside"
             aria-label={`Also ${beside.text.toLowerCase()}`}
-            title={WAY[beside.what]}
+            title={`${beside.text}\n${WAY[beside.what]}`}
             onFocus={onFocus}
             onClick={leadBeside}
           >
             <VenetianMask aria-hidden />
-            <span className="needs-words">{beside.text}</span>
+            <span className="needs-words">{(!whole && beside.short) || beside.text}</span>
           </button>
           <span className="needs-mark" aria-hidden>
             <VenetianMask />

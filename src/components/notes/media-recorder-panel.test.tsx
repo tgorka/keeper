@@ -7,14 +7,17 @@
  * cards have tests of their own and are drawn as placeholders here.
  */
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { START_RECORDING_LABEL } from "@/components/layout/recording-pane";
+import { LID_WITHOUT_LABEL } from "@/components/recording/lid-question";
 import type * as SessionHook from "@/hooks/use-recording-session";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import { hiddenViewSentence } from "@/lib/go-to-view";
 import type * as IpcClient from "@/lib/ipc/client";
 import type { RecordingStartedVm, RecordingStatusVm } from "@/lib/ipc/client";
+import { LID_TITLE } from "@/lib/recording-lid";
 import { homeStore } from "@/lib/stores/hidden-views";
+import { recordingSourceStore, resetRecordingSourceForTest } from "@/lib/stores/recording-source";
 import { homeVm } from "@/test/home-vm";
 import {
   MediaRecorderPanel,
@@ -167,6 +170,21 @@ describe("MediaRecorderPanel", () => {
     expect(replaceSource.mock.invocationCallOrder[0]).toBeLessThan(
       saveNote.mock.invocationCallOrder[0] ?? 0,
     );
+  });
+
+  it("asks first where the closed lid has switched the microphone off", async () => {
+    onTestFinished(resetRecordingSourceForTest);
+    const own = { id: "own", name: "MacBook Air Microphone", isDefault: true, isOff: true };
+    recordingSourceStore.setState({
+      sources: { displays: [], applications: [], microphones: [own], cameras: [] },
+    });
+    render(<MediaRecorderPanel {...props()} />);
+    fireEvent.click(await screen.findByRole("button", { name: START_RECORDING_LABEL }));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(LID_TITLE);
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: LID_WITHOUT_LABEL }));
+    await waitFor(() => expect(saveNote).toHaveBeenCalledTimes(1));
+    expect(start.mock.calls[0]?.slice(2, 4)).toEqual([false, null]);
   });
 
   it("names nothing when the start was refused", async () => {

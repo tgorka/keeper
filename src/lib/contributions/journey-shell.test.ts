@@ -38,14 +38,6 @@ describe("the node of a file that was made this moment", () => {
   });
 });
 
-describe("the accounts in Options", () => {
-  it("are the app window's alone: a node's window has no dialog that asks, a phone's and a tablet's drawer has them", () => {
-    expect(desktopJourneyShell.Accounts).toBeDefined();
-    for (const shell of [detachedJourneyShell, phoneJourneyShell, tabletJourneyShell])
-      expect(shell.Accounts).toBeUndefined();
-  });
-});
-
 describe("the side menu in Options", () => {
   it("is the app window's alone, and says how it stands now", () => {
     const { sideMenu } = desktopJourneyShell;

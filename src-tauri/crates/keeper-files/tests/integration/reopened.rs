@@ -855,6 +855,10 @@ fn everything_else_goes_on(fate: Fate) {
             let mut lines = report.problems.iter().filter(|line| line.path == name);
             let waits = lines.any(|line| line.problem == WriteBackProblem::AfterASave);
             assert!(waits, "{fate:?}: {name} {when}: {report:?}");
+            // What the first of the two waits for is not said beside it.
+            let mut lines = report.problems.iter().filter(|line| line.path == name);
+            let network = lines.any(|line| line.problem == WriteBackProblem::WaitingForNetwork);
+            assert!(!network, "{fate:?}: {name} {when}: {report:?}");
         }
         assert!(report.settling.is_empty(), "{fate:?} {when}: {report:?}");
     };

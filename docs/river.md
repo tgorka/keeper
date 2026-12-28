@@ -108,21 +108,24 @@ client keeps the keys it takes. **What you type
 right after a press is for what you pressed**, also while keeper is busy or a folder is still being read: it is in the field of the search or
 of `Filter inside …`, or chooses a row under `Places`, and never pins or steps on the map.
 
-**What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
+**What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, and first what you can mend: a
 recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
-there); one that was paused by itself; your keeper account, when you have to sign in again or it was blocked; no connection to your chats; a
-drive that is offline for long, was not read, or has files that were not sent; settings that are of yesterday, for your account cannot be reached; incognito for every chat. A file in two versions waits without harm, so the line does not say it: the flag of Sync, its
-row under `Places` and the notices do, and the stone of Sync says over such files what happened and what a press does. A press leads there:
-to the account in Settings, or to Chats, which are tried again. Of your account and your chats the map's bar says it in a word (`Sign in`, `Account blocked`, `Offline`); the sentence is in a view's own bar, in
-`Options` and where the pointer rests. **Incognito stays in sight whatever else there is to say**: it stands beside
-the other thing, in words, and beside a recording on a map narrower than 1400 px by its mask. On an ordinary day nothing stands there. On a map narrower than
+there), or, where it hears nothing, `Microphone silent` or `No sound recorded` with `Stop`; one that was paused by itself; your keeper account, when you have to sign in again; a
+drive that is offline for long, was not read, or has files that were not sent; no connection to your chats; your keeper account, when it was
+blocked; settings that are of yesterday, for your account cannot be reached; incognito by default, for an account or a chat may have its own. When your drives and your chats are
+offline together it says the one word `Offline`; and `Messages` says that too, in `Places` and on its flag, where it would have nothing else to
+say. A file in two versions waits without harm, so the line does not say it: the flag of Sync, its row under `Places` and the notices do, and
+the stone of Sync says over such files what happened and what a press does. A press on the line leads there:
+to the account in Settings, or to Chats, which are tried again. Of your account and your chats the map's bar says it in a word (`Sign in`, `Offline`, `Account blocked`), and of incognito `Incognito`; the sentence is in a view's own bar, in
+`Options` and where the pointer rests. **Incognito by default stays in sight whatever else there is to say**, from when it is kept until it is no more, wherever it was turned: it stands beside
+the other thing, in words, and by its mask alone on a map narrower than 1300 px, or than 1400 px beside a recording. On an ordinary day nothing stands there. On a map narrower than
 1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it, and incognito a second one. A view in full screen has it in
 its own bar, beside `Places`. That button says to who hears the screen how many places need them.
 
 **Your accounts are in `Options`**, in a group of their own before the look of the map. Each has a row that says when it is `syncing`,
-`offline` or `needs verification`, and unfolds, by a press or by `→`, into what can be done with it: filter the chats by it, Settings, verify this
-device, what keeper can sync of a Beeper account, incognito for it alone, and last `Sign out…`. Under the accounts stand `Add account`,
-`Share this setup` where you are signed in to a keeper account, `Incognito for everyone`, `Do not disturb`, and `Exit full screen` while
+`offline` or `needs verification`, and `incognito` or `not incognito` where its own setting differs from the default (`incognito not read` where nobody knows it), and unfolds, by a press or by `→`, into what can be done with it: filter the chats by it, Settings, verify this
+device, what keeper can sync of a Beeper account, its own incognito (`As by default`, `On` or `Off`), and last `Sign out…`. Under the accounts stand `Add account`,
+`Share this setup` where you are signed in to a keeper account, `Incognito by default`, `Do not disturb`, and `Exit full screen` while
 the window is in it. Signing out asks as it does from the menu, about the account you pressed, and deleting an archive goes on asking for the
 account's name to be typed. `Options` signs nobody out by itself. The menu has all of it too, where it is shown. A node's own window, a phone and a tablet have no such group.
 

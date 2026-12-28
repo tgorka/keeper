@@ -34,7 +34,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Lamp } from "@/components/ui/lamp";
 import { IconHint, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useKept } from "@/hooks/use-kept";
+import { NOT_READ, useKept } from "@/hooks/use-kept";
 import {
   type AccountChoice,
   type AccountPress,
@@ -90,15 +90,16 @@ function SyncGlyph({ status }: { status: ConnectionStatus | undefined }) {
 }
 
 /** One of several for one account, as a submenu of radio items. */
-function ChoiceSubmenu({ act, accountId }: { act: AccountChoice; accountId: string }) {
+function ChoiceSubmenu({ act }: { act: AccountChoice }) {
   const { mark: Mark, label, options } = act;
-  const [value, choose] = useKept(accountId, act.read, act.choose);
+  const [value, choose] = useKept(`accounts.${act.id}`, act.read, act.choose);
+  // None is marked where it could not be read: `As by default` would say something of it.
   const chosen = options.find((option) => option.value === (value ?? null));
   return (
     <DropdownMenuSub>
       <DropdownMenuSubTrigger>
         {Mark && <Mark aria-hidden="true" />}
-        {label}
+        {value === NOT_READ ? `${label}, ${value}` : label}
       </DropdownMenuSubTrigger>
       <DropdownMenuSubContent>
         <DropdownMenuRadioGroup value={chosen?.id}>
@@ -106,7 +107,7 @@ function ChoiceSubmenu({ act, accountId }: { act: AccountChoice; accountId: stri
             <DropdownMenuRadioItem
               key={option.id}
               value={option.id}
-              onSelect={() => choose(option.value, value ?? null)}
+              onSelect={() => choose(option.value)}
             >
               {option.label}
             </DropdownMenuRadioItem>
@@ -123,8 +124,8 @@ function ChoiceSubmenu({ act, accountId }: { act: AccountChoice; accountId: stri
  */
 function SwitchItem({ act }: { act: AccountSwitch }) {
   const { mark: Mark, label } = act;
-  const [value, turn] = useKept(act.id, act.read, act.turn);
-  const on = value ?? false;
+  const [value, turn] = useKept(`accounts.${act.id}`, act.read, act.turn);
+  const on = value === true;
   return (
     // A `menuitemcheckbox`, not a `menuitem` with a tick drawn on it (Story 49).
     // The tick was the whole of the state and a tick is a picture: to anyone not
@@ -139,7 +140,7 @@ function SwitchItem({ act }: { act: AccountSwitch }) {
         // Keep the menu open so the trailing check reflects the new state in place.
         e.preventDefault();
       }}
-      onCheckedChange={() => turn(!on, on)}
+      onCheckedChange={() => turn(!on)}
     >
       {Mark && <Mark aria-hidden="true" />}
       {label}
@@ -328,7 +329,7 @@ function AccountRowMenu({
         <DropdownMenuSeparator />
         <PressItem act={settingsAct(showVerifyBadge)} />
         {coverage !== null && <PressItem act={coverage} />}
-        <ChoiceSubmenu act={incognitoAct(account)} accountId={account.accountId} />
+        <ChoiceSubmenu act={incognitoAct(account)} />
         <SwitchItem act={DO_NOT_DISTURB} />
         <DropdownMenuSeparator />
         <PressItem act={signOutAct(account)} />

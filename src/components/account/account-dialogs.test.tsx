@@ -17,6 +17,7 @@ import { signOutAct } from "@/lib/account-acts";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
 import { accountsStore } from "@/lib/stores/accounts";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { lateClick } from "@/test/late-click";
 
 const account = (name: string, provider: AccountVm["provider"] = "password"): AccountVm => ({
   accountId: `id-${name}`,
@@ -104,6 +105,47 @@ describe("a question about an account", () => {
       await screen.findByRole("heading", { name: "Sign out, keep local archive" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("hears no second click of two, neither as it opens nor when its red button becomes the other one", async () => {
+    render(<AccountDialogs />);
+    const red = (name: string) => screen.getByRole("button", { name });
+    const keep = "Sign out, keep local archive";
+    const ripe = () => act(() => new Promise((done) => setTimeout(done, 520)));
+    ask(alice);
+    await screen.findByRole("alertdialog");
+    // By a pointer: a click counts from one, a key's has none.
+    fireEvent.click(red(keep), { detail: 2 });
+    expect(question()).toBeInTheDocument();
+
+    await ripe();
+    fireEvent.click(red("…and delete this Account's archive"), { detail: 1 });
+    // What stands there now would turn it back.
+    fireEvent.click(red("Keep archive instead"), { detail: 2 });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: alice.userId } });
+    fireEvent.click(red("Sign out and delete archive"), { detail: 2 });
+    await ripe();
+    fireEvent.click(red("Keep archive instead"), { detail: 1 });
+    fireEvent.click(red("…and delete this Account's archive"), { detail: 2 });
+    fireEvent.click(red(keep), { detail: 2 });
+    expect(signOut).not.toHaveBeenCalled();
+  });
+
+  it("counts a click from when it was made, and lets a person answer whatever else lies on the screen", async () => {
+    render(<AccountDialogs />);
+    const red = () => screen.getByRole("button", { name: "Sign out, keep local archive" });
+    const after = (ms: number) => act(() => new Promise((done) => setTimeout(done, ms)));
+    fireEvent.pointerDown(document.body, { pointerId: 7 });
+    ask(alice);
+    await screen.findByRole("alertdialog");
+    await after(620);
+    // The second of two, made as the question came and heard only now.
+    lateClick(red(), 500);
+    expect(signOut).not.toHaveBeenCalled();
+    // A palm lies there since before the question, or a release was never heard of.
+    lateClick(red(), 0, 1);
+    await waitFor(() => expect(signOut).toHaveBeenCalledExactlyOnceWith(alice.accountId));
+    fireEvent.pointerUp(document.body, { pointerId: 7 });
   });
 
   it("is gone with the shell, and waits for nobody", async () => {

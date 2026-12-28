@@ -311,8 +311,14 @@ private func listMicrophones() -> [[String: Any]] {
     }
     let discovery = AVCaptureDevice.DiscoverySession(
         deviceTypes: deviceTypes, mediaType: .audio, position: .unspecified)
+    // Which one "System default input" is, and whether it hears anything: a person who
+    // starts with the lid closed is asked first.
+    let standard = AVCaptureDevice.default(for: .audio)?.uniqueID
     return discovery.devices.map { device in
-        ["id": device.uniqueID, "name": device.localizedName]
+        [
+            "id": device.uniqueID, "name": device.localizedName,
+            "isDefault": device.uniqueID == standard, "isOff": device.isSwitchedOffByTheLid,
+        ]
     }
 }
 
@@ -521,6 +527,13 @@ while let line = readLine(strippingNewline: true) {
             cameraEnabled: cameraEnabled, cameraDeviceId: cameraDeviceId,
             segmentMB: segmentMB, maxSegmentSeconds: maxSegmentSeconds, fps: fps,
             codec: codec, scalePercent: scalePercent, audioOnly: audioOnly)
+        continue
+    case "quietMicAlarm":
+        // The person knows that the microphone is silent and goes on without it.
+        // With no active session, or no alarm, there is nothing to quiet.
+        response = ["id": id, "result": ["quieted": captureEngine.isActive]]
+        _ = writeLine(response)
+        captureEngine.quietMicAlarm()
         continue
     case "simulateMicRemoval":
         // Story 19.4: drive the IDENTICAL mic-loss branch a real hardware

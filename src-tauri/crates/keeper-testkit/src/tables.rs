@@ -3,7 +3,7 @@
 //! what the server answers as the test sets it.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use keeper_ports::{
@@ -25,6 +25,12 @@ pub struct Tables {
     pub remote: Mutex<Vec<Row>>,
     /// What [`Replica::granted`] answers, whatever is asked.
     pub granted: Mutex<Vec<String>>,
+    /// The tables none of whose units is held here.
+    pub ungranted: Mutex<Vec<String>>,
+    /// The rows the next round brings: they are at the server, and not here.
+    pub coming: Mutex<Vec<(String, Value)>>,
+    /// The server answers no round.
+    pub is_unheard: AtomicBool,
     state: watch::Sender<ReplicaState>,
 }
 
@@ -63,6 +69,9 @@ impl Tables {
             revision: AtomicUsize::new(1),
             remote: Mutex::default(),
             granted: Mutex::default(),
+            ungranted: Mutex::default(),
+            coming: Mutex::default(),
+            is_unheard: AtomicBool::new(false),
             state: watch::Sender::new(ReplicaState {
                 link: LinkState::Connected,
                 outbox: 0,
@@ -223,7 +232,12 @@ impl Replica for Tables {
         Ok(Vec::new())
     }
     /// Every unit there is.
-    fn granted(&self, _: &str, _: &str) -> Result<Vec<String>, ReplicaError> {
+    fn granted(&self, table: &str, _: &str) -> Result<Vec<String>, ReplicaError> {
+        let ungranted = self.ungranted.lock();
+        let ungranted = ungranted.unwrap_or_else(PoisonError::into_inner);
+        if ungranted.iter().any(|held| held == table) {
+            return Ok(Vec::new());
+        }
         Ok(self
             .granted
             .lock()
@@ -253,6 +267,19 @@ impl Replica for Tables {
         no()
     }
     fn sync_now(&self) {}
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        while self.is_unheard.load(Ordering::SeqCst) {
+            if gives_up() {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut coming = self.coming.lock().unwrap_or_else(PoisonError::into_inner);
+        for (table, row) in coming.drain(..) {
+            self.put(&table, row);
+        }
+        Ok(true)
+    }
     fn state(&self) -> ReplicaState {
         *self.state.borrow()
     }

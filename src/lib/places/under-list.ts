@@ -11,20 +11,22 @@ export const askedFrom = (): HTMLElement | null => asker;
 export function coverRiver(view: Element | null): () => void {
   const { activeElement, body } = document;
   asker = activeElement instanceof HTMLElement && activeElement !== body ? activeElement : null;
-  const plane = view?.querySelector(".journey-plane");
-  if (plane == null) return () => {};
+  if (view === null) return () => {};
+  const from = asker;
   const under = new Set<Element>();
   const cover = () => {
-    for (const stone of plane.querySelectorAll('[data-place="river"]:not([inert])')) {
+    for (const stone of view.querySelectorAll('.journey-plane [data-place="river"]:not([inert])')) {
       stone.setAttribute("inert", "");
       under.add(stone);
     }
   };
   cover();
   const drawn = new MutationObserver(cover);
-  drawn.observe(plane, { childList: true, subtree: true });
+  drawn.observe(view, { childList: true, subtree: true });
   return () => {
     drawn.disconnect();
     for (const stone of under) stone.removeAttribute("inert");
+    // Taken back before the list came, or it never came: nobody else gives the focus back.
+    if (document.activeElement === body && from?.isConnected) from.focus({ preventScroll: true });
   };
 }

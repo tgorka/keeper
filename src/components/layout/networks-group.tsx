@@ -16,7 +16,7 @@
  * "Unmute Network" toggle (Story 10.2, FR-52). Muting is keeper-local, persisted in
  * `keeper.db`; every Chat bridged to that Network stops posting notifications while
  * unread still accrues. The muted state is Rust-authoritative — the row loads it via
- * {@link networkMuteGet} and reflects it with a bell-off glyph.
+ * {@link readNetworkMute} and reflects it with a bell-off glyph.
  *
  * **It folds, and it survives the menu folding** (Story 45.20, UX-DR81), on the
  * same terms as SPACES: the group used to vanish from the collapsed rail, so
@@ -34,7 +34,7 @@
  */
 
 import { BellOff, Radio } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect } from "react";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { FoldableGroup, type GroupPlace } from "@/components/layout/sidebar-group";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -46,17 +46,21 @@ import {
 } from "@/components/ui/context-menu";
 import { useLongPress } from "@/hooks/use-long-press";
 import { useShellLayout } from "@/hooks/use-shell-layout";
-import { logFailure, sayFailure } from "@/lib/failure";
+import { sayFailure } from "@/lib/failure";
 import type { NetworkVm } from "@/lib/ipc/client";
-import { networkMuteGet, networkMuteSet, setNetworkFilter } from "@/lib/ipc/client";
-import { networksStore, useNetworksStore } from "@/lib/stores/networks";
+import { setNetworkFilter } from "@/lib/ipc/client";
+import {
+  networksStore,
+  readNetworkMute,
+  toggleNetworkMute,
+  useNetworksStore,
+} from "@/lib/stores/networks";
 import { cn } from "@/lib/utils";
 
 /**
  * One Network row: the single-select filter chip wrapped in a mute context menu.
- * The muted state is loaded on mount (fail-open to "not muted") and reflected with a
- * bell-off glyph; a monotonic `writeId` guards a slow failed toggle from clobbering a
- * newer successful one.
+ * The muted state is read on mount into the store every row of this Network draws from
+ * (fail-open to "not muted"), and reflected with a bell-off glyph.
  */
 function NetworkRow({
   network,
@@ -67,30 +71,14 @@ function NetworkRow({
   isActive: boolean;
   collapsed: boolean;
 }) {
-  const [muted, setMuted] = useState<boolean | undefined>(undefined);
-  const writeId = useRef(0);
+  const muted = useNetworksStore((state) => state.muted[network.name]);
   // Phone touch idiom (Story 13.6): a long-press opens the same mute-toggle
   // ContextMenu the desktop right-click does; the native callout is suppressed.
   const { phone } = useShellLayout();
   const longPress = useLongPress();
 
   useEffect(() => {
-    let cancelled = false;
-    void networkMuteGet(network.name)
-      .then((v) => {
-        if (!cancelled) {
-          setMuted(v);
-        }
-      })
-      .catch((raw: unknown) => {
-        logFailure("networks.muteGet")(raw);
-        if (!cancelled) {
-          setMuted(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
+    void readNetworkMute(network.name);
   }, [network.name]);
 
   const onRowClick = () => {
@@ -108,20 +96,7 @@ function NetworkRow({
     }
   };
 
-  const onToggleMute = () => {
-    writeId.current += 1;
-    const id = writeId.current;
-    const prev = muted ?? false;
-    const next = !prev;
-    setMuted(next);
-    void networkMuteSet(network.name, next).catch((raw: unknown) => {
-      logFailure("networks.muteSet")(raw);
-      // Revert only if no newer toggle superseded this one.
-      if (id === writeId.current) {
-        setMuted(prev);
-      }
-    });
-  };
+  const onToggleMute = () => void toggleNetworkMute(network.name);
 
   return (
     <ContextMenu>

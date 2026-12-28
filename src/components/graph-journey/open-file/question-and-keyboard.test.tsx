@@ -9,6 +9,7 @@ import { filesReadonlyGet, filesReadonlyText, journeyHoldClose } from "@/lib/ipc
 import { openOnRiver, requestRiverPlace } from "@/lib/places/requested-place";
 import { chooseRoomSize } from "@/lib/room/rooms";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import { lateClick } from "@/test/late-click";
 import { list, onAWideMap, openList, press, row, standsOn } from "@/test/places-list-rig";
 import { goToView, inTheShell, roomBox } from "@/test/river-in-the-shell-rig";
 import { flags, gate, rig, river, settle, shellWith } from "@/test/river-map-rig";
@@ -154,6 +155,19 @@ describe("the question about unsaved words hears only what was meant for it", ()
     fireEvent.keyUp(choice(), { key: "Enter", code: "Enter" });
     expect(enter(false)).toBe(true);
     fireEvent.click(discard());
+    await waitFor(() => expect(question()).toBeNull());
+  });
+
+  it("not the second click of two on what led to it, though it falls on Discard", async () => {
+    await inTheFile();
+    fireEvent.click(flag("Recordings"), { detail: 1 });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(discard(), { detail: 2 });
+    await settle(600);
+    // On a slow machine it is heard late, and is the second of two all the same.
+    lateClick(discard(), 550);
+    expect(question()).not.toBeNull();
+    fireEvent.click(discard(), { detail: 1 });
     await waitFor(() => expect(question()).toBeNull());
   });
 

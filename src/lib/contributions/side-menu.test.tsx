@@ -532,7 +532,7 @@ describe("without the menu, by the keyboard alone", () => {
       "Settings",
       "Sign out…",
       "Add account",
-      "Incognito for everyone",
+      "Incognito by default",
       "Do not disturb",
     ])
       expect([...met]).toContain(act);

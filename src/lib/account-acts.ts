@@ -23,15 +23,13 @@ import {
   dndGetGlobal,
   dndSetGlobal,
   incognitoGetAccount,
-  incognitoGetGlobal,
   incognitoSetAccount,
-  incognitoSetGlobal,
 } from "@/lib/ipc/client";
 import { accountStore } from "@/lib/stores/account";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
 import { accountsStore } from "@/lib/stores/accounts";
 import { addAccountStore } from "@/lib/stores/add-account";
-import { incognitoStore } from "@/lib/stores/incognito";
+import { incognitoStore, turnIncognitoDefault } from "@/lib/stores/incognito";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { verificationStore } from "@/lib/stores/verification";
 
@@ -56,7 +54,7 @@ export interface AccountPress extends Act {
 export interface AccountSwitch extends Act {
   kind: "switch";
   read(): Promise<boolean>;
-  /** Rejects where it was not kept; that is in the log then. */
+  /** Rejects where it was not kept. */
   turn(on: boolean): Promise<void>;
 }
 
@@ -64,6 +62,7 @@ export interface AccountSwitch extends Act {
 export interface AccountChoice extends Act {
   kind: "choice";
   options: readonly { id: string; label: string; value: boolean | null }[];
+  /** Rejects where it cannot be read: then nobody knows it, and it is none of the options. */
   read(): Promise<boolean | null>;
   choose(value: boolean | null): Promise<void>;
 }
@@ -77,16 +76,6 @@ export const ADD_KEEPER_ACCOUNT_LABEL = "keeper account…";
 export const CHANGE_KEEPER_ACCOUNT_LABEL = "Change keeper account…";
 /** Settings › Account's "Add a device or a person", reachable from here too. */
 export const SHARE_KEEPER_ACCOUNT_LABEL = "Show setup QR code…";
-
-/** Logs, and tells whoever pressed that it was not kept. */
-const kept = async (change: Promise<void>, seam: string): Promise<void> => {
-  try {
-    await change;
-  } catch (raw) {
-    logFailure(seam)(raw);
-    throw raw;
-  }
-};
 
 export const filterAct = (account: AccountVm, filtered: boolean): AccountPress => ({
   kind: "press",
@@ -127,7 +116,7 @@ export const coverageAct = (account: AccountVm): AccountPress | null =>
     : null;
 
 /**
- * Per-Account Incognito, tri-state (Story 8.1): "Inherit global" (`null`), "On" (`true`), "Off" (`false`). Precedence still
+ * Per-Account Incognito, tri-state (Story 8.1): "As by default" (`null`), "On" (`true`), "Off" (`false`). Precedence still
  * resolves in Rust — this only sets the account scope.
  */
 export const incognitoAct = ({ accountId }: AccountVm): AccountChoice => ({
@@ -136,17 +125,13 @@ export const incognitoAct = ({ accountId }: AccountVm): AccountChoice => ({
   label: "Incognito",
   mark: VenetianMask,
   options: [
-    { id: "inherit", label: "Inherit global", value: null },
+    { id: "inherit", label: "As by default", value: null },
     { id: "on", label: "On", value: true },
     { id: "off", label: "Off", value: false },
   ],
-  read: () =>
-    incognitoGetAccount(accountId).catch((raw: unknown) => {
-      logFailure("incognito.getAccount")(raw);
-      return null;
-    }),
+  read: () => incognitoGetAccount(accountId),
   choose: async (value) => {
-    await kept(incognitoSetAccount(accountId, value), "incognito.setAccount");
+    await incognitoSetAccount(accountId, value);
     // Nudge any open chat for this account to re-read its effective state so the
     // header chip and composer ring reconcile without a room reopen (Story 8.1).
     incognitoStore.getState().bumpPolicyVersion();
@@ -177,44 +162,19 @@ export const DO_NOT_DISTURB: AccountSwitch = {
       logFailure("dnd.getGlobal")(raw);
       return false;
     }),
-  turn: (on) => kept(dndSetGlobal(on), "dnd.setGlobal"),
+  turn: (on) => dndSetGlobal(on),
 };
 
-let turned = 0;
-/** The default for every chat (Story 8.1), as Settings › Privacy has it. The chats and the line at the right of the bar follow. */
-export const INCOGNITO_FOR_EVERYONE: AccountSwitch = {
-  kind: "switch",
-  id: "incognito-everyone",
-  label: "Incognito for everyone",
+/**
+ * The default for every chat (Story 8.1), under the name it has in Settings › Privacy: an account or a chat may have its own. How it
+ * stands is the store's (`stores/incognito.ts`), which the chats and the line at the right of the bar follow.
+ */
+export const INCOGNITO_BY_DEFAULT = {
+  id: "incognito-default",
+  label: "Incognito by default",
   mark: VenetianMask,
-  read: async () => {
-    const asked = turned;
-    try {
-      const on = await incognitoGetGlobal();
-      if (asked === turned) incognitoStore.getState().applyGlobal(on);
-    } catch (raw) {
-      logFailure("incognito.getGlobal")(raw);
-    }
-    // Where it cannot be read it stays as it was last known, never off by itself.
-    return incognitoStore.getState().global;
-  },
-  turn: async (on) => {
-    turned += 1;
-    const mine = turned;
-    const { global: was, applyGlobal, bumpPolicyVersion } = incognitoStore.getState();
-    // That it is on is said at once, that it is off only once it is.
-    if (on) applyGlobal(true);
-    try {
-      await kept(incognitoSetGlobal(on), "incognito.setGlobal");
-    } catch (raw) {
-      if (mine === turned) applyGlobal(was);
-      throw raw;
-    }
-    if (mine !== turned) return;
-    applyGlobal(on);
-    bumpPolicyVersion();
-  },
-};
+  turn: turnIncognitoDefault,
+} as const;
 
 export const EXIT_FULL_SCREEN: AccountPress = {
   kind: "press",

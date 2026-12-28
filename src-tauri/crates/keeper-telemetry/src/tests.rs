@@ -1858,6 +1858,7 @@ fn only_microphone_warning_codes_map_to_a_cause() {
         ("micLost", Some(MicLossCause::Removed)),
         ("micStalled", Some(MicLossCause::Stalled)),
         ("micSilent", Some(MicLossCause::Silent)),
+        ("nothingHeard", Some(MicLossCause::Silent)),
         ("cameraLost", None),
         ("echoReferenceStale", None),
         ("unknown", None),

@@ -72,6 +72,8 @@ const open = async (now = quiet) => {
 };
 const line = () => document.querySelector(".journey-topline > .needs-line") as HTMLElement;
 const said = () => within(line()).getByRole("status").textContent;
+/** What tells of incognito, and of nothing else. */
+const toldOfIncognito = () => line().querySelector("[aria-live]")?.textContent;
 const stop = () => within(line()).getByRole("button", { name: "Stop the recording and save it" });
 const go = () => within(line()).queryByRole("button", { name: /^(Recording|Sync|Incognito)/ });
 
@@ -83,7 +85,10 @@ describe("the line", () => {
     const bar = [...(line().parentElement as HTMLElement).children];
 
     act(() => incognitoStore.getState().applyGlobal(true));
-    expect(said()).toBe("Incognito");
+    expect(toldOfIncognito()).toBe("Incognito by default");
+    // On the map its word, and it is called by the name of the switch: an account or a chat may have its own.
+    expect(go()).toHaveAccessibleName("Incognito by default");
+    expect(go()).toHaveTextContent(/^Incognito$/);
     publish(
       record({ tone: "live", text: "Recording, 1 minute", clock: { baseMs: 0, sinceMs: 1 } }),
     );
@@ -92,9 +97,10 @@ describe("the line", () => {
     expect(go()).toHaveAccessibleName("Recording");
     expect(line().querySelector(".needs-clock")).toHaveAttribute("aria-hidden", "true");
     publish(quiet);
-    expect(said()).toBe("Incognito");
-    act(() => incognitoStore.getState().applyGlobal(false));
     expect(said()).toBe("");
+    expect(toldOfIncognito()).toBe("Incognito by default");
+    act(() => incognitoStore.getState().applyGlobal(false));
+    expect(toldOfIncognito()).toBe("");
     // Nothing beside it came, went or changed its place.
     expect([...(line().parentElement as HTMLElement).children]).toEqual(bar);
   });
@@ -177,7 +183,7 @@ describe("the line", () => {
   it("knows incognito from the start, though nobody opened Settings or a chat", async () => {
     ipc.incognito = true;
     await open();
-    expect(said()).toBe("Incognito");
+    expect(toldOfIncognito()).toBe("Incognito by default");
   });
 
   it("has what it speaks of asked for wherever the person is, and nothing else", async () => {
@@ -233,7 +239,10 @@ describe("the keeper account and Chats", () => {
     expect(said()).toBe("Recording paused");
     publish(quiet);
     expect(said()).toBe(GRANT);
+    // What passes comes before what nobody at this computer can change.
     account("blocked", BLOCKED);
+    expect(said()).toBe(OFFLINE_PILL_TEXT);
+    chatsAre("online");
     expect(said()).toBe(BLOCKED);
     // The map's bar has room for a word of it, and says all of it to who hears it and where the pointer rests.
     const shown = line().querySelector(".needs-go") as HTMLElement;
@@ -241,8 +250,6 @@ describe("the keeper account and Chats", () => {
     expect(shown).toHaveAccessibleName(`Account blocked. ${BLOCKED}`);
     expect(shown.title).toContain(BLOCKED);
     account("ready", "Up to date.");
-    expect(said()).toBe(OFFLINE_PILL_TEXT);
-    chatsAre("online");
     expect(said()).toBe("");
     account("offline", "Offline. These settings are of yesterday.");
     expect(said()).toBe("Offline. These settings are of yesterday.");
@@ -287,24 +294,52 @@ describe("the keeper account and Chats", () => {
 });
 
 describe("incognito", () => {
-  const beside = () => within(line()).queryByRole("button", { name: "Also incognito" });
+  const beside = () => within(line()).queryByRole("button", { name: "Also incognito by default" });
 
   it("stays in sight beside whatever else has the line, is told as it comes, and leads to its switch", async () => {
     ipc.offline = true;
     await open();
     await waitFor(() => expect(said()).toBe("Sync: not checked"));
     expect(beside()).toBeNull();
-    const told = line().querySelector("[aria-live]");
     act(() => incognitoStore.getState().applyGlobal(true));
-    expect(told).toHaveTextContent("Incognito");
+    expect(toldOfIncognito()).toBe("Incognito by default");
     expect(said()).toBe("Sync: not checked");
     publish(runs);
-    expect(beside()).toHaveTextContent("Incognito");
+    expect(beside()).toHaveTextContent(/^Incognito$/);
     fireEvent.click(beside() as HTMLElement);
     await waitFor(() => expect(settingsStoneStore.getState().focusId).toBe("incognito-global"));
 
     act(() => incognitoStore.getState().applyGlobal(false));
     expect(beside()).toBeNull();
+  });
+
+  it("is told once, whether it has the line or stands beside another", async () => {
+    await open();
+    const regions = [...line().querySelectorAll('[role="status"], [aria-live]')];
+    expect(regions).toHaveLength(2);
+    /** What each region said, as it said it: all that changed is told at once when somebody waits, and so after every step. */
+    const heard: string[] = [];
+    const follow = new MutationObserver((changes) => {
+      for (const region of new Set(
+        changes.map(({ target }) => regions.find((r) => r.contains(target))),
+      ))
+        if (region?.textContent) heard.push(region.textContent);
+    });
+    follow.observe(line(), { childList: true, characterData: true, subtree: true });
+    const waits = () => act(async () => {});
+    act(() => incognitoStore.getState().applyGlobal(true));
+    await waits();
+    for (const places of [runs, quiet, runs]) {
+      publish(places);
+      await waits();
+    }
+    follow.disconnect();
+    expect(heard).toEqual(["Incognito by default", "Recording paused", "Recording paused"]);
+    expect(regions.map((one) => one.textContent)).toEqual([
+      "Recording paused",
+      "Incognito by default",
+    ]);
+    expect(regions.every((one) => one.isConnected)).toBe(true);
   });
 
   it("stands in the bar of a room in full screen too", async () => {
@@ -314,7 +349,9 @@ describe("incognito", () => {
     await screen.findByRole("textbox", { name: "Words" });
     fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
     const inBar = within(roomBox() as HTMLElement);
-    expect(await inBar.findByRole("button", { name: "Also incognito" })).toBeInTheDocument();
+    expect(
+      await inBar.findByRole("button", { name: "Also incognito by default" }),
+    ).toBeInTheDocument();
   });
 });
 
@@ -360,11 +397,15 @@ describe("where there is no room for it", () => {
     act(() => incognitoStore.getState().applyGlobal(true));
     expect(line().querySelectorAll(".needs-mark")).toHaveLength(2);
     expect(document.getElementById("journey-options-need")).toHaveTextContent(
-      "Recording paused, Incognito",
+      "Recording paused, Incognito by default",
     );
     fireEvent.click(options());
     await screen.findByRole("menu");
-    expect(entries().slice(0, 3)).toEqual(["Recording paused", "Stop the recording", "Incognito"]);
+    expect(entries().slice(0, 3)).toEqual([
+      "Recording paused",
+      "Stop the recording",
+      "Incognito by default",
+    ]);
     fireEvent.click(within(screen.getByRole("menu")).getAllByRole("menuitem")[2]);
     await waitFor(() => expect(settingsStoneStore.getState().focusId).toBe("incognito-global"));
   });
