@@ -544,3 +544,38 @@
     padding: 4px;
   }
 }
+
+/* ── What stands on the stone in the river gives way ─────────────────────────────────────────── */
+
+/* Under the list of all places that stone stays mounted, as it was left, with nothing of it seen or reached but the rock itself. */
+.journey-plane[data-listing] [data-place="river"]
+  > :not(.journey-expanded-boulder, .journey-expanded-flag, .place-stone-cloth) {
+  visibility: hidden;
+}
+
+/* Under that list, under a view and under an open file: whole and at once, whatever on it animates all of itself (`room.css`). */
+.journey-plane:is([data-listing], [data-roomed], [data-filed]) [data-place="river"] * {
+  transition: none;
+}
+
+/* The list is still on its way. What comes in a moment does not flicker before it. */
+.places-waits {
+  position: absolute;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  color: var(--journey-ink);
+  font-size: 15px;
+  animation: places-waits 1ms 300ms backwards;
+}
+
+/* On a map without a stone it has no rock to stand on. */
+.journey-map > .places-waits {
+  inset: 72px 16px auto;
+}
+
+@keyframes places-waits {
+  from {
+    opacity: 0;
+  }
+}

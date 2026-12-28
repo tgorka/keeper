@@ -1,7 +1,10 @@
 /** The list of all places over a view of keeper's, and what is left of it in Options. */
+
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentType } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { followSlot } from "@/components/agents-inside/slot";
 import type { CompanionInsideRect } from "@/lib/ipc/companion-inside";
 import { chooseRoomSize } from "@/lib/room/rooms";
@@ -163,17 +166,114 @@ describe("the first press, while the list is still on its way", () => {
   });
 });
 
+describe("what gives way to the list", () => {
+  /** The app's own styles, and a control that animates all of itself, as keeper's buttons, badges and switches do. */
+  const dressed = (...files: string[]) => {
+    const sheet = document.createElement("style");
+    sheet.textContent = [
+      ".transition-all { transition: all 150ms; }",
+      ...files.map((file) => readFileSync(resolve(__dirname, file), "utf8")),
+    ].join("\n");
+    document.head.append(sheet);
+    onTestFinished(() => sheet.remove());
+  };
+  const control = (into: Element) => {
+    const button = document.createElement("button");
+    button.className = "transition-all";
+    into.append(button);
+    return () => {
+      const { visibility, transition } = getComputedStyle(button);
+      return { visibility, transition };
+    };
+  };
+  const GONE = { visibility: "hidden", transition: "none" };
+  const never = () => new Promise<never>(() => {});
+
+  // jsdom runs no transition: that none is begun is what the computed style says, and that the eye sees none is for a browser.
+  it("takes a view away whole and at once, and out of reach in the same drawing", async () => {
+    dressed("../../room/room.css");
+    await inTheShell({ more: { placesList: never } });
+    await inRoom("files");
+    const box = roomBox() as HTMLElement;
+    const looks = control(box);
+    expect(looks()).toEqual({ visibility: "visible", transition: "all 150ms" });
+    const seen: { hidden: boolean; inert: boolean }[] = [];
+    const drawn = new MutationObserver(() =>
+      seen.push({ hidden: box.hasAttribute("data-hidden"), inert: box.hasAttribute("inert") }),
+    );
+    drawn.observe(box, { attributes: true });
+    await pressPlaces(false);
+    // The list is not there, nor will it be: this is what stands while it is waited for.
+    expect(list()).toBeNull();
+    expect(looks()).toEqual(GONE);
+    await settle();
+    expect(seen.length).toBeGreaterThan(0);
+    for (const one of seen) expect(one).toEqual({ hidden: true, inert: true });
+    press("Escape");
+    expect(box).not.toHaveAttribute("inert");
+    expect(looks().visibility).toBe("visible");
+    drawn.disconnect();
+  });
+
+  it("takes the stone under it away the same way, and says that the list is coming", async () => {
+    dressed("../river-controls.css");
+    await inTheShell({ more: { placesList: never } });
+    const looks = control(river().querySelector(".journey-face") as Element);
+    expect(looks().visibility).toBe("visible");
+    fireEvent.click(button());
+    expect(looks()).toEqual(GONE);
+    const says = screen.getByText("Opening Places…");
+    expect(says).toHaveAttribute("role", "status");
+    // Not before 300 ms: what comes in a moment does not flicker before it.
+    expect(getComputedStyle(says).animation).toContain("300ms");
+    press("Escape");
+    expect(screen.queryByText("Opening Places…")).toBeNull();
+    expect(looks().visibility).toBe("visible");
+  });
+
+  it.each([
+    [
+      "an open file",
+      "../open-file/open-file.css",
+      '<div class="journey-file-box" data-hidden=""></div>',
+    ],
+    [
+      "the stone under a view",
+      "../river-controls.css",
+      '<div class="journey-plane" data-roomed=""><ul><li data-place="river"></li></ul></div>',
+    ],
+    [
+      "the stone under a file",
+      "../river-controls.css",
+      '<div class="journey-plane" data-filed=""><ul><li data-place="river"></li></ul></div>',
+    ],
+  ])("lets nothing linger of %s", (_, file, html) => {
+    dressed(file);
+    const page = document.createElement("div");
+    page.innerHTML = html;
+    document.body.append(page);
+    onTestFinished(() => page.remove());
+    const looks = control(page.querySelector("li") ?? (page.firstElementChild as Element));
+    expect(looks().transition).toBe("none");
+  });
+});
+
 describe("over a stone with a native view", () => {
-  it("hides that view while it stands there, and gives it back", async () => {
+  it.each([
+    ["while it stands there", false],
+    ["from the press on, while it is on its way", true],
+  ])("hides that view %s, and gives it back", async (_, waits) => {
     const boxes = new Map<Element, DOMRect>();
     const measured = Element.prototype.getBoundingClientRect;
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
       this: Element,
     ) {
-      if (this.matches("[data-places-list]")) return new DOMRect(300, 120, 700, 660);
+      if (this.matches("[data-places-list], .places-waits")) return new DOMRect(300, 120, 700, 660);
       return boxes.get(this) ?? measured.call(this);
     });
-    const { view } = await inTheShell();
+    const { view } = await inTheShell(
+      waits ? { more: { placesList: () => new Promise(() => {}) } } : {},
+    );
     view.container.id = "root";
     const slot = document.createElement("section");
     boxes.set(slot, new DOMRect(350, 230, 640, 503));
@@ -183,10 +283,15 @@ describe("over a stone with a native view", () => {
     follower.wants(true);
     const shown = () => said[said.length - 1]?.shown;
     await waitFor(() => expect(shown()).toBe(true));
-    await openList();
+    if (waits) fireEvent.click(button());
+    else await openList();
     await waitFor(() => expect(shown()).toBe(false));
+    // The stone it may stand on is out of reach as well.
+    const stone = document.querySelector('[data-place="river"]');
+    expect(stone).toHaveAttribute("inert");
     press("Escape");
     await waitFor(() => expect(shown()).toBe(true));
+    expect(stone).not.toHaveAttribute("inert");
     follower.stop();
   });
 });

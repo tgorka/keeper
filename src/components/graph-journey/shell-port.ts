@@ -304,6 +304,9 @@ export interface JourneyShell {
   Accounts?: ComponentType<MenuPartProps>;
   /** keeper's side menu, which Options shows and hides (E04-REQ-04). Absent where there is none, as `placesList` is. */
   sideMenu?: { shown(): boolean; toggle(): void; chord(): string };
+  /** Puts what stands in the river out of reach, from the press that asks for that list until the answer is called. Given wherever the
+   * list is, and not imported: what the map loads first keeps its size. */
+  coverRiver?(view: Element | null): () => void;
   /** The one thing that needs the person, right before Options, once the map has drawn (E04-REQ-02). Absent where `placesList` is. */
   Line?: ComponentType;
   /**

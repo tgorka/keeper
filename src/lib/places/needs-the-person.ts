@@ -105,19 +105,29 @@ function recordingNeed(place: Needing["recordings"]): Need | null {
 }
 
 function syncNeed(read: SyncRead): Need | null {
-  const { tone, text } = syncReading({ ...read, vm: read.vm && steady(read.vm, read.offline) });
+  const { tone, text } = syncReading({ ...read, vm: read.vm && pressing(read.vm, read.offline) });
   if (tone !== "warn") return null;
   // A drive's own name keeps its letters.
   const said = /^(Offline|Not checked)$/.test(text) ? text.toLowerCase() : text;
   return { what: "sync", text: `Sync: ${said}` };
 }
 
-/** A link that drops for a moment is no trouble, as it is no notice: only what is offline for long is offline here. */
-const steady = (vm: DrivesSyncVm, offline: SyncRead["offline"]): DrivesSyncVm => ({
+/**
+ * What of `vm` cannot wait. A link that drops for a moment is no trouble, as it is no notice: only what is offline for long is offline
+ * here. Nor is a file in two versions: nothing is lost and nothing stops, it may lie there for weeks, and the line would say so every day.
+ * The flag of Sync, its row under `Places` and the notices say it.
+ */
+const pressing = (vm: DrivesSyncVm, offline: SyncRead["offline"]): DrivesSyncVm => ({
   ...vm,
-  domains: vm.domains.map((domain) =>
-    domain.link === "offline" && offline[domain.domain] === undefined
-      ? { ...domain, link: "connecting" }
-      : domain,
-  ),
+  domains: vm.domains.map((domain) => ({
+    ...domain,
+    link:
+      domain.link === "offline" && offline[domain.domain] === undefined
+        ? "connecting"
+        : domain.link,
+    drives: domain.drives.map(({ card, ...drive }) => ({
+      ...drive,
+      card: { ...card, writeBack: card.writeBack && { ...card.writeBack, conflicts: [] } },
+    })),
+  })),
 });

@@ -486,9 +486,16 @@ describe("which viewer (E02-REQ-33)", () => {
     expect(kept.draft).toBe(`# unsaved\n${kept.baseText}`);
     // The person closes the window: the page asks, and the window is still there.
     const asked = vi.mocked(journeyHoldClose).mock.lastCall?.[0];
+    const text = document.querySelector<HTMLElement>(".cm-content") as HTMLElement;
+    act(() => text.focus());
     act(() => asked?.());
-    fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Save & continue" })).toHaveFocus(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
     expect(onClose).not.toHaveBeenCalled();
+    // Whoever stays goes on writing where they were.
+    expect(text).toHaveFocus();
     act(() => asked?.());
     fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
     expect(onClose).toHaveBeenCalledTimes(1);

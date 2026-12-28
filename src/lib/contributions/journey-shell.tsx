@@ -65,6 +65,7 @@ import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, drawnStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { coverRiver } from "@/lib/places/under-list";
 import { sideMenuKeys, toggleSideMenu } from "@/lib/side-menu";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { openCompanion } from "@/lib/stores/companion-inside";
@@ -76,6 +77,7 @@ import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { sideMenuStore } from "@/lib/stores/side-menu";
+import { awaitField } from "@/lib/typed-ahead";
 
 export { companionShell, setSubjectLoaderForTest };
 
@@ -151,17 +153,41 @@ const LateLine = lazy(async (): Promise<{ default: ComponentType }> => {
     return { default: () => null };
   }
 });
+const loadPlacesList = async () =>
+  (await import("@/components/graph-journey/places/places-list")).PlacesList;
+/** The list is drawn by then, and has taken what was typed for it: else it was not wanted any more, or did not come. */
+const DRAWN_MS = 300;
+/** By a press: what is typed until the list is there chooses a row of it, and is no key of the map's. */
+const placesList = () => {
+  const over = awaitField();
+  return loadPlacesList().finally(() => void setTimeout(over, DRAWN_MS));
+};
+
+/** Not every webview tells when it is idle: then this long after the map has drawn. */
+const IDLE_MS = 1_500;
+/** Runs `then` once the window has nothing better to do; the answer calls it off. */
+function whenIdle(then: () => void): () => void {
+  if (typeof requestIdleCallback === "function") {
+    const asked = requestIdleCallback(then, { timeout: IDLE_MS * 4 });
+    return () => cancelIdleCallback(asked);
+  }
+  const timer = setTimeout(then, IDLE_MS);
+  return () => clearTimeout(timer);
+}
+
 function Line() {
   const drawn = useStore(drawnStore, (s) => s.drawn);
+  // The list of places comes ahead of its press, for that one is waited for; what fails here is said by the press.
+  useEffect(() => {
+    if (drawn)
+      return whenIdle(() => void loadPlacesList().catch(logFailure("journey.placesAhead")));
+  }, [drawn]);
   return drawn ? (
     <Suspense fallback={null}>
       <LateLine />
     </Suspense>
   ) : null;
 }
-
-const placesList = async () =>
-  (await import("@/components/graph-journey/places/places-list")).PlacesList;
 
 /** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
 const desktopJourneyRecovery: JourneyRecovery = {
@@ -280,6 +306,7 @@ export const desktopJourneyShell: JourneyShell = {
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   placesList,
+  coverRiver,
   Line,
   Accounts: AccountsInOptions,
   sideMenu: {

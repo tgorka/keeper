@@ -82,7 +82,8 @@ function follow(): () => void {
         if (document.visibilityState === "hidden") forgetAll();
       },
     ],
-    [window, "blur", forgetAll],
+    // The window's own: what loses the focus inside it is heard here as well, and a key goes on being held then.
+    [window, "blur", ({ target }) => !(target instanceof Element) && forgetAll()],
   ];
   for (const [target, name, hear] of heard) target.addEventListener(name, hear, true);
   return () => {
@@ -110,10 +111,14 @@ export function followPresses(): () => void {
   };
 }
 
+/** Whether something is held since before `atMs`: a key that repeats, or a pointer that is let go only now. */
+export const heldSince = (atMs: number): boolean =>
+  [...presses.values()].some((beganMs) => beganMs <= atMs);
+
 /**
  * Whether a press now was meant for what stood there before rows moved at `atMs`: it comes right after,
  * or something is held since before. A click without any press, a screen reader's, counts after that
  * moment as any other.
  */
 export const meantForAnother = (atMs: number): boolean =>
-  Date.now() - atMs < RIPE_MS || [...presses.values()].some((beganMs) => beganMs <= atMs);
+  Date.now() - atMs < RIPE_MS || heldSince(atMs);
