@@ -25,7 +25,7 @@ export const DOMAINS_READING = "Reading your domains…";
 export const DOMAINS_EMPTY = "This device opens no domain yet.";
 export const DOMAINS_READ_FAILED = "Could not read your domains.";
 export const DOMAINS_REMOVED =
-  "This device was removed from the server. Its copies stay on it, readable, and none syncs.";
+  "The server does not recognise this device, so none of its copies syncs. They stay here, and keeper keeps asking.";
 export const ONLY_YOU = "Only you";
 export const PEOPLE_UNREAD = "People not on this device yet";
 export const LEFT_TITLE = "Domains you left";

@@ -47,7 +47,8 @@ pub(crate) enum Unreachable {
 /// server or another than the target's is known at once; not paired, once
 /// the agents server has read the setting (its status names `stored`).
 /// Only the target's server, paired (or not read yet), is waited for
-/// (Review 3 (Neon), finding 8).
+/// (Review 3 (Neon), finding 8); also one that did not know this device the
+/// last time, for its next answer may.
 pub(crate) fn reachable(
     target_server: &str,
     stored: Option<&str>,
@@ -60,7 +61,7 @@ pub(crate) fn reachable(
     if stored != target_server {
         return Err(Unreachable::OtherServer);
     }
-    if status_server == Some(stored) && phase != HqPhase::Paired {
+    if status_server == Some(stored) && !matches!(phase, HqPhase::Paired | HqPhase::Removed) {
         return Err(Unreachable::NotPaired);
     }
     Ok(())
@@ -170,13 +171,15 @@ mod tests {
             reachable(TARGET, Some(other), Some(other), HqPhase::Paired),
             Err(Unreachable::OtherServer)
         );
-        for phase in [HqPhase::NotPaired, HqPhase::Removed] {
-            assert_eq!(
-                reachable(TARGET, Some(TARGET), Some(TARGET), phase),
-                Err(Unreachable::NotPaired),
-                "{phase:?}"
-            );
-        }
+        assert_eq!(
+            reachable(TARGET, Some(TARGET), Some(TARGET), HqPhase::NotPaired),
+            Err(Unreachable::NotPaired)
+        );
+        assert_eq!(
+            reachable(TARGET, Some(TARGET), Some(TARGET), HqPhase::Removed),
+            Ok(()),
+            "its next answer may know this device again"
+        );
         assert_eq!(
             reachable(TARGET, Some(TARGET), None, HqPhase::NoServer),
             Ok(()),
