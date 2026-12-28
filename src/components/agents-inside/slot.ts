@@ -3,7 +3,7 @@
  * at most once a frame and only when it changed. While something of keeper's would stand over it the
  * client is hidden, and it returns once that is gone. So it is where the slot is out of reach, under an
  * open file or an unfolded search, and until what the slot stands on has come to rest: a native view
- * fades and moves with nothing.
+ * fades and moves with nothing. It goes at once, and comes only when what its place is free in is drawn.
  */
 
 import { type RefObject, useEffect, useRef, useState } from "react";
@@ -21,6 +21,16 @@ const ZERO_RECT: CompanionInsideRect = { x: 0, y: 0, width: 0, height: 0, shown:
  * has seen it; to hide the client for the moment between would take the keyboard from whoever writes in it.
  */
 const TOAST_STAYS_MS = 300;
+
+/**
+ * The client comes so many frames after its place is free. It is there as soon as the shell is told, and keeper's page is drawn later:
+ * told in the frame that takes a list away, it lay on that list for one more, and on its way between the stone and the whole window for
+ * two where neither was drawn yet (`scripts/companion-live/joint.py`, `over_places`). The page begins a frame once the one before it is
+ * drawn, and the second of them is there by then on every screen.
+ */
+export const DRAWN_FRAMES = 2;
+/** A window that is minimised, hidden or on another workspace gets no frames: then the clock ends the wait. */
+export const DRAWN_BY_MS = 250;
 
 const HUNDREDTH = 100;
 const px = (value: number) => Math.round(value * HUNDREDTH) / HUNDREDTH;
@@ -81,13 +91,21 @@ export function followSlot(
   let last: CompanionInsideRect | null = null;
   let frame = 0;
   let toastSince: number | null = null;
+  /** The frames since the place is free, while the client is still on its way there. */
+  let freeFor = 0;
+  let drawnBy: ReturnType<typeof setTimeout> | undefined;
+  const noWait = () => {
+    freeFor = 0;
+    clearTimeout(drawnBy);
+    drawnBy = undefined;
+  };
   const tell = (place: CompanionInsideRect) => {
     if (same(last, place)) return;
     last = place;
     say(place);
     onPlace(place);
   };
-  const measure = () => {
+  const measure = (byTheClock: boolean) => {
     frame = 0;
     const area = slot.getBoundingClientRect();
     const over = wanted ? floating(root, slot) : [];
@@ -104,6 +122,16 @@ export function followSlot(
       !moving &&
       slot.closest(OUT_OF_REACH) === null &&
       !covered(over, area);
+    if (shown && last?.shown !== true && !byTheClock && freeFor < DRAWN_FRAMES) {
+      freeFor += 1;
+      drawnBy ??= setTimeout(() => {
+        cancelAnimationFrame(frame);
+        measure(true);
+      }, DRAWN_BY_MS);
+      ask();
+      return;
+    }
+    noWait();
     tell({
       x: px(area.left),
       y: px(area.top),
@@ -115,7 +143,7 @@ export function followSlot(
     if (moving || over.length + said.length > 0) ask();
   };
   const ask = () => {
-    if (frame === 0) frame = requestAnimationFrame(measure);
+    if (frame === 0) frame = requestAnimationFrame(() => measure(false));
   };
   const size = new ResizeObserver(ask);
   size.observe(slot);
@@ -136,6 +164,7 @@ export function followSlot(
     },
     stop() {
       cancelAnimationFrame(frame);
+      noWait();
       size.disconnect();
       page.disconnect();
       window.removeEventListener("resize", ask);
