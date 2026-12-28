@@ -24,7 +24,7 @@ export const hiddenMenuIsBack = (): void => void toast.dismiss(FIRST_TIME);
 /** Once for each device, on the first start without the menu. It goes by itself, and asks nothing. */
 export function tellOfHiddenMenu(): void {
   toldOfSideMenu();
-  toast(
+  toast.message(
     `The side menu is hidden. Places has every view, and ${sideMenuKeys()} brings the menu back.`,
     {
       id: FIRST_TIME,

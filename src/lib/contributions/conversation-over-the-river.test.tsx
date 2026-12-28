@@ -27,6 +27,7 @@ import {
   openCompanion,
   resetCompanionInsideForTest,
   returnToCompanion,
+  riverMeasured,
   shrinkCompanion,
 } from "@/lib/stores/companion-inside";
 import { homeStore } from "@/lib/stores/home";
@@ -35,7 +36,7 @@ import { sideMenuStore } from "@/lib/stores/side-menu";
 import { homeVm } from "@/test/home-vm";
 import { list, onAWideMap, ownBack, press, standsOn } from "@/test/places-list-rig";
 import { roomBox } from "@/test/river-in-the-shell-rig";
-import { back, crumbs, enter, NOTES, settle } from "@/test/river-map-rig";
+import { back, crumbs, NOTES, settle } from "@/test/river-map-rig";
 import {
   drawShell,
   mapStands,
@@ -291,6 +292,8 @@ describe("the conversation on its stone and in the whole window", () => {
     fireEvent.click(screen.getByRole("button", { name: "Put away" }));
     await waitFor(() => expect(standsOn()).toBeNull());
     await waitFor(() => expect(shown()).toBe(false));
+    // The feeds say how large the map is, and there are none here.
+    act(() => riverMeasured({ width: WIDE, height: 900 }));
     // What a press on the flag does (`places/companion.tsx`).
     act(() => returnToCompanion());
     await waitFor(() => expect(standsOn()).toBe("conversation"));
@@ -426,7 +429,8 @@ describe("the keys of the conversation without the rail", () => {
   it("leads back by the arrow beside the search to where that says, over the conversation too", async () => {
     drawConversing();
     await mapStands();
-    await enter("Notes");
+    fireEvent.click(await screen.findByRole("button", { name: "Enter Notes" }));
+    await screen.findByRole("list", { name: "Notes entries" });
     await openHere();
     press("k", { altKey: true });
     await waitFor(() => expect(whole()).toHaveAttribute("inert"));

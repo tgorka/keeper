@@ -288,7 +288,7 @@ describe("what leads somewhere asks the room first", () => {
     await waitFor(() => expect(door.leave).toHaveBeenCalled());
     await settle();
     expect(document.querySelector("[data-place-stone]")).toBeNull();
-    act(() => door.leave.mock.lastCall?.[0]());
+    act(() => door.leave.mock.lastCall?.[0]?.());
     await waitFor(() => expect(document.querySelector("[data-place-stone]")).not.toBeNull());
   });
 
@@ -351,7 +351,7 @@ describe("what is asked for from outside, or once more", () => {
     await settle();
     expect(door.leave).toHaveBeenCalledOnce();
     expect(asked()).toBe(before);
-    act(() => door.leave.mock.lastCall?.[0]());
+    act(() => door.leave.mock.lastCall?.[0]?.());
     await waitFor(() => expect(asked()).toBeGreaterThan(before));
   });
 
@@ -405,7 +405,7 @@ describe("what is asked for from outside, or once more", () => {
     fireEvent.keyDown(bar(), { key: "ArrowDown" });
     expect(door.leave).toHaveBeenCalledOnce();
     tell(null);
-    act(() => door.leave.mock.lastCall?.[0]());
+    act(() => door.leave.mock.lastCall?.[0]?.());
     expect(document.activeElement?.closest("[data-search-answer]")).not.toBeNull();
   });
 
@@ -416,7 +416,7 @@ describe("what is asked for from outside, or once more", () => {
     expect(door.leave).toHaveBeenCalledOnce();
     expect(document.querySelector("[data-filter-field]")).toBeNull();
     tell(null);
-    act(() => door.leave.mock.lastCall?.[0]());
+    act(() => door.leave.mock.lastCall?.[0]?.());
     await waitFor(() => expect(document.querySelector("[data-filter-field]")).toHaveFocus());
     expect(crumbs()).not.toMatch(/Sync/);
   });
@@ -654,7 +654,7 @@ function renderGroundHarness(
         leave: (go, stays) =>
           passGuard(() => {
             setActive(null);
-            queueMicrotask(go);
+            queueMicrotask(() => go?.());
           }, stays),
         open: (target, stays) => passGuard(() => setActive(target as RoomView), stays),
         within: () => roomHandle.current?.within() ?? false,
