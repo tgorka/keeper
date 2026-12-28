@@ -161,6 +161,11 @@ export interface RiverTick {
 /** How long the map waits before it asks a drive that was not here again, and at most. */
 export const FIRST_WAIT_MS = 5_000;
 const LONGEST_WAIT_MS = 300_000;
+/** How often a map of which nothing is here is asked for by itself, each time after twice the wait. */
+export const BARE_TRIES = 5;
+
+/** Which drives these are, in whatever order. */
+const drivesKey = (drives: readonly DomainVm[]): string => drives.map(driveKey).sort().join("\n");
 
 /** How many recent watch events a tick keeps. */
 export const TICKS_KEPT = 32;
@@ -239,8 +244,8 @@ function mergeBankFromFrame(
   return cache;
 }
 
-/** The map's data; with `start`, its first frame is that node's on that domain, not the root; `queries` as {@link Atlas.queries}. */
-export function useRiver(start?: RiverFocus, queries = true): River {
+/** The map's data; with `start`, its first frame is that node's on that domain, not the root; `queries` as {@link Atlas.queries}; `asks` for a graph that is not here yet. */
+export function useRiver(start?: RiverFocus, queries = true, asks = false): River {
   const client = useMemo<CoreClient>(() => coreClient(), []);
   /** The focus to open once the domains answer: `start`, or a `goTo` that came before them. */
   const wanted = useRef<RiverFocus | null>(start ?? null);
@@ -448,7 +453,7 @@ export function useRiver(start?: RiverFocus, queries = true): River {
           wanted.current = null;
           request = { ...FIRST_REQUEST, focus: atlas.idOf(domain, focus.node) };
         } else if (answer.domains.length === 0) {
-          setState((s) => ({ ...s, status: "no-domain", domains: [], atlas: null }));
+          setState((s) => ({ ...s, status: "no-domain", domains: [], atlas: null, frame: null }));
           return;
         }
         setState((s) => ({ ...s, domains: answer.domains, atlas, absent: null }));
@@ -470,21 +475,26 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     };
   }, [loadDomains]);
 
-  // A device that is paired while the map says "No drive" has one then, and is asked again: also where that
-  // was told while the drives were being read, and their answer is from before.
+  // This device's domains changed, as when it was just paired: other drives are read, and a map of the same
+  // stays as it is. A change that came while they were being read is looked at after that.
   const moved = useRef(false);
-  const none = state.status === "no-domain";
+  const lookAgain = useCallback(() => {
+    moved.current = false;
+    client.call("app.domains", {}).then(({ domains }) => {
+      const now = latest.current;
+      if (!live.current) return;
+      if (now.status === "loading") moved.current = true;
+      else if (drivesKey(domains) !== drivesKey(now.domains)) loadDomains();
+    }, logFailure("journey.domainsMoved"));
+  }, [client, loadDomains]);
+  const reading = state.status === "loading";
   useEffect(() => {
-    const again = () => {
-      moved.current = false;
-      loadDomains();
-    };
-    if (none && moved.current) again();
+    if (!reading && moved.current) lookAgain();
     return onDomainsMoved(() => {
-      if (none) again();
-      else moved.current = true;
+      if (latest.current.status === "loading") moved.current = true;
+      else lookAgain();
     });
-  }, [none, loadDomains]);
+  }, [reading, lookAgain]);
 
   // One watch per drive (and per Retry, which reopens it: a watch refused while the graph was not
   // here stays closed otherwise): an event re-reads the current frame in place; an end reopens it
@@ -627,26 +637,36 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     return () => clearTimeout(timer);
   }, [missing, atlas, load, invalidateDrive, state.frame]);
 
-  // The same where no drive's graph is here yet: its rows come a while after the device was paired.
-  const bare = atlas !== null && state.frame === null && state.status === "unavailable";
+  // On a phone or a tablet no drive's graph may be here yet: its rows come a while after the device was
+  // paired. It is asked for a few times, and never while nobody sees the map.
+  const bare = asks && atlas !== null && state.frame === null && state.status === "unavailable";
   useEffect(() => {
     if (!bare || atlas === null) return;
     let stopped = false;
+    let left = BARE_TRIES;
+    let wait = FIRST_WAIT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const askIn = (wait: number) => {
+    const askLater = () => {
       timer = setTimeout(() => {
+        if (document.visibilityState === "hidden") {
+          document.addEventListener("visibilitychange", askLater, { once: true });
+          return;
+        }
+        left -= 1;
+        wait *= 2;
         atlas.forget();
         for (const drive of atlas.drives) invalidateDrive(drive);
         setWatchEpoch((n) => n + 1);
         void load(atlas, latest.current.asked, false).then(() => {
-          if (!stopped) askIn(Math.min(wait * 2, LONGEST_WAIT_MS));
+          if (!stopped && left > 0) askLater();
         });
       }, wait);
     };
-    askIn(FIRST_WAIT_MS);
+    askLater();
     return () => {
       stopped = true;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", askLater);
     };
   }, [bare, atlas, load, invalidateDrive]);
 

@@ -1,6 +1,6 @@
 /** What `useRiver` reads again after a decision taken on a stone (all-in-river Story 2.2, E02-REQ-06), and after a journey that did not come. */
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
   GraphFindInput,
@@ -17,7 +17,7 @@ import {
   riverViewNode,
 } from "../../../dev/river-fixture";
 import { driveKey } from "./atlas";
-import { FIRST_WAIT_MS, useRiver } from "./use-river";
+import { BARE_TRIES, FIRST_WAIT_MS, useRiver } from "./use-river";
 
 afterEach(() => resetCoreClientForTest());
 
@@ -195,6 +195,9 @@ it("says of a frame whether a step brought it", async () => {
   expect(result.current.stepped).toBe(false);
 });
 
+/** Another drive than the fixture's, of the same server. */
+const OTHER = { ...RIVER_DOMAIN, domain: "neuradrive" };
+
 it("has its drive once the device is paired, with no new start", async () => {
   const state = river();
   state.domains = async () => [];
@@ -204,13 +207,40 @@ it("has its drive once the device is paired, with no new start", async () => {
   state.domains = async () => [RIVER_DOMAIN];
   act(() => domainsMoved());
   await waitFor(() => expect(result.current).toMatchObject({ status: "ready", error: null }));
+});
 
-  // Another change of the domains leaves the map on screen alone.
+it("keeps the map on screen when the drives are the same, and reads another where they are not", async () => {
+  const state = river();
+  const { result } = renderHook(() => useRiver());
+  await waitFor(() => expect(result.current.status).toBe("ready"));
   const { frame } = result.current;
   const before = state.asked.length;
   await act(async () => domainsMoved());
+  expect(result.current).toMatchObject({ status: "ready" });
   expect(result.current.frame).toBe(frame);
   expect(state.asked).toHaveLength(before);
+
+  state.domains = async () => [OTHER];
+  await act(async () => domainsMoved());
+  await waitFor(() => expect(result.current.domains).toEqual([OTHER]));
+  await waitFor(() =>
+    expect(state.asked[state.asked.length - 1]?.target.domain).toBe("neuradrive"),
+  );
+
+  state.domains = async () => [];
+  await act(async () => domainsMoved());
+  await waitFor(() => expect(result.current).toMatchObject({ status: "no-domain", frame: null }));
+});
+
+it("opens the focus it was asked for once its drive comes", async () => {
+  const state = river();
+  state.domains = async () => [OTHER];
+  const focus = { domain: RIVER_DOMAIN.domain, node: RIVER_IDS.notes };
+  const { result } = renderHook(() => useRiver(focus));
+  await waitFor(() => expect(result.current.absent).toBe(RIVER_DOMAIN.domain));
+  state.domains = async () => [OTHER, RIVER_DOMAIN];
+  await act(async () => domainsMoved());
+  await waitFor(() => expect(result.current).toMatchObject({ status: "ready", absent: null }));
 });
 
 it("asks again when the device was paired while its drives were being read", async () => {
@@ -228,26 +258,62 @@ it("asks again when the device was paired while its drives were being read", asy
   await waitFor(() => expect(result.current.status).toBe("ready"));
 });
 
-it("draws a drive whose graph comes after it, unasked", async () => {
+/** A map of a drive whose graph is not on this device. */
+async function bareRiver(asks: boolean) {
   const state = river();
   state.here = false;
-  vi.useFakeTimers({ shouldAdvanceTime: true });
-  try {
-    const { result, unmount } = renderHook(() => useRiver());
-    await waitFor(() => expect(result.current.status).toBe("unavailable"));
-    const before = state.asked.length;
-    await act(() => vi.advanceTimersByTimeAsync(FIRST_WAIT_MS));
-    expect(result.current.status).toBe("unavailable");
-    expect(state.asked.length).toBeGreaterThan(before);
+  const { result, unmount } = renderHook(() => useRiver(undefined, true, asks));
+  await waitFor(() => expect(result.current.status).toBe("unavailable"));
+  const goBy = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  return { state, result, unmount, goBy };
+}
 
+describe("a drive whose graph is not here yet", () => {
+  let seen: DocumentVisibilityState = "visible";
+  beforeEach(() => {
+    seen = "visible";
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => seen);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("is drawn on a phone once it comes, unasked", async () => {
+    const { state, result, goBy } = await bareRiver(true);
+    await goBy(FIRST_WAIT_MS);
+    expect(result.current.status).toBe("unavailable");
     state.here = true;
-    await act(() => vi.advanceTimersByTimeAsync(FIRST_WAIT_MS * 2));
+    await goBy(FIRST_WAIT_MS * 2);
     await waitFor(() => expect(result.current).toMatchObject({ status: "ready", error: null }));
     const drawn = state.asked.length;
-    await act(() => vi.advanceTimersByTimeAsync(FIRST_WAIT_MS * 20));
+    await goBy(FIRST_WAIT_MS * 100);
     expect(state.asked).toHaveLength(drawn);
-    unmount();
-  } finally {
-    vi.useRealTimers();
-  }
+  });
+
+  it("is asked for a few times and then no more, and on a computer not at all", async () => {
+    const phone = await bareRiver(true);
+    const before = phone.state.asked.length;
+    await phone.goBy(FIRST_WAIT_MS * 1_000);
+    expect(phone.state.asked).toHaveLength(before + BARE_TRIES);
+    phone.unmount();
+
+    const computer = await bareRiver(false);
+    const once = computer.state.asked.length;
+    await computer.goBy(FIRST_WAIT_MS * 1_000);
+    expect(computer.state.asked).toHaveLength(once);
+  });
+
+  it("is not asked for while nobody sees the map", async () => {
+    const { state, goBy } = await bareRiver(true);
+    const before = state.asked.length;
+    seen = "hidden";
+    await goBy(FIRST_WAIT_MS * 1_000);
+    expect(state.asked).toHaveLength(before);
+    seen = "visible";
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    await goBy(FIRST_WAIT_MS);
+    expect(state.asked).toHaveLength(before + 1);
+  });
 });
