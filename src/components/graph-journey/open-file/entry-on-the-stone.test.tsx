@@ -4,7 +4,16 @@
  */
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
@@ -20,6 +29,7 @@ import type { RiverTransport } from "../../../../dev/river-transport";
 import { LeafViewer } from "../leaf-viewer";
 import { FEATURE_STONE, OPEN_FILE } from "../pressed";
 import RiverView from "../river-view";
+import { useOpenFile } from "./use-open-file";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -353,6 +363,20 @@ it("opens again with its unsaved text once the map was taken off the screen", as
   await onTheMap();
   await waitFor(() => expect(box()).toHaveTextContent("Mine."));
   expect(box()).toHaveTextContent("Unsaved");
+});
+
+it("is open nowhere once the map was taken off the screen with nothing unsaved in it", async () => {
+  const { unmount } = await onTheMap();
+  ask();
+  await text("e-plan");
+  unmount();
+  primaryViewStore.setState({ view: "files" });
+  // A map that comes back under a view of keeper's opens no file by itself.
+  expect(leafDraftsStore.getState().openLeaf).not.toBeNull();
+  const { result } = renderHook(() => useOpenFile(false));
+  expect(result.current.leaf).toBeNull();
+  // Files would lead to it else.
+  expect(leafDraftsStore.getState().openLeaf).toBeNull();
 });
 
 it("is what an agent's Back leads to, and is asked before that leads off it", async () => {

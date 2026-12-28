@@ -118,6 +118,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
       "proposed texts review rendered inline on a folder stone, loaded only when opened from a folder with waiting texts (all-in-river E02-REQ-06)",
   },
   {
+    name: "Note editor",
+    module: /\/src\/(lib\/contributions\/note-in-frame|components\/notes\/.*)\.tsx?$/,
+    reason:
+      "a note opened over the map has the editor that Notes has, loaded by the press that opens it (all-in-river E03-REQ-08)",
+  },
+  {
     name: "Drafts stone body",
     module: /\/src\/components\/approval\/drafts-stone-body\.tsx$/,
     reason:

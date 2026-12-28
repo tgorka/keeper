@@ -427,6 +427,24 @@ describe("what a view may ask", () => {
     expect(onLeave).toHaveBeenLastCalledWith("elsewhere");
   });
 
+  it("leads to a note that is open below, by its vault and its id, and to a file by the node it got since", () => {
+    const { onLeave } = drawn();
+    const drive = { server: "https://hq.example.org", domain: "harbor" };
+    const note = { vaultId: "v1", noteId: "n1" };
+    const found = { node: { id: "k" }, place: { drive, id: "k" }, path: [] };
+    const open = { node: { id: "note v1 n1" }, place: { drive, id: "note v1 n1" }, path: [] };
+    act(() =>
+      leafDraftsStore.setState({ openLeaf: { ...open, bare: true, note, found } as never }),
+    );
+    expect(room.leadToOpen({ ...note, noteId: "n2" })).toBe(false);
+    expect(room.leadToOpen({ ...note, vaultId: "v2" })).toBe(false);
+    expect(room.leadToOpen({ domain: "harbor", node: "other" })).toBe(false);
+    expect(onLeave).not.toHaveBeenCalled();
+    expect(room.leadToOpen(note)).toBe(true);
+    expect(room.leadToOpen({ domain: "harbor", node: "k" })).toBe(true);
+    expect(onLeave).toHaveBeenCalledTimes(2);
+  });
+
   it("asks for quiet while somebody types in it, and gives it back", () => {
     vi.useFakeTimers();
     const { view } = drawn();
