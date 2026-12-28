@@ -12,6 +12,13 @@
 //! put the server refuses stays in the queue, named on the card, and goes
 //! again with every flush.
 //!
+//! No waiting put holds up another. One the server refuses without deciding
+//! about it (a validator that failed, a code keeper does not know) gets a new
+//! request, for under the old one the answer is the same for ever, and is
+//! asked again after a growing pause. Of two puts of one file the earlier goes
+//! first and the later follows the revision it made; one refused for good
+//! gives way to a later one over the same revision.
+//!
 //! Before bytes that keeper's own editor did not write go into a file, the
 //! mark that its text is the person's own is taken off it, and nothing of them
 //! is sent until that is accepted ([`crate::editor`]). It is asked again on
@@ -28,10 +35,12 @@ use keeper_ports::transfer::Progress;
 use keeper_ports::ReplicaError;
 use serde_json::json;
 
-use crate::command::{refusal, unreachable, Delivered, ReceiptRow};
+use crate::command::{
+    is_for_good, refusal, unreachable, word_of, Delivered, ReceiptRow, UNANSWERED,
+};
 use crate::editor::Unmarked;
-use crate::queue::{Pending, PendingBody, PendingOp};
-use crate::writeback::{in_temp, ChangeSent, TEMP_SENTENCE};
+use crate::queue::{Again, Pending, PendingBody, PendingOp};
+use crate::writeback::{in_temp, ChangeSent, FAILED_SENTENCE, TEMP_SENTENCE, UNHEARD_SENTENCE};
 use crate::{Files, FilesError, Target};
 
 /// How many conflict copies one put may need before it gives up (each is
@@ -88,9 +97,9 @@ pub enum PutOutcome {
     /// Sent, and its receipt has not reached the replica yet; it stays in
     /// the queue and the next flush asks again under the same request id.
     Sent,
-    /// A conflict copy or a re-created file the server refused, or a put into
-    /// a note whose mark could not be taken away: it stays in the queue and
-    /// goes again with the next flush.
+    /// A conflict copy or a re-created file the server refused, a put into a
+    /// note whose mark could not be taken away, or one the server refused
+    /// without deciding about it: it stays in the queue and goes again.
     Refused { reason: String },
     /// Its source file is gone or no longer holds the bytes it was queued
     /// with, or its place is now in the drive's `temp`: it was taken out of
@@ -135,9 +144,9 @@ pub struct PutReport {
     pub parts_sent: u32,
     /// Parts the store already held (a continued upload).
     pub parts_skipped: u32,
-    /// It waits for its file's mark to go ([`crate::editor`]), or it is a
-    /// conflict copy nobody could say anything of, and not for the server:
-    /// whatever waits behind it need not.
+    /// It waits for its file's mark to go ([`crate::editor`]), for its pause or
+    /// for an earlier put of the same file, or nobody could say anything of it,
+    /// and not for the server: whatever waits behind it need not.
     pub held: bool,
     /// The revision at which the file holds exactly these bytes, once the
     /// server accepted them.
@@ -184,8 +193,23 @@ enum Parent {
 /// How a send ended.
 enum Sent {
     Answer(ReceiptRow),
+    /// The server was there and decided nothing about the put.
+    Undecided(ReplicaError),
     Unreached,
     Unseen,
+}
+
+/// A waiting put that failed, as this process knows it.
+pub(crate) struct Trouble {
+    times: u32,
+    since_ms: i64,
+    word: String,
+}
+
+/// Whether trouble that came for the `times`th time is worth a line in the log:
+/// when it is new or `another` than before, and when it begins to last.
+fn is_news(times: u32, another: bool) -> bool {
+    another || times == 1 || times == crate::queue::TOLD_AFTER
 }
 
 impl PendingOp {
@@ -212,7 +236,18 @@ impl PendingOp {
     }
 }
 
-/// What is told of a copy that failed without a word on what became of it.
+/// Whether the file whose bytes `put` waits to send is there and cannot be
+/// read: its own trouble, not the device's.
+fn cannot_be_read(put: &Pending) -> bool {
+    match &put.body {
+        Some(PendingBody::Source(file)) => std::fs::File::open(file)
+            .and_then(|mut file| std::io::Read::read(&mut file, &mut [0]))
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound),
+        _ => false,
+    }
+}
+
+/// What is told of a put that failed without a word on what became of it.
 fn waits(pending: &Pending) -> PutReport {
     PutReport {
         request_id: pending.request_id.clone(),
@@ -232,8 +267,9 @@ fn waits(pending: &Pending) -> PutReport {
 enum StoreSays {
     /// The store was not reached: the put waits.
     Nothing,
-    /// The store was reached, and this upload's placement is not confirmed yet.
-    PlacementPending(ReplicaError),
+    /// The store was reached and puts this upload off, or its placement is not
+    /// confirmed yet: the put waits, and what waits behind it need not.
+    Later(ReplicaError),
     /// It does not take these bytes for this place, and never will.
     Refused(ReplicaError),
     /// Anything else, on this side or that: what became of them is not known, and the put is asked
@@ -247,16 +283,17 @@ const PLACE_REFUSED: &str = "files.invalid_request";
 
 impl StoreSays {
     fn of(error: ReplicaError) -> Self {
-        let placement_pending = matches!(
+        let later = matches!(
             &error,
-            ReplicaError::Remote { code, .. } if code == keeper_ports::transfer::PLACEMENT_PENDING
+            ReplicaError::Remote { code, retryable, .. }
+                if *retryable || code == keeper_ports::transfer::PLACEMENT_PENDING
         );
         let refused = matches!(
             &error,
             ReplicaError::Remote { code, retryable: false, .. } if code == PLACE_REFUSED
         );
-        if placement_pending {
-            Self::PlacementPending(error)
+        if later {
+            Self::Later(error)
         } else if unreachable(&error) {
             Self::Nothing
         } else if refused {
@@ -271,7 +308,7 @@ impl StoreSays {
 enum Recovered {
     Done,
     Unreached,
-    /// Placement of a conflict copy is pending: keep waiting without blocking later saves.
+    /// The store puts it off: keep waiting without blocking later saves.
     Held,
 }
 
@@ -690,6 +727,7 @@ impl Files {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
@@ -699,7 +737,7 @@ impl Files {
         let from = std::path::absolute(file).ok();
         let _queue_guard = self.lock_queue();
         // Again, in the step that writes it, serialized under the queue file lock.
-        let coalesced_locks = self.queue.mutate(|waiting| {
+        let coalesced = self.queue.mutate(|waiting| {
             self.still_relied_with(&pending.op, relies, waiting)?;
             if let (
                 Relies::Bytes(content_id),
@@ -735,7 +773,7 @@ impl Files {
                     drop(lock);
                     return true;
                 }
-                coalesced.push(lock);
+                coalesced.push((earlier.clone(), lock));
                 false
             });
             waiting.push(pending.clone());
@@ -743,9 +781,13 @@ impl Files {
         })?;
         // Safe to unlink superseded request lock files now that the updated queue without them
         // is durably persisted on disk and we hold their verified live-inode locks.
-        for lock in coalesced_locks {
-            lock.remove();
-        }
+        let coalesced: Vec<Pending> = coalesced
+            .into_iter()
+            .map(|(earlier, lock)| {
+                lock.remove();
+                earlier
+            })
+            .collect();
         let here = self.here_of(&pending.drive, &pending.op);
         let record =
             crate::local::pending_row(&pending.request_id, &pending.op, &pending.content_id);
@@ -754,7 +796,18 @@ impl Files {
             Relies::Bytes(_) => Relies::Nothing,
             other => other,
         };
-        let mut report = self.commit(pending, may_go, relies)?;
+        let report = self.commit(pending, may_go, relies);
+        let is_kept = report
+            .as_ref()
+            .is_ok_and(|report| !matches!(report.outcome, PutOutcome::Dropped(_)));
+        for earlier in &coalesced {
+            if is_kept {
+                self.local.delete_pending(&earlier.request_id)?;
+            } else {
+                self.let_go(earlier)?;
+            }
+        }
+        let mut report = report?;
         report.bytes_sent += sent.0;
         report.parts_sent += sent.1;
         report.parts_skipped += sent.2;
@@ -765,8 +818,12 @@ impl Files {
     /// Commit every waiting put, oldest first; what became of each. Stops
     /// at the first that cannot reach the server (the rest wait behind it,
     /// in order). A queued put whose source disappeared or changed, or whose
-    /// place is in `temp` now, is dropped, and a refused conflict copy and a
-    /// put that waits for its file's mark stay queued; none stops the flush.
+    /// place is in `temp` now, is dropped, and a refused put and one that waits
+    /// for its file's mark stay queued; none stops the flush.
+    ///
+    /// # Errors
+    /// The first put's that failed, once each had its turn; and at once this
+    /// device's own trouble (its queue cannot be read or written).
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
         let _queue_guard = self.lock_queue();
@@ -777,18 +834,21 @@ impl Files {
     /// reconciles mark-cleanup obligations without letting a persistent
     /// cleanup error suppress walking folders, following moves, syncing pins,
     /// releasing files, or reporting uploaded puts. Runs queued byte uploads
-    /// when `run_uploads` is true.
+    /// when `run_uploads` is true: what fails of one put is that put's, and
+    /// only trouble of this device itself is an error here.
     pub(crate) fn flush_for_sync(&self, run_uploads: bool) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
         let _queue_guard = self.lock_queue();
         if let Err(error) = self.reconcile_mark_cleanups() {
             tracing::warn!(%error, "files: mark cleanup reconciliation error; continuing folder sync");
         }
-        if run_uploads {
-            self.flush_uploads_locked()
+        let reports = if run_uploads {
+            self.flush_uploads_locked(false)?
         } else {
-            Ok(Vec::new())
-        }
+            Vec::new()
+        };
+        self.forget_what_is_over()?;
+        Ok(reports)
     }
 
     fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
@@ -796,7 +856,7 @@ impl Files {
         // FIFO byte uploads so a blocked upload never starves mark cleanup, and
         // a single cleanup error never blocks unrelated uploads.
         let cleanup_err = self.reconcile_mark_cleanups().err();
-        match self.flush_uploads_locked() {
+        match self.flush_uploads_locked(true) {
             Ok(reports) => match cleanup_err {
                 Some(err) => Err(err),
                 None => Ok(reports),
@@ -805,25 +865,32 @@ impl Files {
         }
     }
 
-    fn flush_uploads_locked(&self) -> Result<Vec<PutReport>, FilesError> {
+    /// `asked`: somebody waits to hear what went wrong with a put.
+    fn flush_uploads_locked(&self, asked: bool) -> Result<Vec<PutReport>, FilesError> {
         let mut reports = Vec::new();
-        // This device's own trouble, told once everybody had their turn.
+        // Told once everybody had their turn.
         let mut trouble = None;
         for pending in self.queue.load()? {
-            // A copy the person never asked for holds up nobody's saves, however long it fails: it
-            // stays as it is, under its request, and is asked again by the next flush.
-            let copy = pending.conflict_of.is_some().then(|| waits(&pending));
-            let report = match (self.commit(pending, false, Relies::Nothing), copy) {
-                (Err(error), Some(waits)) => {
-                    tracing::warn!(%error, "files: a conflict copy waits, and is asked again");
-                    if matches!(error, FilesError::Storage(_)) {
+            let before = pending.clone();
+            let is_copy = before.conflict_of.is_some();
+            let report = match self.commit(pending, false, Relies::Nothing) {
+                Ok(report) => report,
+                Err(error) => {
+                    // This device's own: its disk is full, its queue is not to be read. The next
+                    // put would meet the same. Only a copy the person never asked for holds up
+                    // nobody's saves even then.
+                    let own = matches!(error, FilesError::Storage(_)) && !cannot_be_read(&before);
+                    if own && !is_copy {
+                        return Err(error);
+                    }
+                    let report = self.failed(&before, &error)?;
+                    if own || (asked && !is_copy) {
                         trouble.get_or_insert(error);
                     }
-                    waits
+                    report
                 }
-                (report, _) => report?,
             };
-            self.record_accepted(&report)?;
+            self.record_flushed(&before, &report)?;
             let unreached = report.outcome == PutOutcome::Queued && !report.held;
             reports.push(report);
             if unreached {
@@ -831,6 +898,141 @@ impl Files {
             }
         }
         trouble.map_or(Ok(reports), Err)
+    }
+
+    /// What is told of the waiting `put` that failed with `error`: it stays as
+    /// it is, under its request, and is asked again by the next flush; unless
+    /// the server decided, in a word of the contract, and it is over.
+    fn failed(&self, put: &Pending, error: &FilesError) -> Result<PutReport, FilesError> {
+        let mut report = waits(put);
+        let id = put.entry_id();
+        // As it was, or as the copy it became meanwhile.
+        let still = self.queue.load()?.iter().any(|other| {
+            other.request_id == put.request_id
+                || other.conflict_of.as_deref() == Some(id)
+                || (other.conflict_of.is_some() && other.entry_id() == id)
+        });
+        if still {
+            self.note_trouble(put, error);
+        } else {
+            tracing::warn!(code = %word_of(error), "files: a waiting put was refused, and is over");
+            self.let_go(put)?;
+            report.outcome = PutOutcome::Refused {
+                reason: word_of(error),
+            };
+        }
+        Ok(report)
+    }
+
+    fn trouble(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Trouble>> {
+        self.locks
+            .trouble
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `put` waits on, for `error`. The log hears of it once and not with every
+    /// pass, and the card once it lasts ([`Files::refused_places`]).
+    fn note_trouble(&self, put: &Pending, error: &FilesError) {
+        let word = word_of(error);
+        let mut trouble = self.trouble();
+        let noted = trouble
+            .entry(put.request_id.clone())
+            .or_insert_with(|| Trouble {
+                times: 0,
+                since_ms: self.now(),
+                word: word.clone(),
+            });
+        noted.times = noted.times.saturating_add(1);
+        if is_news(noted.times, noted.word != word) {
+            tracing::warn!(code = %word, times = noted.times, "files: a waiting put did not get through; it stays, and is asked again");
+        }
+        noted.word = word;
+    }
+
+    /// What became of the put that waited as `put`, in this device's records.
+    fn record_flushed(&self, put: &Pending, report: &PutReport) -> Result<(), FilesError> {
+        match &report.outcome {
+            PutOutcome::Accepted => self.record_accepted(report),
+            PutOutcome::Dropped(Dropped::SourceGone | Dropped::SourceChanged) => self.let_go(put),
+            PutOutcome::ConflictCopy { .. }
+            | PutOutcome::Recreated { .. }
+            | PutOutcome::Dropped(Dropped::StaysHere) => self.local.delete_pending(&put.request_id),
+            PutOutcome::Queued | PutOutcome::Sent | PutOutcome::Refused { .. } => Ok(()),
+        }
+    }
+
+    /// `put` is over and the server has not got its bytes: this device no
+    /// longer says that it has, so that the next pass looks at the file again.
+    /// Of a new file nothing is left. Of new bytes for a file the revision they
+    /// were made from is, or the next save would be a conflict copy of the
+    /// person's own file.
+    fn let_go(&self, put: &Pending) -> Result<(), FilesError> {
+        self.local.delete_pending(&put.request_id)?;
+        let id = put.entry_id();
+        let claims = self
+            .local
+            .seen(id)?
+            .is_some_and(|seen| seen.content_id == put.content_id);
+        // Kept beside the file by now, or on its way there: then its place is the copy's.
+        let is_copied = |other: &Pending| other.conflict_of.as_deref() == Some(id);
+        if !claims || self.queue.load()?.iter().any(is_copied) {
+            return Ok(());
+        }
+        match (&put.op, self.entry(id)?) {
+            (PendingOp::Create { .. }, None) => {
+                self.local.forget_seen(id)?;
+                self.local.delete_row(id)?;
+            }
+            (
+                PendingOp::Replace {
+                    expected_revision, ..
+                },
+                Some(entry),
+            ) if entry.lifecycle == Lifecycle::Live
+                && entry.content_id.as_deref() != Some(put.content_id.as_str()) =>
+            {
+                let unsent =
+                    |row: &crate::local::Row| row.local_origin && row.synced_at_ms.is_none();
+                if let Some(mut row) = self.local.row(id)?.filter(unsent) {
+                    row.revision.clone_from(expected_revision);
+                    self.local.upsert(&row)?;
+                }
+                self.local.forget_seen(id)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Clean away what this device noted of puts that are in no queue: they
+    /// were settled, and only a stop between two steps left it. Of a new file
+    /// the server never heard of, what says that this device has it as one
+    /// goes too: it is a new file still.
+    fn forget_what_is_over(&self) -> Result<(), FilesError> {
+        // Read before the queue: a put is in the queue before it has a row.
+        let rows = self.local.pending_rows()?;
+        if rows.is_empty() && self.trouble().is_empty() {
+            return Ok(());
+        }
+        let waiting = self.queue.load_raw()?;
+        let is_in = |id: &str| waiting.iter().any(|put| put.request_id == id);
+        self.trouble().retain(|id, _| is_in(id));
+        for row in rows.iter().filter(|row| !is_in(&row.request_id)) {
+            if let (Some(id), Some(parent), None) =
+                (&row.entry_id, &row.parent_id, &row.base_revision)
+            {
+                let still = waiting
+                    .iter()
+                    .any(|put| put.entry_id() == id || put.conflict_of.as_ref() == Some(id));
+                if !still && self.entry(id)?.is_none() && self.entry(parent)?.is_some() {
+                    self.local.forget_seen(id)?;
+                    self.local.delete_row(id)?;
+                }
+            }
+            self.local.delete_pending(&row.request_id)?;
+        }
+        Ok(())
     }
 
     /// Claim the single background flush slot for this domain without blocking.
@@ -861,11 +1063,15 @@ impl Files {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
+        let now = self.now();
+        let may_go = |put: &Pending| {
+            put.refused.is_none() && !put.again.as_ref().is_some_and(|again| again.pauses(now))
+        };
         let has_puts = self.transfer.is_some()
             && self
                 .pending()
                 .ok()
-                .is_some_and(|pending| pending.iter().any(|put| put.refused.is_none()));
+                .is_some_and(|pending| pending.iter().any(may_go));
         let has_cleanups = self.local.has_mark_cleanups().unwrap_or(false);
         if !has_puts && !has_cleanups {
             // Reset `bg_flush` before releasing `queue_guard` so any put queued
@@ -940,8 +1146,9 @@ impl Files {
         let _queue_guard = self.lock_queue();
         let waiting = self.queue.load()?;
         for pending in waiting.into_iter().filter(|put| put.entry_id() == entry_id) {
+            let before = pending.clone();
             let report = self.commit(pending, false, Relies::Nothing)?;
-            self.record_accepted(&report)?;
+            self.record_flushed(&before, &report)?;
             if matches!(report.outcome, PutOutcome::Queued | PutOutcome::Sent) {
                 break;
             }
@@ -1072,11 +1279,10 @@ impl Files {
             Ok(None) => Ok(Recovered::Done),
             Err(error) => match StoreSays::of(error) {
                 StoreSays::Nothing => Ok(Recovered::Unreached),
-                StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
-                    tracing::warn!(%error, "files: a conflict copy's placement is still pending; it waits");
+                StoreSays::Later(error) => {
+                    tracing::debug!(%error, "files: the store puts an upload off; it waits");
                     Ok(Recovered::Held)
                 }
-                StoreSays::PlacementPending(_) => Ok(Recovered::Unreached),
                 StoreSays::Refused(error) | StoreSays::Uncertain(error) => Err(error.into()),
             },
         }
@@ -1176,6 +1382,16 @@ impl Files {
                     req_lock = self.ensure_still_held(&handoff, req_lock)?;
                 }
                 return self.settle_landed(&pending, report, req_lock);
+            }
+            // Refused without a decision not long ago: the server would say the same.
+            if pending
+                .again
+                .as_ref()
+                .is_some_and(|again| again.pauses(self.now()))
+            {
+                let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                report.held = true;
+                return Ok(report);
             }
 
             // Recover any completed staged handoff FIRST — before replacement conversion, temp
@@ -1482,12 +1698,11 @@ impl Files {
                         let req_lock = self.ensure_still_held(&handoff, req_lock)?;
                         match StoreSays::of(error) {
                             StoreSays::Nothing => return Ok(report),
-                            StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
-                                tracing::warn!(%error, "files: a conflict copy's placement is still pending; it waits");
+                            StoreSays::Later(error) => {
+                                tracing::debug!(%error, "files: the store puts an upload off; it waits");
                                 report.held = true;
                                 return Ok(report);
                             }
-                            StoreSays::PlacementPending(_) => return Ok(report),
                             StoreSays::Refused(why) if pending.conflict_of.is_some() => {
                                 return self.keep_refused(
                                     pending,
@@ -1569,12 +1784,11 @@ impl Files {
                         }
                         return match StoreSays::of(error) {
                             StoreSays::Nothing => Ok(report),
-                            StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
-                                tracing::warn!(%error, "files: a conflict copy's placement is still pending; it waits");
+                            StoreSays::Later(error) => {
+                                tracing::debug!(%error, "files: the store puts an upload off; it waits");
                                 report.held = true;
                                 Ok(report)
                             }
-                            StoreSays::PlacementPending(_) => Ok(report),
                             StoreSays::Refused(why) if pending.conflict_of.is_some() => {
                                 self.keep_refused(pending, report, why.to_string(), false, req_lock)
                             }
@@ -1601,7 +1815,20 @@ impl Files {
                     }
                 }
             }
+            match self.takes_its_turn(&mut pending) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    report.held = true;
+                    return Ok(report);
+                }
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
+                }
+            }
             let sent = match self.send(&pending) {
+                Ok(Sent::Answer(receipt)) => Sent::Answer(self.as_it_is(&pending, receipt)),
                 Ok(sent) => sent,
                 Err(error) => {
                     self.cleanup_if_departed(&handoff, req_lock);
@@ -1615,11 +1842,28 @@ impl Files {
                 }
                 Sent::Unseen => {
                     let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                    self.note_trouble(&pending, &FilesError::Unanswered(String::new()));
                     report.outcome = PutOutcome::Sent;
                     return Ok(report);
                 }
+                Sent::Undecided(answer) => {
+                    return self.undecided(pending, report, answer, req_lock);
+                }
                 Sent::Answer(receipt) => match receipt.outcome {
                     Outcome::Accepted => {
+                        // What was made over it goes on from here, before it is let go of.
+                        match self.followers_go_on(&pending) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                                report.outcome = PutOutcome::Sent;
+                                return Ok(report);
+                            }
+                            Err(error) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                return Err(error);
+                            }
+                        }
                         // Another device may have made a marked node of it
                         // since it was asked. Until that is seen to, the put
                         // stays, and is sent no more.
@@ -1899,6 +2143,7 @@ impl Files {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
         })
     }
 
@@ -1999,8 +2244,25 @@ impl Files {
             pending.request_id = ulid::Ulid::new().to_string();
         }
         pending.refused = Some(reason.clone());
+        self.requeue(&before, &pending, &mut report, req_lock)?;
+        if !report.held {
+            report.outcome = PutOutcome::Refused { reason };
+        }
+        Ok(report)
+    }
+
+    /// `next` takes the place of `before` in the queue, and with another
+    /// request leaves nothing of the old one. Somebody else settled `before`
+    /// meanwhile: `report` says it is held.
+    fn requeue(
+        &self,
+        before: &Pending,
+        next: &Pending,
+        report: &mut PutReport,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<(), FilesError> {
         let handoff = self.queue.handoff(&before.request_id);
-        let settled = match self.queue.settle(&before, Some(&pending)) {
+        let settled = match self.queue.settle(before, Some(next)) {
             Ok(settled) => settled,
             Err(error) => {
                 self.cleanup_if_departed(&handoff, req_lock);
@@ -2011,25 +2273,213 @@ impl Files {
             self.cleanup_if_departed(&handoff, req_lock);
             report.outcome = PutOutcome::Queued;
             report.held = true;
-            return Ok(report);
-        }
-        if rotate_request {
+        } else if next.request_id != before.request_id {
             crate::queue::Queue::release_handoff(&handoff)?;
             req_lock.remove();
         }
-        report.outcome = PutOutcome::Refused { reason };
+        Ok(())
+    }
+
+    /// The server gave `pending` an `answer` that decides nothing about it. Its
+    /// bytes stay, and nothing that waits behind it waits for that. Where the
+    /// answer is the request's for good the put gets a new one, and is asked
+    /// again after a pause. Any other (a refused credential, a server that is
+    /// not ready or asks to come back) was given before the request was looked
+    /// at: an earlier sending may have been accepted, and only the same request
+    /// tells. It is asked again as it is.
+    fn undecided(
+        &self,
+        mut pending: Pending,
+        mut report: PutReport,
+        answer: ReplicaError,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<PutReport, FilesError> {
+        let for_good = is_for_good(&answer);
+        let error = FilesError::from(answer);
+        if !for_good {
+            let handoff = self.queue.handoff(&pending.request_id);
+            let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+            self.note_trouble(&pending, &error);
+            report.held = true;
+            return Ok(report);
+        }
+        let before = pending.clone();
+        let code = word_of(&error);
+        let earlier = before.again.as_ref();
+        let again = Again::after(earlier, code.clone(), self.now());
+        if is_news(again.times, earlier.is_some_and(|again| again.code != code)) {
+            tracing::warn!(%code, times = again.times, "files: the server refused a put without deciding about it; it waits, and is asked again");
+        }
+        pending.again = Some(again);
+        pending.request_id = ulid::Ulid::new().to_string();
+        self.requeue(&before, &pending, &mut report, req_lock)?;
+        if !report.held {
+            report.outcome = PutOutcome::Refused { reason: code };
+        }
         Ok(report)
     }
 
-    /// The drive and drive-relative path of each waiting put the server
-    /// refused: where it writes, through its folder as the manifest last
-    /// held it, live or not.
-    pub(crate) fn refused_places(&self) -> Result<Vec<(String, String)>, FilesError> {
-        let mut places = Vec::new();
-        for pending in self.queue.load()? {
-            if pending.refused.is_none() {
-                continue;
+    /// Whether `pending`, whose bytes are all stored, is sent now. Of the puts
+    /// of one file the earlier goes first: what was made over it waits until
+    /// it is known what became of it. One refused for good is asked no more
+    /// once a later one over the same revision waits: that one takes its place
+    /// here, in the step before it goes itself, and never earlier, for until
+    /// its bytes are stored it may still be dropped.
+    fn takes_its_turn(&self, pending: &mut Pending) -> Result<bool, FilesError> {
+        let gives_way = |earlier: &Pending, later: &Pending| {
+            earlier.is_refused_for_good()
+                && earlier.conflict_of.is_none()
+                && later.conflict_of.is_none()
+                && earlier.body.is_none()
+                && over_the_same(&earlier.op, &later.op)
+        };
+        let Some((over, again)) = self.queue.mutate(|waiting| {
+            let Some(at) = waiting.iter().position(|put| put.same_state(pending)) else {
+                return Ok((false, None));
+            };
+            if waiting[at + 1..]
+                .iter()
+                .any(|later| gives_way(pending, later))
+            {
+                return Ok((false, None));
             }
+            let mut over = Vec::new();
+            // From now on it may have been accepted, whatever is heard of it.
+            let mut again = pending.again.clone().map(|again| Again {
+                unsent: false,
+                ..again
+            });
+            for earlier in waiting[..at].iter().filter(|put| !put.landed) {
+                if gives_way(earlier, pending) {
+                    let Ok(Some(lock)) = self.queue.try_lock_request(&earlier.request_id) else {
+                        return Ok((false, None));
+                    };
+                    over.push((earlier.clone(), lock));
+                    // A file that is saved again and again is refused no less often for it.
+                    again = again.or_else(|| {
+                        earlier.again.clone().map(|earlier| Again {
+                            at_ms: earlier.since_ms,
+                            unsent: false,
+                            ..earlier
+                        })
+                    });
+                } else if earlier.entry_id() == pending.entry_id() && !earlier.is_refused_for_good()
+                {
+                    return Ok((false, None));
+                }
+            }
+            let changed = again != waiting[at].again || !over.is_empty();
+            waiting[at].again.clone_from(&again);
+            waiting.retain(|put| {
+                over.iter()
+                    .all(|(gone, _)| gone.request_id != put.request_id)
+            });
+            Ok((changed, Some((over, again))))
+        })?
+        else {
+            return Ok(false);
+        };
+        pending.again = again;
+        for (gone, lock) in over {
+            crate::queue::Queue::release_handoff(&self.queue.handoff(&gone.request_id))?;
+            lock.remove();
+            // What took its place may come from elsewhere, and its own bytes lie in the folder still.
+            self.let_go(&gone)?;
+            tracing::info!("files: newer bytes take the place of a refused put");
+        }
+        Ok(true)
+    }
+
+    /// `receipt`, unless it is the conflict of a put with a new request whose
+    /// very bytes the file has: they are there, however they came.
+    fn as_it_is(&self, pending: &Pending, mut receipt: ReceiptRow) -> ReceiptRow {
+        let is_there = || {
+            self.entry(pending.entry_id())
+                .ok()
+                .flatten()
+                .is_some_and(|entry| {
+                    entry.lifecycle == Lifecycle::Live
+                        && entry.content_id.as_deref() == Some(pending.content_id.as_str())
+                })
+        };
+        if receipt.outcome == Outcome::Conflict && pending.again.is_some() && is_there() {
+            receipt.outcome = Outcome::Accepted;
+        }
+        receipt
+    }
+
+    /// The server took `pending`: what waits here over the same revision was
+    /// made over these bytes, and goes on from the revision they made. It is no
+    /// conflict of the person with themselves. Another device's change between
+    /// is one, and then its base stays. `false` while the row that tells is not
+    /// here yet.
+    ///
+    /// The server takes one put over a revision, so what waits was not taken:
+    /// where it may have been sent, its request is spent, and it gets another.
+    fn followers_go_on(&self, pending: &Pending) -> Result<bool, FilesError> {
+        let PendingOp::Replace {
+            entry_id,
+            expected_revision: base,
+            ..
+        } = &pending.op
+        else {
+            return Ok(true);
+        };
+        let follows = |put: &Pending| {
+            put.request_id != pending.request_id
+                && put.conflict_of.is_none()
+                && !put.landed
+                && over_the_same(&pending.op, &put.op)
+        };
+        if !self.queue.load()?.iter().any(follows) {
+            return Ok(true);
+        }
+        let Some(entry) = self
+            .entry(entry_id)?
+            .filter(|entry| entry.revision != *base)
+        else {
+            return Ok(false);
+        };
+        if entry.content_id.as_deref() != Some(pending.content_id.as_str()) {
+            return Ok(true);
+        }
+        self.queue.mutate(|waiting| {
+            for put in waiting.iter_mut().filter(|put| follows(put)) {
+                if let PendingOp::Replace {
+                    expected_revision, ..
+                } = &mut put.op
+                {
+                    expected_revision.clone_from(&entry.revision);
+                }
+                if put.body.is_none() {
+                    put.request_id = ulid::Ulid::new().to_string();
+                }
+            }
+            Ok((true, ()))
+        })?;
+        Ok(true)
+    }
+
+    /// The drive and drive-relative path of each waiting put the person is to
+    /// hear of, and in which words: a refused copy, and any that keeps failing
+    /// or whose end nobody tells. Where it writes, through its folder as the
+    /// manifest last held it, live or not.
+    pub(crate) fn refused_places(&self) -> Result<Vec<(String, String, &'static str)>, FilesError> {
+        let mut places = Vec::new();
+        let now = self.now();
+        for pending in self.queue.load()? {
+            let refused = pending.refused.is_some()
+                || pending.again.as_ref().is_some_and(|again| again.lasts(now));
+            let noted = self
+                .trouble()
+                .get(&pending.request_id)
+                .filter(|noted| crate::queue::lasts(noted.times, noted.since_ms, now))
+                .map(|noted| noted.word.clone());
+            let sentence = match noted {
+                Some(word) if !refused && word == UNANSWERED => UNHEARD_SENTENCE,
+                None if !refused => continue,
+                _ => FAILED_SENTENCE,
+            };
             let (parent_id, name) = pending.place();
             let Some(parent) = self.entry(parent_id)? else {
                 continue;
@@ -2042,7 +2492,7 @@ impl Files {
             } else {
                 format!("{path}/{name}")
             };
-            places.push((pending.drive.clone(), rel));
+            places.push((pending.drive.clone(), rel, sentence));
         }
         Ok(places)
     }
@@ -2248,14 +2698,15 @@ impl Files {
         if let (Some(mtime), Some(fields)) = (pending.mtime_ms, operation.as_object_mut()) {
             fields.insert("mtime_ms".to_owned(), json!(mtime));
         }
-        match self.deliver(
+        match self.ask(
             "files.put",
             &pending.request_id,
             json!({"operation": operation}),
         )? {
-            Delivered::NotSent | Delivered::Unreached => Ok(Sent::Unreached),
-            Delivered::Unseen => Ok(Sent::Unseen),
-            Delivered::Receipt(row) => Ok(Sent::Answer(row)),
+            Err(answer) => Ok(Sent::Undecided(answer)),
+            Ok(Delivered::NotSent | Delivered::Unreached) => Ok(Sent::Unreached),
+            Ok(Delivered::Unseen) => Ok(Sent::Unseen),
+            Ok(Delivered::Receipt(row)) => Ok(Sent::Answer(row)),
         }
     }
 }
@@ -2333,6 +2784,19 @@ fn takes_in(later: &Pending, from: Option<&Path>, earlier: &Pending, relies: Rel
         || later.content_id == earlier.content_id
         || (from.is_some() && from == source)
         || matches!(later.op, PendingOp::Create { .. })
+}
+
+/// Whether two puts write the same place over the same state of it: new bytes
+/// over one revision, or a new file under one name. The server takes at most
+/// one of the two.
+fn over_the_same(a: &PendingOp, b: &PendingOp) -> bool {
+    let base = |op: &PendingOp| match op {
+        PendingOp::Replace {
+            expected_revision, ..
+        } => Some(expected_revision.clone()),
+        PendingOp::Create { .. } => None,
+    };
+    same_place(a, b) && base(a) == base(b)
 }
 
 /// Whether two puts write the same place: one entry, or one name (under
