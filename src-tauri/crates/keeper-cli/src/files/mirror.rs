@@ -7,6 +7,11 @@
 //! The token is read only from the `0600` file `--token-file` names. The list
 //! is read before anything is opened, and nothing is written before every row
 //! of the drive is here: a folder half seen would be filled twice.
+//!
+//! A runner calls no model, and the server confines it to the folder it fills: it
+//! takes away what it brought and is told of every file there, a private one too.
+//! With anybody else's token the verb is a program's like the others, and refuses a
+//! folder that has something private in it, or something nobody has read.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,6 +25,7 @@ use super::{
     transfer_from, Args,
 };
 use crate::output::Printer;
+use crate::shut;
 
 /// How long the drive's rows are waited for when `--wait-ms` does not say:
 /// the first call of a runner pulls a whole drive.
@@ -27,6 +33,11 @@ const WAIT: Duration = Duration::from_secs(600);
 /// How long a change's receipt is waited for: the server reads every upload
 /// of a batch back first.
 const RECEIPT_WAIT: Duration = Duration::from_secs(20);
+
+/// How the client id of a connection's runner begins, and no other.
+const RUNNER: &str = "connection-";
+/// How long the drive's unread texts are read for a caller that is no runner.
+const READS: Duration = Duration::from_secs(60);
 
 /// `files mirror`'s own arguments.
 #[derive(clap::Args, Clone, Debug)]
@@ -109,6 +120,32 @@ fn bring(args: &Args, mirror: &MirrorArgs) -> Result<Value, Value> {
             WAIT
         };
         arrived(&source, &files, &mirror.drive, wait)?;
+        // The server took this client id for the token's. Whoever pairs a device gets one that
+        // begins with their own name, and a runner's name alone begins so.
+        if !args.client.starts_with(RUNNER) {
+            let door = shut::door_over(
+                &args.state,
+                &args.url,
+                std::slice::from_ref(&source),
+                Some(&token),
+            );
+            let unknown = |e: keeper_ports::ReplicaError| failure("replica", &e.to_string());
+            door.read_drive(&args.url, &source, &mirror.drive, READS)
+                .map_err(unknown)?;
+            // By its path: under its id a file that was deleted there would count as well.
+            let (drive, path) = files
+                .resolve(&keeper_files::Target::Entry(mirror.to.clone()))
+                .and_then(|folder| files.path_of(&folder))
+                .map_err(|e| files_failure(&e))?;
+            let folder = json!({"drive": drive, "path": path});
+            if door
+                .names(&args.url, &source, &folder, true)
+                .map_err(unknown)?
+            {
+                let refused = shut::refused();
+                return Err(failure(&refused.reason, &refused.detail));
+            }
+        }
         let report = files
             .mirror(&mirror.drive, &mirror.to, &list, &beside)
             .map_err(|e| files_failure(&e))?;
