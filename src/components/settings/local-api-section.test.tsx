@@ -959,7 +959,8 @@ describe("LocalApiSection", () => {
       within(screen.getByRole("article", { name: `Proposal ${id}` })).getByRole("button", {
         name: "Approve",
       });
-    expect(isDisabled(button("p-since"))).toBe(true);
+    // Off for good, and not only until the card has stood for its moment.
+    expect(button("p-since")).toBeDisabled();
     fireEvent.click(button("p-new"));
     expect(mockWireProposalDecide).not.toHaveBeenCalled();
     await decide(screen.getByRole("article", { name: "Proposal p-new" }), "Approve");

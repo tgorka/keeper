@@ -296,15 +296,16 @@ describe("one change, whole on the stone", () => {
     "superseded",
     "unknown",
   ] as const)("says that it is %s by now, and has nothing to approve", async (status) => {
-    await show(change("p1"));
+    // One that has a `Now` while it is open: a rename says it all by itself.
+    const values = [
+      { field: "description", old: '"As it was"', new: '"As it would be"', generated: false },
+    ];
+    const describes = (over = {}) => [rename("Quay", "", { values, ...over })];
+    await show(change("p1", { operations: describes() }));
     const card = await open("p1");
-    say(
-      change("p1", {
-        status,
-        approvable: false,
-        operations: [rename("Quay", "North quay", { changedSinceProposed: true })],
-      }),
-    );
+    expect(card.getByText("Now")).toBeInTheDocument();
+    const operations = describes({ changedSinceProposed: true });
+    say(change("p1", { status, approvable: false, operations }));
     expect(card.getByText(STANDS[status])).toBeInTheDocument();
     // As it went through: no word of a refusal, and not what is there by now as what was there.
     expect(card.queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
@@ -363,6 +364,17 @@ describe("one change, whole on the stone", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(says);
     expect(changesDrill.store.getState().at).toBe("p1");
     expect(place()?.reading.text).toBe("2 to decide");
+  });
+
+  it("says nothing of an old refusal once a newer revision stands there", async () => {
+    vi.mocked(wireProposalDecide).mockResolvedValue({ ok: false, sentence: "the proposal moved" });
+    await show(change("p1"));
+    await open("p1");
+    await calmly("Approve");
+    expect(screen.getByRole("alert")).toHaveTextContent("the proposal moved");
+    say(change("p1", { revision: "2" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(button("Approve")).toBeInTheDocument();
   });
 
   it("stays while the answer may still land, and sends nothing twice", async () => {

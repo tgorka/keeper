@@ -245,8 +245,8 @@ export const PROPERTIES: Readonly<Record<string, PropertyWords>> = {
   // one thing that differs is known.
   "okf:extra": {
     says: (name, value, had) => {
-      if (had === undefined) return null;
-      const [only, ...others] = differs(had ?? {}, value);
+      // Where nothing is known to be there all of it differs, and so it stands as it is.
+      const [only, ...others] = differs(had, value);
       const sort = within(value, SORT);
       if (only !== SORT || others.length > 0 || typeof sort !== "string") return null;
       return [...of(name), "sort by ", owns(SORTS, sort) ? SORTS[sort] : q(sort)];
