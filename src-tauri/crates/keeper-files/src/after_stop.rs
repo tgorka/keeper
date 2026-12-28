@@ -646,7 +646,7 @@ impl Files {
                 Ok(Some((file_dev, sample)))
                     if identity_of(was, &sample) && sample.ctime_ns < lately =>
                 {
-                    if unknown && self.server_has(was)? {
+                    if unknown && self.server_had(was)? {
                         holds.push(held_as(
                             file_dev,
                             &sample,
@@ -697,7 +697,7 @@ impl Files {
                                     one.content_id.as_ref() == Some(&content)
                                 }) =>
                         {
-                            if unknown && self.server_has(was)? {
+                            if unknown && self.server_had(was)? {
                                 holds.push(held_as(file_dev, &sample, content, HeldWhy::Loose));
                             } else if was.inode != 0 && !unknown {
                                 if sample.inode == was.inode && file_dev != 0 {
@@ -712,7 +712,7 @@ impl Files {
                             if sample.size == 0
                                 && !awaited
                                 && !unknown
-                                && self.server_has(was)?
+                                && self.server_had(was)?
                                 && self.take_empty(&dir, &at, &sample) =>
                         {
                             holds.extend(entry.map(|_| gone(file_dev, &sample)));
@@ -948,7 +948,7 @@ impl Files {
     }
 
     /// Whether the server had the bytes the file of `was` held.
-    fn server_has(&self, was: &Seen) -> Result<bool, FilesError> {
+    fn server_had(&self, was: &Seen) -> Result<bool, FilesError> {
         let row = self.local.row(&was.entry_id)?;
         Ok(row.is_some_and(|row| {
             (was.inode == 0 || row.content_id == was.content_id)
@@ -1154,7 +1154,7 @@ impl Files {
             let id = &hold.file.entry_id;
             let Some(entry) = self.entry(id)? else {
                 // A new file whose queued put was dropped never reached the server.
-                if caught_up && !waiting.contains(id.as_str()) && !self.server_has(&hold.file)? {
+                if caught_up && !waiting.contains(id.as_str()) && !self.server_had(&hold.file)? {
                     self.local.forget_seen(id)?;
                     self.local.delete_row(id)?;
                     self.local.rehold(&hold, None)?;

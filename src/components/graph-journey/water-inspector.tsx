@@ -30,12 +30,15 @@ import {
   X,
 } from "lucide-react";
 import {
+  type ComponentType,
   type ReactNode,
   type RefObject,
+  useCallback,
   useContext,
   useEffect,
   useId,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -53,35 +56,50 @@ import type {
   GraphStoneMode,
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import {
   conversationOriginNote,
   conversationRefOf,
   isOtherMachineConversation,
 } from "@/lib/places/conversation-ref";
+import { givesFocusBack } from "@/lib/places/question-focus";
 import { type OpenAddress, openInTab } from "@/lib/sources/open-source";
 import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
-import type { FinderHit } from "./atlas";
-import { DriveLookContext, DriveMark } from "./drive-marks";
-import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import {
+  ABOUT_SECTION_TITLE,
   ASK_ABOUT,
   askAbout,
-  canAskAbout,
-  openSavedConversation,
-  resolveNodePromote,
-} from "./node-companion-entries";
+  askAboutHint,
+  useCanAskAbout,
+} from "./ask-about";
+import { nextAskActionId } from "./ask-gate";
+import type { AskDispatchHost } from "./ask-handoff";
+import { type AskNodeResolution, resolveInspectorTarget } from "./ask-target";
+import { driveKey, type FinderHit } from "./atlas";
+import { DriveLookContext, DriveMark } from "./drive-marks";
+import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
+import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
 import { NodeTimes } from "./node-times";
 import { factsPart, pageAt } from "./page-at";
 import { CommandRow, type CommandRowProps } from "./places/command-row";
-import { usePressed } from "./pressed";
+import { ASK_HANDOFF, usePressed } from "./pressed";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
-import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
+import type {
+  AboutActivationToken,
+  AboutNodeTarget,
+  AboutOpenContext,
+  AboutSectionProps,
+  AskAttemptOptions,
+  JourneyConversationShell,
+  JourneyPromoteShell,
+  PromoteTarget,
+} from "./shell-port";
 import {
   anyPending,
   type Draft,
@@ -115,6 +133,57 @@ const INTEGRITY_KEY = "okf:integrity";
 
 /** Why a row the server sets carries a lock. */
 const SERVER_LOCK = "Set by the server.";
+
+function attachAboutFocusGuard(context?: AboutOpenContext) {
+  const startActive = document.activeElement;
+  const state = { blurred: false, focusMoved: false, modalOpen: false };
+  const isModal = (node: EventTarget | null) =>
+    node instanceof Element &&
+    node.closest('[role="alertdialog"], [role="dialog"], [aria-modal="true"], dialog[open]') !==
+      null;
+  const onBlur = () => {
+    state.blurred = true;
+  };
+  const onVis = () => {
+    if (document.visibilityState !== "visible") state.blurred = true;
+  };
+  const onFocusIn = (event: FocusEvent) => {
+    if (givesFocusBack()) return;
+    if (isModal(event.target)) {
+      state.modalOpen = true;
+      return;
+    }
+    if (!state.modalOpen && event.target !== startActive) state.focusMoved = true;
+  };
+  const onFocusOut = (event: FocusEvent) => {
+    if (state.modalOpen || givesFocusBack()) return;
+    const next = event.relatedTarget;
+    if (next !== null) {
+      if (!isModal(next) && next !== startActive) state.focusMoved = true;
+      return;
+    }
+    if (startActive?.isConnected && event.target === startActive) {
+      state.focusMoved = true;
+    }
+  };
+  window.addEventListener("blur", onBlur);
+  document.addEventListener("visibilitychange", onVis);
+  document.addEventListener("focusin", onFocusIn, true);
+  document.addEventListener("focusout", onFocusOut, true);
+  return {
+    state,
+    onModalFocus: (open: boolean) => {
+      state.modalOpen = open;
+      context?.onModalFocus?.(open);
+    },
+    detach: () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+    },
+  };
+}
 
 function capital(text: string): string {
   return text.length === 0 ? text : `${text[0].toUpperCase()}${text.slice(1)}`;
@@ -489,8 +558,16 @@ export interface WaterInspectorProps extends PressedRowProps {
   root: boolean;
   /** The drives the inspected stone is in, and the one whose part of it is shown. */
   drives: readonly DomainVm[];
+  /** Every drive held on this device (including hidden ones), for duplicate-domain checks. */
+  allDrives?: readonly DomainVm[];
   drive: DomainVm | null;
   onPickDrive(drive: DomainVm): void;
+  linuxAskShortcuts?: boolean;
+  onAskAbout?(resolution: AskNodeResolution, options?: { keyboard?: boolean }): void;
+  /** Shared River handoff host for Ask and saved/live "Conversations about this" activation. */
+  askHost?: AskDispatchHost;
+  /** Optional direct saved-node opener when rendered outside RiverView (tests). */
+  onOpenSavedNode?: AboutSectionProps["onOpenSavedNode"];
   expanded: boolean;
   onSetExpanded(open: boolean): void;
   onClose(): void;
@@ -534,6 +611,9 @@ export interface WaterInspectorProps extends PressedRowProps {
 /** What the graph knows stands there without it, and its failure is in the log. */
 const NOBODY = { refuse() {} };
 
+type AboutSectionLoader = NonNullable<JourneyConversationShell["aboutSection"]>;
+const loadedAboutSections = new WeakMap<AboutSectionLoader, ComponentType<AboutSectionProps>>();
+
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
   const { drive, openAddress = openInTab, sources } = props;
@@ -548,6 +628,15 @@ export function WaterInspector(props: WaterInspectorProps) {
   usePressedRow(props, props.onClose);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
+  const askAvailable = useCanAskAbout(props.conversation);
+  const askResolution: AskNodeResolution =
+    drive === null || props.node === null
+      ? { kind: "none" }
+      : resolveInspectorTarget(
+          inspector,
+          { drive, id: props.node },
+          props.allDrives ?? (props.drives.length > 0 ? props.drives : [drive]),
+        );
   const heading = useId();
   const viewLegend = useId();
   const incomingHeading = useId();
@@ -587,6 +676,302 @@ export function WaterInspector(props: WaterInspectorProps) {
   });
 
   const isExpanded = expanded || inspector.editing;
+  const aboutLoader = props.conversation?.aboutSection;
+  const aboutTarget: AboutNodeTarget | null = useMemo(
+    () =>
+      aboutLoader !== undefined &&
+      drive !== null &&
+      props.node !== null &&
+      inspector.status === "ready" &&
+      inspector.error === null &&
+      !inspector.editing &&
+      model !== null &&
+      model.node.id === props.node &&
+      inspector.driveKey === driveKey(drive)
+        ? { server: drive.server, domain: drive.domain, nodeId: model.node.id }
+        : null,
+    [
+      aboutLoader,
+      drive,
+      props.node,
+      inspector.status,
+      inspector.error,
+      inspector.editing,
+      model,
+      inspector.driveKey,
+    ],
+  );
+  const [aboutFocusToken, setAboutFocusToken] = useState(0);
+  const [aboutLoadRetry, setAboutLoadRetry] = useState(0);
+  const [aboutLoadState, setAboutLoadState] = useState<{
+    loader: AboutSectionLoader;
+    component: ComponentType<AboutSectionProps> | null;
+    failed: boolean;
+  } | null>(null);
+  const wantAboutSection =
+    isExpanded && !inspector.editing && aboutTarget !== null && aboutLoader !== undefined;
+  const cachedAboutComponent =
+    aboutLoader === undefined ? null : (loadedAboutSections.get(aboutLoader) ?? null);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `aboutLoadRetry` retries a failed lazy import.
+  useEffect(() => {
+    if (!wantAboutSection || aboutLoader === undefined || cachedAboutComponent !== null) return;
+    let live = true;
+    setAboutLoadState({ loader: aboutLoader, component: null, failed: false });
+    void aboutLoader().then(
+      (component) => {
+        loadedAboutSections.set(aboutLoader, component);
+        if (live) setAboutLoadState({ loader: aboutLoader, component, failed: false });
+      },
+      () => {
+        const err = new Error("section_load_failed");
+        err.stack = undefined;
+        logFailure("journey.aboutSection")(err);
+        if (live) setAboutLoadState({ loader: aboutLoader, component: null, failed: true });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [wantAboutSection, aboutLoader, cachedAboutComponent, aboutLoadRetry]);
+
+  const matchedAboutLoad =
+    aboutLoadState !== null && aboutLoadState.loader === aboutLoader ? aboutLoadState : null;
+  const AboutSection = cachedAboutComponent ?? matchedAboutLoad?.component ?? null;
+  const aboutLoadFailed = cachedAboutComponent === null && matchedAboutLoad?.failed === true;
+
+  const inspectorLiveRef = useRef({
+    mounted: true,
+    target: aboutTarget,
+    editing: inspector.editing,
+  });
+  inspectorLiveRef.current = {
+    mounted: true,
+    target: aboutTarget,
+    editing: inspector.editing,
+  };
+  useEffect(() => {
+    inspectorLiveRef.current.mounted = true;
+    return () => {
+      inspectorLiveRef.current.mounted = false;
+    };
+  }, []);
+
+  const { askHost, onOpenSavedNode: directOpenSaved, onRefuse } = props;
+  const activeAboutActionRef = useRef<number | null>(null);
+
+  const beginAboutActivation = useCallback((): AboutActivationToken | null => {
+    if (askHost === undefined) return null;
+    const insp = inspectorLiveRef.current;
+    if (!insp.mounted || insp.editing || insp.target === null) return null;
+    const live = askHost.live.current;
+    if (!askHost.mounted.current || !live.inspectorOpen || live.inspectedAt === null) return null;
+    if (
+      live.inspectedAt.drive.server !== insp.target.server ||
+      live.inspectedAt.drive.domain !== insp.target.domain ||
+      live.inspectedAt.id !== insp.target.nodeId
+    ) {
+      return null;
+    }
+    return {
+      actionId: nextAskActionId(),
+      visitTicket: live.ticket(),
+      authorityGen: live.authorityGen(),
+    };
+  }, [askHost]);
+
+  const openSavedAbout = useCallback(
+    async (savedTarget: AboutNodeTarget, context?: AboutOpenContext): Promise<boolean> => {
+      if (askHost === undefined) {
+        const result = await directOpenSaved?.(savedTarget, context);
+        return result !== false;
+      }
+      const activation = context?.activation;
+      if (activation === undefined) return false;
+      const originTarget = inspectorLiveRef.current.target;
+      const { actionId, visitTicket: originTicket, authorityGen: originAuthorityGen } = activation;
+      const guard = attachAboutFocusGuard(context);
+      const isCurrent = (): boolean => {
+        if (
+          guard.state.blurred ||
+          guard.state.focusMoved ||
+          document.visibilityState !== "visible" ||
+          !document.hasFocus()
+        ) {
+          return false;
+        }
+        if (context !== undefined && !context.isCurrent()) return false;
+        const insp = inspectorLiveRef.current;
+        if (!insp.mounted || insp.editing) return false;
+        if (
+          originTarget !== null &&
+          (insp.target === null ||
+            insp.target.server !== originTarget.server ||
+            insp.target.domain !== originTarget.domain ||
+            insp.target.nodeId !== originTarget.nodeId)
+        ) {
+          return false;
+        }
+        const live = askHost.live.current;
+        if (!askHost.mounted.current) return false;
+        if (live.ticket() !== originTicket || live.authorityGen() !== originAuthorityGen) {
+          return false;
+        }
+        if (!live.inspectorOpen || live.inspectedAt === null) return false;
+        if (
+          originTarget !== null &&
+          (live.inspectedAt.drive.server !== originTarget.server ||
+            live.inspectedAt.drive.domain !== originTarget.domain ||
+            live.inspectedAt.id !== originTarget.nodeId)
+        ) {
+          return false;
+        }
+        return true;
+      };
+      try {
+        if (!isCurrent()) return false;
+        if (ASK_HANDOFF.get() === null) {
+          try {
+            await ASK_HANDOFF.load();
+          } catch {
+            const err = new Error("handoff_load_failed");
+            err.stack = undefined;
+            logFailure("journey.aboutNode.handoff")(err);
+            if (isCurrent()) onRefuse?.("keeper could not open this saved conversation right now.");
+            return false;
+          }
+        }
+        if (!isCurrent()) return false;
+        return (
+          (await ASK_HANDOFF.get()?.openSavedAboutNode(
+            savedTarget,
+            askHost,
+            (sentence) => onRefuse?.(sentence),
+            {
+              actionId,
+              originTicket,
+              originAuthorityGen,
+              isCurrent,
+              onModalFocus: guard.onModalFocus,
+            },
+          )) ?? false
+        );
+      } finally {
+        guard.detach();
+      }
+    },
+    [askHost, directOpenSaved, onRefuse],
+  );
+  const beforeAboutLiveOpen = useCallback(
+    async (context?: AboutOpenContext): Promise<boolean> => {
+      if (askHost === undefined || aboutTarget === null) return true;
+      const activation = context?.activation;
+      if (activation === undefined) return false;
+      const originTarget = aboutTarget;
+      const { actionId, visitTicket: originTicket, authorityGen: originAuthorityGen } = activation;
+      const guard = attachAboutFocusGuard(context);
+      const isCurrent = (): boolean => {
+        if (
+          guard.state.blurred ||
+          guard.state.focusMoved ||
+          document.visibilityState !== "visible" ||
+          !document.hasFocus()
+        ) {
+          return false;
+        }
+        if (context !== undefined && !context.isCurrent()) return false;
+        const insp = inspectorLiveRef.current;
+        if (!insp.mounted || insp.editing) return false;
+        if (
+          insp.target === null ||
+          insp.target.server !== originTarget.server ||
+          insp.target.domain !== originTarget.domain ||
+          insp.target.nodeId !== originTarget.nodeId
+        ) {
+          return false;
+        }
+        const live = askHost.live.current;
+        if (!askHost.mounted.current) return false;
+        if (live.ticket() !== originTicket || live.authorityGen() !== originAuthorityGen) {
+          return false;
+        }
+        if (
+          !live.inspectorOpen ||
+          live.inspectedAt === null ||
+          live.inspectedAt.drive.server !== originTarget.server ||
+          live.inspectedAt.drive.domain !== originTarget.domain ||
+          live.inspectedAt.id !== originTarget.nodeId
+        ) {
+          return false;
+        }
+        return true;
+      };
+      try {
+        if (!isCurrent()) return false;
+        if (ASK_HANDOFF.get() === null) {
+          try {
+            await ASK_HANDOFF.load();
+          } catch {
+            const err = new Error("handoff_load_failed");
+            err.stack = undefined;
+            logFailure("journey.aboutNode.handoff")(err);
+            return false;
+          }
+        }
+        if (!isCurrent()) return false;
+        const allowed =
+          (await ASK_HANDOFF.get()?.prepareAboutLiveOpen(originTarget, askHost, {
+            actionId,
+            keyboard: context?.keyboard,
+            originTicket,
+            originAuthorityGen,
+            isCurrent,
+            onModalFocus: guard.onModalFocus,
+          })) ?? false;
+        if (allowed) activeAboutActionRef.current = actionId;
+        return allowed;
+      } finally {
+        guard.detach();
+      }
+    },
+    [askHost, aboutTarget],
+  );
+  const openAboutRow = useMemo(() => {
+    const base = props.conversation?.openAboutRow;
+    if (base === undefined) return undefined;
+    if (askHost === undefined) return base;
+    return async (
+      rowTarget: { environmentId: string; threadId: string },
+      options?: AskAttemptOptions,
+    ): Promise<boolean> => {
+      const actionId = options?.actionId ?? activeAboutActionRef.current ?? undefined;
+      if (actionId !== undefined && activeAboutActionRef.current === actionId) {
+        activeAboutActionRef.current = null;
+      }
+      try {
+        const opened = await base(
+          rowTarget,
+          actionId === undefined ? options : { ...options, actionId },
+        );
+        if (actionId !== undefined) ASK_HANDOFF.get()?.settleAboutOpen(actionId, opened);
+        return opened;
+      } catch (err) {
+        if (actionId !== undefined) ASK_HANDOFF.get()?.settleAboutOpen(actionId, false);
+        throw err;
+      }
+    };
+  }, [props.conversation?.openAboutRow, askHost]);
+  const handleAboutRefuse = useCallback(
+    (sentence: string) => {
+      if (activeAboutActionRef.current !== null) {
+        ASK_HANDOFF.get()?.clearAboutOpenFailure(activeAboutActionRef.current);
+        activeAboutActionRef.current = null;
+      }
+      onRefuse?.(sentence);
+    },
+    [onRefuse],
+  );
+
   const savedConversation =
     model === null || model.node.kind === "Collection" ? null : conversationRefOf(model);
   const localEnv = props.conversation?.localEnvironment() ?? null;
@@ -767,16 +1152,35 @@ export function WaterInspector(props: WaterInspectorProps) {
                   : "Open conversation"}
               </button>
             )}
-            {!inspector.editing && model !== null && canAskAbout(props.conversation) && (
+            {!inspector.editing && askAvailable && askResolution.kind !== "none" && (
               <button
                 type="button"
                 className="journey-water-btn"
                 data-testid="inspector-ask-about"
-                title="Begins a new conversation with its name and link in the draft"
-                onClick={() =>
-                  // Of the drive the inspector shows.
-                  askAbout(model.node, props.conversation, (sentence) => props.onRefuse?.(sentence))
-                }
+                aria-keyshortcuts={props.linuxAskShortcuts ? "Alt+A" : undefined}
+                title={askAboutHint({
+                  domain: drive?.domain,
+                  merged: props.drives.length > 1,
+                  linux: props.linuxAskShortcuts,
+                })}
+                onClick={(event) => {
+                  const keyboard = event.detail === 0;
+                  if (props.onAskAbout !== undefined) {
+                    props.onAskAbout(askResolution, { keyboard });
+                    return;
+                  }
+                  if (askResolution.kind === "refuse") {
+                    props.onRefuse?.(askResolution.sentence);
+                    return;
+                  }
+                  if (askResolution.kind === "target") {
+                    askAbout(
+                      { title: askResolution.target.title, link: askResolution.target.link },
+                      props.conversation,
+                      (sentence) => props.onRefuse?.(sentence),
+                    );
+                  }
+                }}
               >
                 <MessageCirclePlus className="size-3.5" aria-hidden />
                 {ASK_ABOUT}
@@ -1027,6 +1431,26 @@ export function WaterInspector(props: WaterInspectorProps) {
                       )}
                     </span>
                   </div>
+
+                  {aboutTarget !== null && (
+                    <div className="journey-water-fact">
+                      <span className="journey-water-label">Conversations</span>
+                      <span className="journey-water-fact-val">
+                        <button
+                          type="button"
+                          className="journey-water-link-toggle"
+                          data-testid="inspector-conversations-fact"
+                          onClick={() => {
+                            setAboutFocusToken((n) => n + 1);
+                            props.onSetExpanded(true);
+                          }}
+                        >
+                          <MessageSquare className="size-3.5" aria-hidden />
+                          {ABOUT_SECTION_TITLE}
+                        </button>
+                      </span>
+                    </div>
+                  )}
 
                   {isCollection && shown.view !== null ? (
                     <>
@@ -1353,6 +1777,48 @@ export function WaterInspector(props: WaterInspectorProps) {
                   )}
                 </section>
               )}
+
+              {wantAboutSection &&
+                aboutTarget !== null &&
+                (AboutSection !== null ? (
+                  <AboutSection
+                    target={aboutTarget}
+                    graphTick={props.tick.seq}
+                    onBeginActivation={askHost !== undefined ? beginAboutActivation : undefined}
+                    onOpenSavedNode={openSavedAbout}
+                    onRefuse={handleAboutRefuse}
+                    onBeforeOpen={askHost !== undefined ? beforeAboutLiveOpen : undefined}
+                    openAboutRow={openAboutRow}
+                    afterKeysReleased={props.conversation?.afterKeysReleased}
+                    focusHeadingToken={aboutFocusToken}
+                  />
+                ) : (
+                  <section
+                    className="journey-water-subsec"
+                    aria-label={ABOUT_SECTION_TITLE}
+                    data-testid="node-conversations-loading"
+                  >
+                    <h4>{ABOUT_SECTION_TITLE}</h4>
+                    {aboutLoadFailed ? (
+                      <div className="journey-water-subsec-head">
+                        <p className="journey-water-quiet" role="status" aria-live="polite">
+                          Some conversations could not be checked.
+                        </p>
+                        <button
+                          type="button"
+                          className="journey-water-btn"
+                          onClick={() => setAboutLoadRetry((n) => n + 1)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="journey-water-quiet" role="status" aria-live="polite">
+                        Checking linked conversations…
+                      </p>
+                    )}
+                  </section>
+                ))}
 
               <section className="journey-water-subsec" aria-labelledby={incomingHeading}>
                 <div className="journey-water-subsec-head">

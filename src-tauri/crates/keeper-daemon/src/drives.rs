@@ -14,7 +14,8 @@
 //!   are what the Files view shows ([`Drives::card`]).
 //!
 //! Both start with keeperd's `Hq` and stop at `Headless::stop`, before the
-//! data directory's lock is handed back. A failed pass is one `debug` line.
+//! data directory's lock is handed back. A failed pass is one `warn` line, and
+//! the ones after it that fail for the same reason are `debug` ones.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,9 +109,37 @@ impl WriteBackSignal {
     }
 }
 
+/// Which of a domain's two passes failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Pass {
+    Round,
+    WriteBack,
+}
+
+/// Why each domain's passes failed last, so that a reason is said once and
+/// not with every pass.
+#[derive(Default)]
+struct Said(HashMap<(Pass, String), String>);
+
+impl Said {
+    /// Whether `ran`, what came of `domain`'s `pass`, is an error to be said:
+    /// another one than the last time. A pass that ran ends what was said.
+    fn is_news(&mut self, pass: Pass, domain: &str, ran: Result<(), &str>) -> bool {
+        let key = (pass, domain.to_owned());
+        match ran {
+            Ok(()) => {
+                self.0.remove(&key);
+                false
+            }
+            Err(error) => self.0.insert(key, error.to_owned()).as_deref() != Some(error),
+        }
+    }
+}
+
 /// The drives' drivers, and what they share with the window's commands.
 pub struct Drives {
     cards: Mutex<HashMap<String, Cards>>,
+    said: Mutex<Said>,
     signal: WriteBackSignal,
     stopping: Arc<AtomicBool>,
     /// Wakes the round driver's wait at the stop.
@@ -135,6 +164,7 @@ impl Drives {
     pub fn with_intervals(round: Duration, sweep: Duration) -> Self {
         Self {
             cards: Mutex::new(HashMap::new()),
+            said: Mutex::default(),
             signal: WriteBackSignal::default(),
             stopping: Arc::new(AtomicBool::new(false)),
             stop_round: tokio::sync::watch::channel(false).0,
@@ -147,6 +177,20 @@ impl Drives {
 
     fn cards(&self) -> MutexGuard<'_, HashMap<String, Cards>> {
         self.cards.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What came of `domain`'s `pass`, in the log.
+    fn note(&self, pass: Pass, domain: &str, ran: Result<(), &str>) {
+        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_news = said.is_news(pass, domain, ran);
+        let Err(error) = ran else {
+            return;
+        };
+        if is_news {
+            tracing::warn!(target: "keeper::daemon", domain, ?pass, %error, "files: a pass did not run");
+        } else {
+            tracing::debug!(target: "keeper::daemon", domain, ?pass, %error, "files: a pass did not run again");
+        }
     }
 
     /// `drive`'s write-back card in `domain`, after the last pass.
@@ -239,16 +283,20 @@ impl Drives {
                 if state.link != LinkState::Connected || state.outbox != 0 {
                     continue;
                 }
-                let hq = Arc::clone(&hq);
+                let (hq, name) = (Arc::clone(&hq), domain.clone());
                 let ran = tokio::task::spawn_blocking(move || {
-                    crate::ports::open_files(&hq, &domain)?
+                    crate::ports::open_files(&hq, &name)?
                         .on_round()
                         .map(|_| ())
                         .map_err(|error| error.to_string())
                 })
                 .await;
-                if let Ok(Err(error)) = ran {
-                    tracing::debug!(target: "keeper::daemon", %error, "files: a round's pins and release did not run");
+                if let Ok(ran) = ran {
+                    self.note(
+                        Pass::Round,
+                        &domain,
+                        ran.as_ref().copied().map_err(String::as_str),
+                    );
                 }
             }
         }
@@ -305,20 +353,16 @@ impl Drives {
         *last = Some(Instant::now());
         let ran = crate::ports::open_files(hq, domain)
             .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()));
-        match ran {
+        let ran = match ran {
             Ok(_) if wb.wait(Duration::ZERO) && !self.stopping.load(Ordering::Acquire) => {
                 *last = Some(Instant::now());
-                if let Err(error) = crate::ports::open_files(hq, domain)
+                crate::ports::open_files(hq, domain)
                     .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()))
-                {
-                    tracing::debug!(target: "keeper::daemon", %error, "files: a write-back pass did not run");
-                }
             }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::debug!(target: "keeper::daemon", %error, "files: a write-back pass did not run");
-            }
-        }
+            ran => ran,
+        };
+        let ran = ran.as_ref().map(|_| ()).map_err(String::as_str);
+        self.note(Pass::WriteBack, domain, ran);
     }
 
     /// Stop both drivers, each after its pass under way (the round's
@@ -432,7 +476,31 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{next_write_back_wait, Drives, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP};
+    use super::{
+        next_write_back_wait, Drives, Pass, Said, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP,
+    };
+
+    #[test]
+    fn a_failed_pass_is_said_once_until_it_is_another_or_one_ran() {
+        let mut said = Said::default();
+        assert!(said.is_news(Pass::WriteBack, "alpha", Err("full")));
+        assert!(!said.is_news(Pass::WriteBack, "alpha", Err("full")));
+        assert!(said.is_news(Pass::Round, "alpha", Err("full")), "its own");
+        assert!(
+            said.is_news(Pass::WriteBack, "beta", Err("full")),
+            "its own"
+        );
+        assert!(said.is_news(Pass::WriteBack, "alpha", Err("unreadable")));
+        assert!(
+            said.is_news(Pass::WriteBack, "alpha", Err("full")),
+            "again another"
+        );
+        assert!(!said.is_news(Pass::WriteBack, "alpha", Ok(())));
+        assert!(
+            said.is_news(Pass::WriteBack, "alpha", Err("full")),
+            "after one ran"
+        );
+    }
 
     #[test]
     fn write_back_signal_wakes_immediately_on_enqueue_and_shuts_down_cleanly() {

@@ -44,6 +44,8 @@ command_domain! {
         files_organise_ipc::files_open_here,
         files_organise_ipc::files_reveal_here,
         files_phone::files_phone_round,
+        picked_ipc::picked_take,
+        picked_ipc::picked_left,
         git_retirement::git_retirement_notice,
         git_retirement::git_retirement_dismiss,
         files_entry_ipc::sync_browse,

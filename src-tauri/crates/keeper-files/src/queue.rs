@@ -127,6 +127,9 @@ pub struct Pending {
     /// adopting, sending, deleting, or restamping it after one domain's ownership rows go away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ambiguous_owner: bool,
+    /// Refused without a decision, and asked again later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<Again>,
 }
 
 impl Pending {
@@ -170,6 +173,70 @@ impl Pending {
             && self.written == other.written
             && self.landed == other.landed
             && self.ambiguous_owner == other.ambiguous_owner
+            && self.again == other.again
+    }
+
+    /// Whether nothing of it can have been accepted: refused for good under
+    /// its last request, and not sent since.
+    pub(crate) fn is_refused_for_good(&self) -> bool {
+        self.again.as_ref().is_some_and(|again| again.unsent)
+    }
+}
+
+/// The pause after the first refusal that decided nothing; it doubles with each.
+const FIRST_PAUSE_MS: i64 = 60_000;
+/// The longest pause.
+const LONGEST_PAUSE_MS: i64 = 60 * 60_000;
+/// From this many refusals on, or this long after the first, the person hears.
+pub(crate) const TOLD_AFTER: u32 = 3;
+const TOLD_AFTER_MS: i64 = 10 * 60_000;
+
+/// Whether trouble that came `times` times since `since_ms` is no passing one.
+pub(crate) fn lasts(times: u32, since_ms: i64, now_ms: i64) -> bool {
+    times >= TOLD_AFTER || now_ms.saturating_sub(since_ms) >= TOLD_AFTER_MS
+}
+
+/// A waiting put the server refused without deciding about it (a validator of
+/// its own that failed, a code keeper does not know): it is asked again after
+/// a pause. An older keeper passes this by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Again {
+    /// The server's word.
+    pub code: String,
+    /// How often it was refused so, and since when (epoch ms).
+    pub times: u32,
+    pub since_ms: i64,
+    /// Not asked again before this (epoch ms).
+    pub at_ms: i64,
+    /// Its request is a new one that never went out: nothing of this put can
+    /// have been accepted. Taken off before the request goes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
+}
+
+impl Again {
+    /// After one more refusal at `now_ms`, `before` being what came of the
+    /// earlier ones. The put gets a new request with it.
+    pub(crate) fn after(before: Option<&Self>, code: String, now_ms: i64) -> Self {
+        let earlier = before.map_or(0, |again| again.times);
+        let pause = (FIRST_PAUSE_MS << earlier.min(6)).min(LONGEST_PAUSE_MS);
+        Self {
+            code,
+            times: earlier.saturating_add(1),
+            since_ms: before.map_or(now_ms, |again| again.since_ms),
+            at_ms: now_ms.saturating_add(pause),
+            unsent: true,
+        }
+    }
+
+    /// Whether its pause still lasts. A clock put back does not stretch it.
+    pub(crate) fn pauses(&self, now_ms: i64) -> bool {
+        (1..=LONGEST_PAUSE_MS).contains(&self.at_ms.saturating_sub(now_ms))
+    }
+
+    /// Whether the person is to hear of it by now.
+    pub(crate) fn lasts(&self, now_ms: i64) -> bool {
+        lasts(self.times, self.since_ms, now_ms)
     }
 }
 
@@ -1060,7 +1127,80 @@ mod tests {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
         }
+    }
+
+    /// A put as keeper kept it before a refusal had a place in it.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct OlderPending {
+        request_id: String,
+        drive: String,
+        op: PendingOp,
+        content_id: String,
+        size: u64,
+        mtime_ms: Option<i64>,
+        body: Option<PendingBody>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflict_of: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recreates: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        written: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        landed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        membership: Option<i64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ambiguous_owner: bool,
+    }
+
+    /// An older keeper reads what this one keeps, all it knows of it, and this
+    /// one reads the older one's, where nothing is refused.
+    #[test]
+    fn a_queue_goes_from_an_older_keeper_to_this_one_and_back() {
+        let dir = tempfile::tempdir().expect("dir");
+        let queue = Queue::new(dir.path().join("files-queue.json"));
+        let mut put = pending("r", "a.txt");
+        put.again = Some(Again::after(None, "sync.validator_error".into(), 7));
+        queue.save([&put]).expect("saved");
+        let bytes = std::fs::read(&queue.file).expect("queue");
+        let older: Vec<OlderPending> = serde_json::from_slice(&bytes).expect("an older keeper");
+        assert_eq!(older[0].request_id, "r");
+        assert_eq!(older[0].op, put.op);
+
+        std::fs::write(&queue.file, serde_json::to_vec(&older).expect("json")).expect("queue");
+        let mut kept = queue.load().expect("an older queue");
+        assert_eq!(kept.pop().expect("the put"), Pending { again: None, ..put });
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn what_is_refused_again_pauses_longer_up_to_an_hour() {
+        let mut again = Again::after(None, "first".into(), 0);
+        assert_eq!((again.times, again.since_ms, again.at_ms), (1, 0, 60_000));
+        assert!(again.pauses(59_999) && !again.pauses(60_000));
+        assert!(!again.pauses(-LONGEST_PAUSE_MS), "a clock put back");
+        for minutes in [2, 4, 8, 16, 32, 60, 60, 60] {
+            let now = again.at_ms;
+            again = Again::after(Some(&again), "again".into(), now);
+            assert_eq!(again.at_ms - now, minutes * 60_000);
+            assert_eq!(again.since_ms, 0);
+        }
+        again.times = u32::MAX;
+        again = Again::after(Some(&again), "again".into(), 0);
+        assert_eq!(again.at_ms, LONGEST_PAUSE_MS);
+    }
+
+    #[test]
+    fn trouble_lasts_from_the_third_time_or_the_tenth_minute() {
+        assert!(!lasts(2, 0, TOLD_AFTER_MS - 1));
+        assert!(lasts(3, 0, 0));
+        assert!(lasts(1, 0, TOLD_AFTER_MS));
     }
 
     /// Concurrent read-modify-write updates through distinct `Queue` handles (standing in for
@@ -1430,6 +1570,7 @@ mod tests {
                 domain: None,
                 membership: None,
                 ambiguous_owner: false,
+                again: None,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&unstamped))
@@ -1604,6 +1745,7 @@ mod tests {
                 domain: None,
                 membership: None,
                 ambiguous_owner: false,
+                again: None,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&unstamped))
@@ -1736,6 +1878,7 @@ mod tests {
                 domain: Some("alpha".to_owned()),
                 membership: Some(0),
                 ambiguous_owner: false,
+                again: None,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&queued))
@@ -1850,6 +1993,7 @@ mod tests {
                 domain: None,
                 membership: None,
                 ambiguous_owner: false,
+                again: None,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&landed_unstamped))
@@ -1979,6 +2123,7 @@ mod tests {
                 domain: Some("alpha".to_owned()),
                 membership: Some(0),
                 ambiguous_owner: false,
+                again: None,
             };
             let queue = Queue::new(layout.queue_file.clone());
             queue.save(std::slice::from_ref(&queued)).expect("seed");

@@ -65,19 +65,92 @@ pub(crate) fn refusal(reason: Option<&str>, detail: Option<Value>) -> FilesError
     }
 }
 
+/// What the server says at its door, before it looks at the request: nothing
+/// is bound to it, and an earlier sending of it may have been accepted.
+const AT_THE_DOOR: [&str; 2] = ["forbidden", "hq.map_closed"];
+
+/// Whether the server gives `answer` to this request for good, having made no
+/// change: asked again under the same id it says the same for ever. The
+/// command's own rejected result is one, and so is every word a request is
+/// bound to, but not what is said before the request is looked at: a refused
+/// credential, or a server that is not ready.
+pub(crate) fn is_for_good(answer: &ReplicaError) -> bool {
+    match answer {
+        ReplicaError::Rejected { .. } => true,
+        ReplicaError::Remote {
+            message,
+            retryable: false,
+            ..
+        } => {
+            !matches!(
+                answer.class(),
+                ErrorClass::Credential
+                    | ErrorClass::Revoked
+                    | ErrorClass::Unavailable
+                    | ErrorClass::Unresolved
+                    | ErrorClass::ContextEnded
+            ) && !AT_THE_DOOR.contains(&message.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// The word for a command that was sent and whose end nobody told.
+pub(crate) const UNANSWERED: &str = "unanswered";
+
+/// The word an error is noted by: the server's own where it gave one, and
+/// nothing of what the error is about.
+pub(crate) fn word_of(error: &FilesError) -> String {
+    match error {
+        FilesError::Replica(
+            ReplicaError::Remote { code, message, .. } | ReplicaError::Rejected { code, message },
+        ) if code == "operation.forbidden" => message.clone(),
+        FilesError::Replica(
+            ReplicaError::Remote { code, .. }
+            | ReplicaError::Rejected { code, .. }
+            | ReplicaError::Unheard { code, .. },
+        ) => code.clone(),
+        FilesError::Replica(_) => "client".to_owned(),
+        FilesError::Refused { code, .. } => serde_json::to_value(code)
+            .ok()
+            .and_then(|word| word.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        FilesError::Unanswered(_) => UNANSWERED.to_owned(),
+        FilesError::Storage(_) => "storage".to_owned(),
+        FilesError::Row(_) => "unreadable_row".to_owned(),
+        _ => "failed".to_owned(),
+    }
+}
+
 impl Files {
     /// Send a `files.*` command and poll `files_receipts` up to
-    /// `receipt_wait` for this device's receipt. Nothing that changes a drive leaves
-    /// this device another way, so what must not leave yet stays here
-    /// ([`Files::still_looked_at`]).
+    /// `receipt_wait` for this device's receipt.
     pub(crate) fn deliver(
         &self,
         descriptor: &str,
         request_id: &str,
         payload: Value,
     ) -> Result<Delivered, FilesError> {
+        match self.ask(descriptor, request_id, payload)? {
+            Ok(delivered) => Ok(delivered),
+            Err(answer) if unreachable(&answer) => Ok(Delivered::Unreached),
+            Err(answer) => Err(answer.into()),
+        }
+    }
+
+    /// [`Files::deliver`], where an answer of the server that decides nothing
+    /// about the command, in no word of the files contract, is the inner error.
+    /// Every command goes out here, puts among them, and nothing that changes a
+    /// drive leaves this device another way: what must not leave yet is kept
+    /// here ([`Files::still_looked_at`]), not in [`Files::deliver`].
+    pub(crate) fn ask(
+        &self,
+        descriptor: &str,
+        request_id: &str,
+        payload: Value,
+    ) -> Result<Result<Delivered, ReplicaError>, FilesError> {
         if let Some(looking) = self.still_looked_at(&payload)? {
-            return Ok(Delivered::Looking(looking));
+            return Ok(Ok(Delivered::Looking(looking)));
         }
         let params = json!({
             "version": 1,
@@ -91,8 +164,16 @@ impl Files {
             .remote_command(descriptor, request_id, params)
         {
             Ok(_) => {}
-            Err(ReplicaError::NotSyncing | ReplicaError::Closed) => return Ok(Delivered::NotSent),
-            Err(error) if unreachable(&error) => return Ok(Delivered::Unreached),
+            Err(ReplicaError::NotSyncing | ReplicaError::Closed) => {
+                return Ok(Ok(Delivered::NotSent));
+            }
+            // The server was there, and puts it off.
+            Err(
+                answer @ ReplicaError::Remote {
+                    retryable: true, ..
+                },
+            ) => return Ok(Err(answer)),
+            Err(error) if unreachable(&error) => return Ok(Ok(Delivered::Unreached)),
             // The server is still at work on an earlier sending of this very
             // request, or lost its end: only the receipt says what became of
             // it, and the answer refuses nothing.
@@ -110,23 +191,26 @@ impl Files {
                 } else {
                     Outcome::Rejected
                 };
-                return Ok(Delivered::Receipt(ReceiptRow {
+                return Ok(Ok(Delivered::Receipt(ReceiptRow {
                     outcome,
                     reason: Some(code),
                     event_id: None,
                     seq: None,
                     detail: Some(Value::String(message)),
-                }));
+                })));
+            }
+            Err(answer @ (ReplicaError::Rejected { .. } | ReplicaError::Remote { .. })) => {
+                return Ok(Err(answer));
             }
             Err(error) => return Err(error.into()),
         }
         let started = Instant::now();
         loop {
             if let Some(receipt) = self.receipt_row(descriptor, request_id)? {
-                return Ok(Delivered::Receipt(receipt));
+                return Ok(Ok(Delivered::Receipt(receipt)));
             }
             if started.elapsed() >= self.receipt_wait {
-                return Ok(Delivered::Unseen);
+                return Ok(Ok(Delivered::Unseen));
             }
             self.source.replica.sync_now();
             std::thread::sleep(Duration::from_millis(50).min(self.receipt_wait));

@@ -21,6 +21,7 @@ import {
   DriveDelete,
   DriveWriteBar,
   EntryContextMenu,
+  type UploadBatch,
   UploadPanel,
   useEntryWrites,
 } from "@/components/files/drive-writes";
@@ -75,9 +76,6 @@ type WriteVerdictLike = {
   writable: boolean;
   reason: string | null;
 };
-
-/** One upload asked for: the paths picked or dropped into the folder listed then. */
-type UploadBatch = { id: number; folder: string; sources: string[] };
 
 /**
  * The "as of" line (UX-DR-E118-1): the time of the git commit the copy holds, said as a commit's
@@ -289,8 +287,16 @@ export function ReadOnlyRootBrowser({
   const upload = uploads[0] ?? null;
   const queueUpload = useCallback((folder: string, sources: string[]) => {
     uploadSeq.current += 1;
-    const batch = { id: uploadSeq.current, folder, sources };
+    const batch: UploadBatch = {
+      id: uploadSeq.current,
+      folder,
+      sources,
+      state: { phase: "planning" },
+    };
     setUploads((queued) => [...queued, batch]);
+  }, []);
+  const setUploadState = useCallback((id: number, state: UploadBatch["state"]) => {
+    setUploads((queued) => queued.map((batch) => (batch.id === id ? { ...batch, state } : batch)));
   }, []);
   const writable = listing?.write.writable === true && listing.card.error === null;
   const listedFolder = listing?.path ?? path;
@@ -738,8 +744,8 @@ export function ReadOnlyRootBrowser({
             <UploadPanel
               key={upload.id}
               drive={root}
-              folder={upload.folder}
-              sources={upload.sources}
+              batch={upload}
+              onState={setUploadState}
               onClose={(changed) => {
                 setUploads((queued) => queued.slice(1));
                 if (changed) setReload((n) => n + 1);

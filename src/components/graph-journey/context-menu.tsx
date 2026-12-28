@@ -13,6 +13,10 @@ export type RiverMenuEntry =
       /** Drawn after the label, and part of what the item is called. */
       end?: ReactNode;
       shortcut?: string;
+      /** ARIA key shortcut token (e.g. `"Alt+A"`), paired with an `aria-hidden` visual shortcut hint. */
+      keyShortcuts?: string;
+      /** Optional tooltip text on the menu item button. */
+      title?: string;
       disabled?: boolean;
       /** Why it is off, said under it: it can still be reached, to be read. */
       why?: string;
@@ -24,7 +28,7 @@ export type RiverMenuEntry =
       stays?: boolean;
       /** One sentence under it. */
       hint?: string;
-      onSelect(): void;
+      onSelect(meta?: { keyboard?: boolean; activationKey?: string }): void;
     }
   | {
       kind: "separator";

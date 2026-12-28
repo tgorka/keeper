@@ -974,6 +974,10 @@ export function companionFake(
         }
         return status();
       }
+      case "companion.neighbours":
+        need();
+        onlyHere(input.environmentId as string | undefined);
+        return { nodes: [], pulls: [], partial: false };
       case "companion.save": {
         need();
         onlyHere(input.environmentId as string | undefined);

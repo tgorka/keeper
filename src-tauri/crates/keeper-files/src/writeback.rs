@@ -68,7 +68,7 @@ use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::after_stop::{HeldHere, Looked};
-use crate::command::Delivered;
+use crate::command::{unreachable, word_of, Delivered};
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
 use crate::live_tree::{LiveTree, Named};
 use crate::local::store::FolderId;
@@ -107,6 +107,9 @@ pub const FOREIGN_SENTENCE: &str =
 pub const MOVED_AS_NEW_SENTENCE: &str = "This folder moved to another drive as new files.";
 /// Any other failure of one path; the rest of the folder goes on.
 pub const FAILED_SENTENCE: &str = "This file could not be sent. keeper tries again.";
+/// A file that was sent, and of which the server has not told the end.
+pub const UNHEARD_SENTENCE: &str =
+    "keeper sent this file, and the server has not said yet what became of it. keeper asks again.";
 /// A file gone from its place that is still on this disk, where keeper
 /// does not send.
 pub const KEPT_SENTENCE: &str = "This file moved to a name or into a folder keeper does not send. It is still on this disk, so it is not deleted from the drive.";
@@ -1523,6 +1526,9 @@ pub(crate) type Hook = Box<dyn Fn(&Files) + Send + Sync>;
 #[derive(Default)]
 struct Waiting {
     creates: HashSet<(String, String)>,
+    /// The entry of each create that was refused for good, by its place: it
+    /// waits there for its own bytes alone, and gives way to newer ones.
+    refused: HashMap<(String, String), String>,
     replaces: HashMap<String, String>,
 }
 
@@ -2095,14 +2101,22 @@ impl Files {
             }
         }
         // A conflict copy or a re-created file the server refused waits in
-        // the queue and goes again with every flush: its path is named
-        // while it does.
-        for (drive, rel) in self.refused_places()? {
+        // the queue and goes again with every flush, and so does any put that
+        // keeps failing: its path is named while it does, and it is not the
+        // network it waits for.
+        for (drive, rel, sentence) in self.refused_places()? {
             if let Some(scan) = scans.iter_mut().find(|scan| scan.drive == drive) {
-                if !scan.report.problems.iter().any(|line| line.path == rel) {
-                    scan.report
-                        .problems
-                        .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+                let failed = WriteBackProblemVm {
+                    sentence: sentence.to_owned(),
+                    ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                };
+                let lines = &mut scan.report.problems;
+                match lines.iter_mut().find(|line| line.path == rel) {
+                    Some(line) if line.problem == WriteBackProblem::WaitingForNetwork => {
+                        *line = failed;
+                    }
+                    Some(_) => {}
+                    None => lines.push(failed),
                 }
             }
         }
@@ -3381,7 +3395,13 @@ impl Files {
                 PendingOp::Create {
                     parent_id, name, ..
                 } => {
-                    waiting.creates.insert((parent_id.clone(), name_fold(name)));
+                    let place = (parent_id.clone(), name_fold(name));
+                    if pending.is_refused_for_good() {
+                        let id = pending.entry_id().to_owned();
+                        waiting.refused.insert(place, id);
+                    } else {
+                        waiting.creates.insert(place);
+                    }
                 }
                 PendingOp::Replace {
                     entry_id,
@@ -3498,11 +3518,20 @@ impl Files {
                 // Deleted elsewhere and untouched here: 119.3's to decide.
                 continue;
             }
-            let waits = tree.at(parent_of(&file.rel))?.is_some_and(|parent| {
-                waiting
-                    .creates
-                    .contains(&(parent.id.clone(), name_fold(leaf_of(&file.rel))))
-            });
+            let waits = match tree.at(parent_of(&file.rel))? {
+                Some(parent) => {
+                    let place = (parent.id.clone(), name_fold(leaf_of(&file.rel)));
+                    waiting.creates.contains(&place)
+                        || match waiting.refused.get(&place) {
+                            Some(id) => self
+                                .local
+                                .seen(id)?
+                                .is_none_or(|seen| identity_of(&seen, &file.sample)),
+                            None => false,
+                        }
+                }
+                None => false,
+            };
             if waits {
                 awaited.push(index);
                 report.problems.push(WriteBackProblemVm::new(
@@ -4599,10 +4628,15 @@ impl Files {
     pub(crate) fn send_change(&self, operations: Vec<WireOp>) -> Result<ChangeSent, FilesError> {
         let request_id = ulid::Ulid::new().to_string();
         let payload = json!({ "operations": operations });
-        Ok(match self.deliver("files.change", &request_id, payload)? {
-            Delivered::Looking(why) => ChangeSent::Looking(why),
-            Delivered::NotSent | Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
-            Delivered::Receipt(row) => match row.outcome {
+        Ok(match self.ask("files.change", &request_id, payload)? {
+            Err(answer) if unreachable(&answer) => ChangeSent::Waiting,
+            // Whatever the server's trouble with it: the files beside it need not wait.
+            Err(answer) => ChangeSent::Failed(word_of(&answer.into())),
+            Ok(Delivered::Looking(why)) => ChangeSent::Looking(why),
+            Ok(Delivered::NotSent | Delivered::Unreached | Delivered::Unseen) => {
+                ChangeSent::Waiting
+            }
+            Ok(Delivered::Receipt(row)) => match row.outcome {
                 Outcome::Accepted => ChangeSent::Accepted,
                 outcome => {
                     ChangeSent::Failed(format!("{outcome:?}: {}", row.reason.unwrap_or_default()))

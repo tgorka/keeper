@@ -217,6 +217,20 @@ pub(super) async fn read_archive(companion: &Companion) -> Result<(), Fault> {
     for _ in 0..MAX_ARCHIVE_RETRIES {
         let epoch = slot.epoch();
         let archived = companion.ask(|server| server.archived()).await?;
+        let freshness: std::collections::HashMap<
+            String,
+            crate::neighbours::SubjectThreadFreshness,
+        > = archived
+            .threads
+            .iter()
+            .filter(|row| row.subagent_of.is_none())
+            .map(|row| {
+                (
+                    row.id.clone(),
+                    crate::neighbours::SubjectThreadFreshness::from_record(row, true),
+                )
+            })
+            .collect();
         let outcome = companion.listing(|listing| {
             let outcome = slot.set_archive_checked(epoch, archived.sequence, archived.threads);
             if outcome == ArchiveSet::Kept {
@@ -225,7 +239,10 @@ pub(super) async fn read_archive(companion: &Companion) -> Result<(), Fault> {
             outcome
         });
         match outcome {
-            ArchiveSet::Kept => return Ok(()),
+            ArchiveSet::Kept => {
+                companion.neighbours().reconcile_archive(&freshness);
+                return Ok(());
+            }
             // A whole list came meanwhile, so this reply is of the epoch before.
             ArchiveSet::EpochChanged => {}
             // Older than this epoch's monotonic `archive_floor`: rows and

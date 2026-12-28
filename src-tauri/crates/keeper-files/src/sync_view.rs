@@ -413,6 +413,11 @@ fn queue_vm(pending: &[crate::queue::Pending]) -> QueueVm {
             .iter()
             .map(|put| {
                 let sentence = match (&put.refused, &put.body) {
+                    (None, _) if put.again.is_some() => format!(
+                        "The server could not take it ({}). It stays here and is sent again \
+                         within an hour.",
+                        put.again.as_ref().map_or("", |again| again.code.as_str())
+                    ),
                     (Some(reason), _) => format!(
                         "The server refused it ({reason}). It stays here and goes again with \
                          the next sync."
@@ -425,7 +430,7 @@ fn queue_vm(pending: &[crate::queue::Pending]) -> QueueVm {
                     drive: put.drive.clone(),
                     name: put.place().1.to_owned(),
                     size: bytes_text(put.size),
-                    refused: put.refused.is_some(),
+                    refused: put.refused.is_some() || put.again.is_some(),
                     sentence,
                 }
             })
@@ -561,6 +566,7 @@ mod tests {
             domain: None,
             membership: None,
             ambiguous_owner: false,
+            again: None,
         }
     }
 

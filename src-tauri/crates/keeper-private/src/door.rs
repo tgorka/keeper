@@ -2089,6 +2089,12 @@ impl Replica for Lesser {
         self.inner.sync_now();
     }
 
+    fn source_write_gen(&self) -> u64 {
+        let inner = self.inner.source_write_gen();
+        let judged = self.door.judged.moved().wrapping_mul(2);
+        inner.wrapping_add(judged)
+    }
+
     /// The rows here move when its own move, and when a text was judged.
     fn state(&self) -> ReplicaState {
         let state = self.inner.state();

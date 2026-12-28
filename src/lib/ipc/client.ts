@@ -87,6 +87,7 @@ import type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
 import type { OldVersionsKeepVm } from "./gen/OldVersionsKeepVm";
 import type { OldVersionsSettingVm } from "./gen/OldVersionsSettingVm";
 import type { PersonVm } from "./gen/PersonVm";
+import type { PickedLeftVm } from "./gen/PickedLeftVm";
 import type { ProposedFoldersVm } from "./gen/ProposedFoldersVm";
 import type { ProposedTextsVm } from "./gen/ProposedTextsVm";
 import type { PushGatewayVm } from "./gen/PushGatewayVm";
@@ -5384,6 +5385,22 @@ export async function filesSetReleaseMode(
 /** Run one foreground keeper-files round on a phone; returns any refusal sentences (119.5). */
 export async function filesPhoneRound(): Promise<string[]> {
   return await invoke<string[]>("files_phone_round");
+}
+
+/**
+ * Take the copies an iPhone's file chooser made into keeper's own folder: where each is now, in
+ * order. A path that is no such copy comes back as it is.
+ */
+export async function pickedTake(paths: string[]): Promise<string[]> {
+  return await invoke<string[]>("picked_take", { paths });
+}
+
+/**
+ * The copies of picked files that earlier runs left on an iPhone and no drive is seen to have; Rust
+ * words what there is to say, and deletes none of those.
+ */
+export async function pickedLeft(): Promise<PickedLeftVm> {
+  return await invoke<PickedLeftVm>("picked_left");
 }
 
 /**
