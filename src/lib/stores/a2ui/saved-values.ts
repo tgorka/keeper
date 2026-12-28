@@ -6,6 +6,7 @@
  * control and never markup.
  */
 import type { ValueChange, ValueDifference } from "@/lib/core/gen/modules/a2ui";
+import { plainLine } from "@/lib/stores/a2ui/saved-names";
 import { getAt, parsePointer } from "@/lib/stores/a2ui-pointer";
 
 /** The longest value and heading that is shown whole. */
@@ -17,11 +18,7 @@ type Bag = Record<string, unknown>;
 const isBag = (value: unknown): value is Bag =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const short = (text: string): string => {
-  const one = text.replace(/\s+/g, " ").trim();
-  const points = [...one];
-  return points.length > TEXT_MAX ? `${points.slice(0, TEXT_MAX - 1).join("")}…` : one;
-};
+const short = (text: string): string => plainLine(text, TEXT_MAX);
 
 /** One value as text; `null` where there is none. */
 export function valueText(value: unknown): string | null {

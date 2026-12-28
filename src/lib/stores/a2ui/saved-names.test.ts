@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  apart,
   fileName,
   folderName,
   isFolderOf,
   isSavedPanel,
   nameSafe,
+  plainLine,
   proposedName,
   readFileName,
 } from "@/lib/stores/a2ui/saved-names";
@@ -19,8 +21,33 @@ describe("the name of a saved state (D-125)", () => {
     expect(fileName(AT, "../..")).toBe("2026-12-26-0415.panel.json");
   });
 
-  it("holds no character that hides or turns text", () => {
+  it("holds no character that hides or turns text, and shows none of another's file", () => {
     expect(nameSafe("a\u202Eb\u200Bc\u0000d")).toBe("a-b-c-d");
+    const theirs = readFileName("2026-12-26-0415-paid\u202Etxt.panel.json").name;
+    expect(theirs).toBe("paid txt");
+    expect([...plainLine("x\u2028".repeat(9000))].length).toBe(80);
+  });
+
+  it("sets a name from right to left apart from the sentence around it, and leaves others plain", () => {
+    expect(apart("At sunrise")).toBe("At sunrise");
+    expect(apart("\u05d0\u05d1")).toBe("\u2068\u05d0\u05d1\u2069");
+    expect(apart("\u2069\u202Ea\u05d0")).toBe("\u2068a\u05d0\u2069");
+  });
+
+  it("keeps the look of a clock", () => {
+    expect(proposedName(AT)).toBe("Saved at 04.15");
+    for (const name of [proposedName(AT), "Saved at 04:15"]) {
+      expect(readFileName(fileName(AT, name)).name).toBe("Saved at 04.15");
+    }
+  });
+
+  it("fits into the 255 bytes a drive takes for a name, its number and ending too", () => {
+    const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
+    for (const again of [1, 12]) {
+      expect(bytes(fileName(AT, "🐦".repeat(80), again))).toBeLessThanOrEqual(255);
+      expect(bytes(folderName("🐦".repeat(80), again))).toBeLessThanOrEqual(255);
+    }
+    expect([...folderName("ł".repeat(200))].length).toBe(80);
   });
 
   it("is 80 characters at most, the number with it, and cuts no character in half", () => {
@@ -42,10 +69,6 @@ describe("the name of a saved state (D-125)", () => {
     expect(readFileName("2026-12-26-0415.panel.json")).toEqual({ name: "Saved state", at: AT });
     expect(readFileName("2026-13-41-0415-x.panel.json").at).toBeNull();
     expect(readFileName("birds.panel.json")).toEqual({ name: "birds", at: null });
-  });
-
-  it("proposes the clock and nothing of the panel's", () => {
-    expect(proposedName(AT)).toBe("Saved at 04:15");
   });
 });
 
