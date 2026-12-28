@@ -25,10 +25,9 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Input } from "@/components/ui/input";
 import type { AgentSessionRowVm } from "@/lib/ipc/client";
 import { agentSessionArchive, agentSessionRename, agentSessionUnarchive } from "@/lib/ipc/client";
+import { openSetting } from "@/lib/open-setting";
 import { runAgentCommand } from "@/lib/stores/agent-commands";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
-import { primaryViewStore } from "@/lib/stores/primary-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 // The editor opens with the current title selected, so typing replaces it and
@@ -205,8 +204,7 @@ export function SessionRowMenu({
           {/* Standing grants are listed and revoked in one place: Settings › Agents. */}
           <ContextMenuItem
             onSelect={() => {
-              settingsUiStore.getState().revealSection("always-allowed");
-              primaryViewStore.getState().setView("settings");
+              openSetting("always-allowed");
             }}
           >
             <ShieldCheck aria-hidden="true" />

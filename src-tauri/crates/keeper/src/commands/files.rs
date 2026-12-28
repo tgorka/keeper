@@ -19,6 +19,7 @@ command_domain! {
         files_readonly_ipc::files_readonly_list,
         files_readonly_ipc::files_node_of_entry,
         files_readonly_ipc::recordings_in_drives,
+        files_readonly_ipc::recordings_sorted,
         files_readonly_ipc::files_readonly_get,
         files_readonly_ipc::files_readonly_text,
         files_readonly_ipc::files_readonly_bytes,
