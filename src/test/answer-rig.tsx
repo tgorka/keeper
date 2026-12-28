@@ -186,7 +186,7 @@ export async function total(): Promise<number> {
   return files + drafts;
 }
 /** The writes that wait for the disk land there. */
-async function land() {
+export async function land() {
   const late = keeper.waits ?? [];
   keeper.waits = null;
   for (const take of late) take();

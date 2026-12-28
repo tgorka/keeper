@@ -4,9 +4,11 @@
  */
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { keepBeside } from "@/components/approval/own-drafts";
 import { Composer } from "@/components/chat/composer";
 import { writeRoomDraft } from "@/components/rooms/room-draft-storage";
 import { saveNote } from "@/hooks/use-notes-body";
+import { editCounts } from "@/lib/close-edits";
 import * as ipc from "@/lib/ipc/client";
 import { goesOn, threadText } from "@/lib/kept-between";
 import { HeldWords, holdFile, TYPED } from "@/lib/kept-texts";
@@ -29,6 +31,7 @@ import {
   isOverAtOnce,
   keeper,
   kept,
+  land,
   memory,
   Page,
   pauses,
@@ -151,6 +154,19 @@ describe("a note", () => {
     await act(async () => expect(await saveNote("harbor", "n1")).toBe(false));
     expect(await counted()).toEqual({ files: 1, drafts: 0 });
   });
+});
+
+it("is what a card that went left beside the draft of its room, until the disk has it", async () => {
+  await open();
+  const draft = { accountId: "a", roomId: "!r", displayName: "Crew", body: "As it was" };
+  keeper.waits = [];
+  act(() => keepBeside(draft as ipc.ApprovalDraftVm, "Not finished", "As it was"));
+  await settled();
+  expect(await counted()).toEqual(ONE);
+  expect(editCounts().kinds).toEqual(["message"]);
+  await land();
+  expect(kept()).toEqual([["Message for Crew", "Not finished"]]);
+  expect(await counted()).toEqual(NOTHING);
 });
 
 it("is only counted: nothing is written, begun or forgotten for the question", async () => {

@@ -19,9 +19,12 @@ it("reports on-screen edits from every component that keeps typed text", () => {
       source.includes('from "@/lib/kept-drafts"') &&
       !/\b(?:useUnkeptFile|useSessionDraft)\(/.test(source),
   );
-  // `useKeptField` is asked by `countNow` wherever it is used (`editors-answer.test.tsx`), and the quit question has its names from
-  // the texts it keeps.
-  expect(missed).toEqual(["hooks/use-kept-field.ts"]);
+  expect(missed).toEqual([
+    // No editor: it keeps the words of a card that is gone, and what is kept is reported by itself (`counted-now.test.tsx`).
+    "components/approval/own-drafts.ts",
+    // `countNow` asks it wherever it is used (`editors-answer.test.tsx`), and the quit question has its names from its texts.
+    "hooks/use-kept-field.ts",
+  ]);
 });
 
 /**
