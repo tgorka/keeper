@@ -94,7 +94,9 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   useEffect(() => {
     if (menu === null) return;
     heldKeyRef.current = null;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Run again while it stands, the focus is in the menu by then, and what is in it goes with it.
+    const opener = ref.current?.contains(active) ? openerRef.current : active;
     openerRef.current = opener;
     const first = ref.current?.querySelector<HTMLButtonElement>(
       'button[role^="menuitem"]:not(:disabled)',

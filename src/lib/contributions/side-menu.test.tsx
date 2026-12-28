@@ -547,6 +547,32 @@ describe("without the menu, by the keyboard alone", () => {
     expect([...met].some((one) => /^Incognito(,|$)/.test(one))).toBe(true);
   });
 
+  it("comes back to Options from a dialog it led to", async () => {
+    accountsStore.getState().hydrateAll([bob]);
+    drawShell();
+    await mapStands();
+    tabTo(options);
+    enterRow();
+    // Whatever gives the focus back waits until no key is down.
+    const up = (key: string) => fireEvent.keyUp(window, { key, code: key });
+    up("Enter");
+    await screen.findByRole("menu");
+    const item = () => document.activeElement?.textContent ?? "";
+    for (let step = 0; step < 80 && item() !== "Sign out…"; step += 1) {
+      if (item().startsWith(bob.userId)) press("ArrowRight");
+      press("ArrowDown");
+    }
+    for (const key of ["ArrowRight", "ArrowDown"]) up(key);
+    enterRow();
+    up("Enter");
+    const dialog = await screen.findByRole("alertdialog");
+    await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
+    press("Escape");
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    up("Escape");
+    await waitFor(() => expect(options()).toHaveFocus());
+  });
+
   it("opens `Places` also where no drive is on this device", async () => {
     drawShell({ drives: { domains: [] } });
     await screen.findByText("No drive is on this device.");
