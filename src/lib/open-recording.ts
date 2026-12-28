@@ -13,9 +13,17 @@
  * read the shell registry (A-15), which the way to the stone does.
  */
 import { toast } from "sonner";
-import { clearRecordingSessionMove } from "@/hooks/use-recording-session";
+import { clearRecordingSessionMove, tellRecordingSession } from "@/hooks/use-recording-session";
+import { logFailure } from "@/lib/failure";
 import { goToView, viewIsThere } from "@/lib/go-to-view";
-import { recordingsHere, sentence } from "@/lib/places/recordings-here";
+import { type RecordingStatusVm, recordingStatus } from "@/lib/ipc/client";
+import {
+  asksForOne,
+  failedFor,
+  recordingsHere,
+  sentence,
+  sessionOf,
+} from "@/lib/places/recordings-here";
 import { landOnRiverNow } from "@/lib/places/requested-place";
 import { type RecordingChoices, recordingChoices } from "@/lib/recording-choices";
 import { startRecordingWithCurrentSelections } from "@/lib/recording-control";
@@ -24,23 +32,54 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 
 const RECORDINGS_PLACE_ID = "recordings";
 
+/** How often, and how long apart, Rust is asked for a session that was refused and is not marked yet. */
+const LOOKS = 10;
+const LOOK_MS = 200;
+
+const statusNow = () =>
+  recordingStatus().catch((raw: unknown) => {
+    logFailure("recording.status")(raw);
+    return null;
+  });
+
+/** Whether the person has the stone before them: under an opened recording it is in the page, and inert. */
+const stoneIsSeen = () =>
+  primaryViewStore.getState().view === RIVER_VIEW &&
+  document.querySelector(`[data-place-stone="${RECORDINGS_PLACE_ID}"]`)?.closest("[inert]") ===
+    null;
+const viewIsSeen = () => primaryViewStore.getState().view === "recording";
+
 /**
- * Why none began, in Rust's words, or the person believes that it records: on the stone they landed on, as a
- * start of its own says it, and wherever they are by now where that stone is not before them.
+ * Why none began, in Rust's words, or the person believes that it records. It is said once, where they are by
+ * now: on the stone; by the Recording view, which says itself why a session failed; else in a notice.
  */
-function sayRefused(raw: unknown): void {
+async function sayRefused(raw: unknown, { at, isLatest }: ReturnType<typeof asksForOne>) {
   const text = sentence(syncErrorMessage(raw, "keeper could not start the recording"));
-  const stands =
-    primaryViewStore.getState().view === RIVER_VIEW &&
-    document.querySelector(`[data-place-stone="${RECORDINGS_PLACE_ID}"]`) !== null;
-  if (stands) recordingsHere.setState({ refused: { text } });
+  let status = await statusNow();
+  if (!isLatest()) return;
+  if (stoneIsSeen()) {
+    recordingsHere.setState({ refused: { text, at, of: status && sessionOf(status) } });
+    return;
+  }
+  // A recorder that fails before its first sound: Rust answers a moment before it marks the session.
+  for (let look = 1; look < LOOKS && viewIsSeen() && status?.state === "preflight"; look += 1) {
+    await new Promise((done) => setTimeout(done, LOOK_MS));
+    status = await statusNow();
+  }
+  if (!isLatest()) return;
+  if (viewIsSeen() && status !== null && failedFor(text, status)) tellRecordingSession(status);
   else toast.message(text);
+}
+
+function start(choices: RecordingChoices): Promise<RecordingStatusVm | undefined> {
+  const attempt = asksForOne();
+  return startRecordingWithCurrentSelections(choices, (raw) => void sayRefused(raw, attempt));
 }
 
 /** Start it before the eyes of whoever asked: the stone looks for the session while Rust still begins it. */
 async function startOnTheStone(choices: RecordingChoices): Promise<void> {
-  recordingsHere.setState(({ awaited }) => ({ awaited: awaited + 1, refused: null }));
-  const started = await startRecordingWithCurrentSelections(choices, sayRefused);
+  recordingsHere.setState(({ awaited }) => ({ awaited: awaited + 1 }));
+  const started = await start(choices);
   if (started === undefined) return;
   // The session before this one may have been renamed: that has nothing to say of this one.
   clearRecordingSessionMove();
@@ -58,8 +97,5 @@ export function openRecording(what: "room" | "new", onCommit?: () => void): bool
       own: true,
       onArrive: () => void startOnTheStone(choices),
     });
-  return (
-    onTheStone ||
-    goToView("recording", () => void startRecordingWithCurrentSelections(choices, sayRefused))
-  );
+  return onTheStone || goToView("recording", () => void start(choices));
 }

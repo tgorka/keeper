@@ -61,11 +61,13 @@ import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
 import { titleOf, whenLabel } from "./recording-title";
 import {
+  failedFor,
   forgetRecordingsHere,
   type RecordingsHere as RecordingsHereStore,
   readRecordingSetup,
   recordingsHere,
   sentence,
+  stillHolds,
 } from "./recordings-here";
 import type { Following } from "./recordings-saved";
 import { landOnRiverNow } from "./requested-place";
@@ -503,6 +505,8 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
           ? "No recording here is of this kind."
           : "Nothing recorded yet.";
 
+  /** What every face of it carries, whatever has the stone. */
+  const said = { refused: state.refused, onLeave: state.do.leave };
   /** The archive with its search has the stone in place of the list. */
   const withFind = (reading: PlaceReading, acts: PlaceAct[], note: string | null): PlaceVm => ({
     ...place,
@@ -517,7 +521,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       empty: "",
       links: [],
       note,
-      onLeave: state.do.leave,
+      ...said,
     },
     ties: [],
   });
@@ -542,9 +546,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         links,
         note: says.note ?? unread ?? null,
         returnTo: state.returnTo,
-        // Another one asked for now: said at once, for it is not true any more when this one has ended.
-        refused: state.refused,
-        onLeave: state.do.leave,
+        ...said,
       },
       ties: into?.link ? [{ link: into.link, verb: "Records into" }] : [],
     };
@@ -567,7 +569,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       ...place,
       reading: resting,
       // The question has the stone to itself: what was saved stands there again after it.
-      face: { ...create.asks, rows: [], empty: "", links: [] },
+      face: { ...create.asks, rows: [], empty: "", links: [], ...said },
       ties: [],
     };
   }
@@ -576,7 +578,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
 
   // So have the settings, until they are closed.
   if (state.settings?.face) {
-    return { ...place, reading: resting, face: state.settings.face, ties: [] };
+    return { ...place, reading: resting, face: { ...state.settings.face, ...said }, ties: [] };
   }
 
   const acts: PlaceAct[] = create === null ? [] : [create.act];
@@ -597,7 +599,10 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const why = failed
     ? [
         title === null || title.trim() === "" ? null : `${title.trim()} was not saved.`,
-        sentence(status.error ?? "The recording stopped and keeper does not know why"),
+        // Said already where its start was refused, and there it stands.
+        state.refused != null && failedFor(state.refused.text, status)
+          ? null
+          : sentence(status.error ?? "The recording stopped and keeper does not know why"),
         kept ? "What was recorded until then is kept." : null,
       ]
     : // A control that is off says why where it is read, not only when it is pointed at.
@@ -619,8 +624,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
           ? `The ${listed} newest of ${found.toLocaleString()}.`
           : null,
       returnTo: state.returnTo,
-      refused: state.refused,
-      onLeave: state.do.leave,
+      ...said,
     },
     ties: [],
   };
@@ -913,6 +917,12 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   const settings = useSettingsHere(ID);
   const { at: finds, returnTo } = useDrill(finding);
   const refused = useStore(recordingsHere, (s) => s.refused);
+  // Asked as the status changes, and not as a refusal comes: the poll may still be behind what it speaks of.
+  useEffect(() => {
+    const { refused } = recordingsHere.getState();
+    if (refused !== null && !stillHolds(refused, status))
+      recordingsHere.setState({ refused: null });
+  }, [status]);
   // What a new one asks has the stone to itself, from wherever it was asked for.
   const asks = create !== null && create.asks !== null;
   useEffect(() => {

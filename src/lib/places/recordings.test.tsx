@@ -214,7 +214,7 @@ describe("what Recordings says", () => {
     expect(acts(here({ saved, settings: null }))).toEqual(["new*"]);
     const face = { settings: [], acts: [], rows: [], empty: "", links: [], done: true };
     const open = here({ saved, settings: { act, face } });
-    expect(open.face).toBe(face);
+    expect(open.face).toMatchObject(face);
     expect(open.reading.text).toBe("1 saved");
     // One that runs has the stone, whatever was open.
     const live = here({ status: LIVE, settings: { act, face } });
@@ -1248,21 +1248,6 @@ describe("the Recordings feed", () => {
       await pass(0);
       expect(place()?.face.rows.map(({ title }) => title)).toEqual(["Walk"]);
       expect(offered()).not.toContain("find");
-    });
-
-    it("says there why a recording asked for elsewhere did not begin, until the person goes or asks again", async () => {
-      render(<Fills />);
-      await pass(0);
-      const refused = { text: "The last recording is still being saved." };
-      act(() => recordingsHere.setState({ refused }));
-      expect(place()?.face.refused).toBe(refused);
-      // Also while one runs, which is why another one is refused.
-      session = LIVE;
-      await pass(IDLE_POLL_MS);
-      expect(place()?.reading.tone).toBe("live");
-      expect(place()?.face.refused).toBe(refused);
-      act(() => place()?.face.onLeave?.());
-      expect(place()?.face.refused).toBeNull();
     });
 
     /** Its own stone stands in the river, which this test does not draw. */

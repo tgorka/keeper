@@ -565,6 +565,19 @@ function Refusal({ acts }: { acts: Acts }) {
   );
 }
 
+/** Why something asked for from elsewhere was not done: for as long as the face says it, and beside no act's own. */
+function RefusedElsewhere({ refused }: Pick<PlaceFace, "refused">) {
+  return refused == null ? null : (
+    <p key={refused.at} ref={toSight} className="place-stone-refusal" role="alert">
+      <PlaceGlyph icon="warning" className="place-stone-state-icon" />
+      <span>{refused.text}</span>
+    </p>
+  );
+}
+
+/** Nobody pressed anything on the stone: it may be scrolled, or its settings may be long. */
+const toSight = (el: HTMLElement | null) => el?.scrollIntoView({ block: "nearest" });
+
 /**
  * A feature that answers an act by taking its control away (a notice marked seen, `New recording`
  * that asks where to) leaves the focus nowhere, and the next key goes to the page. It goes on where
@@ -1131,16 +1144,6 @@ function Stone({
     onRow(row);
   };
 
-  // What was asked for from elsewhere and refused is said as a refused act is: each once, whatever stood here since.
-  const said = useRef<PlaceFace["refused"]>(null);
-  const { refused } = face;
-  const { refuse } = acts;
-  useEffect(() => {
-    if (refused == null || refused === said.current) return;
-    said.current = refused;
-    refuse(refused.text);
-  }, [refused, refuse]);
-
   const stone = useRef<HTMLLIElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const latestFace = useRef(face);
@@ -1388,6 +1391,7 @@ function Stone({
             </div>
           )}
           <Refusal acts={acts} />
+          <RefusedElsewhere refused={face.refused} />
           {face.body !== undefined && (
             <StoneBody
               load={face.body}

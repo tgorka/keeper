@@ -6,6 +6,7 @@
  * is the open map's: closing the map forgets it.
  */
 import { createStore } from "zustand/vanilla";
+import { isLiveRecording } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
 import {
   type RecordingProfileVm,
@@ -24,6 +25,19 @@ export function sentence(text: string): string {
   return /[.!?]$/.test(capital) ? capital : `${capital}.`;
 }
 
+/**
+ * Why the last recording asked for from elsewhere in keeper did not begin. It holds until the next one is
+ * asked for ({@link asksForOne}), until the session it speaks of ends ({@link stillHolds}) or until the stone
+ * is left, and every face of the stone says it.
+ */
+export interface Refused {
+  readonly text: string;
+  /** Which attempt it was. */
+  readonly at: number;
+  /** What there was of a session as Rust refused it; `null` where that could not be read. */
+  readonly of: string | null;
+}
+
 export interface RecordingsHere {
   /** Each drive's recordings folder, where it has one. */
   folders: readonly DriveFolder[];
@@ -35,8 +49,7 @@ export interface RecordingsHere {
   started: RecordingStatusVm | null;
   /** How often one was asked for from elsewhere in keeper, to be seen on the stone: it looks for it at once. */
   awaited: number;
-  /** Why the last one asked for from elsewhere did not begin, while the stone has it to say. */
-  refused: { readonly text: string } | null;
+  refused: Refused | null;
   /** The recordings the stone lists. */
   listed: readonly SavedRecording[];
   /** The one opened from `Find`, which the stone need not list. */
@@ -61,6 +74,30 @@ const NOTHING: RecordingsHere = {
 };
 
 export const recordingsHere = createStore<RecordingsHere>(() => NOTHING);
+
+/** What there is of a session, as far as a refusal can speak of it: the one that runs, the one that failed, or none. */
+export function sessionOf(status: RecordingStatusVm): string {
+  if (isLiveRecording(status)) return `runs ${status.outputPath}`;
+  return status.state === "failed" ? `failed ${status.error}` : "none";
+}
+
+/** Whether the session failed for the very reason its start was refused with: Rust says both. */
+export const failedFor = (text: string, { state, error }: RecordingStatusVm): boolean =>
+  state === "failed" && error !== null && sentence(error) === text;
+
+/** Whether `refused` is still so, now that Rust says `status`: that session is there yet, and no later one. */
+export const stillHolds = ({ text, of }: Refused, status: RecordingStatusVm): boolean =>
+  of === null || of === sessionOf(status) || failedFor(text, status);
+
+let attempts = 0;
+
+/** A recording is asked for, from anywhere: what an earlier one was refused for is over. */
+export function asksForOne(): { at: number; isLatest: () => boolean } {
+  attempts += 1;
+  const at = attempts;
+  if (recordingsHere.getState().refused !== null) recordingsHere.setState({ refused: null });
+  return { at, isLatest: () => at === attempts };
+}
 
 /** The questions asked, and the newest one answered: an older answer that comes later says nothing. */
 let asked = 0;

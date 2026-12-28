@@ -1419,18 +1419,22 @@ describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-0
     expect(cancel).toHaveBeenCalledTimes(3);
   });
 
-  it("says once why something asked for from elsewhere was not done, and again for another one", () => {
-    const refused = { text: "The last recording is still being saved." };
+  it("says why something asked for from elsewhere was not done for as long as its face does", () => {
+    const refused = { text: "The last recording is still being saved.", at: 1 };
     const { redraw } = stone(place("recordings", { refused }));
     expect(screen.getByRole("alert")).toHaveTextContent(refused.text);
     const alert = screen.getByRole("alert");
-    // The same one, drawn again and after a question had the stone: it was said.
+    // The same one, on another face of the stone too: it was said.
     redraw(place("recordings", { refused, note: "Read again." }));
-    redraw(place("recordings", { refused: undefined }));
-    redraw(place("recordings", { refused }));
+    redraw(place("recordings", { refused, crumb: "Find", cancel: () => {}, acts: [], rows: [] }));
     expect(screen.getByRole("alert")).toBe(alert);
-    redraw(place("recordings", { refused: { text: refused.text } }));
-    expect(screen.getByRole("alert")).not.toBe(alert);
+    redraw(place("recordings", { refused: null }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Another one for the same reason is said anew.
+    redraw(place("recordings", { refused }));
+    const before = screen.getByRole("alert");
+    redraw(place("recordings", { refused: { ...refused, at: 2 } }));
+    expect(screen.getByRole("alert")).not.toBe(before);
   });
 
   it("gives the focus back to the act that opened a sub-view, as to a row", () => {

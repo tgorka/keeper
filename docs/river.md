@@ -341,8 +341,8 @@ stays while keeper is open, there and in the view, and is written nowhere. It is
 device holds something; a recording that only a drive's server has is in the list of the stone alone.
 
 **`New Recording`** from the menu, the palette or the tray starts what you last chose to record and shows it on the Recordings stone; if you
-stay in something you have not saved, nothing starts, and if keeper refuses it, the stone says why. A screen, an app or a camera is chosen in the Recording view, which
-`Screen, app or camera` on that stone and `Open Recording` open.
+stay in something you have not saved, nothing starts. If keeper refuses it, the stone says why until you try again or leave it. A screen,
+an app or a camera is chosen in the Recording view, which `Screen, app or camera` on that stone and `Open Recording` open.
 
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
 recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in
@@ -542,6 +542,9 @@ Sync (`src/components/sync/sync-stone-body.tsx`) and `Find` of Recordings are su
 - The press loads it, so it is named in `ELSEWHERE` of the chunk check.
 - Its plain keys are its own; Alt, Ctrl and Meta go on to the map. Of a menu or a question it opens elsewhere on the page every key is its
   own, and the mouse's Back and Forward too: nothing takes a question away while its answer is under way. Escape and Tab go on.
+
+`PlaceFace.refused` says why something asked for from elsewhere in keeper was not done: the feature holds it, puts it on every face the
+stone may have, and takes it back once it is not so any more. `recordings-here.ts` has the rule for a recording that did not begin.
 
 ### A view over the map
 
