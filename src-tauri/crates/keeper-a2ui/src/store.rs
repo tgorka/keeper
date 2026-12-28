@@ -1800,9 +1800,11 @@ impl Store {
                     by_t3,
                     said.flatten(),
                 ]),
-                // Its agent draws it, so it is what a saved state left no more.
+                // Its agent draws it, so it is what a saved state left no more;
+                // but where the drawing brings no state of its own, the values
+                // of the saved one stand there still.
                 saved: previous
-                    .filter(|_| caller == Caller::Person && !redraw)
+                    .filter(|_| !redraw && (caller == Caller::Person || input.state.is_none()))
                     .and_then(|live| live.row.origins.saved.clone()),
             },
         };

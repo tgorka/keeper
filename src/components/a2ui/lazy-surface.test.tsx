@@ -115,7 +115,9 @@ describe("the lazy line that says who drew a surface (A2UI/AD-19)", () => {
     vi.doMock(line, () => ({
       default: ({ surfaceId }: { surfaceId: string }) => <p>who drew {surfaceId}</p>,
     }));
-    render(<A2uiOriginLine surfaceId="second" />);
+    const second = render(<A2uiOriginLine surfaceId="second" />);
+    // As high as a line of it while it is on its way.
+    expect(second.container.firstElementChild).toHaveClass("my-1", "h-4");
     expect(await screen.findByText("who drew second")).toBeInTheDocument();
     vi.doUnmock(line);
   });

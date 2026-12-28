@@ -343,11 +343,14 @@ export function createMemoryA2uiTransport(
         catalogId: definition.catalogId ?? existing?.catalogId ?? A2UI_CATALOG_ID,
         title: definition.title ?? existing?.title,
         slot: definition.slot,
-        // What was told first stays, and an agent that draws anew ends what a saved state said.
+        // What was told first stays, and an agent that draws anew with a state ends what a saved one said.
         origins:
           definition.fromSaved === true
             ? { own: existing?.origins.own, saved: { word: definition.origin } }
-            : { own: existing?.origins.own ?? definition.origin },
+            : {
+                own: existing?.origins.own ?? definition.origin,
+                saved: definition.state === undefined ? existing?.origins.saved : undefined,
+              },
         components: definition.components,
         state: definition.state ?? existing?.state ?? {},
       };

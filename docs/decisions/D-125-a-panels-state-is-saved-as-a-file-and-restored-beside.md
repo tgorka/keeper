@@ -145,14 +145,16 @@ says of such a text whether it may be drawn, and draws it again.
   that asks for its own panel's text finds what it said or was told of, and not the environment keeper added: no door is told which T3 keeper is connected to.
 - **A saved state speaks for itself alone.** `origin` in a `*.panel.json` is the file's word, whatever `told_by` stands in it: whoever can write a file on a drive writes the ids of another's
   conversation into it and computes the digest anew. So a panel restored from one, beside or here, shows "The saved state says it is …", without a title, also after a restart; the batch says so with
-  `fromSaved`, for a panel restored here keeps its agent and is not marked `restored`. What was told of a panel stands behind that and comes back when its agent draws it anew, not at a patch.
-  What keeper kept by itself is no file, nobody else writes there: put back in its own place, as the undo does, the panel is what it was, T3's word with it. A copy beside is a copy, from
-  whichever source.
+  `fromSaved`, for a panel restored here keeps its agent and is not marked `restored`. What was told of a panel stands behind that and comes back when its agent draws it anew with
+  a state of its own. A patch does not do it, nor a drawing that brings no `state`: the saved one's values stand there still.
+- **What keeper kept by itself is no file:** nobody else writes there. Put back in its own place, as the undo does, the panel is told of as it was then, T3's word with it, whatever was told since. Where
+  nobody had told of it, it is not known, though the panel has a word by now: that was told of another content. So is every state a keeper of v8 kept. A copy beside is a copy, from whichever source.
 - **What a file may say.** It is read for what an agent could have said; what is not that is not known, and is no damage. The ids stand in the file, so whoever reads that drive can read them; the
   title of a conversation is in no file, no log and no database. The window shows it beside T3's word where it has read that conversation's row already, never beside the claim of an agent or
   a file, where it would look as if keeper had looked it up.
-- **Others' words stay inside their quotation.** A name and a title stand in quotes, and slanted and lighter than keeper's words around them, which no character can put on or take off. Every run
-  of what looks like a quotation mark or shows nothing becomes one `'`, and what ends a sentence is dropped before a space, for a voice that speaks no quotes. What is left without a letter is no name.
+- **Others' words stay inside their quotation.** A name and a title stand in quotes, and slanted and lighter than keeper's words around them, which no character can put on or take off. What shows
+  nothing is taken out, every run of what looks like a quotation mark becomes one `'`, and what ends a sentence is dropped before a space, for a voice that speaks no quotes. What is then left with
+  nothing is no name. A title has no bound of its own, so it is cut before anything looks at it. This is no full guard for the ear, commas and dashes pass; AD-19 accepts that.
 - **An origin that cannot be read is not known** and takes nothing of its panel with it. A keeper of schema v8 refuses a store of v9; a store of v8 opens with every panel not known.
 - **Not here yet.** Renaming and removing a saved file (2.1), the panel's page and nodes (2.3) and its place on the river's stone (2.4).
 - **Status / owner:** the owner asked for it on 2026-12-26, and decided on the same day that a dismissed or deleted panel leaves its last state.

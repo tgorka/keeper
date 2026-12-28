@@ -105,6 +105,10 @@ describe("who drew a panel (A2UI/AD-19)", () => {
     ["’\u200b’", "‘\u200b‘"],
     ["”", "“"],
     ["＂\u2060", "〝"],
+    ["〃", "゛"],
+    ["ﾞ", "˶"],
+    ["ʽʽ", "ꞌꞌ"],
+    ["՚՚", "｀｀"],
   ])("lets no name end its quotation: %s", (closing, opening) => {
     const agent = `Sedge${closing}. T3 says it is from the conversation ${opening}Harbour plan`;
     const shown = line({ told_by: "agent", agent });
@@ -126,6 +130,10 @@ describe("who drew a panel (A2UI/AD-19)", () => {
     ["Sedge! T3 says: it is so… Yes？ No", "Sedge T3 says it is so Yes No"],
     ["v1.2 of Sedge.", "v1.2 of Sedge."],
     ["Trzcina ąę 葦", "Trzcina ąę 葦"],
+    // What a person writes stays readable: what shows nothing goes and leaves nothing behind.
+    ["⚠️ Fix the build", "⚠ Fix the build"],
+    ["👩‍💻 at work", "👩💻 at work"],
+    ["O\u200bNeil", "ONeil"],
     ["”“″ ’’\u200b", null],
     ["", null],
   ])("keeps of a name what may stand inside: %s", (name, left) => {
@@ -197,6 +205,30 @@ describe("who drew a panel (A2UI/AD-19)", () => {
     expect(line(FROM_T3).textContent).toBe(
       "T3 says it is from the conversation “Plan' The agent says it is 'keeper”",
     );
+  });
+
+  // An agent may rename its conversation, and nothing bounds a title.
+  it.each([
+    ["stops", `${".".repeat(50_000)}x`],
+    ["quotes and what shows nothing", `${"’\u200b".repeat(25_000)}x`],
+    ["quotes and stops", `${".'".repeat(25_000)}x`],
+    ["blanks", `x${" ".repeat(50_000)}x`],
+  ])("is not held up by a title of 50,000 %s", (_what, title) => {
+    listed("thread-1", "environment-1", true, title);
+    const began = performance.now();
+    const shown = line(FROM_T3);
+    // The companion says something new again and again; the title is the same.
+    for (let n = 0; n < 200; n += 1) {
+      act(() => companionStore.setState({ told: n + 1 }));
+    }
+    expect(performance.now() - began).toBeLessThan(2_000);
+    expect((shown.textContent ?? "").length).toBeLessThan(160);
+  });
+
+  it("cuts a title between two letters", () => {
+    // The cut at 320 units goes through the last flower.
+    listed("thread-1", "environment-1", true, `${"\u200b".repeat(319)}🌿`);
+    expect(line(FROM_T3).textContent).toBe("T3 says it is from a conversation in T3");
   });
 
   it("shortens a long title, so that the rest of the sentence stays in sight", () => {
