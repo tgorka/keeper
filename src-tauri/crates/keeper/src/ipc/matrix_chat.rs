@@ -15,6 +15,7 @@ use keeper_matrix::account::Answers;
 use tauri::ipc::Channel;
 use tauri::State;
 
+use super::binary_body::BinaryBody;
 use super::state::{
     decode_header, now_ms, required_header, to_ipc_error, AppState, NEXT_SUBSCRIPTION_ID,
 };
@@ -966,12 +967,15 @@ pub async fn send_attachment_path(
             ),
         )
         .await
-        .map_err(to_ipc_error)
+        .map_err(to_ipc_error)?;
+    // The send queue has its bytes, or the held copy an Undo gives back.
+    crate::picked_ipc::let_go(path);
+    Ok(())
 }
 
 /// Send a path-less pasted clipboard image through the single dispatch gate (FR-13,
 /// FR-41, AD-4, AD-13, Story 3.7). The image **bytes** ride as a **raw binary IPC
-/// body** (`InvokeBody::Raw`, ~1× size, never base64/JSON) — the sanctioned
+/// body** (~1× size), on Android as base64 ([`BinaryBody`]) — the sanctioned
 /// exception for pastes with no OS path — with `accountId`/`roomId`/`view`/`filename`/
 /// `mime`/`caption` and the message it answers carried in **request headers** (filename + caption are
 /// percent-encoded so non-ASCII survives an ASCII-only header). Rust reads the raw
@@ -984,12 +988,11 @@ pub async fn send_attachment_bytes(
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), IpcError> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+    let Some(bytes) = BinaryBody::of(request.body()).and_then(|body| body.read()) else {
         return Err(to_ipc_error(CoreError::Send(SendError::Upload(
-            "pasted attachment must be sent as a raw binary body".to_owned(),
+            "the attachment's bytes did not arrive".to_owned(),
         ))));
     };
-    let bytes = bytes.clone();
     let headers = request.headers();
     let account_id = required_header(headers, "x-account-id")?;
     let room_id = required_header(headers, "x-room-id")?;

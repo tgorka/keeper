@@ -60,8 +60,15 @@ const hoverElOf = (el: Element | null, a: UseInboxDropArgs) =>
     ? (a.viewRef.current.querySelector('[data-place-stone="inbox"]') ?? a.viewRef.current)
     : null);
 
+const ONE_AT_A_TIME = "Answer or close what is open first, then drop or paste this again.";
+
 export function useInboxDrop(args: UseInboxDropArgs) {
   const [request, setRequest] = useState<InboxDropRequest | null>(null);
+  const asked = useRef<InboxDropRequest | null>(null);
+  const put = useCallback((next: InboxDropRequest | null) => {
+    asked.current = next;
+    setRequest(next);
+  }, []);
   const ref = useRef(args);
   ref.current = args;
   const hover = useRef<Element | null>(null);
@@ -73,18 +80,23 @@ export function useInboxDrop(args: UseInboxDropArgs) {
   }, []);
   useEffect(() => () => mark(null), [mark]);
 
-  const send = useCallback((el: Element | null, payload: RawPayload) => {
-    const a = ref.current;
-    const hit = hitDropTarget(el, {
-      stones: a.stones,
-      placeHereId: a.placeHere?.id ?? null,
-      inFolderId: a.inFolder?.id ?? null,
-      viewEl: a.viewRef.current,
-    });
-    const res = buildDropRequest(hit, payload, a);
-    if (res.kind === "request") setRequest(res.request);
-    else if (res.kind === "refuse") a.onRefuse(res.sentence);
-  }, []);
+  const send = useCallback(
+    (el: Element | null, payload: RawPayload) => {
+      const a = ref.current;
+      // One question at a time: another would take the place of this one, and its answer.
+      if (asked.current !== null) return a.onRefuse(ONE_AT_A_TIME);
+      const hit = hitDropTarget(el, {
+        stones: a.stones,
+        placeHereId: a.placeHere?.id ?? null,
+        inFolderId: a.inFolder?.id ?? null,
+        viewEl: a.viewRef.current,
+      });
+      const res = buildDropRequest(hit, payload, a);
+      if (res.kind === "request") put(res.request);
+      else if (res.kind === "refuse") a.onRefuse(res.sentence);
+    },
+    [put],
+  );
 
   const onFileDrop = args.filesShell?.onFileDrop;
   useEffect(() => {
@@ -150,7 +162,7 @@ export function useInboxDrop(args: UseInboxDropArgs) {
 
   return {
     request,
-    clear: useCallback(() => setRequest(null), []),
+    clear: useCallback(() => put(null), [put]),
     dragProps: {
       onDragOver(ev: DragEvent<HTMLElement>) {
         const a = ref.current;

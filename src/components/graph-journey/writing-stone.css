@@ -181,6 +181,47 @@ nav[data-river-menu] [aria-current="page"] {
   border: 1px solid var(--river-row-selected);
   border-radius: 9px;
 }
+.writing-actions button.writing-action-icon {
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  flex-shrink: 0;
+}
+.journey-ask-icon {
+  min-width: 32px;
+  min-height: 32px;
+}
+.journey-stone-head {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.journey-stone-ask {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--river-edge-contains);
+  background: var(--river-pill);
+  border: 1px solid color-mix(in srgb, var(--river-edge-contains) 24%, transparent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.journey-stone-ask:hover,
+.journey-stone-ask:focus-visible {
+  color: var(--river-lantern-pane);
+  border-color: color-mix(in srgb, var(--river-lantern) 48%, transparent);
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
 .writing-actions button:first-child,
 .writing-actions button:hover {
   color: var(--river-lantern-pane);
@@ -247,7 +288,7 @@ nav[data-river-menu] [aria-current="page"] {
     gap: 3px;
     padding-inline: 5px;
   }
-  .writing-actions:has(.writing-links) button svg {
+  .writing-actions:has(.writing-links) button:not(.writing-action-icon) svg {
     display: none;
   }
 }

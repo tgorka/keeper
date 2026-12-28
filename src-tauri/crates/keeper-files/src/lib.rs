@@ -51,6 +51,8 @@
 //! - [`recordings`]: the recordings each drive's rows name, here or not.
 //! - [`organise`]: a writable drive from the Files pane: an upload planned
 //!   then run, rename, delete, a new folder, a file brought here to open.
+//! - [`picked`]: the copies a phone makes of the files a person picks, and
+//!   when each may go.
 //! - [`Files`]: one domain of one server, as one device holds it.
 //!
 //! An implementation (DF/AD-2/3): it depends on the files contract, the
@@ -87,6 +89,7 @@ pub mod organise;
 mod outside;
 #[cfg(feature = "module")]
 mod page_lines;
+pub mod picked;
 mod put;
 pub mod queue;
 pub mod quiet;
@@ -320,6 +323,8 @@ pub(crate) struct LayoutLocks {
     /// written anew or gone.
     #[cfg(feature = "module")]
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
+    /// The waiting puts that failed since this process began, by request.
+    pub(crate) trouble: Mutex<HashMap<String, put::Trouble>>,
 }
 
 /// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to
@@ -412,6 +417,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 live: Mutex::new(HashMap::new()),
                 #[cfg(feature = "module")]
                 bringing: Mutex::new(HashMap::new()),
+                trouble: Mutex::new(HashMap::new()),
             })
         })
         .clone()

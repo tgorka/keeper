@@ -26,6 +26,7 @@ import {
   FolderOpen,
   History,
   Loader2,
+  MessageCirclePlus,
   MessageSquarePlus,
   Minimize2,
   Pencil,
@@ -46,6 +47,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import { useStore } from "zustand";
 import { safeHref } from "@/components/viewers/html-view";
 import type {
@@ -92,6 +94,7 @@ import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewer
 import { extensionOf, PLAIN_TEXT_ENTRY, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile, ViewerHolds } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
+import { ASK_ABOUT_FILE } from "./ask-gate";
 import { Breadcrumb } from "./breadcrumb";
 import {
   menuPoint,
@@ -554,6 +557,10 @@ export interface LeafViewerProps {
   frame?: HostFrame;
   /** Whether a text's media blocks have their player here (`JourneyShell.playsMedia`). */
   playsMedia?: boolean;
+  /** Optional River frame action for unbarred, non-standalone leaves (shown once beside Back). */
+  onAskAboutFile?(options?: { keyboard?: boolean }): void;
+  askHint?: string;
+  linuxAskShortcuts?: boolean;
 }
 
 const NEVER = () => () => {};
@@ -783,6 +790,9 @@ export function LeafViewer({
   onFileAccessLost,
   frame,
   playsMedia = false,
+  onAskAboutFile,
+  askHint,
+  linuxAskShortcuts = false,
 }: LeafViewerProps) {
   const stand = useSyncExternalStore<HostStand | null>(
     frame?.subscribe ?? NEVER,
@@ -1633,10 +1643,15 @@ export function LeafViewer({
       overChangedRef.current = false;
       dirtyRef.current = false;
       if (navRef.current === nav) navRef.current = null;
-      setPendingNav(null);
       if (nav.kind === "leave") {
+        // Whoever asked goes on at once, and looks whether a question still stands: after a save the page
+        // would be drawn only later.
+        flushSync(() => setPendingNav(null));
         nav.answer(true);
-      } else if (nav.kind === "shut") {
+        return;
+      }
+      setPendingNav(null);
+      if (nav.kind === "shut") {
         shut?.();
       } else if (nav.kind === "close") {
         onClose();
@@ -2009,7 +2024,10 @@ export function LeafViewer({
     modalLocked,
     mayChange,
   ]);
-  useEffect(() => frame?.say({ ...said, canLeave }), [frame, said, canLeave]);
+  useEffect(
+    () => frame?.say({ ...said, canLeave, ...(pendingNav !== null ? { leavePrompt: true } : {}) }),
+    [frame, said, canLeave, pendingNav],
+  );
   // Gone before it answered: whoever waits is not kept waiting.
   const waiting = useRef(leaving);
   waiting.current = leaving;
@@ -2428,6 +2446,7 @@ export function LeafViewer({
                 live={liveBridge}
                 liveReadOnly={liveReadOnly}
                 onChange={(next) => {
+                  frame?.markEdited?.();
                   const held = heldRef.current;
                   if (liveBridge === null && held !== null) held.wrote = true;
                   if (liveRoleLost) localAfterRoleLostRef.current = true;
@@ -2489,6 +2508,19 @@ export function LeafViewer({
             <ArrowLeft className="size-3.5" aria-hidden />
             Back to river
           </button>
+          {onAskAboutFile !== undefined && (
+            <button
+              type="button"
+              className="journey-viewer-button"
+              data-testid="leaf-ask-about"
+              title={askHint}
+              aria-keyshortcuts={linuxAskShortcuts ? "Alt+A" : undefined}
+              onClick={(event) => onAskAboutFile({ keyboard: event.detail === 0 })}
+            >
+              <MessageCirclePlus className="size-3.5" aria-hidden />
+              {ASK_ABOUT_FILE}
+            </button>
+          )}
         </footer>
       )}
       {ContextMenu !== null && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}

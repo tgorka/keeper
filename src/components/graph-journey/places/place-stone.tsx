@@ -19,12 +19,13 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { toast } from "sonner";
 import { underDialog } from "@/lib/chord";
-import type { DomainVm } from "@/lib/core/gen/operations";
+import type { DomainVm, GraphRiverEdgeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
   DRAWN_FACE,
@@ -42,7 +43,16 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";
-import { edgeMiddle, edgePath, type Point, type Rect, uprightPath } from "../layout";
+import {
+  edgeMiddle,
+  edgePath,
+  type KeyAction,
+  type Landscape,
+  type PlacedStone,
+  type Point,
+  type Rect,
+  uprightPath,
+} from "../layout";
 import type { DrawnEdge } from "../river-edges";
 import type { PlacedRoomStone, WritingLayout } from "../writing-layout";
 import { PlaceClothArt } from "./cloth";
@@ -1417,7 +1427,11 @@ export function PlaceStrip({
   onAll,
 }: FromPlace & { place: PlaceVm; pin: ReactNode; onAll?: () => void }) {
   const acts = useActs();
-  const { face, reading } = place;
+  const { reading } = place;
+  const face = useMemo(() => {
+    const choices = place.face.choices?.filter(({ narrows }) => narrows !== true);
+    return { ...place.face, choices };
+  }, [place.face]);
   const strip = useRef<HTMLDivElement>(null);
   const takeBack = useQuestion(strip, face.crumb === undefined ? face.cancel : undefined, acts);
   const focus = useKeptFocus(strip, NO_ROWS);
@@ -1640,6 +1654,7 @@ export function bankEdges(
   links: readonly PlaceLink[],
   boxes: readonly Rect[],
   stoneBox: Rect,
+  placeStone?: string,
 ): DrawnEdge[] {
   const stone: Point = {
     x: stoneBox.left + stoneBox.width / 2,
@@ -1668,12 +1683,113 @@ export function bankEdges(
         ];
     // The arrow is at the end of the path.
     const [start, end] = link.inward ? [far, near] : [near, far];
+    const endId = placeStone === undefined ? undefined : `${placeStone}:link:${link.id}`;
     return {
       id: `place:${link.id}`,
       links: true,
       name: link.verb,
       path: (beside ? edgePath : uprightPath)(start, end),
       middle: edgeMiddle(start, end),
+      ...(endId === undefined
+        ? {}
+        : link.inward
+          ? { from: endId, to: placeStone }
+          : { from: placeStone, to: endId }),
     };
   });
+}
+
+/** Placement of a feature's stone and its neighbours in the river. */
+export function placePlacement(
+  waiting: readonly PlacedStone[],
+  neighbours: number,
+  slotCount: number,
+  landscape: Pick<Landscape, "river" | "right">,
+  placeStoneVm: GraphRiverStoneVm,
+  placeStoneId: string,
+  neighbourId: (at: number) => string,
+) {
+  return {
+    placed: [
+      { stone: placeStoneVm, place: "river" as const, slot: landscape.river },
+      ...waiting,
+      ...Array.from({ length: Math.min(neighbours, slotCount) }, (_, i) => ({
+        stone: {
+          ...placeStoneVm,
+          node: { ...placeStoneVm.node, id: neighbourId(i) },
+          role: "child" as const,
+          bank: placeStoneId,
+        },
+        place: "right" as const,
+        slot: landscape.right[i],
+      })),
+    ],
+    effectiveBank: undefined,
+    effectiveEdges: [] as GraphRiverEdgeVm[],
+    maxScrollOffset: 0,
+    currentScrollOffset: 0,
+  };
+}
+
+/** Whether a captured `place:` edge still matches a live bank link (id, verb, direction, and endpoints). */
+export function hasPlaceEdge(
+  edge: Pick<DrawnEdge, "id" | "name" | "from" | "to">,
+  place: PlaceVm | null,
+  placeStone: string,
+): boolean {
+  const live = place?.face.links.find((link) => `place:${link.id}` === edge.id);
+  if (live === undefined || live.verb !== edge.name) return false;
+  const endId = `${placeStone}:link:${live.id}`;
+  return live.inward
+    ? edge.from === endId && edge.to === placeStone
+    : edge.from === placeStone && edge.to === endId;
+}
+
+export interface PlaceStoneKeyHost {
+  map: HTMLElement | null;
+  inspectorOpen: boolean;
+  hasSaved: boolean;
+  filed: boolean;
+  setInspector(open: boolean): void;
+  fileBack(): void;
+  toUnder(): void;
+}
+
+/** A key on the map while a feature's stone is in the river; whether it was that stone's. */
+export function onPlaceStoneKey(
+  event: KeyboardEvent<HTMLElement>,
+  key: KeyAction["type"],
+  target: HTMLElement,
+  host: PlaceStoneKeyHost,
+): boolean {
+  switch (key) {
+    case "open":
+      // On the stone the person came from; everything else here presses itself.
+      return target.dataset.stoneButton === undefined;
+    case "parent":
+    case "deselect":
+      event.preventDefault();
+      // An open inspector closes first, as on the map.
+      if (key === "deselect" && host.inspectorOpen && host.hasSaved) host.setInspector(false);
+      else if (host.filed) host.fileBack();
+      else host.toUnder();
+      return true;
+    case "first-child":
+      event.preventDefault();
+      host.map?.querySelector<HTMLElement>("[data-place-link]")?.focus();
+      return true;
+    case "move":
+      event.preventDefault();
+      host.map?.querySelector<HTMLElement>("[data-place-row]")?.focus();
+      return true;
+    case "inspector":
+      if (!host.hasSaved) return true;
+      event.preventDefault();
+      host.setInspector(!host.inspectorOpen);
+      return true;
+    case "new-window":
+      return true;
+    default:
+      return false;
+  }
 }

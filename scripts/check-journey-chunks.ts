@@ -111,6 +111,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "shared Settings section components rendered on the Settings stone, loaded only when a category opens (all-in-river E02-REQ-02)",
   },
+  {
+    name: "Folder proposed texts",
+    module: /\/src\/components\/settings\/folder-texts-stone\.tsx$/,
+    reason:
+      "proposed texts review rendered inline on a folder stone, loaded only when opened from a folder with waiting texts (all-in-river E02-REQ-06)",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */

@@ -11,6 +11,7 @@
  */
 import { type ComponentType, useEffect, useRef, useSyncExternalStore } from "react";
 import { logFailure } from "@/lib/failure";
+import { ASK_HANDOFF_NAME } from "./ask-gate";
 import { isTyping } from "./layout";
 import type { Opened } from "./places/contract";
 import type { JourneyShell, NodeOpenProps } from "./shell-port";
@@ -24,14 +25,21 @@ export interface PressedPart<T> {
   load(): Promise<void>;
   /** What it is called in the sentence that says it did not come. */
   name: string;
+  /** When true, failures log only a fixed allowlisted error code (never raw import errors or paths). */
+  readonly codeOnly?: boolean;
 }
 
-export function pressedPart<T>(name: string, ask: () => Promise<T>): PressedPart<T> {
+export function pressedPart<T>(
+  name: string,
+  ask: () => Promise<T>,
+  options?: { codeOnly?: boolean },
+): PressedPart<T> {
   let part: T | null = null;
   let coming: Promise<void> | null = null;
   const heard = new Set<() => void>();
   return {
     name,
+    ...(options?.codeOnly ? { codeOnly: true } : {}),
     get: () => part,
     subscribe(changed) {
       heard.add(changed);
@@ -84,6 +92,9 @@ export const CONVERSATION_CHAT_DIALOG = pressedPart("the conversation", () =>
 export const NODE_COMPANION_ENTRIES = pressedPart("conversation actions", () =>
   import("./node-companion-entries").then((module) => module.nodeCompanionEntries),
 );
+export const ASK_HANDOFF = pressedPart(ASK_HANDOFF_NAME, () => import("./ask-handoff"), {
+  codeOnly: true,
+});
 /** The frame of an open file, in either of its rooms (D-115). */
 export const OPEN_FILE = pressedPart("this file", () =>
   import("./open-file/open-file").then((module) => module.OpenFile),
@@ -94,6 +105,12 @@ export const OPEN_MADE = pressedPart("this file", () =>
 );
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
+);
+export const FOLDER_TEXTS_PANEL = pressedPart("the proposed texts", () =>
+  import("./folder-texts-panel").then((module) => module.FolderTextsPanel),
+);
+export const REPLACE_FLAG = pressedPart("the flags", () =>
+  import("./places/replace-flag").then((module) => module.ReplaceFlag),
 );
 
 /** A feature's own stone, its neighbours on the bank, and its strip on its folder's stone. */
@@ -161,7 +178,9 @@ async function ask(part: PressedPart<unknown>, refuse: Refuse, awaited = () => t
     await part.load();
     return true;
   } catch (raw) {
-    logPart(raw);
+    logPart(
+      part.codeOnly ? Object.assign(new Error("part_load_failed"), { stack: undefined }) : raw,
+    );
     if (awaited()) {
       told.add(part);
       refuse(`keeper could not open ${part.name}. Try again.`);
@@ -194,19 +213,27 @@ export interface Waiting {
   until?: "press" | HTMLElement;
 }
 
+const INERT_SUBSCRIBE = () => () => {};
+const INERT_GET = () => null;
+
 /**
  * `part`, once it is here; the first time `open` asks for it, that is a moment later. Until then
  * Escape takes the press back, and one taken back opens nothing when the part comes. A part that does
- * not come closes what was opened and says so, and the next press asks again.
+ * not come closes what was opened and says so, and the next press asks again. Passing `null` keeps
+ * the hook inert with zero subscriptions.
  */
-export function usePressed<T>(part: PressedPart<T>, open: boolean, waiting: Waiting): T | null {
-  const here = useSyncExternalStore(part.subscribe, part.get);
+export function usePressed<T>(
+  part: PressedPart<T> | null,
+  open: boolean,
+  waiting: Waiting,
+): T | null {
+  const here = useSyncExternalStore(part?.subscribe ?? INERT_SUBSCRIBE, part?.get ?? INERT_GET);
   const latest = useRef(waiting);
   latest.current = waiting;
-  const waits = open && here === null;
+  const waits = part !== null && open && here === null;
   const { until } = waiting;
   useEffect(() => {
-    if (!waits) return;
+    if (part === null || !waits) return;
     const wait = new AbortController();
     const options = { capture: true, signal: wait.signal };
     const awaited = () => !wait.signal.aborted;

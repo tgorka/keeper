@@ -9,7 +9,7 @@ import type { ReactNode } from "react";
 import type { CoreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import type { Place } from "./atlas";
+import type { Atlas, FinderHit, Place } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
 
 const logVariants = logFailure("journey.variants");
@@ -120,4 +120,23 @@ export async function variantEntries(
     });
   }
   return found.length === 0 ? [] : [{ kind: "separator", id: "sep-variants" }, ...found];
+}
+
+export function variantEntriesThere(
+  client: Pick<CoreClient, "call">,
+  atlas: Pick<Atlas, "placesOf" | "idOf">,
+  onMap: (places: readonly Place[]) => Place[],
+  hit: FinderHit,
+  open: (node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]) => void,
+  make?: (places: readonly Place[]) => void,
+): Promise<RiverMenuEntry[]> {
+  return variantEntries(
+    client,
+    onMap(atlas.placesOf(hit.node.id)),
+    {
+      open: (one, { drive }) => open({ ...one, id: atlas.idOf(drive, one.id) }, hit.path),
+      ...(make === undefined ? {} : { make }),
+    },
+    "there",
+  );
 }

@@ -29,6 +29,7 @@ import {
 } from "@/components/files/drive-writes";
 import {
   READ_ONLY_BADGE,
+  READ_ONLY_CLOSE_LABEL,
   READ_ONLY_ROW_TESTID,
   ReadOnlyRootBrowser,
 } from "@/components/files/read-only-root";
@@ -324,6 +325,68 @@ describe("an open drive in Files", () => {
     fireEvent.click(within(panel).getByRole("button", { name: CLOSE_LABEL }));
     await waitFor(() => expect(mock.list.mock.calls.length).toBeGreaterThan(listsBefore));
     expect(screen.queryByRole("region", { name: UPLOAD_LABEL })).toBeNull();
+  });
+
+  it("goes on from where an upload was after a file was open, and never plans it again", async () => {
+    mock.dialog.mockResolvedValue(PICKS);
+    mock.plan.mockResolvedValue({ ...PLAN, question: null, choices: [], collisions: 0 });
+    let finish: (run: UploadRunVm) => void = () => {};
+    let step: (progress: UploadProgressVm) => void = () => {};
+    mock.run.mockImplementation(
+      (...args: [string, string, string, string[], string, string, typeof step]) =>
+        new Promise<UploadRunVm>((done) => {
+          step = args[6];
+          finish = done;
+        }),
+    );
+    const look = async () => {
+      fireEvent.click(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-notes.md`));
+      await screen.findByTestId("files-read-only-viewer");
+      expect(screen.queryByRole("region", { name: UPLOAD_LABEL })).toBeNull();
+    };
+    const back = async () => {
+      fireEvent.click(screen.getByRole("button", { name: READ_ONLY_CLOSE_LABEL }));
+      return screen.findByRole("region", { name: UPLOAD_LABEL });
+    };
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("notes.md");
+    fireEvent.click(screen.getByRole("button", { name: UPLOAD_FILES_LABEL }));
+    const panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    fireEvent.click(await within(panel).findByRole("button", { name: UPLOAD_LABEL }));
+    await waitFor(() => expect(mock.run).toHaveBeenCalledTimes(1));
+
+    // Under way, and done while the file is still open.
+    await look();
+    expect(within(await back()).queryByRole("button", { name: UPLOAD_LABEL })).toBeNull();
+    await look();
+    await act(async () => finish(RUN));
+    // A step that is told only now does not bring the run back.
+    const late = { index: 2, files: 2, current: "notes.md", fileDone: 0, fileTotal: 1 };
+    act(() => step({ ...late, done: 0, total: 1, sentence: "Sending 2 of 2: notes.md" }));
+    expect(within(await back()).getByText(RUN.summary)).toBeTruthy();
+    await look();
+    expect(within(await back()).getByText(RUN.summary)).toBeTruthy();
+    expect(mock.plan).toHaveBeenCalledTimes(1);
+    expect(mock.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes an upload back while it is planned, and sends nothing of it", async () => {
+    mock.dialog.mockResolvedValue(PICKS);
+    let planned: (plan: UploadPlanVm) => void = () => {};
+    mock.plan.mockImplementation(
+      () =>
+        new Promise<UploadPlanVm>((done) => {
+          planned = done;
+        }),
+    );
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("notes.md");
+    fireEvent.click(screen.getByRole("button", { name: UPLOAD_FILES_LABEL }));
+    const panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    fireEvent.click(within(panel).getByRole("button", { name: CANCEL_LABEL }));
+    await act(async () => planned(PLAN));
+    expect(screen.queryByRole("region", { name: UPLOAD_LABEL })).toBeNull();
+    expect(mock.run).not.toHaveBeenCalled();
   });
 
   it("shows a refused upload's reason and sends nothing", async () => {

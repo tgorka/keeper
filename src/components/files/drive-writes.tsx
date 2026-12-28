@@ -43,6 +43,7 @@ import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import { renamedPage } from "@/lib/keeperbook/page-naming";
+import { pickedFiles } from "@/lib/picked-files";
 import { REVEAL_LABEL as PLATFORM_REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
@@ -111,31 +112,38 @@ function FoldedLines({ label, lines }: { label: string; lines: { key: string; te
 type UploadPhase =
   | { phase: "planning" }
   | { phase: "planned"; plan: UploadPlanVm }
-  | { phase: "running"; plan: UploadPlanVm; progress: UploadProgressVm | null }
+  | { phase: "running"; id: string; plan: UploadPlanVm; progress: UploadProgressVm | null }
   | { phase: "done"; run: UploadRunVm }
   | { phase: "failed"; message: string };
 
+/** One upload asked for: the paths picked or dropped into the folder listed then, and how far it is. */
+export type UploadBatch = { id: number; folder: string; sources: string[]; state: UploadPhase };
+
 /**
- * One upload, from the plan Rust makes of `sources` to what became of each file. Asks the
+ * One upload, from the plan Rust makes of its sources to what became of each file. Asks the
  * collision question once for the whole batch; `onClose(changed)` says whether anything may
- * have reached the drive, so the listing is read again.
+ * have reached the drive, so the listing is read again. How far it is lies with the caller
+ * (`onState`, a function that stays the same): a panel that was away while a file was open goes on
+ * from there and never sends its files a second time.
  */
 export function UploadPanel({
   drive,
-  folder,
-  sources,
+  batch,
+  onState,
   onClose,
 }: {
   drive: DriveRef;
-  folder: string;
-  sources: string[];
+  batch: UploadBatch;
+  onState: (id: number, state: UploadPhase) => void;
   onClose: (changed: boolean) => void;
 }) {
-  const [state, setState] = useState<UploadPhase>({ phase: "planning" });
-  const runId = useRef<string | null>(null);
+  const { id: batchId, folder, sources, state } = batch;
+  const planning = state.phase === "planning";
 
   useEffect(() => {
+    if (!planning) return;
     let cancelled = false;
+    const setState = (next: UploadPhase) => onState(batchId, next);
     filesUploadPlan(drive.domain, drive.drive, folder, sources).then(
       (plan) => {
         if (!cancelled) setState({ phase: "planned", plan });
@@ -149,15 +157,17 @@ export function UploadPanel({
     return () => {
       cancelled = true;
     };
-  }, [drive.domain, drive.drive, folder, sources]);
+  }, [drive.domain, drive.drive, folder, sources, planning, batchId, onState]);
 
   async function run(plan: UploadPlanVm, collide: Collide): Promise<void> {
+    const setState = (next: UploadPhase) => onState(batchId, next);
     // `crypto.randomUUID` exists only in a secure context; `getRandomValues` exists in every one.
     const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
-    runId.current = id;
-    setState({ phase: "running", plan, progress: null });
+    setState({ phase: "running", id, plan, progress: null });
+    // A step that is told after the answer is none: it would bring the run back.
+    let under = true;
     try {
       const done = await filesUploadRun(
         drive.domain,
@@ -167,13 +177,15 @@ export function UploadPanel({
         collide,
         id,
         (progress) => {
-          if (runId.current === id) setState({ phase: "running", plan, progress });
+          if (under) setState({ phase: "running", id, plan, progress });
         },
       );
-      if (runId.current === id) setState({ phase: "done", run: done });
+      under = false;
+      setState({ phase: "done", run: done });
     } catch (raw: unknown) {
+      under = false;
       logFailure("files.uploadRun")(raw);
-      if (runId.current === id) setState({ phase: "failed", message: syncErrorMessage(raw) });
+      setState({ phase: "failed", message: syncErrorMessage(raw) });
     }
   }
 
@@ -185,7 +197,7 @@ export function UploadPanel({
       className="min-h-11"
       onClick={() => onClose(state.phase === "done" || state.phase === "failed")}
     >
-      {state.phase === "planned" ? CANCEL_LABEL : CLOSE_LABEL}
+      {state.phase === "planning" || state.phase === "planned" ? CANCEL_LABEL : CLOSE_LABEL}
     </Button>
   );
 
@@ -195,9 +207,12 @@ export function UploadPanel({
       className="mx-3 flex flex-col gap-2 rounded-md border p-3 text-sm"
     >
       {state.phase === "planning" && (
-        <p role="status" className="text-muted-foreground">
-          {UPLOAD_PLANNING_SENTENCE}
-        </p>
+        <>
+          <p role="status" className="text-muted-foreground">
+            {UPLOAD_PLANNING_SENTENCE}
+          </p>
+          <div>{close}</div>
+        </>
       )}
       {state.phase === "failed" && (
         <>
@@ -213,9 +228,7 @@ export function UploadPanel({
           plan={state.plan}
           progress={state.progress}
           onStop={() => {
-            if (runId.current !== null) {
-              void filesUploadCancel(runId.current).catch(logFailure("files.uploadCancel"));
-            }
+            void filesUploadCancel(state.id).catch(logFailure("files.uploadCancel"));
           }}
         />
       )}
@@ -342,10 +355,7 @@ function RunningUpload({
 
 /** The paths a person picks with the system's chooser; `null` when they picked nothing. */
 export async function pickUploadSources(folders: boolean): Promise<string[] | null> {
-  const picked = await openDialog({ multiple: true, directory: folders });
-  if (picked === null) return null;
-  const list = Array.isArray(picked) ? picked : [picked];
-  return list.length === 0 ? null : list;
+  return await pickedFiles(await openDialog({ multiple: true, directory: folders }));
 }
 
 /**

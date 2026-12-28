@@ -216,6 +216,14 @@ export interface PlaceReading {
   unknown?: "yet" | "now";
 }
 
+/** Typed graph node identity carried by a feature row, bank link, or face for Ask (story 3.4). */
+export interface PlaceNodeRef {
+  server: string;
+  domain: string;
+  nodeId: string;
+  title: string;
+}
+
 export interface PlaceRow {
   id: string;
   title: string;
@@ -234,6 +242,8 @@ export interface PlaceRow {
   /** The id of a feature that is part of this one: the strip on its folder has this row too. */
   part?: string;
   target?: PlaceTarget;
+  /** Optional typed graph node reference when this row stands for a drive node (e.g. a person note). */
+  nodeRef?: PlaceNodeRef;
   /** One press anywhere on it opens it; else a press selects it. */
   opens?: boolean;
   acts?: PlaceAct[];
@@ -253,6 +263,8 @@ export interface PlaceChoice {
     /** Why it cannot be chosen now. */
     off?: string | null;
   }[];
+  /** It says which of the `rows` are listed and nothing else: where they do not stand, neither does it. */
+  narrows?: boolean;
   choose(id: string): void;
 }
 
@@ -311,6 +323,8 @@ export interface PlaceLink {
   icon: PlaceIcon;
   drive?: { domain: string; server?: string | null } | null;
   target: PlaceTarget;
+  /** Optional typed graph node reference when this neighbour stands for a drive node. */
+  nodeRef?: PlaceNodeRef;
 }
 
 /** Which conversation stood on a drawn face. */
@@ -358,6 +372,8 @@ export interface PlaceFace {
    * one. Such a stone has no pin, the map's own conversation gives way to it, and it is in no kept history.
    */
   draw?(): Promise<ComponentType<DrawnFaceProps>>;
+  /** Optional typed graph node reference when this face stands for one specific drive node (e.g. a chosen person). */
+  nodeRef?: PlaceNodeRef;
   /**
    * Loads an inline body inside the ordinary `Stone` (keeping constant stone width, Pin, Ask beside,
    * and visit history — unlike `draw`, which stays reserved for D-122 conversations).
@@ -405,6 +421,8 @@ export interface PlaceTie {
   link: string;
   verb: string;
   inward?: boolean;
+  /** Optional kind for map-native rendering (e.g. `"texts"` rendered by triple on desktop folder stones). */
+  kind?: "texts";
   /** Said on the stone itself while a person stands there, and pressed for `run`. */
   says?: string;
   /** Go there: what the menu of that stone offers. */

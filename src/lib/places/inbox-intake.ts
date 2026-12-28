@@ -30,6 +30,7 @@ import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import { isIpcError } from "@/lib/panel-kinds";
+import { pickedFiles } from "@/lib/picked-files";
 import { classifyAddress } from "@/lib/sources/classify-address";
 import { type GoogleAddress, googleAddressLabel } from "@/lib/sources/google-address";
 import {
@@ -59,6 +60,8 @@ export interface IntakeConnections {
 
 export type IntakeAsk =
   | { kind: "drive"; sources: string[]; chosen: string | null }
+  /** What was picked is looked at: nothing is sent before that ends, and never after a Cancel. */
+  | { kind: "planning" }
   | {
       kind: "collide";
       ready: ReadyInbox;
@@ -66,7 +69,14 @@ export type IntakeAsk =
       plan: UploadPlanVm;
       chosen: Collide;
     }
-  | { kind: "running"; plan: UploadPlanVm; progress: UploadProgressVm | null; runId: string }
+  | {
+      kind: "running";
+      plan: UploadPlanVm;
+      progress: UploadProgressVm | null;
+      runId: string;
+      /** The person asked it to stop: the file under way still goes. */
+      stopping: boolean;
+    }
   | { kind: "result"; summary: string; failed: readonly { name: string; why: string }[] }
   | {
       kind: "address";
@@ -99,10 +109,12 @@ export interface IntakeState {
     answer(): Promise<string | null>;
     followGoogle(): Promise<string | null>;
     connectGoogle(): null;
-    stop(): void;
+    stop(): Promise<string | null>;
     cancel(): void;
   };
 }
+
+const STOP_LOST = "The stop did not arrive, so it goes on. Press it again.";
 
 function makeRunId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
@@ -166,6 +178,16 @@ export function intakeFace(
     };
   }
 
+  if (ask.kind === "planning") {
+    return {
+      lead: "Looking at what you picked…",
+      cancel: acts.cancel,
+      acts: [],
+      rows: [],
+      empty: "",
+    };
+  }
+
   if (ask.kind === "collide") {
     return {
       lead: ask.plan.question ?? `${ask.plan.summary} Some names are already in the inbox.`,
@@ -208,16 +230,14 @@ export function intakeFace(
           ? ask.progress.sentence
           : `${ask.progress.sentence} (${pct}%)`;
     return {
-      lead,
+      lead: ask.stopping ? `Stopping after this file. ${lead}` : lead,
       acts: [
         {
           id: "stop-upload",
           label: "Stop after this file",
           icon: "stop",
-          run: () => {
-            acts.stop();
-            return null;
-          },
+          off: ask.stopping ? "It stops after this file." : null,
+          run: acts.stop,
         },
       ],
       rows: [],
@@ -247,6 +267,8 @@ export function intakeFace(
     if (ask.phase === "sending") {
       return {
         lead: `Sending to ${ask.connectionName}… keeper will confirm once the server accepts this change.`,
+        // It is on its way: closing the question does not take it back.
+        cancelLabel: "Close",
         cancel: acts.cancel,
         acts: [
           {
@@ -336,6 +358,7 @@ export function intakeFace(
     return {
       lead: outcome.sentence,
       note: outcome.phase === "waiting" ? outcome.pickerNotice : null,
+      cancelLabel: "Close",
       cancel: acts.cancel,
       acts: [
         {
@@ -568,6 +591,17 @@ export function useInboxIntake(
     setAsk(next);
   }, []);
   const activeRunId = useRef<string | null>(null);
+  // Which answer is at work. A Cancel ends it: what it still waits for changes nothing any more.
+  const turn = useRef(0);
+  const end = useRef<() => void>(() => {});
+  const begin = useCallback(() => {
+    turn.current += 1;
+    const mine = turn.current;
+    const ended = new Promise<null>((done) => {
+      end.current = () => done(null);
+    });
+    return { takenBack: () => turn.current !== mine, ended };
+  }, []);
 
   const [connections, setConnections] = useState<IntakeConnections>({ vm: null, error: null });
   const connectionsRef = useRef(connections);
@@ -631,7 +665,8 @@ export function useInboxIntake(
     ): Promise<string | null> => {
       const runId = makeRunId();
       activeRunId.current = runId;
-      put({ kind: "running", plan, progress: null, runId });
+      put({ kind: "running", plan, progress: null, runId, stopping: false });
+      const stopping = () => askRef.current?.kind === "running" && askRef.current.stopping;
       try {
         const into = target.inbox.lists.new;
         const run = await filesUploadRun(
@@ -643,7 +678,7 @@ export function useInboxIntake(
           runId,
           (progress) => {
             if (activeRunId.current === runId) {
-              put({ kind: "running", plan, progress, runId });
+              put({ kind: "running", plan, progress, runId, stopping: stopping() });
             }
           },
         );
@@ -654,11 +689,14 @@ export function useInboxIntake(
           run,
         );
         readAgain(target.at);
+        // Asked last: it can be pressed until the files are on the map too.
+        const stopped = run.cancelled || stopping();
         const notices = items.flatMap((item) =>
           item.notice === undefined ? [] : [{ name: item.name, why: item.notice }],
         );
         const failed = [...refused, ...notices];
-        if (failed.length > 0) {
+        // Stopped, it says what went all the same.
+        if (failed.length > 0 || stopped) {
           put({ kind: "result", summary: run.summary, failed });
         } else {
           put(null);
@@ -677,9 +715,16 @@ export function useInboxIntake(
 
   const planForDrive = useCallback(
     async (target: ReadyInbox, sources: string[]): Promise<string | null> => {
+      const { takenBack, ended } = begin();
+      put({ kind: "planning" });
       try {
         const into = target.inbox.lists.new;
-        const plan = await filesUploadPlan(target.at.domain, into.drive, into.path, sources);
+        // A Cancel ends the wait too, so that something else can be picked at once.
+        const plan = await Promise.race([
+          filesUploadPlan(target.at.domain, into.drive, into.path, sources),
+          ended,
+        ]);
+        if (plan === null || takenBack()) return null;
         if (plan.refusal !== null) {
           put(null);
           return plan.refusal;
@@ -703,11 +748,12 @@ export function useInboxIntake(
         return await runUpload(target, sources, plan, "keep_both");
       } catch (raw: unknown) {
         logFailure("places.inbox.uploadPlan")(raw);
+        if (takenBack()) return null;
         put(null);
         return syncErrorMessage(raw, "keeper could not inspect what you picked.");
       }
     },
-    [put, runUpload],
+    [begin, put, runUpload],
   );
 
   const pick = useCallback(
@@ -715,10 +761,8 @@ export function useInboxIntake(
       const available = readyRef.current;
       if (available.length === 0) return "No drive's inbox is ready yet.";
       try {
-        const picked = await openDialog({ multiple: true, directory: folders });
-        if (picked === null) return null;
-        const sources = Array.isArray(picked) ? picked : [picked];
-        if (sources.length === 0) return null;
+        const sources = await pickedFiles(await openDialog({ multiple: true, directory: folders }));
+        if (sources === null) return null;
         if (available.length > 1) {
           put({ kind: "drive", sources, chosen: null });
           return null;
@@ -774,16 +818,30 @@ export function useInboxIntake(
               ? available[0]
               : available.find(({ at }) => at.domain === domain);
           if (target === undefined) return "Choose a drive.";
+          const { takenBack } = begin();
+          let sent = false;
           try {
             const added = await addAddressToInbox(coreClient(), target.at, cur.address, cur.title, {
               drive: target.inbox.drive,
+              // Asked right before it goes, and at no other moment.
+              takenBack() {
+                sent = !takenBack();
+                return !sent;
+              },
             });
+            if (added === null) return null;
             readAgain(target.at);
+            if (takenBack()) {
+              const went = `“${added.title}” had already been sent when you cancelled.`;
+              return [went, added.sentence, added.notice].filter(Boolean).join(" ");
+            }
             put(null);
             return added.notice ?? null;
           } catch (raw: unknown) {
             logFailure("places.inbox.addAddress")(raw);
-            return syncErrorMessage(raw, "keeper could not add this address to the inbox.");
+            const why = syncErrorMessage(raw, "keeper could not add this address to the inbox.");
+            if (!takenBack()) return why;
+            return sent ? `It had already been sent when you cancelled. ${why}` : null;
           }
         }
         return null;
@@ -823,7 +881,10 @@ export function useInboxIntake(
         try {
           const refused = await connectionChange(domain, change);
           const now = askRef.current;
-          if (now?.kind !== "google-follow" || now.connectionName !== conn.name) return null;
+          if (now?.kind !== "google-follow" || now.connectionName !== conn.name) {
+            // The question was closed: only that it did not happen is still to be said.
+            return refused === null ? null : `${conn.name}: ${refused.sentence}`;
+          }
           if (refused !== null) {
             put({ ...now, phase: "refused", refusedSentence: refused.sentence });
           } else {
@@ -836,8 +897,9 @@ export function useInboxIntake(
           const now = askRef.current;
           if (now?.kind === "google-follow" && now.connectionName === conn.name) {
             put({ ...now, phase: "refused", refusedSentence: sentence });
+            return null;
           }
-          return null;
+          return `${conn.name}: ${sentence}`;
         }
       },
       connectGoogle() {
@@ -861,15 +923,29 @@ export function useInboxIntake(
         if (opened) put(null);
         return null;
       },
-      stop() {
+      async stop() {
         const id = activeRunId.current;
-        if (id !== null) {
-          void filesUploadCancel(id).catch(logFailure("places.inbox.uploadCancel"));
+        const cur = askRef.current;
+        if (cur?.kind === "running") put({ ...cur, stopping: true });
+        if (id === null) return null;
+        try {
+          await filesUploadCancel(id);
+          return null;
+        } catch (raw: unknown) {
+          logFailure("places.inbox.uploadCancel")(raw);
+          const now = askRef.current;
+          if (now?.kind !== "running" || now.runId !== id) return null;
+          put({ ...now, stopping: false });
+          return STOP_LOST;
         }
       },
-      cancel: () => put(null),
+      cancel() {
+        turn.current += 1;
+        end.current();
+        put(null);
+      },
     }),
-    [planForDrive, put, readAgain, runUpload],
+    [begin, planForDrive, put, readAgain, runUpload],
   );
 
   // Close drive-specific prompt if all drives disappear.

@@ -220,7 +220,10 @@ impl Keeperd {
         self.lines().iter().any(|line| line.contains(text))
     }
 
+    /// The first line with `text`. It may still be on its way: `daemon.stores` is logged just after
+    /// the `daemon.ready` a test waits for.
     fn line(&self, text: &str) -> String {
+        until(Duration::from_secs(5), || self.said(text));
         self.lines()
             .into_iter()
             .find(|line| line.contains(text))

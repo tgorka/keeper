@@ -23,6 +23,8 @@ use crate::sessions::{
 };
 use crate::timeline::{self, AgentSessionViewVm, Opened};
 use crate::vm::{phase_sentence, HqPhase};
+#[cfg(any(test, feature = "test-support"))]
+use crate::Inner;
 use crate::{lock, sentence, Hq, HqError, LocalOpen};
 use keeper_ports::Source;
 
@@ -71,6 +73,11 @@ pub(crate) fn view_now(
     Ok(view)
 }
 
+/// Opaque guard holding [`Hq`]'s internal mutex during tests simulating slow
+/// background discovery on disk.
+#[cfg(any(test, feature = "test-support"))]
+pub struct HqInnerLockGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, Inner>);
+
 impl Hq {
     /// Every database this device holds, and who it is in each. Empty until
     /// the device is paired.
@@ -89,6 +96,70 @@ impl Hq {
                 client: pairing.client_id.clone(),
             })
             .collect()
+    }
+
+    /// Consistent snapshot of `(server, sources)` under [`Hq`]'s internal lock.
+    pub fn server_and_sources(&self) -> (String, Vec<Source>) {
+        let inner = lock(&self.inner);
+        let server = inner
+            .server
+            .as_ref()
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_default();
+        let sources = match &inner.pairing {
+            None => Vec::new(),
+            Some(pairing) => inner
+                .dbs
+                .iter()
+                .map(|db| Source {
+                    database: db.name.clone(),
+                    replica: Arc::clone(&db.replica),
+                    actor: pairing.actor_id.clone(),
+                    client: pairing.client_id.clone(),
+                })
+                .collect(),
+        };
+        (server, sources)
+    }
+
+    /// Strictly non-blocking snapshot of `(server, sources)` for synchronous
+    /// freshness checks. Returns `None` immediately when [`Hq`]'s internal lock
+    /// is contended (for example during background discovery scanning disk
+    /// directories), without blocking the caller or borrowing watch channels.
+    #[must_use]
+    pub fn try_server_and_sources(&self) -> Option<(String, Vec<Source>)> {
+        let inner = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let server = inner
+            .server
+            .as_ref()
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_default();
+        let sources = match &inner.pairing {
+            None => Vec::new(),
+            Some(pairing) => inner
+                .dbs
+                .iter()
+                .map(|db| Source {
+                    database: db.name.clone(),
+                    replica: Arc::clone(&db.replica),
+                    actor: pairing.actor_id.clone(),
+                    client: pairing.client_id.clone(),
+                })
+                .collect(),
+        };
+        Some((server, sources))
+    }
+
+    /// Tests only (`test-support` feature): hold [`Hq`]'s internal mutex to
+    /// simulate slow discovery scanning directories on disk.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn hold_inner_lock_for_test(&self) -> HqInnerLockGuard<'_> {
+        HqInnerLockGuard(lock(&self.inner))
     }
 
     /// Whether the agents server no longer knows this device. Every replica is

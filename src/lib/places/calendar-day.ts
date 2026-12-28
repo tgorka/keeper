@@ -45,7 +45,7 @@ export function pageRows(pages: readonly DrivePage[], go: PageGo): PlaceRow[] {
           drive: at,
           target:
             node != null
-              ? { to: "node", link: nodeLink(at.domain, node) }
+              ? { to: "file", link: nodeLink(at.domain, node) }
               : link === null
                 ? undefined
                 : { to: "elsewhere", run: () => go.follow(link) },

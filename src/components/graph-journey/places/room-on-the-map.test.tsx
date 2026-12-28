@@ -6,8 +6,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
 import { resetCoreClientForTest } from "@/lib/core";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
 import { leaveKeepingDrafts, useKeptDraft } from "@/lib/kept-drafts";
+import { agentShowStore, resetAgentShowForTest } from "@/lib/links/agent-show";
 import { agentShown, type WindowShowEvent } from "@/lib/links/agent-show-river";
+import { openProposedTexts, openSetting } from "@/lib/open-setting";
+import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import type { RoomDoor, RoomGround, RoomOnRiver, RoomWalkHandlers } from "@/lib/room/ground";
 import { type Rect, type Room, useRoom } from "@/lib/room/room";
 import {
@@ -16,8 +20,16 @@ import {
   type RoomView,
   readRoomSizesForTest,
 } from "@/lib/room/rooms";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
+import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  proposedTextsStoneStore,
+  resetProposedTextsStoneForTest,
+} from "@/lib/stores/proposed-texts";
+import { settingsStoneStore } from "@/lib/stores/settings-stone";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import {
   back,
   crumbs,
@@ -32,11 +44,16 @@ import {
 import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { LeafViewerProps } from "../leaf-viewer";
-import { FEATURE_STONE } from "../pressed";
+import { FACE_FILTER, FEATURE_STONE, OPEN_FILE, SEARCH_ANSWER } from "../pressed";
 import RiverView, { resetFollowedLinksForTest } from "../river-view";
 import type { JourneyShell } from "../shell-port";
+import type { PlaceVm } from "./contract";
 
-beforeAll(() => FEATURE_STONE.load());
+vi.mock("@/lib/files-list-all", () => ({ filesReadonlyListAll: vi.fn() }));
+
+beforeAll(() =>
+  Promise.all([FEATURE_STONE, FACE_FILTER, SEARCH_ANSWER, OPEN_FILE].map((part) => part.load())),
+);
 
 const linux = platformStore.getState().desktop;
 beforeEach(() => {
@@ -501,9 +518,11 @@ async function enterFolder(name: string) {
 }
 
 /** Real `RiverView` + real `RoomOverRiver` harness wired with `RoomGround` for full Back/Forward testing. */
-function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}) {
+function renderGroundHarness(
+  options: { shellMore?: Partial<JourneyShell>; places?: PlaceVm[]; bindViewDoor?: boolean } = {},
+) {
   rig();
-  const port = placesPort(placesFixture(0), docFixture(0));
+  const port = placesPort(options.places ?? placesFixture(0), docFixture(0));
   const shell: JourneyShell = { ...shellWith(port), ...options.shellMore };
   const available = new Set<string>(Object.keys(ROOM_TITLES));
   const keptRoomDrafts: string[] = [];
@@ -612,6 +631,22 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
       }
       passGuard(() => setActive(next));
     };
+
+    useEffect(() => {
+      if (!options.bindViewDoor || active === null) return;
+      return holdViewDoor((go, view) => {
+        if (view === RIVER_VIEW) {
+          passGuard(() => {
+            // Mirrors Ground: `go()` commits `primaryViewStore` + `onCommit` synchronously BEFORE
+            // React commits `room = null`.
+            go();
+            setActive(null);
+          });
+        } else {
+          go();
+        }
+      });
+    }, [active, passGuard]);
 
     const door = useMemo<RoomDoor>(
       () => ({
@@ -1450,5 +1485,184 @@ describe("room visits in Back and Forward", () => {
     expect(roomed()).toHaveAttribute("data-roomed-multi");
     expect(document.querySelectorAll(".room-multi-stones [data-room-stone]")).toHaveLength(3);
     expect(h.state.roomApi?.faces).toBe(facesBefore);
+  });
+
+  it("gates requested Settings stone and folder proposed-texts navigation until active room unmounts (B1)", async () => {
+    resetRequestedPlaceForTest();
+    resetProposedTextsStoneForTest();
+    settingsStoneStore.getState().reset();
+    settingsUiStore.getState().clearReveal();
+    capabilitiesStore.getState().applySnapshot({
+      ...DEFAULT_CAPABILITIES,
+      trayIcon: true,
+      notes: true,
+    });
+
+    const FakeTextsPanel: NonNullable<
+      Awaited<ReturnType<NonNullable<JourneyShell["folderTexts"]>>>
+    > = ({ at, onClose }) => (
+      <div data-testid="room-to-folder-texts">
+        <span>{`Inline texts for ${at.folder}`}</span>
+        <button type="button" onClick={onClose}>
+          Back to folder
+        </button>
+      </div>
+    );
+
+    const firstDrive = RIVER_DRIVES[0];
+    const settingsPlace: PlaceVm = {
+      id: "settings",
+      title: "Settings",
+      icon: "gear",
+      cloth: "green",
+      // Include a folder link to prove `{ own: true }` still lands on the own Settings stone.
+      folders: [`keeper://d/${firstDrive.domain}/node/${RIVER_IDS.notes}`],
+      reading: { tone: "quiet", text: "This device", icon: "gear" },
+      face: {
+        acts: [],
+        rows: [],
+        empty: "Settings stone body",
+        links: [],
+      },
+      ties: [],
+    };
+    const basePlaces = placesFixture(0).filter((p) => p.id !== "settings");
+    const h = renderGroundHarness({
+      bindViewDoor: true,
+      places: [...basePlaces, settingsPlace],
+      shellMore: {
+        folderTexts: async () => FakeTextsPanel,
+      },
+    });
+    await screen.findByRole("list", { name: "All drives entries" });
+
+    try {
+      // 1. Open Notes room with a beforeLeave guard that first refuses, then allows.
+      primaryViewStore.setState({ view: "notes" });
+      h.openView("notes");
+      await screen.findByRole("region", { name: "Notes" });
+
+      let allowLeave = false;
+      const beforeLeave = vi.fn(async () => allowLeave);
+      act(() => void h.state.roomApi?.beforeLeave(beforeLeave));
+
+      // Refused leave: stays in Notes with zero stale Settings stone state.
+      await act(async () => {
+        openSetting("notes-search");
+      });
+      expect(beforeLeave).toHaveBeenCalledTimes(1);
+      expect(h.state.view).toBe("notes");
+      expect(settingsStoneStore.getState().category).toBeNull();
+      expect(settingsStoneStore.getState().focusSection).toBeNull();
+
+      // Allowed leave: synchronously runs commit() while `room !== null`, then `room` becomes `null`;
+      // RiverView waits until `room === null`, opens the own Settings stone, and drills into Notes!
+      allowLeave = true;
+      await act(async () => {
+        openSetting("notes-search");
+      });
+      expect(beforeLeave).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Notes" })).toBeNull());
+      await waitFor(() =>
+        expect(settingsStoneStore.getState()).toMatchObject({
+          category: "notes",
+          focusSection: "notes-search",
+        }),
+      );
+      expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
+
+      // 2. Open Notes room again and trigger openProposedTexts targeting the Notes folder on the River.
+      primaryViewStore.setState({ view: "notes" });
+      h.openView("notes");
+      await screen.findByRole("region", { name: "Notes" });
+
+      await act(async () => {
+        openProposedTexts({
+          server: firstDrive.server,
+          domain: firstDrive.domain,
+          folder: RIVER_IDS.notes,
+          link: `keeper://d/${firstDrive.domain}/node/${RIVER_IDS.notes}`,
+          title: "Notes",
+        });
+      });
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Notes" })).toBeNull());
+      expect(await screen.findByTestId("room-to-folder-texts")).toHaveTextContent(
+        `Inline texts for ${RIVER_IDS.notes}`,
+      );
+      expect(proposedTextsStoneStore.getState().openFolder).toMatchObject({
+        server: firstDrive.server,
+        domain: firstDrive.domain,
+        folder: RIVER_IDS.notes,
+      });
+      expect(settingsUiStore.getState().reveal).toBeNull();
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+      settingsStoneStore.getState().reset();
+      settingsUiStore.getState().clearReveal();
+    }
+  });
+});
+
+describe("an agent's file over a room (E03-REQ-01)", () => {
+  it("leads back to the room and the river of before, once the file lets the person go", async () => {
+    resetRequestedPlaceForTest();
+    resetAgentShowForTest();
+    let may = false;
+    const LeafViewer: JourneyShell["LeafViewer"] = ({ node, frame }) => {
+      useEffect(() => {
+        frame?.viewer.say({ canLeave: async () => may });
+      }, [frame]);
+      return <p>{`The file ${node.id}`}</p>;
+    };
+    vi.mocked(filesReadonlyListAll).mockResolvedValue({
+      path: "notes",
+      entries: [{ id: "e-1", path: "notes/a.md", node: { id: "f-notes-0", lifecycle: "active" } }],
+    } as never);
+    const h = renderGroundHarness({ bindViewDoor: true, shellMore: { LeafViewer } });
+    await screen.findByRole("list", { name: "All drives entries" });
+    // As the shell does it: a view that is set is the room over the river.
+    const off = primaryViewStore.subscribe(({ view }, was) => {
+      if (view !== was.view && view !== RIVER_VIEW) h.openView(view as RoomView);
+    });
+    const file = () => screen.queryByText("The file f-notes-0");
+    try {
+      act(() => primaryViewStore.setState({ view: "notes" }));
+      await screen.findByRole("region", { name: "Notes" });
+      act(() => {
+        agentShowStore.getState().receive({
+          seq: 1,
+          server: RIVER_DRIVES[0].server,
+          domain: RIVER_DRIVES[0].domain,
+          by: "mcp",
+          bringForward: true,
+          kind: "path",
+          path: "notes/a.md",
+          drive: "main",
+          folder: "notes",
+          entryId: "e-1",
+        });
+      });
+      await waitFor(() => expect(file()).not.toBeNull());
+      expect(screen.queryByRole("region", { name: "Notes" })).toBeNull();
+      await waitFor(() => expect(agentShowStore.getState().active).toMatchObject({ seq: 1 }));
+
+      // It holds something: it is asked where it can be seen, and nothing has moved.
+      await act(async () => agentShowStore.getState().goBack());
+      expect(file()).not.toBeNull();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 1 });
+
+      may = true;
+      await act(async () => agentShowStore.getState().goBack());
+      await screen.findByRole("region", { name: "Notes" });
+      expect(file()).toBeNull();
+      expect(agentShowStore.getState()).toMatchObject({ active: null, returnTo: null });
+      await waitFor(() => expect(river()).toHaveTextContent("All drives"));
+    } finally {
+      off();
+      resetAgentShowForTest();
+      resetRequestedPlaceForTest();
+    }
   });
 });
