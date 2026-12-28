@@ -243,6 +243,9 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
   const write = (words: string | null) => {
     version.current += 1;
     setEdit(words);
+    // At once, and not as the card is drawn next: it may go before that, and would hand over as
+    // unfinished what was sent or is not wanted.
+    if (words === null) latest.current = { unfinished: () => null, edit: null };
   };
   /** The words are in the draft, went with it, or are not wanted. */
   const settle = () => {

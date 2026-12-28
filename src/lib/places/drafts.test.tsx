@@ -491,6 +491,32 @@ describe("words that are not finished", () => {
     expect(hasKeptDrafts()).toBe(false);
   });
 
+  it.each([
+    ["were sent", "Send"],
+    ["were taken back", "Undo my changes"],
+  ])("are written into no draft when they %s in the moment the person leaves", async (_, how) => {
+    let done = () => {};
+    vi.mocked(approveDraft).mockReturnValue(new Promise((resolve) => (done = resolve)));
+    const { rerender } = await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    press("Edit");
+    write("mine");
+    restForTest();
+    if (how === "Send") press(how);
+    // One drawing for both: the card goes without being drawn once more.
+    await act(async () => {
+      if (how === "Send") done();
+      else press(how);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      rerender(<River stands={false} />);
+    });
+    await settle();
+    expect(sent()).toHaveLength(how === "Send" ? 1 : 0);
+    expect(saveDraft).not.toHaveBeenCalled();
+    expect(kept.map(({ body }) => body)).toEqual(how === "Send" ? [] : ["half a word to Ana"]);
+    expect(hasKeptDrafts()).toBe(false);
+  });
+
   it("outlive a quit: they are written when keeper asks, and told to Rust until they are", async () => {
     await show([], [own("Ana")]);
     await open(ownRow("a", "!ana:h"));
