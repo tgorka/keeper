@@ -5794,6 +5794,22 @@ fn typed_text_waits_until_it_is_known_whose_it_is() {
     assert_eq!(read.typed, object(json!({"/draft/note": "window seat"})));
     assert_eq!(read.turn, first.turn, "the turn stayed good for them");
     keep(first.turn).expect("read since");
+    // The window had shown an empty form, and gave back less than there was. What it did not
+    // hold is a kept state of the panel now, with what it was typed on; a second save adds none.
+    keep(first.turn).expect("again");
+    let kept = store.kept_list(&KeptListInput::default()).expect("kept");
+    assert_eq!(kept.kept.len(), 1);
+    assert_eq!(kept.kept[0].why, KeptWhy::ReplacedByPerson);
+    let former = store
+        .state_check(&StateCheckInput {
+            text: None,
+            kept_id: Some(kept.kept[0].kept_id.clone()),
+        })
+        .expect("check");
+    assert_eq!(
+        former.saved.expect("readable").typed,
+        Some(object(json!({"/draft/note": "window seat"})))
+    );
     assert!(raw_disk_contains(dir.path(), TYPED));
     let with_typed = export().expect("export").text;
 
@@ -5820,4 +5836,58 @@ fn typed_text_waits_until_it_is_known_whose_it_is() {
         get().expect("read").typed,
         object(json!({"/draft/name": TYPED}))
     );
+}
+
+/// As above, where the first thing kept with a turn from before is that nothing is
+/// typed any more (the form was sent), and where the window did hold all of it.
+#[test]
+fn what_the_first_known_person_had_outlives_the_first_save_of_an_early_turn() {
+    for (sent, typed) in [
+        (true, json!({})),
+        (
+            false,
+            json!({"/draft/note": "window seat", "/draft/name": "Ada"}),
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let ana = TypedOwner::paired("https://hq.example", "ana");
+        let owner = SwitchableOwner::new(ana.clone());
+        let open = || {
+            Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+                .expect("open store")
+        };
+        let get = |store: &Store| {
+            store
+                .typed_get(TypedGetInput {
+                    surface_id: "booking".to_owned(),
+                })
+                .expect("typed_get")
+        };
+        let keep = |store: &Store, turn: u64, typed: Value| {
+            store.typed_keep(TypedKeepInput {
+                surface_id: "booking".to_owned(),
+                typed: object(typed),
+                turn,
+            })
+        };
+        let store = open();
+        store
+            .surface_upsert(Caller::Agent, form_upsert("booking"))
+            .expect("upsert");
+        let turn = turn_for(&store, "booking");
+        keep(&store, turn, json!({"/draft/note": "window seat"})).expect("ana types");
+        drop(store);
+
+        // keeper starts again, and the secret store does not answer yet.
+        owner.set(TypedOwner::unknown());
+        let store = open();
+        let early = get(&store);
+        assert!(early.typed.is_empty());
+        owner.set(ana);
+        assert_eq!(get(&store).turn, early.turn);
+        keep(&store, early.turn, typed).expect("kept");
+        let kept = store.kept_list(&KeptListInput::default()).expect("kept");
+        assert_eq!(kept.kept.len(), usize::from(sent), "sent: {sent}");
+        assert!(kept.kept.iter().all(|row| row.has_typed));
+    }
 }

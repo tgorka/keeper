@@ -99,6 +99,8 @@ export interface MemoryA2uiTransport {
   setLocked(locked: boolean): void;
   /** Inspect stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
   peekTyped(surfaceId: string, ownerKey?: string): Record<string, unknown> | null;
+  /** The typed texts of `ownerKey` that went to the kept states of `surfaceId`, the oldest first. */
+  peekKeptTyped(surfaceId: string, ownerKey: string): Record<string, unknown>[];
   /** Seed stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
   seedTyped(surfaceId: string, typed: Record<string, unknown>, ownerKey?: string): void;
 }
@@ -211,7 +213,9 @@ export function createMemoryA2uiTransport(
   let nextEpoch = 1;
   let locked = false;
   let ownerUnknown = false;
-  const unread = new Set<string>();
+  /** Turns given out before anybody was known, by panel, until something is kept with them. */
+  const early = new Map<string, "unread" | "read">();
+  const keptTyped: { surfaceId: string; owner: string; typed: Record<string, unknown> }[] = [];
   const typedByOwner = new Map<string, Map<string, Record<string, unknown>>>();
   const issuedTurns = new Map<string, number>();
 
@@ -339,7 +343,10 @@ export function createMemoryA2uiTransport(
         return;
       }
       surfaces.delete(surfaceId);
-      for (const map of typedByOwner.values()) {
+      // As the store does it, what was typed goes into the kept state of the panel that goes.
+      for (const [owner, map] of typedByOwner) {
+        const typed = map.get(surfaceId);
+        if (typed !== undefined) keptTyped.push({ surfaceId, owner, typed });
         map.delete(surfaceId);
       }
       produce({
@@ -436,10 +443,21 @@ export function createMemoryA2uiTransport(
         throw ownerChangedError();
       }
       // Keeping goes over the whole of what is there, so the first known owner has to read it first.
-      if (ownerUnknown || unread.has(input.surface_id)) {
+      if (ownerUnknown || early.get(input.surface_id) === "unread") {
         throw ownerUnknownError();
       }
       const map = ownerTyped(currentOwner);
+      // What the first save with such a turn does not hold of theirs goes to the panel's kept states.
+      const former = map.get(input.surface_id);
+      if (
+        early.delete(input.surface_id) &&
+        former !== undefined &&
+        Object.entries(former).some(
+          ([path, value]) => JSON.stringify(input.typed[path]) !== JSON.stringify(value),
+        )
+      ) {
+        keptTyped.push({ surfaceId: input.surface_id, owner: currentOwner, typed: former });
+      }
       if (Object.keys(input.typed).length === 0) {
         map.delete(input.surface_id);
       } else {
@@ -463,7 +481,7 @@ export function createMemoryA2uiTransport(
         throw lockedError();
       }
       const heldTyped = ownerTyped(currentOwner).get(input.surface_id);
-      if (!ownerUnknown) unread.delete(input.surface_id);
+      if (!ownerUnknown && early.has(input.surface_id)) early.set(input.surface_id, "read");
       return {
         surface_id: input.surface_id,
         typed:
@@ -578,7 +596,7 @@ export function createMemoryA2uiTransport(
         for (const [id, epoch, turn] of given) {
           if (turn !== undefined) {
             issuedTurns.set(turnKey(id, epoch), turn);
-            unread.add(id);
+            early.set(id, "unread");
           }
         }
         return;
@@ -597,6 +615,10 @@ export function createMemoryA2uiTransport(
         ? null
         : (JSON.parse(JSON.stringify(heldTyped)) as Record<string, unknown>);
     },
+    peekKeptTyped: (surfaceId, ownerKey) =>
+      keptTyped
+        .filter((kept) => kept.surfaceId === surfaceId && kept.owner === ownerKey)
+        .map((kept) => kept.typed),
     seedTyped(surfaceId, typed, ownerKey = currentOwner) {
       ownerTyped(ownerKey).set(
         surfaceId,

@@ -13,9 +13,11 @@
 //! never logged or quoted in errors.
 
 use keeper_a2ui_api::op::{TypedGetInput, TypedGetOutput, TypedKeepInput, TypedKeepOutput};
+use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{reason, Change, TypedOwner};
 use serde_json::{Map, Value};
 
+use super::kept::last_state;
 use super::saved::{keys_in_order, parse_kept_typed};
 use super::{components_of, traced, Key, Store};
 use crate::error::A2uiError;
@@ -61,7 +63,8 @@ impl Store {
     /// is signed in, and until the first known person's text was read with a turn
     /// given out before, it is refused with `UNAVAILABLE`
     /// (`a2ui_typed_owner_unknown`): a row has to be somebody's, and it replaces
-    /// what they had.
+    /// what they had. The first one kept with such a turn puts what it does not hold
+    /// of that into the panel's kept states.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -78,19 +81,27 @@ impl Store {
                 let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
                 let live_epoch = live.row.epoch;
                 let owner = self.verify_typed_turn(&input.surface_id, live_epoch, input.turn)?;
-                let owner = self.may_keep_typed(&input.surface_id, live_epoch, owner)?;
+                let (owner, early) = self.may_keep_typed(&input.surface_id, live_epoch, owner)?;
                 let secrets = validate::secret_draft_paths(components_of(live));
                 let mut typed = input.typed;
                 validate::strip_secret_typed(&mut typed, &secrets);
                 let revision = live.row.revision;
+                // The turn came with an empty form, so its window may never have shown what
+                // was there. That is kept with the panel's state, in the same commit.
+                let mut changes: Vec<Change> = Vec::new();
+                if early && !self.holds_all_of(&input.surface_id, &owner, &typed) {
+                    let former = last_state(live, KeptWhy::ReplacedByPerson, now)?;
+                    changes.extend(former.map(Change::KeepState));
+                }
                 if typed.is_empty() {
-                    self.backend.commit_guarded(
-                        &[Change::DeleteTyped {
-                            surface_id: input.surface_id.clone(),
-                            owner,
-                        }],
-                        &|| self.guard_typed_turn(&input.surface_id, live_epoch, input.turn),
-                    )?;
+                    changes.push(Change::DeleteTyped {
+                        surface_id: input.surface_id.clone(),
+                        owner,
+                    });
+                    self.backend.commit_guarded(&changes, &|| {
+                        self.guard_typed_turn(&input.surface_id, live_epoch, input.turn)
+                    })?;
+                    self.typed_was_kept(&input.surface_id, live_epoch)?;
                     (input.turn, revision, true)
                 } else {
                     let ordered = keys_in_order(typed);
@@ -107,16 +118,17 @@ impl Store {
                     let json = serde_json::to_string(&ordered)
                         .map_err(|e| A2uiError::internal(e.to_string()))?;
                     let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
-                    self.backend.commit_guarded(
-                        &[Change::PutTyped {
-                            surface_id: input.surface_id.clone(),
-                            owner,
-                            typed: json,
-                            bytes,
-                            updated_at_ms: now,
-                        }],
-                        &|| self.guard_typed_turn(&input.surface_id, live_epoch, input.turn),
-                    )?;
+                    changes.push(Change::PutTyped {
+                        surface_id: input.surface_id.clone(),
+                        owner,
+                        typed: json,
+                        bytes,
+                        updated_at_ms: now,
+                    });
+                    self.backend.commit_guarded(&changes, &|| {
+                        self.guard_typed_turn(&input.surface_id, live_epoch, input.turn)
+                    })?;
+                    self.typed_was_kept(&input.surface_id, live_epoch)?;
                     (input.turn, revision, removed_or_replaced)
                 }
             };
@@ -134,6 +146,25 @@ impl Store {
                 revision,
             ))
         })
+    }
+
+    /// Whether `typed` holds all that `owner` has typed on the surface. What cannot
+    /// be read is not held.
+    fn holds_all_of(
+        &self,
+        surface_id: &str,
+        owner: &TypedOwner,
+        typed: &Map<String, Value>,
+    ) -> bool {
+        match self.backend.typed_get(surface_id, owner) {
+            Ok(None) => true,
+            Ok(Some(raw)) => parse_kept_typed(&raw).is_some_and(|former| {
+                former
+                    .iter()
+                    .all(|(path, value)| typed.get(path) == Some(value))
+            }),
+            Err(_) => false,
+        }
     }
 
     /// `a2ui.typed_get`: read the current authoritative owner's unsent typed

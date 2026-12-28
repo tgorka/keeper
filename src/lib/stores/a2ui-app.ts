@@ -278,7 +278,15 @@ export function watchA2uiOpenings(
 export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
   const target: PanelTargetVm = { kind: A2UI_PANEL_KIND, surfaceId };
   if (mirror?.hasPendingTyped(surfaceId)) {
-    const flushed = await mirror.flushTyped(surfaceId);
+    let flushed = await mirror.flushTyped(surfaceId);
+    if (!flushed && mirror.typedOwnerUnknown()) {
+      // They may be known by now, and this window not have heard of it. Rust keeps nothing with a turn from
+      // before until that person's text was asked for, and puts by what the save would go over.
+      await appTransport()
+        .call("a2ui.typed_get", { surface_id: surfaceId })
+        .catch(() => undefined);
+      flushed = await mirror.flushTyped(surfaceId);
+    }
     // Where it is not known who is signed in nothing can be kept, maybe for as long as keeper runs. The
     // person says that the panel may go, and it goes with what they typed, as it did before it was kept.
     if (!flushed && !mirror.typedOwnerUnknown()) {

@@ -4091,6 +4091,7 @@ export function createA2uiMirror(
             }
             // H4: mark `mayBePersisted` BEFORE dispatching any non-empty write so a lost reply
             // after a backend commit can never skip a subsequent `{}` clear.
+            const mayHaveBeenPersisted = state.mayBePersisted;
             if (isNonEmpty) {
               state.mayBePersisted = true;
               for (const [ptr, val] of Object.entries(typed)) {
@@ -4241,6 +4242,10 @@ export function createA2uiMirror(
               }
               state.lastFailedWriteVersion = writeVersion;
               ownerUnknown = isOwnerUnknownError(error);
+              if (ownerUnknown) {
+                // Refused before anything was written: there is no more on the disk than there was.
+                state.mayBePersisted = mayHaveBeenPersisted;
+              }
               if (isLockedError(error) || isOwnerUnknownError(error)) {
                 // Preserve in-memory `/draft` text intact while locked; keep dirty and report unconfirmed.
                 return false;
