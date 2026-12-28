@@ -1989,6 +1989,8 @@ impl Files {
         self.guard_left()?;
         wb.drain();
         wb.stirred = false;
+        // Nothing of these is sent before the look, which comes after the flush.
+        let looked_at_first = self.local.unwalked()?;
         let flushed = match wb.only_looks {
             true => Ok(()),
             false => self.flush_for_sync(self.transfer.is_some()).map(|_| ()),
@@ -2120,6 +2122,11 @@ impl Files {
         }
         if wb.only_looks {
             return Ok(WriteBackReport::default());
+        }
+        let is_over = |drive: &String| !looked_at.contains(drive);
+        if looked_at_first.iter().any(is_over) && !self.queue.load()?.is_empty() {
+            // What the flush left for the look goes now that it is over.
+            wb.stirred = true;
         }
         #[cfg(test)]
         if let Some(hook) = &self.seam.before_send {

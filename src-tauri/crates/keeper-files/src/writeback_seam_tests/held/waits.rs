@@ -674,3 +674,28 @@ fn a_chosen_copy_that_is_refused_is_made_once() {
     assert_eq!(here.on_the_drive(&id), Some(cid(BEFORE)));
     assert_eq!(here.read("a.md").as_deref(), Some(BEFORE));
 }
+
+/// What waited for the look goes with the pass after it, and that one is due at once: also where
+/// one pass had time for the whole look, which comes after its flush.
+#[test]
+fn a_save_that_waited_for_the_look_is_sent_at_once() {
+    let mut here = Here::pinned(false);
+    let id = here.opened_once();
+    here.offline(true);
+    here.save_from_the_map(&id, FROM_THE_MAP);
+    here.stop();
+    here.offline(false);
+    here.dev._replica.pull();
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert_eq!((here.queue_len(), here.times_sent(FROM_THE_MAP)), (1, 0));
+    assert!(!here.wb.is_looking(), "one pass was enough for the look");
+    assert!(here.wb.wait(Duration::ZERO), "the next pass is due");
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert_eq!((here.queue_len(), here.times_sent(FROM_THE_MAP)), (0, 1));
+    assert!(!here.wb.wait(Duration::ZERO), "nothing is left to do");
+    here.offline(true);
+    here.save_from_the_map(&id, IN_THE_FOLDER);
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert_eq!(here.queue_len(), 1);
+    assert!(!here.wb.wait(Duration::ZERO), "it waits for the network");
+}
