@@ -84,7 +84,7 @@ it("hears no click on a row that has just come up from below, and leaves one tha
   growRiver.remove("m-inbox");
   act(() => transport.emit([], true));
   await waitFor(() => expect(row("inbox")).toBeUndefined());
-  fireEvent.click(row("wiki"), { detail: 1 });
+  lateClick(row("wiki"), 0, 1);
   await settle(100);
   expect(crumbs()).toEqual(["All drives"]);
   await settle(SEEN_MS + 60);
@@ -92,7 +92,7 @@ it("hears no click on a row that has just come up from below, and leaves one tha
   growRiver.folder("m-last", "zz last of all", "n-root");
   act(() => transport.emit([], true));
   await settle(60);
-  fireEvent.click(row("wiki"), { detail: 1 });
+  lateClick(row("wiki"), 0, 1);
   await isAt("All drives", "wiki");
 });
 

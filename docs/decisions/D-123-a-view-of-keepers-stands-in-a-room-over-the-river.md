@@ -248,7 +248,7 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   rows are those of the folder's drives (`within`), as the count is, and what is about no drive stays on the place's own stone, which a line
   says. Refused: leading the flag to that stone instead, for the folder would go on saying nothing to whoever walks there. A notice about
   changes that wait leads to the first open one (`asked-changes.ts`), its focus on the words and on no button.
-  **What is on its way says so after 300 ms** (`coming.tsx`). **A click is for what the hand saw** (`came.ts`): what comes or changes its
+  **What is on its way says so after 300 ms** (`coming.tsx`). **A click is for what the hand saw** (`came.ts`, asked in `file-press.ts`, which hears each click on the map first): what comes or changes its
   place on the map marks itself, and hears no click that was made before it had been in sight for 200 ms, nor the second of a click that
   another thing heard. 200 ms, for nobody answers to what they see in less, so that nobody waits for it. Keys are never held back.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,

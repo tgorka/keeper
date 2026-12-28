@@ -3,9 +3,9 @@
  * went, a bank whose stones stepped on under the wheel: another thing lies under a pointer that never moved, and a click that was on its
  * way falls on it. By the first click of two a person went into a folder, and by the second into the one that stood there then.
  *
- * So what comes or changes its place marks itself ({@link came}), and one listener lets no click through to it that the hand made before
- * anybody can have seen it. Of a second click only the thing that heard the first hears more. Keys and screen readers press what has the
- * focus, and are never held back.
+ * So what comes or changes its place marks itself ({@link came}), and the map, which hears each click first (`file-press.ts`), lets none
+ * through to it that the hand made before anybody can have seen it ({@link isUnseen}). Keys and screen readers press what has the focus,
+ * and are never held back.
  */
 import { type RefObject, useLayoutEffect } from "react";
 
@@ -29,39 +29,12 @@ export function useCame(el: RefObject<Element | null>, ...where: readonly unknow
   useLayoutEffect(() => came(el.current), where);
 }
 
-/** What one click is for: a row with all of its line, a button, else the stone. */
-const PRESSED = ".journey-vlist-row, button, a, [data-place]";
-/** What heard the first click of a series; `null` where that was held back, and the next one begins anew. */
-let first: Element | null = null;
-let heard = true;
-
-function isEarly(target: Element, timeStamp: number): boolean {
-  const now = performance.now();
-  // A time of another clock's says nothing, and it is now.
-  const made = timeStamp > 0 && timeStamp <= now ? timeStamp : now;
+/** Whether a click on `target` was made, by the page's clock, before what it falls on was seen. A time of another clock's says nothing. */
+export function isUnseen(target: Element, madeAt: number): boolean {
+  if (madeAt > performance.now()) return false;
   for (let at: Element | null = target; at !== null; at = at.parentElement) {
     const came = cameAt.get(at);
-    if (came !== undefined && made < came + SEEN_MS) return true;
+    if (came !== undefined && madeAt < came + SEEN_MS) return true;
   }
   return false;
-}
-
-const hear = (event: globalThis.MouseEvent) => {
-  const { type, detail, target, timeStamp } = event;
-  if (detail === 0 || !(target instanceof Element)) return;
-  const on = target.closest(PRESSED);
-  if (type === "click") {
-    if (detail === 1) first = null;
-    heard =
-      target.closest(".journey-map [data-place]") === null ||
-      (first === null ? !isEarly(target, timeStamp) : on === first);
-    if (heard) first ??= on;
-  }
-  if (heard) return;
-  event.preventDefault();
-  event.stopPropagation();
-};
-if (typeof window !== "undefined") {
-  window.addEventListener("click", hear, true);
-  window.addEventListener("dblclick", hear, true);
 }
