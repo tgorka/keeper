@@ -2756,9 +2756,11 @@ export default function RiverView({
       else onMissing();
       return null;
     }
+    const may = () => typeof open !== "function" || open();
+    // Asked before anything of theirs is left, and again where time has passed: a file may think long.
+    if (!may()) return null;
     const { node, path } = state.hit;
     // An address outside keeper is opened by a press alone, and here nobody pressed it.
-    const may = () => typeof open !== "function" || open();
     const opens = Boolean(open) && node.kind !== "Collection" && node.source === undefined;
     // Open before them already: there is nothing to leave for it.
     const leaf = openShown.current;

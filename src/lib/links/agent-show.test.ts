@@ -13,6 +13,7 @@ import {
 import { asking } from "@/lib/open-entry";
 import {
   requestedNodeStore,
+  requestRiverNode,
   resetRequestedPlaceForTest,
   useRequestedNode,
 } from "@/lib/places/requested-place";
@@ -353,6 +354,69 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       await next();
       expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 3 } });
       expect(goNode).toHaveBeenCalledOnce();
+      unmount();
+    });
+
+    it("drops nothing the person asked for since, however its own show ended", async () => {
+      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
+      const walk = { ticket: () => turn, press: () => ++turn };
+      let turn = 1;
+      const { unmount } = renderHook(() =>
+        useRequestedNode(goNode, false, undefined, { current: walk }),
+      );
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(1));
+      await answer();
+      expect(goNode).toHaveBeenCalledOnce();
+
+      // A link of theirs takes its place on the map. The next show leaves that alone.
+      const onArrive = vi.fn();
+      act(() => requestRiverNode("keeper://d/alpha/node/theirs", { onArrive }));
+      const { seq } = requestedNodeStore.getState();
+      slowFolder();
+      agentShowStore.getState().receive(knownPath(2));
+      expect(requestedNodeStore.getState().seq).toBe(seq);
+      expect(turn).toBe(1);
+      unmount();
+    });
+
+    it("leads back to where they were when it was let go on after it had stopped", async () => {
+      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
+      const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(1));
+      await answer();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      const field = document.body.appendChild(document.createElement("textarea"));
+      field.focus();
+      expect((goNode.mock.calls[0][2] as () => boolean)()).toBe(false);
+      expect(agentShowStore.getState()).toMatchObject({
+        waiting: { seq: 1 },
+        returnTo: { view: "notes" },
+      });
+
+      // Done with it, they are where they are; let go on, it leads back to Notes.
+      field.blur();
+      const again = slowFolder();
+      agentShowStore.getState().apply(knownPath(1));
+      await again();
+      expect(agentShowStore.getState().returnTo).toMatchObject({ view: "notes" });
+      agentShowStore.getState().dismissWaiting();
+      expect(agentShowStore.getState()).toMatchObject({ waiting: null, returnTo: null });
+      expect((goNode.mock.lastCall?.[2] as () => boolean)()).toBe(false);
+      unmount();
+    });
+
+    it("goes on when the show before it is put away", async () => {
+      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
+      const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+      agentShowStore.getState().receive(nodeEvent({ seq: 1 }));
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(2));
+      await answer();
+      agentShowStore.getState().dismissActive();
+      expect(agentShowStore.getState().active).toBeNull();
+      expect((goNode.mock.calls[0][2] as () => boolean)()).toBe(true);
       unmount();
     });
 

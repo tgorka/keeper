@@ -14,7 +14,11 @@ import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { type EntryPlace, openOnItsStone, stillHere, withNode } from "@/lib/open-entry";
-import { canLandOnRiverNow, forgetRiverRequests } from "@/lib/places/requested-place";
+import {
+  canLandOnRiverNow,
+  forgetNodeRequestOf,
+  nodeRequestStands,
+} from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { inClient } from "@/lib/stores/companion-inside";
 import { type FilesTarget, filesTargetStore } from "@/lib/stores/files-target";
@@ -156,13 +160,13 @@ function switchViewKeepingDrafts(view: PrimaryView, onCommit?: () => void): void
 /** Monotonic token invalidating in-flight `findInDrives` lookups superseded by a newer apply/Back/dismiss. */
 let pendingApplyToken = 0;
 
-/** A file an agent showed is on its way over the map. */
-let coming = false;
+/** The show whose file was asked of the map last: by its `may` the map's request is known as an agent's. */
+let coming: { seq: number; may: () => boolean } | null = null;
 
 /** The file of an earlier show is not wanted any more; what the person asked for goes on. */
 function giveUpComing(): void {
-  if (coming) forgetRiverRequests();
-  coming = false;
+  if (coming !== null) forgetNodeRequestOf(coming.may);
+  coming = null;
 }
 
 /** What waits already, where it came after `event`: the one that is late does not take its place. */
@@ -173,7 +177,7 @@ function openPathTarget(
   event: Extract<WindowShowEvent, { kind: "path" }>,
   commitActive: () => void,
   token: number,
-  wait: () => void,
+  wait: (moved: boolean) => void,
 ): void {
   const { domain, drive, folder, entryId } = event;
   const known =
@@ -186,20 +190,20 @@ function openPathTarget(
   const may = () => {
     if (token !== pendingApplyToken) return false;
     if (!isUserTyping() || typing) return true;
-    wait();
+    // Asked of the map already, it may have led them out of a room and to the folder.
+    wait(coming?.may === may);
     return false;
   };
   /** It was asked for itself: a file opens, as one a link leads to does. */
   const show = ({ node, ...target }: EntryPlace) => {
     if (token !== pendingApplyToken) return;
     if (!still()) {
-      wait();
+      wait(false);
       return;
     }
     if (!may()) return;
     const files = canShowView("files");
     const inFiles = () => {
-      coming = false;
       if (token !== pendingApplyToken || !files) return;
       switchViewKeepingDrafts("files", () => {
         if (token !== pendingApplyToken) return;
@@ -207,12 +211,10 @@ function openPathTarget(
         filesTargetStore.getState().show({ ...target, open: true });
       });
     };
-    const shown = () => {
-      coming = false;
-      commitActive();
-    };
-    coming = openOnItsStone({ ...target, node }, files ? inFiles : undefined, shown, may);
-    if (!coming) inFiles();
+    coming = { seq: event.seq, may };
+    if (openOnItsStone({ ...target, node }, files ? inFiles : undefined, commitActive, may)) return;
+    coming = null;
+    inFiles();
   };
   if (known !== null && !canLandOnRiverNow()) {
     show({ ...known, node: null });
@@ -267,8 +269,12 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
       }));
     };
     if (event.kind === "path") {
-      openPathTarget(event, commitActive, token, () =>
-        set(({ waiting }) => ({ waiting: newer(waiting, event) ?? event })),
+      openPathTarget(event, commitActive, token, (moved) =>
+        set(({ waiting }) => ({
+          waiting: newer(waiting, event) ?? event,
+          // Where they were before it is where Back leads once they let it be shown.
+          ...(moved ? { returnTo } : {}),
+        })),
       );
     } else if (canShowView(RIVER_VIEW)) {
       switchViewKeepingDrafts(RIVER_VIEW, commitActive);
@@ -310,10 +316,21 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
   },
 
   dismissWaiting() {
-    set({ waiting: null });
+    const { waiting, active } = get();
+    // One they let be shown, and is on its way, keeps its sign until it is there.
+    if (coming !== null && waiting?.seq === coming.seq) {
+      pendingApplyToken += 1;
+      giveUpComing();
+    }
+    set(active === null ? { waiting: null, returnTo: null } : { waiting: null });
   },
 
   dismissActive() {
+    // The next show is on its way already: it is not the one they are done with.
+    if (coming !== null && nodeRequestStands(coming.may)) {
+      set({ active: null });
+      return;
+    }
     pendingApplyToken += 1;
     set({ active: null, returnTo: null });
   },
@@ -336,7 +353,7 @@ providePendingRiverRestore(() => agentShowStore.getState().takePendingRiverResto
 /** Reset store state between tests. */
 export function resetAgentShowForTest(): void {
   pendingApplyToken += 1;
-  coming = false;
+  coming = null;
   agentShowStore.setState({
     waiting: null,
     active: null,

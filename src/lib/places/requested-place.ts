@@ -92,6 +92,13 @@ export const mapTurn = (): number => turns?.current.ticket() ?? 0;
 
 let inFlightPlaceSeq: number | null = null;
 let inFlightNodeSeq: number | null = null;
+let inFlightNodeOpen: RequestRiverNodeOptions["open"];
+
+/** No request for a node is with the map. */
+function landedNode(): void {
+  inFlightNodeSeq = null;
+  inFlightNodeOpen = undefined;
+}
 
 /** Request that the river map stand on `placeId` as soon as that place is published. */
 export function requestRiverPlace(placeId: string, options?: RequestRiverPlaceOptions): void {
@@ -111,7 +118,7 @@ export function requestRiverPlace(placeId: string, options?: RequestRiverPlaceOp
 /** Request that the river map travel to a node link (`keeper://d/<domain>/node/<id>`). */
 export function requestRiverNode(link: string, options?: RequestRiverNodeOptions): void {
   forgetRequest();
-  inFlightNodeSeq = null;
+  landedNode();
   requestedNodeStore.setState((state) => {
     const seq = state.seq + 1;
     pendingNodeMeta = options === undefined ? null : { ...options, seq };
@@ -131,9 +138,13 @@ function forgetRequest(): void {
   );
 }
 
-/** What was asked of the river is not wanted any more, also where the map is on its way with it. */
-export function forgetRiverRequests(): void {
-  forgetRequest();
+/** Whether the request made with this `open` waits still, or the map is on its way with it. */
+export const nodeRequestStands = (open: () => boolean): boolean =>
+  pendingNodeMeta?.open === open || inFlightNodeOpen === open;
+
+/** That request is not wanted any more. What anybody else asked for since goes on. */
+export function forgetNodeRequestOf(open: () => boolean): void {
+  if (!nodeRequestStands(open)) return;
   forgetNodeRequest();
   turns?.current.press();
 }
@@ -141,7 +152,7 @@ export function forgetRiverRequests(): void {
 function forgetNodeRequest(): void {
   pendingNodeMeta = null;
   const activeInFlight = inFlightNodeSeq !== null;
-  inFlightNodeSeq = null;
+  landedNode();
   requestedNodeStore.setState(({ link, seq }) =>
     link === null && !activeInFlight ? { link, seq } : { link: null, seq: seq + 1 },
   );
@@ -409,6 +420,7 @@ export function useRequestedNode(
       const meta = pendingNodeMeta?.seq === seq ? pendingNodeMeta : null;
       pendingNodeMeta = null;
       inFlightNodeSeq = seq;
+      inFlightNodeOpen = meta?.open;
       requestedNodeStore.setState({ link: null, seq });
       const missing = meta?.onMissing;
       // Whoever asked for something else meanwhile is not sent to where this one would have led.
@@ -424,7 +436,7 @@ export function useRequestedNode(
           : goNodeRef.current(link, onMissing);
       void going.then(
         (located) => {
-          if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
+          if (inFlightNodeSeq === seq) landedNode();
           if (located !== null) {
             if (
               requestedNodeStore.getState().seq === seq &&
@@ -437,7 +449,7 @@ export function useRequestedNode(
           }
         },
         (error) => {
-          if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
+          if (inFlightNodeSeq === seq) landedNode();
           logFailure("places.requestedNode")(error);
         },
       );
@@ -463,7 +475,7 @@ export function resetRequestedPlaceForTest(): void {
   pendingPlaceMeta = null;
   pendingNodeMeta = null;
   inFlightPlaceSeq = null;
-  inFlightNodeSeq = null;
+  landedNode();
   requestedPlaceStore.setState({ placeId: null, seq: 0 }, true);
   requestedNodeStore.setState({ link: null, seq: 0 });
   turns = null;
