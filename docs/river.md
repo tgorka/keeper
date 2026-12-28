@@ -120,9 +120,19 @@ and cancelling an unsaved edit in a room or open file leaves nothing waiting beh
 **A file opens where it is pressed.** A conflict, something a connection found, an item of the inbox or a page of the calendar opens
 over the stone its row is on, and Back closes it to that row. A link in a note or a chat, and a file an agent shows you, open over the
 folder they lie in: the map goes there, and Back leads out by the folder to where you were. A folder is simply gone to. If you go on or
-begin to write while keeper is still looking, you are left alone; what an agent wanted to show waits with its sign. A file the map does
-not know yet opens in Files, and what you press inside Files stays there; pressing a file in Files that is open on the stone leads back
-to it, so that it is never open twice.
+begin to write while keeper is still looking, you are left alone; what an agent wanted to show waits with its sign. What you press inside
+Files stays there; pressing a file in Files that is open on the stone leads back to it, so that it is never open twice.
+
+**A file the map does not know yet opens the same way**, over its folder's stone, or where the map has no such folder over the stone you
+stand on. You read it, write in it and save it as any other. Renaming, deleting, a variant, a window of its own and asking about it need
+its place on the map: they come by themselves as soon as the map has the file, and your text, your cursor and where you were in it stay.
+
+**New notes and today's journal open here too.** `New Note`, `Today's Journal` and a recent note, from the menu, the palette, a shortcut or
+the tray, open over the stone you stand on with the cursor in the text, also without a connection. A note that the map has already opens over
+its folder. It is the editor of Notes, and it saves by itself: closing asks nothing and leads back to where you stood, and a new note in which you
+wrote nothing is gone again. If you stay in something you have not saved, no note is made; only one asked for from the tray is there already. A
+note is never open twice: in Notes its panel says that it is open on the River, and `Show it` leads there. `Open Note`, `Search Notes` and
+`Switch Vault` open Notes.
 
 **What waits to be sent has a stone, `Drafts`.** It is there while a program on this computer left a draft or you wrote
 something and did not send it. Its flag and its list say how many, for which room and whose, and never a word of a draft.
@@ -371,11 +381,12 @@ view says of it, with its folder and `Sync now` for that drive alone. `All drive
 
 **`Find` on the Recordings stone is the whole archive**, with the search, the filters and all that the Recordings view does with a recording:
 transcribe it, again too, or remove it, each asked about as there. A press on a recording's name opens it over the map. What you filtered
-stays while keeper is open, there and in the view, and is gone once the window locks.
+stays while keeper is open, there and in the view, and is written nowhere. It is there on Linux too, wherever keeper's index on this
+device holds something; a recording that only a drive's server has is in the list of the stone alone.
 
 **`New Recording`** from the menu, the palette or the tray starts what you last chose to record and shows it on the Recordings stone; if you
-stay in something you have not saved, nothing starts. A screen, an app or a camera is chosen in the Recording view, which
-`Screen, app or camera` on that stone and `Open Recording` open.
+stay in something you have not saved, nothing starts. If keeper refuses it, the stone says why until you try again or leave it. A screen,
+an app or a camera is chosen in the Recording view, which `Screen, app or camera` on that stone and `Open Recording` open.
 
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
 recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in
@@ -573,6 +584,11 @@ Sync (`src/components/sync/sync-stone-body.tsx`) and `Find` of Recordings are su
 - `drillOf` (`src/lib/places/drill.ts`) holds what is open and where the person comes back to, in memory, until the stone goes.
 - It reads what its feed reads and asks nothing beside it: `lookUpAll` and `syncAnswers` in `signals.ts` are what Sync's needs more.
 - The press loads it, so it is named in `ELSEWHERE` of the chunk check.
+- Its plain keys are its own; Alt, Ctrl and Meta go on to the map. Of a menu or a question it opens elsewhere on the page every key is its
+  own, and the mouse's Back and Forward too: nothing takes a question away while its answer is under way. Escape and Tab go on.
+
+`PlaceFace.refused` says why something asked for from elsewhere in keeper was not done: the feature holds it, puts it on every face the
+stone may have, and takes it back once it is not so any more. `recordings-here.ts` has the rule for a recording that did not begin.
 
 ### A view over the map
 
@@ -593,7 +609,8 @@ and look at it on the stone at 1200 x 780 of map. A view lays itself out by its 
   `useKeptDraft` keeps needs no guard.
 - `within(step)` for a step back inside the view: Escape and Back take it first. An Escape you used yourself needs `preventDefault()` alone.
 - `need(px)` when the view has to be wider than its entry says, and `hold()` while the size must not change, as under a pen.
-- `leadToOpen({ domain, node })` before you open a file: `true` says that it is open under the room and that the person is led there.
+- `leadToOpen({ domain, node, entryId, path })` before you open a file, with what you know of it: `true` says that it is open under the room
+  and that the person is led there. Before you open a note ask `leadToOpenNote` (`src/lib/open-note.ts`), which also brings it from under an answer.
 - `bar` and `place` are typed and do nothing yet.
 
 The bar says the view's name, so the `h1` in the pane's own `<header>` is not drawn there. What you add to the map that leads somewhere
@@ -637,6 +654,18 @@ one: its host asks before it reloads the file or takes it to another window, and
 something is kept nowhere else. A listener on the window has to leave alone what is the map's: with the focus nowhere a key or
 a paste is the file's only while the pointer is in it, and never while it stands hidden under an answer
 (`src/components/keeperbook/page/use-whose.ts`).
+
+**A file has one name while it is open** (`LeafKey`, `src/lib/leaf-key.ts`): its node, or where the map had no node for it when it was opened
+its entry in a drive or the note it is in a vault (`bareLeaf`). In such a leaf that name stands where a node's id would, and `LeafViewer` is given the entry beside it (`entry`). When
+the graph moves, `follow-entry.ts` looks for the node, and the frame writes it beside the name (`OpenFileState.learn`), never in its place
+and not under a pen. So ask `knownLeaf(leaf)` before you do something with an open file's node: `null` is a file without one. Compare two
+open files with `isSameLeaf`, and never by `node.id`.
+
+**A note stands in the frame with its own editor** (`src/lib/contributions/note-in-frame.tsx`, brought by `JourneyShell.notes`). To open one from
+anywhere, call `src/lib/open-note.ts`, and for a new one `newNote`: it is made only once the room and the open file have let the person go
+and what shows it is loaded. The open file is closed as the new one opens, never before: a yes to leaving it holds for that file as it was.
+A conversation beside a file is kept in `localStorage` by an id (`keptAs`), never by a link that says where the file lies.
+What takes a note away for good says so with `tellNoteGone` (`src/lib/notes/gone.ts`): the frame closes it, and Back and Forward forget it.
 
 Keeperbook is the example (`src/components/keeperbook/page/keeperbook-page.tsx`). Its other parts reach the map through the
 shell (`JourneyShell.keeperbook`, the loaders of `src/components/keeperbook/river/river-parts.ts`), each a chunk of its own; a

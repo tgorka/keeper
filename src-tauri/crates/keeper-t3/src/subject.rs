@@ -18,8 +18,8 @@ use crate::limits;
 ///
 /// Accepts ONLY a single-line quoted `About "<title>" (<uri>):` prefix at byte
 /// 0 (non-empty, non-whitespace-only title of 1..=120 Unicode scalars and
-/// <= 480 UTF-8 bytes) followed ONLY by exact `\n\n`, exact `\r\n\r\n`, or
-/// immediate EOF after `:`, where `<uri>` parses as [`Resource::Node`],
+/// <= 480 UTF-8 bytes), whatever text follows it, where `<uri>` parses as
+/// [`Resource::Node`],
 /// matches exact [`keeper_link_api::node_link`] re-encoding, fits within 1,024
 /// UTF-8 bytes, and carries no forbidden percent escapes, dot segments, path
 /// separators, replacement chars, or control/invisible characters.

@@ -10,8 +10,8 @@
  *   (tests aside) imports a
  *   module whose path, or a binding whose name, says "approv", nor names the approval commands
  *   `agent_session_approval_decide` and `agent_approval_always_allow` in a string. The same holds of a
- *   draft that waits to be sent, in Approvals and on the Drafts stone: its modules, `approve_draft` and
- *   `messages.settle` (all-in-river E03-REQ-04). A click's one
+ *   draft that waits to be sent, in Approvals and on the Drafts stone: its modules, and
+ *   the commands that write, send, settle and delete one (all-in-river E03-REQ-04). A click's one
  *   path is `a2ui.action_emit`.
  *
  * Read from the TypeScript syntax tree, as `feature-imports.test.ts` does, so formatting cannot
@@ -29,13 +29,18 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const RENDERER = /^src\/components\/a2ui\//;
 const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
-/** Approvals, and what sends or changes a draft that waits, also on the Drafts stone of the map (all-in-river E03-REQ-04). */
+/**
+ * Approvals, and what reads, sends or changes a draft that waits, also on the Drafts stone of the map (all-in-river
+ * E03-REQ-04): by the modules it lies in, and by the names its commands have in `client.ts`, whose module says nothing.
+ */
 const APPROVAL =
-  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|messenger\/drafts/i;
+  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$/i;
 const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "agent_session_approval_decide",
   "agent_approval_always_allow",
   "approve_draft",
+  "set_draft",
+  "delete_draft",
   "messages.settle",
 ]);
 
@@ -339,8 +344,14 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
       "imports @/lib/stores/drafts-stone",
     ],
     [CATALOG, 'import { openDraft } from "@/lib/open-draft";', "imports @/lib/open-draft"],
+    [MIRROR, 'import { saveDraft } from "@/lib/ipc/client";', "imports saveDraft"],
+    [CATALOG, 'import { listPendingDrafts } from "@/lib/ipc/client";', "imports listPendingDrafts"],
     [MIRROR, 'void invoke("approve_draft", {});', "names approve_draft"],
     [MIRROR, 'void call("messages.settle", {});', "names messages.settle"],
+    [MIRROR, 'void invoke("set_draft", {});', "names set_draft"],
+    [MIRROR, 'void invoke("delete_draft", {});', "names delete_draft"],
+    [CATALOG, 'import { DraftsPlace } from "@/lib/places/drafts";', "imports @/lib/places/drafts"],
+    [CATALOG, 'import { saveDraft } from "@/lib/draft-writes";', "imports @/lib/draft-writes"],
   ])("fails when %s gains %s", (file, line, what) => {
     const violations = approvalViolations(mutated(file, line));
     expect(violations).toHaveLength(1);

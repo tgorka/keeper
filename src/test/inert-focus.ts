@@ -24,3 +24,14 @@ export function focusAsInABrowser(): void {
     return () => page.disconnect();
   });
 }
+
+/** The same once, for a test that wants it by itself. Answers what takes it away again. */
+export function refuseInertFocus(): () => void {
+  const { focus } = HTMLElement.prototype;
+  HTMLElement.prototype.focus = function (options) {
+    if (this.closest("[inert]") === null) focus.call(this, options);
+  };
+  return () => {
+    HTMLElement.prototype.focus = focus;
+  };
+}

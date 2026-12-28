@@ -13,6 +13,12 @@ const mirrorDraft = vi.fn<(a: string, r: string, b: string) => Promise<void>>();
 
 vi.mock("@/lib/ipc/client", () => ({
   listPendingDrafts: () => listPendingDrafts(),
+  // What the chat holds, which Send and the editor look at first: what is listed, until it was deleted.
+  loadDraft: async (a: string, r: string) =>
+    clearDraft.mock.calls.some(([account, room]) => account === a && room === r)
+      ? null
+      : ((await listPendingDrafts()).find((one) => one.accountId === a && one.roomId === r)?.body ??
+        null),
   approveDraft: (a: string, r: string, b: string) => approveDraft(a, r, b),
   clearDraft: (a: string, r: string) => clearDraft(a, r),
   clearDraftMirror: (a: string, r: string) => clearDraftMirror(a, r),

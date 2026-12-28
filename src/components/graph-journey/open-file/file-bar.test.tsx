@@ -195,6 +195,89 @@ describe("the bar under a pen", () => {
 });
 
 describe("frame-supplied Ask control (story 3.4)", () => {
+  it("keeps Ask about this file under the finger while the text, its views and its people come", () => {
+    vi.useFakeTimers();
+    const store = createFrameStore({ requestRoom: vi.fn(), openFile: vi.fn(), ask: vi.fn() });
+    const ask = vi.fn();
+    const frameControls = [
+      control("ask-about-file", { label: "Ask about this file", spare: true, run: ask }),
+    ];
+    wide = 1_200;
+    render(
+      <FileBar
+        store={store}
+        room="stone"
+        rooms={["stone", "full"]}
+        width={500}
+        title="A file"
+        back="Back to list"
+        isDown={() => false}
+        onBack={() => {}}
+        onRoom={() => {}}
+        onViews={() => {}}
+        frameControls={frameControls}
+      />,
+    );
+    const asks = () => screen.queryByRole("button", { name: "Ask about this file" });
+    const pressed = asks() as HTMLElement;
+    fireEvent.pointerDown(pressed, { pointerId: 1 });
+    act(() =>
+      store.host.viewer.say({
+        title: { text: "A file with a name that is far too long for the bar it stands in" },
+        controls: [...PAGE, ...Array.from({ length: 12 }, (_, at) => control(`tool-${at}`))],
+        people: [ADA],
+      }),
+    );
+    // The same button, and nothing but More behind it: what came stands before it.
+    expect(asks()).toBe(pressed);
+    expect(pressed.nextElementSibling).toBe(screen.getByRole("button", { name: "More" }));
+    for (const before of [".journey-file-views", ".journey-file-people"]) {
+      const came = document.querySelector(before) as HTMLElement;
+      expect(came.compareDocumentPosition(pressed)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    // Another finger's end is not this one's.
+    fireEvent.pointerUp(window, { pointerId: 2 });
+    act(() => vi.runAllTimers());
+    expect(asks()).toBe(pressed);
+    fireEvent.pointerUp(pressed, { pointerId: 1 });
+    fireEvent.click(pressed);
+    expect(ask).toHaveBeenCalledTimes(1);
+    // The press is over: there is no room for it, and it waits under More.
+    act(() => vi.runAllTimers());
+    expect(asks()).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getAllByRole("menuitem", { name: /Ask about this file/ })).toHaveLength(1);
+    vi.useRealTimers();
+  });
+
+  it("lets go of a pressed control when the window is left with the finger down", () => {
+    const store = createFrameStore({ requestRoom: vi.fn(), openFile: vi.fn(), ask: vi.fn() });
+    const frameControls = [control("ask-about-file", { label: "Ask about this file" })];
+    wide = 1_200;
+    render(
+      <FileBar
+        store={store}
+        room="stone"
+        rooms={["stone", "full"]}
+        width={500}
+        title="A file"
+        back="Back to list"
+        isDown={() => false}
+        onBack={() => {}}
+        onRoom={() => {}}
+        onViews={() => {}}
+        frameControls={frameControls}
+      />,
+    );
+    const asks = () => screen.queryByRole("button", { name: "Ask about this file" });
+    fireEvent.pointerDown(asks() as HTMLElement, { pointerId: 1 });
+    const many = Array.from({ length: 16 }, (_, at) => control(`tool-${at}`));
+    act(() => store.host.viewer.say({ title: { text: "A file" }, controls: many }));
+    expect(asks()).not.toBeNull();
+    act(() => void window.dispatchEvent(new Event("blur")));
+    expect(asks()).toBeNull();
+  });
+
   it("fits Ask about this file through measurement and More overflow, forwarding keyboard origin without wiring FileBar isPress", () => {
     const onAsk = vi.fn();
     const store = createFrameStore({ requestRoom: vi.fn(), openFile: vi.fn(), ask: vi.fn() });

@@ -36,7 +36,9 @@ import {
 } from "@/lib/room/room";
 import { chooseRoomSize, fullOnceStore, type RoomView, roomSizeStore } from "@/lib/room/rooms";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { cn } from "@/lib/utils";
+import { notePathForFile } from "@/lib/vault-link";
 
 /** How long a map that is only just coming may take to say where its stone is, before the view has all of it. */
 export const STONE_COMES_MS = 700;
@@ -399,12 +401,22 @@ export default function RoomOverRiver(props: RoomProps) {
       },
       bar: () => {},
       place: (ids: unknown) => latest.current.onPlace?.(latest.current.view, ids),
-      leadToOpen: ({ domain, node, entryId }: EntryRef) => {
+      leadToOpen: ({ domain, node, entryId, path }: EntryRef) => {
         const open = leafDraftsStore.getState().openLeaf;
         if (open?.place.drive.domain !== domain) return false;
-        const matchesNode = node !== undefined && (open.place.id === node || open.node.id === node);
+        const its = [open.place.id, open.node.id, open.found?.place.id];
+        const matchesNode = node !== undefined && its.includes(node);
         const matchesEntry = entryId !== undefined && open.entryId === entryId;
-        if (!matchesNode && !matchesEntry) return false;
+        // A note is open before its drive has said which entry it is. One without a link is in no drive here.
+        const { note } = open;
+        const vault = notesVaultsStore.getState().vaults?.find(({ id }) => id === note?.vaultId);
+        const liesThere =
+          path !== undefined &&
+          open.node.link !== "" &&
+          note?.path !== undefined &&
+          vault !== undefined &&
+          notePathForFile([vault], vault.profileId, path)?.vaultPath === note.path;
+        if (!matchesNode && !matchesEntry && !liesThere) return false;
         latest.current.onLeave("elsewhere");
         return true;
       },

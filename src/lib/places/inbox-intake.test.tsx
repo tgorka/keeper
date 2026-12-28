@@ -493,9 +493,10 @@ describe("taking an upload into the inbox back", () => {
     );
   async function shown(at: NodeAt[]) {
     mocks.openDialog.mockResolvedValue(["/tmp/a.txt"]);
-    render(<InboxPlace at={at} />);
+    const { rerender } = render(<InboxPlace at={at} />);
     await waitFor(() => expect(face()?.acts[0]?.id).toBe("add-files"));
     await press("add-files");
+    return (next: NodeAt[]) => rerender(<InboxPlace at={next} />);
   }
 
   it.each([
@@ -554,16 +555,39 @@ describe("taking an upload into the inbox back", () => {
 
   it("can be asked to stop again when the stop did not arrive", async () => {
     mocks.uploadPlan.mockResolvedValue(PLAN);
-    mocks.uploadCancel.mockRejectedValue(new Error("no"));
-    mocks.uploadRun.mockReturnValue(later<typeof RUN>().promise);
-    await shown([ALPHA]);
+    mocks.uploadCancel.mockRejectedValueOnce(new Error("no"));
+    mocks.uploadCancel.mockResolvedValue(undefined);
+    let step: (progress: unknown) => void = () => {};
+    mocks.uploadRun.mockImplementation((...args: unknown[]) => {
+      step = args.find((arg) => typeof arg === "function") as typeof step;
+      return later<typeof RUN>().promise;
+    });
+    const stand = await shown([ALPHA]);
+    expect(face()?.heard).toBeNull();
     let said: unknown;
     await act(async () => {
       said = await face()?.acts[0].run();
     });
-    expect(said).toBe("The stop did not arrive, so it goes on. Press it again.");
-    expect(face()?.lead).toBe(PLAN.summary);
+    // On the question itself, so that it goes with what there is to stop.
+    expect(said).toBeNull();
+    expect(face()?.lead).toBe(
+      `The stop did not arrive, so it goes on. Press it again. ${PLAN.summary}`,
+    );
+    expect(face()?.heard).toBe("The stop did not arrive, so it goes on. Press it again.");
     expect(face()?.acts[0].off).toBeNull();
+    // It stays said while the upload goes on, until it is pressed again.
+    act(() => step({ sentence: "Sending a.txt.", done: 5, total: 10 }));
+    expect(face()?.lead).toMatch(/^The stop did not arrive.*Sending a\.txt\./);
+    // Also when the inbox was away for a moment, and its question with it.
+    await act(async () => stand([]));
+    expect(face()?.lead ?? "").not.toMatch(/Sending/);
+    await act(async () => stand([ALPHA]));
+    await waitFor(() => expect(face()?.acts.some((one) => one.id === "add-files")).toBe(true));
+    act(() => step({ sentence: "Sending a.txt.", done: 6, total: 10 }));
+    expect(face()?.lead).toMatch(/^The stop did not arrive.*Sending a\.txt\./);
+    await press("stop-upload");
+    expect(face()?.lead).toMatch(/^Stopping after this file\. Sending a\.txt\./);
+    expect(mocks.uploadCancel).toHaveBeenCalledTimes(2);
   });
 
   /** The graph's own change waits until the test lets it go. */
@@ -619,5 +643,34 @@ describe("taking an upload into the inbox back", () => {
       return;
     }
     expect(said).toBe("“The spec” had already been sent when you cancelled. Added.");
+  });
+
+  it("names the address whose sending failed after the cancel", async () => {
+    render(<InboxPlace at={[ALPHA]} />);
+    await waitFor(() => expect(face()?.acts.some((a) => a.id === "add-address")).toBe(true));
+    await press("add-address");
+    act(() => face()?.fields?.[0].change("https://example.org/spec"));
+    act(() => face()?.fields?.[1].change("The spec"));
+    const answer = mocks.call.getMockImplementation() as (...args: unknown[]) => Promise<unknown>;
+    let fail: () => void = () => {};
+    mocks.call.mockImplementation((op: string, input: Record<string, unknown>) =>
+      op === "graph.edit"
+        ? new Promise((_, no) => {
+            fail = () => no({ code: "x", message: "The connection broke." });
+          })
+        : answer(op, input),
+    );
+    let said: unknown;
+    await act(async () => {
+      const add = face()?.acts.find((a) => a.id === "add-address-submit");
+      void Promise.resolve(add?.run()).then((sentence) => {
+        said = sentence;
+      });
+    });
+    act(() => face()?.cancel?.());
+    await act(async () => fail());
+    await waitFor(() =>
+      expect(said).toMatch(/^“The spec” had already been sent when you cancelled\. /),
+    );
   });
 });

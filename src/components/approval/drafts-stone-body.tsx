@@ -10,31 +10,35 @@ import { type RefObject, useEffect, useId, useLayoutEffect, useRef, useState } f
 import { toast } from "sonner";
 import { DraftedCard, Warns } from "@/components/approval/drafted-section";
 import {
+  discardWords,
+  keepBeside,
   keepWords,
-  onApprove,
-  onDiscard,
-  onSaveEdit,
-  ownDraftsStore,
+  listedOf,
   requery,
+  roomNameOf,
   rowKey,
+  sendWords,
   useOwnDrafts,
+  wordsKey,
+  wordsName,
 } from "@/components/approval/own-drafts";
 import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
 import { Button } from "@/components/ui/button";
 import { FOCUS_RING } from "@/components/ui/focus-ring";
 import { Textarea } from "@/components/ui/textarea";
 import { useUnkeptFile } from "@/lib/close-edits";
-import { writesWhenAsked } from "@/lib/draft-writes";
+import { forgetReplaced, writesWhenAsked } from "@/lib/draft-writes";
 import { formatDraftAge } from "@/lib/format-time";
 import { goToView } from "@/lib/go-to-view";
 import type { ApprovalDraftVm } from "@/lib/ipc/client";
-import { keepDraft, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { HeldWords } from "@/lib/kept-texts";
 import { openRoom } from "@/lib/open-room";
 import { accountsStore, useAccountsStore } from "@/lib/stores/accounts";
 import {
   draftsStoneStore,
   isOwnRow,
+  NO_NAME_YET,
   ownRow,
   programRow,
   useDraftsStone,
@@ -53,6 +57,9 @@ export const CHANGED_ELSEWHERE =
   "This draft changed somewhere else meanwhile. Look again before you send it.";
 export const GONE_ELSEWHERE =
   "This draft was sent or thrown away somewhere else meanwhile. What you wrote is still here.";
+
+export const ROOM_NOT_KNOWN =
+  "keeper does not know yet what this room is called, so it cannot be sent from here.";
 
 export function DraftsStoneBody({ bodyKey }: PlaceBodyProps) {
   // Under a view of keeper's nobody sees this stone, and Approvals there has the draft to itself.
@@ -146,18 +153,24 @@ function OwnDraft({ row }: { row: string }) {
   );
 }
 
-/** Whether two answers say the same of a draft to somebody who reads it. */
-const sameDraft = (one: ApprovalDraftVm, other: ApprovalDraftVm): boolean =>
-  one.body === other.body &&
-  one.displayName === other.displayName &&
-  one.network === other.network &&
-  one.accountUserId === other.accountUserId;
+/**
+ * Whether two answers say the same of a draft to somebody who reads it. A name that is not known yet says
+ * nothing else than the one that comes.
+ */
+function sameDraft(one: ApprovalDraftVm, other: ApprovalDraftVm): boolean {
+  const [name, now] = [roomNameOf(one), roomNameOf(other)];
+  return (
+    one.body === other.body &&
+    one.accountUserId === other.accountUserId &&
+    (name === null || now === null || (name === now && one.network === other.network))
+  );
+}
 
 /** What stands in the field and is not the draft's text yet. */
 interface Unfinished {
   draft: ApprovalDraftVm;
   text: string;
-  /** The text these words were begun over. */
+  /** The text these words were begun over, as the person read it. */
   base: string;
   /** The draft is another one by now, and the person has not looked: neither may take the other's place. */
   clashes: boolean;
@@ -167,33 +180,18 @@ interface Unfinished {
 
 const isSignedIn = ({ accountId }: ApprovalDraftVm) =>
   accountsStore.getState().accounts.some((one) => one.accountId === accountId);
-const isListed = ({ accountId, roomId }: ApprovalDraftVm) =>
-  ownDraftsStore
-    .getState()
-    .rows.some((one) => one.accountId === accountId && one.roomId === roomId);
-
-const wordsKey = ({ accountId, roomId }: ApprovalDraftVm) =>
-  JSON.stringify(["message", accountId, roomId]);
-const wordsName = ({ displayName }: ApprovalDraftVm) => `Message for ${displayName}`;
 
 /**
- * Leaving the field puts its words into the draft, as in Approvals. Where they cannot go there they are
- * kept beside it as other unsaved text is, and stand in the field again when the draft is opened.
- * Whether the draft has them.
+ * The card goes: its words go into the draft, as leaving the field does in Approvals, and that begins
+ * here and now. Where another text stands by then, or the disk refuses, they are kept beside it as other
+ * unsaved text is, and stand in the field again when the draft is opened.
  */
-async function intoDraft({ draft, text, base, clashes, held, version }: Unfinished) {
+async function leave({ draft, text, base, clashes, held, version }: Unfinished): Promise<void> {
   // An account that signed out took its drafts along, and these words with them.
-  if (!isSignedIn(draft) && !isListed(draft)) {
+  if (!isSignedIn(draft) && listedOf(draft) === undefined) settleDraft(held, version);
+  else if (!clashes && (await keepWords(draft, text, [base])) === "written") {
     settleDraft(held, version);
-    return true;
-  }
-  if (!clashes && (await keepWords(draft, text))) {
-    settleDraft(held, version);
-    return true;
-  }
-  const [key, name] = [wordsKey(draft), wordsName(draft)];
-  keepDraft({ key, kind: "message", text, base, name }, held, version);
-  return false;
+  } else keepBeside(draft, text, base, held, version);
 }
 
 interface OwnDraftCardProps {
@@ -205,7 +203,7 @@ interface OwnDraftCardProps {
 }
 
 /** The person's own draft: its whole text, and what Approvals does with one by keys alone. */
-function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
+function OwnDraftCard({ row, draft, waits, busy: isSending }: OwnDraftCardProps) {
   const headingId = useId();
   // The draft as the person read it: another text, room or account in its place wants a fresh look.
   const [read, setRead] = useState(draft);
@@ -217,7 +215,11 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
   const version = useRef(0);
   // From the press on, and not only once it is drawn: what is on its way is no unfinished word.
   const onItsWay = useRef(false);
+  const [isLeaving, setIsLeaving] = useState(false);
+  /** It is being sent or thrown away: nothing is written or pressed here until that has its answer. */
+  const busy = isSending || isLeaving;
 
+  const name = roomNameOf(draft);
   const text = edit ?? draft.body;
   const changed = text !== draft.body;
   const hasWords = changed && text.trim() !== "";
@@ -236,17 +238,27 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
     const [held, at] = [holdWords(), version.current];
     return { draft, text, base: read.body, clashes, held, version: at };
   };
-  const latest = useRef({ unfinished, edit });
-  latest.current = { unfinished, edit };
+  /** The draft has `words` now. What was written on since stays in the field. */
+  const written = ({ draft, text, held, version: at }: Unfinished) => {
+    settleDraft(held, at);
+    setRead({ ...draft, body: text });
+    if (version.current === at) write(null);
+  };
+  const latest = useRef({ unfinished, edit, written });
+  latest.current = { unfinished, edit, written };
   const isHere = useRef(true);
 
   const write = (words: string | null) => {
     version.current += 1;
     setEdit(words);
+    // At once, and not as the card is drawn next: it may go before that, and would hand over as
+    // unfinished what was sent or is not wanted.
+    if (words === null) latest.current = { ...latest.current, unfinished: () => null, edit: null };
   };
   /** The words are in the draft, went with it, or are not wanted. */
   const settle = () => {
     if (held.current !== null) settleDraft(held.current, version.current);
+    forgetReplaced(draft.accountId, draft.roomId);
     write(null);
     setField(null);
   };
@@ -262,13 +274,13 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
   });
   useEffect(
     () =>
-      writesWhenAsked(() => {
+      writesWhenAsked(async () => {
         const words = latest.current.unfinished();
         // Two texts that clash are kept apart, and Rust has these words already.
         if (words === null || words.clashes) return true;
-        const written = intoDraft(words);
-        setRead({ ...words.draft, body: words.text });
-        return written;
+        const found = await keepWords(words.draft, words.text, [words.base]);
+        if (found === "written") latest.current.written(words);
+        return found !== "failed";
       }),
     [],
   );
@@ -278,7 +290,8 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
   useLayoutEffect(() => {
     isHere.current = true;
     const kept = takeDraft(wordsKey(draft), opening.current);
-    if (kept !== null) {
+    if (kept !== null && kept.text === draft.body) settleDraft(kept.words, kept.version);
+    else if (kept !== null) {
       [held.current, version.current] = [kept.words, kept.version];
       setEdit(kept.text);
       setField("kept");
@@ -286,65 +299,88 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
     }
     // The list may be older than what another window wrote: the first answer is what is read here.
     void requery().then(() => {
-      const now = ownDraftsStore
-        .getState()
-        .rows.find(({ accountId, roomId }) => ownRow(accountId, roomId) === row);
+      const now = listedOf(draft);
       if (isHere.current && now !== undefined && latest.current.edit === null) setRead(now);
     });
-  }, []);
-  // However the card goes, a flag, Escape, another view: what is unfinished goes into the draft.
-  useEffect(
-    () => () => {
+    // However the card goes, a flag, Escape, another view: what is unfinished goes into the draft. Here,
+    // and not a moment later: a composer of the same chat may come with the same drawing, and reads it.
+    return () => {
       isHere.current = false;
-      // StrictMode takes the card away and brings it back at once: nobody left it.
-      queueMicrotask(() => {
-        const words = isHere.current ? null : latest.current.unfinished();
-        if (words !== null) void intoDraft(words);
-      });
-    },
-    [],
-  );
+      const words = latest.current.unfinished();
+      if (words !== null) void leave(words);
+    };
+  }, []);
   useLayoutEffect(() => {
     draftsStoneStore.getState().hold(row, hasWords);
     return () => draftsStoneStore.getState().hold(row, false);
   }, [row, hasWords]);
+  // The name that came is what the person reads from here on: another one later wants a fresh look.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: as the name comes.
+  useEffect(() => {
+    if (name === null) return;
+    const { displayName, network } = draft;
+    setRead((was) => (roomNameOf(was) === null ? { ...was, displayName, network } : was));
+  }, [name]);
   // It came, or says something else now: no press from before is meant for it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: by what the card shows.
   useLayoutEffect(rowsMoved, [draft.body, draft.displayName, waits]);
 
   const send = async () => {
+    if (onItsWay.current) return;
     const words = unfinished();
+    let isKept = false;
     onItsWay.current = true;
-    const went = await onApprove({ ...draft, body: text });
+    const went = await sendWords(draft, text, read.body, () => {
+      isKept = true;
+      if (words !== null) latest.current.written(words);
+    });
     if (went) settle();
     onItsWay.current = false;
     if (went) {
       const open = { label: "Open the room", onClick: () => openRoom(draft) };
-      toast(`Your message goes to ${draft.displayName}.`, { action: open });
-      return;
-    }
-    // It did not go, and nobody stands here any more to go on with it.
-    if (!isHere.current && words !== null) void intoDraft(words);
+      toast(`Your message goes to ${name}.`, { action: open });
+    } else if (words !== null && !isKept) leftBehind(words);
   };
-  const discard = () => {
-    if (rowsJustMoved()) return;
-    // Undo gives back what stands here now.
-    onDiscard({ ...draft, body: text.trim() === "" ? draft.body : text });
-    settle();
+  /** Nothing came of what was begun with `words`, and nobody stands here any more to go on with them. */
+  const leftBehind = ({ draft, text, base, held, version }: Unfinished) => {
+    if (!isHere.current) keepBeside(draft, text, base, held, version);
   };
-  const finish = () => {
+  const discard = async (what: string) => {
+    if (onItsWay.current || rowsJustMoved()) return;
     rowsMoved();
     const words = unfinished();
-    if (words !== null && !clashes) {
-      setRead({ ...draft, body: text });
-      void intoDraft(words);
-      write(null);
-    } else if (changed && !hasWords) {
-      // Emptied is thrown away, with Undo, as in Approvals.
-      settle();
-      void onSaveEdit(draft, text);
-    }
+    onItsWay.current = true;
+    setIsLeaving(true);
+    // Undo gives back what stands here now.
+    const went = await discardWords(draft, what, read.body);
+    if (went) settle();
+    // It is another text after all: that stands here now, and no empty field.
+    else if (words === null) write(null);
+    onItsWay.current = false;
+    setIsLeaving(false);
+    if (!went && words !== null) leftBehind(words);
+  };
+  const finish = () => {
+    const words = unfinished();
+    const isEmptied = words === null && changed && !busy;
+    if (isEmptied && !looksAgain && rowsJustMoved()) return;
     setField(null);
+    if (words !== null) {
+      rowsMoved();
+      if (clashes) return;
+      void keepWords(draft, text, [words.base]).then(async (found) => {
+        if (found !== "written") return;
+        // Where it had gone it is a draft anew, and the card stays on it.
+        if (!waits) await requery();
+        latest.current.written(words);
+      });
+    } else if (isEmptied) {
+      // Emptied is thrown away, with Undo, as in Approvals; but not a text that came meanwhile, which
+      // the person sees only now.
+      if (looksAgain) write(null);
+      else void discard(read.body);
+      rowsMoved();
+    }
   };
 
   return (
@@ -358,15 +394,21 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
     >
       <header className="flex items-baseline justify-between gap-3">
         <h3 id={headingId} className="min-w-0 text-title [overflow-wrap:anywhere]">
-          For <bdi>{draft.displayName}</bdi>
+          {name === null ? (
+            NO_NAME_YET
+          ) : (
+            <>
+              For <bdi>{name}</bdi>
+            </>
+          )}
         </h3>
         <span className="shrink-0 text-muted-foreground text-xs">
           {formatDraftAge(draft.updatedTs)}
         </span>
       </header>
       <p className="text-muted-foreground [overflow-wrap:anywhere]">
-        {draft.network ?? "Matrix"}. You wrote this and did not send it. You send it as{" "}
-        <bdi>{draft.accountUserId}</bdi>.
+        {name !== null && <>{draft.network ?? "Matrix"}. </>}
+        You wrote this and did not send it. You send it as <bdi>{draft.accountUserId}</bdi>.
       </p>
 
       <figure className="flex flex-col gap-1">
@@ -377,7 +419,7 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
           <Textarea
             {...NO_TEXT_SUBSTITUTION}
             autoFocus={field === "asked"}
-            aria-label={`Edit draft for ${draft.displayName}`}
+            aria-label={`Edit draft for ${name ?? "this room"}`}
             // What is on its way is what stands here.
             readOnly={busy}
             value={text}
@@ -393,6 +435,7 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
       </figure>
 
       {!waits && <Warns>{GONE_ELSEWHERE}</Warns>}
+      {waits && name === null && <Warns>{ROOM_NOT_KNOWN}</Warns>}
       {looksAgain && (
         <>
           <div className="flex flex-wrap items-center gap-2">
@@ -423,13 +466,13 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
       <div className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
-          disabled={busy || !waits || looksAgain || text.trim() === ""}
+          disabled={busy || !waits || looksAgain || name === null || text.trim() === ""}
           onClick={() => void send()}
         >
-          {busy ? "Sending…" : "Send"}
+          {isSending ? "Sending…" : "Send"}
         </Button>
         {!waits && (
-          <Button type="button" variant="outline" onClick={finish}>
+          <Button type="button" variant="outline" disabled={busy} onClick={finish}>
             Keep it as a draft
           </Button>
         )}
@@ -460,7 +503,12 @@ function OwnDraftCard({ row, draft, waits, busy }: OwnDraftCardProps) {
             Undo my changes
           </Button>
         )}
-        <Button type="button" variant="ghost" disabled={busy || clashes} onClick={discard}>
+        <Button
+          type="button"
+          variant="ghost"
+          disabled={busy || looksAgain}
+          onClick={() => void discard(text.trim() === "" ? read.body : text)}
+        >
           Discard
         </Button>
       </div>

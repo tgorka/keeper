@@ -41,6 +41,8 @@ export interface LeafNow {
   managed: boolean;
   /** Nothing may be changed from here (`lib/viewers/may-change.ts`): it is neither renamed nor deleted. */
   fixed?: boolean;
+  /** The map has no node for it, which a rename and a delete are of: neither is offered. */
+  bare?: boolean;
   versionsOpen: boolean;
   commentsOpen: boolean;
   comments: number;
@@ -147,7 +149,7 @@ export function leafSays(now: LeafNow, acts: LeafActs): HostSaid {
       run: acts.window,
     });
   }
-  if (now.fixed !== true)
+  if (now.fixed !== true && now.bare !== true)
     controls.push(
       {
         id: "rename",

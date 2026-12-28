@@ -383,6 +383,16 @@ function Setting({ setting, driveOf }: { setting: PlaceSetting } & Pick<FromPlac
 const asksFor = ({ choices, fields, settings }: PlaceFace) =>
   (choices?.length ?? 0) + (fields?.length ?? 0) + (settings?.length ?? 0) > 0;
 
+/** What a place says to who does not see its lead change. */
+function Heard({ face }: { face: PlaceFace }) {
+  if (face.heard === undefined) return null;
+  return (
+    <p role="status" className="sr-only">
+      {face.heard}
+    </p>
+  );
+}
+
 /** What a stone asks in place: its choices, then what may be written, or its settings. */
 function Asked({
   face,
@@ -555,6 +565,19 @@ function Refusal({ acts }: { acts: Acts }) {
   );
 }
 
+/** Why something asked for from elsewhere was not done: for as long as the face says it, and beside no act's own. */
+function RefusedElsewhere({ refused }: Pick<PlaceFace, "refused">) {
+  return refused == null ? null : (
+    <p key={refused.at} ref={toSight} className="place-stone-refusal" role="alert">
+      <PlaceGlyph icon="warning" className="place-stone-state-icon" />
+      <span>{refused.text}</span>
+    </p>
+  );
+}
+
+/** Nobody pressed anything on the stone: it may be scrolled, or its settings may be long. */
+const toSight = (el: HTMLElement | null) => el?.scrollIntoView({ block: "nearest" });
+
 /**
  * A feature that answers an act by taking its control away (a notice marked seen, `New recording`
  * that asks where to) leaves the focus nowhere, and the next key goes to the page. It goes on where
@@ -719,11 +742,22 @@ function StoneBody({
       // biome-ignore lint/a11y/noStaticElementInteractions: suppresses single-key map shortcuts bubbling from inline form controls
       <div
         className="dark room-river place-stone-surface"
+        // Also of a menu or a question the body opened: they stand elsewhere on the page, and React brings
+        // their keys here all the same. An arrow would leave the stone, and the question with it; so would
+        // Alt with one, Alt with a flag's number and the mouse's own Back, which go on from the body itself.
         onKeyDown={(event) => {
-          if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target))
-            return;
           if (event.key === "Escape" || event.key === "Tab") return;
-          if (event.ctrlKey || event.metaKey || event.altKey) return;
+          const inside = event.currentTarget.contains(event.target as Node);
+          if (inside && (event.ctrlKey || event.metaKey || event.altKey)) return;
+          event.stopPropagation();
+          // What the map did not take, a webview does by itself: it goes back in the page's own history.
+          const steps = event.altKey && /^Arrow(Left|Right)$/.test(event.key);
+          if (steps && !isTypingField(event.target)) event.preventDefault();
+        }}
+        onMouseUp={(event) => {
+          if (event.button !== 3 && event.button !== 4) return;
+          if (event.currentTarget.contains(event.target as Node)) return;
+          event.preventDefault();
           event.stopPropagation();
         }}
       >
@@ -1362,6 +1396,7 @@ function Stone({
             </div>
           )}
           <Refusal acts={acts} />
+          <RefusedElsewhere refused={face.refused} />
           {face.body !== undefined && (
             <StoneBody
               load={face.body}
@@ -1421,6 +1456,7 @@ function Stone({
               {announcement}
             </p>
           )}
+          <Heard face={face} />
         </div>
       </div>
     </li>
@@ -1483,6 +1519,7 @@ export function PlaceStrip({
         </div>
         <div className="place-stone-pin">{pin}</div>
       </div>
+      <Heard face={face} />
       {/* Elsewhere the note is the whole stone's; of settings it says what could not be read. */}
       {face.settings !== undefined && face.note && (
         <p className="place-setting-note" role="status">

@@ -17,11 +17,12 @@ export interface Rect {
 /** On the enlarged stone, with the river around it, or over all of the map. */
 export type RoomSize = "stone" | "full";
 
-/** A file of a drive, by its graph node and/or its drive entry id. */
+/** A file of a drive, by its graph node, its drive entry id, or its path there. */
 export interface EntryRef {
   domain: string;
   node?: string;
   entryId?: string;
+  path?: string;
 }
 
 /** Why a view is left. For `lock` nobody may be there: keep what can be kept and ask nothing. */
@@ -71,7 +72,7 @@ export interface Room {
   /** Where the view stands inside, as ids alone: kept in memory for Back and for the lock (`place-of-window.ts`). */
   place(ids: unknown): void;
   /** `true`: the file is open under the room, and the room leads there. It is not to be opened a second time. */
-  leadToOpen(entry: EntryRef): boolean;
+  leadToOpen(file: EntryRef): boolean;
 }
 
 /** `null` where no room is around. */

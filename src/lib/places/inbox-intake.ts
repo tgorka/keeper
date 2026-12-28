@@ -76,6 +76,8 @@ export type IntakeAsk =
       runId: string;
       /** The person asked it to stop: the file under way still goes. */
       stopping: boolean;
+      /** What they asked did not arrive: said for as long as there is something to stop. */
+      stopLost?: boolean;
     }
   | { kind: "result"; summary: string; failed: readonly { name: string; why: string }[] }
   | {
@@ -230,7 +232,14 @@ export function intakeFace(
           ? ask.progress.sentence
           : `${ask.progress.sentence} (${pct}%)`;
     return {
-      lead: ask.stopping ? `Stopping after this file. ${lead}` : lead,
+      // In the lead, which the stone and the strip both show, and gone with what there is to stop.
+      lead: ask.stopping
+        ? `Stopping after this file. ${lead}`
+        : ask.stopLost
+          ? `${STOP_LOST} ${lead}`
+          : lead,
+      // The lead changes with every step, and is not read out.
+      heard: ask.stopping ? "Stopping after this file." : ask.stopLost ? STOP_LOST : null,
       acts: [
         {
           id: "stop-upload",
@@ -591,6 +600,8 @@ export function useInboxIntake(
     setAsk(next);
   }, []);
   const activeRunId = useRef<string | null>(null);
+  // Of the run under way, also while its question is away with an inbox that cannot be read.
+  const stopRef = useRef<"asked" | "lost" | null>(null);
   // Which answer is at work. A Cancel ends it: what it still waits for changes nothing any more.
   const turn = useRef(0);
   const end = useRef<() => void>(() => {});
@@ -665,8 +676,9 @@ export function useInboxIntake(
     ): Promise<string | null> => {
       const runId = makeRunId();
       activeRunId.current = runId;
+      stopRef.current = null;
       put({ kind: "running", plan, progress: null, runId, stopping: false });
-      const stopping = () => askRef.current?.kind === "running" && askRef.current.stopping;
+      const stopping = () => activeRunId.current === runId && stopRef.current === "asked";
       try {
         const into = target.inbox.lists.new;
         const run = await filesUploadRun(
@@ -678,7 +690,14 @@ export function useInboxIntake(
           runId,
           (progress) => {
             if (activeRunId.current === runId) {
-              put({ kind: "running", plan, progress, runId, stopping: stopping() });
+              put({
+                kind: "running",
+                plan,
+                progress,
+                runId,
+                stopping: stopping(),
+                stopLost: stopRef.current === "lost",
+              });
             }
           },
         );
@@ -841,7 +860,9 @@ export function useInboxIntake(
             logFailure("places.inbox.addAddress")(raw);
             const why = syncErrorMessage(raw, "keeper could not add this address to the inbox.");
             if (!takenBack()) return why;
-            return sent ? `It had already been sent when you cancelled. ${why}` : null;
+            if (!sent) return null;
+            const what = cur.title.trim() || cur.address.trim();
+            return `“${what}” had already been sent when you cancelled. ${why}`;
           }
         }
         return null;
@@ -926,17 +947,19 @@ export function useInboxIntake(
       async stop() {
         const id = activeRunId.current;
         const cur = askRef.current;
-        if (cur?.kind === "running") put({ ...cur, stopping: true });
+        if (cur?.kind === "running") put({ ...cur, stopping: true, stopLost: false });
         if (id === null) return null;
+        stopRef.current = "asked";
         try {
           await filesUploadCancel(id);
           return null;
         } catch (raw: unknown) {
           logFailure("places.inbox.uploadCancel")(raw);
+          if (activeRunId.current === id) stopRef.current = "lost";
           const now = askRef.current;
           if (now?.kind !== "running" || now.runId !== id) return null;
-          put({ ...now, stopping: false });
-          return STOP_LOST;
+          put({ ...now, stopping: false, stopLost: true });
+          return null;
         }
       },
       cancel() {

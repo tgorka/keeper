@@ -11,6 +11,7 @@ import { useStore } from "zustand";
 import {
   type OwnDraftsState,
   requery,
+  roomNameOf,
   useDraftsWait,
   useOwnDrafts,
 } from "@/components/approval/own-drafts";
@@ -26,6 +27,7 @@ import { useAccountsStore } from "@/lib/stores/accounts";
 import {
   draftsStoneStore,
   isOwnRow,
+  NO_NAME_YET,
   ownRow,
   programRow,
   useDraftsStone,
@@ -39,8 +41,6 @@ import { requestedPlaceStore } from "./requested-place";
 
 const ID = DRAFTS_SIGN.id;
 
-/** What another window wrote is saved by then, once this one is in front again. */
-export const SETTLED_MS = 400;
 /** The map is on its way here for so long, after it took the request. */
 const COMING_MS = 1_000;
 
@@ -111,7 +111,7 @@ export function draftRows({
       .map((draft): PlaceRow & { atMs: number } => ({
         ...row(
           ownRow(draft.accountId, draft.roomId),
-          draft.displayName,
+          roomNameOf(draft) ?? NO_NAME_YET,
           from("You", draft.accountUserId),
           draft.updatedTs,
         ),
@@ -269,21 +269,6 @@ function DraftsHere() {
   const returnSeq = useDraftsStone((state) => state.returnSeq);
   const waits = useDraftsWait();
   const coming = useComing();
-
-  // The messages window writes and sends drafts too (D-53), and says so in its own page alone: they are
-  // read again when this window comes to the front.
-  useEffect(() => {
-    let settled: ReturnType<typeof setTimeout> | undefined;
-    const onFocus = () => {
-      clearTimeout(settled);
-      settled = setTimeout(() => void requery(), SETTLED_MS);
-    };
-    window.addEventListener("focus", onFocus);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      clearTimeout(settled);
-    };
-  }, []);
 
   const rows = useMemo(
     () => draftRows({ programs, rooms, own: { rows: ownRows, read, queryFailed }, accounts, go }),

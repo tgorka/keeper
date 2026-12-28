@@ -29,11 +29,11 @@ import {
 } from "react";
 import { DraftedSection } from "@/components/approval/drafted-section";
 import {
-  onApprove,
   onDiscard,
   onSaveEdit,
   requery,
   rowKey,
+  sendWords,
   useOwnDrafts,
 } from "@/components/approval/own-drafts";
 import { Avatar, AvatarBadge, AvatarFallback } from "@/components/ui/avatar";
@@ -100,8 +100,9 @@ export function ApprovalPane() {
   // The rows, the guard on a press meant for another one and the sends in flight are shared with the
   // Drafts stone on the map (`own-drafts.ts`), over which this pane may stand.
   const { rows, queryFailed } = useOwnDrafts();
-  // Which row (composite key) has its inline editor open, or null.
-  const [editingKey, setEditingKey] = useState<string | null>(null);
+  // Which row (composite key) has its inline editor open, or null; and the text its edit is begun
+  // over, for the row may say another one by the time it is saved.
+  const [editing, setEditing] = useState<{ key: string; over: string } | null>(null);
 
   const groups = useMemo(() => groupByAccount(rows), [rows]);
 
@@ -181,19 +182,24 @@ export function ApprovalPane() {
                       <ApprovalRow
                         key={rowKey(draft.accountId, draft.roomId)}
                         draft={draft}
-                        editing={editingKey === rowKey(draft.accountId, draft.roomId)}
+                        editing={editing?.key === rowKey(draft.accountId, draft.roomId)}
                         // Roving tabindex: only the very first row in the whole pane
                         // (first row of the first group) is tab-reachable — a single
                         // tab stop for the list, not one per account group.
                         tabbable={groupIndex === 0 && index === 0}
-                        onEnterEdit={() => setEditingKey(rowKey(draft.accountId, draft.roomId))}
-                        onCancelEdit={() => setEditingKey(null)}
+                        onEnterEdit={() =>
+                          setEditing({
+                            key: rowKey(draft.accountId, draft.roomId),
+                            over: draft.body,
+                          })
+                        }
+                        onCancelEdit={() => setEditing(null)}
                         onSaveEdit={(next) => {
-                          setEditingKey(null);
-                          void onSaveEdit(draft, next);
+                          setEditing(null);
+                          onSaveEdit(draft, next, editing?.over);
                         }}
                         onApprove={() => {
-                          void onApprove(draft);
+                          void sendWords(draft);
                         }}
                         onDiscard={() => onDiscard(draft)}
                       />

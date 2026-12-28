@@ -20,13 +20,7 @@ import { filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { setLinkOpener } from "@/lib/links/link-opener";
-import {
-  asking,
-  type EntryPlace,
-  openInFiles,
-  openOnItsStone,
-  standingNode,
-} from "@/lib/open-entry";
+import { asking, type EntryPlace, openInFiles, openOnItsStone, placeOnMap } from "@/lib/open-entry";
 import { openCompanionConversations } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
@@ -165,7 +159,7 @@ export async function findInDrives(domain: string, path: string): Promise<EntryP
           drive: root.drive,
           folder: listing.path,
           entryId: entry.id,
-          node: standingNode(entry),
+          ...placeOnMap(entry, listing),
         };
       }
     } catch (raw: unknown) {
@@ -195,7 +189,7 @@ export async function openKeeperLink(link: string): Promise<boolean> {
     if (place === null || !still()) {
       return false;
     }
-    const { node: _, ...inDrive } = place;
+    const { node: _node, bare: _bare, ...inDrive } = place;
     const inFiles = () => openInFiles({ ...inDrive, open: true });
     const files = presentView("files") !== undefined;
     if (openOnItsStone(place, files ? inFiles : undefined)) return true;

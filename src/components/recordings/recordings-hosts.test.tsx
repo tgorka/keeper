@@ -51,10 +51,10 @@ import {
 } from "@/components/transcription/transcribe-again";
 import { WINDOW_ROW_ATTR } from "@/components/ui/window-list";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
-import { forgetWhatGoesWithTheLock } from "@/lib/goes-with-the-lock";
 import { recordingsVm } from "@/lib/places/recordings";
 import { forgetRecordingsHere, recordingsHere } from "@/lib/places/recordings-here";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { recordingsFilterStore } from "@/lib/stores/recordings-filter";
 import { transcriptionStore } from "@/lib/stores/transcription";
 import { type ListGeometry, withListGeometry } from "@/test/layout";
 
@@ -86,6 +86,8 @@ const deed = async () => null;
 const onTarget = vi.fn<(target: PlaceTarget) => void>();
 const onRow = vi.fn<(id: string | null) => void>();
 const back = vi.fn();
+/** The keys that came as far as the map around the stone. */
+const onMapKey = vi.fn<(key: string) => void>();
 function Stone() {
   const place = recordingsVm({
     status: IDLE_RECORDING_STATUS,
@@ -117,7 +119,7 @@ function Stone() {
     },
   }) as PlaceVm;
   return (
-    <ul>
+    <ul onKeyDown={(event) => onMapKey(event.key)}>
       <PlaceStone
         place={place}
         bounds={{ left: 400, top: 160, width: 615, height: 540 }}
@@ -181,6 +183,8 @@ beforeEach(() => {
   });
   recordingsHere.setState({ profiles: [PROFILE] });
   onTarget.mockReset();
+  onMapKey.mockReset();
+  back.mockReset();
 });
 afterEach(() => {
   cleanup();
@@ -234,7 +238,11 @@ describe.each([
     expect(listed()[0]).toContain("Harbor call");
   });
 
-  it("keeps what was filtered while the person is away, asks for nothing else first, and loses it with the lock", async () => {
+  it("keeps what was filtered while the person is away, asks for nothing else first, and writes it nowhere", async () => {
+    const setItem = vi.fn();
+    const keeps = { getItem: () => null, setItem, removeItem: () => {}, clear: () => {} };
+    vi.stubGlobal("localStorage", keeps);
+    vi.stubGlobal("sessionStorage", keeps);
     const first = await stand();
     fireEvent.click(screen.getByRole("button", { name: "Conversations" }));
     await waitFor(() => expect(askedLast().folders).toBeDefined());
@@ -256,12 +264,9 @@ describe.each([
     });
     second.unmount();
 
-    forgetWhatGoesWithTheLock();
-    render(<Host />);
-    expect(field("Search recordings")).toHaveValue("");
-    await waitFor(() => expect(count()).toBe("9,000 sessions"));
-    expect(askedLast()).toMatchObject({ query: "", tags: [] });
-    expect(askedLast().folders).toBeUndefined();
+    vi.unstubAllGlobals();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(document.cookie).not.toContain("walk");
   });
 
   it("asks before it transcribes over a transcript, and Cancel starts nothing", async () => {
@@ -385,6 +390,173 @@ describe("Find on the stone alone", () => {
     fireEvent.click(screen.getByRole("button", { name: nameOf("On the server") }));
     expect(recordingsHere.getState().found).toBe(known);
     expect(screen.queryByRole("button", { name: nameOf("Nowhere") })).toBeNull();
+  });
+
+  describe("the keys of what stands open over it are not the map's", () => {
+    // What moves on the map, and what changes its light, its motion and its Inspector.
+    const press = (on: Element) => {
+      for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "l", "m", "i"]) {
+        fireEvent.keyDown(on, { key });
+      }
+    };
+
+    it("in the question before a removal, whose refusal is heard", async () => {
+      device.recordingRemovePreview.mockResolvedValue({
+        folder: "recordings/2026/Walk",
+        drive: "tgdrive",
+        bytes: 40_000_000,
+        files: 3,
+        durability: "local",
+        notes: [],
+      });
+      let refuse = (_raw: unknown) => {};
+      device.recordingRemove.mockReturnValue(
+        new Promise((_, no) => {
+          refuse = no;
+        }),
+      );
+      render(<Stone />);
+      await choose(`${RECORDINGS_ROW_ACTIONS_LABEL}: Walk`, REMOVE_RECORDING_LABEL);
+      const remove = await screen.findByRole("button", { name: REMOVE_RECORDING_CONFIRM });
+      press(remove);
+      fireEvent.click(remove);
+      press(screen.getByRole("alertdialog"));
+      expect(onMapKey).not.toHaveBeenCalled();
+      await act(async () => refuse({ code: "internal", message: "The drive can only be read." }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("The drive can only be read.");
+    });
+
+    it("in the menu of tags", async () => {
+      render(<Stone />);
+      fireEvent.pointerDown(await screen.findByRole("button", { name: "Tag" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      press(await screen.findByRole("menuitem", { name: "harbor" }));
+      expect(onMapKey).not.toHaveBeenCalled();
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+    });
+
+    it("with Alt, Ctrl and Meta as well, which go on from the body itself", async () => {
+      render(<Stone />);
+      const search = await screen.findByLabelText("Search recordings");
+      const tag = await screen.findByRole("button", { name: "Tag" });
+      fireEvent.pointerDown(tag, { button: 0, ctrlKey: false });
+      const entry = await screen.findByRole("menuitem", { name: "harbor" });
+      const held = ["altKey", "ctrlKey", "metaKey"].map((held) => ({ [held]: true }));
+      for (const with_ of held) fireEvent.keyDown(entry, { key: "ArrowLeft", ...with_ });
+      expect(onMapKey).not.toHaveBeenCalled();
+      for (const with_ of held) fireEvent.keyDown(search, { key: "ArrowLeft", ...with_ });
+      expect(onMapKey).toHaveBeenCalledTimes(3);
+    });
+
+    it("in the transcript, which Escape closes and nothing else with it", async () => {
+      render(<Stone />);
+      fireEvent.click(await screen.findByRole("button", { name: "Show transcript: Harbor call" }));
+      const transcript = await screen.findByRole("dialog", { name: "Transcript" });
+      press(transcript);
+      expect(onMapKey).not.toHaveBeenCalled();
+      fireEvent.keyDown(transcript, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(back).not.toHaveBeenCalled();
+      expect(screen.getByText("Recordings › Find")).toBeInTheDocument();
+    });
+  });
+
+  describe("a kind that is still on its way", () => {
+    let slow: ((sorted: unknown) => void)[];
+    const answer = () =>
+      act(async () => {
+        for (const say of slow) {
+          say({
+            sorted: true,
+            stay: true,
+            unread: false,
+            drives: [{ profileId: "files-tg", recordings: [{ folder: "recordings/2026/Walk" }] }],
+          });
+        }
+      });
+    beforeEach(() => {
+      slow = [];
+      device.recordingsSorted.mockImplementation((only?: string) =>
+        only === undefined
+          ? Promise.resolve({ sorted: true, stay: true, drives: [], unread: false })
+          : new Promise((say) => slow.push(say)),
+      );
+    });
+    const button = (host: HTMLElement, name: string) => within(host).findByRole("button", { name });
+    const every = () => expect(recordingsFilterStore.getState()).toMatchObject(EVERY);
+    const EVERY = { kind: undefined, folders: undefined };
+
+    it("does not come back once the person asked for all, though they left and returned", async () => {
+      const first = render(<Stone />);
+      fireEvent.click(await button(first.container, "Conversations"));
+      first.unmount();
+      const again = render(<Stone />);
+      fireEvent.click(await button(again.container, "All"));
+      await answer();
+      every();
+      expect(await button(again.container, "All")).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("goes on for who left and returned: the list that is here asks for it, whatever becomes of the first", async () => {
+      const first = render(<Stone />);
+      fireEvent.click(await button(first.container, "Conversations"));
+      first.unmount();
+      const again = render(<Stone />);
+      await button(again.container, "Conversations");
+      // The first one is never answered.
+      expect(slow).toHaveLength(2);
+      const [left, here] = slow;
+      slow = [here];
+      await answer();
+      expect(await button(again.container, "Conversations")).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      const { folders } = recordingsFilterStore.getState();
+      // Or long after the list that asked it is gone.
+      await act(async () => left({ sorted: true, stay: false, unread: true, drives: [] }));
+      expect(recordingsFilterStore.getState()).toMatchObject({ folders, kindNote: null });
+    });
+
+    it("hides no kinds that a later answer of the same list offered", async () => {
+      recordingsFilterStore.setState({
+        kind: "conversation",
+        folders: { stay: true, of: [], sessions: [] },
+      });
+      const { container } = render(<Stone />);
+      fireEvent.click(await button(container, "All"));
+      expect(await button(container, "Monologues")).toBeInTheDocument();
+      await act(async () => slow[0]({ sorted: false, stay: true, unread: true, drives: [] }));
+      expect(within(container).queryByRole("button", { name: "Monologues" })).not.toBeNull();
+    });
+
+    it("undoes no press made meanwhile in the other host, nor the clearing of the filters", async () => {
+      const stone = render(<Stone />);
+      const view = render(<RecordingsPane />);
+      fireEvent.click(await button(view.container, "Conversations"));
+      fireEvent.click(await button(stone.container, "All"));
+      await answer();
+      every();
+
+      slow = [];
+      const search = within(stone.container).getByLabelText("Search recordings");
+      fireEvent.change(search, { target: { value: "nobody recorded this" } });
+      fireEvent.click(await button(view.container, "Conversations"));
+      fireEvent.click(await button(stone.container, "Clear filters"));
+      await answer();
+      every();
+      expect(search).toHaveValue("");
+    });
+  });
+
+  it("sends nobody to a view this device does not have", async () => {
+    capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
+    device.searchRecordings.mockResolvedValue({ rows: [], total: 0 });
+    render(<Stone />);
+    expect(await screen.findByText(/^Nothing recorded yet/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Go to Recording" })).toBeNull();
   });
 
   it("has the view open no recording by its name: there it is as it was", async () => {

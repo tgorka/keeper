@@ -37,10 +37,13 @@ import { type RecordingChoices, recordingChoices } from "@/lib/recording-choices
  * hidden it says so and starts nothing: nobody could see it run.
  *
  * `choices` are those of the press that asked, where it was a while ago. Answers
- * the session it started, and nothing where it started none.
+ * the session it started, and nothing where it started none: `refused` hears why.
+ * Rust refuses some starts before there is a session to mark as failed, and those
+ * nobody else tells the person of.
  */
 export async function startRecordingWithCurrentSelections(
   choices: RecordingChoices = recordingChoices(),
+  refused?: (raw: unknown) => void,
 ): Promise<RecordingStatusVm | undefined> {
   if (!viewIsThere("recording")) {
     return;
@@ -64,6 +67,7 @@ export async function startRecordingWithCurrentSelections(
   } catch (error) {
     logFailure("recording.start")(error);
     console.warn("recording-control: start failed (surfaced via the loud-failure pipeline)", error);
+    refused?.(error);
   }
 }
 

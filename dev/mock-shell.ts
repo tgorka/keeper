@@ -132,6 +132,7 @@ import type {
   NoteFieldsReq,
   NoteIntentVm,
   NoteNodeVm,
+  NoteRefVm,
   OldAgentRoomsVm,
   OrgAccountVm,
   PaginationStatusBatch,
@@ -1623,8 +1624,6 @@ const ANSWERS: Record<string, unknown> = {
   notes_service_file_names_get: ["index.md", "agents.md", "claude.md", "log.md"],
   notes_embedding_model_get: null,
   notes_note_marks: { rev: "mock", ranges: [] },
-  // `true` means Rust removed an untouched new note; the mock never creates one.
-  notes_close: false,
   notes_tag_tree: { nodes: TAGS },
   notes_templates: [],
   notes_capture_impact: [],
@@ -3688,7 +3687,7 @@ let voiceWake: VoiceWakeVm = {
   enabled: false,
   phrase: "nixie",
   limits:
-    "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.",
+    "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked, for 15 minutes; then it stops until you open keeper again. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.",
   locale: VOICE_SYSTEM_LOCALE,
   localeChosen: null,
   onDeviceLocales: voiceOnDeviceLocales,
@@ -9188,6 +9187,38 @@ function mockLocal(entry: MockReadOnlyEntry): ReadOnlyListingVm["entries"][numbe
     arriving: false,
   };
 }
+/** `plan.pdf`, whose node the river does not know: one page with three lines. */
+function planPdf(): ArrayBuffer {
+  const words = ["Plan", "Harbor walk at nine, ferry back at five.", "Bring the tide table."];
+  const lines = words.map((line, i) => `/F1 ${i === 0 ? 28 : 14} Tf (${line}) Tj 0 -36 Td`);
+  const drawn = `BT 72 720 Td ${lines.join(" ")} ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${drawn.length} >>\nstream\n${drawn}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let file = "%PDF-1.4\n";
+  const at = objects.map((object, i) => {
+    const start = file.length;
+    file += `${i + 1} 0 obj\n${object}\nendobj\n`;
+    return `${String(start).padStart(10, "0")} 00000 n \n`;
+  });
+  const table = file.length;
+  file += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${at.join("")}`;
+  file += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n`;
+  return new TextEncoder().encode(file).buffer;
+}
+
+/** The notes this window had made: `New Note` and `Today's Journal`. */
+const MADE_NOTES = new Map<string, { path: string; title: string; text: string }>();
+function madeNote(id: string, path: string, title: string, text: string) {
+  const note = MADE_NOTES.get(id) ?? { path, title, text };
+  MADE_NOTES.set(id, note);
+  return { id, path: note.path, title: note.title };
+}
+
 function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
   return (MOCK_READ_ONLY_TREE[path] ?? []).map((entry) => ({
     ...entry,
@@ -11846,9 +11877,10 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     channel.onmessage?.(failureState);
     return id;
   },
-  // The person's own drafts: none, or three with `?drafts=some`. Never `undefined`: the
+  // The person's own drafts: none, or four with `?drafts=some`. Never `undefined`: the
   // Approvals view reads a list.
   list_pending_drafts: () => ownDrafts.list(),
+  get_draft: (payload) => ownDrafts.get(payload as Parameters<typeof ownDrafts.get>[0]),
   // `?failure=draft`: saving a composer draft fails, deleting one works (R410).
   set_draft: (payload) => {
     if (failureParam.includes("draft")) {
@@ -13016,17 +13048,38 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   // The open note's body channel. Without it every note opens empty, and the
   // editor — its widgets, its Properties disclosure — cannot be looked at here.
+  notes_create: (payload): NoteCreateVm => {
+    const id = `made-${MADE_NOTES.size + 1}`;
+    const note = madeNote(id, `untitled-${MADE_NOTES.size + 1}.md`, "Untitled", "");
+    return { note: { ...note, vaultId: String(payload.vaultId) }, notices: [] };
+  },
+  // Twice in a day is one note, as Rust has it.
+  notes_journal_today: (payload): NoteRefVm => {
+    const day = new Date().toISOString().slice(0, 10);
+    const note = madeNote(`journal-${day}`, `journal/${day}.md`, day, `# ${day}\n\n## Today\n\n`);
+    return { ...note, vaultId: String(payload.vaultId) };
+  },
+  // `true`: nobody wrote in a new note, and it went as its editor closed.
+  notes_close: (payload): boolean => {
+    const id = String(payload.subscriptionId ?? "").replace("sub-mock-note-", "");
+    const made = MADE_NOTES.get(id);
+    const release = payload.release as { text: string | null; discard: boolean } | null;
+    if (made === undefined || release === null) return false;
+    if (release.text !== null) made.text = release.text;
+    return release.discard && made.text === "" && MADE_NOTES.delete(id);
+  },
   notes_open: (payload) => {
     const id = String(payload.noteId);
+    const made = MADE_NOTES.get(id);
     const row = NOTES.find(([each]) => each === id);
-    const text = row === undefined ? "" : String(row[2]);
+    const text = made?.text ?? (row === undefined ? "" : String(row[2]));
     const tags = row === undefined ? [] : [...row[3]];
     const tagBlock =
       tags.length > 0 ? `---\ntags:\n${tags.map((tag) => `  - ${tag}\n`).join("")}---\n` : "";
     (payload.channel as MockChannel<unknown>).onmessage?.({
       kind: "reset",
       rev: "rev-mock",
-      path: `${row?.[1] ?? "Untitled"}.md`,
+      path: made?.path ?? `${row?.[1] ?? "Untitled"}.md`,
       frontmatter: MEDIA_BLOCK_FRONTMATTER[id] ?? tagBlock,
       text,
       cursor: null,
@@ -13061,9 +13114,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   notes_save: (payload) => {
     const id = String(payload.subscriptionId ?? "").replace("sub-mock-note-", "");
     const row = NOTES.find(([each]) => each === id);
+    const made = MADE_NOTES.get(id);
+    if (made !== undefined) made.text = String(payload.text ?? made.text);
     return {
       rev: `rev-mock-${Date.now()}`,
-      path: `${row?.[1] ?? "Untitled"}.md`,
+      path: made?.path ?? `${row?.[1] ?? "Untitled"}.md`,
       frontmatter:
         typeof payload.frontmatter === "string"
           ? payload.frontmatter
@@ -13226,7 +13281,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     return null;
   },
   files_readonly_bytes: ({ domain, entryId }) =>
-    keeperbookHas(entryId) ? keeperbookBytes(String(domain), String(entryId)) : bytesOfRecording(),
+    keeperbookHas(entryId)
+      ? keeperbookBytes(String(domain), String(entryId))
+      : entryId === "ro-plan"
+        ? planPdf()
+        : bytesOfRecording(),
   // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
   files_drive_of: () =>
     versionsParam === null ? null : { domain: RIVER_DOMAIN.domain, drive: "notes" },
@@ -13271,7 +13330,22 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_set_release_mode: (): null => null,
   files_phone_round: (): string[] => [],
   picked_take: (payload) => payload.paths,
-  picked_left: () => ({ sentence: null, files: [] }),
+  picked_left: () => ({
+    sentence: null,
+    files: [],
+    more: null,
+    all: null,
+    said: null,
+    looking: false,
+  }),
+  picked_delete: () => ({
+    sentence: null,
+    files: [],
+    more: null,
+    all: null,
+    said: null,
+    looking: false,
+  }),
   // The Sync pane's drives; see `mockDrivesSync`.
   files_sync_overview: (): DrivesSyncVm => mockDrivesSync(),
   files_sync_now: (payload): SyncNowVm => mockSyncNow(String(payload.domain ?? "")),

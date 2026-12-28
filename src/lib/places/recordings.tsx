@@ -61,10 +61,13 @@ import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { createsStore, drawnStore, type NodeCreate, publishPlace, THE_LINE } from "./published";
 import { titleOf, whenLabel } from "./recording-title";
 import {
+  failedFor,
   forgetRecordingsHere,
+  type RecordingsHere as RecordingsHereStore,
   readRecordingSetup,
   recordingsHere,
   sentence,
+  stillHolds,
 } from "./recordings-here";
 import type { Following } from "./recordings-saved";
 import { landOnRiverNow } from "./requested-place";
@@ -124,6 +127,8 @@ export interface SavedRecordings {
   all?: number;
   /** The folders left out of `rows` by that, as the drives name them. */
   leftOut?: readonly { domain: string; folder: string }[];
+  /** How many keeper's index on this device holds, whatever is listed of them. */
+  indexed?: number;
   /** Something has said of a recording here what kind it is. */
   sorted?: boolean;
   /** Whose could not be read, as one sentence; nothing when all were. */
@@ -179,11 +184,13 @@ export interface RecordingsState {
   create: NodeCreate | null;
   /** The settings of recordings, which an act opens here; none while no fill has them. */
   settings?: SettingsHere | null;
-  /** keeper has its Recordings view on this device: the whole archive, with its search. */
+  /** keeper's index on this device holds some: what `Find` searches, on every desktop. */
   archive: boolean;
   /** That archive stands on the stone; and where the list goes on after it. */
   finds?: boolean;
   returnTo?: PlaceReturn | null;
+  /** Why one asked for from elsewhere in keeper did not begin. */
+  refused?: RecordingsHereStore["refused"];
   /** keeper has its Recording view here: this device records more than sound. */
   films?: boolean;
   canReveal: boolean;
@@ -498,6 +505,8 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
           ? "No recording here is of this kind."
           : "Nothing recorded yet.";
 
+  /** What every face of it carries, whatever has the stone. */
+  const said = { refused: state.refused, onLeave: state.do.leave };
   /** The archive with its search has the stone in place of the list. */
   const withFind = (reading: PlaceReading, acts: PlaceAct[], note: string | null): PlaceVm => ({
     ...place,
@@ -512,11 +521,11 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       empty: "",
       links: [],
       note,
-      onLeave: state.do.leave,
+      ...said,
     },
     ties: [],
   });
-  const finds = state.finds === true && state.archive;
+  const finds = state.finds === true;
 
   if (live) {
     const { reading, ...says } = session(state, into);
@@ -537,7 +546,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         links,
         note: says.note ?? unread ?? null,
         returnTo: state.returnTo,
-        onLeave: state.do.leave,
+        ...said,
       },
       ties: into?.link ? [{ link: into.link, verb: "Records into" }] : [],
     };
@@ -560,7 +569,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       ...place,
       reading: resting,
       // The question has the stone to itself: what was saved stands there again after it.
-      face: { ...create.asks, rows: [], empty: "", links: [] },
+      face: { ...create.asks, rows: [], empty: "", links: [], ...said },
       ties: [],
     };
   }
@@ -569,7 +578,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
 
   // So have the settings, until they are closed.
   if (state.settings?.face) {
-    return { ...place, reading: resting, face: state.settings.face, ties: [] };
+    return { ...place, reading: resting, face: { ...state.settings.face, ...said }, ties: [] };
   }
 
   const acts: PlaceAct[] = create === null ? [] : [create.act];
@@ -590,7 +599,10 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const why = failed
     ? [
         title === null || title.trim() === "" ? null : `${title.trim()} was not saved.`,
-        sentence(status.error ?? "The recording stopped and keeper does not know why"),
+        // Said already where its start was refused, and there it stands.
+        state.refused != null && failedFor(state.refused.text, status)
+          ? null
+          : sentence(status.error ?? "The recording stopped and keeper does not know why"),
         kept ? "What was recorded until then is kept." : null,
       ]
     : // A control that is off says why where it is read, not only when it is pointed at.
@@ -612,7 +624,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
           ? `The ${listed} newest of ${found.toLocaleString()}.`
           : null,
       returnTo: state.returnTo,
-      onLeave: state.do.leave,
+      ...said,
     },
     ties: [],
   };
@@ -906,6 +918,13 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   const create = useStore(createsStore, (s) => s[ID] ?? null);
   const settings = useSettingsHere(ID);
   const { at: finds, returnTo } = useDrill(finding);
+  const refused = useStore(recordingsHere, (s) => s.refused);
+  // Asked as the status changes, and not as a refusal comes: the poll may still be behind what it speaks of.
+  useEffect(() => {
+    const { refused } = recordingsHere.getState();
+    if (refused !== null && !stillHolds(refused, status))
+      recordingsHere.setState({ refused: null });
+  }, [status]);
   // What a new one asks has the stone to itself, from wherever it was asked for.
   const asks = create !== null && create.asks !== null;
   useEffect(() => {
@@ -994,7 +1013,10 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         return null;
       },
       back: finding.back,
-      leave: finding.leave,
+      leave() {
+        finding.leave();
+        recordingsHere.setState({ refused: null });
+      },
       room() {
         openRecording("room");
         return null;
@@ -1003,9 +1025,9 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     };
   }, [settle, pausing]);
 
-  const views = useViewsHere();
-  const archive = views.has("recordings");
-  const films = views.has("recording");
+  // Not where only the drives' rows know of recordings, as a drive without a folder on this device: the index has none of them.
+  const archive = saved !== null && saved !== "failed" && (saved.indexed ?? 0) > 0;
+  const films = useViewsHere().has("recording");
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   // What time alone changes: the spoken length of one that runs, and what is no longer just saved.
   const running = live && status.clock?.runningSinceEpochMs !== null;
@@ -1032,6 +1054,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         archive,
         finds: finds !== null,
         returnTo,
+        refused,
         films,
         canReveal,
         nowMs: Date.now(),
@@ -1056,6 +1079,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
       archive,
       finds,
       returnTo,
+      refused,
       films,
       canReveal,
       act,
