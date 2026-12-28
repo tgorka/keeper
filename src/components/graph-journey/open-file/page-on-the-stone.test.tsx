@@ -473,10 +473,19 @@ describe("a page beside what else there is", () => {
   }, 30_000);
 
   it.each<[string, () => unknown]>([
-    ["a stroke", () => draw(1)],
+    [
+      "a stroke whose ink is on its way",
+      () => {
+        // The disk is slow, not broken: the page says that it is saving, and not that anything is unsaved.
+        drive.offline = true;
+        disk().slowMs = 5000;
+        draw(1);
+      },
+    ],
     [
       "a picture that is pasted",
       () => {
+        lose();
         nowhere("file");
         pasted();
       },
@@ -484,6 +493,7 @@ describe("a page beside what else there is", () => {
     [
       "a picture that is dropped",
       () => {
+        lose();
         const files = [new File([new Uint8Array([1, 2, 3])], "map.png", { type: "image/png" })];
         fireEvent.drop(paper(), { dataTransfer: { files, types: ["Files"], getData: () => "" } });
       },
@@ -509,7 +519,6 @@ describe("a page beside what else there is", () => {
       // Everything is kept: it lets them go without a word.
       await waitFor(() => expect(making).toHaveBeenCalledOnce(), { timeout: 8000 });
       const was = paper();
-      lose();
       act(() => paper().focus());
       change();
       await settle(100);
@@ -518,6 +527,7 @@ describe("a page beside what else there is", () => {
       fireEvent.click(within(asked).getByRole("button", { name: "Stay" }));
       await settle(200);
       expect(paper()).toBe(was);
+      disk().slowMs = 0;
       find();
       resetRequestedPlaceForTest();
     },
