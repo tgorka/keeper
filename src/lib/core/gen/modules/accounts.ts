@@ -110,7 +110,15 @@ export type LeftDomainAnswer = {
   kind: DomainKind;
   leftAtMs: number;
   name: string;
+  /**
+   * Its copy did not open when it was left; absent for no.
+   */
+  unopened?: boolean;
   unsent: number;
+  /**
+   * Changes to files, notes and pages laid by on this device; absent for none.
+   */
+  unsentFiles?: number;
 };
 
 /** Every `accounts.*` operation of the catalogue, by id: its kind, effect, input and output. */

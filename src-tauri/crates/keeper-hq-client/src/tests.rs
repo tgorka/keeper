@@ -4623,6 +4623,89 @@ async fn a_waiting_file_save_is_laid_by_across_restart_and_returned_on_rejoin() 
     hq2.shutdown().await;
 }
 
+/// M1 + Story 1.7: a domain that leaves with BOTH an unsent replica outbox write (`kept = true`)
+/// AND waiting file puts reports both `kept = true`, `unsent = 1`, and `unsent_files = 1` on
+/// `domains.left` immediately on departure and keeps the replica copy untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn left_domain_with_both_kept_replica_and_unsent_files_reports_both() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    use keeper_files::queue::{Pending, PendingOp, Queue};
+
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &["ana"])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    let only_maki = || described(&[entry("makidrive", General)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    assert_eq!(hq.replica("crew").expect("held").state().outbox, 1);
+
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let _store = keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew")
+        .expect("local store");
+    drop(_store);
+    let waiting_hex = "c".repeat(64);
+    let waiting_bytes = b"kept-and-waiting";
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("cache dir");
+    std::fs::write(
+        layout.cache_dir.join("sha256").join(&waiting_hex),
+        waiting_bytes,
+    )
+    .expect("write body");
+    let pending = Pending {
+        request_id: "01BOTH00000000000000000000".to_owned(),
+        drive: "notes".to_owned(),
+        op: PendingOp::Create {
+            entry_id: "01BOTHENTRY000000000000000".to_owned(),
+            parent_id: "root".to_owned(),
+            name: "both.md".to_owned(),
+        },
+        content_id: format!("sha256:{waiting_hex}"),
+        size: waiting_bytes.len() as u64,
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: true,
+        landed: false,
+        domain: Some("crew".to_owned()),
+        membership: Some(0),
+        ambiguous_owner: false,
+        again: None,
+        typed: false,
+    };
+    Queue::new(layout.queue_file.clone())
+        .save(std::slice::from_ref(&pending))
+        .expect("save queue");
+
+    *lock(&world.routes.discovery) = Some(Ok(only_maki()));
+    until("crew left with both kept and unsent_files", || {
+        hq.domains().borrow().left.iter().any(|left| {
+            left.name == "crew" && left.kept && left.unsent == 1 && left.unsent_files == 1
+        })
+    })
+    .await;
+    assert!(
+        databases::replica(&world.data_dir(), &server, "crew", "ana").exists(),
+        "kept replica copy stays on disk"
+    );
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        1
+    );
+    hq.shutdown().await;
+}
+
 /// A domain whose files were never opened leaves nothing on the disk, so nothing there says that
 /// it was left. Whoever looked it up before and opens its files only then makes their state anew:
 /// the next discovery makes up for the departure.

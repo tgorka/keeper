@@ -352,6 +352,11 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "*.tmp" | "*.copy" | "*.words" if file == "keeper-files/src/local/mod.rs" => {
             format!("{actor}.files/live-drafts/{name}")
         }
+        "*.copy" | "*.words" | "*.tmp" | "*-r*.json" | "*-r*-*.json"
+            if file == "keeper-files/src/local/laid_by.rs" =>
+        {
+            format!("{actor}.files/laid-by/")
+        }
         "*.sqlite" if file == "keeper-files/src/local/mod.rs" => {
             format!("{actor}.sqlite")
         }

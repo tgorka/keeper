@@ -210,8 +210,22 @@ impl DomainsVm {
 
     /// The person left `name` at `at_ms` and its copy held `unsent`: kept
     /// with it when [`Unsent::keeps_copy`], else deleted. A name discovery
-    /// never described is shown as itself.
+    /// never described is shown as itself. Preserves any prior `unsent_files`
+    /// count for `name` unless updated via [`Self::leave_with_files`] or
+    /// [`Self::count_unsent_files`].
     pub fn leave(&mut self, name: &str, unsent: Unsent, at_ms: i64) {
+        let prior_unsent_files = self
+            .left
+            .iter()
+            .find(|left| left.name == name)
+            .map_or(0, |left| left.unsent_files);
+        self.leave_with_files(name, unsent, prior_unsent_files, at_ms);
+    }
+
+    /// Like [`Self::leave`], recording `unsent_files` laid by for `name` before
+    /// applying the [`LEFT_KEPT`] retention cap so domains with laid-by files
+    /// are never evicted in a batch departure.
+    pub fn leave_with_files(&mut self, name: &str, unsent: Unsent, unsent_files: u32, at_ms: i64) {
         let known = self.domains.iter().position(|domain| domain.name == name);
         let (display_name, kind) = match known {
             Some(at) => {
@@ -237,7 +251,7 @@ impl DomainsVm {
                 kind,
                 unsent: unsent.outbox,
                 graph_intents: unsent.graph_intents,
-                unsent_files: 0,
+                unsent_files,
                 kept: unopened || unsent.keeps_copy(),
                 unopened,
                 left_at_ms: at_ms,
@@ -564,6 +578,37 @@ mod tests {
         );
         vm.discovered(&[entry("crew", DomainKind::Group)], 30);
         assert!(vm.left.iter().all(|left| left.name != "crew"));
+    }
+
+    /// Re-recording a departure on a domain preserves its laid-by file count,
+    /// and leaving more than `LEFT_KEPT` domains with laid-by files in one
+    /// batch evicts none of them.
+    #[test]
+    fn batch_leave_with_unsent_files_evicts_none_and_re_leave_preserves_count() {
+        let mut vm = DomainsVm::default();
+        for at in 0..(LEFT_KEPT as i64 + 5) {
+            vm.leave_with_files(&format!("laid{at}"), Unsent::default(), 2, 10 + at);
+        }
+        assert_eq!(vm.left.len(), LEFT_KEPT + 5);
+        assert!(vm.left.iter().all(|left| left.unsent_files == 2));
+
+        // Re-leaving an already-left domain preserves its unsent_files count.
+        vm.leave("laid0", Unsent::default(), 99);
+        assert_eq!(
+            vm.left
+                .iter()
+                .find(|left| left.name == "laid0")
+                .map(|left| left.unsent_files),
+            Some(2)
+        );
+        vm.leave_unopened("laid1", 100);
+        assert_eq!(
+            vm.left
+                .iter()
+                .find(|left| left.name == "laid1")
+                .map(|left| (left.unsent_files, left.unopened, left.kept)),
+            Some((2, true, true))
+        );
     }
 
     /// A copy that did not open when its domain was left stays known as one,

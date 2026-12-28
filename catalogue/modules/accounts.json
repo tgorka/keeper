@@ -191,7 +191,17 @@
               "name": {
                 "type": "string"
               },
+              "unopened": {
+                "description": "Its copy did not open when it was left; absent for no.",
+                "type": "boolean"
+              },
               "unsent": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unsentFiles": {
+                "description": "Changes to files, notes and pages laid by on this device; absent for none.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"

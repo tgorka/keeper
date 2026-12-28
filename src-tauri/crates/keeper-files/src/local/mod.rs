@@ -1315,16 +1315,23 @@ fn purge_domain_drafts(
         }
     }
     if clean_orphans && !is_shared && !words_files.is_empty() {
+        let laid_by = laid_by::LaidBy::of_store(layout, store);
         if let Ok(entries) = crate::queue::Queue::new(layout.queue_file.clone()).load_raw() {
             let queued_paths: std::collections::HashSet<PathBuf> = entries
                 .into_iter()
                 .filter_map(|pending| match pending.body {
-                    Some(crate::queue::PendingBody::Source(path)) => Some(path),
+                    Some(crate::queue::PendingBody::Source(path)) => {
+                        Some(laid_by::abs_or_self(&path))
+                    }
                     _ => None,
                 })
                 .collect();
             for path in words_files {
-                if !path.with_extension("copy").exists() && !queued_paths.contains(&path) {
+                let abs = laid_by::abs_or_self(&path);
+                if !path.with_extension("copy").exists()
+                    && !queued_paths.contains(&abs)
+                    && !laid_by.holds_words(&path)
+                {
                     remove_file(&path)?;
                 } else {
                     kept_any = true;
@@ -1585,9 +1592,13 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
         }
         laid_by.give_back(store.domain(), generation)
     })();
-    if let Err(error) = given_back {
-        tracing::warn!(%error, "files: what was laid by of a domain was not all given back");
-    }
+    let give_back_ok = match given_back {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "files: what was laid by of a domain was not all given back");
+            false
+        }
+    };
     if !store.clear_left_if_generation(generation)? && store.left()?.is_some() {
         return Err(local(LocalRefusal::Left {
             domain: store.domain().to_owned(),
@@ -1597,7 +1608,11 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
     let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
     let _ = queue.purge_stale_locked(&layout.live_drafts_dir());
     #[cfg(feature = "module")]
-    crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale_locked(&queue);
+    if give_back_ok {
+        crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale_locked(&queue);
+    }
+    #[cfg(not(feature = "module"))]
+    let _ = give_back_ok;
     Ok(())
 }
 

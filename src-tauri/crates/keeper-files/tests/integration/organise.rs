@@ -496,14 +496,17 @@ fn a_picked_copy_waiting_for_a_left_drive_stays_until_it_is_back() {
     );
     assert!(!layout.queue_file.exists());
 
-    // Even online with `other` holding the same content, `picked.settle` keeps the copy because
-    // the laid-by queue under `dev.state` still names it.
+    // Even with a stray macOS `.DS_Store` regular file inside `laid-by/` and `other` holding the
+    // same content, `picked.settle` keeps the copy because the laid-by queue under `dev.state`
+    // still names it.
+    fs::write(dev.state.path().join("laid-by").join(".DS_Store"), b"mac").expect("ds_store");
     world.store.set_reachable(true);
     let states = [dev.state.path().to_path_buf()];
     let left = picked.settle(picked.left(), std::slice::from_ref(&other.files), &states);
     assert_eq!(left.len(), 1);
     assert!(left[0].waits, "laid-by put keeps the picked copy waiting");
     assert_eq!(fs::read(&copy).expect("copy still on disk"), b"same");
+    let _ = fs::remove_file(dev.state.path().join("laid-by").join(".DS_Store"));
 
     // Rejoin: the laid-by put returns, flushes once, and then `settle` removes the copy.
     keeper_files::local::clear_left(&layout, SERVER_URL, DOMAIN).expect("rejoined");

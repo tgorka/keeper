@@ -5304,9 +5304,10 @@ fn a_copy_nobody_can_say_anything_of_holds_up_nobody() {
     assert_eq!(drive.copies().len(), 1);
 }
 
-/// Blocker 1: Process A has unsent edits, Process B leaves, and the store's membership table is
-/// unreadable when A closes. Even if A's fallback recreates a draft file on disk, it carries
-/// generation 0 and is rejected and purged on rejoin — never recovered or sent.
+/// Process A has unsent edits, Process B leaves, and the store's membership table is
+/// unreadable when A closes. Even if A's fallback recreates a draft file on disk with
+/// generation 0, sweeping while left lays it aside (nothing reaches the server) and
+/// rejoin gives the unsent pre-departure edits back cleanly at generation 1.
 #[test]
 fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     let server = world();
@@ -5371,10 +5372,9 @@ fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     );
 }
 
-/// Blocker 2: Departure commits `mark_left` and increments `departures`, then the process is
-/// killed before deleting `files-queue.json` or `live-drafts/` (or filesystem cleanup fails).
-/// Legacy unstamped files and generation-0 files surviving on disk are all purged on rejoin
-/// and never replayed.
+/// Departure commits `mark_left` and increments `departures`, then the process is killed
+/// before filesystem cleanup runs. Sweeping lays both legacy unstamped and generation-0
+/// unsent queue/draft entries aside while left, and rejoin restores and delivers each once.
 #[test]
 fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let drive = Drive::new();
@@ -5478,7 +5478,62 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     );
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
-    assert!(text(&page).contains("STALE_DRAFT"));
+    let joined = text(&page);
+    assert!(joined.contains("STALE_DRAFT"));
+    assert!(joined.contains("LEGACY_DRAFT"));
+}
+
+/// Regression test for B2: an open `LiveSession` calling `suspend()` or `end()` in the window
+/// AFTER `mark_left_and_purge()` committed in SQLite and BEFORE `purge_domain_drafts()` ran
+/// must release its lock without unlinking the unsent draft, so departure lays it by and rejoin
+/// recovers every unsent word.
+#[test]
+fn open_live_session_closing_mid_leave_never_deletes_unsent_draft() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "MID_LEAVE_WORDS");
+    // Flush the unsent draft onto disk while still a member (holding `self.draft_place`).
+    page.lock().expect("session").suspend();
+    assert!(tablet.keeps_a_draft(), "unsent draft written before leave");
+    // Simulate `leave()` having committed `mark_left_and_purge()` in SQLite BEFORE
+    // `purge_domain_drafts()` has moved the draft into `laid-by/`.
+    let layout = tablet.layout();
+    keeper_files::local::LocalStore::open(&layout.local_db, SERVER, "alpha")
+        .expect("store")
+        .mark_left_and_purge()
+        .expect("mark_left_and_purge");
+    // Active session observes departure during `suspend()` and `end()`: MUST NOT delete draft!
+    page.lock().expect("session").suspend();
+    assert!(
+        tablet.keeps_a_draft(),
+        "close_departed on suspend must not delete an unsent draft before leave lays it by"
+    );
+    page.lock().expect("session").end();
+    assert!(
+        tablet.keeps_a_draft(),
+        "close_departed on end must not delete an unsent draft before leave lays it by"
+    );
+    drop(page);
+    drop(files);
+    // Completing the interrupted departure lays the draft by out of sight.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("sweep");
+    assert!(!tablet.keeps_a_draft(), "laid by while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        1
+    );
+    // Rejoin gives the unsent draft back intact.
+    server.set_offline(&tablet.token, false);
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("rejoin");
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    assert!(
+        text(&reopened).contains("MID_LEAVE_WORDS"),
+        "unsent draft survived open session closing mid-leave"
+    );
 }
 
 /// Blocker 3A: Two writers open the same entry over the same folder before either has a draft,

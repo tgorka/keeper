@@ -1305,17 +1305,25 @@ impl LiveDrafts {
         }
         let words = self.with_ending(WORDS);
         if !words.is_empty() {
+            let state = self.dir.parent().unwrap_or(Path::new(""));
+            let laid_by = LaidBy::of_store(&Layout::under(state), &self.store);
             match queue.load_raw() {
                 Ok(entries) => {
                     let queued_paths: std::collections::HashSet<PathBuf> = entries
                         .into_iter()
                         .filter_map(|pending| match pending.body {
-                            Some(PendingBody::Source(path)) => Some(path),
+                            Some(PendingBody::Source(path)) => {
+                                Some(crate::local::laid_by::abs_or_self(&path))
+                            }
                             _ => None,
                         })
                         .collect();
                     for path in words {
-                        if !path.with_extension(ASIDE).exists() && !queued_paths.contains(&path) {
+                        let abs = crate::local::laid_by::abs_or_self(&path);
+                        if !path.with_extension(ASIDE).exists()
+                            && !queued_paths.contains(&abs)
+                            && !laid_by.holds_words(&path)
+                        {
                             Self::remove(&path);
                         }
                     }
@@ -1394,7 +1402,9 @@ impl LiveDrafts {
             if matches!(membership.is_held(), Ok(false)) {
                 // Whoever laid the domain's drafts by may have been here before this one was written.
                 if draft.holds_unsent() {
-                    if let Err(error) = self.lay_by(owned.path()) {
+                    if let Err(error) = crate::queue::lock_queue_file(&self.queue_file())
+                        .and_then(|_lock| self.lay_by(owned.path()))
+                    {
                         tracing::warn!(%error, "files: a draft of a left domain was not laid by");
                     }
                 } else {

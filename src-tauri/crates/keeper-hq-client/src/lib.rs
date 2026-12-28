@@ -3139,7 +3139,7 @@ impl Hq {
         // An owner that ended without its stop (a fault) may have accepted a
         // write it never published: nothing it holds is counted, and its
         // copy is kept.
-        let mut left: Vec<(String, Unsent)> = Vec::with_capacity(leaving.len());
+        let mut left: Vec<(String, Unsent, u32)> = Vec::with_capacity(leaving.len());
         for (at, (name, replica)) in leaving.iter().enumerate() {
             let path_safe = databases::is_real_database_dir(&data_dir, &server, name)
                 && databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id);
@@ -3192,24 +3192,27 @@ impl Hq {
             // device's rows; pinned files stay in their folders (119.1,
             // DF/AD-13). The search index goes with it, as the text of the
             // same files is in it (JS/AD-2).
-            let left_files = if path_safe {
+            let (left_files, waiting_files) = if path_safe {
                 let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
                 let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
                 let (server_name, domain) = (server.as_str().to_owned(), name.clone());
                 tokio::task::spawn_blocking(move || {
+                    let layout = keeper_files::Layout::under(&state_dir);
                     let index_gone = databases::remove_search_index(&index);
-                    keeper_files::local::leave(
-                        &keeper_files::Layout::under(&state_dir),
-                        &server_name,
-                        &domain,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    index_gone.map_err(|error| error.to_string())
+                    let left = keeper_files::local::leave(&layout, &server_name, &domain)
+                        .map_err(|error| error.to_string())
+                        .and_then(|()| index_gone.map_err(|error| error.to_string()));
+                    let waiting =
+                        keeper_files::local::waiting_of_left(&layout, &server_name, &domain);
+                    (left, waiting)
                 })
                 .await
-                .unwrap_or_else(|error| Err(error.to_string()))
+                .unwrap_or_else(|error| (Err(error.to_string()), 0))
             } else {
-                Err("database directory is not a real directory".to_owned())
+                (
+                    Err("database directory is not a real directory".to_owned()),
+                    0,
+                )
             };
             if let Err(error) = left_files {
                 tracing::warn!(%error, database = name.as_str(), "a left domain's files state could not be deleted");
@@ -3231,7 +3234,7 @@ impl Hq {
                 // not reopen the departed domain's replica.
                 unsent.unreadable = true;
             }
-            left.push((name.clone(), unsent));
+            left.push((name.clone(), unsent, waiting_files));
         }
         // Record departed domains BEFORE `open_all`, and drain stale waiting
         // settings for every leaving domain AND any earlier crashed-departure
@@ -3239,7 +3242,7 @@ impl Hq {
         // omits (never selecting domains in `found_set` such as deferred
         // rejoins!).
         let left_names: std::collections::BTreeSet<String> =
-            left.iter().map(|(name, _)| name.clone()).collect();
+            left.iter().map(|(name, _, _)| name.clone()).collect();
         let mut crashed_omitted: Vec<String> = match (&active_stale, authorization.removed) {
             (Some(ws), false) => ws
                 .entries
@@ -3280,11 +3283,13 @@ impl Hq {
             if inner.generation != generation {
                 return Ok(());
             }
-            for (name, unsent) in &left {
+            for (name, unsent, unsent_files) in &left {
                 inner.dbs.retain(|db| db.name != *name);
                 inner.refusals.remove(name);
                 inner.stores.remove(name);
-                inner.domains.leave(name, *unsent, left_at);
+                inner
+                    .domains
+                    .leave_with_files(name, *unsent, *unsent_files, left_at);
             }
         }
         // Crash recovery for a domain that crashed during a previous departure
@@ -3367,7 +3372,7 @@ impl Hq {
             }
             drop_results.push((name.clone(), drop_ok, replica_present_or_unreadable));
         }
-        for (name, unsent) in &left {
+        for (name, unsent, _) in &left {
             let drop_ok = self.drop_waiting_settings(
                 &data_dir,
                 &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
@@ -3532,8 +3537,9 @@ impl Hq {
                     if let Err(error) = swept {
                         tracing::warn!(%error, database = domain.as_str(), "a left domain's files state could not be swept");
                     }
-                    if waiting_of_left(&layout, &server_name, &domain) > 0 {
-                        waiting.push(domain);
+                    let count = waiting_of_left(&layout, &server_name, &domain);
+                    if count > 0 {
+                        waiting.push((domain, count));
                     }
                 }
                 for (domain, state_dir) in listed {
@@ -3560,9 +3566,14 @@ impl Hq {
                         }
                         // Whoever wrote there late is told of it, too.
                         let left_at = sessions::now_ms();
-                        for name in waiting {
+                        for (name, unsent_files) in waiting {
                             if inner.domains.left.iter().all(|left| left.name != name) {
-                                inner.domains.leave(&name, Unsent::default(), left_at);
+                                inner.domains.leave_with_files(
+                                    &name,
+                                    Unsent::default(),
+                                    unsent_files,
+                                    left_at,
+                                );
                                 news = true;
                             }
                         }

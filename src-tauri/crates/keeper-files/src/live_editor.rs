@@ -2895,7 +2895,7 @@ impl LiveSession {
     fn close_departed(&mut self) {
         self.pending_rebind = None;
         if let Some(place) = self.draft_place.take() {
-            place.remove();
+            place.release_lock_only();
         }
         self.draft_kept = None;
         self.closed = true;
@@ -3171,7 +3171,7 @@ impl LiveSession {
             }
             Err(error) => {
                 if drafts.left() {
-                    place.remove();
+                    place.release_lock_only();
                     self.draft_kept = None;
                     return false;
                 }
