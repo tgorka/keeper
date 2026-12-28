@@ -14,6 +14,7 @@
  * - Deleted saved file: says plainly that the saved file is gone from its drive.
  * - Drive not on this device: says plainly that the drive is not on this device.
  */
+import { askGraph } from "@/lib/ask-graph";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -244,7 +245,7 @@ async function readDomainSaved(
   let read = 0;
   let more = true;
   while (more && read < MOST_FILES) {
-    const answer = await client.call("graph.cypher", {
+    const answer = await askGraph(client, {
       target,
       query: savedQuery(read),
       limit: PAGE,
