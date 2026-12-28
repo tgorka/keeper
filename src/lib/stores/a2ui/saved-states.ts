@@ -15,12 +15,12 @@ import type {
 } from "@/lib/core/gen/modules/a2ui";
 import { reportFrontendError } from "@/lib/crash-report";
 import { isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
-import { keptName } from "@/lib/stores/a2ui/saved-names";
+import { keptName, plainLine } from "@/lib/stores/a2ui/saved-names";
 import { a2uiApp, a2uiCall } from "@/lib/stores/a2ui-app";
 import { draftToTyped, secretDraftPathsOf } from "@/lib/stores/a2ui-mirror";
 
-/** How long a state stays on this device, as `a2uiKeptTtlMs` has it. */
-export const KEPT_SENTENCE = "Kept on this device for 30 days";
+/** How long a state stays on this device at most, as `a2uiKeptTtlMs` has it; a bound may take it before. */
+export const KEPT_SENTENCE = "Kept on this device for up to 30 days";
 
 /** One state kept on this device. */
 export interface DeviceState {
@@ -33,7 +33,7 @@ export interface DeviceState {
   readonly panelId: string;
   /** The surface it was. */
   readonly surfaceId: string;
-  /** The panel's title then: an agent's text. */
+  /** The panel's title then, as one short line: an agent's text. */
   readonly title: string | null;
   /** The surfaces it can take the place of. */
   readonly here: readonly string[];
@@ -66,7 +66,7 @@ export async function deviceStates(surfaceId: string | null): Promise<DeviceStat
       why: kept.why,
       panelId: kept.panel_id,
       surfaceId: kept.surface_id,
-      title: kept.title ?? null,
+      title: kept.title == null ? null : plainLine(kept.title) || null,
       here: kept.here,
       typed: kept.has_typed === true,
     })),
@@ -106,13 +106,15 @@ export interface KeptNow {
   readonly id: string;
   /** What is typed could not be put by with it. */
   readonly withoutTyped: boolean;
+  /** How many states the person saved before it had to make room. */
+  readonly gaveWay: number;
 }
 
 /** Keeps the present state on this device; the panel stays as it is. */
 export async function keepHere(surfaceId: string): Promise<KeptNow> {
   const withTyped = await typedIsKept(surfaceId);
   const kept = await a2uiCall("a2ui.state_keep", { surface_id: surfaceId });
-  return { id: kept.kept_id, withoutTyped: !withTyped };
+  return { id: kept.kept_id, withoutTyped: !withTyped, gaveWay: kept.gave_way ?? 0 };
 }
 
 /** What a saved state is drawn from: a file's text or a kept state. */
@@ -144,12 +146,32 @@ export async function undoDismissal(state: DeviceState): Promise<string> {
   return answer.surface_id;
 }
 
-/** The state the dismissal of `surfaceId` left. */
-export async function dismissedState(surfaceId: string): Promise<DeviceState | null> {
-  const { states } = await deviceStates(surfaceId);
+/** The words of a state whose panel went with it. */
+const WENT: readonly KeptPanel["why"][] = [
+  "dismissed",
+  // It was gone already as the person dismissed it, and this window had not heard of it.
+  "deleted",
+  "evicted",
+  "removed_elsewhere",
+];
+
+/** The state that the panel `surfaceId`, which is gone, left among `states`. */
+export function lastOf({ states }: DeviceStates, surfaceId: string): DeviceState | null {
   const last = states.find((one) => one.surfaceId === surfaceId);
-  return last?.why === "dismissed" ? last : null;
+  return last !== undefined && WENT.includes(last.why) ? last : null;
 }
+
+/** The ids of what the person saved, of `states`. */
+export const savedIn = ({ states }: Pick<DeviceStates, "states">): readonly string[] =>
+  states.filter(({ why }) => why === "saved").map(({ id }) => id);
+
+/** That `states` of what the person saved here before are gone; `null` for none. Which, a bound's order says. */
+export const noLongerKept = (states: number): string | null =>
+  states === 0
+    ? null
+    : states === 1
+      ? "A state you saved here earlier is no longer kept."
+      : `${states} states you saved here earlier are no longer kept.`;
 
 // ── Why not ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -164,9 +186,10 @@ export class NotSaved extends Error {
 }
 
 const WHY: Readonly<Record<string, string>> = {
-  typed_unread: "keeper could not read what you typed. Try again, or save without it.",
-  typed_unkept: "Couldn’t keep what you typed. Nothing was replaced.",
-  a2ui_kept_bytes: "Couldn’t keep the current state. Nothing was replaced.",
+  typed_unread:
+    "What you typed could not be put by, so it cannot go into the file. Try again, or save without it.",
+  typed_unkept: "Couldn’t keep what you typed.",
+  a2ui_kept_bytes: "The current state is too large to be kept on this device.",
   a2ui_surface_limit:
     "As many agent surfaces are open as keeper holds. Dismiss one, then restore this state.",
   a2ui_unknown_kept: "This state is no longer kept.",
@@ -176,7 +199,7 @@ const WHY: Readonly<Record<string, string>> = {
   a2ui_saved_damaged: "This saved state is damaged, so it cannot be restored.",
   a2ui_saved_bytes: "This file is too large to be a saved state.",
   a2ui_typed_owner_changed: "Somebody else is signed in now. Try again.",
-  a2ui_typed_owner_unknown: "keeper does not know who is signed in, so what was typed waits.",
+  a2ui_typed_owner_unknown: "keeper does not know yet who is signed in. Try again.",
   locked: "keeper is locked.",
 };
 
@@ -187,6 +210,12 @@ const reasonOf = (error: unknown): string | null =>
 /** Why it was not done, in keeper's words. */
 export const whyNot = (error: unknown, fallback: string): string =>
   WHY[reasonOf(error) ?? ""] ?? fallback;
+
+/** Why a state was not drawn in a panel's place. That nothing was replaced is said only where a reason says so. */
+export function whyNotReplaced(error: unknown, fallback: string): string {
+  const why = WHY[reasonOf(error) ?? ""];
+  return why === undefined ? fallback : `${why} Nothing was replaced.`;
+}
 
 /** Why a saved state is not drawn; `null` for one that is. */
 export function whyNotDrawn({ drawable, reason }: StateCheckOutput): string | null {

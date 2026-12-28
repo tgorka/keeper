@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "54fae7181ea17b4cff1c490e7c576f84f53dd8b592ca20ecbd5bab3430061e14";
+export const MODULE_DIGEST = "1ac88f5cb7bd14833ac3fc2fc8bb60ad5a0dfb49f9025d876e61119c98caefae";
 
 export type { A2uiBatchVm };
 
@@ -444,6 +444,11 @@ export type StateKeepInput = {
  * person typed on the panel and has not sent. The panel is as it was.
  */
 export type StateKeepOutput = {
+  /**
+   * How many states the person had saved before gave way to it under a bound
+   * (`a2uiKept*`). Omitted for none, and where it cannot be told.
+   */
+  gave_way?: number;
   /**
    * When it was kept, in ms since the epoch.
    */

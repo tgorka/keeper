@@ -594,11 +594,16 @@ mod tests {
             .iter()
             .find(|s| s.category == "Navigation")
             .expect("Navigation section");
+        // The two of an agent's panels open no view: they stand in a section of their own.
+        let of_panels = [
+            keeper_a2ui::SAVE_STATE_ACTION,
+            keeper_a2ui::SAVED_STATES_ACTION,
+        ];
         for id in full_ids {
-            assert!(
-                nav.items.iter().any(|item| item.id == id),
-                "Navigation section missing `{id}`"
-            );
+            let in_navigation = nav.items.iter().any(|item| item.id == id);
+            assert_eq!(in_navigation, !of_panels.contains(&id), "`{id}`");
+            let somewhere = sections.iter().flat_map(|section| &section.items);
+            assert!(somewhere.into_iter().any(|item| item.id == id), "`{id}`");
         }
     }
 

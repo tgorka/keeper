@@ -13,26 +13,61 @@ export const PANELS_FOLDER = "files/panels";
 
 /** The longest name of a file, without its ending, and of a folder. */
 const NAME_MAX = 80;
+/** The most a drive takes for one name, in UTF-8. */
+const NAME_MAX_BYTES = 255;
 
 /** Whatever has no place in a name: spaces, separators, brackets, and what a drive or a link reads. */
 const NOT_IN_A_NAME = /[\s\p{Z}\p{C}/\\()[\]{}<>:"'`|?*#%^&=,;]+/gu;
 
-/** `text` as a part of a file's name, at most `max` long; empty where nothing of it may stand there. */
-export function nameSafe(text: string, max: number = NAME_MAX): string {
+const bytesOf = (text: string): number => new TextEncoder().encode(text).byteLength;
+
+/**
+ * `text` as a part of a file's name, at most `max` characters and `maxBytes` long; empty where nothing of it
+ * may stand there. A clock keeps its look: `07:52` is `07.52`, there and wherever it is shown again.
+ */
+export function nameSafe(
+  text: string,
+  max: number = NAME_MAX,
+  maxBytes: number = NAME_MAX_BYTES,
+): string {
   const clean = text
     .normalize("NFC")
+    .replace(/(\d):(?=\d)/g, "$1.")
     .replace(NOT_IN_A_NAME, "-")
     .replace(/-{2,}/g, "-")
     .replace(/^[-.]+/, "");
   // By whole characters: half of a pair is no text.
-  return [...clean]
-    .slice(0, max)
-    .join("")
-    .replace(/[-.]+$/, "");
+  const kept = [...clean].slice(0, max);
+  while (bytesOf(kept.join("")) > maxBytes) kept.pop();
+  return kept.join("").replace(/[-.]+$/, "");
+}
+
+/**
+ * `text` that somebody else may have written, as one line of at most `max` characters: nothing in it hides,
+ * turns the line around or runs on. Who shows it sets it apart (`<bdi>`).
+ */
+export function plainLine(text: string, max: number = NAME_MAX): string {
+  const line = [
+    ...text
+      .replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  ];
+  return line.length > max ? `${line.slice(0, max - 1).join("")}…` : line.join("");
+}
+
+/** Letters written from right to left: they would turn the words of a sentence around them. */
+const RIGHT_TO_LEFT =
+  /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u;
+
+/** {@link plainLine} for the inside of a sentence that is text alone, set apart where it has to be. */
+export function apart(text: string, max?: number): string {
+  const line = plainLine(text, max);
+  return RIGHT_TO_LEFT.test(line) ? `\u2068${line}\u2069` : line;
 }
 
 /** A name as a person reads it. */
-export const shownName = (name: string): string => name.replace(/-/g, " ").trim();
+export const shownName = (name: string): string => plainLine(name.replace(/-/g, " "));
 
 const two = (n: number): string => String(n).padStart(2, "0");
 
@@ -44,7 +79,7 @@ export function timeInName(at: Date): string {
 
 /** What the field of the name proposes: never anything of the panel's. */
 export const proposedName = (at: Date): string =>
-  `Saved at ${two(at.getHours())}:${two(at.getMinutes())}`;
+  `Saved at ${two(at.getHours())}.${two(at.getMinutes())}`;
 
 const ENDING = ".panel.json";
 
@@ -52,15 +87,15 @@ const ENDING = ".panel.json";
 export function fileName(at: Date, name: string, again = 1): string {
   const time = timeInName(at);
   const number = again > 1 ? `-${again}` : "";
-  const room = NAME_MAX - time.length - 1 - number.length;
-  const safe = nameSafe(name, room);
+  const around = time.length + 1 + number.length;
+  const safe = nameSafe(name, NAME_MAX - around, NAME_MAX_BYTES - around - ENDING.length);
   return `${time}${safe === "" ? "" : `-${safe}`}${number}${ENDING}`;
 }
 
 /** The folder `wanted` names; `again` counts from 2 where another panel has that one. */
 export function folderName(wanted: string, again = 1): string {
   const number = again > 1 ? `-${again}` : "";
-  const safe = nameSafe(wanted, NAME_MAX - number.length);
+  const safe = nameSafe(wanted, NAME_MAX - number.length, NAME_MAX_BYTES - number.length);
   return `${safe === "" ? "Panel" : safe}${number}`;
 }
 
@@ -110,7 +145,7 @@ const KEPT_NAMES: Record<KeptWhy, string> = {
   replaced_by_person: "Before your change",
   dismissed: "When you dismissed it",
   deleted: "Before its agent removed it",
-  replaced: "Before its agent redrew it",
+  replaced: "Before its agent changed it",
   evicted: "Before it gave its place to another",
   refused: "As keeper found it at a start",
   changed_elsewhere: "Before another device changed it",

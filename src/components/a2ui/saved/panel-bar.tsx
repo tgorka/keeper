@@ -11,10 +11,11 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { createPortal } from "react-dom";
 import { BAR_CLASS, type PanelBarProps } from "@/components/a2ui/surface-host";
 import { Button } from "@/components/ui/button";
+import { savedIn } from "@/lib/stores/a2ui/saved-states";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { cn } from "@/lib/utils";
-import { barOpened, barUsed, type OpenBar } from "./open-bars";
+import { barOpened, barUsed, type OpenBar, rememberSaved } from "./open-bars";
 import type { SavedView, StatesProps } from "./saved-pane";
 import { usePanelStates } from "./use-panel-states";
 
@@ -32,6 +33,8 @@ const CHEVRON = "@max-[340px]/panel:hidden";
 /** What was done, said in the bar, with the way back where there is one. */
 export interface Notice {
   readonly text: string;
+  /** The panel it is about. */
+  readonly surfaceId?: string;
   readonly undo?: () => Promise<void>;
 }
 
@@ -80,8 +83,11 @@ export default function PanelBar({
   useEffect(() => () => onCover({ inert: false, hidden: false }), [onCover]);
 
   const { reload } = states;
+  /** The focus is on its way back to the bar. */
+  const returning = useRef(0);
   const open = useCallback(
     (next: SavedView) => {
+      cancelAnimationFrame(returning.current);
       setNotice(null);
       setView(next);
       // Another device may have saved one since, and an agent's change left one.
@@ -90,10 +96,18 @@ export default function PanelBar({
     [reload],
   );
   const me = useMemo<OpenBar>(
-    () => ({ surfaceId, save: () => open({ kind: "save" }) }),
+    () => ({
+      surfaceId,
+      save: () => open({ kind: "save" }),
+      focus: () => list.current?.focus(),
+    }),
     [surfaceId, open],
   );
   useEffect(() => barOpened(me), [me]);
+  const { device } = states;
+  useEffect(() => {
+    if (device !== null && device !== "failed") rememberSaved(surfaceId, savedIn(device));
+  }, [surfaceId, device]);
   const used = () => barUsed(me);
 
   /** Closes the pane and gives the focus back to what opened it. */
@@ -101,7 +115,7 @@ export default function PanelBar({
     const from = view?.kind === "save" ? save : list;
     setView(null);
     // Once the drawing can be reached again.
-    requestAnimationFrame(() => from.current?.focus());
+    returning.current = requestAnimationFrame(() => from.current?.focus());
   }, [view?.kind]);
 
   const here = entry !== null;

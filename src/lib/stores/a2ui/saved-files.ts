@@ -22,6 +22,7 @@ import {
   readFileName,
 } from "@/lib/stores/a2ui/saved-names";
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
+import { logSaved } from "@/lib/stores/a2ui/saved-states";
 
 /** What is asked of a drive here. */
 export type StateFiles = Pick<PageFiles, "list" | "folder" | "put" | "bring" | "text">;
@@ -170,24 +171,51 @@ export interface NewState {
   readonly folder: { readonly path: string } | { readonly wanted: string };
   readonly name: string;
   readonly at: Date;
-  /** The whole text, as `a2ui.state_export` made it; a second try gives the same one. */
+  /** The whole text, as `a2ui.state_export` made it. */
   readonly text: string;
 }
 
-export interface SavedFile {
-  readonly state: FileState;
+/** A file that was sent and of which nobody said yet what became of it: its place and its very bytes. */
+export interface OpenSave {
+  readonly place: DrivePlace;
   readonly folder: string;
-  /** The drive has it; `false`: this device sends it when it can. */
-  readonly there: boolean;
-  /** Somebody of the drive decides first whether it is taken. */
-  readonly proposed: boolean;
+  readonly path: string;
+  readonly name: string;
+  readonly at: Date;
+  readonly text: string;
 }
+
+export type SaveEnd =
+  /** The drive has it. */
+  | { readonly kind: "saved"; readonly place: DrivePlace; readonly state: FileState }
+  /**
+   * It is on its way: it lies in this device's queue, it was sent and is in no listing yet, or somebody of the
+   * drive decides first (`proposed`).
+   */
+  | {
+      readonly kind: "waiting";
+      readonly place: DrivePlace;
+      readonly path: string;
+      readonly name: string;
+      readonly proposed: boolean;
+      /** The drive's server was not reached: it goes with the next connection. */
+      readonly queued: boolean;
+      /** The server refused it and it stays in the queue all the same: why, `""` where nobody says. */
+      readonly refused: string | null;
+    }
+  /** It may be on the drive, in the queue or nowhere; {@link askAgain} asks. */
+  | { readonly kind: "unknown"; readonly open: OpenSave };
+
+const fold = (name: string) => name.normalize("NFC").toLowerCase();
+
+/** Whether the file at `path` is by its name the one sent as `sent`, or a copy a drive laid beside that. */
+export const mayBe = (path: string, sent: string): boolean =>
+  fold(path) === fold(sent) || fold(path).startsWith(fold(sent).replace(/\.json$/, ""));
 
 /** The folder a new panel gets: one of that name nobody else's states lie in. */
 async function freeFolder(files: StateFiles, { place, panelId }: NewState, wanted: string) {
   const { drive } = place;
   const found = (await files.list({ drive, path: PANELS_FOLDER })) ?? [];
-  const fold = (name: string) => name.normalize("NFC").toLowerCase();
   for (let again = 1; again <= MOST_OF_A_NAME; again += 1) {
     const name = folderName(wanted, again);
     const taken = found.find((one) => fold(one.name) === fold(name));
@@ -201,61 +229,184 @@ async function freeFolder(files: StateFiles, { place, panelId }: NewState, wante
 }
 
 /**
- * Writes one new file and answers where it lies. Never over another: where the name is taken it is counted
- * up, but for a file that holds these very bytes, which is this save, tried again after an answer that was
- * lost.
+ * The file of these very bytes in its folder: under its own name, or beside it where the drive put a copy.
+ * `taken`: another file has the name. `null`: it is not there, or nobody can say.
  */
-export async function saveState(files: StateFiles, ask: NewState): Promise<SavedFile> {
-  const { place, name, at, text } = ask;
+async function findOwn(
+  files: StateFiles,
+  { place, folder, path, text }: OpenSave,
+): Promise<FileEntry | "taken" | null> {
+  const listed = statesIn((await files.list({ drive: place.drive, path: folder })) ?? []);
+  let taken = false;
+  for (const entry of listed) {
+    if (!mayBe(entry.path, path)) continue;
+    const named = fold(entry.path) === fold(path);
+    if ((await textOf(files, entry.id)) === text) return entry;
+    taken ||= named;
+  }
+  return taken ? "taken" : null;
+}
+
+/** Refusals of a put that come before anything is queued. */
+const surelyNot = ({ kind }: FileRefusal): boolean =>
+  ["not_understood", "outdated", "not_held"].includes(kind);
+
+/** Refusals that are the drive's last word on a file, as `keeper-files` takes the put out of its queue for them. */
+const plain = ({ kind }: FileRefusal): boolean => ["forbidden", "too_large"].includes(kind);
+
+/** The drive said no, and the file is not there. Whether the put is out of the queue the next sending tells. */
+interface Refused {
+  readonly kind: "refused";
+  readonly refusal: FileRefusal;
+}
+
+/**
+ * Sends the file once. `sent`: it was sent before, and what became of that is not known; a name that is taken
+ * and in no listing is then its own, which is on its way. `taken`: another's has the name.
+ */
+async function attempt(
+  files: StateFiles,
+  open: OpenSave,
+  sent: boolean,
+): Promise<SaveEnd | Refused | "taken"> {
+  const { place, path, name, at, text } = open;
+  const saved = (id: string, where: string): SaveEnd => ({
+    kind: "saved",
+    place,
+    state: { from: "drive", id, place, name, at, path: where },
+  });
+  const waiting = (how: { proposed?: boolean; queued?: boolean; refused?: string }): SaveEnd => ({
+    kind: "waiting",
+    place,
+    path,
+    name,
+    proposed: how.proposed ?? false,
+    queued: how.queued ?? false,
+    refused: how.refused ?? null,
+  });
+  const unknown: SaveEnd = { kind: "unknown", open };
+  /** Looks for it on the drive; a drive that cannot be looked at says nothing. */
+  const look = () =>
+    findOwn(files, open).catch((error: unknown) => {
+      logSaved("a2ui.save_look", error);
+      return undefined;
+    });
+  try {
+    // An agent drew what is in it: it is not the person's own writing.
+    const put = await files.put({ drive: place.drive, path }, new TextEncoder().encode(text), {
+      written: false,
+    });
+    if (put.kind === "saved") return saved(put.entryId, path);
+    if (put.kind === "waiting") return waiting(put);
+    // The name was taken meanwhile, and the drive laid these bytes beside it.
+    const own = await look();
+    return own && own !== "taken" ? saved(own.id, own.path) : unknown;
+  } catch (error: unknown) {
+    const refusal = refusalOf(error);
+    logSaved("a2ui.save_put", refusal);
+    // Out of the queue, or never in it. One sent before may have arrived, and the listing not know it yet.
+    if (!sent && (refusal.outcome === "dropped" || surelyNot(refusal))) throw refusal;
+    // It may have been queued before it failed, or the answer alone was lost.
+    const own = await look();
+    if (own && own !== "taken") return saved(own.id, own.path);
+    if (refusal.outcome === "refused") {
+      return waiting({ refused: WHY_NOT_SAVED[refusal.kind] ?? "" });
+    }
+    if (own === null && plain(refusal)) return { kind: "refused", refusal };
+    if (refusal.kind !== "exists") return unknown;
+    // The first time these bytes were sent, and to a name that has another's: nothing of them is there.
+    if (!sent) return "taken";
+    return own === null ? waiting({}) : unknown;
+  }
+}
+
+/**
+ * Sends the file until something is known of it, three times at most: once more after an end that is not known,
+ * and once more after a plain refusal. The same refusal twice is the end of it, for had the put before been
+ * queued, its name would be taken: it throws then, and nothing is left on its way.
+ */
+async function send(files: StateFiles, open: OpenSave, sent: boolean): Promise<SaveEnd | "taken"> {
+  let before: "unknown" | "refused" | null = sent ? "unknown" : null;
+  for (;;) {
+    const end = await attempt(files, open, before !== null);
+    if (end === "taken") return end;
+    if (end.kind === "refused") {
+      if (before === "refused") throw end.refusal;
+    } else if (end.kind !== "unknown" || before !== null) return end;
+    before = end.kind;
+  }
+}
+
+/**
+ * Asks what became of a file that was sent. With `maySend` false it only looks for it; else it sends it once
+ * more where it is not there, the same bytes under the same name, which makes no second one. Throws where the
+ * drive refuses it and nothing of it is on its way.
+ */
+export async function askAgain(
+  files: StateFiles,
+  open: OpenSave,
+  maySend: boolean,
+): Promise<SaveEnd> {
+  const own = await findOwn(files, open).catch((error: unknown) => {
+    logSaved("a2ui.save_look", error);
+    return null;
+  });
+  if (own !== null && own !== "taken") {
+    const { place, name, at } = open;
+    const state: FileState = { from: "drive", id: own.id, place, name, at, path: own.path };
+    return { kind: "saved", place, state };
+  }
+  const unknown: SaveEnd = { kind: "unknown", open };
+  if (!maySend || own === "taken") return unknown;
+  const end = await send(files, open, true);
+  return end === "taken" ? unknown : end;
+}
+
+/**
+ * Writes one new file, never over another: where somebody else's has the name it is counted up. Throws only
+ * where nothing of it is there or on its way; whatever else goes wrong is told as what is known of it.
+ */
+export async function saveState(files: StateFiles, ask: NewState): Promise<SaveEnd> {
+  const { place, at, text } = ask;
   const { drive } = place;
   const folder =
-    "path" in ask.folder ? ask.folder.path : await freeFolder(files, ask, ask.folder.wanted);
+    "path" in ask.folder
+      ? ask.folder.path
+      : ((await folderOf(files, place, ask.panelId, ask.folder.wanted))?.path ??
+        (await freeFolder(files, ask, ask.folder.wanted)));
   await files.folder(drive, folder);
-  const bytes = new TextEncoder().encode(text);
-  const saved = (id: string, path: string, there: boolean, proposed = false): SavedFile => ({
-    state: {
-      from: "drive",
-      id,
-      place,
-      name: readFileName(path.slice(folder.length + 1)).name,
-      at,
-      path,
-    },
-    folder,
-    there,
-    proposed,
-  });
   for (let again = 1; again <= MOST_OF_A_NAME; again += 1) {
-    const file = fileName(at, name, again);
-    const path = `${folder}/${file}`;
-    try {
-      // An agent drew what is in it: it is not the person's own writing.
-      const put = await files.put({ drive, path }, bytes, { written: false });
-      if (put.kind === "copy") throw new FileRefusal("exists", "the name was taken meanwhile");
-      const waits = put.kind === "waiting";
-      return saved(put.entryId, path, !waits, waits && put.proposed);
-    } catch (error: unknown) {
-      if (refusalOf(error).kind !== "exists") throw error;
-      const listed = (await files.list({ drive, path: folder })) ?? [];
-      const fold = (one: string) => one.normalize("NFC").toLowerCase();
-      const there = listed.find((one) => fold(one.name) === fold(file));
-      if (there !== undefined && (await textOf(files, there.id)) === text) {
-        return saved(there.id, there.path, true);
-      }
-    }
+    const file = fileName(at, ask.name, again);
+    const { name } = readFileName(file);
+    const open: OpenSave = { place, folder, path: `${folder}/${file}`, name, at, text };
+    const end = await send(files, open, false);
+    if (end !== "taken") return end;
   }
   throw new FileRefusal("exists", "every number of this name is taken");
 }
 
 const WHY_NOT_SAVED: Partial<Record<RefusalKind, string>> = {
   offline: "The drive cannot be reached right now.",
-  not_held: "The drive is not on this device any more.",
+  not_held: "This device has no access to the drive.",
   forbidden: "You may not write to this drive.",
   too_large: "This state is too large for the drive.",
   outdated: "keeper’s service is older than this window. Restart keeper.",
-  exists: "This name is taken. Give it another one.",
+  exists: "The name of the file or of its folder is taken. Give it another one.",
 };
 
-/** Why a drive did not do it, in keeper's own words: its message may name a file. */
-export const driveSentence = (error: unknown): string =>
-  WHY_NOT_SAVED[refusalOf(error).kind] ?? "The drive did not take it.";
+/** Why a state was not written to a drive, in keeper's own words: the drive's message may name a file. */
+export const whyNotWritten = (error: unknown): string =>
+  WHY_NOT_SAVED[refusalOf(error).kind] ?? "Something went wrong on the way to the drive.";
+
+const WHY_NOT_READ: Partial<Record<RefusalKind, string>> = {
+  offline: "The drive cannot be reached right now.",
+  not_held: "This device has no access to the drive.",
+  gone: "It is not on the drive.",
+  forbidden: "You may not read it.",
+  too_large: "It is too large to be read here.",
+  not_text: "It is no text.",
+};
+
+/** Why something of a drive was not read. */
+export const whyNotRead = (error: unknown): string =>
+  WHY_NOT_READ[refusalOf(error).kind] ?? "Something went wrong on the way from the drive.";

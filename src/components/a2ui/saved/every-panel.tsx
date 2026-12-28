@@ -7,9 +7,21 @@ import { createRoot } from "react-dom/client";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import type { Notice } from "./panel-bar";
 import { SavedList } from "./saved-list";
 import { SavedRead } from "./saved-read";
+import { wayTo } from "./say";
 import { rowKey, type SavedRow, usePanelStates } from "./use-panel-states";
+
+/** What was done, over the window; with the way to the panel where it is not on the screen. */
+async function say({ text, undo, surfaceId }: Notice): Promise<void> {
+  if (undo) {
+    toast(text, { action: { label: "Undo", onClick: () => void undo() } });
+    return;
+  }
+  const show = surfaceId === undefined ? null : await wayTo(surfaceId);
+  toast(text, show === null ? undefined : { action: show });
+}
 
 function EveryPanel({ onGone }: { onGone: () => void }) {
   const [open, setOpen] = useState(true);
@@ -36,7 +48,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
         <div className="flex flex-col gap-0.5 px-4 pt-4 pr-12">
           <DialogTitle>Saved states of agent surfaces</DialogTitle>
           <DialogDescription className="text-sm text-muted-foreground">
-            Open one to look at it, or to restore it.
+            Open one to look at it, and to restore it where that can be done.
           </DialogDescription>
         </div>
         <div
@@ -49,7 +61,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
             states={states}
             at={at}
             shown={row === null}
-            everyPanel
+            surfaceId={null}
             onOpen={(next) => {
               setAt(rowKey(next));
               setRow(next);
@@ -63,11 +75,8 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
             surfaceId={null}
             onBack={() => setRow(null)}
             onDone={(notice) => {
-              if (notice !== null) {
-                const { text, undo } = notice;
-                toast(text, undo && { action: { label: "Undo", onClick: () => void undo() } });
-              }
               setOpen(false);
+              if (notice !== null) void say(notice);
             }}
           />
         )}

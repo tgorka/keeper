@@ -18,7 +18,7 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
-import { dismissA2uiSurface } from "@/lib/stores/a2ui-app";
+import { dismissA2uiSurface, slotOfSurface } from "@/lib/stores/a2ui-app";
 import { cn } from "@/lib/utils";
 
 /** Dismiss's visible word, in every host. */
@@ -104,13 +104,15 @@ export function A2uiSurfaceHost({
   const [dismissing, setDismissing] = useState(false);
   // A second press before the first re-render must not send a second delete.
   const pending = useRef(false);
-  const onDismiss = () => {
+  const onDismiss = (byKey: boolean) => {
     if (pending.current) return;
+    // Gone, it would not tell.
+    const slot = slotOfSurface(surfaceId);
     pending.current = true;
     setDismissing(true);
     void dismissA2uiSurface(surfaceId)
       .then(async (gone) => {
-        if (gone) await (await import("./saved/say")).sayDismissed(surfaceId);
+        if (gone) await (await import("./saved/say")).sayDismissed(surfaceId, { slot, byKey });
       })
       .catch(logFailure("a2ui.dismissed"))
       .finally(() => {
@@ -133,7 +135,7 @@ export function A2uiSurfaceHost({
         aria-label={dismissName}
         aria-busy={dismissing}
         disabled={dismissing}
-        onClick={onDismiss}
+        onClick={(event) => onDismiss(event.detail === 0)}
       >
         {A2UI_DISMISS_LABEL}
       </Button>

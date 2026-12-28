@@ -1,7 +1,9 @@
 /**
  * An in-memory drive behind the Core API's `files.*`, `app.domains` and `accounts.domains` and the shell's
  * reads of its cache, for the tests of saved panels and the dev page only. It keeps names as a drive does
- * (one name once in a folder, whatever its case) and knows nothing of rights, revisions or conflicts.
+ * (one name once in a folder, whatever its case) and has the queue of `keeper-files`: a put is queued first,
+ * may fail after that, holds its name while it waits, is in no listing then, and goes with the next flush; one
+ * the server refuses is out of it again. It knows nothing of revisions.
  */
 import type { CoreClient } from "@/lib/core";
 import type { DomainAnswer, DomainsAnswer } from "@/lib/core/gen/modules/accounts";
@@ -19,6 +21,11 @@ export interface MemoryDomain {
   /** What its server says of saved panels; left out where it says nothing. */
   readonly saidOutside?: boolean;
   readonly writable?: boolean;
+  /**
+   * What the server answers every new file and folder with, as `keeper-files` hands it on: the put is out of the
+   * queue again, and nothing the device lists says so beforehand.
+   */
+  readonly refuses?: "files.not_editor" | "files.too_large";
 }
 
 interface Entry {
@@ -45,11 +52,27 @@ export interface MemoryDrive {
   write(domain: string, path: string, text: string): string;
   setDomains(domains: readonly MemoryDomain[]): void;
   setState(state: DomainsAnswer["state"]): void;
-  /** Every `files.*` and every read of a body is refused for want of a connection. */
+  /** No server: folders cannot be made and bodies not fetched; a put waits in the queue. */
   setOffline(offline: boolean): void;
-  /** The next put arrives, and its answer is lost on the way. */
-  loseNextAnswer(): void;
+  /** Nothing is answered any more, whatever becomes of what was asked. */
+  setSilent(silent: boolean): void;
+  /**
+   * What becomes of the next put. `lost`: it arrives, and its answer does not. `failed`: it is queued, and
+   * fails then. `refused`: the server refuses it, and it stays queued, as a file whose folder was removed there
+   * does; a plain refusal is `refuses` of the domain. `turned_away`: the connection is refused with the
+   * same words, and the put stays queued. `dropped`: it is out of the queue again.
+   * `silent`: it is queued, and nothing is answered from then on.
+   */
+  nextPut(end: NextPut): void;
+  /** What waits goes to the drive; one whose name was taken meanwhile lies beside it. */
+  flush(): void;
+  /** What waited is gone, as if the service had stopped before it was written down. */
+  emptyQueue(): void;
+  /** The paths of what waits on this device. */
+  waiting(): readonly string[];
 }
+
+export type NextPut = "lost" | "failed" | "refused" | "turned_away" | "dropped" | "silent";
 
 const refusal = (code: string, reason: string): CoreError & Error =>
   Object.assign(new Error(`${code} ${reason}`), { code, reason, retryable: false }) as CoreError &
@@ -62,7 +85,9 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
   let held = domains;
   let state: DomainsAnswer["state"] = "current";
   let offline = false;
-  let lose = false;
+  let silent = false;
+  let next: NextPut | null = null;
+  let queue: { domain: string; path: string; text: string }[] = [];
   let made = 0;
   const calls: { operation: string; input: unknown }[] = [];
   const entries = new Map<string, Map<string, Entry>>();
@@ -88,6 +113,10 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
   };
   const reached = () => {
     if (offline) throw refusal("UNAVAILABLE", "offline");
+  };
+  const refused = (domain: string) => {
+    const why = held.find(({ name }) => name === domain)?.refuses;
+    if (why !== undefined) throw refusal("REFUSED", why);
   };
   const shown = (domain: string, { id, path, dir, at, text }: Entry) => ({
     id,
@@ -137,32 +166,54 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       return { entries: inside.map((entry) => shown(domain, entry)) };
     },
     "files.mkdir": ({ drive, path }) => {
-      reached();
       const [domain, at] = [String(drive), String(path)];
+      if (new TextEncoder().encode(at.slice(at.lastIndexOf("/") + 1)).byteLength > 255) {
+        throw refusal("INVALID_ARGUMENT", "bad_name");
+      }
       const there = of(domain).get(fold(at));
       if (there?.dir === true) return { outcome: "already_exists", id: there.id, path: there.path };
       if (there !== undefined) throw refusal("CONFLICT", "files.exists");
       const above = parentOf(at);
       if (above !== "" && !of(domain).has(fold(above))) throw refusal("NOT_FOUND", "no_entry");
+      // What the device has already it answers by itself; only a new one is the server's.
+      reached();
+      refused(domain);
       return { outcome: "created", id: add(domain, at, true).id, path: at };
     },
     "files.put": ({ drive, path, content, create }) => {
-      reached();
       const [domain, at] = [String(drive), String(path)];
       if (create !== true) throw refusal("INVALID_ARGUMENT", "a file is never written over here");
-      if (of(domain).has(fold(at))) throw refusal("CONFLICT", "files.exists");
-      const bytes = Uint8Array.from(atob(String(content)), (char) => char.charCodeAt(0));
-      const entry = add(domain, at, false, new TextDecoder().decode(bytes));
-      if (lose) {
-        lose = false;
-        throw refusal("UNAVAILABLE", "unanswered");
+      const name = at.slice(at.lastIndexOf("/") + 1);
+      if (new TextEncoder().encode(name).byteLength > 255) {
+        throw refusal("INVALID_ARGUMENT", "bad_name");
       }
+      const waits = queue.some((one) => one.domain === domain && fold(one.path) === fold(at));
+      if (waits || of(domain).has(fold(at))) throw refusal("CONFLICT", "files.exists");
+      const bytes = Uint8Array.from(atob(String(content)), (char) => char.charCodeAt(0));
+      const text = new TextDecoder().decode(bytes);
+      if (!offline) refused(domain);
+      const end = next;
+      next = null;
+      if (end === "dropped") return { outcome: "dropped", dropped: "source_gone" };
+      const stays: readonly (NextPut | null)[] = ["failed", "refused", "turned_away", "silent"];
+      if (offline || stays.includes(end)) {
+        queue.push({ domain, path: at, text });
+        if (end === "silent") silent = true;
+        if (end === "refused") return { outcome: "refused", refused: "files.not_editor" };
+        if (end === "turned_away") throw refusal("REFUSED", "sync.forbidden");
+        if (end !== null) throw refusal("INTERNAL", "store_uncertain");
+        made += 1;
+        return { outcome: "queued", entry_id: `entry-${made}` };
+      }
+      const entry = add(domain, at, false, text);
+      if (end === "lost") throw refusal("UNAVAILABLE", "unanswered");
       return { outcome: "accepted", entry_id: entry.id, revision: "1" };
     },
   };
   const client = {
     async call(operation: string, input: unknown) {
       calls.push({ operation, input });
+      if (silent) throw refusal("UNAVAILABLE", "unanswered");
       const answer = operations[operation];
       if (answer === undefined) throw refusal("NOT_FOUND", "unknown_operation");
       return answer((input ?? {}) as Record<string, unknown>);
@@ -200,17 +251,32 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       folders(domain, path);
       return add(domain, path, false, text).id;
     },
-    setDomains(next) {
-      held = next;
+    setDomains(domains) {
+      held = domains;
     },
-    setState(next) {
-      state = next;
+    setState(of) {
+      state = of;
     },
-    setOffline(next) {
-      offline = next;
+    setOffline(is) {
+      offline = is;
     },
-    loseNextAnswer() {
-      lose = true;
+    setSilent(is) {
+      silent = is;
     },
+    nextPut(end) {
+      next = end;
+    },
+    flush() {
+      const gone = queue;
+      queue = [];
+      for (const { domain, path, text } of gone) {
+        const taken = of(domain).has(fold(path));
+        add(domain, taken ? path.replace(/\.json$/i, " (copy).json") : path, false, text);
+      }
+    },
+    emptyQueue() {
+      queue = [];
+    },
+    waiting: () => queue.map(({ path }) => path),
   };
 }

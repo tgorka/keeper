@@ -7,7 +7,10 @@
  */
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { mayBe } from "@/lib/stores/a2ui/saved-files";
 import { shownName } from "@/lib/stores/a2ui/saved-names";
+import { placeKey } from "@/lib/stores/a2ui/saved-places";
+import { letGoOfArrived, savesThatWait } from "@/lib/stores/a2ui/saves-on-their-way";
 import { cn } from "@/lib/utils";
 import { fullTime, listTime } from "./times";
 import { type PanelStates, rowKey, type SavedRow } from "./use-panel-states";
@@ -18,8 +21,8 @@ export interface SavedListProps {
   readonly at: string | null;
   /** It is on the screen: the focus goes to its row then. */
   readonly shown: boolean;
-  /** Every panel's: a row then names its panel. */
-  readonly everyPanel: boolean;
+  /** The panel's; `null` for every panel's: a row then names its panel. */
+  readonly surfaceId: string | null;
   readonly onOpen: (row: SavedRow) => void;
 }
 
@@ -42,8 +45,7 @@ function Row({
   onOpen: () => void;
 }) {
   const panel = everyPanel ? panelOf(row) : null;
-  const typed = row.from === "device" && row.typed ? "With what you typed" : null;
-  const more = [panel, typed].filter((one) => one !== null).join(" · ");
+  const typed = row.from === "device" && row.typed;
   return (
     <li>
       <button
@@ -55,7 +57,7 @@ function Row({
       >
         <span className="flex w-full min-w-0 flex-wrap items-baseline justify-between gap-x-3">
           <span className="min-w-0 break-words text-sm font-medium text-foreground">
-            {row.name}
+            <bdi>{row.name}</bdi>
           </span>
           {row.at !== null && (
             <time
@@ -67,8 +69,12 @@ function Row({
             </time>
           )}
         </span>
-        {more !== "" && (
-          <span className="min-w-0 break-words text-meta text-muted-foreground">{more}</span>
+        {(panel !== null || typed) && (
+          <span className="min-w-0 break-words text-meta text-muted-foreground">
+            {panel !== null && <bdi>“{panel}”</bdi>}
+            {panel !== null && typed && " · "}
+            {typed && "With what you typed"}
+          </span>
         )}
       </button>
     </li>
@@ -104,17 +110,29 @@ function Group({ title, count, children }: { title: string; count: number; child
   );
 }
 
-export function SavedList({ states, at, shown, everyPanel, onOpen }: SavedListProps) {
+export function SavedList({ states, at, shown, surfaceId, onOpen }: SavedListProps) {
   const { device, drives, drivesFailed, reload } = states;
+  const everyPanel = surfaceId === null;
   const box = useRef<HTMLDivElement>(null);
   const top = useRef<HTMLHeadingElement>(null);
   const kept = device === null || device === "failed" ? [] : device.states;
-  const rows: SavedRow[] = [...(drives ?? []).flatMap((group) => group.states), ...kept];
+  const files = (drives ?? []).flatMap((group) => group.states);
+  const rows: SavedRow[] = [...files, ...kept];
   const keys = rows.map(rowKey);
   const [moved, setMoved] = useState<string | null>(null);
   const wanted = moved ?? at;
   const stop = wanted !== null && keys.includes(wanted) ? wanted : (keys[0] ?? null);
   const reading = device === null || drives === null;
+  const groups = drives ?? [];
+  const places = ["this device", ...groups.map(({ place }) => place.label)].join(" or on ");
+  const sent = surfaceId === null ? [] : savesThatWait(surfaceId);
+  const arrived = sent.filter(({ path }) => files.some((file) => mayBe(file.path, path)));
+  const waits = sent.filter((one) => !arrived.includes(one));
+  useEffect(() => letGoOfArrived(arrived));
+  // Only a drive that was read tells that a file is not there yet.
+  const arriving = waits.filter((one) =>
+    groups.some(({ place, failed }) => failed === null && placeKey(place) === placeKey(one.place)),
+  );
 
   const rowOf = (key: string) =>
     [...(box.current?.querySelectorAll<HTMLElement>("[data-saved-row]") ?? [])].find(
@@ -170,6 +188,7 @@ export function SavedList({ states, at, shown, everyPanel, onOpen }: SavedListPr
   const none =
     !reading &&
     rows.length === 0 &&
+    waits.length === 0 &&
     device !== "failed" &&
     !drivesFailed &&
     drives.every(({ failed }) => failed === null);
@@ -183,11 +202,17 @@ export function SavedList({ states, at, shown, everyPanel, onOpen }: SavedListPr
       <h3 ref={top} tabIndex={-1} className="sr-only">
         Saved states
       </h3>
-      {(drives ?? []).map(({ place, states: files, failed }) =>
-        failed === null && files.length === 0 ? null : (
-          <Group key={place.label} title={`Saved on ${place.label}`} count={files.length}>
+      {arriving.map(({ path, name, place }) => (
+        <p key={path} className="px-3 pb-2 text-sm text-muted-foreground">
+          <bdi className="font-medium text-foreground">{name}</bdi> has not arrived on {place.label}{" "}
+          yet.
+        </p>
+      ))}
+      {(drives ?? []).map(({ place, states: saved, failed }) =>
+        failed === null && saved.length === 0 ? null : (
+          <Group key={placeKey(place)} title={`Saved on ${place.label}`} count={saved.length}>
             {failed === null ? (
-              shownRows(files)
+              shownRows(saved)
             ) : (
               <Failed onRetry={again}>
                 Couldn’t load the saved states on {place.label}. {failed}
@@ -214,13 +239,15 @@ export function SavedList({ states, at, shown, everyPanel, onOpen }: SavedListPr
       {device !== null && device !== "failed" && device.typedDropped > 0 && (
         <p className="px-3 pb-2 text-meta text-muted-foreground">
           {device.typedDropped === 1
-            ? "One kept state with what you typed made room for newer ones."
-            : `${device.typedDropped} kept states with what you typed made room for newer ones.`}
+            ? "One kept state with text you typed, of this panel or another, is no longer kept."
+            : `${device.typedDropped} kept states with text you typed, of this panel or others, are no longer kept.`}
         </p>
       )}
       {none && (
         <p className="px-3 py-2 text-sm text-muted-foreground">
-          No saved states yet. Save a state to come back to it.
+          {everyPanel
+            ? `keeper sees no saved states on ${places}.`
+            : `keeper sees no saved states of this panel on ${places}. Save a state to come back to it.`}
         </p>
       )}
       <p

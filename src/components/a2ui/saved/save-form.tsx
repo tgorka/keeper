@@ -3,8 +3,11 @@
  * what the person typed goes with it, and whether agents are kept from it.
  *
  * Nothing leaves this device before the press. A drive others read is never proposed; it is chosen, and
- * chosen again when its readers changed. Where no drive takes a panel now, there is nothing to ask: the state
- * is kept on this device and the reason is said.
+ * chosen again when its readers changed, also while the question stood there: the press asks anew. Where no
+ * drive takes a panel now, there is nothing to ask: the state is kept on this device and the reason is said.
+ *
+ * A save of which nobody knows the end is looked for as this opens, and asked about before there is another
+ * (`save-open.tsx`). It is sent again by a press alone.
  */
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -12,9 +15,23 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { coreClient } from "@/lib/core";
-import { driveSentence, saveState } from "@/lib/stores/a2ui/saved-files";
-import { folderName, PANELS_FOLDER, proposedName, shownName } from "@/lib/stores/a2ui/saved-names";
 import {
+  askAgain,
+  folderOf,
+  type OpenSave,
+  type SaveEnd,
+  saveState,
+  whyNotWritten,
+} from "@/lib/stores/a2ui/saved-files";
+import {
+  apart,
+  folderName,
+  PANELS_FOLDER,
+  proposedName,
+  shownName,
+} from "@/lib/stores/a2ui/saved-names";
+import {
+  askedAtTheSave,
   askedPlace,
   type DrivePlace,
   type PlaceQuestion,
@@ -31,32 +48,69 @@ import {
   KEPT_SENTENCE,
   keepHere,
   logSaved,
+  noLongerKept,
   whyNot,
 } from "@/lib/stores/a2ui/saved-states";
+import {
+  followSave,
+  keptInstead,
+  letSaveBe,
+  saveOnItsWay,
+} from "@/lib/stores/a2ui/saves-on-their-way";
+import { cn } from "@/lib/utils";
+import { mayArrive, notKnown, onItsWay, SaveOpen } from "./save-open";
+import { sayLate } from "./say";
 import { filesOf, type PanelStates, rowKey } from "./use-panel-states";
 
 /** The choice of no drive at all. */
 const DEVICE = "device";
 
+const LOOKING = "Looking for a place…";
+const NOT_KEPT = "keeper could not keep it on this device.";
+
+const isSaved = ({ state, place }: Extract<SaveEnd, { kind: "saved" }>): string =>
+  `“${apart(state.name)}” is saved on ${place.label}.`;
+
 const SELECT_CLASS =
   "h-9 w-full rounded-md border border-input bg-background px-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 type Asked =
-  | { readonly kind: "looking" }
+  | { readonly kind: "looking"; readonly what: string }
   | {
       readonly kind: "ask";
       readonly places: readonly DrivePlace[];
       readonly question: PlaceQuestion;
+      /** The drive that was chosen, where the press found it changed. */
+      readonly before?: string;
+      /** What is known of the save before this one. */
+      readonly earlier: string | null;
+    }
+  /** One that was sent, and nobody knows whether it arrived. */
+  | {
+      readonly kind: "open";
+      readonly open: OpenSave;
+      readonly kept: boolean;
+      readonly why: string | null;
     }
   /** No drive takes it, and it could not be kept here either. */
   | { readonly kind: "failed"; readonly why: string };
 
-const QUESTION: Record<PlaceQuestion["why"], string> = {
-  first: "Until you save, the panel stays on this device.",
-  readers_changed:
-    "Who reads the drive you saved to last has changed. Choose again where this state goes.",
-  kept: "It goes where you saved the last one, unless you choose another place.",
-};
+function questionSentence({ why, none }: PlaceQuestion, before = "The drive"): string {
+  switch (why) {
+    case "first":
+      return "This state goes to no drive before you save.";
+    case "kept":
+      return "The drive chosen last on this device stands here. You can choose another place.";
+    case "readers_changed":
+      return "Who reads the drive chosen last on this device has changed. Choose again where this state goes.";
+    case "readers_differ":
+      return `Who reads ${before} has changed meanwhile. This state was not saved. Choose again where it goes.`;
+    case "gone": {
+      const gone = none ? whyNoDrive(none) : `Nothing can be saved to ${before} right now.`;
+      return `${gone} This state was not saved. Choose again where it goes.`;
+    }
+  }
+}
 
 export function SaveForm({
   surfaceId,
@@ -69,10 +123,15 @@ export function SaveForm({
   title: string;
   states: PanelStates & { reload: () => Promise<PanelStates> };
   onCancel: () => void;
-  /** The key of the new state's row, and what is said of it. */
-  onSaved: (key: string, text: string) => void;
+  /** The key of the new state's row, `null` where it has none yet, and what is said of it. */
+  onSaved: (key: string | null, text: string) => void;
 }) {
-  const [asked, setAsked] = useState<Asked>({ kind: "looking" });
+  const [asked, setAsked] = useState<Asked>(() => {
+    const way = saveOnItsWay(surfaceId);
+    const about = way !== null && "open" in way ? way.open : null;
+    if (about !== null) return { kind: "looking", what: `Looking for “${apart(about.name)}”…` };
+    return { kind: "looking", what: way === null ? LOOKING : "Saving…" };
+  });
   const [chosen, setChosen] = useState("");
   const [begun] = useState(() => new Date());
   const [name, setName] = useState(() => proposedName(begun));
@@ -81,117 +140,280 @@ export function SaveForm({
   const [secluded, setSecluded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  /** Drives the list does not read: the panel's folder there, `null` where it has none. */
+  const [looked, setLooked] = useState<Readonly<Record<string, string | null>>>({});
+  /** Counts the questions, so that each new one gets the focus. */
+  const [turn, setTurn] = useState(0);
   const typed = hasTyped(surfaceId);
   const first = useRef<HTMLSelectElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const id = useId();
-  const reload = states.reload;
+  const { reload, panelId } = states;
 
-  /** Keeps it here, and says `why` where a drive was wanted. */
-  const keep = async (why: string | null) => {
-    const { id: kept, withoutTyped } = await keepHere(surfaceId);
-    await reload();
-    const text = [why, `${KEPT_SENTENCE}${withoutTyped ? ", without what you typed" : ""}.`].filter(
-      (part) => part !== null,
-    );
-    onSaved(`device:${kept}`, text.join(" "));
+  const alive = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const show = (next: Asked, choice = "") => {
+    setAsked(next);
+    setChosen(choice);
+    setTurn((was) => was + 1);
   };
 
-  // Asked once as the form comes up; where no drive takes it there is no question.
+  /**
+   * Keeps it here. `why`: a drive was wanted, and this is why it was not to be; the person chose this device
+   * where there is none. `earlier` is what is known of the save before.
+   */
+  const keep = async (why: string | null, earlier: string | null) => {
+    const { id: kept, withoutTyped, gaveWay } = await keepHere(surfaceId);
+    if (why === null) keptInstead(surfaceId);
+    await reload();
+    const text = [
+      why,
+      `${KEPT_SENTENCE}${withoutTyped ? ", without what you typed last" : ""}.`,
+      noLongerKept(gaveWay),
+      earlier,
+    ]
+      .filter((part) => part !== null)
+      .join(" ");
+    if (alive.current) onSaved(`device:${kept}`, text);
+    else sayLate(text);
+  };
+
+  /** Asks where it goes; where no drive takes it there is no question. */
+  const question = async (earlier: string | null) => {
+    show({ kind: "looking", what: LOOKING });
+    let none: WhyNoDrive;
+    try {
+      const { places, why } = await savePlaces(coreClient());
+      if (why === null) {
+        const question = await askedPlace(places);
+        const { place } = question;
+        show({ kind: "ask", places, question, earlier }, place === null ? "" : placeKey(place));
+        return;
+      }
+      none = why;
+    } catch (error: unknown) {
+      logSaved("a2ui.save_places", error);
+      none = "unread";
+    }
+    const why = whyNoDrive(none);
+    try {
+      await keep(why, earlier);
+    } catch (error: unknown) {
+      logSaved("a2ui.state_keep", error);
+      const not = `${why} ${whyNot(error, "keeper could not keep this state on this device.")}`;
+      if (alive.current) show({ kind: "failed", why: not });
+      else sayLate(not);
+    }
+  };
+
+  /** Says what became of a file that was sent. */
+  const tell = async (end: SaveEnd, why: string | null) => {
+    if (end.kind === "unknown") {
+      if (alive.current) show({ kind: "open", open: end.open, kept: false, why });
+      else sayLate(notKnown(end.open));
+      return;
+    }
+    await reload();
+    const text = end.kind === "saved" ? isSaved(end) : onItsWay(end);
+    if (alive.current) onSaved(end.kind === "saved" ? rowKey(end.state) : null, text);
+    else sayLate(text);
+  };
+
+  /** Looks for `open` as the form comes up, and sends nothing: the person pressed for a question. */
+  const lookFor = async (open: OpenSave, kept: boolean) => {
+    const end = await askAgain(filesOf(coreClient(), open.place), open, false);
+    if (end.kind !== "saved") return show({ kind: "open", open, kept, why: null });
+    letSaveBe(surfaceId);
+    // Where this device was their last word, they are about another state now.
+    return kept ? question(isSaved(end)) : tell(end, null);
+  };
+
+  /** `Send again`: only where the file may still go to its drive; else it is looked for alone. */
+  const sendAgain = async (open: OpenSave, kept: boolean) => {
+    const { label } = open.place;
+    let why: string | null = null;
+    try {
+      const now = await askedAtTheSave(coreClient(), open.place);
+      if (!("same" in now)) {
+        const { why: changed, none } = now.question;
+        why =
+          changed === "readers_differ"
+            ? `Who reads ${label} has changed since, so keeper sent nothing there.`
+            : `${none ? whyNoDrive(none) : `Nothing can be saved to ${label} right now.`} keeper sent nothing.`;
+      }
+    } catch (error: unknown) {
+      logSaved("a2ui.save_places", error);
+      why = `${whyNoDrive("unread")} keeper sent nothing.`;
+    }
+    const save = askAgain(filesOf(coreClient(), open.place), open, why === null);
+    followSave(surfaceId, save);
+    let end: SaveEnd;
+    try {
+      end = await save;
+    } catch (error: unknown) {
+      logSaved("a2ui.save", error);
+      // The drive's last word: nothing of it is on its way.
+      letSaveBe(surfaceId);
+      const not = `“${apart(open.name)}” was not saved. ${whyNotWritten(error)}`;
+      if (alive.current) await question(not);
+      else sayLate(not);
+      return;
+    }
+    if (end.kind !== "unknown") return tell(end, null);
+    if (kept) keptInstead(surfaceId);
+    if (alive.current) show({ kind: "open", open, kept, why });
+    else sayLate(notKnown(open));
+  };
+
+  // Once as the form comes up: about the save before it, where that one did not come to its end.
   const began = useRef(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: once, whatever is drawn anew meanwhile
   useEffect(() => {
     if (began.current) return;
     began.current = true;
     void (async () => {
-      let none: WhyNoDrive;
-      try {
-        const { places, why } = await savePlaces(coreClient());
-        if (why === null) {
-          const question = await askedPlace(places);
-          setChosen(question.place === null ? "" : placeKey(question.place));
-          setAsked({ kind: "ask", places, question });
-          return;
-        }
-        none = why;
-      } catch (error: unknown) {
-        logSaved("a2ui.save_places", error);
-        none = "unread";
-      }
-      const why = whyNoDrive(none);
-      try {
-        await keep(why);
-      } catch (error: unknown) {
-        logSaved("a2ui.state_keep", error);
-        const not = whyNot(error, "keeper could not keep this state on this device.");
-        setAsked({ kind: "failed", why: `${why} ${not}` });
-      }
+      const way = saveOnItsWay(surfaceId);
+      if (way === null) return question(null);
+      if ("open" in way) return lookFor(way.open, way.kept);
+      const end = await way.save.catch((error: unknown) => {
+        // Told already, over the window, by the form that began it.
+        logSaved("a2ui.save_before", error);
+        return null;
+      });
+      return end === null ? question(null) : tell(end, null);
     })();
   }, []);
-  const kind = asked.kind;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each new question gets the focus once
   useEffect(() => {
-    if (kind !== "looking") (first.current ?? heading.current)?.focus();
-  }, [kind]);
+    if (asked.kind !== "looking") (first.current ?? heading.current)?.focus();
+  }, [turn]);
 
   const place =
     asked.kind === "ask" ? (asked.places.find((one) => placeKey(one) === chosen) ?? null) : null;
-  const known = states.drives?.find((group) => place && placeKey(group.place) === chosen)?.folder;
+  const group = states.drives?.find((one) => place && placeKey(one.place) === chosen);
+  const known = group?.folder ?? looked[chosen] ?? null;
+  const toLook = place !== null && states.drives !== null && !group && !(chosen in looked);
+  // A drive this device did not save to yet may hold a folder of this panel all the same.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once for each drive that is chosen
+  useEffect(() => {
+    if (!toLook || place === null || panelId === null) return;
+    let live = true;
+    folderOf(filesOf(coreClient(), place), place, panelId, title)
+      .catch((error: unknown) => {
+        // The save looks again, and does not go on where that fails.
+        logSaved("a2ui.saved_files", error);
+        return null;
+      })
+      .then((found) => {
+        if (live) setLooked((was) => ({ ...was, [chosen]: found?.path ?? null }));
+      });
+    return () => {
+      live = false;
+    };
+  }, [toLook, chosen, panelId]);
   const changed = <T,>(set: (value: T) => void) => {
     return (value: T) => {
       set(value);
       setFailed(null);
-      pending.current = null;
     };
   };
 
-  /** The text of this very save: a second try writes the same one, so a lost answer makes no second file. */
-  const pending = useRef<{ text: string; at: Date } | null>(null);
-  const onDrive = async (to: DrivePlace) => {
-    pending.current ??= {
-      at: new Date(),
-      text: (await exported(surfaceId, { typed: typed && withTyped, secluded })).text,
-    };
-    const { text, at } = pending.current;
-    // Which panel it is, its own text says.
-    const panelId = states.panelId ?? (JSON.parse(text) as { panel_id: string }).panel_id;
-    const saved = await saveState(filesOf(coreClient(), to), {
-      place: to,
-      panelId,
-      folder: known ? { path: known } : { wanted: folder },
+  /** Saves to `to`; `null` where it is not what the person was shown any more, and nothing was sent. */
+  const onDrive = async (
+    to: DrivePlace,
+    { places: shown, earlier }: Extract<Asked, { kind: "ask" }>,
+  ): Promise<SaveEnd | null> => {
+    const at = new Date();
+    const { text } = await exported(surfaceId, { typed: typed && withTyped, secluded });
+    const now = await askedAtTheSave(coreClient(), to);
+    if (!("same" in now)) {
+      const { places, question } = now;
+      if (!alive.current) sayLate(questionSentence(question, to.label));
+      // With no drive left, the ones there were stay to be chosen: a press asks again.
+      const asks = places.length > 0 ? places : shown;
+      show({ kind: "ask", places: asks, question, before: to.label, earlier });
+      return null;
+    }
+    const save = await saveState(filesOf(coreClient(), now.same), {
+      place: now.same,
+      // Which panel it is, its own text says.
+      panelId: panelId ?? (JSON.parse(text) as { panel_id: string }).panel_id,
+      folder: known !== null ? { path: known } : { wanted: folder },
       name,
       at,
       text,
     });
-    pending.current = null;
-    await rememberPlace(to);
-    await reload();
-    const what = `“${saved.state.name}”`;
-    onSaved(
-      rowKey(saved.state),
-      saved.there
-        ? `${what} is saved on ${to.label}.`
-        : saved.proposed
-          ? `${what} waits for a yes on ${to.label}.`
-          : `${what} goes to ${to.label} as soon as keeper reaches it.`,
-    );
+    // It was sent: what fails from here on is no failure of the save.
+    await rememberPlace(now.same).catch((error: unknown) => logSaved("a2ui.save_place", error));
+    return save;
   };
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (saving || chosen === "") return;
+    if (saving || chosen === "" || asked.kind !== "ask") return;
     setSaving(true);
     setFailed(null);
     try {
-      if (chosen === DEVICE) await keep(null);
-      else if (place !== null) await onDrive(place);
+      if (chosen === DEVICE) await keep(null, asked.earlier);
+      else if (place !== null) {
+        const save = onDrive(place, asked);
+        followSave(surfaceId, save);
+        const end = await save;
+        if (end !== null) await tell(end, null);
+      }
     } catch (error: unknown) {
       logSaved("a2ui.save", error);
-      const here = chosen === DEVICE ? "keeper could not keep this state." : driveSentence(error);
-      setFailed(whyNot(error, here));
+      const here = chosen === DEVICE ? NOT_KEPT : whyNotWritten(error);
+      const not = `This state was not saved. ${whyNot(error, here)}`;
+      if (alive.current) setFailed(not);
+      else sayLate(not);
+    } finally {
+      setSaving(false);
+    }
+  };
+  /** `Keep on this device`, where a drive did not take it or did not say. */
+  const keepInstead = async (earlier: string | null) => {
+    setSaving(true);
+    setFailed(null);
+    try {
+      await keep(null, earlier);
+    } catch (error: unknown) {
+      logSaved("a2ui.state_keep", error);
+      const not = `This state was not saved. ${whyNot(error, NOT_KEPT)}`;
+      if (alive.current) setFailed(not);
+      else sayLate(not);
     } finally {
       setSaving(false);
     }
   };
 
+  if (asked.kind === "open") {
+    return (
+      <SaveOpen
+        open={asked.open}
+        kept={asked.kept}
+        why={asked.why}
+        failed={failed}
+        busy={saving}
+        heading={heading}
+        onSend={() => {
+          setSaving(true);
+          setFailed(null);
+          void sendAgain(asked.open, asked.kept).finally(() => setSaving(false));
+        }}
+        onKeep={() => void keepInstead(mayArrive(asked.open))}
+        onAnother={() => void question(mayArrive(asked.open))}
+        onLetBe={() => {
+          letSaveBe(surfaceId);
+          void question(mayArrive(asked.open));
+        }}
+      />
+    );
+  }
   if (asked.kind !== "ask") {
     return (
       <div className="flex flex-col gap-3 p-3">
@@ -200,7 +422,7 @@ export function SaveForm({
         </h3>
         {asked.kind === "looking" ? (
           <p role="status" className="text-sm text-muted-foreground">
-            Looking for a place…
+            {asked.what}
           </p>
         ) : (
           <p role="alert" className="text-sm">
@@ -215,7 +437,8 @@ export function SaveForm({
       </div>
     );
   }
-  const { places, question } = asked;
+  const { places, question: asks, before, earlier } = asked;
+  const anew = asks.why === "gone" || asks.why === "readers_differ";
   return (
     <form
       className="flex min-h-0 flex-1 flex-col"
@@ -227,9 +450,19 @@ export function SaveForm({
           <h3 id={`${id}-heading`} className="text-title">
             Where should keeper save this state?
           </h3>
-          <p id={`${id}-question`} className="text-sm text-muted-foreground">
-            {QUESTION[question.why]}
+          <p
+            key={anew ? turn : "asked"}
+            id={`${id}-question`}
+            role={anew ? "alert" : undefined}
+            className={cn("text-sm", anew ? "font-medium" : "text-muted-foreground")}
+          >
+            {questionSentence(asks, before)}
           </p>
+          {earlier !== null && (
+            <p id={`${id}-earlier`} className="min-w-0 break-words text-sm text-muted-foreground">
+              {earlier}
+            </p>
+          )}
         </div>
         <div className="flex flex-col gap-1.5">
           <Label htmlFor={`${id}-place`}>Place</Label>
@@ -238,7 +471,7 @@ export function SaveForm({
             id={`${id}-place`}
             className={SELECT_CLASS}
             value={chosen}
-            aria-describedby={`${id}-question ${id}-readers`}
+            aria-describedby={`${id}-question ${id}-earlier ${id}-readers`}
             onChange={(event) => changed(setChosen)(event.target.value)}
           >
             {chosen === "" && (
@@ -255,17 +488,17 @@ export function SaveForm({
           </select>
           <p id={`${id}-readers`} aria-live="polite" className="text-sm text-muted-foreground">
             {place !== null
-              ? readersSentence(place)
+              ? readersSentence(place, secluded)
               : chosen === DEVICE
-                ? "Nobody else can read it. It stays for 30 days, with what you typed."
-                : "Drives that other people read are never chosen for you."}
+                ? `It stays on this device alone, for up to 30 days${typed ? ", with what you typed" : ""}.`
+                : "keeper chooses no drive for you here."}
           </p>
         </div>
         {place !== null && (
           <>
             {known ? (
               <p className="min-w-0 break-words text-sm text-muted-foreground">
-                In the folder <span className="font-mono text-xs text-foreground">{known}</span>.
+                In the folder <bdi className="font-mono text-xs text-foreground">{known}</bdi>.
               </p>
             ) : (
               <div className="flex flex-col gap-1.5">
@@ -337,15 +570,7 @@ export function SaveForm({
                 variant="outline"
                 size="sm"
                 disabled={saving}
-                onClick={() => {
-                  setSaving(true);
-                  void keep(null)
-                    .catch((error: unknown) => {
-                      logSaved("a2ui.state_keep", error);
-                      setFailed(whyNot(error, "keeper could not keep this state."));
-                    })
-                    .finally(() => setSaving(false));
-                }}
+                onClick={() => void keepInstead(earlier)}
               >
                 Keep on this device
               </Button>

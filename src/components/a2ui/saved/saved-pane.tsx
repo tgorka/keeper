@@ -93,7 +93,7 @@ export default function SavedPane(props: StatesProps) {
               states={states}
               at={at}
               shown={view.kind === "list"}
-              everyPanel={false}
+              surfaceId={surfaceId}
               onOpen={(row) => {
                 setAt(rowKey(row));
                 onNotice(null);

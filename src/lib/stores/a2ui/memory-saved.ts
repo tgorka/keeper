@@ -1,8 +1,9 @@
 /**
  * The saved states of the in-memory stand-in for `keeper-a2ui` (`a2ui-memory-transport.ts`), for tests and the
  * dev pages only. It answers `a2ui.state_export`, `state_check`, `surface_restore`, `state_keep` and `kept_list`
- * in the shapes and by the order of the real store's; it checks nothing of a definition, and its bounds, its
- * clock and its disk are none. What the real ones do is `keeper-a2ui`'s tests' to say.
+ * in the shapes and by the order of the real store's, and lets go of kept states in the order of its `trim`; it
+ * checks nothing of a definition, keeps nothing on a disk, and nothing of it gets too old. What the real one
+ * does is `keeper-a2ui`'s tests' to say.
  */
 import type {
   KeptPanel,
@@ -68,9 +69,34 @@ export interface MemorySaved {
   keep(surfaceId: string, surface: SavableSurface, why: KeptWhy): string;
   /** What is kept, newest first. */
   kept(): readonly { id: string; surfaceId: string; why: KeptWhy }[];
+  /** The next state that is put by does not stay, as on a disk that is full. */
+  forgetNext(): void;
   /** A kept state of which only its values can still be read. */
   damage(id: string): void;
 }
+
+/**
+ * The bounds of `syncular/limits.json`: `a2uiKeptMaxStates` of a panel and `a2uiKeptMaxPanels`, each for what the
+ * person saved and for the rest by itself, and `a2uiKeptMaxBytes` of all together.
+ */
+const STATES_MAX = 10;
+const PANELS_MAX = 20;
+const BYTES_MAX = 32 * 1024 * 1024;
+
+/** `KeptWhy::weight` of `keeper-a2ui-api`. */
+const WEIGHT: Record<KeptWhy, number> = {
+  replaced: 0,
+  changed_elsewhere: 0,
+  deleted: 1,
+  evicted: 2,
+  refused: 2,
+  removed_elsewhere: 2,
+  replaced_elsewhere: 2,
+  replaced_by_person: 3,
+  restored_over: 3,
+  dismissed: 3,
+  saved: 3,
+};
 
 const isBag = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -106,6 +132,7 @@ function differ(saved: unknown, now: unknown, path: readonly string[], out: Valu
 export function createMemorySaved(host: SavedHost): MemorySaved {
   let kept: Kept[] = [];
   let made = 0;
+  let forget = false;
   const next = () => {
     made += 1;
     return made.toString(16).padStart(32, "0");
@@ -127,8 +154,44 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
   };
   const keep = (surfaceId: string, surface: SavableSurface, why: KeptWhy): string => {
     const id = next();
+    if (forget) {
+      forget = false;
+      return id;
+    }
     kept = [{ id, surfaceId, why, saved: savedOf(surfaceId, surface), damaged: false }, ...kept];
+    letGo(surface.panelId, WEIGHT[why] > 0 ? id : null);
     return id;
+  };
+  /** As `keeper-a2ui`'s `trim`: what the bounds take, `leaving` being the last state of a panel that goes now. */
+  const letGo = (panelId: string, leaving: string | null) => {
+    const order = (one: Kept) => [
+      Number(one.id === leaving),
+      Number(one.why === "saved"),
+      Number(one.saved.typed != null),
+      WEIGHT[one.why],
+    ];
+    /** The last to go first; `kept` has the newest first, and a sort keeps that among equals. */
+    const ranked = (of: readonly Kept[]) =>
+      [...of].sort((a, b) => {
+        const [is, other] = [order(a), order(b)];
+        const at = is.findIndex((value, index) => value !== other[index]);
+        return at < 0 ? 0 : (other[at] ?? 0) - (is[at] ?? 0);
+      });
+    const gone = new Set<Kept>();
+    for (const saved of [true, false]) {
+      const shelf = ranked(kept.filter(({ why }) => (why === "saved") === saved));
+      const ofPanel = shelf.filter((one) => one.saved.panel_id === panelId);
+      for (const one of ofPanel.slice(STATES_MAX)) gone.add(one);
+      const left = shelf.filter((one) => !gone.has(one)).map((one) => one.saved.panel_id);
+      const panels = [...new Set(left)].slice(0, PANELS_MAX);
+      for (const one of shelf) if (!panels.includes(one.saved.panel_id)) gone.add(one);
+    }
+    let bytes = 0;
+    for (const one of ranked(kept.filter((one) => !gone.has(one)))) {
+      bytes += JSON.stringify(one.saved).length;
+      if (bytes > BYTES_MAX) gone.add(one);
+    }
+    kept = kept.filter((one) => !gone.has(one));
   };
 
   /** The surfaces of the panel `panelId`, a dismissed one with a row among them. */
@@ -251,7 +314,13 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       const panelId = present?.panelId ?? host.dismissed.get(surface_id);
       if (panelId === undefined) throw host.refuse("NOT_FOUND", "a2ui_unknown_surface");
       if (panelId !== saved.panel_id) throw host.refuse("INVALID_ARGUMENT", "a2ui_other_panel");
+      const before = kept;
       const undo = present === undefined ? null : keep(surface_id, present, "restored_over");
+      if (undo !== null && !kept.some(({ id }) => id === undo)) {
+        // Nothing takes the place of what was not kept.
+        kept = before;
+        throw host.refuse("INTERNAL", "storage");
+      }
       // What keeper kept by itself is live again; what the person put there stays.
       if (from !== null && from.why !== "saved") kept = kept.filter((one) => one !== from);
       const revision = host.draw(surface_id, saved, false);
@@ -260,8 +329,17 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
     },
     "a2ui.state_keep": async ({ surface_id }) => {
       const surface = live(surface_id);
+      const own = () => kept.filter(({ why }) => why === "saved").length;
+      const before = own();
       const kept_id = keep(surface_id, surface, "saved");
-      return { surface_id, kept_id, panel_id: surface.panelId, kept_at_ms: host.now() };
+      const gave_way = before + 1 - own();
+      return {
+        surface_id,
+        kept_id,
+        panel_id: surface.panelId,
+        kept_at_ms: host.now(),
+        ...(gave_way > 0 && { gave_way }),
+      };
     },
     "a2ui.kept_list": async ({ panel_id, surface_id }) => {
       const ofSurface =
@@ -297,6 +375,9 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
   return {
     handlers,
     keep,
+    forgetNext() {
+      forget = true;
+    },
     kept: () => kept.map(({ id, surfaceId, why }) => ({ id, surfaceId, why })),
     damage(id) {
       kept = kept.map((one) => (one.id === id ? { ...one, damaged: true } : one));

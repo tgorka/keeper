@@ -1145,6 +1145,12 @@
         "additionalProperties": false,
         "description": "`a2ui.state_keep`'s answer: the state is among the kept ones, with what the\nperson typed on the panel and has not sent. The panel is as it was.",
         "properties": {
+          "gave_way": {
+            "description": "How many states the person had saved before gave way to it under a bound\n(`a2uiKept*`). Omitted for none, and where it cannot be told.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "kept_at_ms": {
             "description": "When it was kept, in ms since the epoch.",
             "format": "uint64",

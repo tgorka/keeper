@@ -6,7 +6,7 @@
 //! so there is no moment with neither and none with half. Nothing of its content
 //! is logged, and no agent is told that there is one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 use keeper_a2ui_api::op::{
@@ -525,7 +525,7 @@ impl Store {
         if state.bytes().saturating_add(extra_bytes) > self.keeps_at_most.load(Ordering::SeqCst) {
             return Err(A2uiError::refuse(
                 reason::KEPT_BYTES,
-                "the present state is too large to be kept, so nothing takes its place",
+                "the present state is too large to be kept",
             ));
         }
         Ok(())
@@ -534,8 +534,8 @@ impl Store {
     /// `a2ui.state_keep`: put the present state of a live surface among the kept
     /// ones at the person's word, with every account's unsent typed text on it, as
     /// for a panel that goes. The surface stays as it is, and its agent hears
-    /// nothing of it. Weighs as every act of the person's, so nothing an agent
-    /// calls pushes it out.
+    /// nothing of it. It stands on the person's own shelf, where another save of
+    /// theirs takes the place of their oldest; `gave_way` tells how many went.
     ///
     /// # Errors
     /// `NOT_FOUND` for an unknown or dismissed surface; `RESOURCE_EXHAUSTED`
@@ -557,15 +557,31 @@ impl Store {
             let typed = self.backend.surface_typed_raw(id)?;
             let typed: usize = typed.iter().flatten().map(String::len).sum();
             self.keepable_with_extra(&state, u64::try_from(typed).unwrap_or(u64::MAX))?;
-            let out = StateKeepOutput {
+            let mut out = StateKeepOutput {
                 surface_id: id.to_owned(),
                 kept_id: state.kept_id.clone(),
                 panel_id: state.panel_id.clone(),
                 kept_at_ms: state.kept_at_ms,
+                gave_way: 0,
             };
+            let before = self.saved_by_the_person(state.kept_at_ms)?;
             self.backend.commit(&[Change::KeepState(state)])?;
+            // It is kept: that what went cannot be counted now makes no failure of it.
+            let gone = self
+                .saved_by_the_person(out.kept_at_ms)
+                .map_or(0, |after| before.difference(&after).count());
+            out.gave_way = u64::try_from(gone).unwrap_or(u64::MAX);
             Ok((out, live.row.revision))
         })
+    }
+
+    /// The ids of what the person saved that is not too old at `now`.
+    fn saved_by_the_person(&self, now: u64) -> Result<BTreeSet<String>, A2uiError> {
+        let rows = self.backend.kept(now, &self.owner_snapshot()?.owner)?;
+        let saved = rows
+            .into_iter()
+            .filter(|row| row.why == KeptWhy::Saved && !expired(row));
+        Ok(saved.map(|row| row.kept_id).collect())
     }
 
     /// The panel the surface `id` shows, or showed when a state of it was last
