@@ -523,9 +523,10 @@ pub fn verb_command(verb: &Verb) -> Command {
             "Ends with 0 when nothing is in the way, 3 when it cannot be told, 5 or 6 when keeper \
              is locked or needs recovery, and with the code of the first kind of work it finds: 10 \
              a recording, 11 a transfer from a sound device, 12 text that is not safe on this disk, \
-             13 a transcription, 14 an upload, 15 changes not sent yet. Only a running keeper can \
-             tell, over its local socket, which is off by default. Five seconds at most, unless \
-             --deadline says otherwise. In JSON a fact that is not known is null.",
+             13 a transcription, 14 an upload, 15 changes not sent yet: those are on this disk, and \
+             go after the next start. Only a running keeper can tell, over its local socket, which \
+             is off by default. Five seconds at most, unless --deadline says otherwise. In JSON a \
+             fact that is not known is null.",
         );
     }
     let props = properties(verb);

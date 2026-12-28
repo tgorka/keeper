@@ -14,7 +14,8 @@
 //! - `app.home`: the channel and the features resolved for this device, in
 //!   keeper's own words alone: [`AppHomeVm`] has no field that could name a
 //!   domain or quote a document.
-//! - `app.safe_to_close`: what closing keeper now would cut, lose or leave unsent, in counts.
+//! - `app.safe_to_close`: what closing keeper now would cut, lose or leave unsent, in counts. No
+//!   list names it: whoever does not know its answers may not take one for "yes".
 //!
 //! **Contributions (epic 124).** Under the `catalogue` feature, the
 //! `app` module declares today's interface — 13 views, 10 settings
@@ -202,19 +203,27 @@ pub struct CloseBlockers {
 }
 
 impl CloseBlockers {
-    /// Whether any of it is there; `None` while none is known to be and something is unknown.
+    /// Whether there is anything that nobody can bring back: a recording, a transfer from a
+    /// device or words. `None` while none is known to be and something is unknown.
     #[must_use]
-    pub fn any(&self) -> Option<bool> {
-        let some = |count: Option<u32>| count.map(|count| count > 0);
+    pub fn is_any_lost(&self) -> Option<bool> {
         either([
             self.recording,
             self.device_fetch,
-            some(self.unsaved_files),
-            some(self.unsaved_drafts),
-            self.transcription,
-            some(self.uploads),
+            is_some(self.unsaved_files),
+            is_some(self.unsaved_drafts),
         ])
     }
+
+    /// As [`Self::is_any_lost`], of what is cut and can be begun again.
+    #[must_use]
+    pub fn is_any_cut(&self) -> Option<bool> {
+        either([self.transcription, is_some(self.uploads)])
+    }
+}
+
+fn is_some(count: Option<u32>) -> Option<bool> {
+    count.map(|count| count > 0)
 }
 
 /// What one anonymous domain has not sent yet. It is on this device's disk and is sent after
@@ -232,7 +241,7 @@ pub struct WaitingChanges {
 }
 
 impl WaitingChanges {
-    /// As [`CloseBlockers::any`].
+    /// As [`CloseBlockers::is_any_lost`].
     #[must_use]
     pub fn any(&self) -> Option<bool> {
         let counts = [
@@ -243,7 +252,7 @@ impl WaitingChanges {
             self.outbox,
             self.live_drafts,
         ];
-        either(counts.map(|count| count.map(|count| count > 0)))
+        either(counts.map(is_some))
     }
 }
 
@@ -285,17 +294,19 @@ pub struct SafeToCloseVm {
 }
 
 impl SafeToCloseVm {
-    /// Safe only where every fact is known and nothing is there. What would be lost comes before
-    /// what waits: a known wait never hides that the rest is unknown.
+    /// Safe only where every fact is known and nothing is there. What is lost for good comes
+    /// before what is cut, and that before what waits: whoever may pass over the lesser one is
+    /// never left without the word that the greater is unknown.
     #[must_use]
     pub fn new(blocks: CloseBlockers, waits: Option<Vec<WaitingChanges>>) -> Self {
         let waiting = waits
             .as_ref()
             .and_then(|domains| either(domains.iter().map(WaitingChanges::any)));
-        let status = match (blocks.any(), waiting) {
-            (Some(true), _) | (Some(false), Some(true)) => CloseStatus::Blocked,
-            (None, _) | (_, None) => CloseStatus::Unknown,
-            (Some(false), Some(false)) => CloseStatus::Safe,
+        let by_weight = [blocks.is_any_lost(), blocks.is_any_cut(), waiting];
+        let status = match by_weight.into_iter().find(|fact| *fact != Some(false)) {
+            Some(Some(_)) => CloseStatus::Blocked,
+            Some(None) => CloseStatus::Unknown,
+            None => CloseStatus::Safe,
         };
         Self {
             status,

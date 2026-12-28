@@ -1866,22 +1866,21 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
             .call("app.capabilities", json!({}), door(d))
             .await
             .unwrap();
-        assert_eq!(
-            capabilities["operations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|op| op["id"] == "app.safe_to_close"),
-            d == Door::Cli
-        );
-        if d == Door::Cli {
-            continue;
+        // Not to the CLI's door either, which reaches it: an older client there ends with 0
+        // whatever it is answered.
+        assert!(!capabilities["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["id"] == "app.safe_to_close"));
+        let answer = wire.call("app.safe_to_close", json!({}), door(d)).await;
+        match answer {
+            Ok(_) => assert_eq!(d, Door::Cli),
+            Err(refused) => {
+                assert_ne!(d, Door::Cli);
+                assert_eq!(refused.code, Code::NotFound);
+            }
         }
-        let refused = wire
-            .call("app.safe_to_close", json!({}), door(d))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, Code::NotFound);
         let catalogue = wire
             .describe(Describe {
                 door: Some(d),
@@ -2000,6 +1999,10 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
     fs::write(drafts.join("private.tmp"), "in progress").unwrap();
     fs::write(drafts.join("private.lock"), "").unwrap();
     fs::write(drafts.join("sealed.json.kseal"), "sealed draft").unwrap();
+    // Words that were set aside wait for their drive, and their request beside them.
+    fs::write(drafts.join("aside.copy"), "private words").unwrap();
+    fs::write(drafts.join("sealed.copy.kseal"), "sealed words").unwrap();
+    fs::write(drafts.join("aside.words"), "private words").unwrap();
     let puts = keeper_files::Layout::under(&files).queue_file;
     fs::write(
         &puts,
@@ -2068,7 +2071,7 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
             "status":"blocked",
             "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,
                 "unsaved_drafts":0,"transcription":false,"uploads":0},
-            "waits":[{"files":1,"folders":0,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":2}]
+            "waits":[{"files":1,"folders":0,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":4}]
         })
     );
     let after = beside();

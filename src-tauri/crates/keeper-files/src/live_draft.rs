@@ -434,7 +434,7 @@ pub(crate) struct DraftHold(#[allow(dead_code)] Option<std::fs::File>);
 pub(crate) struct HeldElsewhere;
 
 /// The ending of a draft whose words go beside the file ([`Files::place_copies`]).
-const ASIDE: &str = "copy";
+const ASIDE: &str = crate::LIVE_COPY_ENDING;
 /// The ending of those words as a file, while they wait to be sent.
 const WORDS: &str = "words";
 

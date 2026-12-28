@@ -1213,11 +1213,11 @@ fn an_offline_delete_of_a_pinned_file_survives_the_reconnect_round() {
     assert!(problems(&reports, DRIVE).is_empty());
     let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
     assert!(a.files.pending().expect("queue").is_empty());
-    assert_eq!(owes(&wb), 1);
+    assert_eq!(owes(&wb), Some(1));
     a.replica.set_online(true);
     let _ = a.files.on_round().expect("round");
     let _ = settle(&a, &mut wb);
-    assert_eq!(owes(&wb), 0);
+    assert_eq!(owes(&wb), Some(0));
     assert!(
         !a.path("Docs/gone.txt").exists(),
         "the deleted file came back"
@@ -1239,18 +1239,18 @@ fn an_offline_move_is_owed_until_the_server_has_it() {
     let mut wb = wb();
     let _ = settle(&a, &mut wb);
     let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
-    assert_eq!(owes(&wb), 0);
+    assert_eq!(owes(&wb), Some(0));
 
     a.replica.set_online(false);
     fs::rename(a.path("Docs/a.txt"), a.path("Docs/b.txt")).expect("moved offline");
     let _ = settle(&a, &mut wb);
     assert!(a.files.pending().expect("queue").is_empty());
-    assert!(owes(&wb) > 0);
+    assert!(owes(&wb) > Some(0));
 
     a.replica.set_online(true);
     let _ = a.files.on_round().expect("round");
     let _ = settle(&a, &mut wb);
-    assert_eq!(owes(&wb), 0);
+    assert_eq!(owes(&wb), Some(0));
     assert_eq!(world.server.entry(&moved).expect("moved").name, "b.txt");
 }
 
@@ -1274,14 +1274,49 @@ fn a_queued_save_is_owed_once() {
     let card = wb.card(DRIVE).expect("card");
     assert_eq!(card.problems.len(), 1, "{:?}", card.problems);
     let is_queued = |request: &str| queued.iter().any(|put| put.request_id == request);
-    assert_eq!(card.unsent(is_queued), 0);
-    assert_eq!(card.unsent(|_| false), 1);
+    assert_eq!(card.unsent(is_queued), Some(0));
+    assert_eq!(card.unsent(|_| false), Some(1));
 
     a.replica.set_online(true);
     let _ = a.files.on_round().expect("round");
     let _ = settle(&a, &mut wb);
     assert!(a.files.pending().expect("queue").is_empty());
-    assert_eq!(wb.card(DRIVE).expect("card").unsent(|_| false), 0);
+    assert_eq!(wb.card(DRIVE).expect("card").unsent(|_| false), Some(0));
+}
+
+/// What a folder owes that does not list nobody knows, until it does. A folder that is not here
+/// owes nothing: closing keeper takes nothing from it.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_does_not_list_owes_what_nobody_knows() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let docs = world.server.mkdir("owner", &world.root, "Docs");
+    let _ = world.file(&docs, "a.txt", b"as it was");
+    let a = device(&world);
+    a.files.pin(&at("Docs"), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
+    assert_eq!(owes(&wb), Some(0));
+
+    let mode = |mode| fs::set_permissions(a.path("Docs"), fs::Permissions::from_mode(mode));
+    mode(0o000).expect("shut");
+    let ran = a.files.write_back(&mut wb);
+    mode(0o755).expect("open again");
+    ran.expect("the pass itself runs");
+    assert_eq!(owes(&wb), None);
+    let _ = settle(&a, &mut wb);
+    assert_eq!(owes(&wb), Some(0));
+
+    let (folder, elsewhere) = (a.folder.path(), TempDir::new().expect("elsewhere"));
+    let away = elsewhere.path().join("away");
+    fs::rename(folder, &away).expect("its disk is taken out");
+    let ran = a.files.write_back(&mut wb);
+    fs::rename(&away, folder).expect("and put back");
+    ran.expect("the pass itself runs");
+    assert!(wb.card(DRIVE).expect("card").warning.is_some(), "paused");
+    assert_eq!(owes(&wb), Some(0));
 }
 
 #[test]

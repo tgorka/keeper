@@ -286,6 +286,8 @@ fn a_volume_keeper_cannot_mark_moves_and_deletes_nothing() {
     );
     assert!(world.live(&a) && world.live(&b));
     assert_eq!(world.server.entry(&b).expect("b").name, "b.txt");
+    let card = wb.card(DRIVE).expect("card");
+    assert_eq!(card.unsent(|_| true), None, "what is gone is not sent");
 }
 
 /// A hook that chooses `to` as the drive's folder, once.

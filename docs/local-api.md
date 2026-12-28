@@ -545,6 +545,10 @@ with no name of a file, a domain or a person; `--json` says it in one line. It a
 that only while it starts no window itself, and lets go at once. The whole takes five seconds at most
 (`--deadline <seconds>` changes that). MCP and the browser do not have this operation: it is about the whole device.
 
+No list names it, neither `describe` nor `app.capabilities`: a `keeper-cli` from before this command makes its verbs from
+the list and ends with `0` whatever they answer. Such a one ends with `2`, as for any verb that is not there. Whoever
+asks over the socket by themselves reads `status`, and takes nothing but `safe` for a yes.
+
 | Exit | `status` | What it means |
 | --- | --- | --- |
 | `0` | `safe` | Everything is known, and nothing is in the way. |
@@ -554,14 +558,15 @@ that only while it starts no window itself, and lets go at once. The whole takes
 | `10` | `blocked` | A recording runs, or its files are still being written. |
 | `11` | `blocked` | A sound device is being read. |
 | `12` | `blocked` | A window holds words that are not safe on this disk, or somebody dictates. |
-| `13` | `blocked` | A transcription a person asked for runs or waits its turn. |
-| `14` | `blocked` | An upload from the Files pane runs. |
+| `13` | `blocked` | A transcription a person asked for runs or waits its turn, and none of the first three is there. |
+| `14` | `blocked` | An upload from the Files pane runs, and none of the first three is there. |
 | `15` | `blocked` | Changes wait to be sent, and none of the others is there. |
 
 The code is that of the first kind in this order that is under way; the document has all of them, and says with `null`
-what is not known beside it. `10` to `14` are work that closing cuts or loses. The changes of `15` are on this device's
-disk and are sent after the next start, and `15` promises that nothing else is in the way: where a change waits and one
-of the others is unknown, the answer is `3`.
+what is not known beside it. What `10`, `11` and `12` stand for nobody can bring back; what `13` and `14` do can be begun
+again. The changes of `15` are on this device's disk and are sent after the next start. Whoever passes over a lesser
+kind is never left without the greater: where a transcription runs and a window did not answer the code is `3`, and so
+it is where a change waits and one of the others is unknown.
 
 ```json
 {"status":"blocked","blocks":{"recording":false,"device_fetch":false,"transcription":false,"unsaved_files":2,"unsaved_drafts":0,"uploads":0},"waits":[{"files":3,"folders":0,"graph":0,"jobs":0,"outbox":1,"live_drafts":0}]}
@@ -576,7 +581,7 @@ of the others is unknown, the answer is `3`.
     changes to messages waiting for approval and whatever form keeps its text (`unsaved_drafts`). keeper writes them
     down when the person pauses, after a second and a half at the latest, so in ordinary use this is a short moment;
   - the same words for as long as the disk refuses them, also of a window that is closed by now, and a Keeperbook page
-    that it refuses;
+    that it refuses. While the disk has not answered yet for such a window, both are `null`;
   - what a page gives to the browser's store, for a second: WebKit has it on the disk half a second later and tells
     nobody;
   - a field that keeps nothing, as a setting or the name of a view, while somebody's words stand in it
@@ -587,7 +592,7 @@ of the others is unknown, the answer is `3`.
   start. A person who quits is asked about it all the same, since their answer may give it up; a stop by the system or
   by an installation gives up nothing. Nor is counted what no window has any more: the words in a field that keeps
   nothing, once its form was closed, and a setting that is saved as the person leaves its field and whose saving then
-  failed.
+  failed. Nor are a search and a Cypher query, wherever they stand.
 - The answer is about closing keeper, and about nothing else. Signing out of a messenger account deletes the drafts in
   its chats and the messages that have not gone out, and says so: `0` does not call them safe over that.
 - A transcription that begins by itself after a recording, on a Mac, is not in `transcription`: it is made again from
@@ -595,13 +600,18 @@ of the others is unknown, the answer is `3`.
 - `waits` has one entry for each domain this device works in, without its name: file changes, changes in the drives'
   folders, graph changes, jobs, commits, and live files that owe their server something. A file change counts until the
   server has its bytes, also while it pauses after a refusal or nobody said what became of it. One change can be in two
-  of these counts. Domains that are not in the socket's reach are in it too. A domain that should be open and is not, or whose
-  copy on this device does not open, has six `null`s. A domain the person left has no entry: nothing is sent from its copy any more.
+  of these counts. Domains that are not in the socket's reach are in it too. `waits` itself is `null` while keeper cannot
+  read which domains this device holds. A domain that should be open and is not, or whose copy on this device does not
+  open, has six `null`s. A domain the person left has no entry: nothing is sent from its copy any more.
 - `folders` is what the last look at the drives' folders found and could not send, a deletion and a move too. A save that
   waits in the queue is in `files` alone, though the drive's card names it. What only a person can settle, as a name the
   drive cannot have, is not in it. It is `null` until keeper has looked through them
   once to the end, which takes its time in a large folder and cannot begin before the server has answered once since
-  keeper's start, and while its last look failed.
+  keeper's start, and while its last look failed. So it is while the folder of a drive is here and keeper could not look
+  through it: a folder in it does not list, or its disk is another one that keeper cannot mark as the drive's. A drive
+  whose folder or disk is not here leaves it known, and so does one that keeper has no top folder of yet: closing keeper
+  takes nothing from either.
+- `live_drafts` counts words that were set aside from a live file too, until its drive has them as a copy.
 - Behind the window's lock page nothing can be typed. A window that stands there still cannot answer, and is not known.
 - The page of T3 Code inside keeper is not asked: it says nothing of its drafts, and writes them down at a normal stop.
 

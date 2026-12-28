@@ -126,7 +126,7 @@ impl Dispatch for WireDispatcher {
         };
         self.reachable_operations()
             .into_iter()
-            .filter(|spec| WireDispatcher::door_reaches(door, spec.id))
+            .filter(|spec| WireDispatcher::door_lists(door, spec.id))
             .map(|spec| OperationEntry {
                 id: spec.id.to_owned(),
                 kind: spec.kind.as_str().to_owned(),

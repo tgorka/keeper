@@ -147,7 +147,8 @@ pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> 
 
 /// How many places in the folders of `domain`'s drives have a change that is not sent, as this
 /// process' own write-back found them; `None` until it has looked through them once to the end,
-/// and after a pass that failed: the cards are as the one before it found things.
+/// and after a pass that failed: the cards are as the one before it found things. Nor is it known
+/// where the folder of a drive is here and could not be looked through.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 /// A save that waits in the queue by a request of `queued` is counted there, and not here.
 pub(crate) fn unsent_in_folders(
@@ -162,7 +163,7 @@ pub(crate) fn unsent_in_folders(
     let owed = cards
         .values()
         .map(|card| card.unsent(|request| queued.contains(request)));
-    u32::try_from(owed.sum::<usize>()).ok()
+    u32::try_from(owed.sum::<Option<usize>>()?).ok()
 }
 
 fn refusal(message: String) -> IpcError {

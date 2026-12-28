@@ -1165,6 +1165,40 @@ pub(crate) fn refused(is_open: impl Fn(Page) -> bool) -> u32 {
     u32::try_from(left).unwrap_or(u32::MAX)
 }
 
+/// The pages whose texts are on their way to the disk, a page for each time: it may hang, and
+/// say neither that it has them nor that it does not take them.
+static UNDER_WAY: Mutex<Vec<Page>> = Mutex::new(Vec::new());
+
+/// Texts of a page, from the moment they came here until the disk has answered.
+pub(crate) struct UnderWay(Page);
+
+impl UnderWay {
+    pub(crate) fn of(page: Page) -> Self {
+        under_way().push(page);
+        Self(page)
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        let mut pages = under_way();
+        if let Some(at) = pages.iter().position(|page| *page == self.0) {
+            pages.swap_remove(at);
+        }
+    }
+}
+
+fn under_way() -> MutexGuard<'static, Vec<Page>> {
+    UNDER_WAY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether texts of a page that is no more are on their way: nobody else can say of them. Asked
+/// before [`refused`], which knows of them once they are not.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn is_left_under_way(is_open: impl Fn(Page) -> bool) -> bool {
+    under_way().iter().any(|page| !is_open(*page))
+}
+
 /// [`Kept::waiting`] as it was last, for those who must not wait for the disk; -1 until
 /// that is known of whoever works here.
 static WAITING: AtomicI64 = AtomicI64::new(-1);
@@ -1197,7 +1231,7 @@ fn with<T>(dir: &Path, body: impl FnOnce(&mut Kept, &Turns, &Path) -> T) -> T {
 /// takes none of them.
 pub(crate) fn take(
     dir: &Path,
-    page: Page,
+    UnderWay(page): &UnderWay,
     still: impl FnOnce() -> bool,
     turn: Turn,
     texts: Vec<KeptTextVm>,
@@ -1225,7 +1259,7 @@ pub(crate) fn take(
     with(dir, |kept, turns, dir| {
         let proof = turns.proof_of(turn)?;
         // Asked under the lock: a page that is gone by now holds nothing.
-        Ok(kept.take(dir, (page, still()), (turn, proof), texts, ended, loose))
+        Ok(kept.take(dir, (*page, still()), (turn, proof), texts, ended, loose))
     })
 }
 

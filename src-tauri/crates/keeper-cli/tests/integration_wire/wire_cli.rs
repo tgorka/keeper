@@ -1445,6 +1445,38 @@ async fn safe_to_close_ends_with_the_code_of_each_kind_of_work() {
             10,
             "blocked",
         ),
+        // 13 and 14 promise that nothing is lost for good, 15 that nothing is cut either: whoever
+        // may pass over one of them has to hear that the rest is unknown.
+        (
+            "transcription, words unknown",
+            blocks(|b| {
+                b.transcription = Some(true);
+                b.unsaved_drafts = None;
+            }),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "upload, device unknown",
+            blocks(|b| {
+                b.uploads = Some(1);
+                b.device_fetch = None;
+            }),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "transcription, uploads and domains unknown",
+            blocks(|b| {
+                b.transcription = Some(true);
+                b.uploads = None;
+            }),
+            None,
+            13,
+            "blocked",
+        ),
         (
             "text, and the rest unknown",
             CloseBlockers {
@@ -1505,7 +1537,6 @@ async fn safe_to_close_ends_with_the_code_of_each_kind_of_work() {
             "unknown",
         ),
         ("domains unknown", rest(), None, 3, "unknown"),
-        // 15 promises that nothing would be lost: not while something is unknown.
         (
             "a change waits, recording unknown",
             blocks(|b| b.recording = None),
@@ -1548,10 +1579,40 @@ async fn safe_to_close_ends_with_the_code_of_each_kind_of_work() {
         [
             "Do not close keeper now.",
             "Text that is not safe on this disk: files 2.",
-            "Changes not sent yet, kept on this device (one can be in two counts): file changes 3.",
+            "Changes not sent yet (one can be in two counts): file changes 3.",
             "Unknown: uploads.",
         ]
     );
+    // Closing keeper costs nothing then, and nobody is told not to.
+    *answer.lock().unwrap() = SafeToCloseVm::new(rest(), waits(|w| w.files = Some(3)));
+    let (code, words, _) = safe_to_close(dir.path(), &[]).await;
+    assert_eq!(code, Some(15));
+    assert_eq!(
+        words.trim_end().lines().collect::<Vec<_>>(),
+        [
+            "Nothing is lost if keeper is closed now, but changes wait to be sent. They are on this \
+             disk, and go after its next start.",
+            "Changes not sent yet (one can be in two counts): file changes 3.",
+        ]
+    );
+    // An older keeper-cli makes its verbs from this list, and ends with 0 whatever they answer.
+    let client = keeper_wire_api::client::Client::connect(dir.path(), "older")
+        .await
+        .unwrap();
+    let listed = client
+        .describe(keeper_wire_api::Describe {
+            detail: Some(Detail::Full),
+            door: Some(Door::Cli),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!listed.operations.is_empty());
+    assert!(!listed
+        .operations
+        .iter()
+        .any(|op| op.id == "app.safe_to_close"));
+    drop(client);
 
     // A listener that says "safe" of facts that are not does not decide.
     *answer.lock().unwrap() = SafeToCloseVm {

@@ -512,9 +512,12 @@ pub async fn window_report_edits(
     } else {
         not_kept
     };
+    // From here on and not only once the disk is asked: those before may hold it up.
+    let under_way = kept_texts::UnderWay::of(page);
     let given = on_the_disk(&state, failed, move |dir| {
         let still = || is_current(&label, page);
-        let took = kept_texts::take(&dir, page, still, turn, texts, ended, &loose);
+        let took = kept_texts::take(&dir, &under_way, still, turn, texts, ended, &loose);
+        drop(under_way);
         let Ok(taken) = took else {
             return Ok(Err(NeverGiven));
         };
@@ -954,25 +957,30 @@ pub(crate) fn recheck_open_windows(
     }
 }
 
-/// Windows a person writes files, drafts or notes in.
+/// Whether a person may write in this window. In the voice pill, the window that unlocks and
+/// the pages that are printed nobody can; any other is asked, one of a new kind too.
 fn is_written_in(label: &str) -> bool {
-    label == "main"
-        || label == crate::messages_window::LABEL
-        || keeper_core::capture::is_capture_label(label)
-        || crate::journey_window::is_journey_label(label)
+    !matches!(label, "voice" | "unlock") && !label.starts_with("print-")
 }
 
 /// Whether one of the windows named did not say what it holds, or not that all of it was
 /// written when it was told `token`: it may hold something, and a person is asked. So they are
-/// for what the disk refused of a window that is gone.
+/// for what the disk refused of a window that is gone, or has not answered for.
 #[cfg(desktop)]
 pub(crate) fn unsure<'a>(token: u32, mut labels: impl Iterator<Item = &'a String>) -> bool {
     let pages = pages();
-    refused_of_closed(&pages) > 0
+    is_left_under_way(&pages)
+        || refused_of_closed(&pages) > 0
         || labels.any(|label| match pages.get(label) {
             Some(page) if page.told == token => !page.all || page.edits.is_none(),
             _ => is_written_in(label),
         })
+}
+
+/// Whether the disk has not said yet what it does with the texts of a window that is gone.
+#[cfg_attr(not(desktop), allow(dead_code))]
+fn is_left_under_way(pages: &BTreeMap<String, Page>) -> bool {
+    kept_texts::is_left_under_way(|page| pages.values().any(|open| open.number == page))
 }
 
 /// How many texts the disk refused whose window is gone. What it refused of the others they
@@ -988,7 +996,15 @@ pub(crate) fn at_risk() -> Vec<&'static str> {
     let is_dictated = is_dictated(&crate::voice_ipc::voice_snapshot());
     let pages = pages();
     let edits = pages.values().filter_map(|page| page.edits.as_ref());
-    let kinds: BTreeSet<_> = edits.flatten().collect();
+    named(edits.flatten().copied().collect(), is_dictated)
+}
+
+/// `kinds` in words, and that somebody dictates, whichever of the two ways, once.
+#[cfg(desktop)]
+fn named(mut kinds: BTreeSet<Kind>, is_dictated: bool) -> Vec<&'static str> {
+    if is_dictated {
+        kinds.insert(Kind::Dictation);
+    }
     kinds
         .into_iter()
         .map(|kind| match kind {
@@ -1006,14 +1022,10 @@ pub(crate) fn at_risk() -> Vec<&'static str> {
             Kind::Approval => "changes to messages waiting for approval",
             Kind::Rules => "rules for agents",
             Kind::Room => "a new room",
-            Kind::Dictation => DICTATION,
+            Kind::Dictation => "a dictation that is not text yet",
         })
-        .chain(is_dictated.then_some(DICTATION))
         .collect()
 }
-
-#[cfg(desktop)]
-const DICTATION: &str = "a dictation that is not text yet";
 
 /// Whether somebody speaks to keeper and their words are not text yet, or stand nowhere but
 /// in memory. That the microphone waits for its phrase is no dictation.
@@ -1038,7 +1050,8 @@ pub(crate) fn gone(label: &str) {
 
 /// What the windows named have at this moment that is not safe on this disk, and what it refused
 /// of windows that are gone. Every page is asked now and says it itself: `None` where one that a
-/// person writes in does not within `within`, or keeper does not know yet who works here.
+/// person writes in does not within `within`, where the disk has not answered yet for one that is
+/// gone, or keeper does not know yet who works here.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) fn totals<'a>(
     labels: impl Iterator<Item = &'a str>,
@@ -1085,6 +1098,10 @@ pub(crate) fn totals<'a>(
     let (pages, _) = ANSWERED
         .wait_timeout_while(pages(), left, waits)
         .unwrap_or_else(PoisonError::into_inner);
+    // Before what it refused: a write that ends in between stands there by then.
+    if is_left_under_way(&pages) {
+        return None;
+    }
     let turn = kept_texts::turn();
     let none = Totals {
         files: refused_of_closed(&pages),
@@ -1708,7 +1725,8 @@ mod tests {
         let turn = kept_texts::turn();
         let writes = |version| {
             let texts = vec![typed(version)];
-            let took = kept_texts::take(dir.path(), page, || true, turn, texts, Vec::new(), &[]);
+            let way = kept_texts::UnderWay::of(page);
+            let took = kept_texts::take(dir.path(), &way, || true, turn, texts, Vec::new(), &[]);
             took.map(|taken| taken.write.failed_writes.len())
         };
         assert_eq!(writes(1).ok(), Some(0));
@@ -1733,6 +1751,81 @@ mod tests {
         kept_texts::settle(dir.path()).expect("written");
         assert_eq!(held(&[], 0), Some((0, 0)));
         assert!(!unsure(1, [].into_iter()));
+    }
+
+    /// The disk hangs over the texts of a window, and that is closed: nobody can say of them.
+    #[test]
+    fn safe_to_close_cannot_tell_while_the_disk_hangs_over_a_window_that_is_gone() {
+        let dir = tempfile::tempdir().expect("a folder");
+        kept_texts::works_here(Who::Nobody);
+        let label = "journey-00000000000000b9";
+        let page = answers(label, || (1, 0));
+        assert!(kept_texts::offered(dir.path(), page).unread.is_none());
+        let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+        let (came, comes) = std::sync::mpsc::channel::<()>();
+        let (turn, folder) = (kept_texts::turn(), dir.path().to_owned());
+        let under_way = kept_texts::UnderWay::of(page);
+        let write = std::thread::spawn(move || {
+            let still = || {
+                came.send(()).expect("begun");
+                waits.recv().is_ok()
+            };
+            let nothing = (Vec::new(), Vec::new());
+            let took =
+                kept_texts::take(&folder, &under_way, still, turn, nothing.0, nothing.1, &[]);
+            took.is_ok()
+        });
+        comes.recv().expect("the disk has it");
+        assert_eq!(held(&[label], 5_000), Some((1, 0)), "its page says so");
+        pages().remove(label);
+        assert_eq!(held(&[], 0), None);
+        assert!(unsure(1, [].into_iter()), "nor does a quit pass over it");
+        goes_on.send(()).expect("goes on");
+        assert!(write.join().expect("ran"));
+        kept_texts::let_go(&[page]);
+        assert_eq!(held(&[], 0), Some((0, 0)));
+        assert!(!unsure(1, [].into_iter()));
+    }
+
+    /// A window of a new kind is asked until somebody names it here, and never passed over.
+    #[test]
+    fn every_window_is_asked_but_those_in_which_nobody_can_write() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities");
+        let mut unasked = BTreeSet::new();
+        for file in std::fs::read_dir(folder).expect("the capabilities") {
+            let text = std::fs::read_to_string(file.expect("a file").path()).expect("read");
+            let file: serde_json::Value = serde_json::from_str(&text).expect("a capability");
+            for label in file["windows"].as_array().expect("windows") {
+                let label = label.as_str().expect("a label");
+                if !is_written_in(&label.replace('*', "00000000000000a1")) {
+                    unasked.insert(label.to_owned());
+                }
+            }
+        }
+        let unasked: Vec<_> = unasked.iter().map(String::as_str).collect();
+        assert_eq!(unasked, ["print-*", "unlock", "voice"]);
+        assert_eq!(crate::voice_window::VOICE_WINDOW_LABEL, "voice");
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::unlock_mode::UNLOCK_WINDOW_LABEL, "unlock");
+        assert!(is_written_in("one-of-a-new-kind"));
+
+        let label = "one-of-a-new-kind";
+        kept_texts::works_here(Who::Nobody);
+        let dir = tempfile::tempdir().expect("a folder");
+        assert!(kept_texts::offered(dir.path(), 0).unread.is_none());
+        assert_eq!(held(&["voice"], 0), Some((0, 0)));
+        assert_eq!(held(&["voice", label], 0), None, "it has not answered");
+    }
+
+    /// In a page and at the voice pill at once it is one word of the quit question.
+    #[test]
+    fn a_dictation_is_named_once() {
+        let kinds = || BTreeSet::from([Kind::File, Kind::Dictation]);
+        let both = named(kinds(), true);
+        assert_eq!(both, ["file edits", "a dictation that is not text yet"]);
+        assert_eq!(both, named(kinds(), false));
+        assert_eq!(named(BTreeSet::new(), true).len(), 1);
+        assert!(named(BTreeSet::new(), false).is_empty());
     }
 
     #[test]

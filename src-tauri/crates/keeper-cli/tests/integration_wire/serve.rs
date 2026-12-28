@@ -367,7 +367,6 @@ async fn ac6_serve_follows_the_wire_rule() {
         "app.health".to_owned(),
         "app.home".to_owned(),
         "app.modules".to_owned(),
-        "app.safe_to_close".to_owned(),
         "app.version".to_owned(),
         // Story D1.3 (KD/AD-8): the `link` module's one read.
         keeper_link_api::RESOLVE.to_owned(),

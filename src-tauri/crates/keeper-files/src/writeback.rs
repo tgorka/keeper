@@ -274,6 +274,11 @@ pub struct WriteBackVm {
     #[serde(skip)]
     #[ts(skip)]
     pub queued: Vec<(String, String)>,
+    /// The folder is here, and the last pass could not look through all of it: what the rest
+    /// owes nobody knows ([`Self::unsent`]). It is not said of a folder that is not here.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub unlooked: bool,
 }
 
 impl WriteBackVm {
@@ -289,16 +294,20 @@ impl WriteBackVm {
             conflicts: Vec::new(),
             undeleted: 0,
             queued: Vec::new(),
+            unlooked: false,
         }
     }
 
     /// How many places of the folder have a change that is not sent and that is in no queue,
-    /// as the last pass found them. `is_queued` says of a request whether it waits there still:
+    /// as the last pass found them; `None` where it could not look through all of it. `is_queued` says of a request whether it waits there still:
     /// a save that has gone from the queue since, however it went, is counted here until the
     /// next pass has looked. A file on the disk that waits behind a queued version of itself is
     /// a change of its own.
     #[must_use]
-    pub fn unsent(&self, is_queued: impl Fn(&str) -> bool) -> usize {
+    pub fn unsent(&self, is_queued: impl Fn(&str) -> bool) -> Option<usize> {
+        if self.unlooked {
+            return None;
+        }
         let waits = |line: &WriteBackProblemVm| {
             let mut queued = self.queued.iter();
             queued.any(|(path, request)| *path == line.path && is_queued(request))
@@ -311,7 +320,7 @@ impl WriteBackVm {
             .map(|line| &line.path)
             .chain(&self.settling)
             .collect();
-        places.len() + self.undeleted
+        Some(places.len() + self.undeleted)
     }
 }
 
@@ -340,6 +349,9 @@ pub struct DriveWriteBack {
     /// [`WriteBackVm::queued`].
     #[serde(skip)]
     pub queued: Vec<(String, String)>,
+    /// [`WriteBackVm::unlooked`].
+    #[serde(skip)]
+    pub unlooked: bool,
 }
 
 /// What one pass did.
@@ -2016,6 +2028,7 @@ impl Files {
                 whole = false;
             }
             whole &= !scan.disk.incomplete;
+            scan.report.unlooked = scan.disk.incomplete || volume == Volume::Unproven;
             scans.push(scan);
         }
         #[cfg(test)]
@@ -2134,6 +2147,7 @@ impl Files {
             card.conflicts.clone_from(&scan.report.conflicts);
             card.undeleted = scan.report.undeleted;
             card.queued.clone_from(&scan.report.queued);
+            card.unlooked = scan.report.unlooked;
             cards.insert(scan.drive.clone(), card);
             report.drives.push(scan.report);
         }

@@ -225,7 +225,8 @@ impl Drives {
     /// How many places in the folders of `domain`'s drives have a change that is not sent;
     /// `None` until write-back has looked through them once to the end, which takes its time
     /// in a large folder, and after a pass that failed: the cards are as the one before it
-    /// found things.
+    /// found things. Nor is it known where the folder of a drive is here and could not be
+    /// looked through; one that is not here owes nothing that closing keeper would take from it.
     /// A save that waits in the queue by a request of `queued` is counted there, and not here.
     pub(crate) fn unsent(&self, domain: &str, queued: &BTreeSet<String>) -> Option<u32> {
         let is_known = self.looked().contains(domain);
@@ -239,7 +240,7 @@ impl Drives {
         let owed = cards
             .values()
             .map(|card| card.unsent(|request| queued.contains(request)));
-        u32::try_from(owed.sum::<usize>()).ok()
+        u32::try_from(owed.sum::<Option<usize>>()?).ok()
     }
 
     /// Whether a look at the folders of `domain` has ended by now, and failed.
@@ -575,6 +576,7 @@ mod tests {
             conflicts: vec!["c.txt".to_owned()],
             undeleted: 0,
             queued: Vec::new(),
+            unlooked: false,
         };
         let theirs = card(
             &[WriteBackProblem::NameRefused, WriteBackProblem::HeldDeleted],
@@ -628,6 +630,13 @@ mod tests {
             },
         );
         assert_eq!(unsent(&drives, "alpha"), Some(5));
+        let unlooked = WriteBackVm {
+            unlooked: true,
+            ..card(&[], 0)
+        };
+        put("theirs", unlooked);
+        assert_eq!(unsent(&drives, "alpha"), None, "one of its folders is shut");
+        put("theirs", card(&[], 0));
         drives.note(Pass::Round, "alpha", Err("full"));
         assert_eq!(
             unsent(&drives, "alpha"),

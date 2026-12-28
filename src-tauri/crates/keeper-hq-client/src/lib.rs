@@ -514,6 +514,9 @@ struct Inner {
     /// with ([`databases::remembered_server`]), whose replicas stay listed
     /// and written to and never link.
     pairing: Option<Pairing>,
+    /// There is a pairing in the keychain that does not read: this device goes on as one that is
+    /// not paired, and which domains it holds nobody knows ([`Hq::domain_queues`]).
+    is_pairing_unread: bool,
     /// Whose domains are held here; `None` until that was read ([`Hq::reopen`]).
     holder: Option<HqHolderVm>,
     authorization: Authorization,
@@ -991,12 +994,17 @@ impl Hq {
     /// One anonymous slot for each domain this device works in, linked or not, and for what was
     /// written here for no server; `None` in the slot of one that should be open and is not, or
     /// whose copy does not open.
-    /// During a restart even the list is unknown. A domain the person left has no slot: nothing
-    /// is sent from its copy, whether keeper runs or not.
+    /// Even the list is unknown during a restart, and while what says which domains are here does
+    /// not read: then no copy of them is open. A domain the person left has no slot: nothing is
+    /// sent from its copy, whether keeper runs or not.
     pub fn domain_queues(&self) -> Option<Vec<Option<DomainQueues>>> {
         let data = self.platform.data_dir().ok()?;
         let inner = lock(&self.inner);
-        if self.stopped.load(Ordering::SeqCst) || !matches!(inner.local_open, LocalOpen::Open) {
+        if self.stopped.load(Ordering::SeqCst)
+            || !matches!(inner.local_open, LocalOpen::Open)
+            || (inner.is_pairing_unread && inner.pairing.is_none())
+            || matches!(inner.waiting_stale, WaitingStaleState::Unreadable { .. })
+        {
             return None;
         }
         let queues = |of: Option<(&String, PathBuf)>, file: PathBuf, state: ReplicaState| {
@@ -1326,14 +1334,22 @@ impl Hq {
         platform: &dyn Platform,
         server: &ServerUrl,
     ) -> Result<Option<Pairing>, HqError> {
+        Ok(Self::stored_pairing_with(platform, server)?.flatten())
+    }
+
+    /// The pairing in the keychain, if there is one; `Some(None)` is one that does not read.
+    fn stored_pairing_with(
+        platform: &dyn Platform,
+        server: &ServerUrl,
+    ) -> Result<Option<Option<Pairing>>, HqError> {
         let Some(stored) = platform.keychain_get(&keychain_key(server))? else {
             return Ok(None);
         };
         match serde_json::from_str::<Pairing>(&stored) {
-            Ok(pairing) => Ok(Some(pairing)),
+            Ok(pairing) => Ok(Some(Some(pairing))),
             Err(error) => {
                 tracing::warn!(%error, "the agents server pairing in the keychain is unreadable; treating this device as not paired");
-                Ok(None)
+                Ok(Some(None))
             }
         }
     }
@@ -1760,14 +1776,16 @@ impl Hq {
         // This device's names now, read once per configuration and never
         // under the lock: the shell reads a setting and asks the OS.
         let hosts = (self.device_host)();
-        let pairing = match &holding {
+        let stored = match &holding {
             Some(holding) => {
                 let platform = Arc::clone(&self.platform);
                 let holding = holding.clone();
                 tokio::task::spawn_blocking(move || {
-                    Self::read_pairing_with(platform.as_ref(), &holding).map(|pairing| {
-                        pairing.map(|pairing| {
-                            Self::backfill_hosts_with(platform.as_ref(), &holding, pairing)
+                    Self::stored_pairing_with(platform.as_ref(), &holding).map(|stored| {
+                        stored.map(|pairing| {
+                            pairing.map(|pairing| {
+                                Self::backfill_hosts_with(platform.as_ref(), &holding, pairing)
+                            })
                         })
                     })
                 })
@@ -1776,6 +1794,8 @@ impl Hq {
             }
             None => None,
         };
+        let is_pairing_unread = matches!(stored, Some(None));
+        let pairing = stored.flatten();
         if let (Some(server), Some(_)) = (&server, &pairing) {
             if let Err(error) = databases::remember_server(&data_dir, server) {
                 tracing::warn!(%error, "which agents server this device syncs with could not be kept");
@@ -1852,6 +1872,7 @@ impl Hq {
             inner.holding = holding.clone();
             inner.address_refused = address_refused;
             inner.pairing = pairing.clone();
+            inner.is_pairing_unread = is_pairing_unread;
             self.set_pairing_ownership_state(pairing_ownership_of(
                 server.as_ref(),
                 pairing.as_ref(),

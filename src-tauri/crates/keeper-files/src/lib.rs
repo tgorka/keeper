@@ -271,6 +271,9 @@ impl FilesError {
     }
 }
 
+/// The ending of words that were set aside from a live file, until its drive has them as a copy.
+pub(crate) const LIVE_COPY_ENDING: &str = "copy";
+
 /// Where a device keeps one domain's files state, beside (never inside) its
 /// replica file: the cache, the put queue, the upload plans and the local
 /// store (119.1: `materialized`, `pins`, `pending`).
@@ -299,8 +302,9 @@ impl Layout {
         }
     }
 
-    /// How many live files still owe their server something, by the names of their drafts alone:
-    /// no text is read and no lock taken. One that is damaged or sealed counts too.
+    /// How many live files still owe their server something, and copies of them their drive, by
+    /// the names of their drafts alone: no text is read and no lock taken. One that is damaged or
+    /// sealed counts too.
     pub fn live_draft_count(&self) -> std::io::Result<usize> {
         let items = match std::fs::read_dir(self.live_drafts_dir()) {
             Ok(items) => items,
@@ -312,7 +316,8 @@ impl Layout {
         for item in items {
             let name = item?.file_name().to_string_lossy().to_ascii_lowercase();
             let plain = name.strip_suffix(keeper_ports::sealed::SEALED_ENDING);
-            count += usize::from(plain.unwrap_or(&name).ends_with(".json"));
+            let (_, ending) = plain.unwrap_or(&name).rsplit_once('.').unwrap_or_default();
+            count += usize::from(ending == "json" || ending == LIVE_COPY_ENDING);
         }
         Ok(count)
     }

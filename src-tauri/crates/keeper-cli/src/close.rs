@@ -10,8 +10,8 @@
 //! every other command: such a keeper has nothing open. Each kind of work has a code of its own,
 //! and the first of them that is under way is the answer: `10` a recording · `11` a transfer
 //! from a sound device · `12` text that is not safe on this disk · `13` a transcription · `14`
-//! an upload · `15` changes that were not sent yet. `15` says too that none of the others is
-//! there.
+//! an upload · `15` changes that were not sent yet. `13` and `14` say too that none of the first
+//! three is there, and `15` that none of the others is.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -139,6 +139,10 @@ fn human(report: Option<&SafeToCloseVm>) -> String {
     };
     let mut lines = vec![match report.status {
         CloseStatus::Safe => "keeper may be closed now.",
+        CloseStatus::Blocked if exit(report) == EXIT_UNSENT => {
+            "Nothing is lost if keeper is closed now, but changes wait to be sent. They are on \
+             this disk, and go after its next start."
+        }
         CloseStatus::Blocked => "Do not close keeper now.",
         CloseStatus::Unknown => "Cannot tell whether keeper may be closed.",
         CloseStatus::Locked => {
@@ -211,7 +215,7 @@ fn human(report: Option<&SafeToCloseVm>) -> String {
         })
     };
     counts(
-        "Changes not sent yet, kept on this device (one can be in two counts)",
+        "Changes not sent yet (one can be in two counts)",
         &[
             (of(|domain| domain.files), "file changes"),
             (of(|domain| domain.folders), "changes in folders"),
