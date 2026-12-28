@@ -26,6 +26,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { EVERY_WORDS, PROVIDER_NAME } from "@/lib/connections";
+import { SECRET } from "@/lib/field-marks";
 import type { ConnectionChange } from "@/lib/ipc/gen/ConnectionChange";
 import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
 import type { ConnectionRefusedVm } from "@/lib/ipc/gen/ConnectionRefusedVm";
@@ -281,6 +282,8 @@ export function ConnectionForm({ of, initial, shapes, send, onClose }: Connectio
   const text = (key: Typed | "keep_days", label: string, hint: string | null, example = "") =>
     field(key, label, hint, (given) => (
       <Input
+        // A reference is wanted there, and people paste the secret itself.
+        {...(key === "secret" && SECRET)}
         {...given}
         value={draft[key]}
         placeholder={example}

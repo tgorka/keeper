@@ -28,6 +28,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Lamp, type LampState } from "@/components/ui/lamp";
+import { SECRET } from "@/lib/field-marks";
 import {
   type UnlockMethod,
   type UnlockScreenKind,
@@ -389,6 +390,7 @@ export function UnlockScreen({ ipc = DEFAULT_IPC }: UnlockScreenProps) {
             <div className="flex flex-col gap-2">
               <Label htmlFor={inputId}>{fieldLabel}</Label>
               <Input
+                {...SECRET}
                 ref={inputRef}
                 id={inputId}
                 name={isEntry ? "password" : "recovery-key"}

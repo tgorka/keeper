@@ -52,6 +52,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ACCOUNT_OFFERS_TITLE, offerUrlHost } from "@/lib/account-offers";
 import { logFailure } from "@/lib/failure";
+import { SECRET } from "@/lib/field-marks";
 import type {
   CredentialSource,
   ModelProviderVm,
@@ -655,6 +656,7 @@ export function ProviderForm({
         <>
           <Label htmlFor="provider-token">{PROVIDERS_TOKEN_LABEL}</Label>
           <Input
+            {...SECRET}
             ref={tokenField}
             id="provider-token"
             type="password"

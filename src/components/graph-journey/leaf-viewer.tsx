@@ -65,6 +65,7 @@ import { useSettingsPublication } from "@/hooks/use-settings-publication";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { holdsClose } from "@/lib/hold-close";
 import {
   companionOpen,
   connectionKeep,
@@ -75,12 +76,11 @@ import {
   filesReadonlyGet,
   filesReadonlyText,
   filesRename,
-  journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { type HeldFile, holdFile, keptTextsStore } from "@/lib/kept-texts";
-import { followPresses, heldSince, RIPE_MS } from "@/lib/presses";
+import { followPresses, heldSince, meantForAnother } from "@/lib/presses";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -1527,7 +1527,7 @@ export function LeafViewer({
     const held = dirty || unkept;
     if (shut === undefined || !held || !("__TAURI_INTERNALS__" in window)) return;
     const nav: PendingNav = standalone ? { kind: "close" } : { kind: "shut" };
-    journeyHoldClose(() => {
+    return holdsClose(() => {
       const s = liveSessionRef.current;
       if (s !== null) {
         void s.flushNow().finally(() => {
@@ -1539,10 +1539,7 @@ export function LeafViewer({
       } else {
         askViewer(shut);
       }
-    }).catch(logLeafFailure);
-    return () => {
-      journeyHoldClose(null).catch(logLeafFailure);
-    };
+    });
   }, [standalone, dirty, unkept, shut, setPendingNav, askViewer]);
 
   // The frame asks at every way off the file. With nothing unsaved the answer is at once yes; what is
@@ -1587,10 +1584,10 @@ export function LeafViewer({
       }
     } else {
       // The second click of two was for what led here, and may fall on `Discard`. A click without any press is a screen reader's.
-      const byPointer = (made as globalThis.MouseEvent).detail > 0;
+      const click = made as globalThis.MouseEvent;
       if (
-        byPointer
-          ? Date.now() - askedAtMs.current >= RIPE_MS
+        click.detail > 0
+          ? !meantForAnother(askedAtMs.current, click)
           : answered.current || !heldSince(askedAtMs.current)
       )
         return;

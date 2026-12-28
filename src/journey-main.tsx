@@ -24,9 +24,11 @@ import { Toaster } from "@/components/ui/sonner";
 import { useCloseReport } from "@/hooks/use-close-report";
 import { usePrincipalMirrors } from "@/hooks/use-hq-holder-mirror";
 import { useEditorsKey } from "@/hooks/use-turn";
+import { closeThisWindow } from "@/lib/close-report";
 import { DesktopJourneyFileWindow, DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
+import { holdsCloseForWords } from "@/lib/hold-close";
 import "./index.css";
 
 /** What a window whose link opens no node says. */
@@ -131,6 +133,14 @@ export function JourneyWindow({ search }: { search: string }) {
       live = false;
     };
   }, [search]);
+
+  // A dialog of the map has words too, and the system would close the window over them.
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    return holdsCloseForWords(() => {
+      closeThisWindow().catch(logFailure("journey.close"));
+    });
+  }, []);
 
   const onFocusTitle = useCallback((title: string) => {
     document.title = journeyTitle(title);

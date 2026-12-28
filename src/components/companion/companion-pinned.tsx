@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import {
   clearPinnedConversation,
   hydratePinnedCompanion,
@@ -125,6 +126,7 @@ export function CompanionPinned({ busy }: { busy: boolean }) {
         <div className="flex flex-col gap-1">
           <Label htmlFor={`${id}-label`}>Name</Label>
           <Input
+            {...savedWhen(trimmedLabel === (pinned?.label ?? ""))}
             id={`${id}-label`}
             type="text"
             value={label}

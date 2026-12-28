@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, it } from "vitest";
 import { editCounts } from "@/lib/close-edits";
+import type { AccountVm } from "@/lib/ipc/client";
 import { keepDraft, takeDraft } from "@/lib/kept-drafts";
-import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
+import { keptTextsStore, resetKeptTextsForTest, setOffers, TYPED, untold } from "@/lib/kept-texts";
+import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { companionInsideStore } from "@/lib/stores/companion-inside";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -46,7 +48,7 @@ it("lists the texts of files an earlier run kept, also where the file is gone", 
   render(<KeptText />);
   fireEvent.click(screen.getByRole("button", { name: "Unsaved text (1)" }));
   const dialog = within(screen.getByRole("dialog"));
-  const ofNobody = /keeper does not know whose they are/;
+  const ofNobody = /keeper cannot tell who typed what is here/;
   expect(dialog.queryByText(ofNobody)).toBeNull();
   act(() => setOffers({ turn: 3, texts: [offer], ofNobody: true }));
   expect(dialog.getByText(ofNobody)).toBeVisible();
@@ -55,6 +57,41 @@ it("lists the texts of files an earlier run kept, also where the file is gone", 
   fireEvent.click(dialog.getByRole("button", { name: "Discard draft" }));
   fireEvent.click(dialog.getByRole("button", { name: "Discard permanently" }));
   expect(untold()).toMatchObject([{ turn: 3, refused: [{ id: "t", version: 2 }] }]);
+});
+
+it("says of a message that was never sent only what is true of it", () => {
+  const offer = {
+    id: "m",
+    version: 1,
+    domain: TYPED,
+    entryId: "edited message",
+    nodeId: "matrix:@ana:h",
+    name: "Edited message, Chat: Family",
+    text: "typed before the stop",
+    baseText: "",
+    at: 0,
+  };
+  const ana = { accountId: "a", userId: "@ana:h" } as AccountVm;
+  accountsStore.setState({ accounts: [ana] });
+  act(() => setOffers({ turn: 3, texts: [offer], ofNobody: true }));
+  render(<KeptText />);
+  fireEvent.click(screen.getByRole("button", { name: "Unsaved text (1)" }));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("never sent or saved is kept here to copy from");
+  expect(dialog).not.toHaveTextContent("open a file");
+  // It is Ana's, whoever is signed in to the agents server.
+  expect(dialog).not.toHaveTextContent("who typed what is here");
+  act(() =>
+    setOffers({
+      turn: 3,
+      texts: [offer, { ...offer, id: "f", domain: "alpha", nodeId: "n", name: "plan.md" }],
+      ofNobody: true,
+    }),
+  );
+  expect(dialog).toHaveTextContent("open a file");
+  expect(dialog).toHaveTextContent("who typed what is here");
+  act(() => accountsStore.setState({ accounts: [] }));
+  expect(screen.getByRole("dialog")).not.toHaveTextContent("Edited message");
 });
 
 it("is there again after the companion's view, also for a file that is gone", () => {

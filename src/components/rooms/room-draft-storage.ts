@@ -55,6 +55,12 @@ export function readRoomDraft(key: string): string {
   }
 }
 
+/** Whether the draft is on this device as `text`, and not in this page alone. */
+export function isRoomDraftKept(key: string, text: string): boolean {
+  if (text === "") return true;
+  return storage() !== fallbackStore && readRoomDraft(key) === text;
+}
+
 export function writeRoomDraft(key: string, text: string): void {
   const fullKey = `${ROOM_DRAFT_PREFIX}${key}`;
   try {

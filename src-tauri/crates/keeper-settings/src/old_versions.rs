@@ -268,7 +268,7 @@ fn sentence(why: &NotPublished) -> &'static str {
              has no setting of its own."
         }
         NotPublished::DeviceRemoved => {
-            "This device was removed from the server, so nothing can be changed here."
+            "The server does not recognise this device, so nothing can be changed here."
         }
         NotPublished::ChangedElsewhere => {
             "Not saved. The setting was changed elsewhere first. This is how it stands; make your \

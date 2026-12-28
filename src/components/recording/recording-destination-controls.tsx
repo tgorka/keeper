@@ -73,6 +73,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import type {
   RecordingDestinationKind,
   RecordingPathPreviewVm,
@@ -546,6 +547,7 @@ export function RecordingDestinationControls({
           <Label htmlFor={templateFieldId}>{DESTINATION_TEMPLATE_LABEL}</Label>
           <div className="flex min-w-0 items-center gap-1">
             <Input
+              {...savedWhen(template === null || template === settings?.pathTemplate)}
               id={templateFieldId}
               className="w-64 font-mono text-xs"
               data-testid={DESTINATION_TEMPLATE_TESTID}

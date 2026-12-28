@@ -203,6 +203,19 @@ pub(crate) fn roles() -> DriveRoles {
     roles
 }
 
+/// keeper's files over what lies in `state`.
+fn files_at(world: &World, replica: &Arc<FilesReplica>, state: &Path, knobs: &Knobs) -> Files {
+    Files::new(
+        SERVER_URL,
+        replica.source(DOMAIN),
+        Some(transfer(world, state)),
+        &Layout::under(state),
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_probes(knobs.probes())
+}
+
 fn open_device(world: &World, client: &str, knobs: Knobs, budget: Option<u64>) -> Device {
     let replica = FilesReplica::new(Arc::clone(&world.server), "ana", client, Role::Editor);
     for unit in keeper_files::units(DOMAIN, "ana", client) {
@@ -211,15 +224,7 @@ fn open_device(world: &World, client: &str, knobs: Knobs, budget: Option<u64>) -
     replica.pull();
     let state = TempDir::new().expect("state");
     let folder = TempDir::new().expect("folder");
-    let mut files = Files::new(
-        SERVER_URL,
-        replica.source(DOMAIN),
-        Some(transfer(world, state.path())),
-        &Layout::under(state.path()),
-    )
-    .expect("files")
-    .with_receipt_wait(Duration::from_millis(500))
-    .with_probes(knobs.probes());
+    let mut files = files_at(world, &replica, state.path(), &knobs);
     if let Some(bytes) = budget {
         files = files.with_fetch_budget(bytes);
     }
@@ -683,6 +688,94 @@ fn s1195_m1_a_moved_container_keeps_the_binding_its_unsent_edit_and_its_unsent_d
         "the delete went up"
     );
     assert!(!moved.join("notes/b.md").exists(), "b.md did not come back");
+}
+
+/// Saves that wait while the app gets an update, and with it another path for all its data: one whose
+/// only bytes lie in keeper's own cache, and one of a note in the drive's folder. Both arrive, once.
+/// A picked file that has other bytes by then does not go under the name of what was queued.
+#[test]
+fn saves_that_wait_outlive_another_path_of_the_apps_data() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let a = world.file(&notes, "a.md", b"base");
+    let mut phone = phone(&world, "ana.phone");
+    let _ = foreground(&mut phone);
+
+    let apps = TempDir::new().expect("apps");
+    let place = |container: &str| apps.path().join(container);
+    let data = |container: &str| place(container).join("Library/keeper");
+    let state = |container: &str| data(container).join("hq/servers/one/alpha/ana.files");
+    // Where a phone has its drive's folder: in keeper's own data.
+    let vault = |container: &str| data(container).join("files/vault");
+    fs::create_dir_all(state("A").parent().expect("parent")).expect("container A");
+    fs::create_dir_all(data("A").join("files")).expect("files");
+    fs::rename(phone.folder.path(), vault("A")).expect("the drive's folder");
+    let open = |container: &str| {
+        let files = files_at(&world, &phone.replica, &state(container), &phone.knobs);
+        files.subscribe_drives().expect("drives");
+        files.set_roles(DRIVE, &roles()).expect("roles");
+        files
+    };
+    let pass = |files: &Files, wb: &mut WriteBack| {
+        let _ = files.on_round();
+        files.write_back(wb).expect("a pass")
+    };
+    let passes = || WriteBack::new().without_watcher().with_settle_ms(0);
+
+    let files = open("A");
+    phone.replica.pull();
+    let folder = vault("A");
+    files.set_folder(DRIVE, &folder).expect("folder");
+    files
+        .start_default_pins(DRIVE, DeviceUse::default())
+        .expect("pins");
+    let mut wb = passes();
+    pass(&files, &mut wb);
+    phone.set_online(false);
+    world.store.set_reachable(false);
+    let shared = b"shared into keeper on the way";
+    let body = state("A")
+        .join("cache/sha256")
+        .join(&sha(shared)["sha256:".len()..]);
+    fs::create_dir_all(body.parent().expect("parent")).expect("cache");
+    fs::write(&body, shared).expect("the bytes");
+    files
+        .put(&body, &at("notes/shared.md"), &mut |_| {})
+        .expect("it waits");
+    let picked = |container: &str| data(container).join("picked/01J/photo.jpg");
+    fs::create_dir_all(picked("A").parent().expect("parent")).expect("picked");
+    fs::write(picked("A"), b"the photo").expect("a photo");
+    let target = at("notes/photo.jpg");
+    files
+        .put(&picked("A"), &target, &mut |_| {})
+        .expect("it waits");
+    let edited = b"edited before the update";
+    fs::write(folder.join("notes/a.md"), edited).expect("edit");
+    pass(&files, &mut wb);
+    pass(&files, &mut wb);
+    assert_eq!(files.pending().expect("queue").len(), 3, "all wait");
+    drop(files);
+
+    fs::rename(place("A"), place("B")).expect("the update");
+    fs::write(picked("B"), b"another photo").expect("other bytes");
+    world.store.set_reachable(true);
+    let files = open("B");
+    let folder = vault("B");
+    assert!(files.relocate_folder(DRIVE, &folder).expect("relocate"));
+    phone.set_online(true);
+    phone.replica.pull();
+    let mut wb = passes();
+    for _ in 0..3 {
+        pass(&files, &mut wb);
+        phone.replica.pull();
+    }
+    assert!(files.pending().expect("queue").is_empty(), "nothing waits");
+    assert_eq!(world.live_with(&sha(shared)).len(), 1, "what was shared");
+    assert_eq!(world.live_named("shared.md").len(), 1);
+    assert_eq!(world.live_named("photo.jpg").len(), 0, "other bytes");
+    let a = world.server.entry(&a).expect("a");
+    assert_eq!(a.content_id, Some(sha(edited)), "the note");
+    assert_eq!(world.live_copies(), Vec::<String>::new());
 }
 
 #[test]

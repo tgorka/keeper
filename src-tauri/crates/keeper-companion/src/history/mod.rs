@@ -537,9 +537,7 @@ async fn transcript(companion: &Companion, thread_id: &str) -> Result<Vec<Messag
 /// kept here, so nothing is said against it. What was to be written is due again
 /// once this device's drives change ([`Notice::DrivesChanged`]).
 fn not_open() -> Fault {
-    Fault::Refused(
-        "keeper is still opening the drive this is kept in. Try again in a moment.".to_owned(),
-    )
+    Fault::Refused("keeper cannot open the drive this is kept in now. Try again later.".to_owned())
 }
 
 /// Why a write that had begun wrote nothing.

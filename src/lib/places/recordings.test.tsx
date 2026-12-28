@@ -16,6 +16,7 @@ import { homeStore } from "@/lib/stores/hidden-views";
 import { homeVm } from "@/test/home-vm";
 import type { DriveFolder } from "./drive-folders";
 import { giveSettings, offerSettings, settingsStore } from "./module-settings";
+import { needOf } from "./needs-the-person";
 import { drawnStore, publishedStore, showPlaces } from "./published";
 import {
   IDLE_POLL_MS,
@@ -33,6 +34,7 @@ import { type NewRecordingState, newRecording, RecordingsCreate } from "./record
 import { recordingsHere } from "./recordings-here";
 import { LIST_STANDS_MS } from "./recordings-saved";
 import { requestedPlaceStore, resetRequestedPlaceForTest } from "./requested-place";
+import { NOT_READ } from "./sync-state";
 
 const NOW = Date.UTC(2026, 11, 22, 14, 0);
 const ROOT = "/home/ada/tgdrive/40-media/recordings";
@@ -535,9 +537,17 @@ describe("what Recordings says", () => {
     expect(acts(place)[0]).toBe("quiet");
     expect(acts(place)).toContain("finish*");
     expect(silent("nothingHeard", false).reading.text).toBe("No sound recorded");
+    // The line at the right of the bar says the same, and ends it.
+    const need = (recordings: PlaceVm) => needOf({ recordings, sync: NOT_READ, incognito: false });
+    expect(need(place)).toMatchObject({
+      what: "silent",
+      text: "Microphone silent",
+      stop: { id: "finish" },
+    });
 
     const known = silent("micSilent", true);
     expect(known.reading.tone).toBe("live");
+    expect(need(known)).toMatchObject({ what: "recording", text: "Recording" });
     expect(acts(known)).not.toContain("quiet");
     expect(known.face.lead).toBe(`${warning}.`);
   });

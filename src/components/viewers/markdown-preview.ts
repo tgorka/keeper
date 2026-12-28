@@ -76,6 +76,7 @@ import type { EditorView } from "@codemirror/view";
 import type { FormatAction } from "@/components/notes/editor/format-commands";
 import type { NoteWidgetOptions } from "@/components/notes/editor/note-widget";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import type { NoteGalleryVm } from "@/lib/ipc/client";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
 import type { LiveEditorBridge, LivePeerCursor } from "./live/types";
@@ -349,7 +350,7 @@ export async function mountMarkdownPreview(
           ]
         : [
             view.EditorView.contentAttributes.of({ "aria-label": editing.label }),
-            view.EditorView.contentAttributes.of(NO_TEXT_SUBSTITUTION_ATTRIBUTES),
+            view.EditorView.contentAttributes.of({ ...NO_TEXT_SUBSTITUTION_ATTRIBUTES, ...KEPT }),
             commands.history(),
             view.keymap.of([
               ...commands.defaultKeymap,
