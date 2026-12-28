@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
@@ -23,9 +24,28 @@ static HERE: OnceLock<(Picked, PathBuf)> = OnceLock::new();
 /// What earlier runs left and what waits since this one began, less what a drive was seen to have.
 static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
 
-/// One [`settle`] at a time: it asks servers, and nobody waits for it, nor for [`LEFT`] meanwhile.
-#[cfg(not(desktop))]
-static SETTLING: Mutex<()> = Mutex::new(());
+/// Whether somebody works through [`LEFT`]: one [`settle`] at a time, and no delete beside it. It may
+/// wait for servers, so nobody waits for it, nor for [`LEFT`] meanwhile.
+static WORKING: AtomicBool = AtomicBool::new(false);
+
+/// [`WORKING`], until this is dropped.
+#[cfg(any(test, not(desktop)))]
+struct Working;
+
+#[cfg(any(test, not(desktop)))]
+impl Working {
+    fn begin() -> Option<Self> {
+        // Made only when it is ours: one that is dropped ends the work.
+        (!WORKING.swap(true, Ordering::AcqRel)).then(|| Self)
+    }
+}
+
+#[cfg(any(test, not(desktop)))]
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING.store(false, Ordering::Release);
+    }
+}
 
 /// The copies read into an agent's message that is not sent yet, by the handles of [`handed`].
 static HANDED: LazyLock<Mutex<HashMap<String, PathBuf>>> = LazyLock::new(Mutex::default);
@@ -110,8 +130,8 @@ fn states(data_dir: &Path) -> Option<Vec<PathBuf>> {
         .ok()
 }
 
-/// Every domain this device holds: with its transfer, which asks the server, or, before that was
-/// reached, for its queue alone.
+/// Every domain this device may read, with its transfer, which asks the server. The queue of one it may
+/// not is among [`states`].
 #[cfg(not(desktop))]
 fn domains() -> Vec<Files> {
     let Some(hq) = crate::hq_ipc::service() else {
@@ -119,8 +139,7 @@ fn domains() -> Vec<Files> {
     };
     let known = hq.domains().borrow().domains.clone();
     let open = |name: &str| {
-        crate::files_readonly_ipc::open(&hq, name, true)
-            .or_else(|_| crate::files_readonly_ipc::open_here(&hq, name))
+        crate::files_readonly_ipc::open_to_read(&hq, name, true)
             .map_err(
                 |error| tracing::debug!(%error, "files: a domain was not asked for picked copies"),
             )
@@ -139,11 +158,12 @@ pub(crate) fn settle() {
     if HERE.get().is_none() || locked(&LEFT).is_empty() {
         return;
     }
-    tauri::async_runtime::spawn_blocking(|| {
+    let Some(working) = Working::begin() else {
+        return;
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _working = working;
         let Some((picked, data_dir)) = HERE.get() else {
-            return;
-        };
-        let Ok(_one) = SETTLING.try_lock() else {
             return;
         };
         let Some(states) = states(data_dir) else {
@@ -176,11 +196,61 @@ pub async fn picked_take(paths: Vec<String>) -> Result<Vec<String>, IpcError> {
 
 /// The copies of picked files that are left here and that no drive is seen to have, as known now;
 /// they are asked about again behind the answer.
+///
+/// `again` begins it; without it only what is known is told.
 #[tauri::command]
-pub async fn picked_left() -> Result<PickedLeftVm, IpcError> {
+pub async fn picked_left(again: bool) -> Result<PickedLeftVm, IpcError> {
     #[cfg(not(desktop))]
-    settle();
-    Ok(left_vm(&locked(&LEFT)))
+    if again {
+        settle();
+    }
+    #[cfg(desktop)]
+    let _ = again;
+    Ok(vm(None))
+}
+
+fn vm(said: Option<&str>) -> PickedLeftVm {
+    let looking = WORKING.load(Ordering::Acquire);
+    left_vm(&locked(&LEFT), said.map(str::to_owned), looking)
+}
+
+/// Delete the copies `ids` of what is left, which the person confirmed: `known` as copies that have a
+/// second one. What is left then, and why something of it stayed.
+#[tauri::command]
+pub async fn picked_delete(ids: Vec<String>, known: bool) -> Result<PickedLeftVm, IpcError> {
+    #[cfg(not(desktop))]
+    {
+        blocking(move || delete(&ids, known)).await
+    }
+    #[cfg(desktop)]
+    {
+        let _ = (ids, known);
+        Ok(PickedLeftVm::default())
+    }
+}
+
+#[cfg(not(desktop))]
+fn delete(ids: &[String], known: bool) -> PickedLeftVm {
+    let Some((picked, data_dir)) = HERE.get() else {
+        return PickedLeftVm::default();
+    };
+    let Some(working) = Working::begin() else {
+        return vm(Some(
+            "keeper looks through your drives just now, so it deleted nothing. Try again in a moment.",
+        ));
+    };
+    // Which uploads wait is known only from all of their queues.
+    let Some(states) = states(data_dir) else {
+        drop(working);
+        return vm(Some(
+            "keeper could not see what still waits to be sent, so it deleted nothing.",
+        ));
+    };
+    let asked = locked(&LEFT).clone();
+    let (stay, said) = picked.delete_asked(asked.clone(), ids, known, &domains(), &states);
+    settled(&mut locked(&LEFT), &asked, stay);
+    drop(working);
+    vm(said.as_deref())
 }
 
 async fn blocking<T: Send + 'static>(
@@ -199,6 +269,18 @@ async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_works_at_a_time_and_who_is_turned_away_ends_nothing() {
+        let first = Working::begin().expect("nobody works");
+        for _ in 0..2 {
+            assert!(Working::begin().is_none());
+            assert!(WORKING.load(Ordering::Acquire));
+        }
+        drop(first);
+        assert!(!WORKING.load(Ordering::Acquire));
+        assert!(Working::begin().is_some());
+    }
 
     #[test]
     fn a_handle_names_its_file_once() {
@@ -242,7 +324,7 @@ mod tests {
             ["/home/ana/a.pdf", "/home/ana/b c.pdf", "content://media/1"]
         );
         assert_eq!(
-            picked_left().await.expect("answers"),
+            picked_left(true).await.expect("answers"),
             PickedLeftVm::default()
         );
     }
