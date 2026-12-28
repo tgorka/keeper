@@ -190,6 +190,8 @@ pub static STORES: &[Store] = &[
         "keeper_a2ui::compose",
         "LocalSqliteBackend",
     ]),
+    // A copy left before the schema of that one was stepped, for the way back (D-125).
+    daemon("a2ui", "a2ui/a2ui.db.v*", Bodies, Local, Replace, Folder),
     daemon(WIRE, "wire/wire.sock", Socket, Rebuildable, Bind, Plain("serve requests while closed")),
     shell("wire/key.sock", Socket, Rebuildable, Bind, Plain("hand over the key that opens the rest")).by(Owner::KeyKeeper),
     shell("key.lock", Lock, Rebuildable, FileLock, Plain("one program keeps the key")).by(Owner::KeyKeeper),
