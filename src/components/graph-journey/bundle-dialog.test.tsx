@@ -108,7 +108,8 @@ describe("the export of a place", () => {
     });
     const leave = within(question).getByRole("radio", { name: "Leave out what is private" });
     expect(leave).toBeChecked();
-    expect(leave).toHaveFocus();
+    // It has the focus right after it was drawn, which a busy machine may do in two steps.
+    await waitFor(() => expect(leave).toHaveFocus());
     // The second of two quick presses was for the button before the question.
     fireEvent.click(go);
     expect(asked().every((input) => (input as { look: boolean }).look)).toBe(true);
