@@ -606,6 +606,40 @@ fn a_domain_that_was_withdrawn_is_not_waited_for() {
     assert_eq!(files.drives_arrived().expect("read"), (0, true));
 }
 
+/// A drive that has no folder on this device yet has no vault, whatever role was saved for it; the
+/// round that follows gives it one, and an empty folder is a vault.
+#[test]
+fn an_empty_folder_is_a_vault_once_the_drive_has_its_folder_here() {
+    let world = World::new();
+    let (_replica, files, _state) = fresh_files(&world, "phone.1");
+    let mut roles = DriveRoles::default();
+    roles.set(NOTES, "round six").expect("notes");
+    files
+        .set_roles_pinned(DRIVE, &roles, DeviceUse::default())
+        .expect("roles");
+    let vaults = || {
+        crate::files_drives::held_in(&files, DOMAIN)
+            .expect("held")
+            .iter()
+            .filter_map(crate::notes_files::register_drive)
+            .collect::<Vec<_>>()
+    };
+    assert!(vaults().is_empty(), "no folder of the drive is here");
+
+    let data_dir = TempDir::new().expect("data_dir");
+    let platform = RecordingPlatform::new(data_dir.path().to_path_buf());
+    let drive_id = files.reference(DRIVE).drive_id();
+    let folder =
+        assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id).expect("folder");
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(0);
+    for _ in 0..2 {
+        let found = vaults();
+        assert_eq!(found.len(), 1);
+        assert!(folder.join("round six").is_dir());
+        assert!(phone_round(&files, &mut wb).is_empty());
+    }
+}
+
 /// A phone whose link and rounds are the real ones, over the world's files.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod on_its_own {

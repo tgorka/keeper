@@ -17,7 +17,7 @@ use keeper_files::local::{DriveRelease, Materialized, Pinned};
 use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
 use keeper_files::{Files, Listed, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
-use keeper_files_api::roles::DriveRoles;
+use keeper_files_api::roles::{DriveRoles, NOTES};
 use keeper_hq_client::Hq;
 use keeper_ports::LinkState;
 
@@ -238,12 +238,33 @@ pub async fn files_roles(
     .map(Relayed::Here)
 }
 
+/// Why a notes vault cannot be the drive itself (`notes_files::register_drive`): it keeps its
+/// index, its spaces and its templates in its folder, and pins all of it.
+const VAULT_NEEDS_A_FOLDER: &str = "The notes vault needs a folder in the drive, for example \
+notes. keeper makes the folder if it is not there.";
+
+/// `roles` as a drive may have them here, or why not.
+fn roles_of(roles: &BTreeMap<String, String>) -> Result<DriveRoles, String> {
+    let mut set = DriveRoles::default();
+    for (role, folder) in roles {
+        set.set(role, folder).map_err(|refused| {
+            keeper_files::FilesError::PathRefused(refused.to_string()).to_string()
+        })?;
+    }
+    match set.get(NOTES) {
+        Some("") => Err(VAULT_NEEDS_A_FOLDER.to_owned()),
+        _ => Ok(set),
+    }
+}
+
 /// Give `drive` exactly `roles` on this device (stored beside its folder and
 /// pins, carried by the device file), start its pins from the defaults when
 /// it has none or pin a role this change adds, and rescan the notes vaults
 /// and sessions zones, so the vault, the recordings destination and the
 /// ledger may be set to it. A role folder outside the drive or overlapping
-/// another role's is refused and nothing is stored.
+/// another role's is refused and nothing is stored, and so is a notes vault
+/// without a folder ([`VAULT_NEEDS_A_FOLDER`]). On a phone a round follows: a
+/// drive that has no folder on it yet gets one, and in it its vault.
 #[tauri::command]
 pub async fn files_set_roles(
     app: tauri::AppHandle,
@@ -262,12 +283,8 @@ pub async fn files_set_roles(
         roles_changed(&app);
         return Ok(());
     }
+    let set = roles_of(&roles).map_err(refusal)?;
     with_files_here(domain, move |files| {
-        let mut set = DriveRoles::default();
-        for (role, folder) in &roles {
-            set.set(role, folder)
-                .map_err(|refused| keeper_files::FilesError::PathRefused(refused.to_string()))?;
-        }
         files.set_roles_pinned(&drive, &set, crate::files_drives::this_device_use())
     })
     .await?;
@@ -306,7 +323,14 @@ pub(crate) fn held_differ(app: &tauri::AppHandle) {
 }
 
 fn roles_changed(app: &tauri::AppHandle) {
+    #[cfg(desktop)]
     crate::notes_vault::refresh(app);
+    // A drive has its folder on a phone, and a vault its files, after the next round.
+    #[cfg(not(desktop))]
+    {
+        crate::notes_vault::register(app);
+        crate::files_phone::phone_files_all(app, "roles");
+    }
     crate::sessions_root::refresh(app);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     crate::shell_mode::notify_report();
@@ -696,3 +720,29 @@ mod write_back_signal_tests {
 #[cfg(test)]
 #[path = "files_ipc_conflicts_tests.rs"]
 mod conflicts_tests;
+
+#[cfg(test)]
+mod roles_tests {
+    use super::*;
+
+    /// "Saved." was said to a notes vault at the drive's top folder, and no vault came of it.
+    #[test]
+    fn a_notes_vault_without_a_folder_is_refused_in_words() {
+        let of = |roles: &[(&str, &str)]| {
+            let roles = roles
+                .iter()
+                .map(|(role, folder)| ((*role).to_owned(), (*folder).to_owned()))
+                .collect();
+            roles_of(&roles).map(|set| set.0)
+        };
+        for none in ["", "  "] {
+            let refused = of(&[(NOTES, none)]);
+            assert_eq!(refused, Err(VAULT_NEEDS_A_FOLDER.to_owned()));
+        }
+        let set = of(&[(NOTES, "round six/")]).expect("a folder of the drive");
+        assert_eq!(set.get(NOTES).map(String::as_str), Some("round six"));
+        // The other roles may be the drive itself, as before.
+        assert!(of(&[("recordings", "")]).is_ok());
+        assert!(of(&[]).is_ok());
+    }
+}

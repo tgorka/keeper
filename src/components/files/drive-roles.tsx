@@ -18,10 +18,12 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 export const DRIVE_ROLES_LEGEND = "What this drive holds";
 export const DRIVE_ROLES_SAVE_LABEL = "Save roles";
 export const DRIVE_ROLES_ROOT_PLACEHOLDER = "The drive's top folder";
+/** The one role that is never the drive itself. */
+export const DRIVE_ROLES_NOTES_PLACEHOLDER = "A folder in the drive, for example notes";
 
 /** The roles `keeper-files` stores and never interprets, in display order. */
-export const DRIVE_ROLES: ReadonlyArray<{ role: string; label: string }> = [
-  { role: "notes", label: "Notes vault" },
+export const DRIVE_ROLES: ReadonlyArray<{ role: string; label: string; none?: string }> = [
+  { role: "notes", label: "Notes vault", none: DRIVE_ROLES_NOTES_PLACEHOLDER },
   { role: "recordings", label: "Recordings" },
   { role: "voices", label: "Voices" },
   { role: "sessions", label: "Sessions" },
@@ -92,7 +94,7 @@ export function DriveRoles({ domain, drive }: { domain: string; drive: string })
   return (
     <fieldset className="flex flex-col gap-2 px-3" disabled={busy}>
       <legend className="text-sm font-medium">{DRIVE_ROLES_LEGEND}</legend>
-      {DRIVE_ROLES.map(({ role, label }) => {
+      {DRIVE_ROLES.map(({ role, label, none = DRIVE_ROLES_ROOT_PLACEHOLDER }) => {
         const entry = draft[role] ?? { on: false, folder: "" };
         const id = `drive-role-${role}`;
         return (
@@ -111,7 +113,7 @@ export function DriveRoles({ domain, drive }: { domain: string; drive: string })
               aria-label={`${label} folder`}
               className="min-w-0 flex-1"
               disabled={!entry.on}
-              placeholder={DRIVE_ROLES_ROOT_PLACEHOLDER}
+              placeholder={none}
               value={entry.folder}
               onChange={(event) =>
                 setDraft({ ...draft, [role]: { ...entry, folder: event.target.value } })
