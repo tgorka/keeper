@@ -478,7 +478,7 @@ export const GRAPH_WORDS: Readonly<Record<string, KindWords>> = {
         ),
         ...ids("edges").map((id): Line => {
           const edge = held.get(id);
-          if (edge === undefined) return line("Tie to ", ...target, " ", ...TIE_NOT_KNOWN);
+          if (edge === undefined) return line("Lead ", ...TIE_NOT_KNOWN, " to ", ...target);
           // Every end that goes with the merge is the one that stays from then on.
           const [begins, leads] = [absorbed.includes(edge.from.id), absorbed.includes(edge.to.id)];
           const does =
