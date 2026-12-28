@@ -210,12 +210,15 @@ it("marks PlaceStone unseen when drilling into a crumb, resolving StoneBody, or 
     title: "Sync",
     icon: "sync",
     cloth: "green",
+    folders: [],
+    ties: [],
     reading: { text: "Quiet", tone: "quiet" },
     face: {
       lead: "",
       acts: [],
       rows: [],
       empty: "",
+      links: [],
       ...face,
     },
   });
