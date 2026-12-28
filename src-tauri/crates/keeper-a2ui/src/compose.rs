@@ -9,13 +9,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use keeper_a2ui_api::OwnerProvider;
 use keeper_ports::Source;
 use serde::Deserialize;
 
 use crate::clock::Clock;
 use crate::error::A2uiError;
 use crate::sqlite::LocalSqliteBackend;
-use crate::store::Store;
+use crate::store::{default_owner_provider, Store};
 use crate::syncular::{PolicyFn, SyncPolicy, SyncularBackend};
 
 /// The one `(server, domain)` a device replicates its surfaces into.
@@ -146,9 +147,23 @@ pub fn compose(
     clock: Arc<dyn Clock>,
     link: Option<SyncLink>,
 ) -> Result<Composed, A2uiError> {
+    compose_with_owner(data_dir, clock, link, default_owner_provider())
+}
+
+/// [`compose`] with an authoritative [`OwnerProvider`] for per-account
+/// isolation of unsent typed text.
+///
+/// # Errors
+/// `INTERNAL`: the database, or the replica's subscription, failed.
+pub fn compose_with_owner(
+    data_dir: &Path,
+    clock: Arc<dyn Clock>,
+    link: Option<SyncLink>,
+    owner: OwnerProvider,
+) -> Result<Composed, A2uiError> {
     let Some(link) = link else {
         return Ok(Composed {
-            store: Arc::new(Store::open_local(data_dir, clock)?),
+            store: Arc::new(Store::open_local_with_owner(data_dir, clock, owner)?),
             sync: None,
         });
     };
@@ -158,7 +173,11 @@ pub fn compose(
         link.policy,
         Arc::clone(&clock),
     )?;
-    let store = Arc::new(Store::open(Box::new(backend.clone()), clock)?);
+    let store = Arc::new(Store::open_with_owner(
+        Box::new(backend.clone()),
+        clock,
+        owner,
+    )?);
     store.listen();
     Ok(Composed {
         store,

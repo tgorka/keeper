@@ -179,6 +179,7 @@ fn click(store: &Store, id: &str, n: u32) {
             source_component_id: "send".to_owned(),
             event: "send".to_owned(),
             context: Map::new(),
+            turn: None,
         })
         .expect("clicked");
 }
@@ -3941,6 +3942,7 @@ fn erasure_pending_aba_race_never_clears_newer_failure_and_completes_wipe() {
 
     use keeper_a2ui_api::{
         Change, Floors, KeptRow, KeptWhole, PortError, RemoteCallback, StateBackend, StoredSurface,
+        TypedOwner,
     };
 
     const MARKER_A: &str = "ASTRA-R4-ABA-SECRET-A-9101";
@@ -3982,17 +3984,51 @@ fn erasure_pending_aba_race_never_clears_newer_failure_and_completes_wipe() {
         fn floors(&self) -> Result<Floors, PortError> {
             self.inner.floors()
         }
-        fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
-            self.inner.kept(now_ms)
+        fn kept(&self, now_ms: u64, owner: &TypedOwner) -> Result<Vec<KeptRow>, PortError> {
+            self.inner.kept(now_ms, owner)
         }
-        fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
-            self.inner.kept_whole(kept_id, now_ms)
+        fn kept_whole(
+            &self,
+            kept_id: &str,
+            now_ms: u64,
+            owner: &TypedOwner,
+        ) -> Result<Option<KeptWhole>, PortError> {
+            self.inner.kept_whole(kept_id, now_ms, owner)
         }
-        fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
-            self.inner.remove_kept(kept_id)
+        fn typed_get(
+            &self,
+            surface_id: &str,
+            owner: &TypedOwner,
+        ) -> Result<Option<String>, PortError> {
+            self.inner.typed_get(surface_id, owner)
         }
-        fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
-            self.inner.remove_kept_of(panel_id)
+        fn surface_typed_raw(&self, surface_id: &str) -> Result<Vec<Option<String>>, PortError> {
+            self.inner.surface_typed_raw(surface_id)
+        }
+        fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
+            self.inner.typed_dropped(owner)
+        }
+        fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+            self.inner.remove_kept(kept_id, owner)
+        }
+        fn remove_kept_guarded(
+            &self,
+            kept_id: &str,
+            owner: &TypedOwner,
+            guard: &dyn Fn() -> Result<(), PortError>,
+        ) -> Result<u64, PortError> {
+            self.inner.remove_kept_guarded(kept_id, owner, guard)
+        }
+        fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+            self.inner.remove_kept_of(panel_id, owner)
+        }
+        fn remove_kept_of_guarded(
+            &self,
+            panel_id: &str,
+            owner: &TypedOwner,
+            guard: &dyn Fn() -> Result<(), PortError>,
+        ) -> Result<u64, PortError> {
+            self.inner.remove_kept_of_guarded(panel_id, owner, guard)
         }
         fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
             let step = {
@@ -4019,6 +4055,13 @@ fn erasure_pending_aba_race_never_clears_newer_failure_and_completes_wipe() {
         }
         fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
             self.inner.commit(changes)
+        }
+        fn commit_guarded(
+            &self,
+            changes: &[Change],
+            guard: &dyn Fn() -> Result<(), PortError>,
+        ) -> Result<(), PortError> {
+            self.inner.commit_guarded(changes, guard)
         }
         fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
             self.inner.commit_arrival(changes)

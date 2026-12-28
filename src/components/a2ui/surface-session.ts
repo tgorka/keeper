@@ -28,6 +28,10 @@ import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import {
   type A2uiListenMeta,
   type A2uiMirror,
+  draftContainerKindsOf,
+  isNumericDraftRoot,
+  mixedDraftContainersOf,
+  prepareSurfaceDraft,
   useA2uiSurfaceEntry,
 } from "@/lib/stores/a2ui-mirror";
 import { A2UI_GRAPH_CATALOG_ID } from "@/lib/stores/a2ui-transport";
@@ -79,6 +83,8 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
     let collecting: string[] | null = null;
     let refused: SurfaceRefusal | null = null;
     let draftSubscription: { unsubscribe: () => void } | null = null;
+    let applyingHydratedDraft = false;
+    let appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? 0;
 
     const refuse = (message: string) => {
       refused = { code: "CATALOG_REFUSED", message };
@@ -155,8 +161,8 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const surface = processor.getSurface(surfaceId);
       if (surface !== undefined) {
         draftSubscription = surface.dataModel.subscribe("/draft", (value) => {
-          if (!disposed) {
-            mirror.rememberDraft(surfaceId, value);
+          if (!disposed && !applyingHydratedDraft) {
+            mirror.rememberDraft(surfaceId, value, appliedDraftGen);
           }
         });
       }
@@ -169,13 +175,30 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
         process([{ version: "1.0", deleteSurface: { surfaceId } }]);
       }
       const errors = process(mirror.replay(surfaceId));
-      const draft = mirror.draft(surfaceId);
+      const entry = mirror.store.getState().surfaces[surfaceId];
+      const mixed =
+        entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
+      const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
+      const containerKinds =
+        entry !== undefined ? draftContainerKindsOf(entry.components) : undefined;
+      appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? 0;
+      const draft = prepareSurfaceDraft(
+        mirror.draft(surfaceId),
+        mixed,
+        numericRoot,
+        containerKinds,
+      );
       if (draft !== undefined && processor.getSurface(surfaceId) !== undefined) {
-        errors.push(
-          ...process([
-            { version: "1.0", updateDataModel: { surfaceId, path: "/draft", value: draft } },
-          ]),
-        );
+        applyingHydratedDraft = true;
+        try {
+          errors.push(
+            ...process([
+              { version: "1.0", updateDataModel: { surfaceId, path: "/draft", value: draft } },
+            ]),
+          );
+        } finally {
+          applyingHydratedDraft = false;
+        }
       }
       attachDraft();
       return errors;
@@ -239,9 +262,38 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       publish(meta);
     });
 
+    const unlistenHydrated = mirror.onDraftHydrated(surfaceId, (hydrated) => {
+      if (disposed || stale() || processor.getSurface(surfaceId) === undefined) {
+        return;
+      }
+      appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? appliedDraftGen;
+      const entry = mirror.store.getState().surfaces[surfaceId];
+      const mixed =
+        entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
+      const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
+      const containerKinds =
+        entry !== undefined ? draftContainerKindsOf(entry.components) : undefined;
+      const nextDraft =
+        prepareSurfaceDraft(hydrated, mixed, numericRoot, containerKinds) ??
+        (numericRoot ? [] : {});
+      applyingHydratedDraft = true;
+      try {
+        process([
+          {
+            version: "1.0",
+            updateDataModel: { surfaceId, path: "/draft", value: nextDraft },
+          },
+        ]);
+      } finally {
+        applyingHydratedDraft = false;
+      }
+      publish(null);
+    });
+
     return () => {
       disposed = true;
       unlisten();
+      unlistenHydrated();
       detachDraft();
       processor.dispose();
     };
