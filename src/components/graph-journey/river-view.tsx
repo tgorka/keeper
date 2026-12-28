@@ -3452,8 +3452,9 @@ export default function RiverView({
   };
 
   const doesNow = useRef(onPlacesKey);
-  // What opened over the map while a letter waited has the keys now. The flags are the flags everywhere.
+  // What opened over the map while a letter waited has the keys now. The flags are the flags everywhere, but on a map that is gone.
   doesNow.current = (key) => {
+    if (!mountedRef.current) return;
     if (key.type === "flag" || !(covered || modalOpen || listing)) onPlacesKey(key);
   };
   /** The map takes `event`. A letter may wait a moment first (`lib/typed-ahead.ts`), and then does what it means there and then. */

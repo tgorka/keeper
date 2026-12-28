@@ -373,6 +373,7 @@ impl Jobs {
             .iter()
             .filter_map(|entry| vm::pending_vm(entry, jobs.get(&entry.job_id)))
             .collect();
+        let made_good = vm::made_good(jobs.values());
         Ok(DomainJobsVm {
             domain: self.domain().to_owned(),
             freshness,
@@ -386,6 +387,7 @@ impl Jobs {
                         &directory,
                         &self.source.actor,
                         cancel_pending(kept, job),
+                        made_good.contains(job.id.as_str()),
                     )
                 })
                 .collect(),
@@ -410,6 +412,7 @@ impl Jobs {
                 &directory,
                 &self.source.actor,
                 cancel_pending(&kept, job),
+                vm::made_good(jobs.values()).contains(job_id),
             ),
             input: job.input.clone(),
             input_blob: to_value(job.input_blob.as_ref()),

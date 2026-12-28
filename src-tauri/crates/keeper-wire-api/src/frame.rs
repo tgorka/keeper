@@ -55,6 +55,12 @@ pub struct ClientHello {
     pub wire: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
+    /// The T3 conversation the client was started in, as T3's environment told
+    /// it (`T3CODE_THREAD_ID`): what keeper says of who drew a panel
+    /// (A2UI/AD-19). Any process may send any value, so it proves nothing and
+    /// decides nothing, and one that is no such id reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_thread: Option<String>,
 }
 
 /// The door a wire caller comes through. Absent reads as `cli`; a value the

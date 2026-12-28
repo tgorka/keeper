@@ -43,6 +43,9 @@ pub struct Asked<'a> {
     pub records: &'a dyn Fn(&Path) -> bool,
     /// Whether a recorder is a program of its own here, which may outlive its keeper.
     pub outlives: bool,
+    /// This machine, as the sessions it makes are named by it (`<device>-<session>`).
+    /// `None` where nobody else's session can lie.
+    pub device: Option<&'a str>,
 }
 
 /// What is known of whoever writes the session.
@@ -179,6 +182,25 @@ impl HeldSession {
                 "recovery: skipping newer-schema manifest"
             );
             return Err(Unfinished::Elsewhere);
+        }
+        // A drive brings what other machines record, and the manifest long before the
+        // sound: here such a session looks like one whose recorder is gone, while it goes
+        // on there. Whoever made it finishes it.
+        if let (
+            Writer::Ask(Asked {
+                device: Some(device),
+                ..
+            }),
+            Some(id),
+        ) = (writer, manifest.session_id())
+        {
+            if id
+                .split_once('-')
+                .is_some_and(|(maker, _)| maker != *device)
+            {
+                tracing::debug!("recovery: skipping a session that another machine records");
+                return Err(Unfinished::Elsewhere);
+            }
         }
         // **A recording this machine does not hold is not this machine's to
         // salvage (DW-256).** A synced recordings folder arrives on every clone,

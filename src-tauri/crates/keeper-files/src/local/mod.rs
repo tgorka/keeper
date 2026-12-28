@@ -1475,12 +1475,84 @@ fn fence_cleanup_locked(
     Ok(())
 }
 
-/// Finish any pending or legacy interrupted departure purge and clear the `left` marker under the
-/// cross-process lifecycle lock before a rejoined domain writes or reads its queue/drafts.
-pub(crate) fn finish_rejoin(
+/// Finish what an interrupted departure left undone, under `files-queue.json.lock` held by the
+/// caller; the generation that was finished, `None` when nothing waited.
+fn finish_pending_locked(layout: &Layout, store: &LocalStore) -> Result<Option<i64>, FilesError> {
+    if let Some(d) = store.fence_pending()? {
+        let current = store.departures()?;
+        fence_cleanup_locked(layout, store, current)?;
+        store.finish_fence_rows(d)?;
+        Ok(Some(current))
+    } else if let Some(d) = store.purge_pending()? {
+        let current = store.departures()?;
+        purge_for_departure_locked(layout, store, current)?;
+        store.finish_purge_rows(d)?;
+        Ok(Some(current))
+    } else {
+        Ok(None)
+    }
+}
+
+fn refuse_left(store: &LocalStore) -> Result<(), FilesError> {
+    match store.left()? {
+        Some(domain) => Err(local(LocalRefusal::Left { domain })),
+        None => Ok(()),
+    }
+}
+
+/// Refuse to open a domain that was left. Whoever opens one may have looked it up before the
+/// departure, so an opening is no rejoin and never clears the `left` marker: only [`clear_left`]
+/// does. What an interrupted departure left undone is finished all the same.
+pub(crate) fn refuse_opening_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
+    if store.purge_pending()?.is_some() || store.fence_pending()?.is_some() {
+        let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+        finish_pending_locked(layout, store)?;
+    }
+    if store.left()?.is_some() {
+        // Also what a transfer left that could not tell whether the domain was left.
+        sweep_left(layout, store)?;
+    }
+    refuse_left(store)
+}
+
+/// Delete the directories that somebody who began before the departure made again after it. Whose
+/// they are is asked again under the lock: a rejoin takes the marker off under it, and then they
+/// are the member's, as they are another domain's that shares them.
+fn sweep_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
+    if !layout.local_db.is_file() || !(layout.cache_dir.exists() || layout.plans_dir.exists()) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::meanwhile::happens();
+    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+    if store.left()?.is_none() || is_shared_layout(layout, store) {
+        return Ok(());
+    }
+    remove_tree(&layout.cache_dir)?;
+    remove_tree(&layout.plans_dir)
+}
+
+/// Refuse an opening whose domain was left while it made its directories: `membership` was read
+/// before that. A departure marks first and deletes after, so one that is not marked yet finds
+/// what was made here.
+pub(crate) fn refuse_left_meanwhile(
     layout: &Layout,
-    store: &std::sync::Arc<LocalStore>,
+    membership: &crate::Membership,
 ) -> Result<(), FilesError> {
+    if membership.is_held()? {
+        return Ok(());
+    }
+    let store = membership.local();
+    sweep_left(layout, store)?;
+    Err(local(LocalRefusal::Left {
+        domain: store.domain().to_owned(),
+    }))
+}
+
+/// Finish any pending or legacy interrupted departure purge and clear the `left` marker under the
+/// cross-process lifecycle lock before a rejoined domain writes or reads its queue/drafts. Only
+/// for whoever knows from the server that the domain is this person's again.
+fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<(), FilesError> {
     if store.purge_pending()?.is_none()
         && store.fence_pending()?.is_none()
         && store.left()?.is_none()
@@ -1488,16 +1560,8 @@ pub(crate) fn finish_rejoin(
         return Ok(());
     }
     let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
-    let generation = if let Some(d) = store.fence_pending()? {
-        let current = store.departures()?;
-        fence_cleanup_locked(layout, store, current)?;
-        store.finish_fence_rows(d)?;
-        current
-    } else if let Some(d) = store.purge_pending()? {
-        let current = store.departures()?;
-        purge_for_departure_locked(layout, store, current)?;
-        store.finish_purge_rows(d)?;
-        current
+    let generation = if let Some(finished) = finish_pending_locked(layout, store)? {
+        finished
     } else if let Some(d) = store.upgrade_legacy_left()? {
         // Legacy `30232adf5` wrote the same `left` marker for both `leave` and shared-layout
         // `fence_left`: bump `departures` to 1 and perform only the domain-scoped purge below
@@ -1527,7 +1591,7 @@ pub(crate) fn finish_rejoin(
 /// where they are.
 pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
     // A domain this device never opened for files has nothing here; nothing
-    // is created for it.
+    // is created for it, not even a mark: its name would stay on the disk.
     if !layout.local_db.parent().is_some_and(Path::is_dir) {
         return Ok(());
     }
@@ -1581,14 +1645,53 @@ pub fn clear_left(layout: &Layout, server: &str, domain: &str) -> Result<(), Fil
         return Ok(());
     }
     let store = std::sync::Arc::new(LocalStore::open(&layout.local_db, server, domain)?);
-    finish_rejoin(layout, &store)?;
-    let membership = crate::Membership::now(&store)?;
-    let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
-    let _ = queue.purge_stale(&layout.live_drafts_dir());
-    #[cfg(feature = "module")]
-    crate::live_draft::LiveDrafts::new(layout, &store, membership).purge_stale(&queue);
-    Ok(())
+    finish_rejoin(layout, &store)
 }
+
+/// Whether nothing a person wrote can wait in the files state of `layout`: there is no queue,
+/// whatever would be in it, and no file at all among the drafts, the plans and the cache, where
+/// bytes are staged before they are queued. What cannot be looked at may hold something.
+#[must_use]
+pub fn nothing_waits(layout: &Layout) -> bool {
+    matches!(layout.queue_file.try_exists(), Ok(false))
+        && [
+            &layout.live_drafts_dir(),
+            &layout.plans_dir,
+            &layout.cache_dir,
+        ]
+        .into_iter()
+        .all(|dir| holds_no_file(dir))
+}
+
+fn holds_no_file(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir()) && holds_no_file(&entry.path())
+            })
+        }),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Delete what is here of a domain that this device left, if anything came back or its departure
+/// was interrupted: a transfer that was killed, or could not tell that the domain was left, leaves
+/// what it wrote, and nobody opens such a domain again. Nothing of a domain without the mark.
+///
+/// # Errors
+///
+/// Returns [`FilesError::Storage`] on SQLite or filesystem failure.
+pub fn sweep(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
+    if !layout.local_db.is_file() {
+        return Ok(());
+    }
+    let store = LocalStore::open(&layout.local_db, server, domain)?;
+    match refuse_opening_left(layout, &store) {
+        Err(FilesError::Local(LocalRefusal::Left { .. })) => Ok(()),
+        looked => looked,
+    }
+}
+
 fn remove_tree(path: &Path) -> Result<(), FilesError> {
     match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -1614,10 +1717,44 @@ impl Files {
 
     /// Refuse every call once the person left the domain.
     pub(crate) fn guard_left(&self) -> Result<(), FilesError> {
-        match self.local.left()? {
-            Some(domain) => Err(local(LocalRefusal::Left { domain })),
-            None => Ok(()),
+        refuse_left(&self.local)
+    }
+
+    /// Refuse the body `content_id` that came after the domain was left, and delete what its
+    /// transfer made again. Bodies that domains share stay, as they do at the departure itself.
+    ///
+    /// # Errors
+    ///
+    /// [`LocalRefusal::Left`]; or the store cannot say whether the domain was left. Then the body,
+    /// which may be a member's, stays; of a domain that was left [`sweep`] deletes it.
+    pub(crate) fn refuse_late_body(&self, content_id: &str) -> Result<(), FilesError> {
+        let store = std::fs::metadata(&self.layout.local_db);
+        if store.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            // Every copy of the server's was deleted, and nobody else says whose it is.
+            self.clear_away(content_id);
+        } else if !self.sweep_if_left()? {
+            return Ok(());
         }
+        Err(local(LocalRefusal::Left {
+            domain: self.at.domain.clone(),
+        }))
+    }
+
+    /// Whether the domain was left; then what a transfer made again since goes. Also when the time
+    /// of a search is over, on whose thread neither could be asked.
+    pub(crate) fn sweep_if_left(&self) -> Result<bool, FilesError> {
+        let (layout, store) = (&self.layout, &*self.local);
+        let sweep = || {
+            if store.left()?.is_none() {
+                return Ok(false);
+            }
+            sweep_left(layout, store).map(|()| true)
+        };
+        if !keeper_private::under_deadline() {
+            return sweep();
+        }
+        std::thread::scope(|scope| scope.spawn(sweep).join())
+            .unwrap_or_else(|_| Err(FilesError::Storage("the sweep ended early".to_owned())))
     }
 
     /// The device's local store of this domain.

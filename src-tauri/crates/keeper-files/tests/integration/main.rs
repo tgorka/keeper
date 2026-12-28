@@ -2,6 +2,7 @@ mod budget;
 mod facts;
 mod files;
 mod keep;
+mod left;
 mod listing_perf;
 #[cfg(feature = "module")]
 mod live_editor;

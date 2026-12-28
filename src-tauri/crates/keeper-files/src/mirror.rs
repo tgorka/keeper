@@ -572,7 +572,9 @@ impl Files {
                     "the store is not reached; the same list continues".to_owned(),
                 ));
             };
-            match send_up(transfer.as_ref(), &uploads) {
+            let sent = send_up(transfer.as_ref(), &uploads);
+            self.sweep_after_upload();
+            match sent {
                 Ok(()) => up.extend(uploads.iter().map(|upload| upload.content_id.clone())),
                 Err(FilesError::Replica(ReplicaError::Remote { code, .. }))
                     if code == UNKNOWN_TARGET =>

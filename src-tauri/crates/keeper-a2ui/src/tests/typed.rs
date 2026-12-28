@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, SavedPart, StateCheckInput,
-    StateExportInput, StatePatch, StatePatchInput, StateWatchInput, SurfaceInput,
+    StateExportInput, StateKeepInput, StatePatch, StatePatchInput, StateWatchInput, SurfaceInput,
     SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
 use keeper_a2ui_api::saved::KeptWhy;
@@ -88,6 +88,7 @@ fn form_upsert(surface_id: &str) -> SurfaceUpsertInput {
         state: Some(object(json!({"title": "Ferry at seven"}))),
         send_data_model: None,
         slot: None,
+        origin: None,
     }
 }
 
@@ -104,6 +105,303 @@ fn raw_disk_contains(dir: &Path, needle: &str) -> bool {
         }
     }
     false
+}
+
+/// A state the person keeps on this device has what they typed and did not send,
+/// for each account its own, and the panel keeps it too. Nobody sees another's.
+#[test]
+fn a_state_the_person_keeps_has_what_they_typed() {
+    let dir = tempfile::tempdir().expect("dir");
+    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "user_a"));
+    let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+        .expect("open store");
+    store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("drawn");
+    let typed = object(json!({"/draft/note": "Window seat please"}));
+    let turn = turn_for(&store, "booking");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "booking".to_owned(),
+            typed: typed.clone(),
+            turn,
+        })
+        .expect("typed");
+    let kept = store
+        .state_keep(&StateKeepInput {
+            surface_id: "booking".to_owned(),
+        })
+        .expect("kept");
+    let seen = || {
+        let list = store.kept_list(&KeptListInput::default()).expect("a list");
+        let checked = store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(kept.kept_id.clone()),
+            })
+            .expect("read");
+        (list.kept[0].has_typed, checked.saved.expect("whole").typed)
+    };
+    assert_eq!(seen(), (true, Some(typed.clone())));
+    let live = store.typed_get(TypedGetInput {
+        surface_id: "booking".to_owned(),
+    });
+    let live = live.expect("the panel's own");
+    assert_eq!((live.typed, live.turn), (typed, turn), "it stays typed");
+    owner.set(TypedOwner::paired("https://hq.example", "user_b"));
+    assert_eq!(seen(), (false, None), "another account's");
+}
+
+/// Type `text` on the booking form, or clear it.
+fn type_note(store: &Store, id: &str, text: &str) {
+    let typed = if text.is_empty() {
+        json!({})
+    } else {
+        json!({"/draft/note": text})
+    };
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: id.to_owned(),
+            typed: object(typed),
+            turn: turn_for(store, id),
+        })
+        .expect("typed");
+}
+
+/// The form `id` as its agent draws it the `n`th time.
+fn redraw(store: &Store, id: &str, token: &Option<String>, n: u64) {
+    let mut again = form_upsert(id);
+    again.owner_token.clone_from(token);
+    again.title = Some(format!("Booking form {n}"));
+    store.surface_upsert(Caller::Agent, again).expect("redrawn");
+}
+
+fn person_keeps(store: &Store, id: &str) -> keeper_a2ui_api::op::StateKeepOutput {
+    store
+        .state_keep(&StateKeepInput {
+            surface_id: id.to_owned(),
+        })
+        .expect("kept")
+}
+
+fn whys_of(store: &Store) -> Vec<KeptWhy> {
+    let list = store.kept_list(&KeptListInput::default()).expect("a list");
+    list.kept.iter().map(|one| one.why).collect()
+}
+
+/// How many of `whys` are `why`.
+fn many(whys: &[KeptWhy], why: KeptWhy) -> u64 {
+    u64::try_from(whys.iter().filter(|one| **one == why).count()).expect("n")
+}
+
+/// The person dismisses `id`, or its agent, which has its token, deletes it.
+fn takes_away(store: &Store, id: &str, owner_token: Option<String>) {
+    let caller = if owner_token.is_some() {
+        Caller::Agent
+    } else {
+        Caller::Person
+    };
+    let surface_id = id.to_owned();
+    let gone = SurfaceInput {
+        surface_id,
+        owner_token,
+    };
+    store.surface_delete(caller, gone).expect("gone");
+}
+
+/// A redraw of an agent takes nothing the person saved, also where each of ten and
+/// more carries typed text and the saved one has none: they stand on two shelves.
+#[test]
+fn no_redraw_of_an_agent_pushes_out_what_the_person_saved() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = Store::open_local(dir.path(), clock.clone()).expect("open store");
+    let token = store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("drawn")
+        .owner_token;
+    assert_eq!(person_keeps(&store, "booking").gave_way, 0);
+    type_note(&store, "booking", "half a note");
+    for n in 0..LIMITS.kept_max_states + 2 {
+        clock.advance(LIMITS.kept_replaced_every_ms);
+        redraw(&store, "booking", &token, n);
+    }
+    let whys = whys_of(&store);
+    assert_eq!(many(&whys, KeptWhy::Replaced), LIMITS.kept_max_states);
+    assert_eq!(many(&whys, KeptWhy::Saved), 1);
+}
+
+/// Ten redraws that carry typed text leave room for what the person does then with
+/// nothing typed: a restore here has its undo, and a dismissal leaves its state.
+#[test]
+fn a_persons_act_leaves_its_state_beside_an_agents_typed_ones() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = Store::open_local(dir.path(), clock.clone()).expect("open store");
+    let token = store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("drawn")
+        .owner_token;
+    type_note(&store, "booking", "half a note");
+    for n in 0..LIMITS.kept_max_states {
+        clock.advance(LIMITS.kept_replaced_every_ms);
+        redraw(&store, "booking", &token, n);
+    }
+    assert_eq!(whys_of(&store), [KeptWhy::Replaced; 10]);
+    type_note(&store, "booking", "");
+    let saved = person_keeps(&store, "booking");
+    let restored = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(saved.kept_id),
+            here: Some("booking".to_owned()),
+        })
+        .expect("here");
+    assert!(restored.undo.is_some());
+    assert_eq!(whys_of(&store)[0], KeptWhy::RestoredOver);
+    takes_away(&store, "booking", None);
+    let whys = whys_of(&store);
+    assert_eq!(whys[..2], [KeptWhy::Dismissed, KeptWhy::Saved]);
+    assert_eq!(many(&whys, KeptWhy::Replaced), LIMITS.kept_max_states - 1);
+}
+
+/// The eleventh state the person saves of a panel takes their oldest, and tells.
+#[test]
+fn the_eleventh_saved_state_takes_the_oldest_and_tells() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open store");
+    store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("drawn");
+    let first = person_keeps(&store, "booking").kept_id;
+    for _ in 1..LIMITS.kept_max_states {
+        assert_eq!(person_keeps(&store, "booking").gave_way, 0);
+    }
+    assert_eq!(person_keeps(&store, "booking").gave_way, 1, "the eleventh");
+    assert_eq!(whys_of(&store), [KeptWhy::Saved; 10]);
+    let list = store.kept_list(&KeptListInput::default()).expect("a list");
+    assert!(list.kept.iter().all(|one| one.kept_id != first));
+}
+
+/// Ten saved states take nothing from what goes: an agent's delete and the
+/// person's dismissal leave their states with what was typed, and all ten stay.
+#[test]
+fn a_panel_that_goes_beside_ten_saved_states_leaves_its_draft() {
+    for (by_agent, why) in [(true, KeptWhy::Deleted), (false, KeptWhy::Dismissed)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open store");
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert("booking"))
+            .expect("drawn")
+            .owner_token;
+        for _ in 0..LIMITS.kept_max_states {
+            person_keeps(&store, "booking");
+        }
+        type_note(&store, "booking", "half a note");
+        takes_away(&store, "booking", token.filter(|_| by_agent));
+        let list = store.kept_list(&KeptListInput::default()).expect("a list");
+        assert!(list.kept[0].why == why && list.kept[0].has_typed);
+        assert_eq!(many(&whys_of(&store), KeptWhy::Saved), 10);
+    }
+}
+
+/// So does a panel that an agent's new one pushes out of a full store.
+#[test]
+fn an_eviction_beside_ten_saved_states_leaves_its_draft() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = Store::open_local(dir.path(), clock.clone()).expect("open store");
+    store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("drawn");
+    for _ in 0..LIMITS.kept_max_states {
+        person_keeps(&store, "booking");
+    }
+    type_note(&store, "booking", "half a note");
+    clock.advance(LIMITS.surface_idle_ttl_ms);
+    for n in 0..LIMITS.max_surfaces {
+        store
+            .surface_upsert(Caller::Agent, upsert(&format!("other_{n}")))
+            .expect("drawn");
+    }
+    let list = store.kept_list(&KeptListInput::default()).expect("a list");
+    assert!(list.kept[0].why == KeptWhy::Evicted && list.kept[0].has_typed);
+    assert_eq!(many(&whys_of(&store), KeptWhy::Saved), 10);
+}
+
+/// Twenty panels with a saved state leave room for a restore here and a dismissal
+/// of another one, and none of them goes for it.
+#[test]
+fn twenty_saved_panels_leave_room_for_a_restore_here_and_a_dismissal() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open store");
+    for n in 0..LIMITS.kept_max_panels {
+        let id = format!("other_{n}");
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert(&id))
+            .expect("drawn")
+            .owner_token;
+        person_keeps(&store, &id);
+        // No more than `a2uiMaxSurfaces` at once.
+        takes_away(&store, &id, token);
+    }
+    store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("drawn");
+    let text = store
+        .state_export(
+            Caller::Person,
+            StateExportInput {
+                surface_id: "booking".to_owned(),
+                owner_token: None,
+                tags: None,
+                include_typed: None,
+                include_conversation_id: None,
+            },
+        )
+        .expect("exported")
+        .text;
+    let restored = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: Some(text),
+            kept_id: None,
+            here: Some("booking".to_owned()),
+        })
+        .expect("here");
+    assert!(restored.undo.is_some());
+    takes_away(&store, "booking", None);
+    let whys = whys_of(&store);
+    assert_eq!(whys[0], KeptWhy::Dismissed);
+    assert_eq!(many(&whys, KeptWhy::Saved), LIMITS.kept_max_panels);
+    // The twenty-first panel the person saves takes one of those, and tells.
+    store
+        .surface_upsert(Caller::Agent, form_upsert("last"))
+        .expect("drawn");
+    assert_eq!(person_keeps(&store, "last").gave_way, 1);
+}
+
+/// Panels full of typed text, deleted by their agents, take nothing the person
+/// saved of another, though that has none.
+#[test]
+fn twenty_panels_of_typed_text_take_no_saved_state() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open store");
+    store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("drawn");
+    person_keeps(&store, "booking");
+    for n in 0..=LIMITS.kept_max_panels {
+        let id = format!("other_{n}");
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert(&id))
+            .expect("drawn")
+            .owner_token;
+        type_note(&store, &id, "a draft");
+        takes_away(&store, &id, token);
+    }
+    let whys = whys_of(&store);
+    assert_eq!(many(&whys, KeptWhy::Saved), 1);
+    assert_eq!(many(&whys, KeptWhy::Deleted), LIMITS.kept_max_panels);
 }
 
 /// Half-typed form -> agent deletes -> restart/reopen -> typed text is in the
@@ -563,6 +861,7 @@ fn state_export_excludes_typed_by_default_and_includes_only_for_person_choice() 
                     owner_token: None,
                     tags: None,
                     include_typed,
+                    include_conversation_id: None,
                 },
             )
             .expect("export default");
@@ -590,6 +889,7 @@ fn state_export_excludes_typed_by_default_and_includes_only_for_person_choice() 
                     owner_token: Some(token.clone()),
                     tags: None,
                     include_typed,
+                    include_conversation_id: None,
                 },
             )
             .expect_err("agent refused on include_typed");
@@ -606,6 +906,7 @@ fn state_export_excludes_typed_by_default_and_includes_only_for_person_choice() 
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
         .expect("export with typed");
@@ -767,6 +1068,7 @@ fn secret_fields_never_reach_disk_kept_or_export() {
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
         .expect("export");
@@ -1202,6 +1504,54 @@ fn person_dismiss_carries_typed_to_kept_and_clears_live_typed() {
         live.typed.is_empty(),
         "redrawn surface must not inherit old dismissed typed text"
     );
+}
+
+/// The step to v9 (Story 2.2) touches nothing a person typed: what a store of v8
+/// holds of it, on a live panel and with a kept state, is there afterwards, and who
+/// drew either panel is not known.
+#[test]
+fn schema_v8_opens_as_v9_with_every_typed_text() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = Store::open_local(dir.path(), clock.clone()).expect("open");
+    let words = |id: &str| object(json!({"/draft/name": format!("typed on {id}")}));
+    for id in ["live_v8", "gone_v8"] {
+        store
+            .surface_upsert(Caller::Person, form_upsert(id))
+            .expect("drawn");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: id.to_owned(),
+                typed: words(id),
+                turn: turn_for(&store, id),
+            })
+            .expect("typed");
+    }
+    let gone = SurfaceInput {
+        surface_id: "gone_v8".to_owned(),
+        owner_token: None,
+    };
+    store
+        .surface_delete(Caller::Person, gone)
+        .expect("dismissed");
+    drop(store);
+
+    crate::sqlite::back_to(8, dir.path());
+    let store = Store::open_local(dir.path(), clock).expect("the step to v9");
+    let live = store.typed_get(TypedGetInput {
+        surface_id: "live_v8".to_owned(),
+    });
+    assert_eq!(live.expect("read").typed, words("live_v8"));
+    let list = store.kept_list(&KeptListInput::default()).expect("a list");
+    assert_eq!((list.kept.len(), list.typed_dropped), (1, 0));
+    assert!(list.kept[0].has_typed);
+    let checked = store.state_check(&StateCheckInput {
+        text: None,
+        kept_id: Some(list.kept[0].kept_id.clone()),
+    });
+    let saved = checked.expect("an answer").saved.expect("read");
+    assert_eq!(saved.typed, Some(words("gone_v8")));
+    assert_eq!(saved.origin, None);
 }
 
 /// Schema v7 -> v8 migration preserves existing surfaces & kept states and
@@ -1714,6 +2064,7 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
         .expect_err("corrupt live typed must fail include_typed export");
@@ -1726,6 +2077,7 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
                 owner_token: None,
                 tags: None,
                 include_typed: Some(false),
+                include_conversation_id: None,
             },
         )
         .is_ok());
@@ -2355,6 +2707,7 @@ fn h8_secret_filtering_covers_arrays_root_draft_and_definition_reclassification(
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
         .expect("export");
@@ -4246,6 +4599,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: Some(Map::new()),
                 },
@@ -4274,6 +4628,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: None,
                 },
@@ -4375,6 +4730,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: None,
                 },
@@ -4389,6 +4745,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     owner_token: None,
                     tags: None,
                     include_typed: Some(true),
+                    include_conversation_id: None,
                 },
             )
             .expect("state_export include_typed");
@@ -5190,6 +5547,7 @@ fn round8_dense_reclassification_and_physical_stored_limits() {
                     owner_token: None,
                     tags: None,
                     include_typed: Some(true),
+                    include_conversation_id: None,
                 },
             )
             .expect("export")
@@ -5468,6 +5826,7 @@ fn round9_saved_file_physical_typed_span_and_compact_export_fallback() {
                     owner_token: None,
                     tags: None,
                     include_typed: Some(true),
+                    include_conversation_id: None,
                 },
             )
             .expect("export")
@@ -5574,6 +5933,7 @@ fn round9_saved_file_physical_typed_span_and_compact_export_fallback() {
                     owner_token: None,
                     tags: None,
                     include_typed: Some(true),
+                    include_conversation_id: None,
                 },
             )
             .expect("small export")
@@ -5752,6 +6112,7 @@ fn typed_text_waits_until_it_is_known_whose_it_is() {
                 owner_token: None,
                 tags: None,
                 include_typed: Some(true),
+                include_conversation_id: None,
             },
         )
     };

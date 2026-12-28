@@ -12,14 +12,19 @@
  * `open-agents`, `open-sync`, `open-files`, `open-notes`, `open-keeperbook`,
  * `open-graph`, `open-settings`) are wired beside keeper's own view switches
  * in `paletteActionHandlers` (and verified against `ACTION_VIEW` by
- * `hidden-features.test.ts`). This map stays empty at import as the extension
- * table for future non-view module actions. An id bound nowhere is reported
- * and does nothing, as an unknown palette id always has.
+ * `hidden-features.test.ts`). This map holds the modules' other actions: the
+ * a2ui module's two of saved panels (D-125), loaded at a press. An id bound
+ * nowhere is reported and does nothing, as an unknown palette id always has.
  */
 import type { RoomSelection } from "@/lib/stores/rooms";
 
 /** A contributed action's handler, given the open chat when there is one. */
 export type ContributedActionHandler = (context: RoomSelection | null) => void | Promise<void>;
 
-/** Contributed action id → its handler. Nothing registers here at import. */
-export const contributedActionHandlers: Record<string, ContributedActionHandler> = {};
+const savedPanels = () => import("@/components/a2ui/saved/commands");
+
+/** Contributed action id → its handler. */
+export const contributedActionHandlers: Record<string, ContributedActionHandler> = {
+  "a2ui-save-state": async () => (await savedPanels()).saveStateCommand(),
+  "a2ui-saved-states": async () => (await savedPanels()).savedStatesCommand(),
+};

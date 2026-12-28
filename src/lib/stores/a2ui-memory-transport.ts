@@ -13,6 +13,14 @@ import {
 } from "@/lib/ipc/a2ui-call-error";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
+import {
+  createMemorySaved,
+  type DismissedRow,
+  type MemorySaved,
+  type Origins,
+  shownOrigin,
+} from "@/lib/stores/a2ui/memory-saved";
 import { newActionId } from "@/lib/stores/a2ui-mirror";
 import { getAt, parsePointer, setAt } from "@/lib/stores/a2ui-pointer";
 import {
@@ -27,14 +35,30 @@ import {
 } from "@/lib/stores/a2ui-transport";
 
 interface MemorySurface {
+  /** The panel's own id, which a copy restored beside keeps. */
+  panelId: string;
+  restored: boolean;
+  /** No agent here holds a token of it: restored, or from another device. */
+  unheard: boolean;
   revision: number;
   epoch: number;
   catalogId: string;
   title?: string;
   /** The declared slot it asks for, as Rust's definition records it (RJ/AD-7). */
   slot?: string;
+  /** Who drew it, as Rust remembers it (A2UI/AD-19). */
+  origins: Origins;
   components: Record<string, unknown>[];
   state: unknown;
+}
+
+/** What a batch with the definition says of who drew it. */
+function toldOf({ origins }: MemorySurface): Pick<A2uiBatchVm, "origin" | "fromSaved"> {
+  const origin = shownOrigin(origins);
+  return {
+    ...(origin === undefined ? {} : { origin }),
+    ...(origins.saved === undefined ? {} : { fromSaved: true }),
+  };
 }
 
 /** One action the fake store appended, as `a2ui.action_poll` would answer it. */
@@ -58,11 +82,17 @@ export interface MemoryA2uiAgent {
       title?: string;
       /** The slot it asks for; absent: none. A definition says its slot whole, as Rust's does. */
       slot?: string;
+      /** Who drew it, as it was told; what was told before stays, as in Rust. */
+      origin?: A2uiPanelOrigin;
+      /** What is drawn came from a saved state: `origin` is what that says, whatever was told. */
+      fromSaved?: boolean;
     },
   ): void;
   /** Writes each `{path, value}` under `/state`, in one batch. */
   patch(surfaceId: string, patches: readonly { path: string; value: unknown }[]): void;
   remove(surfaceId: string): void;
+  /** The surface came from another device: no agent of this one hears of a click on it. */
+  adopt(surfaceId: string): void;
   /** The fake store's current revision and `/state`, or `null`. */
   peek(surfaceId: string): { revision: number; state: unknown } | null;
 }
@@ -103,6 +133,10 @@ export interface MemoryA2uiTransport {
   peekKeptTyped(surfaceId: string, ownerKey: string): Record<string, unknown>[];
   /** Seed stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
   seedTyped(surfaceId: string, typed: Record<string, unknown>, ownerKey?: string): void;
+  /** The states kept on this device, and what a test does to them. */
+  saved: Pick<MemorySaved, "keep" | "kept" | "damage" | "forgetNext" | "leave">;
+  /** The clock of what is saved; the wall's until it is set. */
+  setNow(ms: number): void;
 }
 
 /**
@@ -124,6 +158,10 @@ function lockedError(): Error {
     reason: A2UI_LOCKED_REASON,
     retryable: true,
   });
+}
+
+function refusal(code: string, reason: string): Error {
+  return Object.assign(new Error(code), { code, reason, retryable: false });
 }
 
 function ownerUnknownError(): Error {
@@ -202,6 +240,11 @@ export function createMemoryA2uiTransport(
   const surfaces = new Map<string, MemorySurface>();
   const subscribers = new Set<(batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => void>();
   const calls: MemoryA2uiCall[] = [];
+  /** Dismissed panels whose agent holds a token: their row stays, with what was told of them. */
+  const dismissed = new Map<string, DismissedRow>();
+  let nextPanel = 1;
+  let clock: number | null = null;
+  const now = () => clock ?? Date.now();
   const actions: MemoryA2uiAction[] = [];
   const answered = new Map<string, A2uiActionEmitOutput>();
   let held: Held[] = [];
@@ -266,6 +309,9 @@ export function createMemoryA2uiTransport(
       revision: surface.revision,
       ...(surface.title === undefined ? {} : { title: surface.title }),
       ...(surface.slot === undefined ? {} : { slot: surface.slot }),
+      ...(surface.restored ? { restored: true } : {}),
+      ...(surface.unheard ? { unheard: true } : {}),
+      ...toldOf(surface),
       ...(turn === undefined ? {} : { turn }),
       messages: [
         { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
@@ -286,12 +332,28 @@ export function createMemoryA2uiTransport(
   const agent: MemoryA2uiAgent = {
     upsert(surfaceId, definition) {
       const existing = surfaces.get(surfaceId);
+      // An agent draws over its own dismissed panel, or a new one.
+      const gone = dismissed.get(surfaceId);
+      const panelId = existing?.panelId ?? gone?.panelId ?? `panel-${nextPanel++}`;
+      const own = existing?.origins.own ?? gone?.own;
+      dismissed.delete(surfaceId);
       const surface: MemorySurface = {
+        panelId,
+        restored: existing?.restored ?? false,
+        unheard: existing?.unheard ?? false,
         revision: (existing?.revision ?? 0) + 1,
         epoch: existing?.epoch ?? nextEpoch++,
         catalogId: definition.catalogId ?? existing?.catalogId ?? A2UI_CATALOG_ID,
         title: definition.title ?? existing?.title,
         slot: definition.slot,
+        // What was told first stays, and an agent that draws anew with a state ends what a saved one said.
+        origins:
+          definition.fromSaved === true
+            ? { own, saved: { word: definition.origin } }
+            : {
+                own: own ?? definition.origin,
+                saved: definition.state === undefined ? existing?.origins.saved : undefined,
+              },
         components: definition.components,
         state: definition.state ?? existing?.state ?? {},
       };
@@ -313,6 +375,9 @@ export function createMemoryA2uiTransport(
         revision: surface.revision,
         ...(definition.title === undefined ? {} : { title: definition.title }),
         ...(definition.slot === undefined ? {} : { slot: definition.slot }),
+        ...(surface.restored ? { restored: true } : {}),
+        ...(surface.unheard ? { unheard: true } : {}),
+        ...toldOf(surface),
         ...(turn === undefined ? {} : { turn }),
         messages,
       });
@@ -337,23 +402,17 @@ export function createMemoryA2uiTransport(
         })),
       });
     },
-    remove(surfaceId) {
+    adopt(surfaceId) {
       const surface = surfaces.get(surfaceId);
       if (surface === undefined) {
-        return;
+        throw new Error(`no surface ${surfaceId}`);
       }
-      surfaces.delete(surfaceId);
-      // As the store does it, what was typed goes into the kept state of the panel that goes.
-      for (const [owner, map] of typedByOwner) {
-        const typed = map.get(surfaceId);
-        if (typed !== undefined) keptTyped.push({ surfaceId, owner, typed });
-        map.delete(surfaceId);
-      }
-      produce({
-        surfaceId,
-        revision: surface.revision + 1,
-        messages: [{ version: "1.0", deleteSurface: { surfaceId } }],
-      });
+      surface.unheard = true;
+      surface.revision += 1;
+      produce(fullBatch(surfaceId, surface));
+    },
+    remove(surfaceId) {
+      remove(surfaceId, "deleted");
     },
     peek(surfaceId) {
       const surface = surfaces.get(surfaceId);
@@ -361,9 +420,79 @@ export function createMemoryA2uiTransport(
     },
   };
 
+  /** Takes a surface away, its last state kept first. */
+  function remove(surfaceId: string, why: "deleted" | "dismissed") {
+    const surface = surfaces.get(surfaceId);
+    if (surface === undefined) {
+      return;
+    }
+    saved.keep(surfaceId, surface, why);
+    if (why === "dismissed" && !surface.unheard) {
+      dismissed.set(surfaceId, { panelId: surface.panelId, own: surface.origins.own });
+    }
+    surfaces.delete(surfaceId);
+    // As the store does it, what was typed goes into the kept state of the panel that goes.
+    for (const [owner, map] of typedByOwner) {
+      const typed = map.get(surfaceId);
+      if (typed !== undefined) keptTyped.push({ surfaceId, owner, typed });
+      map.delete(surfaceId);
+    }
+    produce({
+      surfaceId,
+      revision: surface.revision + 1,
+      messages: [{ version: "1.0", deleteSurface: { surfaceId } }],
+    });
+  }
+
+  const saved = createMemorySaved({
+    surfaces,
+    dismissed,
+    now,
+    refuse: refusal,
+    typed: (surfaceId) => ownerTyped(currentOwner).get(surfaceId) ?? {},
+    setTyped(surfaceId, typed) {
+      const map = ownerTyped(currentOwner);
+      if (Object.keys(typed).length === 0) map.delete(surfaceId);
+      else map.set(surfaceId, JSON.parse(JSON.stringify(typed)) as Record<string, unknown>);
+    },
+    owner: () => currentOwner,
+    typists: (surfaceId) =>
+      [...typedByOwner].filter(([, map]) => map.has(surfaceId)).map(([owner]) => owner),
+    draw(surfaceId, panel, beside, origins) {
+      const existing = surfaces.get(surfaceId);
+      dismissed.delete(surfaceId);
+      const surface: MemorySurface = {
+        panelId: panel.panel_id,
+        restored: beside || (existing?.restored ?? false),
+        unheard: beside || (existing?.unheard ?? false),
+        revision: (existing?.revision ?? 0) + 1,
+        // A new document: no turn of the one before is good for it.
+        epoch: nextEpoch++,
+        catalogId: panel.catalog_id,
+        title: panel.title ?? undefined,
+        // Beside stands in no slot; in its own place it keeps the one it has, or none, and one that was
+        // dismissed gets the saved state's.
+        slot: beside
+          ? undefined
+          : existing === undefined
+            ? (panel.slot ?? undefined)
+            : existing.slot,
+        origins,
+        components: JSON.parse(JSON.stringify(panel.components)) as Record<string, unknown>[],
+        state: JSON.parse(JSON.stringify(panel.state)) as unknown,
+      };
+      surfaces.set(surfaceId, surface);
+      queueMicrotask(() => {
+        if (surfaces.get(surfaceId) === surface) produce(fullBatch(surfaceId, surface));
+      });
+      return surface.revision;
+    },
+  });
+
   const handlers: {
     [K in keyof A2uiCalls]: (input: A2uiCalls[K]["input"]) => Promise<A2uiCalls[K]["output"]>;
   } = {
+    ...saved.handlers,
     "a2ui.state_get": async (input) => {
       const surface = surfaces.get(input.surface_id);
       if (surface === undefined) {
@@ -377,6 +506,10 @@ export function createMemoryA2uiTransport(
       const surface = surfaces.get(input.surface_id);
       if (surface === undefined) {
         return Promise.reject(notFound());
+      }
+      if (surface.unheard) {
+        const reason = surface.restored ? "a2ui_restored" : "a2ui_unheard";
+        return Promise.reject(refusal("INVALID_ARGUMENT", reason));
       }
       if (input.turn !== undefined && input.turn !== null) {
         if (locked) {
@@ -415,7 +548,7 @@ export function createMemoryA2uiTransport(
       if (surface === undefined) {
         throw notFound();
       }
-      agent.remove(input.surface_id);
+      remove(input.surface_id, "dismissed");
       actions.push({
         surface_id: input.surface_id,
         action_id: newActionId(),
@@ -608,6 +741,10 @@ export function createMemoryA2uiTransport(
     },
     setLocked(next) {
       locked = next;
+    },
+    saved,
+    setNow(ms) {
+      clock = ms;
     },
     peekTyped(surfaceId, ownerKey = currentOwner) {
       const heldTyped = typedByOwner.get(ownerKey)?.get(surfaceId);

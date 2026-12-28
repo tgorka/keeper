@@ -48,13 +48,18 @@ impl Shell for Window {
 /// server says `program_locators` as `said`, and what `accounts.domains` then
 /// says of the drive.
 async fn added(said: Option<Value>, address: &str) -> (Value, Value) {
+    added_saying("program_locators", said, address).await
+}
+
+/// [`added`], the server's entry having `said` as its `member`.
+async fn added_saying(member: &str, said: Option<Value>, address: &str) -> (Value, Value) {
     let dir = private_dir();
     let server = StandIn::start(DB);
     let url = server.server_url();
     keep_tgdrive(dir.path(), &url);
     let discovers = Discovers::open();
     if let Some(said) = said {
-        discovers.say("program_locators", said);
+        discovers.say(member, said);
     }
     let opener = Arc::new(Linked::default());
     let hq = holding_tgdrive_at(
@@ -128,4 +133,20 @@ async fn a_program_s_address_is_taken_only_where_the_server_says_so() {
     }
     let (page, _) = added(None, "https://example.org/a").await;
     assert_eq!(page["kept"], json!(true), "{page}");
+}
+
+/// D-125: a server that says it knows a saved panel for outside content is told to
+/// the window as such, for a plain `true` alone; one that says nothing, or anything
+/// else, is a server no panel is saved to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_window_hears_what_the_server_says_of_saved_panels() {
+    let member = "saved_panels_outside";
+    let page = "https://example.org/a";
+    let (_, drive) = added_saying(member, Some(json!(true)), page).await;
+    assert_eq!(drive["savedPanelsOutside"], json!(true));
+    for said in [None, Some(json!(false)), Some(json!("true"))] {
+        let (_, drive) = added_saying(member, said.clone(), page).await;
+        assert_eq!(drive["name"], json!(DB), "the drive is there: {said:?}");
+        assert_eq!(drive.get("savedPanelsOutside"), None, "{said:?}");
+    }
 }

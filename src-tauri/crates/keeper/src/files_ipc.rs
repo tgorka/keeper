@@ -295,6 +295,15 @@ async fn held_moved() -> Result<(), IpcError> {
         })
 }
 
+/// Whether the drives held `now` are others than at the look `before`. At the first look any
+/// are: they came after what reads them had started.
+fn are_others(
+    before: Option<&[crate::files_drives::HeldDrive]>,
+    now: &[crate::files_drives::HeldDrive],
+) -> bool {
+    before.unwrap_or_default() != now
+}
+
 /// What [`spawn_round_driver`] calls when the held drives are others than
 /// before, a role that followed its folder among them (D-100).
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -305,6 +314,7 @@ pub(crate) fn held_differ(app: &tauri::AppHandle) {
 fn roles_changed(app: &tauri::AppHandle) {
     crate::notes_vault::refresh(app);
     crate::sessions_root::refresh(app);
+    crate::ipc::recordings_drives_changed(app);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     crate::shell_mode::notify_report();
     wake_write_back(None);
@@ -488,7 +498,7 @@ pub fn spawn_round_driver(changed: impl Fn() + Send + 'static) -> bool {
             // does when the background service names other drives.
             let now = tauri::async_runtime::spawn_blocking(crate::files_drives::held).await;
             if let Ok(now) = now {
-                if held.as_ref().is_some_and(|before| *before != now) {
+                if are_others(held.as_deref(), &now) {
                     changed();
                 }
                 held = Some(now);
