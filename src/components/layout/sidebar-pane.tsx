@@ -24,7 +24,7 @@ import { iconFor } from "@/lib/contributions/icons";
 import type { CapabilitiesVm, ShellRegistryVm } from "@/lib/ipc/client";
 import { phoneRoutesView } from "@/lib/phone-surfaces";
 import { useRoomOnStone } from "@/lib/room/ground";
-import { useShellOffline } from "@/lib/stores/account-status";
+import { OFFLINE_PILL_TEXT, useShellOffline } from "@/lib/stores/account-status";
 import { useWorstBridgeHealth } from "@/lib/stores/bridge-health";
 import {
   type CapabilitiesState,
@@ -78,10 +78,7 @@ interface SidebarPaneProps {
   fills?: boolean;
 }
 
-/** Exact offline-pill copy (UX-DR18) — kept verbatim. Exported so the phone
- * pull-to-refresh (Story 13.6) resolves its spinner into the same pill copy. */
-export const OFFLINE_PILL_TEXT =
-  "Offline — showing your local archive. Messages queue until you're back.";
+export { OFFLINE_PILL_TEXT };
 
 /**
  * What the drawer calls itself (Story 48.3).

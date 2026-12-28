@@ -29,7 +29,7 @@
 import { Layers } from "lucide-react";
 import { roomInitials } from "@/components/chat/RoomAvatar";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
-import { FoldableGroup } from "@/components/layout/sidebar-group";
+import { FoldableGroup, type GroupPlace } from "@/components/layout/sidebar-group";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { HoverHint } from "@/components/ui/tooltip";
 import { sayFailure } from "@/lib/failure";
@@ -38,7 +38,13 @@ import { setSpaceFilter } from "@/lib/ipc/client";
 import { spacesStore, useSpacesStore } from "@/lib/stores/spaces";
 import { cn } from "@/lib/utils";
 
-export function SpacesGroup({ collapsed = false }: { collapsed?: boolean }) {
+export function SpacesGroup({
+  collapsed = false,
+  place,
+}: {
+  collapsed?: boolean;
+  place?: GroupPlace;
+}) {
   const spaces = useSpacesStore((s) => s.spaces);
   const activeSpace = useSpacesStore((s) => s.activeSpace);
 
@@ -66,7 +72,7 @@ export function SpacesGroup({ collapsed = false }: { collapsed?: boolean }) {
   };
 
   return (
-    <FoldableGroup label="Spaces" icon={Layers} group="spaces" collapsed={collapsed}>
+    <FoldableGroup label="Spaces" icon={Layers} group="spaces" collapsed={collapsed} place={place}>
       {spaces.map((space) => {
         const isActive =
           activeSpace?.accountId === space.accountId && activeSpace?.spaceId === space.spaceId;

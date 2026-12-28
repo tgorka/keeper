@@ -19,6 +19,7 @@ import { askInboxAgain, useInboxStream } from "@/hooks/use-inbox-subscription";
 import { goToView } from "@/lib/go-to-view";
 import type { AgentSessionRowVm, InboxRoomVm } from "@/lib/ipc/client";
 import { openRoom } from "@/lib/open-room";
+import { useShellOffline } from "@/lib/stores/account-status";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import {
   agentSessionsStore,
@@ -50,6 +51,8 @@ export interface MessagesState {
     read: ListRead;
     /** The filter that narrows Chats now, and with it these rooms. */
     within: string | null;
+    /** No account's chats can be reached: these are of the archive here. */
+    offline?: boolean;
   } | null;
   /** The agent conversations; `null` where Agents is hidden. */
   agents: { rows: readonly AgentSessionRowVm[]; read: ListRead } | null;
@@ -196,15 +199,18 @@ export function messagesVm({
           ? { tone: "warn", text: "Not checked", icon: "warning" }
           : working.length > 0
             ? { tone: "live", text: whoOf(working, "is working", "working"), icon: "agent" }
-            : chats?.read === "reading" || agents?.read === "reading"
-              ? { tone: "quiet", text: "Not read yet", icon: "mail" }
-              : unknown.length > 0
-                ? { tone: "quiet", text: `${unknown.length} not checked`, icon: "agent" }
-                : {
-                    tone: "quiet",
-                    text: within === null ? "All read" : `All read in ${within}`,
-                    icon: "mail",
-                  };
+            : chats?.offline
+              ? // Said where there is nothing to read or to answer. It needs nobody, so it is quiet.
+                { tone: "quiet", text: "Offline", icon: "clock" }
+              : chats?.read === "reading" || agents?.read === "reading"
+                ? { tone: "quiet", text: "Not read yet", icon: "mail" }
+                : unknown.length > 0
+                  ? { tone: "quiet", text: `${unknown.length} not checked`, icon: "agent" }
+                  : {
+                      tone: "quiet",
+                      text: within === null ? "All read" : `All read in ${within}`,
+                      icon: "mail",
+                    };
 
   const clauses = [
     waiting.length > 0 ? whoOf(waiting, "needs your answer", "need your answer") : null,
@@ -320,6 +326,7 @@ export function MessagesPlace() {
         )?.name ?? "one Space"),
   );
   const network = useNetworksStore((s) => s.activeNetwork);
+  const offline = useShellOffline();
 
   const rows = useAgentSessionsStore((s) => s.rows);
   const agentsLoaded = useAgentSessionsStore((s) => s.loaded);
@@ -345,6 +352,7 @@ export function MessagesPlace() {
               marked,
               read: errored ? "failed" : loaded ? "read" : "reading",
               within: [space, network].filter((name) => name !== null).join(" · ") || null,
+              offline,
             }
           : null,
         agents: agentsHere
@@ -364,6 +372,7 @@ export function MessagesPlace() {
       loaded,
       space,
       network,
+      offline,
       agentsHere,
       rows,
       agentsLoaded,
