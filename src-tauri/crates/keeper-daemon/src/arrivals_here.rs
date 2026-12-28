@@ -87,6 +87,14 @@ impl ArrivalsHere {
                 .any(|place| !matches!(place, Place::Elsewhere { .. }))
     }
 
+    /// Whether every drive on it is `server`'s.
+    fn is_on(&self, server: &str) -> bool {
+        let server = keeper_files_api::roles::normalize_origin(server);
+        self.drives.keys().all(|reference| {
+            FilesRef::parse(reference).is_some_and(|reference| reference.server == server)
+        })
+    }
+
     /// Whether what arrives in some drive is transcribed here.
     #[must_use]
     pub fn any_on(&self) -> bool {
@@ -275,8 +283,8 @@ pub enum Settled {
 /// personal domain, and its server, and `subject` who is signed in here and has this
 /// pairing (`None` while that is not certain). The first time it writes down what this
 /// device transcribed before; later, whose that is, once it is known. A device that was
-/// paired by a code and then signed in is the same actor's: their list goes along. `keep`
-/// stores a list.
+/// paired by a code and then signed in is the same actor's, as is one paired anew by a code
+/// with the same server: their list goes along. `keep` stores a list.
 ///
 /// # Errors
 ///
@@ -301,7 +309,7 @@ pub fn settle(
     if let (Some(subject), Some((source, server))) = (subject, personal) {
         let by_code = by_code(server, &source.actor);
         let unsaid = list.subject.is_none() || list.subject.as_deref() == Some(&*by_code);
-        if unsaid
+        if (unsaid || (subject == by_code && list.is_on(server)))
             && !list.drives.is_empty()
             && source.actor == list.actor
             && !list.is_of(Some(subject))

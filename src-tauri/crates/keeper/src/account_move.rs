@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use keeper_accounts_api::{DomainKind, FilesWrites};
@@ -300,24 +301,32 @@ pub(crate) fn preview_bound_device_decision_for_subject(
     preview_bound_device_decision(data_dir)
 }
 
-/// Story S2 zero-application & strict opt-in gate: while Story S2 is active
-/// (before S3–S6 owner approval), legacy embedded `account_move` paths MUST
-/// NEVER subscribe `settings_owner`, bind `settings_devices`, or apply
-/// `settings_values` — regardless of whether `account.settings_preview_opt_in`
-/// is unset (`None`), opted out (`"0"`), or opted in (`"1"`).
-#[must_use]
-pub(crate) fn legacy_apply_blocked_in_s2(_data_dir: &Path) -> bool {
-    true
+/// How the person's records stand on this device, as far as this process knows.
+static RECORDS: AtomicU8 = AtomicU8::new(records_stand::UNKNOWN);
+
+mod records_stand {
+    /// Nobody has looked yet.
+    pub(super) const UNKNOWN: u8 = 0;
+    /// This process has seen them here.
+    pub(super) const HERE: u8 = 1;
+    /// They are asked for, and no sync has had them yet: they were let go, as beside
+    /// `keeperd` or while another person was signed in.
+    pub(super) const AWAITED: u8 = 2;
 }
 
-/// Cheap readiness check for the `Hq::changes()` watcher: disabled in Story S2
-/// (`legacy_apply_blocked_in_s2`) so unopted embedded devices never subscribe
-/// `settings_owner` or trigger legacy settings application.
+/// Cheap readiness check for the `Hq::changes()` watcher: returns `true` only
+/// when `account_id` still needs either its initial move or its one-time
+/// template seeding AND the required replica grants have arrived, or when the
+/// last sync asked for the person's records and they are here now. When no
+/// general domain exists yet, returns `false` once moved so unrelated replica
+/// ticks never trigger redundant syncs.
 pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> bool {
-    if legacy_apply_blocked_in_s2(data_dir) {
+    use records_stand::{AWAITED, HERE, UNKNOWN};
+    let seeded = has_seeded(data_dir, account_id);
+    if seeded && RECORDS.load(Ordering::SeqCst) == HERE {
         return false;
     }
-    if has_seeded(data_dir, account_id) {
+    if !crate::ipc::state::may_work_now(data_dir) {
         return false;
     }
     let Some((domain, _)) = personal(hq) else {
@@ -327,35 +336,38 @@ pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> boo
         return false;
     };
     let source = &link.source;
-    let subscribed = crate::account_ipc::with_embedded_subscribe_lock(|| {
-        if legacy_apply_blocked_in_s2(data_dir) {
-            return Err("legacy apply blocked in s2".to_owned());
-        }
-        source
-            .replica
-            .subscribe(Unit::of("settings_owner", &source.actor))
-            .map_err(|error| error.to_string())
-    });
-    if let Err(error) = subscribed {
-        if error != "legacy apply blocked in s2" {
-            tracing::warn!(%error, "seed: could not subscribe personal settings unit");
-        }
-        return false;
-    }
-    let personal_ready = source
+    // Subscribe the person's settings unit if needed so its first pull arrives.
+    if let Err(error) = source
         .replica
-        .granted(VALUES, "settings_owner")
-        .is_ok_and(|owners| owners.iter().any(|owner| owner == &source.actor));
-    if !personal_ready {
+        .subscribe(Unit::of("settings_owner", &source.actor))
+    {
+        tracing::warn!(%error, "seed: could not subscribe personal settings unit");
         return false;
     }
-    if !has_moved(data_dir, account_id) {
+    if !records_here(source) {
+        RECORDS.store(AWAITED, Ordering::SeqCst);
+        return false;
+    }
+    // A device that has had them all along needs no sync for them at a start.
+    let had = RECORDS.compare_exchange(UNKNOWN, HERE, Ordering::SeqCst, Ordering::SeqCst);
+    if seeded {
+        return had == Err(AWAITED);
+    }
+    if had == Err(AWAITED) || !has_moved(data_dir, account_id) {
         return true;
     }
     let Some(general) = hq.general_source() else {
         return false;
     };
     seed::templates_here(general.replica.as_ref(), &general.database).unwrap_or(false)
+}
+
+/// Whether the person's settings records are on this device: their unit had its first pull.
+fn records_here(source: &keeper_ports::Source) -> bool {
+    source
+        .replica
+        .granted(VALUES, "settings_owner")
+        .is_ok_and(|owners| owners.iter().any(|owner| owner == &source.actor))
 }
 
 /// A synced setting changed on this device (the settings observer): once
@@ -386,15 +398,6 @@ pub(crate) fn bound_id(data_dir: &Path, account_id: &str) -> Option<String> {
         .and_then(|mut rows| rows.remove(&key))
 }
 
-/// Clears the legacy `account.<id>.device_id` row on sign-out so it cannot
-/// linger across account transitions (Round 11, Finding #1).
-pub(crate) fn clear_bound_id(data_dir: &Path, account_id: &str) {
-    let key = bound_key(account_id);
-    if let Err(error) = registry::delete_setting(data_dir, &key) {
-        tracing::warn!(%error, %key, "move: failed to clear legacy account device_id on sign-out");
-    }
-}
-
 /// This install's own device id, from the device-local identity file.
 fn install_id(data_dir: &Path) -> Option<String> {
     identity::device_id(data_dir)
@@ -414,6 +417,9 @@ struct Linked {
 }
 
 fn link(hq: &Hq, data_dir: &Path, account_id: &str, sub: &str, slug: &str) -> Option<Linked> {
+    if !crate::ipc::state::may_work_now(data_dir) {
+        return None;
+    }
     let (domain, _) = personal(hq)?;
     let source = hq.domain_link(&domain)?.source;
     let this = crate::account_ipc::record_device(
@@ -423,8 +429,24 @@ fn link(hq: &Hq, data_dir: &Path, account_id: &str, sub: &str, slug: &str) -> Op
         crate::account_ipc::device_class().as_str(),
         crate::account_ipc::KEEPER_VERSION,
     );
-    // `None` until the person's `settings_owner` unit had its first pull:
-    // the link subscribed it, and the next sync binds.
+    // Nothing until the person's `settings_owner` unit had its first pull:
+    // this subscribes it, and the next sync binds.
+    if !records_here(&source) {
+        RECORDS.store(records_stand::AWAITED, Ordering::SeqCst);
+        if let Err(error) = source
+            .replica
+            .subscribe(Unit::of("settings_owner", &source.actor))
+        {
+            tracing::warn!(%error, "move: the person's records were not asked for");
+        }
+        return None;
+    }
+    // Whatever becomes of the bind: one that is refused is not tried again at every change.
+    RECORDS.store(records_stand::HERE, Ordering::SeqCst);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !may_bind(hq, data_dir, &source, &this) {
+        return None;
+    }
     let (settings, bound) = moved::link(source, &this, now_ms())
         .inspect_err(|error| tracing::warn!(%error, "move: this device's record was not bound"))
         .ok()
@@ -444,10 +466,34 @@ fn link(hq: &Hq, data_dir: &Path, account_id: &str, sub: &str, slug: &str) -> Op
     })
 }
 
+/// Whether this device may be bound now. What an older keeper transcribed here by itself is
+/// read once, from the records as they lie ([`keeper_daemon::arrivals_here`]). A record
+/// taken over from an earlier installation says what that one did, so it waits for the
+/// look; a device already bound, or one that gets a record of its own, does not. Nor is one
+/// bound while the records do not read: which of these it is, is not known then.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn may_bind(
+    hq: &Hq,
+    data_dir: &Path,
+    source: &keeper_ports::Source,
+    this: &device::ThisDevice,
+) -> bool {
+    let Ok(rows) = device::devices(source.replica.as_ref(), &source.actor) else {
+        return false;
+    };
+    let found = device::find(&rows, &source.client, &source.actor, this, now_ms());
+    !matches!(found, Ok(device::Found::Adopt(_)))
+        || crate::account_ipc::looked_before_binding(data_dir, hq)
+}
+
 /// The person's personal domain as discovery last said it: its name and its
 /// files writes. Group domains have no domain person; only this one holds
-/// the person's settings and their log drive.
+/// the person's settings and their log drive. `None` where the server says this
+/// device is paired for somebody else than who is signed in.
 fn personal(hq: &Hq) -> Option<(String, Option<FilesWrites>)> {
+    if crate::account_ipc::paired_for_another(hq) {
+        return None;
+    }
     hq.domains()
         .borrow()
         .domains
@@ -594,9 +640,6 @@ pub(crate) fn records(
     sub: &str,
     slug: &str,
 ) {
-    if legacy_apply_blocked_in_s2(data_dir) {
-        return;
-    }
     let Some(hq) = crate::hq_ipc::service() else {
         return;
     };
@@ -859,9 +902,10 @@ fn keep_device_restore(
 /// signs in on it or the account is forgotten.
 ///
 /// Clears both `keeper.db` and (in embedded desktop mode) authoritative
-/// `wire/state.db` plus releases any open embedded `settings_owner`
-/// subscription. Daemon-mode callers also clear `keeperd`'s `wire/state.db`
-/// asynchronously via `account_settings_preview_forget`.
+/// `wire/state.db`. Daemon-mode callers also clear `keeperd`'s `wire/state.db`
+/// asynchronously via `account_settings_preview_forget`. Whether the list of drives this
+/// device transcribes and the person's records go too is for how they leave
+/// (`account_ipc`'s `Leaving`), before this.
 pub(crate) fn forget(data_dir: &Path, account_id: &str) {
     crate::account_ipc::stop_embedded_opt_in_follower_for_forget();
     for key in [
@@ -882,18 +926,13 @@ pub(crate) fn forget(data_dir: &Path, account_id: &str) {
     crate::account_ipc::bump_preview_consent_generation();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if !crate::hq_ipc::in_daemon_mode() {
-        let nothing = keeper_daemon::arrivals_here::ArrivalsHere::default();
-        let emptied = crate::wire::keep_arrivals_here(data_dir, &nothing);
-        if let Err(error) = emptied.and_then(|()| crate::wire::clear_preview_state(data_dir)) {
+        if let Err(error) = crate::wire::clear_preview_state(data_dir) {
             tracing::warn!(
                 %error,
                 "account: could not clear previous person's preview state in the wire state store"
             );
         }
-        crate::account_ipc::embedded_unsubscribe_if_open();
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    crate::account_ipc::embedded_unsubscribe_if_open();
 }
 
 /// Converge's step 5b (blocking): move this device's part into the person's
@@ -913,9 +952,6 @@ pub(crate) fn step(
     account_id: &str,
     sub: &str,
 ) -> Option<MovedFacts> {
-    if legacy_apply_blocked_in_s2(data_dir) {
-        return None;
-    }
     let hq = crate::hq_ipc::service()?;
     let linked = link(&hq, data_dir, account_id, sub, slug)?;
     let catalog = catalog_of(platform, data_dir, account_id, None)?;
@@ -1063,59 +1099,23 @@ pub(crate) fn step(
 /// The person's provider and Matrix offer records, as the records the offers
 /// read. Git drives ended with 121.4 and are offered no more. Empty without a
 /// linked personal domain.
-///
-/// Disabled during Story S2 (`legacy_apply_blocked_in_s2`) and always gated by
-/// lock admission, verified principal, and effective pairing-owned consent so
-/// retained `settings_values` rows from a previous person's pairing can never
-/// cross account boundaries after sign-out (Round 10, P0 #1).
 pub(crate) fn offer_records(
-    platform: &dyn Platform,
     data_dir: &Path,
     account_id: &str,
 ) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
     let Some(hq) = crate::hq_ipc::service() else {
         return Default::default();
     };
-    offer_records_with(&hq, platform, data_dir, account_id)
-}
-
-pub(crate) fn offer_records_with(
-    hq: &Hq,
-    platform: &dyn Platform,
-    data_dir: &Path,
-    account_id: &str,
-) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
-    let Some((domain, _)) = personal(hq) else {
+    let Some((domain, _)) = personal(&hq) else {
         return Default::default();
     };
-    let Some(link) = hq.domain_link(&domain) else {
-        return Default::default();
-    };
-    offer_records_from_source(Some(hq), platform, data_dir, account_id, link.source)
-}
-
-fn offer_records_from_source(
-    hq: Option<&Hq>,
-    platform: &dyn Platform,
-    data_dir: &Path,
-    account_id: &str,
-    source: keeper_ports::Source,
-) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
-    if legacy_apply_blocked_in_s2(data_dir) || !crate::ipc::state::may_work_now(data_dir) {
-        return Default::default();
-    }
-    let Ok(principal) = crate::account_ipc::current_preview_principal_readonly(platform, data_dir)
-    else {
-        return Default::default();
-    };
-    if !crate::account_ipc::embedded_effective_opt_in(data_dir, &principal, hq).unwrap_or(false) {
-        return Default::default();
-    }
     // Only person records are read here: the id names no record.
     let Some(device_id) = bound_id(data_dir, account_id) else {
         return Default::default();
     };
-    let settings = Settings::linked(source, device_id);
+    let Some(settings) = settings(&hq, &domain, &device_id) else {
+        return Default::default();
+    };
     let read = |kind: OfferKind| {
         settings
             .offers(kind)
@@ -1284,7 +1284,6 @@ mod tests {
     }
 
     /// B2 + Finding #1 + Finding #2 + Finding #6 regressions:
-    /// - Fresh unset install blocks legacy embedded application (`legacy_apply_blocked_in_s2`),
     /// - Switching between daemon and embedded desktop modes preserves `"1"` and `"0"` in all directions,
     /// - Authoritative `wire/state.db` read errors NEVER fall back to stale `keeper.db` `"1"`,
     /// - `forget` clears `opt_in`, `bound_device_id`, and `preview_machine` in BOTH stores.
@@ -1293,9 +1292,8 @@ mod tests {
     fn preview_opt_in_decision_survives_all_desktop_mode_transitions() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        // Fresh install: unset, AND legacy embedded subscribe/bind/apply stays blocked in S2.
+        // Fresh install: unset.
         assert_eq!(preview_opt_in_decision(dir.path()).expect("unset"), None);
-        assert!(legacy_apply_blocked_in_s2(dir.path()));
 
         // 1. Daemon opt-in ("1" written only to wire/state.db) -> embedded sees "1".
         {
@@ -2127,102 +2125,6 @@ mod tests {
             crate::account_ipc::current_preview_principal_at(&ro_platform, &ro_toml),
             Ok(PreviewPrincipal::SignedIn(expected_alice)),
             "principal lookup must succeed via keychain_get_readonly without calling keychain_get"
-        );
-
-        // 6. Round 10/11 (P0 #1 + Finding #1): seed a REAL open personal
-        //    replica containing Alice's `offer:provider:*` row, retain
-        //    `account.acme.moved = 1` + `account.acme.device_id`, replace the
-        //    keychain session with Bob under the same `"acme"` descriptor, and
-        //    prove `offer_records_from_source` returns empty offers without
-        //    leaking Alice's replica row. Also verify `clear_bound_id` clears
-        //    the legacy device ID key.
-        let personal_hub = Hub::new();
-        let (personal_src, personal_rep) = personal_hub.owner_source("beta", "alice", "desk.1");
-        let offer_json = serde_json::json!({
-            "kind": "openai",
-            "name": "Alice Provider",
-            "base_url": "https://api.example/v1",
-            "credential": "own",
-            "devices": []
-        })
-        .to_string();
-        let mut offer_row = Map::new();
-        offer_row.insert(
-            "id".to_owned(),
-            Value::String("*/offer:provider:openai:https://api.example/v1".to_owned()),
-        );
-        offer_row.insert("owner_actor".to_owned(), Value::String("alice".to_owned()));
-        offer_row.insert("device".to_owned(), Value::String("*".to_owned()));
-        offer_row.insert(
-            "key".to_owned(),
-            Value::String("offer:provider:openai:https://api.example/v1".to_owned()),
-        );
-        offer_row.insert("value".to_owned(), Value::String(offer_json));
-        offer_row.insert("value_blob".to_owned(), Value::Null);
-        offer_row.insert("revision".to_owned(), Value::Number(1.into()));
-        offer_row.insert(
-            "updated_by_client".to_owned(),
-            Value::String("desk.1".to_owned()),
-        );
-        offer_row.insert("updated_at_ms".to_owned(), Value::Number(100.into()));
-        personal_hub.put(keeper_settings::records::VALUES, offer_row);
-        Replica::sync_now(personal_rep.as_ref());
-        // Positive control: the open replica genuinely holds Alice's provider offer!
-        let raw_offers = Settings::linked(
-            personal_src.clone(),
-            "01JPERSONADEVICE0000000000".to_owned(),
-        )
-        .offers(OfferKind::Provider)
-        .expect("read raw offers");
-        assert_eq!(
-            manifest::from_offer_values::<ProviderRecord>(&raw_offers).len(),
-            1,
-            "positive control: Alice's personal replica must contain 1 provider offer"
-        );
-
-        let bob_session = keeper_core::org_account::session::StoredSession::new(
-            &parsed,
-            keeper_core::org_account::session::SessionDraft {
-                iss: "https://id.example".to_owned(),
-                sub: "bob".to_owned(),
-                login: "bob".to_owned(),
-                display_name: "Bob".to_owned(),
-                email: None,
-                roles: Vec::new(),
-                access_token: "tok-bob".to_owned(),
-                refresh_token: None,
-                access_expires_ms: Some(i64::MAX),
-                id_token: String::new(),
-                sign_in: Some("s2".to_owned()),
-            },
-        );
-        let mut bob_items = std::collections::HashMap::new();
-        bob_items.insert(
-            keeper_core::org_account::session::session_key("acme"),
-            serde_json::to_string(&bob_session).expect("serialize bob session"),
-        );
-        let bob_platform = ReadonlyOnlyPlatform {
-            dir: dir_ro.path().to_path_buf(),
-            items: bob_items,
-        };
-        registry::set_setting(dir_ro.path(), "account.acme.moved", "1").expect("moved");
-        registry::set_setting(
-            dir_ro.path(),
-            "account.acme.device_id",
-            "01JPERSONADEVICE0000000000",
-        )
-        .expect("legacy bound id");
-        let (providers, matrix) =
-            offer_records_from_source(None, &bob_platform, dir_ro.path(), "acme", personal_src);
-        assert!(
-            providers.is_empty() && matrix.is_empty(),
-            "legacy offer_records must remain disabled in S2 across sign-out and same-descriptor account switch even with an open replica holding offers"
-        );
-        clear_bound_id(dir_ro.path(), "acme");
-        assert_eq!(
-            bound_id(dir_ro.path(), "acme"),
-            None,
-            "clear_bound_id must remove legacy account.<id>.device_id"
         );
     }
 }
