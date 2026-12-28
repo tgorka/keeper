@@ -45,7 +45,7 @@ use url::Url;
 use webkit2gtk::{LoadEvent, WebView, WebViewExt as _};
 
 use super::engine::Serving;
-use super::keys::{Keys, Side};
+use super::keys::{Event, Keys, Press, Side};
 use super::messages::{FromWindow, Geometry, ToWindow};
 use super::placement::{self, Rect};
 use super::view::{Page, Stands, View};
@@ -417,12 +417,15 @@ impl Ground {
                 if ground.has_focus() {
                     return ground.pressed(event);
                 }
-                ground.disarm();
-                if !ground.hears(event, Side::Keeper) {
+                let Some(press) = ground.hears(event, Side::Keeper) else {
                     return Propagation::Stop;
+                };
+                // The person goes on in keeper: the keyboard stays there. One that
+                // was handed back says nothing of that.
+                if !matches!(press, Press::Back(_)) {
+                    ground.wanted.set(false);
                 }
-                // The person goes on in keeper: the keyboard stays there.
-                ground.wanted.set(false);
+                ground.disarm();
                 Propagation::Proceed
             }),
         );
@@ -620,16 +623,45 @@ impl Ground {
         }));
     }
 
-    /// Whether the page on `side`, which has the focus, is to hear the press.
-    fn hears(&self, event: &gdk::EventKey, side: Side) -> bool {
-        let (code, now) = (event.hardware_keycode(), Instant::now());
-        let mut keys = self.keys.borrow_mut();
+    /// What a press is to the page on `side`, which has the focus; `None` when
+    /// that page is not to hear it.
+    fn hears(&self, event: &gdk::EventKey, side: Side) -> Option<Press> {
+        let now = Instant::now();
+        let press = Event {
+            key: event.hardware_keycode(),
+            time: event.time(),
+            single: event.is_modifier() || !self.window.display().backend().is_wayland(),
+        };
         // Its own window is up before its page is.
         let comes = self.renewing.get() || (self.loads.get() && !self.inside.get());
-        if side == Side::View && comes {
-            keys.page_comes(now);
+        let heard = {
+            let mut keys = self.keys.borrow_mut();
+            if side == Side::View && comes {
+                keys.page_comes(now);
+            }
+            keys.pressed(press, side, now)
+        };
+        match heard {
+            Press::Other => None,
+            Press::Back(from) if from != side => {
+                self.hand_back(from, event);
+                None
+            }
+            press => Some(press),
         }
-        keys.pressed(code, side, now)
+    }
+
+    /// A press comes back from the view on `from`, whose page had no use for it,
+    /// and the focus is on the other side by now. That view passes on the next
+    /// press it gets unheard: this one, or it would be a key the person types.
+    fn hand_back(&self, from: Side, event: &gdk::EventKey) {
+        let view = match from {
+            Side::Keeper => Some(self.main.clone()),
+            Side::View => self.view(),
+        };
+        if let Some(view) = view.filter(|view| view.is_realized()) {
+            view.event(event);
+        }
     }
 
     fn released(&self, event: &gdk::EventKey, side: Side) -> Propagation {
@@ -642,10 +674,12 @@ impl Ground {
     }
 
     fn pressed(&self, event: &gdk::EventKey) -> Propagation {
-        if !self.hears(event, Side::View) {
+        let Some(press) = self.hears(event, Side::View) else {
             return Propagation::Stop;
+        };
+        if !matches!(press, Press::Back(_)) {
+            TOUCHED.send_replace(());
         }
-        TOUCHED.send_replace(());
         let act = taken(event.keyval(), event.state());
         // In its own window every key is the page's.
         let Some(act) = act.filter(|_| self.inside.get()) else {
