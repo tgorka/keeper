@@ -154,6 +154,8 @@ describe("the River view's boundary (INV-14, E02-REQ-22, E01-REQ-11)", () => {
     expect(names).toEqual(expect.arrayContaining(["Chats", "Files", "Sync", "Settings"]));
     // There is no way to a map that failed: `Retry` stands beside.
     expect(names).not.toContain("River");
+    // Escape is the list's once the focus is in it, which comes a moment after the list.
+    await waitFor(() => expect(list).toContainElement(document.activeElement as HTMLElement));
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(screen.queryByRole("list", { name: "Places" })).toBeNull();
     expect(button).toHaveFocus();

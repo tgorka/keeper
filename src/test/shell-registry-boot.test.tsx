@@ -42,6 +42,7 @@ import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { sideMenuStore } from "@/lib/stores/side-menu";
 
 const account: AccountVm = {
   accountId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -66,6 +67,7 @@ beforeEach(() => {
   shellRegistryStore.setState({ registry: null, failed: false });
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
   primaryViewStore.getState().setView("inbox");
+  sideMenuStore.setState({ shown: true });
   accountsStore.getState().clear();
   accountsStore.getState().addAccount(account);
   accountsStore.getState().markHydrated();

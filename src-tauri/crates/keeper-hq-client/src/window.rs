@@ -185,11 +185,21 @@ impl Hq {
         inner.authorization.removed && refused
     }
 
+    /// Why this device has nothing of `database` to read: its copy does not open,
+    /// or there is none.
+    #[must_use]
+    pub fn no_copy(&self, database: &str) -> String {
+        self.unopened(database).map_or_else(
+            || format!("This device holds no copy of {database}."),
+            str::to_owned,
+        )
+    }
+
     pub(crate) fn source(&self, database: &str) -> Result<Source, HqError> {
         self.sources()
             .into_iter()
             .find(|source| source.database == database)
-            .ok_or_else(|| HqError::Sentence(format!("This device holds no copy of {database}.")))
+            .ok_or_else(|| HqError::Sentence(self.no_copy(database)))
     }
 
     /// Ticks whenever a replica's rows, a replica or an opened session
@@ -621,6 +631,9 @@ impl Hq {
             // Nothing syncs, so what is not here does not come.
             return HqError::Sentence("This conversation is not on this device.".to_owned());
         };
+        if let Some(copy) = inner.unopened.get(database) {
+            return HqError::Sentence(copy.said.to_owned());
+        }
         if inner.authorization.removed {
             return HqError::Sentence(phase_sentence(HqPhase::Removed, Some(server.host()), 0));
         }

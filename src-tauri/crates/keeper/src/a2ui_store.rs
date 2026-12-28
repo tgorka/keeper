@@ -76,9 +76,10 @@ impl Drop for Settles {
     }
 }
 
-/// Set once the opening has settled with no store: this process will not
-/// open one, so the `a2ui` module answers non-retryable `UNAVAILABLE`
-/// (`keeper_a2ui::FAILED_REASON`) instead of "not open yet".
+/// Set once this process tried to open the store and has none: it will not
+/// try again, so the `a2ui` module answers non-retryable `UNAVAILABLE`
+/// (`keeper_a2ui::FAILED_REASON`) instead of "not open yet". A process that is
+/// not to open one ([`none_opens`]) has not failed.
 static FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Mark the opening settled, and failed when it left no store.
@@ -202,9 +203,10 @@ async fn sync_link(data_dir: &Path) -> Option<(Option<SyncLink>, bool)> {
 
 /// Mark the opening settled with no store: this process does not hold the
 /// data directory's lock and will never open one, so [`opened`] answers
-/// `None` at once instead of waiting out its bound.
+/// `None` at once instead of waiting out its bound. No store failed: another
+/// keeper has it open, and this one's window says of it nothing.
 pub(crate) fn none_opens() {
-    settle();
+    SETTLED.send_replace(true);
 }
 
 /// The store, once its opening has finished: at once when it is open,

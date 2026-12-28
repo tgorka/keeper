@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::Writes;
 use keeper_files::sync_view::{self, DrivesSyncVm, LinkFacts, SyncLink, SyncNowVm};
+use keeper_files::Layout;
 use keeper_hq_client::vm::{HqDatabaseState, HqDatabaseVm};
 use keeper_hq_client::Hq;
 
@@ -52,9 +53,10 @@ fn link_facts(database: Option<&HqDatabaseVm>) -> LinkFacts {
         HqDatabaseState::Connected => SyncLink::Connected,
         HqDatabaseState::Connecting => SyncLink::Connecting,
         HqDatabaseState::Offline => SyncLink::Offline,
-        HqDatabaseState::NotOpen | HqDatabaseState::Removed | HqDatabaseState::NoServer => {
-            SyncLink::Stopped
-        }
+        HqDatabaseState::NotOpen
+        | HqDatabaseState::Removed
+        | HqDatabaseState::NoServer
+        | HqDatabaseState::Unopened => SyncLink::Stopped,
     };
     LinkFacts {
         link,
@@ -98,6 +100,17 @@ pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
             domains.push(match read {
                 Ok(domain) => domain,
                 Err(error) => {
+                    // The domain's own line says it already, with what waits: the view shows it once.
+                    let mut link = link;
+                    if let Some((why, (_, state))) = hq.unopened(&name).zip(hq.files_state(&name)) {
+                        link.sentence = sync_view::unopened_sentence(why, &Layout::under(&state));
+                    }
+                    let is_said = hq.removed() || hq.unopened(&name).is_some();
+                    let error = if is_said {
+                        link.sentence.clone()
+                    } else {
+                        error
+                    };
                     tracing::info!(domain = %name, %error, "files: a domain's sync is not read");
                     sync_view::unreadable_domain(&name, &display_name, writes, link, error)
                 }

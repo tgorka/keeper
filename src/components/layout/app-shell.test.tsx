@@ -88,6 +88,8 @@ beforeEach(() => {
   if (registry !== null) {
     shellRegistryStore.setState({
       registry: { ...registry, views: registry.views.filter((view) => view.id !== "journey") },
+      // It went, so nobody waits for it.
+      hadRiver: true,
     });
   }
 });

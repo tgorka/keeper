@@ -190,6 +190,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSWorkspace",
 ] }
+# Whether a Mac's screen is locked, for listening that ends with it (D-128). Already in the
+# lock through Tauri; `Zlib OR Apache-2.0 OR MIT`. The call itself has a safe binding.
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGSession",
+] }
 block2 = "0.6"
 # libdispatch's main queue for the iPhone sign-in sheet's retention
 # (`crates/keeper/src/web_auth_apple.rs`, R608-03): `dispatch_async` then

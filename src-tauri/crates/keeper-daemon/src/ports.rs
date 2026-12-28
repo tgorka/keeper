@@ -240,7 +240,7 @@ pub fn open_files_here(hq: &Hq, domain: &str) -> Result<Files, String> {
     }
     let held = hq.sources().into_iter().find(|s| s.database == domain);
     let (Some(source), Some((server, state_dir))) = (held, hq.files_state(domain)) else {
-        return Err(format!("This device holds no copy of {domain}."));
+        return Err(hq.no_copy(domain));
     };
     Files::new(&server, source, None, &Layout::under(&state_dir)).map_err(|error| error.to_string())
 }
@@ -266,8 +266,10 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         });
         return Err(if left {
             keeper_files_api::local::LEFT_SENTENCE.to_owned()
+        } else if hq.removed() {
+            keeper_files_api::local::UNKNOWN_DEVICE_SENTENCE.to_owned()
         } else {
-            format!("This device holds no copy of {domain}.")
+            hq.no_copy(domain)
         });
     };
     let transfer: Option<Arc<dyn ScopedFileTransfer>> = if transfer {

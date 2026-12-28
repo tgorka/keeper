@@ -8,12 +8,14 @@
  * Nothing is a rule before the person presses Save, and what is refused stays typed. Every limit and
  * refusal is Rust's.
  */
+
 import { FileText, Loader2, ScrollText, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import { GivenUp, KeepsText } from "@/hooks/use-kept-field";
 import { useUnkeptFile } from "@/lib/close-edits";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import { KEPT } from "@/lib/field-marks";
 import { driveKey, type Place } from "./atlas";
@@ -78,6 +80,7 @@ function Asked({
   const last = useRef<TopicDone | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
   const open = useRef(true);
   const isGivenUp = useRef(false);
 
@@ -143,16 +146,7 @@ function Asked({
   };
   const leaveNow = useRef(leave);
   leaveNow.current = leave;
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      leaveNow.current();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, []);
+  useEffect(() => dialogEscape(dialog, () => void leaveNow.current()), []);
 
   const type = (value: string) => {
     setLeaving(false);
@@ -203,6 +197,7 @@ function Asked({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}

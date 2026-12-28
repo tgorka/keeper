@@ -7,6 +7,7 @@
 import { ArrowUpRight, Loader2, X } from "lucide-react";
 import { type ComponentType, useCallback, useEffect, useId, useRef, useState } from "react";
 import { GivenUp } from "@/hooks/use-kept-field";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import { sentenceOf } from "./core-sentence";
 import type { JourneyActionDialogProps, JourneyActionRequest } from "./journey-action-dialog";
@@ -31,6 +32,7 @@ function Opened({
   onClose(): void;
 }) {
   const id = useId();
+  const dialog = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const [Panel, setPanel] = useState<ComponentType<PromotePanelProps> | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -53,16 +55,7 @@ function Opened({
     };
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      close();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [close]);
+  useEffect(() => dialogEscape(dialog, close), [close]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` retries loading the lazy chunk.
   useEffect(() => {
@@ -86,6 +79,7 @@ function Opened({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}

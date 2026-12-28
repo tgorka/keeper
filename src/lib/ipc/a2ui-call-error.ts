@@ -18,6 +18,9 @@ export const A2UI_TYPED_OWNER_CHANGED_REASON = "a2ui_typed_owner_changed";
 /** The reason while this device does not know who is signed in (`UNAVAILABLE`): nothing typed is kept yet. */
 export const A2UI_TYPED_OWNER_UNKNOWN_REASON = "a2ui_typed_owner_unknown";
 
+/** The reason once the store did not open (`UNAVAILABLE`): this keeper will not open it before it starts again. */
+export const A2UI_STORE_FAILED_REASON = "a2ui_store_failed";
+
 /**
  * A refused or failed `a2ui.*` call, as the Core API answers it: the runtime's code (`NOT_FOUND`,
  * …), the module's reason, its detail and whether the same call may succeed later. Not an

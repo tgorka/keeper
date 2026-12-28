@@ -471,7 +471,7 @@ admin must, under **Settings → Branches → Branch protection rules** for `mai
 "Require status checks to pass before merging" and mark these CI checks as required:
 
 - **License firewall** — `cargo deny check licenses bans sources` (Rust) and the JS license gate (`bun run check:licenses`).
-- **Frontend** — biome lint, `tsc` typecheck, vitest, and credential-free PostHog provisioning safety tests.
+- **Frontend** — on `ubuntu-latest`: biome lint, `tsc` typecheck, vitest, and credential-free PostHog provisioning safety tests.
 - **Rust** — `rustfmt --check`, clippy `-D warnings`, cargo-nextest.
 - **Tauri build** — `tauri build --no-bundle` with a synthetic management-env canary, followed by credential exclusion over frontend assets, the app executable and staged recording sidecar.
 - **iOS (compile check)** — `cargo check --workspace --target aarch64-apple-ios` (Rust, device-free compile gate; no signing/simulator).
@@ -484,6 +484,28 @@ installed `node_modules` tree, so run it via CI (which does a clean `bun install
 --frozen-lockfile`) rather than trusting a local run against a possibly-stale tree. `bun run
 check:all` includes `check:licenses` for local pre-flight, but the required CI check is what
 gates merges.
+
+### One commit to its end
+
+On `main` only the newest commit waits for the machines, so a commit can be passed over and never get a
+macOS or iOS result. A commit that is to go on a device needs one. Start its run by hand; no later
+commit takes the place of a run started this way:
+
+```sh
+# the newest commit of main
+gh workflow run ci.yml --ref main
+# an older one: a run by hand takes a branch, not a commit
+gh api repos/tgorka/keeper/git/refs -f ref=refs/heads/ci/<short sha> -f sha=<full sha>
+gh workflow run ci.yml --ref ci/<short sha>
+```
+
+- The commit has to hold the `workflow_dispatch` trigger itself (`main` since 28 December 2026); GitHub
+  refuses an earlier one.
+- Write into the pull request which commit the run was for, and its link. Delete the branch when it is over.
+- It does not bring a machine. When GitHub has none, a macOS job ends as cancelled after about half an hour
+  ("not acquired by Runner"). That says nothing about the commit: once the run is over, repeat only those
+  jobs with `gh run rerun <run id> --failed`, as often as it takes.
+- It asks for four more macOS jobs, and GitHub runs at most five at a time. Use it for such a commit alone.
 
 > The cargo-deny gate runs `licenses bans sources`, not the bare `cargo deny check`: advisory
 > (RUSTSEC) gating is deliberately excluded because the crate graph carries pre-existing

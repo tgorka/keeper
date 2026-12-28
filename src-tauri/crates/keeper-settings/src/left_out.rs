@@ -160,6 +160,14 @@ pub fn is_here(replica: &dyn Replica) -> bool {
     granted.is_ok_and(|dirs| !dirs.is_empty())
 }
 
+/// Whether the drive has a document of its own, sent or still waiting: then the
+/// general domain's says nothing of it. One that cannot be told has none.
+#[must_use]
+pub fn has_own(target: &Target<'_>) -> bool {
+    let is_waiting = held(target.waiting, SEARCH_KEY).is_ok_and(|waiting| waiting.is_some());
+    is_waiting || Row::read(target.source, SEARCH_KEY).is_ok_and(|row| row.text.is_some())
+}
+
 impl Held {
     /// What a person sees as the drive's: what waits to be sent, else its row,
     /// else the general domain's.
@@ -478,7 +486,7 @@ fn sentence(why: &NotPublished) -> &'static str {
              that has none of its own."
         }
         NotPublished::DeviceRemoved => {
-            "This device was removed from the server, so nothing can be changed here."
+            "The server does not recognise this device, so nothing can be changed here."
         }
         NotPublished::NamesDrive => {
             "Not saved. The line names a drive, and shared settings may not."

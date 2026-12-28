@@ -1253,17 +1253,120 @@ async fn an_attestation_refused_for_its_sign_in_token_is_tried_again() {
     assert_eq!(hq.status().borrow().phase, HqPhase::Paired);
 }
 
+/// Another server at this address said it of the device while its own still knows it: discovery
+/// is asked at once, and the credential is attested later all the same, or it would lapse.
 #[tokio::test]
-async fn an_attestation_answered_device_unknown_stops() {
+async fn an_attestation_answered_device_unknown_is_made_later() {
     let world = World::new(true);
     world.holds("device-token-a", "ana.1", Some(due()), false);
     lock(&world.state).attest_refusals = vec![refusal(401, "hq.device_unknown")];
     let hq = start_after_discovery(&world).await;
     world.until_asked("/clients/self/attest", 1).await;
     world.until_asked("/databases", 2).await;
-    past_the_retry(&hq).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.asked("/clients/self/attest").len(), 1, "not at once");
+    past_the_retry(&hq).await;
+    world.until_asked("/clients/self/attest", 2).await;
+    assert_eq!(hq.status().borrow().phase, HqPhase::Paired);
+}
+
+/// Waits as long as the growing pauses between two questions take on a busy machine.
+async fn until_true(what: &str, mut ok: impl FnMut() -> bool) {
+    let begun = Instant::now();
+    while !ok() {
+        assert!(begun.elapsed() < Duration::from_secs(60), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The server knew the device neither at its attestation nor at discovery, and would not have it
+/// sign in again. It is asked no attestation meanwhile, and one as soon as it knows the device.
+#[tokio::test]
+async fn a_device_known_again_is_attested_again() {
+    let world = World::new(true);
+    world.holds("device-token-a", "ana.1", Some(due()), false);
+    {
+        let mut server = lock(&world.state);
+        server.attest_refusals = vec![refusal(401, "hq.device_unknown")];
+        server.enroll_refusals = vec![refusal(403, "hq.adopt.other_person"); 9];
+    }
+    let release = world.hold("before", "/clients/self/attest");
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    status_until(&hq, "the start-up discovery applied", |s| {
+        !s.databases.is_empty()
+    })
+    .await;
+    lock(&world.state).devices[0].lapsed = true;
+    drop(release);
+    until_true("stopped", || hq.removed()).await;
+    until_true("not signed in either", || hq.removed_for_good()).await;
     assert_eq!(world.asked("/clients/self/attest").len(), 1);
+
+    lock(&world.state).devices[0].lapsed = false;
+    until_true("known again", || !hq.removed()).await;
+    until_true("attested", || {
+        world.asked("/clients/self/attest").len() == 2
+    })
+    .await;
+    until_true("kept", || {
+        let bound = world.kept().and_then(|kept| kept.bound);
+        bound.is_some_and(|bound| bound.attested_at_ms > due().attested_at_ms)
+    })
+    .await;
+    let status = hq.status().borrow().clone();
+    assert_eq!(status.sign_in.state, HqSignInState::Enrolled, "{status:#?}");
+}
+
+/// The sign-in lapsed while another server stood at the address, which trusts another account.
+/// That is no last word on the device: back at its own server it signs in again by itself.
+#[tokio::test]
+async fn a_lapsed_device_signs_in_again_after_another_server_answered() {
+    let world = World::new(true);
+    world.holds("device-token-a", "ana.1", Some(due()), true);
+    let own = std::mem::replace(
+        &mut lock(&world.state).issuer,
+        "https://id.other.example".to_owned(),
+    );
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    until_true("another server's sign-in is refused", || {
+        hq.status().borrow().sign_in.state == HqSignInState::Refused
+    })
+    .await;
+    assert!(hq.removed() && !hq.removed_for_good());
+    assert!(world.asked("/devices/enroll").is_empty());
+
+    lock(&world.state).issuer = own;
+    until_true("signed in again", || !hq.removed()).await;
+    assert_eq!(world.asked("/devices/enroll").len(), 1);
+    let kept = world.kept().expect("a credential");
+    assert_eq!(kept.client_id, "ana.1", "the same device");
+    assert_ne!(kept.token, "device-token-a");
+}
+
+/// Somebody removed the device on the server. Signed in to the account or not, it does not come
+/// back by itself: the server refuses it once for good, and after that it only asks whether it
+/// is known.
+#[tokio::test]
+async fn a_device_the_server_removed_does_not_sign_itself_back_in() {
+    let world = World::new(true);
+    world.holds("device-token-a", "ana.1", Some(due()), false);
+    lock(&world.state).devices.clear();
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    until_true("refused for good", || hq.removed_for_good()).await;
+    let asked = world.asked("/databases").len();
+    until_true("it goes on asking", || {
+        world.asked("/databases").len() >= asked + 2
+    })
+    .await;
+    assert!(hq.removed() && hq.removed_for_good());
+    assert_eq!(world.asked("/devices/enroll").len(), 1);
+    // One may have left with the first question, before its answer.
+    assert!(world.asked("/clients/self/attest").len() <= 1);
+    let kept = world.kept().expect("its old credential");
+    assert_eq!(kept.token, "device-token-a", "no new one");
 }
 
 // ---- R1096-05: an account state that keeps moving is no hot loop ----------
@@ -3698,6 +3801,7 @@ async fn round15_starvation_forget_race_settle_cancel_admission_and_actor_rollba
             unsent: 0,
             graph_intents: 0,
             kept: true,
+            unopened: false,
             left_at_ms: 1,
         });
         databases::save_kept_domains(&data_dir, &server, &ana_domains).expect("save ana domains");

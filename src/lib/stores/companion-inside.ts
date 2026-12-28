@@ -16,7 +16,7 @@ import { useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { readCookies } from "@/components/ui/cookie-writer";
-import { linuxChords } from "@/lib/chord";
+import { linuxChords, underDialog } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import { type CapabilitiesVm, companionOpen } from "@/lib/ipc/client";
 import {
@@ -24,6 +24,7 @@ import {
   type CompanionInsideVm,
   type CompanionTarget,
   companionInsideDetach,
+  companionInsideFocus,
   companionInsideOpen,
   companionInsidePlace,
   companionInsideState,
@@ -38,6 +39,7 @@ import {
   withPlaceViewAction,
 } from "@/lib/places/requested-place";
 import { stoneRoom } from "@/lib/places/stone-room";
+import { currentRiverState, riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { companionStore } from "@/lib/stores/companion";
 import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-cookie";
@@ -308,6 +310,8 @@ type SayPlace = (place: CompanionInsideRect) => Promise<void>;
 
 export interface TurnQueue {
   (place: CompanionInsideRect): void;
+  /** Do `run` once every place is said, now if none is on its way; what waited before it is dropped. */
+  after(run: () => void): void;
   /** Drop any pending item and detach in-flight continuation (test cleanup). */
   reset(): void;
 }
@@ -315,6 +319,7 @@ export interface TurnQueue {
 /** One answer at a time and the newest place last: a late "shown" would leave the view over the map. */
 export function inTurn(say: SayPlace): TurnQueue {
   let next: CompanionInsideRect | null = null;
+  let waits: (() => void) | null = null;
   let saying = false;
   let generation = 0;
   const run = async (mine: number) => {
@@ -328,15 +333,25 @@ export function inTurn(say: SayPlace): TurnQueue {
         if (mine === generation) logFailure("companion.inside.place")(raw);
       }
     }
-    if (mine === generation) saying = false;
+    if (mine !== generation) return;
+    saying = false;
+    const due = waits;
+    waits = null;
+    due?.();
   };
   const enqueue = ((place: CompanionInsideRect) => {
     next = place;
     if (!saying) void run(generation);
   }) as TurnQueue;
+  enqueue.after = (run) => {
+    waits = null;
+    if (saying) waits = run;
+    else run();
+  };
   enqueue.reset = () => {
     generation += 1;
     next = null;
+    waits = null;
     saying = false;
   };
   return enqueue;
@@ -344,8 +359,74 @@ export function inTurn(say: SayPlace): TurnQueue {
 
 const ZERO_PLACE: CompanionInsideRect = { x: 0, y: 0, width: 0, height: 0, shown: false };
 
-/** The one serialized line to the shell, whichever slot or view switch speaks. */
-export const placeInside = inTurn(companionInsidePlace);
+const places = inTurn(companionInsidePlace);
+/** Whether the client is to be seen by the newest place there is, said or on its way. */
+let toBeSeen = false;
+/** The keyboard was asked for in the client: what had it in keeper's page then, and whether a question stood there. */
+interface Asked {
+  from: Element | null;
+  question: boolean;
+}
+let wantsIn: Asked | null = null;
+
+/**
+ * The one serialized line to the shell, whichever slot or view switch speaks. Marked pure, and `places` read only when it is asked:
+ * the browser extension's page reaches this module through the map, uses none of it, and may not carry the shell's command path.
+ */
+export const placeInside: TurnQueue = /* @__PURE__ */ Object.assign(
+  (place: CompanionInsideRect) => {
+    // It goes away again before the keyboard was there, and nobody waits for it any more.
+    if (toBeSeen && !place.shown) wantsIn = null;
+    toBeSeen = place.shown;
+    places(place);
+    enterOnceSeen();
+  },
+  {
+    after: (run: () => void) => places.after(run),
+    reset: () => {
+      toBeSeen = false;
+      wantsIn = null;
+      places.reset();
+    },
+  },
+);
+
+/** What keeper itself gives the focus to as the client comes: its bar in the whole window, its name on the stone. */
+const BESIDE_IT = '[data-whole], [data-place-stone="conversation"]';
+const WRITTEN_IN = "input, textarea, select, [contenteditable]:not([contenteditable='false'])";
+
+/** Whether the person is somewhere else by now: at a key, before a question, or at something the client has nothing to do with. */
+const wentOn = ({ from, question }: Asked): boolean => {
+  // No key was down when this got its turn: one that is was pressed since.
+  if (held.size > 0 || (!question && underDialog())) return true;
+  const { activeElement: now, body } = document;
+  if (now === null || now === body || now === from) return false;
+  return now.matches(WRITTEN_IN) || now.closest(BESIDE_IT) === null;
+};
+
+function enterOnceSeen(): void {
+  if (wantsIn === null || !toBeSeen) return;
+  onceReleased(() =>
+    places.after(() => {
+      const asked = wantsIn;
+      // Asked for since the client went away again, it has its turn once that is back.
+      if (asked === null || !toBeSeen) return;
+      wantsIn = null;
+      if (wentOn(asked)) return;
+      void companionInsideFocus().catch(logFailure("companion.inside.focus"));
+    }),
+  );
+}
+
+/**
+ * The keyboard goes into the client; no other way leads there. The shell forgets this while it has the client hidden, so it is asked for
+ * in the line its places are said in, once the last of them shows it and no key is down. Until then it is kept, the newest alone, and
+ * given up where the person went on in keeper or the client went away again.
+ */
+export function enterInside(): void {
+  wantsIn = { from: document.activeElement, question: underDialog() };
+  enterOnceSeen();
+}
 
 const hiddenListeners = new Set<() => void>();
 
@@ -666,12 +747,36 @@ export async function detachCompanion(): Promise<boolean> {
   );
 }
 
-const goBackTo = (view: PrimaryView | null): void => {
+/** The River has left the registry, or this device's home hides it. One that failed says so in its own place, and what leads on. */
+const riverGone = (): boolean =>
+  currentRiverState() === "not-here" && !riverFailureStore.getState().failed;
+
+const wayBackTo = (view: PrimaryView | null): PrimaryView => {
   const hidden = hiddenViews();
   const ways: (PrimaryView | null)[] = [view, RIVER_VIEW, "inbox"];
-  const back = ways.find((one) => one !== null && !hidden.includes(one)) ?? "home";
-  primaryViewStore.getState().setView(back);
+  const leads = (one: PrimaryView | null): one is PrimaryView =>
+    one !== null && !hidden.includes(one) && !(one === RIVER_VIEW && riverGone());
+  return ways.find(leads) ?? "home";
 };
+
+const goBackTo = (view: PrimaryView | null): void =>
+  primaryViewStore.getState().setView(wayBackTo(view));
+
+/** Where `Shrink` leads out of the whole window. */
+export const shrinksTo = ({
+  cameFrom,
+  fromStone,
+}: Pick<CompanionInsideStore, "cameFrom" | "fromStone">): PrimaryView | "stone" =>
+  fromStone && !riverGone() ? "stone" : wayBackTo(cameFrom);
+
+/**
+ * The person went to the map and to nothing on it (`ground.tsx`): where the conversation's stone lies there, that is where it stands
+ * now, and its flag brings it back there. The stone is mounted under every view, so it does not come to stand anew; and whoever goes on
+ * to a flag or a node passes the map too, with that stone still on it.
+ */
+export function stoneInSightAgain(): void {
+  if (getState().onStone) setState({ stood: "stone" });
+}
 
 /** To the map, which stands where it was left; the view is hidden and keeps its page. */
 export const leaveToAtlas = (): void => goBackTo(RIVER_VIEW);
@@ -681,14 +786,15 @@ export const leaveToAtlas = (): void => goBackTo(RIVER_VIEW);
  * `inside`: the keyboard is in the client, and stays there where the client does.
  */
 export function shrinkCompanion(inside = false): void {
-  const { cameFrom, fromStone } = getState();
-  if (!fromStone) {
-    goBackTo(cameFrom);
+  const state = getState();
+  if (shrinksTo(state) !== "stone") {
+    goBackTo(state.cameFrom);
     return;
   }
   keep({ full: false });
   setState({ enters: inside });
   toStone();
+  stoneInSightAgain();
 }
 
 /** The companion in the whole window as it was, wherever its conversations open: the view says where that is. */
@@ -859,8 +965,9 @@ export const donePicking = (): void => setState({ peek: false });
 export const askForNeeds = (): void =>
   setState(({ needsAsked }) => ({ needsAsked: needsAsked + 1 }));
 
-/** The keyboard is meant for keeper after all, or it went in. */
+/** The keyboard is meant for keeper after all, or it is on its way in. */
 export const entered = (): void => {
+  wantsIn = null;
   if (getState().enters) setState({ enters: false });
 };
 
@@ -886,8 +993,10 @@ export function followCompanionInside(): () => void {
   const follow = async () => {
     const unlisten = await listenCompanionInside(hear, ({ back, shrink }) => {
       if (!live) return;
-      if (!shrink) setState({ left: { back }, enters: false });
-      else if (standsVisible()) {
+      if (!shrink) {
+        entered();
+        setState({ left: { back } });
+      } else if (standsVisible()) {
         toggleCompanion(true);
       }
     });
