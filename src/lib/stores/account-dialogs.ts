@@ -32,11 +32,20 @@ const isHere = (question: AccountQuestion): boolean =>
   question.what === "share" ||
   accountsStore.getState().accounts.some(({ accountId }) => accountId === question.accountId);
 
-// Also while no shell is there to draw it: an account that comes back later finds no question about it.
-accountsStore.subscribe(() => {
-  const { standing, close } = accountDialogsStore.getState();
-  if (standing !== null && !isHere(standing)) close();
-});
+/**
+ * For as long as the dialogs stand: a question goes with its account, so one that comes back later finds none about it, and all go
+ * with the dialogs. Nothing follows the accounts by being loaded: a node's window and a phone load the acts too.
+ */
+export function followAccounts(): () => void {
+  const stop = accountsStore.subscribe(() => {
+    const { standing, close } = accountDialogsStore.getState();
+    if (standing !== null && !isHere(standing)) close();
+  });
+  return () => {
+    stop();
+    accountDialogsStore.getState().close();
+  };
+}
 
 export function useAccountQuestion(): AccountQuestion | null {
   return useStore(accountDialogsStore, (s) => s.standing);

@@ -37,6 +37,7 @@ import type { AccountVm } from "@/lib/ipc/client";
 import {
   type AccountQuestion,
   accountDialogsStore,
+  followAccounts,
   useAccountQuestion,
 } from "@/lib/stores/account-dialogs";
 import { useAccountsStore } from "@/lib/stores/accounts";
@@ -280,8 +281,7 @@ export function AccountDialogs() {
   const accounts = useAccountsStore((s) => s.accounts);
   const question = useAccountQuestion();
   const settingsOpen = useSettingsOpen();
-  // Without the shell nobody is asked, and nothing waits for its return.
-  useEffect(() => () => accountDialogsStore.getState().close(), []);
+  useEffect(followAccounts, []);
   return (
     <>
       <SettingsDialog
