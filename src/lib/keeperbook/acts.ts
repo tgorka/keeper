@@ -503,6 +503,20 @@ export function withoutErased(act: PageAct, erased: Erased): PageAct {
     : act;
 }
 
+/** Whether all acts on an element are known to be one writer's: then each of them knew of those before it. */
+function ofOneWriter(acts: readonly PageAct[], how: Replay): (id: string) => boolean {
+  const writers = new Map<string, Set<string>>();
+  acts.forEach(({ elements }, index) => {
+    for (const { id } of elements) {
+      writers.set(id, (writers.get(id) ?? new Set()).add(how.writer?.(index) ?? ""));
+    }
+  });
+  return (id) => {
+    const by = writers.get(id);
+    return by?.size === 1 && !by.has("");
+  };
+}
+
 /** Does `acts` again on the page `text`, one after another. */
 export function replay(text: string, acts: readonly PageAct[], how: Replay = {}): string {
   if (acts.length === 0) return text;
@@ -517,6 +531,7 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
   let order: readonly string[] = [];
   let meta = start.doc.meta;
   const words = wordsThere(start, acts, how);
+  const isOfOne = ofOneWriter(acts, how);
   acts.forEach((act, index) => {
     const there = how.isThere?.(index) === true;
     for (const { id, before, after } of act.elements) {
@@ -525,6 +540,11 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
       const known = now.get(id);
       const present = known === undefined ? (start.doc.elements.get(id) ?? null) : known;
       if (there && present === null && how.isErased?.(index, id) === true) continue;
+      if (!start.doc.elements.has(id) && isOfOne(id)) {
+        // A merge tore it. The act shows it whole as its writer had it, with all that others had done to it by then.
+        now.set(id, read(after));
+        continue;
+      }
       now.set(id, again(read(before), read(after), present, words.has(`${index} ${id}`)));
     }
     if (act.rows !== undefined) {
