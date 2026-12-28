@@ -27,6 +27,7 @@ import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { roomsAt } from "@/lib/ipc/messenger/addresses";
 import { nextDrafts, settleDraft, waitingDrafts } from "@/lib/ipc/messenger/drafts";
+import { HeldWords, keptTextsStore, letGo } from "@/lib/kept-texts";
 import { accountsStore } from "@/lib/stores/accounts";
 import { roomsStore } from "@/lib/stores/rooms";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -61,7 +62,7 @@ export interface ProposedDraftsState {
   failed: string | null;
   /** The person's accounts in the room of an address, by the address; none until it was looked up. */
   rooms: Readonly<Record<string, readonly AddressedRoomVm[]>>;
-  /** What the person changed a draft's text to, by its id: kept while this window is open. */
+  /** What the person changed a draft's text to, by its id; Rust keeps it too ({@link editDrafted}). */
   edits: Readonly<Record<string, string>>;
   /** The drafts this window is sending now. */
   sending: readonly string[];
@@ -105,6 +106,13 @@ function show(drafts: readonly MessagesDraftVm[]): void {
     list.map(({ id, state }) => `${id} ${state}`).join(" ");
   if (rows(before ?? []) !== rows(drafts)) movedAtMs = Date.now();
   const stands = new Set(drafts.map(({ id }) => id));
+  // It went by itself, and what the person had begun to make of it is still theirs: it waits with their
+  // other unsaved texts.
+  for (const [id, { words }] of heldEdits) {
+    if (stands.has(id)) continue;
+    heldEdits.delete(id);
+    words.loosen();
+  }
   proposedDraftsStore.setState({
     drafts,
     edits: Object.fromEntries(Object.entries(edits).filter(([id]) => stands.has(id))),
@@ -219,28 +227,37 @@ function follow(): () => void {
   const leaveAccounts = accountsStore.subscribe((now, before) => {
     if (now.accounts !== before.accounts) lookAgain();
   });
-  // A room that was renamed, joined or left shows in the inbox first. How many are in it does not:
-  // that is looked at every time the list is, and at the press of Send.
-  let known = inboxFacts();
-  let looking: ReturnType<typeof setTimeout> | undefined;
-  const leaveRooms = roomsStore.subscribe((now, before) => {
-    if (now.rooms === before.rooms || looking !== undefined) return;
-    looking = setTimeout(() => {
-      looking = undefined;
-      const facts = inboxFacts();
-      if (facts === known) return;
-      known = facts;
-      lookAgain();
-    }, LOOK_MS);
-  });
+  const leaveRooms = followRooms(lookAgain);
   const leavePresses = followPresses();
   return () => {
     on = false;
     leaveAccounts();
     leaveRooms();
     leavePresses();
-    clearTimeout(looking);
     wake();
+  };
+}
+
+/**
+ * `changed` hears when a room was renamed, joined or left: that shows in the inbox first. How many are
+ * in it does not: that is looked at every time the list is, and at the press of Send.
+ */
+export function followRooms(changed: () => void): () => void {
+  let known = inboxFacts();
+  let looking: ReturnType<typeof setTimeout> | undefined;
+  const leave = roomsStore.subscribe((now, before) => {
+    if (now.rooms === before.rooms || looking !== undefined) return;
+    looking = setTimeout(() => {
+      looking = undefined;
+      const facts = inboxFacts();
+      if (facts === known) return;
+      known = facts;
+      changed();
+    }, LOOK_MS);
+  });
+  return () => {
+    leave();
+    clearTimeout(looking);
   };
 }
 
@@ -372,15 +389,67 @@ export const standingOf = (
   sending: readonly string[],
 ): MessagesDraftState => (sending.includes(draft.id) ? "sending" : draft.state);
 
+/** What the edits are kept as, among the texts nobody saved. */
+const EDITS = "drafted";
+/** The words of each edit as Rust keeps them: they outlive a quit, a lock and a stop of keeper. */
+const heldEdits = new Map<string, { words: HeldWords; version: number }>();
+
+/** The words of the edit of draft `id` went with it, or are not wanted. */
+function settleEdit(id: string): void {
+  const edit = heldEdits.get(id);
+  if (edit === undefined) return;
+  heldEdits.delete(id);
+  edit.words.saved(edit.version);
+}
+
 /** Change the text of a draft, here alone; `null` takes the program's back. */
 export function editDrafted(id: string, text: string | null): void {
-  const { [id]: _, ...others } = proposedDraftsStore.getState().edits;
+  const { edits, drafts, rooms } = proposedDraftsStore.getState();
+  const { [id]: _, ...others } = edits;
   proposedDraftsStore.setState({ edits: text === null ? others : { ...others, [id]: text } });
+  const draft = drafts?.find((one) => one.id === id);
+  if (draft === undefined || text === null || text.trim() === "" || text === draft.text) {
+    settleEdit(id);
+    return;
+  }
+  const name = rooms[draft.room]?.[0]?.name;
+  const edit = heldEdits.get(id) ?? {
+    words: new HeldWords(EDITS, id, () => `Message for ${name ?? "a room"}, from a program`),
+    version: 0,
+  };
+  edit.version += 1;
+  heldEdits.set(id, edit);
+  edit.words.rescue(text, edit.version, true, draft.text);
 }
+
+/**
+ * What the person had made of `draft` when keeper was closed: it stands in the draft again, as they
+ * changed it. No other window has a card of a draft, so nobody is asked whose the text is now.
+ */
+export function useKeptEdit(draft: MessagesDraftVm): void {
+  const kept = useStore(keptTextsStore, ({ offers, ofNobody }) =>
+    ofNobody ? undefined : offers.find((one) => one.domain === EDITS && one.entryId === draft.id),
+  );
+  const { id, text } = draft;
+  useEffect(() => {
+    if (kept === undefined || kept.baseText !== text) return;
+    if (proposedDraftsStore.getState().edits[id] !== undefined) return;
+    editDrafted(id, kept.text);
+    letGo(kept);
+  }, [kept, id, text]);
+}
+
+// Somebody else may be here from now on. Rust has the words of the edits, as those of whoever typed them.
+keptTextsStore.subscribe((now, before) => {
+  if (now.editors === before.editors) return;
+  heldEdits.clear();
+  proposedDraftsStore.setState({ edits: {} });
+});
 
 /** `id` left the list, by the answer whose list is `revision`. */
 function gone(id: string, revision: number): void {
   newest = Math.max(newest, revision);
+  settleEdit(id);
   show((proposedDraftsStore.getState().drafts ?? []).filter((draft) => draft.id !== id));
 }
 
@@ -525,6 +594,7 @@ export function resetDraftedForTest(
   [shown, newest, movedAtMs, looks] = [0, 0, moved, 0];
   acting.clear();
   answered.clear();
+  heldEdits.clear();
   proposedDraftsStore.setState({ ...NOTHING, ...held });
 }
 

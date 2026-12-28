@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { DraftedBy, LeadsAndCalls, readersOf, Theirs } from "@/lib/drafted-facts";
 import { isACommand } from "@/lib/drafted-text";
 import { formatDraftAge } from "@/lib/format-time";
@@ -31,6 +32,7 @@ import {
   standingOf,
   textOf,
   useDrafted,
+  useKeptEdit,
 } from "@/lib/stores/proposed-drafts";
 import { cn } from "@/lib/utils";
 
@@ -144,6 +146,9 @@ export function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
   const standing = standingOf(draft, sending);
   const text = textOf(draft, edits);
   const changed = text !== draft.text;
+  // A quit is asked about like that of any unsent text, and what an earlier run kept is there again.
+  useUnkeptFile(changed, `drafted ${draft.id}`, "message");
+  useKeptEdit(draft);
   const here = now ?? rooms?.[0];
   const looksAgain = read !== null && now !== undefined && !sameRoom(read, now);
   const busy = standing === "sending";
