@@ -155,8 +155,8 @@ export interface RecordingSummaryCardProps {
   /** The manifest-authoritative total on-disk bytes across all tracks, or `null`
    * when the summary is unavailable (see `screenSegmentCount`). */
   totalBytes: number | null;
-  /** For how many seconds the microphone was silent, where it was: the person's voice is
-   * missing from them, and nothing else of a finished recording would say so. */
+  /** For how many seconds the microphone sent no sound, where it did: nothing else of a
+   * finished recording would say so. */
   microphoneSilentSeconds?: number | null;
   /** The recovery card's Dismiss handler — latches the one-time notice. Called
    * with the folder the session is at NOW: a rename moves it, and only the

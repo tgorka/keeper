@@ -171,6 +171,8 @@ pub struct SilenceAlarm {
     microphone: String,
     learned: Duration,
     has_ended: bool,
+    /// When the present run was looked at first.
+    run_from: Option<Duration>,
     /// The zeros that are over and counted, and until when they were.
     lost: Duration,
     counted: Duration,
@@ -235,9 +237,9 @@ impl SilenceAlarm {
         let began = voice.zeros_since?;
         // A click begins the wait anew, because a quiet room through a poor microphone looks
         // the same. But not for ever: what was learned is for one that is heard.
-        let is_unheard = voice
-            .heard
-            .is_some_and(|(_, last)| now.saturating_sub(last) >= LONGEST);
+        let run_from = *self.run_from.get_or_insert(now);
+        let last_heard = voice.heard.map_or(run_from, |(_, last)| last);
+        let is_unheard = now.saturating_sub(last_heard) >= LONGEST;
         let learned = if is_unheard {
             Duration::ZERO
         } else {
@@ -277,6 +279,7 @@ impl SilenceAlarm {
         self.counted = now;
         self.standing = None;
         self.unsaid = None;
+        self.run_from = None;
     }
 
     /// For how long of the session so far the microphone sent nothing.
@@ -578,6 +581,32 @@ mod tests {
         assert_eq!(bench.silent(101..200), [] as [u64; 0]);
         bench.voice.hear(true, at(200), CLICK);
         assert_eq!(bench.silent(201..300)[0], 221);
+
+        // Nor after a pause, in which a new run begins that has not heard anything.
+        bench.alarm.quiet();
+        bench.alarm.pause(at(300));
+        bench.voice = Hearing::default();
+        bench.send(true, 300..301);
+        bench.alarm.pause(at(301));
+        bench.voice = Hearing::default();
+        let mut called = Vec::new();
+        for minute in 0..5 {
+            let from = 400 + 60 * minute;
+            called.extend(bench.silent(from..from + 60));
+            bench.voice.hear(true, at(from + 60), CLICK);
+        }
+        assert_eq!(called.first(), Some(&523));
+    }
+
+    #[test]
+    fn half_a_second_of_sound_is_enough() {
+        let mut hearing = Hearing::default();
+        for tenth in 0..5 {
+            assert!(!hearing.was_heard());
+            let length = Duration::from_millis(100);
+            hearing.hear(true, tenth * length, length);
+        }
+        assert!(hearing.was_heard());
     }
 
     #[test]
