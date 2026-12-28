@@ -20,7 +20,7 @@ import { reportFrontendError } from "@/lib/crash-report";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
-import { createTypedText, isLocked, isNoSurface, isTurnOver } from "@/lib/stores/a2ui/typed";
+import { createTypedText, isLocked, isTurnOver } from "@/lib/stores/a2ui/typed";
 import {
   formatPointer,
   getAt,
@@ -1123,12 +1123,13 @@ export function createA2uiMirror(
         },
         drop(error) {
           release();
-          if (error !== undefined && !isLocked(error) && !isNoSurface(error)) {
-            recordError(
-              surfaceId,
-              "ACTION_FAILED",
-              "a2ui.action_emit was not sent: the typed text was not read or saved in time",
-            );
+          if (
+            !disposed &&
+            error !== undefined &&
+            !isLocked(error) &&
+            store.getState().surfaces[surfaceId] !== undefined
+          ) {
+            recordError(surfaceId, "ACTION_FAILED", "a2ui.action_emit was not sent");
           }
         },
       });

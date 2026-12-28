@@ -956,6 +956,36 @@ describe("a press that was not sent", () => {
     expect(store.actions).toEqual([]);
     vi.mocked(console.error).mockRestore();
   });
+
+  it("is said when the agent redraws the panel with other components while the press waits", async () => {
+    startA2uiSurfaces();
+    let release!: () => void;
+    const held = new Promise<void>((go) => {
+      release = go;
+    });
+    const { call } = store.transport;
+    let hold = false;
+    vi.spyOn(store.transport, "call").mockImplementation(((operation: never, input: never) => {
+      if (operation === "a2ui.typed_get" && hold) {
+        hold = false;
+        return held.then(() => call(operation, input));
+      }
+      return call(operation, input);
+    }) as never);
+    await draws("birds");
+    const map = onTheMap();
+    await map.stand();
+    fireEvent.change(await noteField(), { target: { value: "a private word" } });
+    hold = true;
+    await act(async () => fireEvent.click(row(/^Send it/)));
+    await act(async () => store.agent.upsert("birds", { components: drawing("Other label") }));
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(UNSENT_SENTENCE);
+    expect(store.actions).toEqual([]);
+  });
 });
 
 describe("Ask about this…", () => {
