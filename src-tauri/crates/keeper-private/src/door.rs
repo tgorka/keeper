@@ -91,7 +91,32 @@ const FETCH_LOOKS: Duration = Duration::from_secs(2);
 /// How long the earlier texts of a file are read for one preview, where the caller set no end.
 const HISTORY_LOOKS: Duration = Duration::from_secs(20);
 /// What the server answers of files one by one, so that one that is left out for being unread is missed.
-const NAME_FILES: [&str; 3] = ["files.history", "files.unreviewed", "files.releases"];
+const NAME_FILES: [&str; 4] = [
+    "files.history",
+    "files.unreviewed",
+    "files.proposals",
+    "files.proposal",
+];
+/// How long texts are read for one such answer: well within what a caller on the socket waits.
+const PAGE_LOOKS: Duration = Duration::from_secs(10);
+/// How long no answer waits for texts again after one lost [`FETCH_LOOKS`] on such as did not come.
+const LOST_RESTS: Duration = Duration::from_secs(10);
+
+/// What the texts of one answer may still cost.
+struct Budget {
+    until: Instant,
+    /// How long was waited for texts that did not come.
+    lost: Duration,
+}
+
+impl Budget {
+    fn begin() -> Self {
+        Self {
+            until: Instant::now() + PAGE_LOOKS,
+            lost: Duration::ZERO,
+        }
+    }
+}
 /// How long a preview waits for the rows here to come as far as the server's.
 const CATCH_UP: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 /// The rows a preview is judged by: which files there are and where they lie, the marks the graph
@@ -242,6 +267,8 @@ struct Inner {
     history_roles: Mutex<HashMap<HistoryCacheKey, CachedHistory>>,
     away: Mutex<HashMap<String, Instant>>,
     rests: Mutex<Option<Instant>>,
+    /// When an answer's texts were given up, for too long was waited for some that did not come.
+    lost: Mutex<Option<Instant>>,
     /// When whoever opened this door stops waiting ([`Door::ends_at`]).
     ends: OnceLock<Instant>,
     /// Notes a person let into one conversation. Nothing fills it
@@ -277,6 +304,7 @@ impl Door {
                 history_roles: Mutex::default(),
                 away: Mutex::default(),
                 rests: Mutex::default(),
+                lost: Mutex::default(),
                 ends: OnceLock::new(),
                 agreed: Vec::new(),
             }),
@@ -1274,6 +1302,57 @@ impl Inner {
         texts.iter().all(|unread| self.judged.has(&unread.content))
     }
 
+    /// Judge those of `texts` nobody has judged, each brought from the server where it is not here, as
+    /// long as `budget` lasts. One that does not come keeps no other back; only the time that is lost on
+    /// such does, for then the server is away. Whether any was waited for.
+    fn bring_page(
+        &self,
+        server: &str,
+        domain: &str,
+        texts: &[Unread],
+        budget: &mut Budget,
+    ) -> bool {
+        let mut is_late = false;
+        for unread in texts {
+            let bound = MOST.min(unread.max_bytes);
+            // One that is too long, or nobody knows how long, is not read.
+            let Some(size) = unread.size.filter(|size| *size <= bound) else {
+                continue;
+            };
+            if self.judged.has(&unread.content) {
+                continue;
+            }
+            if self.is_over() || Instant::now() >= budget.until {
+                break;
+            }
+            is_late = true;
+            let at = At {
+                server,
+                domain,
+                entry: &unread.entry,
+            };
+            let mut bytes = self
+                .texts
+                .here(at, &unread.content, bound)
+                .filter(|bytes| crate::judged::content_id(bytes) == unread.content);
+            let is_away = lock(&self.lost).is_some_and(|at| at.elapsed() < LOST_RESTS);
+            if bytes.is_none() && !is_away {
+                let asked = Instant::now();
+                bytes = self.texts.fetch(at, &unread.content, size, bound);
+                if bytes.is_none() {
+                    budget.lost += asked.elapsed();
+                    if budget.lost > FETCH_LOOKS {
+                        *lock(&self.lost) = Some(Instant::now());
+                    }
+                }
+            }
+            if let Some(bytes) = bytes {
+                self.judged.judge(&unread.content, &bytes);
+            }
+        }
+        is_late
+    }
+
     /// Like [`Inner::bring`], bounding fetch starts to `budget.min(FETCH_LOOKS)`.
     fn bring_for(
         &self,
@@ -1549,6 +1628,44 @@ fn paths(input: &Value, found: &mut impl FnMut(Option<&str>, &str)) {
                 found(Some(drive), "");
             }
             fields.values().for_each(|value| paths(value, found));
+        }
+        _ => {}
+    }
+}
+
+/// Every text an answer names of a file that is known here and can hold a tag: the one it has by an
+/// operation, and the one it had before.
+fn texts_in(value: &Value, hidden: &Hidden, found: &mut Vec<Unread>) {
+    match value {
+        Value::Array(all) => all.iter().for_each(|value| texts_in(value, hidden, found)),
+        Value::Object(fields) => {
+            let of = |key: &str| fields.get(key).and_then(Value::as_str);
+            let entry = of("entity_id").filter(|_| of("entity_type") != Some("review"));
+            let meta = entry.and_then(|entry| Some((entry, hidden.meta.entry_meta.get(entry)?)));
+            for (key, side) in [
+                ("after_content_id", "after_value"),
+                ("before_content_id", "before_value"),
+            ] {
+                let (Some((entry, meta)), Some(content)) = (meta, of(key)) else {
+                    continue;
+                };
+                let side = fields.get(side);
+                let name = side.and_then(|side| side.get("name")?.as_str());
+                let name = name.unwrap_or(&meta.name);
+                if meta.file && crate::hidden::can_hold_a_tag(name) {
+                    found.push(Unread {
+                        entry: entry.to_owned(),
+                        drive: None,
+                        parent: None,
+                        content: content.to_owned(),
+                        size: side.and_then(|side| side.get("size")?.as_u64()),
+                        max_bytes: crate::hidden::max_bytes_for(name),
+                    });
+                }
+            }
+            fields
+                .values()
+                .for_each(|value| texts_in(value, hidden, found));
         }
         _ => {}
     }
@@ -1923,8 +2040,9 @@ impl Lesser {
         rows: Vec<Map<String, Value>>,
         params: &Value,
         mut hidden: Arc<Hidden>,
-        also: &HashSet<String>,
+        mut also: HashSet<String>,
         named: &HashSet<String>,
+        budget: &mut Budget,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         // A valid `files.history` response carries exactly one `HistoryPage`
         // row (`keeper-files/src/command.rs:151`); reject empty or multi-row
@@ -2164,6 +2282,8 @@ impl Lesser {
         }
         if !to_warm.is_empty() {
             cancel::check()?;
+            let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
+            to_warm.retain(|(unread, _)| !labelled.contains(&unread.entry));
             let local_batch: Vec<Unread> = to_warm.iter().map(|(u, _)| u.clone()).collect();
             let looked = self
                 .door
@@ -2171,7 +2291,6 @@ impl Lesser {
             if looked.cancelled {
                 return Err(cancel::too_long());
             }
-            let mut warmed = looked.judged;
             // First every text the page itself names, for its event is left out without it.
             let (asked, still_unread): (Vec<Unread>, Vec<Unread>) = to_warm
                 .into_iter()
@@ -2183,29 +2302,30 @@ impl Lesser {
                 })
                 .map(|(u, _)| u)
                 .partition(|u| named.contains(&u.content));
-            warmed |= self.read_texts(&asked)?;
+            self.door
+                .bring_page(&self.server, &self.domain, &asked, budget);
             if !still_unread.is_empty() {
                 cancel::check()?;
-                warmed |= self.door.bring(
+                self.door.bring(
                     &self.server,
                     &self.domain,
                     &still_unread,
                     FETCH_MOST,
                     FETCHES,
                 );
-                cancel::check()?;
             }
-            if warmed {
-                hidden = self
-                    .door
-                    .current(&self.server, &self.domain, self.inner.as_ref())?;
-            }
+            cancel::check()?;
+            // The rows may have moved in that time, whether a text came or not.
+            hidden = self
+                .door
+                .current(&self.server, &self.domain, self.inner.as_ref())?;
+            also = hidden_among(self.inner.as_ref(), &hidden, named)?;
         }
 
         Ok(rows
             .into_iter()
             .filter_map(|row| {
-                filter_files_history(row, params, &hidden, &self.door.judged, also, &histories)
+                filter_files_history(row, params, &hidden, &self.door.judged, &also, &histories)
             })
             .collect())
     }
@@ -2216,41 +2336,40 @@ impl Lesser {
         &self,
         hidden: Arc<Hidden>,
         ids: &HashSet<String>,
+        budget: &mut Budget,
     ) -> Result<Arc<Hidden>, ReplicaError> {
         let unread = hidden.unread.iter();
-        let mut named: Vec<Unread> = unread
+        let named: Vec<Unread> = unread
             .filter(|unread| ids.contains(&unread.entry))
             .cloned()
             .collect();
-        if named.is_empty() {
+        self.read_texts(hidden, named, budget)
+    }
+
+    /// `hidden` once `texts` are read, for as long as `budget` and the caller allow. The rows may have
+    /// moved while that was waited for, so whoever waited looks at them again, also where nothing came.
+    fn read_texts(
+        &self,
+        hidden: Arc<Hidden>,
+        mut texts: Vec<Unread>,
+        budget: &mut Budget,
+    ) -> Result<Arc<Hidden>, ReplicaError> {
+        texts.retain(|unread| !self.door.judged.has(&unread.content));
+        if texts.is_empty() {
             return Ok(hidden);
         }
         // One of another domain's label is not brought here at all.
         let labelled = labelled_entries(self.inner.as_ref(), &hidden)?;
-        named.retain(|unread| !labelled.contains(&unread.entry));
-        if !self.read_texts(&named)? {
+        texts.retain(|unread| !labelled.contains(&unread.entry));
+        if !self
+            .door
+            .bring_page(&self.server, &self.domain, &texts, budget)
+        {
             return Ok(hidden);
         }
+        cancel::check()?;
         self.door
             .current(&self.server, &self.domain, self.inner.as_ref())
-    }
-
-    /// Read those of `texts` that are not too long to be judged, for as long as the caller waits.
-    /// Whether any was read.
-    fn read_texts(&self, texts: &[Unread]) -> Result<bool, ReplicaError> {
-        let fits = |unread: &&Unread| {
-            let size = unread.size.unwrap_or(0);
-            size <= MOST.min(unread.max_bytes) && !self.door.judged.has(&unread.content)
-        };
-        let texts: Vec<Unread> = texts.iter().filter(fits).cloned().collect();
-        if texts.is_empty() {
-            return Ok(false);
-        }
-        self.door.bring_all(&self.server, &self.domain, &texts);
-        cancel::check()?;
-        Ok(texts
-            .iter()
-            .any(|unread| self.door.judged.has(&unread.content)))
     }
 
     /// Warm `unread` batches locally first (`read_here`) and then via bounded
@@ -2698,10 +2817,18 @@ impl Replica for Lesser {
         for value in rows.iter().flat_map(Map::values) {
             all_ids(value, &mut ids);
         }
-        let hidden = match NAME_FILES.contains(&operation_id) {
-            true => self.read_named(hidden, &ids)?,
-            false => hidden,
-        };
+        let mut budget = Budget::begin();
+        let mut hidden = hidden;
+        if NAME_FILES.contains(&operation_id) {
+            hidden = self.read_named(hidden, &ids, &mut budget)?;
+        }
+        if operation_id == "files.unreviewed" {
+            let mut older = Vec::new();
+            for value in rows.iter().flat_map(Map::values) {
+                texts_in(value, &hidden, &mut older);
+            }
+            hidden = self.read_texts(hidden, older, &mut budget)?;
+        }
         let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
         cancel::check()?;
         if operation_id == "context.evidence_snapshot" {
@@ -2711,7 +2838,7 @@ impl Replica for Lesser {
                 .collect());
         }
         if operation_id == "files.history" {
-            return self.filter_history_rows(rows, &params, hidden, &also, &ids);
+            return self.filter_history_rows(rows, &params, hidden, also, &ids, &mut budget);
         }
         let sight = Sight {
             hidden: &hidden,

@@ -2059,55 +2059,161 @@ fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_page
     assert_eq!(run_case(false, true, 2), vec![9, 12]);
 }
 
-/// A one-shot command has read nothing yet. The page of the history it asks for is told whole all the
-/// same but for what is private: every file it names is read first, the ones with an older text too.
-#[test]
-fn a_page_of_the_history_has_every_open_file_at_the_first_call() {
-    let world = World::new();
+/// The files `f0` to `f<many - 1>`, each made and changed once, none of their texts here, and the page of
+/// the server's history that has all of it. The files in `private` have the mark in both texts.
+fn many_changed(world: &World, many: usize, private: &[usize]) -> Row {
     world.folder("docs", "root", "Docs");
     let mut events = vec![];
-    let mut seq = 0_u128;
-    let mut told = vec![];
-    for n in 0..12 {
+    for n in 0..many {
         let (name, eid) = (format!("f{n}"), id(&format!("f{n}")));
-        let is_open = n != 5;
-        let (before, now) = match is_open {
-            true => (format!("Old {n}.\n"), format!("New {n}.\n")),
-            false => (format!("Old {n} #private\n"), format!("New {n} #private\n")),
+        let mark = if private.contains(&n) {
+            " #private"
+        } else {
+            ""
         };
+        let (before, now) = (format!("Old {n}{mark}\n"), format!("New {n}{mark}\n"));
         world.named(&name, &format!("{name}.md"), "docs", &now, false);
         let (old, new) = (content_id(before.as_bytes()), content_id(now.as_bytes()));
-        let there = &world.shelf.there;
-        there
-            .lock()
-            .expect("there")
-            .insert(old.clone(), before.as_bytes().to_vec());
+        let mut there = world.shelf.there.lock().expect("there");
+        there.insert(old.clone(), before.clone().into_bytes());
+        drop(there);
         let made = op_create_file(&eid, &id("docs"), &format!("{name}.md"), &old, before.len());
         let changed = op_replace_file(&eid, 1, 2, &old, before.len(), &new, now.len());
         for op in [made, changed] {
-            seq += 1;
-            let event = id(&format!("ev{seq}"));
-            events.push(history_ev(seq, &event, json!([op])));
-            if is_open {
-                told.push(seq.to_string());
-            }
+            let seq = events.len() as u128 + 1;
+            events.push(history_ev(seq, &id(&format!("ev{seq}")), json!([op])));
         }
     }
-    let page = json!({"events": events, "scanned_through": seq.to_string()});
-    *world.tables.remote.lock().expect("remote") = vec![page.as_object().cloned().expect("page")];
+    let through = events.len().to_string();
+    let page = json!({"events": events, "scanned_through": through});
+    page.as_object().cloned().expect("page")
+}
+
+/// The numbers of the events `door` tells of `page`, asked for by `operation`.
+fn told_of(door: &Door, world: &World, operation: &str, page: &Row) -> Vec<usize> {
+    *world.tables.remote.lock().expect("remote") = vec![page.clone()];
     let asked = json!({"version": 1, "after": "0", "limit": 100, "filter": {}});
+    let lesser = door.source(SERVER, &world.source);
+    let rows = lesser.replica.remote_query(operation, asked);
+    let rows = rows.expect("an answer");
+    let events = rows[0]["events"].as_array().expect("events").iter();
+    events
+        .map(|event| {
+            let seq = event["event"]["seq"].as_str().expect("seq");
+            seq.parse().expect("a number")
+        })
+        .collect()
+}
+
+/// A one-shot command has read nothing yet. The page of the history it asks for is told whole all the
+/// same but for what is private: every file it names is read first, the ones with an older text too. So
+/// is what nobody has reviewed.
+#[test]
+fn a_page_of_events_has_every_open_file_at_the_first_call() {
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        let page = many_changed(&world, 12, &[5]);
+        let open: Vec<usize> = (1..=24).filter(|seq| ![11, 12].contains(seq)).collect();
+        assert_eq!(
+            told_of(&world.door, &world, operation, &page),
+            open,
+            "{operation}"
+        );
+        // Nothing is fetched twice, and of the private file not more than says that it is.
+        let fetched = world.shelf.fetched.load(Ordering::SeqCst);
+        assert!((23..=24).contains(&fetched), "{operation}: {fetched}");
+        assert_eq!(
+            told_of(&world.door, &world, operation, &page),
+            open,
+            "{operation}"
+        );
+        assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), fetched);
+    }
+}
+
+/// Texts the server has no longer keep their own files out of the page, and no other, however many of
+/// them come first.
+#[test]
+fn a_text_that_is_gone_keeps_no_other_file_out_of_the_page() {
+    let world = World::new();
+    let page = many_changed(&world, 12, &[]);
+    for n in 0..4 {
+        for text in [format!("Old {n}\n"), format!("New {n}\n")] {
+            let mut there = world.shelf.there.lock().expect("there");
+            there.remove(&content_id(text.as_bytes()));
+        }
+    }
+    let left: Vec<usize> = (9..=24).collect();
+    for asked in ["the first time", "and again"] {
+        let told = told_of(&world.door, &world, "files.history", &page);
+        assert_eq!(told, left, "{asked}");
+    }
+}
+
+/// A file whose rows say another domain's words are in it is not brought here, by none of its texts.
+#[test]
+fn no_text_of_a_labelled_file_is_asked_for() {
+    let world = World::new();
+    let page = many_changed(&world, 3, &[]);
+    world.tables.put(
+        "files_entry_sources",
+        json!({"id": id("f1"), "domain": DOMAIN, "revision": "1", "sources": "[\"other\"]"}),
+    );
+    let told = told_of(&world.door, &world, "files.history", &page);
+    assert_eq!(told, [1, 2, 5, 6]);
+    assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 4);
+}
+
+/// While one text is waited for, a round may bring the mark of another file: that one is told no more,
+/// although nothing was read that says so, and the text did not come.
+#[test]
+fn a_mark_that_comes_while_a_text_is_waited_for_counts() {
+    struct Marks(Arc<Tables>, Arc<Shelf>, AtomicUsize);
+    impl Texts for Marks {
+        fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+            self.1.here(at, content, most)
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            if self.2.fetch_add(1, Ordering::SeqCst) == 0 {
+                for (table, row) in shut("f0") {
+                    self.0.put(&table, row);
+                }
+            }
+            None
+        }
+    }
+    for operation in ["files.history", "files.unreviewed"] {
+        let world = World::new();
+        let page = many_changed(&world, 2, &[]);
+        // The first file is read already, by both its texts.
+        for text in ["Old 0\n", "New 0\n"] {
+            let mut here = world.shelf.here.lock().expect("here");
+            here.insert(content_id(text.as_bytes()), text.as_bytes().to_vec());
+        }
+        let marks = Marks(
+            world.tables.clone(),
+            world.shelf.clone(),
+            AtomicUsize::new(0),
+        );
+        let door = Door::new(None, Arc::new(marks));
+        let told = told_of(&door, &world, operation, &page);
+        assert!(told.is_empty(), "{operation}: {told:?}");
+    }
+}
+
+/// What waits to be decided names files as the history does.
+#[test]
+fn a_proposal_is_told_with_the_file_nobody_has_read_yet() {
+    let world = World::new();
+    many_changed(&world, 2, &[1]);
+    let row = |n: usize| {
+        let row = json!({"proposal_id": id(&format!("p{n}")), "entry_id": id(&format!("f{n}"))});
+        row.as_object().cloned().expect("a row")
+    };
+    *world.tables.remote.lock().expect("remote") = vec![row(0), row(1)];
     let lesser = world.lesser();
-    let rows = lesser.replica.remote_query("files.history", asked);
-    let rows = rows.expect("the history");
-    let seqs: Vec<String> = rows[0]["events"]
-        .as_array()
-        .expect("events")
-        .iter()
-        .map(|event| event["event"]["seq"].as_str().expect("seq").to_owned())
-        .collect();
-    assert_eq!(seqs, told);
-    // Both texts of each open file, and the one that says that the other is private; nothing twice.
-    assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 23);
+    let told = lesser.replica.remote_query("files.proposals", json!({}));
+    assert_eq!(told.expect("the proposals"), [row(0)]);
 }
 
 #[test]
