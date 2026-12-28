@@ -163,6 +163,16 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   `New Recording` (`src/lib/open-recording.ts`) lands on the Recordings stone and starts exactly what it would have started in the
   view, by the choices of the moment it was pressed. It starts nothing where the person stays or does not arrive, and goes to the Recording view
   where that place does not stand, so none runs out of sight. Screens, apps and cameras are chosen in the Recording room alone.
+- **New notes and the journal open over the map (all-in-river Epic 3, Story 3.4: E03-REQ-08).** `New Note`, `Today's Journal` and what the
+  tray made or lists have one way in, `src/lib/open-note.ts`, by the rules of `openSetting`. A new note opens over the stone the person stands
+  on; any other opens as its file does where the map has that, else as a new one. The map asks the room and the open file and only then runs the
+  function that makes the note (`RequestRiverNodeOptions.bare`), so whoever stays has none made; the tray's is made in Rust before the window hears
+  of it. The note is made by the code Notes uses (`makeNote`), but no panel holds it, or an empty one would stay in the vault. The frame draws
+  the one note editor (`JourneyShell.notes`), which waits for no entry, no node and no network. **A note has one editor:** while the frame has
+  it, its panel in Notes says so and leads there (`one-note-panel.tsx`, laid around the panel where it is bound), `openNoteForFile` leads
+  there too, and one that is open in Notes while the person is there is not opened over the map. A note that is gone, as an empty new one is
+  once it is closed, is told (`src/lib/notes/gone.ts`), and no step of Back or Forward leads to it. `Open Note`, `Search Notes`, `Switch Vault` and
+  `mod 6` go on opening Notes. Without a healthy desktop River and where no vault is active, Notes has all of it as before.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

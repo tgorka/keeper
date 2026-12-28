@@ -100,6 +100,13 @@ Files stays there; pressing a file in Files that is open on the stone leads back
 stand on. You read it, write in it and save it as any other. Renaming, deleting, a variant, a window of its own and asking about it need
 its place on the map: they come by themselves as soon as the map has the file, and your text, your cursor and where you were in it stay.
 
+**New notes and today's journal open here too.** `New Note`, `Today's Journal` and a recent note, from the menu, the palette, a shortcut or
+the tray, open over the stone you stand on with the cursor in the text, also without a connection. A note that the map has already opens over
+its folder. It is the editor of Notes, and it saves by itself: closing asks nothing and leads back to where you stood, and a new note in which you
+wrote nothing is gone again. If you stay in something you have not saved, no note is made; only one asked for from the tray is there already. A
+note is never open twice: in Notes its panel says that it is open on the River, and `Show it` leads there. `Open Note`, `Search Notes` and
+`Switch Vault` open Notes.
+
 **What waits to be sent has a stone, `Drafts`.** It is there while a program on this computer left a draft or you wrote
 something and did not send it. Its flag and its list say how many, for which room and whose, and never a word of a draft.
 Press one and it opens whole on the stone, where you change it, send it or throw it away, with the same questions and
@@ -569,8 +576,8 @@ and look at it on the stone at 1200 x 780 of map. A view lays itself out by its 
   `useKeptDraft` keeps needs no guard.
 - `within(step)` for a step back inside the view: Escape and Back take it first. An Escape you used yourself needs `preventDefault()` alone.
 - `need(px)` when the view has to be wider than its entry says, and `hold()` while the size must not change, as under a pen.
-- `leadToOpen({ domain, node, entryId })` before you open a file, with what you know of it: `true` says that it is open under the room and
-  that the person is led there.
+- `leadToOpen({ domain, node, entryId })` before you open a file, with what you know of it, or `leadToOpen({ vaultId, noteId })` before you
+  open a note: `true` says that it is open under the room and that the person is led there.
 - `bar` and `place` are typed and do nothing yet.
 
 The bar says the view's name, so the `h1` in the pane's own `<header>` is not drawn there. What you add to the map that leads somewhere
@@ -615,11 +622,15 @@ something is kept nowhere else. A listener on the window has to leave alone what
 a paste is the file's only while the pointer is in it, and never while it stands hidden under an answer
 (`src/components/keeperbook/page/use-whose.ts`).
 
-**A file has one name while it is open** (`LeafKey`, `src/lib/leaf-key.ts`): its node, or its entry in a drive where the map had no node for it
-when it was opened (`bareLeaf`). In such a leaf that name stands where a node's id would, and `LeafViewer` is given the entry beside it (`entry`). When
+**A file has one name while it is open** (`LeafKey`, `src/lib/leaf-key.ts`): its node, or where the map had no node for it when it was opened
+its entry in a drive or the note it is in a vault (`bareLeaf`). In such a leaf that name stands where a node's id would, and `LeafViewer` is given the entry beside it (`entry`). When
 the graph moves, `follow-entry.ts` looks for the node, and the frame writes it beside the name (`OpenFileState.learn`), never in its place
 and not under a pen. So ask `knownLeaf(leaf)` before you do something with an open file's node: `null` is a file without one. Compare two
 open files with `isSameLeaf`, and never by `node.id`.
+
+**A note stands in the frame with its own editor** (`src/lib/contributions/note-in-frame.tsx`, brought by `JourneyShell.notes`). To open one from
+anywhere, call `src/lib/open-note.ts`, and for a new one `newNote`: it is made only once the room and the open file have let the person go.
+What takes a note away for good says so with `tellNoteGone` (`src/lib/notes/gone.ts`): the frame closes it, and Back and Forward forget it.
 
 Keeperbook is the example (`src/components/keeperbook/page/keeperbook-page.tsx`). Its other parts reach the map through the
 shell (`JourneyShell.keeperbook`, the loaders of `src/components/keeperbook/river/river-parts.ts`), each a chunk of its own; a

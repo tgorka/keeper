@@ -28,7 +28,8 @@ face of the writing stone.
 - **The file is asked before it goes**, at every way off it, in one place (`FileDoor`). For text that is today's question over unsaved
   text. It is not asked of somebody who wrote nothing: what others wrote in a live file is kept as a draft that says so.
 - **An open file has one name for as long as it is open** (`LeafKey`, `src/lib/leaf-key.ts`; all-in-river 3.1 step 2): the node it is on
-  the map, or its entry in a drive where the map had none when it was opened. The frame's key and the `node.id` its host is given are that
+  the map, or its entry in a drive where the map had none when it was opened, or the note it is in a vault, which may have no file in any
+  drive yet (3.4). The frame's key and the `node.id` its host is given are that
   name. A node that comes later is written beside it (`found`) and never in its place, for another name is another file: it would be mounted
   anew, and the cursor, the undo and a stroke under the pen would be gone. Two open files are compared by all they are known by (`isSameLeaf`).
 - **An open file is a step** of Back and Forward, on the stone. On a map without the writing stone it is none, as before.
