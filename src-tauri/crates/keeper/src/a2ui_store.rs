@@ -76,9 +76,10 @@ impl Drop for Settles {
     }
 }
 
-/// Set once the opening has settled with no store: this process will not
-/// open one, so the `a2ui` module answers non-retryable `UNAVAILABLE`
-/// (`keeper_a2ui::FAILED_REASON`) instead of "not open yet".
+/// Set once this process tried to open the store and has none: it will not
+/// try again, so the `a2ui` module answers non-retryable `UNAVAILABLE`
+/// (`keeper_a2ui::FAILED_REASON`) instead of "not open yet". A process that is
+/// not to open one ([`none_opens`]) has not failed.
 static FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Mark the opening settled, and failed when it left no store.

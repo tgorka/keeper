@@ -26,7 +26,9 @@ use super::{kept, storage, to_sql, FILE, MIGRATIONS};
 /// How long a copy stays, counted from the first opening of the stepped store.
 const STAYS_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
-/// The person removed what may lie in a copy, in `meta` until every copy is gone.
+/// The schema the store had as the person removed what may lie in a copy, in `meta`
+/// until every copy of an older one is gone. One left for a later step was made without
+/// it, and is let be.
 const UNWANTED: &str = "copies_unwanted";
 
 /// When the days of the copy of schema `version` began, in `meta`; absent, not yet.
@@ -150,14 +152,21 @@ fn is_whole(from: &Connection, copy: &Connection, version: usize) -> Result<(), 
 fn leave_out(copy: &Connection, version: usize, now: u64) -> Result<(), PortError> {
     copy.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
         .map_err(storage)?;
-    if version >= 8 && has_table(copy, "kept_typed")? && has_table(copy, "typed")? {
+    let typed_on_kept = version >= 8 && has_table(copy, "kept_typed")?;
+    if typed_on_kept && has_table(copy, "kept")? {
         copy.execute_batch(
             "UPDATE kept SET bytes = max(0, bytes - (SELECT \
                  COALESCE(SUM(length(CAST(t.typed AS BLOB))), 0) \
-                 FROM kept_typed t WHERE t.kept_seq = kept.seq)); \
-             DELETE FROM kept_typed; DELETE FROM typed;",
+                 FROM kept_typed t WHERE t.kept_seq = kept.seq));",
         )
         .map_err(storage)?;
+    }
+    if typed_on_kept {
+        copy.execute_batch("DELETE FROM kept_typed;")
+            .map_err(storage)?;
+    }
+    if version >= 8 && has_table(copy, "typed")? {
+        copy.execute_batch("DELETE FROM typed;").map_err(storage)?;
     }
     if version >= 7 && has_table(copy, "kept")? {
         let passed = kept::time_at_most(copy, now)?;
@@ -188,7 +197,7 @@ fn now_ms() -> u64 {
 
 /// Say, in the transaction of a removal by the person, that no copy may stay.
 pub(super) fn are_unwanted(tx: &Connection) -> Result<(), PortError> {
-    kept::put_number(tx, UNWANTED, Some(1))
+    kept::put_number(tx, UNWANTED, Some(MIGRATIONS.len() as u64))
 }
 
 /// Remove every copy where [`are_unwanted`] said so.
@@ -196,11 +205,13 @@ pub(super) fn are_unwanted(tx: &Connection) -> Result<(), PortError> {
 /// # Errors
 /// [`PortError::Storage`]: one is there yet, and it stays owed.
 pub(super) fn let_go_of_unwanted(conn: &Connection, dir: &Path) -> Result<(), PortError> {
-    if kept::number(conn, UNWANTED)?.is_none() {
+    let Some(then) = kept::number(conn, UNWANTED)? else {
         return Ok(());
-    }
-    for (_, _, path) in all(dir) {
-        remove(&path)?;
+    };
+    for (version, _, path) in all(dir) {
+        if (version as u64) < then {
+            remove(&path)?;
+        }
     }
     kept::put_number(conn, UNWANTED, None)
 }
@@ -228,10 +239,7 @@ pub(super) fn grow_old(conn: &mut Connection, dir: &Path, now: u64) -> Result<()
         let key = since(version);
         match kept::number(&tx, &key)?.filter(|since| *since <= time) {
             _ if !whole => over.push(path),
-            Some(since) if time - since >= STAYS_MS => {
-                kept::put_number(&tx, &key, None)?;
-                over.push(path);
-            }
+            Some(since) if time - since >= STAYS_MS => over.push(path),
             Some(_) => {}
             None => kept::put_number(&tx, &key, Some(kept::time_at_most(&tx, now)?))?,
         }

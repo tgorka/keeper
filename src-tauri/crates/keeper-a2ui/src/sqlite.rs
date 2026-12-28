@@ -1104,14 +1104,15 @@ impl StateBackend for LocalSqliteBackend {
     /// file followed by a clean WAL truncation has none of it.
     fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
         let mut conn = self.conn()?;
-        copies::let_go_of_unwanted(&conn, self.dir())?;
+        // One that cannot be removed holds the rest of it up no longer than its answer.
+        let unwanted = copies::let_go_of_unwanted(&conn, self.dir());
         if let Err(error) = copies::grow_old(&mut conn, self.dir(), now_ms) {
             tracing::warn!(%error, "a2ui: the copies of a2ui.db were not looked at");
         }
         let due = kept::wipe_due(&conn, now_ms)?;
         let log_owed = self.log_owed.load(Ordering::SeqCst);
         if !due && !log_owed {
-            return Ok(());
+            return unwanted;
         }
         if !cut_the_log(&conn) {
             self.log_owed.store(true, Ordering::SeqCst);
@@ -1136,7 +1137,7 @@ impl StateBackend for LocalSqliteBackend {
         } else {
             self.log_owed.store(false, Ordering::SeqCst);
         }
-        Ok(())
+        unwanted
     }
 
     fn floors(&self) -> Result<Floors, PortError> {

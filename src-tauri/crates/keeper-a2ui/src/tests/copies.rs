@@ -157,6 +157,19 @@ fn what_lies_in_the_log_yet_is_in_the_copy() {
     assert_eq!(title, "Renamed last");
 }
 
+/// A damaged store opened until now, whatever of the kept states was gone.
+#[test]
+fn a_store_that_lacks_the_kept_states_is_stepped_all_the_same() {
+    let clock = ManualClock::at(T0);
+    let dir = of_schema_7(&clock);
+    Connection::open(file(dir.path(), "a2ui.db"))
+        .and_then(|conn| conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE kept;"))
+        .expect("gone");
+    let store = open(dir.path(), &clock);
+    assert_eq!(title(&store, "orders"), json!("Three orders"));
+    assert_eq!(schema(&file(dir.path(), "a2ui.db.v7")), 7);
+}
+
 #[test]
 fn without_a_copy_nothing_is_stepped() {
     let clock = ManualClock::at(T0);
@@ -230,7 +243,7 @@ fn a_copy_stays_fourteen_days_where_the_store_was_long_not_opened() {
         kept(&store);
         assert!(copy.exists(), "day {day}");
     }
-    clock.set(step + 15 * DAY);
+    clock.set(step + 14 * DAY);
     kept(&store);
     assert!(!copy.exists());
 }
