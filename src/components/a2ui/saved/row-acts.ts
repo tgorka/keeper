@@ -59,7 +59,7 @@ async function nodeRefused(
   to: Parameters<typeof nodeChanged>[3],
   owner: Owner,
 ): Promise<boolean> {
-  if (!owner.still() || !row.place.hasGraph) return false;
+  if (owner.principal === null || !owner.still() || !row.place.hasGraph) return false;
   if (row.node !== null && row.node.lifecycle !== "active") return false;
   if (to !== "gone" && row.node?.title === to.title.trim()) return false;
   const folder = row.path.slice(0, row.path.lastIndexOf("/"));
@@ -128,7 +128,7 @@ export function rowActs({
     });
   /** The panel's page and, for what is `back`, its node; then the list is read again. */
   const pageToo = (row: FileState, owner: Owner, back: readonly string[] = []) => {
-    if (!owner.still()) return;
+    if (owner.principal === null || !owner.still()) return;
     const folder = row.path.slice(0, row.path.lastIndexOf("/"));
     void panelFollows(coreClient(), row.place, folder, back, undefined, owner).then(() =>
       owner.still() ? reload() : undefined,
