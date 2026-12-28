@@ -36,6 +36,7 @@ import {
   type MemoryGraph,
   setPrincipalForTest,
 } from "@/lib/stores/a2ui/memory-graph";
+import { forgetQueuedNodesForTest } from "@/lib/stores/a2ui/panel-nodes";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
 import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
 import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
@@ -128,6 +129,7 @@ beforeEach(() => {
   forgetFoldersForTest();
   forgetSavesForTest();
   forgetSaidForTest();
+  forgetQueuedNodesForTest();
   forgetFollowUpsForTest();
   writeCookie("keeper_a2ui_save_place=; path=/; max-age=0");
   writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");

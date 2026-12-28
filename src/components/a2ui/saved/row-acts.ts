@@ -5,7 +5,7 @@
 import { coreClient } from "@/lib/core";
 import { A2UI_TYPED_OWNER_CHANGED_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
 import { oweNode } from "@/lib/stores/a2ui/nodes-owed";
-import { nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
+import { knownNodeOf, nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import type { FileState } from "@/lib/stores/a2ui/saved-files";
 import { apart, nameSafe, readFileName } from "@/lib/stores/a2ui/saved-names";
 import { whoseNow } from "@/lib/stores/a2ui/saved-places";
@@ -57,8 +57,14 @@ async function nodeRefused(
   row: FileState,
   to: Parameters<typeof nodeChanged>[3],
 ): Promise<boolean> {
-  if (row.node?.lifecycle !== "active") return false;
-  const changed = nodeChanged(coreClient(), row.place, row.node.id, to);
+  const id =
+    row.node?.lifecycle === "active"
+      ? row.node.id
+      : row.node === null
+        ? knownNodeOf(row.place, row.id)
+        : null;
+  if (id === null) return false;
+  const changed = nodeChanged(coreClient(), row.place, id, to);
   const late = new Promise<boolean>((resolve) => setTimeout(() => resolve(true), NODE_MS));
   return !(await Promise.race([changed, late]));
 }

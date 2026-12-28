@@ -14,7 +14,7 @@
  * - Edges lead to the nodes the person was shown at the save and to no other, and say nothing.
  */
 import { askGraph } from "@/lib/ask-graph";
-import type { CoreClient } from "@/lib/core";
+import { type CoreClient, isCoreError } from "@/lib/core";
 import type { GraphEditVm } from "@/lib/core/gen/operations";
 import { type FileEntry, pageFiles, refusalOf } from "@/lib/keeperbook/session/page-files";
 import { ownerNow } from "@/lib/keeperbook/session/principal";
@@ -89,39 +89,124 @@ function graphOf(core: Core, { server, domain }: DrivePlace, still: () => boolea
       return typeof first === "string" ? first : null;
     },
     async told(node: string) {
-      const view = await core.call("graph.view_node", { target, node });
-      if (!view.ok) return null;
-      const has = (key: string) => view.properties.find((one) => one.key === key)?.value;
-      return { title: view.node.title, has };
+      try {
+        const view = await core.call("graph.view_node", { target, node });
+        if (!view.ok) return null;
+        const has = (key: string) => view.properties.find((one) => one.key === key)?.value;
+        return { title: view.node.title, lifecycle: view.lifecycle, has };
+      } catch (error: unknown) {
+        if (isCoreError(error) && error.code === "NOT_FOUND") return null;
+        throw error;
+      }
     },
   };
 }
 type Graph = ReturnType<typeof graphOf>;
 
+/**
+ * Nodes created by `add_entry` that may still be waiting in `keeper-graph`'s local queue before `files.ls`
+ * (`kg_file_refs`) reflects them: keyed by place and entry id, in memory alone.
+ */
+const MOST_KNOWN = 500;
+const queuedNodes = new Map<string, string>();
+const queuedKey = (place: DrivePlace, entryId: string) => `${placeKey(place)} ${entryId}`;
+
+function rememberNode(place: DrivePlace, entryId: string, nodeId: string): void {
+  const key = queuedKey(place, entryId);
+  queuedNodes.delete(key);
+  queuedNodes.set(key, nodeId);
+  const [oldest] = queuedNodes.keys();
+  if (queuedNodes.size > MOST_KNOWN && oldest !== undefined) queuedNodes.delete(oldest);
+}
+
+/** The node id this window last saw created or synced for `entryId` on `place`, if any. */
+export const knownNodeOf = (place: DrivePlace, entryId: string): string | null =>
+  queuedNodes.get(queuedKey(place, entryId)) ?? null;
+
+/** Test-only: forget locally remembered queued node ids (as after a restart). */
+export function forgetQueuedNodesForTest(): void {
+  queuedNodes.clear();
+}
+
 const MARK = "okf:integrity";
 const TYPE = "okf:type";
 type Says = "Panel" | "Panel state";
 
+/** Fresh lookup of an entry's node in `files.ls` when `add_entry` reports it is already bound. */
+async function freshNode(files: StateFiles, place: DrivePlace, entry: FileEntry) {
+  const parent = entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/")));
+  const listed = (await files.list({ drive: place.drive, path: parent })) ?? [];
+  return listed.find((one) => one.id === entry.id)?.node ?? null;
+}
+
+type NodeFound =
+  | { readonly id: string; readonly active: true }
+  | { readonly id: string; readonly active: false };
+
 /** The node of `entry`, told as the person called it; `null` where it does not stand whole. */
 async function nodeFor(
   graph: Graph,
+  files: StateFiles,
+  place: DrivePlace,
   entry: FileEntry,
   title: string,
   says: Says,
-): Promise<string | null> {
+  revive = false,
+): Promise<NodeFound | null> {
   let node = entry.node;
-  if (node?.lifecycle === "merged") return node.id;
-  if (node === null || node.lifecycle !== "active") {
+  if (node !== null) rememberNode(place, entry.id, node.id);
+  if (node?.lifecycle === "merged") return { id: node.id, active: false };
+  if (node !== null && node.lifecycle !== "active" && !revive) {
+    return { id: node.id, active: false };
+  }
+
+  let id: string | null = null;
+  let told: Awaited<ReturnType<Graph["told"]>> = null;
+  if (node === null) {
+    const remembered = knownNodeOf(place, entry.id);
+    if (remembered !== null) {
+      const seen = await graph.told(remembered);
+      if (seen === null) {
+        queuedNodes.delete(queuedKey(place, entry.id));
+      } else if (seen.lifecycle === "merged") {
+        return { id: remembered, active: false };
+      } else if (seen.lifecycle === "active") {
+        id = remembered;
+        told = seen;
+      } else if (!revive) {
+        return { id: remembered, active: false };
+      } else {
+        node = { id: remembered, title: seen.title, lifecycle: seen.lifecycle };
+      }
+    }
+  } else if (node.lifecycle === "active") {
+    id = node.id;
+  }
+
+  if (id === null) {
     // One that was archived with its file comes back, the same with its edges.
     const said = { title, tags: [], captured: false };
     const made = await graph.edit({ kind: "add_entry", entry_id: entry.id, said });
-    const id = made?.node ?? (made === null ? null : (node?.id ?? null));
-    if (id === null) return null;
-    node = { id, title, lifecycle: "active" };
+    if (made === null) return null;
+    if (made.node !== null) {
+      rememberNode(place, entry.id, made.node);
+      id = made.node;
+    } else if (node !== null) {
+      id = node.id;
+    } else {
+      const fresh = await freshNode(files, place, entry);
+      if (fresh === null) return null;
+      rememberNode(place, entry.id, fresh.id);
+      if (fresh.lifecycle === "merged") return { id: fresh.id, active: false };
+      if (fresh.lifecycle !== "active" && !revive) return { id: fresh.id, active: false };
+      id = fresh.id;
+    }
   }
-  const { id } = node;
-  const told = await graph.told(id);
+  told ??= await graph.told(id);
   if (told === null) return null;
+  if (told.lifecycle === "merged" || (told.lifecycle !== "active" && !revive)) {
+    return { id, active: false };
+  }
   // Any okf:type already on the node (keeper's or a person's own) means the node was stamped or edited:
   // never overwrite its type and never put back a removed okf:integrity mark, on folder, page, or state alike.
   // When okf:type is absent (brand-new node, untouched import placeholder, or an untyped active node
@@ -146,7 +231,7 @@ async function nodeFor(
   if (told.title === OUTSIDE_TITLE && title !== OUTSIDE_TITLE) {
     if ((await graph.edit({ kind: "set_title", node_id: id, title })) === null) return null;
   }
-  return id;
+  return { id, active: true };
 }
 
 /** Ties `node` to each of `about` it does not lead to yet. One the graph refuses is let go: that node may be gone. */
@@ -273,22 +358,32 @@ async function followOnce(
     const dir = above.find((one) => one.dir && fold(one.path) === fold(folder));
     const title = shownName(folder.slice(folder.lastIndexOf("/") + 1));
     // The folder first: what lies in it is held by its node.
-    if (dir === undefined || (await nodeFor(graph, dir, title, "Panel")) === null) {
+    if (dir === undefined || (await nodeFor(graph, files, place, dir, title, "Panel")) === null) {
       return { page, nodes: false };
     }
     const own = pageName(folder.slice(folder.lastIndexOf("/") + 1));
     const text = listed.find((one) => !one.dir && fold(one.name) === fold(own));
-    const pageNode = text === undefined ? null : await nodeFor(graph, text, title, "Panel");
+    const pageNode =
+      text === undefined ? null : await nodeFor(graph, files, place, text, title, "Panel", false);
     nodes = pageNode !== null;
     for (const entry of wanted) {
-      const node = await nodeFor(graph, entry, readFileName(entry.name).name, "Panel state");
+      const revive = asked.includes(entry.id) || owedOf(entry.id) !== undefined;
+      const node = await nodeFor(
+        graph,
+        files,
+        place,
+        entry,
+        readFileName(entry.name).name,
+        "Panel state",
+        revive,
+      );
       if (node === null) {
         nodes = false;
         continue;
       }
       const { about } = owedOf(entry.id) ?? { about: [] };
-      await tie(graph, node, about);
-      if (pageNode !== null) await tie(graph, pageNode, about);
+      if (node.active) await tie(graph, node.id, about);
+      if (pageNode?.active) await tie(graph, pageNode.id, about);
       // Owed until both the page (including one left alone as the person's own) and its node stand whole.
       if (owner.still() && page && pageNode !== null) paid(entry.id);
     }

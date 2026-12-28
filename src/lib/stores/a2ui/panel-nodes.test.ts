@@ -4,7 +4,7 @@ import { pageFiles } from "@/lib/keeperbook/session/page-files";
 import { createMemoryDrive, MEMORY_SERVER } from "@/lib/stores/a2ui/memory-drive";
 import { createMemoryGraph, setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
 import { OUTSIDE_TITLE, owedOf, oweNode, paid } from "@/lib/stores/a2ui/nodes-owed";
-import { nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
+import { forgetQueuedNodesForTest, nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import { forgetFoldersForTest, saveState } from "@/lib/stores/a2ui/saved-files";
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
 import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
@@ -54,6 +54,7 @@ beforeEach(() => {
   writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
   forgetFoldersForTest();
   forgetSaidForTest();
+  forgetQueuedNodesForTest();
 });
 afterEach(() => {
   setPrincipalForTest(null);
@@ -414,5 +415,60 @@ describe("what follows a saved panel (D-125)", () => {
     b.graph.settle();
     expect(await b.follow()).toEqual({ page: true, nodes: true });
     expect(owedOf(stateB)).toBeUndefined();
+  });
+
+  it("finds a locally queued node before files.ls catches up, and keeps it owed across a restart until it does", async () => {
+    const { drive, graph, place, files, follow } = begin();
+    const target = graph.add({ id: node(1) }).id;
+    const statePath = `${FOLDER}/2026-06-18-0609-Queued.panel.json`;
+    const entry = drive.write("harbor", statePath, text());
+    oweNode(entry, [target]);
+
+    // Refuse set_property once so add_entry queues the nodes locally (invisible to files.ls) before marks/edges land.
+    let refuseProps = true;
+    const orig = graph.client.call.bind(graph.client);
+    const partial = {
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (
+          refuseProps &&
+          op === "graph.edit" &&
+          (input as { edit?: { kind?: string } }).edit?.kind === "set_property"
+        ) {
+          return { ok: false, kept: false, sentence: "Refused." };
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client;
+    expect(await panelFollows(partial, place, FOLDER, [entry], files)).toEqual({
+      page: true,
+      nodes: false,
+    });
+    expect(owedOf(entry)).toBeDefined();
+
+    // Same window, still before files.ls settles: remembered created_node lets follow() finish immediately.
+    refuseProps = false;
+    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(graph.nodeAt(statePath)?.properties).toEqual({
+      "okf:integrity": "untrusted",
+      "okf:type": "Panel state",
+    });
+    expect(graph.links).toContainEqual([graph.nodeAt(statePath)?.id, target]);
+    expect(owedOf(entry)).toBeUndefined();
+
+    // After a restart while a second state's node is queued and not yet in files.ls, it stays owed until settle().
+    const state2Path = `${FOLDER}/2026-06-18-0610-Queued-two.panel.json`;
+    const entry2 = drive.write("harbor", state2Path, text({}, 2));
+    oweNode(entry2, [target]);
+    refuseProps = true;
+    await panelFollows(partial, place, FOLDER, [entry2], files);
+    refuseProps = false;
+    forgetQueuedNodesForTest();
+    expect(await follow()).toEqual({ page: true, nodes: false });
+    expect(owedOf(entry2)).toBeDefined();
+    graph.settle();
+    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(graph.links).toContainEqual([graph.nodeAt(state2Path)?.id, target]);
+    expect(owedOf(entry2)).toBeUndefined();
   });
 });
