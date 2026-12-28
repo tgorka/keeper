@@ -197,7 +197,7 @@ function openPathTarget(
   };
   coming = { seq: event.seq, may };
   /** It was asked for itself: a file opens, as one a link leads to does. */
-  const show = ({ node, ...target }: EntryPlace) => {
+  const show = ({ node, bare, ...target }: EntryPlace) => {
     if (token !== pendingApplyToken) return;
     if (!still()) {
       wait(false);
@@ -214,7 +214,7 @@ function openPathTarget(
       });
     };
     const asked = openOnItsStone(
-      { ...target, node },
+      { ...target, node, bare },
       files ? inFiles : undefined,
       commitActive,
       may,

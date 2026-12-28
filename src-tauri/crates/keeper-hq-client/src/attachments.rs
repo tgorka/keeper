@@ -353,7 +353,7 @@ pub fn blob_ref(
 
 /// A blob's content address: `sha256:` and its bytes' digest, in lowercase
 /// hex — the id the replica stages it under.
-fn content_address(bytes: &[u8]) -> String {
+pub(crate) fn content_address(bytes: &[u8]) -> String {
     use sha2::Digest;
     format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
 }

@@ -27,8 +27,15 @@ import {
   useRef,
   useState,
 } from "react";
-import { toast } from "sonner";
 import { DraftedSection } from "@/components/approval/drafted-section";
+import {
+  onDiscard,
+  onSaveEdit,
+  requery,
+  rowKey,
+  sendWords,
+  useOwnDrafts,
+} from "@/components/approval/own-drafts";
 import { Avatar, AvatarBadge, AvatarFallback } from "@/components/ui/avatar";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
@@ -36,19 +43,9 @@ import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSwipeActions } from "@/hooks/use-swipe-actions";
 import { accountHueVar } from "@/lib/account-hue";
 import { readChord } from "@/lib/chord";
-import { logFailure, sayFailure } from "@/lib/failure";
 import { formatDraftAge } from "@/lib/format-time";
-import {
-  type ApprovalDraftVm,
-  approveDraft,
-  clearDraft,
-  clearDraftMirror,
-  listPendingDrafts,
-  mirrorDraft,
-  saveDraft,
-} from "@/lib/ipc/client";
-import { draftsStore, usePendingDraftKeys } from "@/lib/stores/drafts";
-import { meantForAnother, rowsJustMoved, useDraftedCount } from "@/lib/stores/proposed-drafts";
+import type { ApprovalDraftVm } from "@/lib/ipc/client";
+import { useDraftedCount } from "@/lib/stores/proposed-drafts";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 import { cn } from "@/lib/utils";
 
@@ -59,11 +56,6 @@ const EMPTY_STATE_TEXT =
 /** Shown above a populated list whose refresh failed — the rows may be stale. */
 const STALE_REFRESH_TEXT =
   "Showing last-known drafts — couldn't refresh just now, so these may be out of date.";
-
-/** A stable composite key for one draft row (`` `${accountId} ${roomId}` ``). */
-function rowKey(accountId: string, roomId: string): string {
-  return `${accountId} ${roomId}`;
-}
 
 /** Derive up-to-two-letter initials for the room avatar fallback. */
 function initials(displayName: string): string {
@@ -105,165 +97,14 @@ function groupByAccount(drafts: ApprovalDraftVm[]): AccountGroup[] {
 }
 
 export function ApprovalPane() {
-  const [rows, setRows] = useState<ApprovalDraftVm[]>([]);
-  // A stable serialization of the presence-set CONTENTS (not just its size): a
-  // simultaneous add+remove that nets a size change of zero still changes this
-  // string, so the re-query below never goes stale (Story 7.3, P2).
-  const pendingKeys = usePendingDraftKeys();
-  // Which row (composite key) has its inline editor open, or null.
-  const [editingKey, setEditingKey] = useState<string | null>(null);
-  // Distinguishes a genuinely empty pane from a failed query: on a query error we
-  // keep the last-known rows and flag this so the empty branch shows a retry
-  // affordance instead of the "nothing waiting" copy (Story 7.3, P6).
-  const [queryFailed, setQueryFailed] = useState(false);
-  // Approvals in flight, keyed by composite row key: a rapid double ⌘Enter must not
-  // dispatch the same draft twice (Story 7.3, P4).
-  const inFlight = useRef<Set<string>>(new Set());
-  // When the rows last moved: another stands where one stood, and a press meant for that one, or the
-  // second half of a double tap, would send it.
-  const leftAt = useRef(0);
-  // The rows' order as it was last read.
-  const ordered = useRef<string | null>(null);
-
-  // Re-query the authoritative rows on mount and whenever the presence-set contents
-  // change (any draft add/remove/replace anywhere). Depending on the serialized keys
-  // (not the size) catches a net-zero add+remove.
-  const stood = useCallback((order: string) => {
-    if (ordered.current !== null && ordered.current !== order) leftAt.current = Date.now();
-    ordered.current = order;
-  }, []);
-  const requery = useCallback(() => {
-    listPendingDrafts()
-      .then((next) => {
-        // Rows that came or went by themselves moved the others under the pointer.
-        stood(next.map((row) => rowKey(row.accountId, row.roomId)).join("\n"));
-        setRows(next);
-        setQueryFailed(false);
-      })
-      .catch((raw: unknown) => {
-        logFailure("approval.listDrafts")(raw);
-        // A query failure leaves the last-known rows in place rather than blanking
-        // the airlock, and flags the failure so the empty branch offers a retry.
-        // The banner that says so moves them too.
-        stood("failed");
-        setQueryFailed(true);
-      });
-  }, [stood]);
-
-  useEffect(() => {
-    // Reference `pendingKeys` so this effect legitimately re-runs on every presence
-    // change (a change means a draft appeared/vanished/moved → re-query Rust).
-    void pendingKeys;
-    requery();
-  }, [pendingKeys, requery]);
+  // The rows, the guard on a press meant for another one and the sends in flight are shared with the
+  // Drafts stone on the map (`own-drafts.ts`), over which this pane may stand.
+  const { rows, queryFailed } = useOwnDrafts();
+  // Which row (composite key) has its inline editor open, or null; and the text its edit is begun
+  // over, for the row may say another one by the time it is saved.
+  const [editing, setEditing] = useState<{ key: string; over: string } | null>(null);
 
   const groups = useMemo(() => groupByAccount(rows), [rows]);
-
-  // Optimistically drop a row from the local list (approve success / discard) so it
-  // can't be re-triggered and doesn't flicker back if a fire-and-forget clear races
-  // the re-query. The P2 re-query re-adds it if the draft is in fact still pending.
-  const removeRow = useCallback((accountId: string, roomId: string) => {
-    setRows((prev) => prev.filter((r) => !(r.accountId === accountId && r.roomId === roomId)));
-  }, []);
-
-  // Approve a row: dispatch through the single gate; ONLY on success clear the
-  // draft locally + mirror + presence marker (a failed send retains everything). An
-  // in-flight guard keyed by the composite row key drops a rapid double ⌘Enter so
-  // the same draft never dispatches twice (P4). On success the row is optimistically
-  // removed so it can't be re-triggered and doesn't flicker back if the clear races
-  // the re-query.
-  const onApprove = useCallback(
-    async (draft: ApprovalDraftVm) => {
-      const key = rowKey(draft.accountId, draft.roomId);
-      if (inFlight.current.has(key) || rowsJustMoved() || meantForAnother(leftAt.current)) {
-        return;
-      }
-      inFlight.current.add(key);
-      try {
-        try {
-          await approveDraft(draft.accountId, draft.roomId, draft.body);
-        } catch {
-          toast.error("Couldn't send this draft. It's still here — try again.");
-          return;
-        }
-        clearDraft(draft.accountId, draft.roomId).catch(logFailure("approval.clearDraft"));
-        clearDraftMirror(draft.accountId, draft.roomId).catch(
-          logFailure("approval.clearDraftMirror"),
-        );
-        draftsStore.getState().mark(draft.accountId, draft.roomId, false);
-        leftAt.current = Date.now();
-        removeRow(draft.accountId, draft.roomId);
-      } finally {
-        inFlight.current.delete(key);
-      }
-    },
-    [removeRow],
-  );
-
-  // Discard a row: remove local + mirror + marker immediately (and drop the row
-  // optimistically), behind a 5 s undo toast that fully restores the draft (local +
-  // marker + mirror). The undo awaits `saveDraft` before re-marking presence so the
-  // restore can't race the re-query into a transient absent state.
-  const onDiscard = useCallback(
-    (draft: ApprovalDraftVm) => {
-      clearDraft(draft.accountId, draft.roomId).catch(
-        sayFailure("approval.discard", "keeper couldn't discard the draft."),
-      );
-      clearDraftMirror(draft.accountId, draft.roomId).catch(
-        logFailure("approval.clearDraftMirror"),
-      );
-      draftsStore.getState().mark(draft.accountId, draft.roomId, false);
-      removeRow(draft.accountId, draft.roomId);
-      toast("Draft discarded", {
-        duration: 5000,
-        action: {
-          label: "Undo",
-          onClick: () => {
-            void (async () => {
-              await saveDraft(draft.accountId, draft.roomId, draft.body).catch(
-                sayFailure("approval.undoDiscard", "keeper couldn't restore the draft."),
-              );
-              draftsStore.getState().mark(draft.accountId, draft.roomId, true);
-              mirrorDraft(draft.accountId, draft.roomId, draft.body).catch(
-                logFailure("approval.mirrorDraft"),
-              );
-            })();
-          },
-        },
-      });
-    },
-    [removeRow],
-  );
-
-  // Save an inline edit: a trimmed-empty body discards (identical to ⌘⌫), otherwise
-  // persist via the normal draft save + mirror path.
-  const onSaveEdit = useCallback(
-    (draft: ApprovalDraftVm, nextBody: string) => {
-      setEditingKey(null);
-      if (nextBody.trim().length === 0) {
-        onDiscard(draft);
-        return;
-      }
-      if (nextBody === draft.body) {
-        return;
-      }
-      saveDraft(draft.accountId, draft.roomId, nextBody).catch(
-        sayFailure("approval.saveEdit", "keeper couldn't save the draft."),
-      );
-      mirrorDraft(draft.accountId, draft.roomId, nextBody).catch(
-        logFailure("approval.mirrorDraft"),
-      );
-      // Reflect the new body locally so the preview updates before the re-query.
-      setRows((prev) =>
-        prev.map((r) =>
-          r.accountId === draft.accountId && r.roomId === draft.roomId
-            ? { ...r, body: nextBody }
-            : r,
-        ),
-      );
-    },
-    [onDiscard],
-  );
 
   const isEmpty = rows.length === 0;
   // Another program's draft waits: the pane is not empty, whatever the person wrote.
@@ -296,7 +137,7 @@ export function ApprovalPane() {
             </p>
             <button
               type="button"
-              onClick={requery}
+              onClick={() => void requery()}
               className="rounded-md border border-border px-3 py-1.5 text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
             >
               Retry
@@ -341,16 +182,24 @@ export function ApprovalPane() {
                       <ApprovalRow
                         key={rowKey(draft.accountId, draft.roomId)}
                         draft={draft}
-                        editing={editingKey === rowKey(draft.accountId, draft.roomId)}
+                        editing={editing?.key === rowKey(draft.accountId, draft.roomId)}
                         // Roving tabindex: only the very first row in the whole pane
                         // (first row of the first group) is tab-reachable — a single
                         // tab stop for the list, not one per account group.
                         tabbable={groupIndex === 0 && index === 0}
-                        onEnterEdit={() => setEditingKey(rowKey(draft.accountId, draft.roomId))}
-                        onCancelEdit={() => setEditingKey(null)}
-                        onSaveEdit={(next) => onSaveEdit(draft, next)}
+                        onEnterEdit={() =>
+                          setEditing({
+                            key: rowKey(draft.accountId, draft.roomId),
+                            over: draft.body,
+                          })
+                        }
+                        onCancelEdit={() => setEditing(null)}
+                        onSaveEdit={(next) => {
+                          setEditing(null);
+                          onSaveEdit(draft, next, editing?.over);
+                        }}
                         onApprove={() => {
-                          void onApprove(draft);
+                          void sendWords(draft);
                         }}
                         onDiscard={() => onDiscard(draft)}
                       />

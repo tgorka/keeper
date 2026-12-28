@@ -63,12 +63,39 @@ with an open file on its stone. **Alt 1** to **Alt 5** are the flags everywhere 
 surrounding shell chrome such as the sidebar and banners, and on non-editing open files in stone or full screen (routing through the
 file's save guard). On Linux they belong to the flags whenever the River ground is mounted (non-room views such as
 Keeperbook and Companion keep view chords, and macOS keeps **⌘1** to **⌘5** for views and **Alt 1** to **Alt 5** for flags). Every
-room, the River itself, and Settings can be opened by name from the command palette (**⌘K** on a Mac, **Alt+K** on Linux; Notes keeps
+room, the River itself, and Settings can be opened by name from the search, from the command palette (`Commands` in `Options`; Notes keeps
 **⌘6** / **Alt+6**) and the macOS menu bar, gated by this device's capabilities and home. Raising keeper with its global summon
 hotkey leaves the window on the River or whichever room you were in; links (`keeper://`), notifications, tray note actions, start
 views, and an agent's `window.show` (whose **Back** restores the room that was open) all land over the River without losing drafts
 or mutating state when a room refuses to leave, and a room hidden by this device's home closes back to the River. On a map too small
 for the stone a view has full screen from the start.
+
+**Everything is in one list.** `Places` beside the path opens it on the stone: the views of keeper in the order of the menu, then
+every other place on the map, each once and with what it has to say. A press leads to the stone of a thing that has one, else to its
+view; `Full screen` beside such a row, or **Shift Enter**, opens the view of a thing that has both in full screen, this once: the size you
+chose for it stays. `River` is no row in it: `Back to river` is that way. The arrows, `Home`, `End` and the first
+letters move in it, also once you have scrolled, and then from what is in view; the row you used last has the focus the next time. `Escape`,
+wherever you are, `Back to river` and the first Back of any kind (the arrow in the bar, `Alt ←`, `[`, the mouse's button) close it and do
+nothing else, and you are where you were: what is under it stays as you left it, with what you wrote there. If the row you are on
+goes away, the one that takes its place has the focus. While it stands nothing under it hears a key, a press, a paste or a dropped file; the
+flags and their chords lead on, as every place in sight does. From a view it stands over that view, which makes way and
+comes back with its cursor; a row leads to another view in its place, after the same question about unsaved work as ever. The list is
+no step of Back. If it could not be loaded, keeper says so where you are, and the view is back. If the map cannot be opened, `Places` is in what stands instead of it, and `Close` closes the list there. In a node's own window, on a phone and on a
+tablet `Options` lists the places of the map.
+
+**One key is keeper's search**, `Alt K`, on a Mac `⌘K`: on the map, in an open file, in a view on the stone or in full screen, in a text
+field, beside the map. The bar has the cursor and what stands there makes way; `Escape` leads back, with the cursor where it was. It finds
+what is in your drives and, under `Places`, keeper's own places by name: `↓` leads to them, `←` and `→` move among them, and `↓` again leads to the results. `>` and a word finds the
+commands of the palette, and `Enter` runs the marked one; on a phone and a tablet, which have none, `>` is searched for like any text. What you write over a view asks that view nothing: only `Enter`, `↓` to
+the results or a press on one leads off it, after its question if it has one, and Back leads to it again. Under a dialog, in Keeperbook and
+the companion's own view, and without a River, the key opens the palette; T3 Code's own client keeps the keys it takes.
+
+**What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
+recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
+there); one that was paused by itself; a drive that is offline for long, was not read, or has files in
+two versions or not sent; incognito for every chat. A press leads there. On an ordinary day nothing stands there. On a map narrower than
+1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it. A view in full screen has it in
+its own bar, beside `Places`. That button says to who hears the screen how many places need them.
 
 **Settings stays on the River.** Opening the Settings stone lists the categories available on this device after any
 unapplied-setting warnings and their folder links, keeping the map's light, motion and pinned flags at the top level.
@@ -93,9 +120,25 @@ and cancelling an unsaved edit in a room or open file leaves nothing waiting beh
 **A file opens where it is pressed.** A conflict, something a connection found, an item of the inbox or a page of the calendar opens
 over the stone its row is on, and Back closes it to that row. A link in a note or a chat, and a file an agent shows you, open over the
 folder they lie in: the map goes there, and Back leads out by the folder to where you were. A folder is simply gone to. If you go on or
-begin to write while keeper is still looking, you are left alone; what an agent wanted to show waits with its sign. A file the map does
-not know yet opens in Files, and what you press inside Files stays there; pressing a file in Files that is open on the stone leads back
-to it, so that it is never open twice.
+begin to write while keeper is still looking, you are left alone; what an agent wanted to show waits with its sign. What you press inside
+Files stays there; pressing a file in Files that is open on the stone leads back to it, so that it is never open twice.
+
+**A file the map does not know yet opens the same way**, over its folder's stone, or where the map has no such folder over the stone you
+stand on. You read it, write in it and save it as any other. Renaming, deleting, a variant, a window of its own and asking about it need
+its place on the map: they come by themselves as soon as the map has the file, and your text, your cursor and where you were in it stay.
+
+**New notes and today's journal open here too.** `New Note`, `Today's Journal` and a recent note, from the menu, the palette, a shortcut or
+the tray, open over the stone you stand on with the cursor in the text, also without a connection. A note that the map has already opens over
+its folder. It is the editor of Notes, and it saves by itself: closing asks nothing and leads back to where you stood, and a new note in which you
+wrote nothing is gone again. If you stay in something you have not saved, no note is made; only one asked for from the tray is there already. A
+note is never open twice: in Notes its panel says that it is open on the River, and `Show it` leads there. `Open Note`, `Search Notes` and
+`Switch Vault` open Notes.
+
+**What waits to be sent has a stone, `Drafts`.** It is there while a program on this computer left a draft or you wrote
+something and did not send it. Its flag and its list say how many, for which room and whose, and never a word of a draft.
+Press one and it opens whole on the stone, where you change it, send it or throw it away, with the same questions and
+warnings as in Approvals; `Open in Approvals` under it has more room for a long one. Words of yours that are not finished
+go into the draft when you leave it. The notice of such a draft and the line in its chat lead here.
 
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
@@ -110,16 +153,17 @@ together on the right bank.
 
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
-| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; its settings, each with whose value it is |
+| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; `Find`, the whole archive with its search; its settings, each with whose value it is |
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; a day opens with its journal, an event with what is tied to it. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress, `File` puts it into its place, and `Undo` takes that back. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
+| Drafts | a stone of its own, while something waits; not where Approvals is hidden | how many programs' drafts wait to be sent, else how many of your own are not sent | programs' drafts first, then yours; one opens whole and is changed, sent or thrown away there |
 | Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar, with its saved file, changed files, pull requests, named notes, people and sessions beside it ([companion.md](companion.md)) |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections, Home's channel and features, and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
-| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
+| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive, which opens there with all that waits, was refused or is going up; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
 | Tokens | the module `tokens` of your own drive, else a stone of its own | how many tokens your agents used today | what their answers recorded, by agent and model, for today and for seven days, and what is not in it |
 | Logs | the module `logs` of your own drive, else a stone of its own | how many logs were sent, and how old the newest is | your devices, this one first: when it wrote its last line, and when each other one sent its log; each opens as its newest 500 lines; whether this device sends its own daily, and `Send log now` |
@@ -270,7 +314,7 @@ together on the right bank.
   can pin as much as you like (up to 200 beside those with a flag). Five flags fit: while there is room a pin gets one,
   after that it stands in Pins without, and a line above the map says so and offers `Give it a flag`. Only that asks
   which flag gives its place, and what gave it stays pinned.
-- **Pins** (also in Options) lists all of them. One press opens each as its own press does: a file over the map, and closing it
+- **Pins** (also in `Places`) lists all of them. One press opens each as its own press does: a file over the map, and closing it
   leads back to its row; a folder on the map; a feature's stone; a kept search's answer; a web page in the browser. `Show on
   the map` leads to a file's place instead. What is gone, or in a drive that is not on this device, says which and can only be
   unpinned.
@@ -331,6 +375,18 @@ can read it, and no log names what is in it. Turning it off empties it
 ([D-114](decisions/D-114-a-window-steps-back-and-the-device-remembers.md)). A node's own window shows the flags of folders,
 files and kept searches; features have theirs in keeper's main window. The web page has no flags and no history; Back,
 Forward, their lists and relationships work there.
+
+**A drive opens on the Sync stone.** Its row, a file that was not sent, and `more files` put `Sync › <drive>` there: the same as the Sync
+view says of it, with its folder and `Sync now` for that drive alone. `All drives` or `Escape` leads back to the row.
+
+**`Find` on the Recordings stone is the whole archive**, with the search, the filters and all that the Recordings view does with a recording:
+transcribe it, again too, or remove it, each asked about as there. A press on a recording's name opens it over the map. What you filtered
+stays while keeper is open, there and in the view, and is written nowhere. It is there on Linux too, wherever keeper's index on this
+device holds something; a recording that only a drive's server has is in the list of the stone alone.
+
+**`New Recording`** from the menu, the palette or the tray starts what you last chose to record and shows it on the Recordings stone; if you
+stay in something you have not saved, nothing starts. If keeper refuses it, the stone says why until you try again or leave it. A screen,
+an app or a camera is chosen in the Recording view, which `Screen, app or camera` on that stone and `Open Recording` open.
 
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
 recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in
@@ -519,6 +575,21 @@ What data cannot say, a place draws: `PlaceFace.draw` loads a component, and the
 - Its face is named in `PRESSED_PLACES` of the chunk check, and imports nothing of the map's own: what both use would leave the map's first
   chunk for one of its own. The stone hands it `Glyph` for that reason.
 
+### What opens on the stone in place of the list
+
+`PlaceFace.body` loads a component into the ordinary stone, under `crumb`, with `cancel` as the way back. A category of Settings, a drive of
+Sync (`src/components/sync/sync-stone-body.tsx`) and `Find` of Recordings are such bodies.
+
+- Draw what the feature's view draws, by the same component. A body leads on by the `onTarget` it is given, as a row does.
+- `drillOf` (`src/lib/places/drill.ts`) holds what is open and where the person comes back to, in memory, until the stone goes.
+- It reads what its feed reads and asks nothing beside it: `lookUpAll` and `syncAnswers` in `signals.ts` are what Sync's needs more.
+- The press loads it, so it is named in `ELSEWHERE` of the chunk check.
+- Its plain keys are its own; Alt, Ctrl and Meta go on to the map. Of a menu or a question it opens elsewhere on the page every key is its
+  own, and the mouse's Back and Forward too: nothing takes a question away while its answer is under way. Escape and Tab go on.
+
+`PlaceFace.refused` says why something asked for from elsewhere in keeper was not done: the feature holds it, puts it on every face the
+stone may have, and takes it back once it is not so any more. `recordings-here.ts` has the rule for a recording that did not begin.
+
 ### A view over the map
 
 The River is the ground of the views in `ROOMS` (`src/lib/room/rooms.ts`), and each stands in a room over it
@@ -538,7 +609,8 @@ and look at it on the stone at 1200 x 780 of map. A view lays itself out by its 
   `useKeptDraft` keeps needs no guard.
 - `within(step)` for a step back inside the view: Escape and Back take it first. An Escape you used yourself needs `preventDefault()` alone.
 - `need(px)` when the view has to be wider than its entry says, and `hold()` while the size must not change, as under a pen.
-- `leadToOpen({ domain, node })` before you open a file: `true` says that it is open under the room and that the person is led there.
+- `leadToOpen({ domain, node, entryId, path })` before you open a file, with what you know of it: `true` says that it is open under the room
+  and that the person is led there. Before you open a note ask `leadToOpenNote` (`src/lib/open-note.ts`), which also brings it from under an answer.
 - `bar` and `place` are typed and do nothing yet.
 
 The bar says the view's name, so the `h1` in the pane's own `<header>` is not drawn there. What you add to the map that leads somewhere
@@ -582,6 +654,18 @@ one: its host asks before it reloads the file or takes it to another window, and
 something is kept nowhere else. A listener on the window has to leave alone what is the map's: with the focus nowhere a key or
 a paste is the file's only while the pointer is in it, and never while it stands hidden under an answer
 (`src/components/keeperbook/page/use-whose.ts`).
+
+**A file has one name while it is open** (`LeafKey`, `src/lib/leaf-key.ts`): its node, or where the map had no node for it when it was opened
+its entry in a drive or the note it is in a vault (`bareLeaf`). In such a leaf that name stands where a node's id would, and `LeafViewer` is given the entry beside it (`entry`). When
+the graph moves, `follow-entry.ts` looks for the node, and the frame writes it beside the name (`OpenFileState.learn`), never in its place
+and not under a pen. So ask `knownLeaf(leaf)` before you do something with an open file's node: `null` is a file without one. Compare two
+open files with `isSameLeaf`, and never by `node.id`.
+
+**A note stands in the frame with its own editor** (`src/lib/contributions/note-in-frame.tsx`, brought by `JourneyShell.notes`). To open one from
+anywhere, call `src/lib/open-note.ts`, and for a new one `newNote`: it is made only once the room and the open file have let the person go
+and what shows it is loaded. The open file is closed as the new one opens, never before: a yes to leaving it holds for that file as it was.
+A conversation beside a file is kept in `localStorage` by an id (`keptAs`), never by a link that says where the file lies.
+What takes a note away for good says so with `tellNoteGone` (`src/lib/notes/gone.ts`): the frame closes it, and Back and Forward forget it.
 
 Keeperbook is the example (`src/components/keeperbook/page/keeperbook-page.tsx`). Its other parts reach the map through the
 shell (`JourneyShell.keeperbook`, the loaders of `src/components/keeperbook/river/river-parts.ts`), each a chunk of its own; a
@@ -762,9 +846,14 @@ The map draws it: flag, stone, strip on its folder, neighbours with named edges.
 | What is it really connected to? | `face.links` for its neighbours, `ties` for what stands in the river now. Never "it is pinned". A tie with `says` is said on that stone too, as a way to it |
 | What does it say when it could not be read? | that, in words: never zero, never "up to date" |
 
+A place is a row in the list of all places with its `title`, `icon` and `reading`, by itself (`src/lib/places/all-places.ts`). A
+feature that has a view of keeper's too is one row under the view's name once it is in `STONE_OF` there: the row, the search and the
+palette's `Open …` then lead to its stone, all by `src/lib/places/go-there.ts`.
+
 Rules the tests hold: `src/lib/places` imports only types from the map (keeper's first chunk holds no module of it); a
 feed measures only while `showingStore` has its id; nothing polls while the window is hidden; and no approval is given from
-a place, only the way to where its content can be read.
+a row, a flag or an edge, only the way to where its content can be read. The body of the Drafts stone is such a place: one
+draft stands there whole, above its Send (`src/components/approval/drafts-stone-body.tsx`).
 
 A drive is named by `driveName` (`src/lib/places/drive-name.ts`), never by its own name: a person knows it by its domain, and
 its own name is `main` in every domain of the owner's.

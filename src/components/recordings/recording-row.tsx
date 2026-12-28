@@ -97,6 +97,9 @@ export const RECORDINGS_REVEAL_LABEL = REVEAL_LABEL;
 /** The Play control's label — it hands the file to the system handler and stops caring. */
 export const RECORDINGS_PLAY_LABEL = "Play";
 
+/** What a press on a recording's name does, where keeper's own player opens it. */
+export const RECORDINGS_OPEN_LABEL = "Open";
+
 /** The copy control's label. */
 export const RECORDINGS_COPY_ID_LABEL = "Copy session id";
 
@@ -156,6 +159,8 @@ export interface RecordingRowProps {
   hit: RecordingHitVm;
   /** The meeting it is of, where it is tied to one (D-69). */
   meeting?: RecordingMeeting;
+  /** Opens it in keeper's own player, on the stone that has one: its name is what is pressed. */
+  onOpen?: () => void;
   /** Whether this platform has a user-visible file manager to reveal into. */
   canReveal: boolean;
   /** Reveal the session's folder (absent when `canReveal` is false). */
@@ -177,6 +182,7 @@ export interface RecordingRowProps {
 export function RecordingRow({
   hit,
   meeting,
+  onOpen,
   canReveal,
   onReveal,
   onPlay,
@@ -232,8 +238,26 @@ export function RecordingRow({
     <div className="flex flex-col gap-2 rounded-md border border-border px-3 py-2">
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-40 flex-1 flex-col gap-1">
-          <span className="truncate font-medium text-foreground text-sm">{headline}</span>
-          <span className="figures text-muted-foreground text-xs">{meta}</span>
+          {onOpen === undefined ? (
+            <>
+              <span className="truncate font-medium text-foreground text-sm">{headline}</span>
+              <span className="figures text-muted-foreground text-xs">{meta}</span>
+            </>
+          ) : (
+            <button
+              type="button"
+              // As a row of the map is marked: what opens over it gives the focus back here.
+              data-place-row={hit.sessionId}
+              className="group flex min-w-0 flex-col gap-1 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label={`${RECORDINGS_OPEN_LABEL}: ${headline}`}
+              onClick={onOpen}
+            >
+              <span className="truncate font-medium text-foreground text-sm group-hover:underline">
+                {headline}
+              </span>
+              <span className="figures text-muted-foreground text-xs">{meta}</span>
+            </button>
+          )}
           {meeting !== undefined && (
             <Button
               type="button"

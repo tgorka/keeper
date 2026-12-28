@@ -17,6 +17,7 @@ export const PLACE_ORDER = [
   "calendar",
   "inbox",
   "messages",
+  "drafts",
   "companion",
   "conversation",
   "pinned-companion",
@@ -93,10 +94,35 @@ export const showingStore = createStore<{ ids: readonly string[] }>(() => ({ ids
 /** Whether a map has drawn in this window: what may wait for that waits for this. */
 export const drawnStore = createStore<{ drawn: boolean }>(() => ({ drawn: false }));
 
-export function showPlaces(ids: readonly string[]): void {
-  // The map says what it shows once it has drawn, though it be nothing.
-  if (!drawnStore.getState().drawn) drawnStore.setState({ drawn: true });
+/** What the map says it shows, and what others show beside it: the list of places, the line at the right of a bar. */
+let onMap: readonly string[] = [];
+const beside = new Set<{ readonly ids: readonly string[] }>();
+
+function sayShown(): void {
+  const ids =
+    beside.size === 0 ? onMap : [...new Set([onMap, ...[...beside].map((one) => one.ids)].flat())];
   showingStore.setState((held) =>
     held.ids.length === ids.length && held.ids.every((id, at) => id === ids[at]) ? held : { ids },
   );
+}
+
+export function showPlaces(ids: readonly string[]): void {
+  // The map says what it shows once it has drawn, though it be nothing.
+  if (!drawnStore.getState().drawn) drawnStore.setState({ drawn: true });
+  onMap = ids;
+  sayShown();
+}
+
+/** What the line at the right of a bar shows itself as: what it speaks of is asked for wherever the person is. */
+export const THE_LINE = "the-line";
+
+/** Somebody sees how `ids` are though the map shows no flag or stone of theirs, until the answer is called. */
+export function showAlso(ids: readonly string[]): () => void {
+  const one = { ids };
+  beside.add(one);
+  sayShown();
+  return () => {
+    beside.delete(one);
+    sayShown();
+  };
 }

@@ -33,6 +33,13 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Conflict, "waits_in_inbox") => {
             "a file waits there in the inbox by now: ask again in a moment, and it becomes a proposal"
         }
+        // A put that would pass what somebody else wrote, on the drive or still on its way there.
+        (Code::Conflict, "files.changed") => {
+            "the file is not what these bytes were made from: another version is on the drive, or waits on this device to be sent. Read it again once it is sent, and put your change into that"
+        }
+        (Code::Conflict, "files.exists") => {
+            "a file of that name is there, or waits on this device to be sent: take another name, or change that one once it is sent"
+        }
         // A file's text, in pages (D-98).
         (Code::Refused, "not_your_own") => {
             "a file's text is read only in a drive that is its person's own, with nobody else in it"
@@ -204,6 +211,21 @@ mod tests {
         );
         assert_eq!(error.reason.as_deref(), Some("searches_running"));
         assert!(error.retryable);
+    }
+
+    /// A program whose put is refused hears which refusal it is and what to do,
+    /// and nothing of the file.
+    #[test]
+    fn a_put_that_is_refused_says_what_to_do_next() {
+        for (kind, next) in [
+            ("files.changed", "Read it again"),
+            ("files.exists", "take another name"),
+        ] {
+            let error = WireError::fixed(Code::Conflict, kind);
+            assert_eq!(error.reason.as_deref(), Some(kind));
+            assert!(error.message.contains(next), "{}", error.message);
+            assert!(!error.retryable);
+        }
     }
 
     #[test]

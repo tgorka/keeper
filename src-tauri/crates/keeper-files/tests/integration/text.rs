@@ -388,6 +388,25 @@ async fn a_reading_sends_nothing() {
     assert_eq!(dev.files().pending().expect("the queue").len(), 1);
 }
 
+/// A page is of the revision it names, which a citation goes by. That the person has
+/// written on since, and the drive has not got it yet, it says in words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_was_saved_here_since_is_told_of_beside_the_drives() {
+    let world = World::new();
+    world.put("tides.md", TIDES.as_bytes());
+    let dev = world.device();
+    let before = dev.read("tides.md").await;
+    assert_eq!(before.note, None);
+    dev.replica.set_online(false);
+    let input = json!({"drive": DRIVE, "path": "tides.md", "content": "eA=="});
+    answer(&dev.files(), "files.put", of(input)).expect("queued");
+    let page = dev.read("tides.md").await;
+    assert_eq!(page.text.as_deref(), Some(TIDES));
+    assert_eq!(page.revision, before.revision);
+    let note = page.note.expect("a note");
+    assert!(note.contains("not sent yet"), "{note}");
+}
+
 /// D-59 at this door: the inbox but for the person's own text, the other zones and
 /// the drive's own globs are outside content, in a field and in words; what a person
 /// filed is not. What cannot be judged is.
