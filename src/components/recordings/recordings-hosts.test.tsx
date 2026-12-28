@@ -54,6 +54,7 @@ import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import { recordingsVm } from "@/lib/places/recordings";
 import { forgetRecordingsHere, recordingsHere } from "@/lib/places/recordings-here";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { recordingsFilterStore } from "@/lib/stores/recordings-filter";
 import { transcriptionStore } from "@/lib/stores/transcription";
 import { type ListGeometry, withListGeometry } from "@/test/layout";
 
@@ -446,6 +447,74 @@ describe("Find on the stone alone", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(back).not.toHaveBeenCalled();
       expect(screen.getByText("Recordings › Find")).toBeInTheDocument();
+    });
+  });
+
+  describe("a kind that is still on its way", () => {
+    let slow: ((sorted: unknown) => void)[];
+    const answer = () =>
+      act(async () => {
+        for (const say of slow) {
+          say({
+            sorted: true,
+            stay: true,
+            unread: false,
+            drives: [{ profileId: "files-tg", recordings: [{ folder: "recordings/2026/Walk" }] }],
+          });
+        }
+      });
+    beforeEach(() => {
+      slow = [];
+      device.recordingsSorted.mockImplementation((only?: string) =>
+        only === undefined
+          ? Promise.resolve({ sorted: true, stay: true, drives: [], unread: false })
+          : new Promise((say) => slow.push(say)),
+      );
+    });
+    const button = (host: HTMLElement, name: string) => within(host).findByRole("button", { name });
+    const every = () => expect(recordingsFilterStore.getState()).toMatchObject(EVERY);
+    const EVERY = { kind: undefined, folders: undefined };
+
+    it("does not come back once the person asked for all, though they left and returned", async () => {
+      const first = render(<Stone />);
+      fireEvent.click(await button(first.container, "Conversations"));
+      first.unmount();
+      const again = render(<Stone />);
+      fireEvent.click(await button(again.container, "All"));
+      await answer();
+      every();
+      expect(await button(again.container, "All")).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("goes on for who left and returned without another press", async () => {
+      const first = render(<Stone />);
+      fireEvent.click(await button(first.container, "Conversations"));
+      first.unmount();
+      const again = render(<Stone />);
+      await button(again.container, "Conversations");
+      await answer();
+      expect(await button(again.container, "Conversations")).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+    });
+
+    it("undoes no press made meanwhile in the other host, nor the clearing of the filters", async () => {
+      const stone = render(<Stone />);
+      const view = render(<RecordingsPane />);
+      fireEvent.click(await button(view.container, "Conversations"));
+      fireEvent.click(await button(stone.container, "All"));
+      await answer();
+      every();
+
+      slow = [];
+      const search = within(stone.container).getByLabelText("Search recordings");
+      fireEvent.change(search, { target: { value: "nobody recorded this" } });
+      fireEvent.click(await button(view.container, "Conversations"));
+      fireEvent.click(await button(stone.container, "Clear filters"));
+      await answer();
+      every();
+      expect(search).toHaveValue("");
     });
   });
 

@@ -86,10 +86,11 @@ import { openRecording } from "@/lib/open-recording";
 import { foldersOf, RECORDING_KINDS } from "@/lib/recording-kinds";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import {
+  askForKind,
   filterRecordings,
   forgetRecordingsFilter,
-  recordingsFilterStore,
   useRecordingsFilter,
+  wantedKind,
 } from "@/lib/stores/recordings-filter";
 import {
   openTranscribeAFile,
@@ -184,48 +185,38 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
   const [transcriptPath, setTranscriptPath] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
 
-  const { query, tags, participant, startDate, endDate, durability, kind, folders } =
+  const { query, tags, participant, startDate, endDate, durability, kind, folders, kindNote } =
     useRecordingsFilter();
   // What the drives sort them into. The archive on this disk knows no kinds, so it is asked for the folders
   // the drives name; and where nothing is sorted there is nothing to offer.
-  const [sorted, setSorted] = useState(false);
-  // What could not be read of the kinds, said beside the count.
-  const [kindNote, setKindNote] = useState<string | null>(null);
-  // The kind a person pressed last, while it is still on its way: until it came another is listed.
-  const asked = useRef<{ only: RecordingsOf | undefined } | null>(null);
-  const wanted = useCallback(
-    () => (asked.current === null ? recordingsFilterStore.getState().kind : asked.current.only),
-    [],
-  );
+  // A kind that somebody asked for says that something is, before a slow drive does.
+  const [sorted, setSorted] = useState(() => wantedKind() !== undefined);
   const askKind = useCallback(async (only: RecordingsOf | undefined) => {
-    const mine = { only };
-    asked.current = mine;
-    if (only === undefined) {
-      // Every one: nobody has to be asked, least of all a drive that does not answer.
-      filterRecordings({ kind: undefined, folders: undefined });
-      setKindNote(null);
-    }
+    const answer = askForKind(only);
     try {
       const [said, profiles] = await Promise.all([
         recordingsSorted(only),
         only === undefined ? [] : recordingDestinationProfiles(),
       ]);
-      if (asked.current !== mine) return;
-      asked.current = null;
       setSorted(said.sorted);
-      if (only === undefined) return;
-      filterRecordings({ kind: only, folders: foldersOf(said, profiles) });
-      setKindNote(said.unread ? unreadKinds(only) : null);
+      answer(
+        // Every one: nobody had to be asked, least of all a drive that does not answer.
+        only === undefined
+          ? {}
+          : {
+              kind: only,
+              folders: foldersOf(said, profiles),
+              kindNote: said.unread ? unreadKinds(only) : null,
+            },
+      );
     } catch (raw) {
       logFailure("recordings.kinds")(raw);
       // What was listed stands, under the kind it is of.
-      if (asked.current !== mine) return;
-      asked.current = null;
-      if (only !== undefined) setKindNote(KINDS_UNREAD);
+      answer(only === undefined ? {} : { kindNote: KINDS_UNREAD });
     }
   }, []);
   // The kind that was listed when the person left is asked for again: what is of it may be more by now.
-  useEffect(() => void askKind(wanted()), [askKind, wanted]);
+  useEffect(() => void askKind(wantedKind()), [askKind]);
   const [hits, setHits] = useState<RecordingHitVm[]>([]);
   // How many sessions the filter matches in the whole archive, which is NOT
   // `hits.length` (Story 44.11): the engine's page stops at 200, so an archive
@@ -321,7 +312,7 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
       setReconcileNote(null);
       runSearch(filterRef.current);
       // A recording that came may be sorted by now, or be of the kind on screen.
-      void askKind(wanted());
+      void askKind(wantedKind());
     }).then(
       (stop) => {
         if (alive) {
@@ -338,7 +329,7 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
       alive = false;
       unlisten?.();
     };
-  }, [runSearch, askKind, wanted]);
+  }, [runSearch, askKind]);
 
   const reconcileNow = useCallback(() => {
     recordingsReconcileNow()
@@ -447,7 +438,7 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
             // whole of "it appears without a restart".
             onClick={() => {
               runSearch(filter);
-              void askKind(wanted());
+              void askKind(wantedKind());
             }}
           >
             {RECORDINGS_REFRESH_LABEL}
