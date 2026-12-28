@@ -21,6 +21,7 @@ const ROOTS = {
 /** What holds words that are not on the disk yet. Each is mounted under a root above, and nowhere else. */
 const HOLDS_WORDS = [
   "components/agents/session-view.tsx",
+  "components/approval/drafted-section.tsx",
   "components/approval/drafts-stone-body.tsx",
   "components/chat/composer.tsx",
   "components/graph-journey/leaf-viewer.tsx",

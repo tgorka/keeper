@@ -3,7 +3,7 @@
  * a list held in memory, for the rig and the tests. The rules are Rust's (`keeper-messages`).
  *
  * The mock shell reads `?drafts=some`: two for the rig's one room and one for a room nobody is in, and
- * three the person wrote and did not send. Without it none waits.
+ * four the person wrote and did not send. Without it none waits.
  */
 import type { ApprovalDraftVm } from "@/lib/ipc/client";
 import type { CoreError } from "@/lib/ipc/gen/CoreError";
@@ -62,9 +62,10 @@ export const UNKNOWN_DRAFT = refusal(
 
 /**
  * `messages.*` over `list`, by Rust's rules (`keeper-messages/src/lib.rs`): what was done with each
- * draft, a program that leaves one more, and a beginning nobody ended.
+ * draft, a program that leaves one more, and a beginning nobody ended. A step wakes whoever waits for the
+ * next list, and nothing orders the two answers: with `settlesAfterMs` its own comes so much later.
  */
-export function draftsFake(list: MessagesDraftVm[]) {
+export function draftsFake(list: MessagesDraftVm[], { settlesAfterMs = 0 } = {}) {
   let drafts = list;
   let revision = 1;
   let waiting: (() => void)[] = [];
@@ -129,7 +130,11 @@ export function draftsFake(list: MessagesDraftVm[]) {
       }
       return answer();
     },
-    "messages.settle": async (input) => settle(input as MessagesSettleInput),
+    "messages.settle": async (input) => {
+      const settled = settle(input as MessagesSettleInput);
+      if (settlesAfterMs > 0) await new Promise((resolve) => setTimeout(resolve, settlesAfterMs));
+      return settled;
+    },
   };
   const leave = (draft: MessagesDraftVm) => change([...drafts, draft]);
   return { operations, steps, leave, lapse };
@@ -151,8 +156,10 @@ export function ownDraftsFake(list: ApprovalDraftVm[]) {
       one.accountId === accountId && one.roomId === roomId;
   return {
     list: () => drafts,
-    set: ({ body, ...room }: Room & { body: string }) => {
+    get: (room: Room) => drafts.find(isOf(room))?.body ?? null,
+    set: ({ body, whereNone, ...room }: Room & { body: string; whereNone?: boolean }) => {
       const known = drafts.find(isOf(room));
+      if (known !== undefined && whereNone === true) return null;
       const named = known ?? rooms.find(isOf(room)) ?? { ...ownDraft(room.roomId, ""), ...room };
       drafts = [
         ...drafts.filter((one) => one !== known),
@@ -160,8 +167,11 @@ export function ownDraftsFake(list: ApprovalDraftVm[]) {
       ];
       return null;
     },
-    remove: (room: Room) => {
-      drafts = drafts.filter((one) => !isOf(room)(one));
+    /** Whether one stays: with `own` only a draft that reads as one of them goes. */
+    remove: ({ own, ...room }: Room & { own?: readonly string[] }) => {
+      const known = drafts.find(isOf(room));
+      if (known !== undefined && own?.includes(known.body) === false) return true;
+      drafts = drafts.filter((one) => one !== known);
       return false;
     },
   };
@@ -200,6 +210,8 @@ export const ownDrafts = ownDraftsFake(
           displayName: "Reading group",
           updatedTs: Date.now() - 30 * HOUR,
         }),
+        // Its account is not up yet, so nobody knows what it is called.
+        ownDraft("!unknown:example.org", "Are you there?", { updatedTs: Date.now() - 50 * HOUR }),
       ]
     : [],
 );

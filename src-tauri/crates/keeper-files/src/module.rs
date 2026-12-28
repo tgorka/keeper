@@ -5883,6 +5883,11 @@ mod tests {
                 }]),
                 open: Mutex::default(),
             };
+            // What the drives' folders are is published by whoever opened them
+            // before.
+            drop(Files::new(server, files_source.clone(), None, &layout).expect("opened before"));
+            let known = crate::read_only::verified_drives(&layout, server, domain)
+                .expect("published before the search");
             let answer = keeper_private::with_deadline(
                 Instant::now() + Duration::from_secs(60),
                 Arc::clone(&off),
@@ -5904,6 +5909,11 @@ mod tests {
                 after_cancel.load(Ordering::SeqCst),
                 0,
                 "query_drives must execute ZERO SQL after cancellation"
+            );
+            assert_eq!(
+                crate::read_only::verified_drives(&layout, server, domain)
+                    .expect("a search that is cut off takes nothing back"),
+                known
             );
         }
 

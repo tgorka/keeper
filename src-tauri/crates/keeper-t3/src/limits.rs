@@ -62,3 +62,6 @@ pub(crate) const NEIGHBOUR_PATH_SEGMENTS: usize = 64;
 pub(crate) const NEIGHBOUR_USER_MESSAGE_BYTES: usize = 16 * KIB;
 /// Most cumulative UTF-8 bytes inspected across user messages in one snapshot.
 pub(crate) const NEIGHBOUR_USER_MESSAGES_TOTAL_BYTES: usize = 128 * KIB;
+/// Most UTF-8 bytes of a user message looked at for the subject on its line 1:
+/// a title of 480 and a link of 1,024 end well before.
+pub(crate) const NEIGHBOUR_SUBJECT_LINE_BYTES: usize = 2 * KIB;

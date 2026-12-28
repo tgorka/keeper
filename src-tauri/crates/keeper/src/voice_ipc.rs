@@ -71,12 +71,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use keeper_core::failure::FailureOperation;
 use keeper_core::registry;
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceStateVm, VoiceUnavailableVm, VoiceWakeVm};
 use keeper_hq_client::sessions::AgentSessionRef;
 use keeper_hq_client::spoken::{HeardMark, HEARD_MARK_WAIT};
+#[cfg(any(test, target_os = "ios"))]
+use keeper_recordings::voice::away::Screen;
+use keeper_recordings::voice::away::{Away, Moment, AWAY_TOO_LONG};
 use keeper_recordings::voice::end_of_turn::Heard;
 use keeper_recordings::voice::events::VoiceEventKind;
 use keeper_recordings::voice::speech::Sentence;
@@ -127,6 +131,8 @@ struct Voice {
     /// Whether persisted voice settings (`voice.locale`, `voice.stop_phrase`)
     /// and turn-model loading have been seeded from `data_dir` yet.
     seeded: bool,
+    /// Since when keeper is off the screen. Only an iPhone and an iPad ever say so ([`seen`]).
+    away: Away,
 }
 
 /// Boot handles recorded during `.setup()` without touching SQLite,
@@ -154,6 +160,7 @@ fn voice() -> MutexGuard<'static, Voice> {
             data_dir: None,
             app: None,
             seeded: false,
+            away: Away::default(),
         })
     });
     // A poisoned lock means a transition panicked. The turn is a value the
@@ -389,6 +396,7 @@ fn transition(event: TurnEvent) {
 /// checked something under — so nothing moves the turn in between.
 fn transition_locked(mut voice: MutexGuard<'static, Voice>, event: TurnEvent) {
     ensure_seeded(&mut voice);
+    mind_away(&mut voice);
     let port = Arc::clone(&voice.port);
     let state_before = voice.turn.state().clone();
     let question_before = voice.turn.question();
@@ -1154,11 +1162,97 @@ pub fn announce_wake() {
     }
 }
 
+/// Both clocks, now. The second is the one that goes on while the device sleeps.
+fn now() -> Moment {
+    #[cfg(target_vendor = "apple")]
+    let clock = rustix::time::ClockId::Monotonic;
+    #[cfg(not(target_vendor = "apple"))]
+    let clock = rustix::time::ClockId::Boottime;
+    Moment {
+        wall: SystemTime::now(),
+        ticks: Duration::try_from(rustix::time::clock_gettime(clock)).unwrap_or_default(),
+    }
+}
+
+/// Once keeper was off the screen for too long no question is taken any more, and the microphone is let go
+/// as soon as no turn needs it: at once, or after the answer that is being read.
+fn mind_away(voice: &mut Voice) {
+    let over = voice.away.over(now);
+    voice.turn.shut(over.then_some(AWAY_TOO_LONG));
+    if over && voice.turn.armed() && matches!(voice.turn.state(), TurnState::Idle) {
+        tracing::info!("voice: keeper is off the screen for too long; listening ends");
+        arm(voice, None);
+    }
+}
+
+/// Whether it matters where keeper is: a phrase is armed or a turn runs, or keeper is away and is to be
+/// seen to come back.
+#[cfg(any(test, target_os = "ios"))]
+pub fn watched() -> bool {
+    if VOICE.get().is_none() {
+        return false;
+    }
+    let voice = voice();
+    let rests = matches!(
+        voice.turn.state(),
+        TurnState::Idle | TurnState::Failed { .. }
+    );
+    voice.turn.armed() || !rests || voice.away.is_open()
+}
+
+/// The system says where keeper is. Away for too long, a question that is still being heard ends here, as
+/// a room that talks on would never end it. Back again, the phrase is armed as its switch says. Voice
+/// that nobody has used yet has nothing to end.
+#[cfg(any(test, target_os = "ios"))]
+pub fn seen(screen: Screen) {
+    told(|away| away.seen(screen, now()));
+}
+
+/// The page says that keeper is back on the screen: nothing is refused any more, until the next look.
+#[cfg(any(test, target_os = "ios"))]
+pub fn back() {
+    told(Away::back);
+}
+
+/// Whether it is still to be seen that keeper is back.
+#[cfg(any(test, target_os = "ios"))]
+pub fn return_is_open() -> bool {
+    VOICE.get().is_some() && voice().away.is_open()
+}
+
+#[cfg(any(test, target_os = "ios"))]
+fn told(what: impl FnOnce(&mut Away)) {
+    if VOICE.get().is_none() {
+        return;
+    }
+    let mut voice = voice();
+    let (was_away, was_open) = (voice.away.is_away(), voice.away.is_open());
+    what(&mut voice.away);
+    mind_away(&mut voice);
+    if voice.away.over(now)
+        && matches!(
+            voice.turn.state(),
+            TurnState::Listening { .. } | TurnState::Finishing { .. }
+        )
+    {
+        transition_locked(voice, TurnEvent::Failed(AWAY_TOO_LONG.to_owned()));
+        return;
+    }
+    // Twice for one return: the system may have refused the microphone at the page's word already.
+    let is_back = (was_away && !voice.away.is_away()) || (was_open && !voice.away.is_open());
+    drop(voice);
+    if is_back {
+        voice_rearm();
+    }
+}
+
 /// Arm or disarm the turn for `wake` and carry the effects out on the port.
 /// A port that refuses to open for the phrase is reported through the turn,
 /// which releases whatever was half-opened; the choice itself stays
 /// recorded.
 fn arm(voice: &mut Voice, wake: Option<WakePhrase>) {
+    // Whoever asks for it: not while keeper is off the screen for too long.
+    let wake = wake.filter(|_| !voice.away.over(now));
     let effects = voice.turn.set_wake(wake);
     let port = Arc::clone(&voice.port);
     match keeper_recordings::voice::perform(&effects, port.as_ref(), voice.turn.wake(), &mut None) {
@@ -1358,6 +1452,10 @@ pub fn voice_locale_set(
 /// — and `keeper_recordings::voice::should_rearm` decides. Returns whether an arm
 /// was run; a refused arm is reported through the turn as ever.
 fn rearm_locked(voice: &mut Voice, data_dir: &Path) -> Result<bool, IpcError> {
+    if voice.away.over(now) {
+        tracing::debug!("voice: not re-arming while keeper is off the screen for too long");
+        return Ok(false);
+    }
     let intent = registry::get_voice_wake_enabled(data_dir).map_err(to_ipc_error)?;
     let armed = voice.turn.armed();
     // Short-circuit before probing `port.availability()`: when wake is off
@@ -1380,7 +1478,7 @@ fn rearm_locked(voice: &mut Voice, data_dir: &Path) -> Result<bool, IpcError> {
 }
 
 /// The re-arm entry point for what arrives with no `State` in hand: keeper
-/// back in front (`lib.rs`, `RunEvent::Resumed` on the phone and the main
+/// back in front (`lifecycle::came_back` on the phone and the main
 /// window's focus on the desktop) and the port's own resume. Never takes the
 /// lock on the caller's thread — the port's worker would deadlock on its
 /// own `start_listening`, and the event loop should not wait on a probe —
@@ -1469,8 +1567,9 @@ pub async fn voice_authorize() -> Result<Option<VoiceUnavailableVm>, IpcError> {
 /// `answer_sentence`, `answer_complete`, and the button's stop over them.
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use keeper_recordings::voice::away::LISTENS_AWAY;
     use keeper_recordings::voice::{VoicePlatform, VoiceUnavailable};
     use keeper_recordings::voice_reach::ReachAsk;
 
@@ -1485,6 +1584,8 @@ mod tests {
         availability_calls: AtomicUsize,
         locales_set: Mutex<Vec<Option<String>>>,
         spoken: Mutex<Vec<String>>,
+        /// Whether it was last told to listen, or to let the microphone go.
+        microphone: AtomicBool,
     }
 
     impl VoicePort for CountingPort {
@@ -1502,9 +1603,12 @@ mod tests {
             self.locales_set.lock().expect("lock").push(requested);
         }
         fn start_listening(&self, _wake: Option<&WakePhrase>) -> Result<(), VoiceUnavailable> {
+            self.microphone.store(true, Ordering::SeqCst);
             Ok(())
         }
-        fn stop_listening(&self) {}
+        fn stop_listening(&self) {
+            self.microphone.store(false, Ordering::SeqCst);
+        }
         fn voices(&self) -> Vec<String> {
             vec!["en-US".to_owned()]
         }
@@ -1650,6 +1754,76 @@ mod tests {
         assert_eq!(voice().turn.state(), &TurnState::Idle);
     }
 
+    /// keeper left the screen `ago`.
+    fn left(ago: Duration) {
+        let mut voice = voice();
+        voice.away = Away::default();
+        let wall = SystemTime::now() - ago;
+        voice.away.seen(Screen::Away, Moment { wall, ..now() });
+    }
+
+    /// Asked of the port, which has the microphone: that keeper calls itself idle lets nothing go.
+    #[test]
+    fn keeper_too_long_off_the_screen_lets_the_microphone_go_and_takes_no_question() {
+        let port = Arc::new(CountingPort::default());
+        let open = || port.microphone.load(Ordering::SeqCst);
+        let phrase = || WakePhrase::parse("hey nixie").ok();
+
+        // The answer is read to its end, and then nothing listens.
+        speaking_on(Arc::clone(&port));
+        left(LISTENS_AWAY - Duration::from_secs(30));
+        seen(Screen::Away);
+        assert!(open() && watched());
+        left(LISTENS_AWAY);
+        seen(Screen::Between);
+        assert_eq!(voice().turn.state(), &TurnState::Speaking);
+        assert_eq!(port.stopped_speaking.load(Ordering::SeqCst), 0);
+        // Spoken over, it is neither paused nor answered with another question.
+        transition(TurnEvent::SpeechDetected("and tomorrow".to_owned()));
+        transition(TurnEvent::FinalHeard("and tomorrow".to_owned()));
+        assert_eq!(voice().turn.state(), &TurnState::Speaking);
+        transition(TurnEvent::Silence);
+        assert!(!open() && !voice().turn.armed());
+        // Whoever asks, the phrase is not armed until keeper is back, which is still looked for.
+        arm(&mut voice(), phrase());
+        assert!(!open() && watched());
+        seen(Screen::Front);
+        arm(&mut voice(), phrase());
+        assert!(open());
+
+        // A question that is still being heard ends, however long the room talks on, and says why.
+        transition(TurnEvent::WakeMatched);
+        transition(TurnEvent::PartialHeard("and then they said".to_owned()));
+        left(LISTENS_AWAY);
+        seen(Screen::Away);
+        let reason = AWAY_TOO_LONG.to_owned();
+        assert_eq!(voice().turn.state(), &TurnState::Failed { reason });
+        assert!(!open());
+
+        // Back on the screen the button works at once, by the page's word; and if nobody came back, that
+        // word gives no more time.
+        back();
+        seen(Screen::Away);
+        assert!(voice().away.over(now));
+        back();
+        // Nothing is armed and no turn runs, and still it is looked for.
+        assert!(return_is_open() && watched());
+        seen(Screen::Front);
+        assert!(!return_is_open() && !watched());
+        transition(TurnEvent::WakeMatched);
+        transition(TurnEvent::FinalHeard("what time is it".to_owned()));
+        assert!(matches!(voice().turn.state(), TurnState::Heard { .. }));
+        transition(TurnEvent::Abandoned);
+
+        // Heard while nobody looked, the phrase starts nothing and the microphone goes.
+        seen(Screen::Front);
+        arm(&mut voice(), phrase());
+        left(LISTENS_AWAY);
+        transition(TurnEvent::PartialHeard("hey nixie".to_owned()));
+        assert_eq!(voice().turn.state(), &TurnState::Idle);
+        assert!(!open());
+    }
+
     #[test]
     fn lazy_seed_loads_persisted_locale_once_and_rearm_skips_probe_when_unarmed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1668,6 +1842,7 @@ mod tests {
             data_dir: Some(dir.path().to_path_buf()),
             app: None,
             seeded: false,
+            away: Away::default(),
         };
 
         // Lazy seed applies persisted locale once and is idempotent.

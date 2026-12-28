@@ -390,6 +390,11 @@ export interface PlaceFace {
   crumb?: string;
   /** One sentence under the title, or nothing. */
   lead?: string | null;
+  /**
+   * Read out as it comes, for what changes in the lead and must be heard. `null` while there is nothing to
+   * hear yet: a region is heard only when it stood before its words came.
+   */
+  heard?: string | null;
   fields?: PlaceField[];
   choices?: PlaceChoice[];
   /** Settings, each changed at once where it stands. */
@@ -403,6 +408,8 @@ export interface PlaceFace {
   done?: boolean;
   /** Restores a row's focus and scroll position after returning from a `crumb` sub-view. */
   returnTo?: PlaceReturn | null;
+  /** Why something asked for from elsewhere was not done, for as long as it holds. Another `at` is said anew. */
+  refused?: { readonly text: string; readonly at: number } | null;
   /**
    * Called when the ordinary `Stone` unmounts (leaving this place for another stone, folder, or
    * flag — never while a room opens over the River and keeps this stone mounted underneath).

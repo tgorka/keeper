@@ -3,6 +3,7 @@
  * the person chose, wherever they land; and nothing starts where they stay or do not arrive.
  */
 import { act, renderHook } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ipc = vi.hoisted(() => ({
@@ -18,7 +19,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 
 import { dispatchPaletteAction } from "@/components/command-palette/actions";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
-import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
+import { IDLE_RECORDING_STATUS, useRecordingSession } from "@/hooks/use-recording-session";
 import { openRecording } from "@/lib/open-recording";
 import { forgetRecordingsHere, recordingsHere } from "@/lib/places/recordings-here";
 import { resetRequestedPlaceForTest, useRequestedPlace } from "@/lib/places/requested-place";
@@ -226,14 +227,93 @@ describe("New Recording", () => {
     expect(ipc.recordingStart).not.toHaveBeenCalled();
   });
 
-  it("tells the stone of no session where none began", async () => {
-    ipc.recordingStart.mockRejectedValue(new Error("the screen may not be recorded"));
-    const { unmount } = map();
-    openRecording("new");
-    await settled();
-    // It looks for itself what became of it.
-    expect(recordingsHere.getState()).toMatchObject({ awaited: 1, started: null });
-    unmount();
+  describe("that is refused", () => {
+    const REFUSED = "the last recording is still being saved";
+    const said = vi.spyOn(toast, "message");
+    beforeEach(() => {
+      said.mockClear();
+      ipc.recordingStart.mockRejectedValue({ code: "internal", message: REFUSED });
+    });
+    /** Its own stone stands in the river, which this test does not draw. */
+    const onItsStone = () => {
+      const stone = document.createElement("div");
+      stone.dataset.placeStone = "recordings";
+      document.body.append(stone);
+      return () => stone.remove();
+    };
+
+    it("is said on the stone they landed on, in Rust's words, and no more once another one is asked for", async () => {
+      const gone = onItsStone();
+      const { unmount } = map();
+      openRecording("new");
+      await settled();
+      const refused = { text: "The last recording is still being saved." };
+      expect(recordingsHere.getState()).toMatchObject({ awaited: 1, started: null, refused });
+      expect(said).not.toHaveBeenCalled();
+      ipc.recordingStart.mockResolvedValue(STARTED);
+      openRecording("new");
+      await settled();
+      expect(recordingsHere.getState()).toMatchObject({ started: STARTED, refused: null });
+      unmount();
+      gone();
+    });
+
+    it("is said where they are by then, when they left the stone or landed in the view", async () => {
+      const { unmount } = map();
+      openRecording("new");
+      await settled();
+      expect(said).toHaveBeenLastCalledWith("The last recording is still being saved.");
+      unmount();
+
+      recordingsHere.setState({ stands: false });
+      openRecording("new");
+      await settled();
+      expect(view()).toBe("recording");
+      await vi.waitFor(() => expect(said).toHaveBeenCalledTimes(2));
+      expect(recordingsHere.getState().refused).toBeNull();
+    });
+
+    it("is said by the Recording view alone where the recorder failed before its first sound", async () => {
+      recordingsHere.setState({ stands: false });
+      // The view stands and has asked once: while none runs it asks nobody.
+      const { result, unmount } = renderHook(() => useRecordingSession());
+      await settled();
+      expect(result.current.status.state).toBe("idle");
+      const failed = { ...IDLE_RECORDING_STATUS, state: "failed" as const, error: REFUSED };
+      // Rust marks the session a moment after it answered the start.
+      ipc.recordingStatus.mockResolvedValue(failed).mockResolvedValueOnce({
+        ...IDLE_RECORDING_STATUS,
+        state: "preflight",
+        outputPath: "/rec/s2",
+      });
+      openRecording("new");
+      await vi.waitFor(() => expect(result.current.status).toEqual(failed));
+      await settled();
+      expect(said).not.toHaveBeenCalled();
+      unmount();
+    });
+
+    it("is said of the last one asked for, however late the answer to an earlier one comes", async () => {
+      const gone = onItsStone();
+      const { unmount } = map();
+      let refuse = (_raw: unknown) => {};
+      ipc.recordingStart.mockReturnValueOnce(
+        new Promise((_, no) => {
+          refuse = no;
+        }),
+      );
+      openRecording("new");
+      await settled();
+      ipc.recordingStart.mockResolvedValue(STARTED);
+      openRecording("new");
+      await settled();
+      refuse({ code: "internal", message: REFUSED });
+      await settled();
+      expect(recordingsHere.getState()).toMatchObject({ started: STARTED, refused: null });
+      expect(said).not.toHaveBeenCalled();
+      unmount();
+      gone();
+    });
   });
 });
 

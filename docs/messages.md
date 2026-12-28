@@ -354,8 +354,8 @@ what it is told, is in [local-api.md](local-api.md#a-draft-of-a-message-messages
   network, how many are in it and its address, the account it goes from, the door, the name the program gives itself, the
   session, where each link leads and whom the text calls (`src/lib/drafted-facts.tsx`, `drafted-text.ts`); a word that calls
   everybody in the room comes first and is never only counted. With several
-  accounts in the room the person picks one. With none there is only Discard. What the person changes is kept while the
-  window is open.
+  accounts in the room the person picks one. With none there is only Discard. What the person changes outlives a quit, a
+  lock and a stop (`editDrafted`): Rust keeps it with the texts nobody saved, and it stands in the draft again.
 - **On the map** the stone `Drafts` (`src/lib/places/drafts.tsx`, [river.md](river.md)) lists them and opens one whole: the same
   card with the same store behind it (`src/components/approval/drafts-stone-body.tsx`). The person's own unsent text is listed
   there too, and what a press does with it is Approvals' own code (`own-drafts.ts`): one list, one guard and one set of
@@ -384,9 +384,14 @@ what it is told, is in [local-api.md](local-api.md#a-draft-of-a-message-messages
 - Notifications has one row for all of them, which leads to the draft, or to the list where several wait, and holds none of
   their words.
 - **The person's own draft on the stone** wants a fresh look before Send when its text, room or account changed elsewhere
-  while it stood there. Words that are not finished go into the draft as the person leaves it, however they do. Where
-  the draft changed meanwhile, or cannot be written, they are kept beside it (`useKeptDraft`) and stand in the field
-  again; where it was sent or thrown away, they become the room's draft anew.
+  while it stood there. One rule, at the top of `own-drafts.ts`, says when the list is true and who may write over what.
+  An answer counts only when no write of a draft was under way as it was asked for. A text is written, sent or taken away
+  only over the words the person had before them, in Approvals and by Undo too: what the chat holds is read as the write's
+  turn comes (`replaceDraft` in `src/lib/draft-writes.ts`), and another text stays there. Unfinished words go into the
+  draft as the person leaves it, however they do, in the chat's one line of writes, so that its composer reads them. Where
+  they cannot, they are kept beside it; where the draft was sent or thrown away, they become the room's draft anew. Changed
+  words are in the draft before they are sent. A room whose name is not known yet is said in words, and nothing is sent
+  there.
 
 ## Bridged rooms and stand-ins
 
