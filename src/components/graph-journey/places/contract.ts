@@ -13,6 +13,7 @@
  * nothing by itself, and taking it down leaves what it leads to alone.
  */
 import type { ComponentType } from "react";
+import type { FieldMark } from "@/lib/field-marks";
 import type { SearchQuestion } from "../search-question";
 
 // ── What keeper keeps for the person on this device ──────────────────────────────────────────
@@ -275,6 +276,8 @@ export interface PlaceField {
   value: string;
   placeholder?: string;
   change(value: string): void;
+  /** Who answers for what is typed here when keeper quits or locks. Without it keeper does not say that all is kept. */
+  typed?: FieldMark;
 }
 
 /** What changes a setting. Each answers as an act does: a sentence refuses, and the old value stands. */
@@ -385,6 +388,11 @@ export interface PlaceFace {
   crumb?: string;
   /** One sentence under the title, or nothing. */
   lead?: string | null;
+  /**
+   * Read out as it comes, for what changes in the lead and must be heard. `null` while there is nothing to
+   * hear yet: a region is heard only when it stood before its words came.
+   */
+  heard?: string | null;
   fields?: PlaceField[];
   choices?: PlaceChoice[];
   /** Settings, each changed at once where it stands. */

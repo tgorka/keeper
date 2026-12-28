@@ -12,6 +12,7 @@ import { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import {
   accountSignIn,
   type DeviceNameVm,
@@ -117,6 +118,7 @@ export function DeviceNameSection({ open, onChanged }: { open: boolean; onChange
         }}
       >
         <Input
+          {...savedWhen(draft.trim() === vm.name)}
           aria-labelledby={`${id}-title`}
           aria-describedby={`${id}-source`}
           className="min-w-0 flex-1 basis-40"

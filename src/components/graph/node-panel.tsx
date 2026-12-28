@@ -28,6 +28,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import { graphEdit, graphIntentDismiss } from "@/lib/ipc/client";
 import type { GraphConnectionVm } from "@/lib/ipc/gen/GraphConnectionVm";
 import type { GraphEditVm } from "@/lib/ipc/gen/GraphEditVm";
@@ -720,6 +721,7 @@ function NodeHeader({
           }}
         >
           <Input
+            {...KEPT}
             aria-label="Title"
             value={title}
             onChange={(e) => {
@@ -817,6 +819,7 @@ function NodeHeader({
           }}
         >
           <Textarea
+            {...KEPT}
             aria-label="Description"
             value={description}
             onChange={(e) => {

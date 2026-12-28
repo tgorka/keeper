@@ -68,6 +68,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { IconHint } from "@/components/ui/tooltip";
 import { BAR_CLASS, useBarFold } from "@/hooks/use-bar-fold";
 import { useInlineSlash } from "@/hooks/use-inline-slash";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSlashMenu } from "@/hooks/use-slash-menu";
 import { useUnkeptFile } from "@/lib/close-edits";
@@ -78,9 +79,11 @@ import {
   loadDraft,
   markChatDraftQueued,
   saveDraft,
+  workLost,
   writesWhenAsked,
 } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import { formatFileSize } from "@/lib/file-size";
 import {
   attachmentPick,
@@ -93,13 +96,15 @@ import {
   loadRemoteDraft,
   mirrorDraft,
 } from "@/lib/ipc/client";
+import { threadText } from "@/lib/kept-between";
 import { asShownPhoto } from "@/lib/shown-photo";
-import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
+import { attachmentId, isTrayEmpty, type PendingAttachment } from "@/lib/stores/attachments";
 import type { PendingContext } from "@/lib/stores/composer";
 import {
   useConversationAttachments,
   useConversationComposer,
   useConversationStores,
+  useConversationTimeline,
 } from "@/lib/stores/conversation-stores";
 import { draftsStore, useRemoteDraft } from "@/lib/stores/drafts";
 import { useIncognito } from "@/lib/stores/incognito";
@@ -677,6 +682,8 @@ export function Composer({
   }, [clearOwnDraft]);
 
   useEffect(() => writesWhenAsked(() => flushDraft()), [flushDraft]);
+  // Files that are not sent are in this page alone.
+  useEffect(() => writesWhenAsked(() => isTrayEmpty(tray.getState())), [tray]);
 
   /**
    * Delete the persisted draft + its marker after a successful send / composer clear
@@ -767,6 +774,31 @@ export function Composer({
   // message re-prefills, but typing within one edit is not clobbered. The outgoing
   // draft is stashed first so cancel can restore it.
   const editTargetKey = pending?.mode === "edit" ? pending.targetKey : null;
+  // Neither of these is the room's draft: the new words of a sent message, and an answer in a thread.
+  const chat = draftLabel ?? "a chat";
+  /** The message that is edited, or was last: the words of another one are other words. */
+  const edited = useRef(editTargetKey);
+  if (editTargetKey !== null) edited.current = editTargetKey;
+  useKeptField({
+    of: JSON.stringify(["edited message", accountId, roomId, edited.current]),
+    name: `Edited message, ${chat}`,
+    account: accountId,
+    text: editTargetKey === null ? null : draft,
+    base: editPrefill ?? "",
+  });
+  const thread = useConversationTimeline((s) => s.thread);
+  useKeptField({
+    of: threadText(accountId, roomId, thread),
+    name: `Answer in a thread, ${chat}`,
+    account: accountId,
+    text:
+      transport !== "matrix" || keepsDraft
+        ? null
+        : editTargetKey === null
+          ? draft
+          : preEditDraft.current,
+    comesBack: true,
+  });
   const prefilledFor = useRef<string | null>(null);
   useUnkeptFile(editTargetKey !== null && draft !== (editPrefill ?? ""), undefined, "message");
   useEffect(() => {
@@ -1496,6 +1528,7 @@ export function Composer({
       }
     } catch (raw) {
       if (settleBatch(id)) {
+        workLost();
         throw raw;
       }
     } finally {
@@ -1897,6 +1930,7 @@ export function Composer({
           </>
         )}
         <Textarea
+          {...KEPT}
           ref={textareaRef}
           aria-label="Message"
           {...(inline.open

@@ -10,10 +10,12 @@
  */
 import { FileText, Loader2, ScrollText, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
+import { GivenUp, KeepsText } from "@/hooks/use-kept-field";
 import { useUnkeptFile } from "@/lib/close-edits";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import { driveKey, type Place } from "./atlas";
 import { sentenceOf } from "./core-sentence";
 import { DriveMark } from "./drive-marks";
@@ -75,6 +77,7 @@ function Asked({
   const field = useRef<HTMLTextAreaElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const open = useRef(true);
+  const isGivenUp = useRef(false);
 
   const { read, typed, error } = all[at];
   const before = read?.written?.text ?? "";
@@ -125,6 +128,8 @@ function Asked({
   }, [ready]);
 
   const close = () => {
+    // By now all that was typed is saved, or was asked for twice.
+    isGivenUp.current = true;
     if (last.current !== null) onComplete({ kind: "ruled", done: last.current });
     onClose();
   };
@@ -203,6 +208,18 @@ function Asked({
         data-testid="journey-rules-dialog"
         onKeyDown={(event) => event.stopPropagation()}
       >
+        <GivenUp value={isGivenUp}>
+          {places.map(({ drive, id: node }, index) => (
+            <KeepsText
+              key={driveKey(drive)}
+              of={JSON.stringify(["rules", driveKey(drive), node])}
+              name={`Rules of “${title}” in ${drive.domain}`}
+              text={all[index].typed}
+              base={all[index].read?.written?.text ?? ""}
+              putBack={(typed) => put(index, { typed })}
+            />
+          ))}
+        </GivenUp>
         <header className="journey-action-head">
           <h2 id={`${id}-title`} className="journey-action-title">
             <ScrollText className="size-4 shrink-0" aria-hidden />
@@ -245,6 +262,7 @@ function Asked({
               What agents have to keep to here
             </label>
             <textarea
+              {...KEPT}
               ref={field}
               id={`${id}-text`}
               className="journey-action-input journey-rules-text"

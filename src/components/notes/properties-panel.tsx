@@ -95,6 +95,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { SAVED_ON_LEAVING, savedWhen } from "@/lib/field-marks";
 import {
   type NoteFieldsReq,
   type NoteNodeVm,
@@ -1308,6 +1309,7 @@ function SuggestedProperty({
   return (
     <>
       <Input
+        {...SAVED_ON_LEAVING}
         aria-label={entry.key}
         list={listId}
         defaultValue={entry.text}
@@ -1506,6 +1508,7 @@ function PropertyControl({ entry, onChange }: PropertyControlProps) {
   const inputType = INPUT_TYPES[entry.kind];
   return (
     <Input
+      {...SAVED_ON_LEAVING}
       aria-label={entry.key}
       type={inputType}
       defaultValue={entry.text}
@@ -1727,6 +1730,7 @@ function NodeText({
   const [typed, setTyped] = useState<string | null>(null);
   return (
     <Input
+      {...savedWhen(typed === null)}
       aria-label={name}
       value={typed ?? held}
       className="h-7 flex-1 text-xs"

@@ -497,8 +497,12 @@ impl std::fmt::Debug for AboutDriveReply {
 /// Carries fixed variant names only: zero paths, URIs, titles, or identifiers.
 #[derive(Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AboutDriveError {
+    /// The node is not there to be asked about: said only by a source that
+    /// could be read and stood still meanwhile.
     #[error("about_node_unavailable")]
     Unavailable,
+    /// Nothing is known of it just now: its source was written meanwhile, or
+    /// could not be read. It may be asked for again.
     #[error("about_node_stale")]
     Stale,
     #[error("about_node_cancelled")]

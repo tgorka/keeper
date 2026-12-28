@@ -27,6 +27,7 @@ import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { roomsAt } from "@/lib/ipc/messenger/addresses";
 import { nextDrafts, settleDraft, waitingDrafts } from "@/lib/ipc/messenger/drafts";
+import { keepsTextsOf } from "@/lib/kept-store-texts";
 import { accountsStore } from "@/lib/stores/accounts";
 import { roomsStore } from "@/lib/stores/rooms";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -83,6 +84,20 @@ const NOTHING: ProposedDraftsState = {
 
 export const proposedDraftsStore = createStore<ProposedDraftsState>()(() => NOTHING);
 
+const keepEdits = keepsTextsOf(() => proposedDraftsStore.setState({ edits: {} }));
+proposedDraftsStore.subscribe(({ edits, drafts, rooms }, before) => {
+  if (edits === before.edits) return;
+  keepEdits.now(
+    (drafts ?? []).flatMap(({ id, room, text: base }) => {
+      const text = edits[id];
+      if (text === undefined || text === base) return [];
+      const name = `Draft of a program for ${rooms[room]?.[0]?.name ?? room}`;
+      const accounts = rooms[room]?.map(({ accountId }) => accountId);
+      return [{ of: `drafted ${id}`, name, text, base, accounts }];
+    }),
+  );
+});
+
 /** The revision of the list shown, and the newest one heard of: an older answer changes nothing. */
 let shown = 0;
 let newest = 0;
@@ -105,6 +120,8 @@ function show(drafts: readonly MessagesDraftVm[]): void {
     list.map(({ id, state }) => `${id} ${state}`).join(" ");
   if (rows(before ?? []) !== rows(drafts)) movedAtMs = Date.now();
   const stands = new Set(drafts.map(({ id }) => id));
+  // Done with in another window, or too old: what the person wrote in it nobody sent or gave up.
+  for (const id of Object.keys(edits)) if (!stands.has(id)) keepEdits.leave(`drafted ${id}`);
   proposedDraftsStore.setState({
     drafts,
     edits: Object.fromEntries(Object.entries(edits).filter(([id]) => stands.has(id))),
@@ -381,6 +398,7 @@ export function editDrafted(id: string, text: string | null): void {
 /** `id` left the list, by the answer whose list is `revision`. */
 function gone(id: string, revision: number): void {
   newest = Math.max(newest, revision);
+  editDrafted(id, null);
   show((proposedDraftsStore.getState().drafts ?? []).filter((draft) => draft.id !== id));
 }
 

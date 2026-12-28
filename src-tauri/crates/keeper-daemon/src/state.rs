@@ -74,6 +74,46 @@ pub const COMPANION_ENABLED: &str = keeper_companion_api::ENABLED_KEY;
 /// Whether this device shares what it uses with the person's others (D-91): kept
 /// here as `companion.enabled` is, set by the same `wire.settings_set`.
 pub const SHARE_FIGURES: &str = "device.share_figures";
+/// Explicit per-device opt-in for Story S2 (`settings_owner` pull and
+/// `settings_devices` binding without applying `settings_values`). Stored in
+/// `wire/state.db` and toggled only via window-only `window.call` (never on
+/// `wire.sock`).
+pub const ACCOUNT_SETTINGS_PREVIEW_OPT_IN: &str = "account.settings_preview_opt_in";
+/// Non-secret SHA-256 machine fingerprint handed in by the window when opting
+/// in to Story S2 binding so reinstall adoption matches `settings_devices.machine`.
+pub const ACCOUNT_SETTINGS_PREVIEW_MACHINE: &str = "account.settings_preview_machine";
+/// The bound `settings_devices.device_id` recorded by Story S2's opt-in bind
+/// (never mutated by read-only previews).
+pub const ACCOUNT_SETTINGS_BOUND_DEVICE_ID: &str = "account.settings_bound_device_id";
+/// Non-secret SHA-256 hash of `(iss, sub)` for the OIDC principal that granted
+/// Story S2 opt-in consent. Verified on startup/reopen so even a crash mid-sign-in
+/// or failed cleanup can never carry one person's consent, binding, or
+/// subject-derived fingerprint over to another person.
+pub const ACCOUNT_SETTINGS_PREVIEW_SUBJECT: &str = "account.settings_preview_subject";
+
+/// Process-local monotonic consent generation bumped on every Story S2 opt-in,
+/// opt-out, or forget commit in `wire/state.db`. Checked by `keeper-replica`'s
+/// `UnitExclusionPolicy` and `GatedTransport` to abort any in-flight or racing
+/// replica open/pull round that began under an obsolete consent decision.
+static PREVIEW_CONSENT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Current Story S2 consent generation in this process.
+#[must_use]
+pub fn preview_consent_generation() -> u64 {
+    PREVIEW_CONSENT_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Bump the Story S2 consent generation so any in-flight replica open or pull
+/// round re-reconciles against the new persisted consent state.
+pub fn bump_preview_consent_generation() -> u64 {
+    PREVIEW_CONSENT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Non-secret 64-hex SHA-256 hash identifying an OIDC principal `(iss, sub)`.
+#[must_use]
+pub fn preview_subject_hash(iss: &str, sub: &str) -> String {
+    keeper_core::org_account::session::preview_subject_hash(iss, sub)
+}
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// `meta`'s key that says [`AGENT_KEYS`] were copied (story E05 S2).
@@ -508,6 +548,12 @@ impl StateStore {
         self.changes.subscribe()
     }
 
+    /// Who is signed in changed, and with that what the store's rows allow: whoever
+    /// follows it looks again.
+    pub(crate) fn look_again(&self) {
+        self.changed();
+    }
+
     /// Lock-free monotonic generation bumped synchronously after every
     /// settings write (Story 3.4). Never touches SQLite or acquires `conn`.
     #[must_use]
@@ -766,6 +812,343 @@ impl StateStore {
     pub fn web(&self) -> bool {
         self.read("wire.web").as_deref() == Some("on")
     }
+
+    /// Fallible lookup of the raw stored Story S2 opt-in decision
+    /// (`Ok(Some("1"))` = opted in, `Ok(Some("0"))` = explicitly opted out,
+    /// `Ok(Some("unset"))` / `Ok(Some(""))` = present authoritative non-opted-in
+    /// row, `Ok(None)` = confirmed absent row, `Err(_)` = SQLite read failure).
+    ///
+    /// Preserves the distinction between a confirmed absent row (`Ok(None)`)
+    /// and a present empty/whitespace row (`Ok(Some(""))`) so empty
+    /// authoritative rows never fall back to stale mirrors.
+    pub fn try_account_settings_preview_opt_in_raw(&self) -> Result<Option<String>, StateError> {
+        Ok(self
+            .get(ACCOUNT_SETTINGS_PREVIEW_OPT_IN)?
+            .map(|value| value.trim().to_owned()))
+    }
+
+    /// Raw stored Story S2 opt-in decision (`Some("1")` = opted in,
+    /// `Some("0")` = explicitly opted out, `None` = never set or unreadable).
+    #[must_use]
+    pub fn account_settings_preview_opt_in_raw(&self) -> Option<String> {
+        self.read(ACCOUNT_SETTINGS_PREVIEW_OPT_IN)
+            .map(|value| value.trim().to_owned())
+    }
+
+    /// Whether this device explicitly opted in to Story S2 `settings_owner`
+    /// pull and `settings_devices` binding (default `false`: unopted devices
+    /// never subscribe `settings_owner` or write `settings_devices`).
+    #[must_use]
+    pub fn account_settings_preview_opted_in(&self) -> bool {
+        self.account_settings_preview_opt_in_raw().as_deref() == Some("1")
+    }
+
+    /// Fallible lookup of the non-secret machine fingerprint saved alongside
+    /// Story S2 opt-in.
+    pub fn try_account_settings_preview_machine(&self) -> Result<Option<String>, StateError> {
+        Ok(self
+            .get(ACCOUNT_SETTINGS_PREVIEW_MACHINE)?
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()))
+    }
+
+    /// Non-secret machine fingerprint saved alongside Story S2 opt-in, if any.
+    #[must_use]
+    pub fn account_settings_preview_machine(&self) -> Option<String> {
+        self.read(ACCOUNT_SETTINGS_PREVIEW_MACHINE)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Fallible lookup of the `settings_devices.device_id` bound under Story S2
+    /// opt-in.
+    pub fn try_account_settings_bound_device_id(&self) -> Result<Option<String>, StateError> {
+        Ok(self
+            .get(ACCOUNT_SETTINGS_BOUND_DEVICE_ID)?
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()))
+    }
+
+    /// The `settings_devices.device_id` bound under Story S2 opt-in, if any.
+    #[must_use]
+    pub fn account_settings_bound_device_id(&self) -> Option<String> {
+        self.read(ACCOUNT_SETTINGS_BOUND_DEVICE_ID)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Fallible lookup of the non-secret SHA-256 subject hash of the OIDC
+    /// principal that granted Story S2 opt-in consent, if any.
+    pub fn try_account_settings_preview_subject(&self) -> Result<Option<String>, StateError> {
+        Ok(self
+            .get(ACCOUNT_SETTINGS_PREVIEW_SUBJECT)?
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()))
+    }
+
+    /// One-time non-destructive startup seed from `keeper.db` into
+    /// `wire/state.db` using `INSERT OR IGNORE` inside one transaction so an
+    /// existing authoritative `'0'` or `'1'` row in `wire/state.db` can NEVER
+    /// be overwritten.
+    pub fn seed_account_settings_preview_opt_in_if_absent(
+        &self,
+        enabled: bool,
+        machine: Option<&str>,
+    ) -> Result<(), StateError> {
+        self.seed_account_settings_preview_opt_in_if_absent_with_subject(enabled, machine, None)
+    }
+
+    /// Like [`Self::seed_account_settings_preview_opt_in_if_absent`], also
+    /// preserving any consenting principal subject hash from `keeper.db`.
+    pub fn seed_account_settings_preview_opt_in_if_absent_with_subject(
+        &self,
+        enabled: bool,
+        machine: Option<&str>,
+        subject: Option<&str>,
+    ) -> Result<(), StateError> {
+        let flag = if enabled { "1" } else { "0" };
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)",
+                [ACCOUNT_SETTINGS_PREVIEW_OPT_IN, flag],
+            )
+            .map_err(|error| self.sqlite(error))?;
+        if inserted > 0 && enabled {
+            if let Some(fp) = machine.map(str::trim).filter(|fp| !fp.is_empty()) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)",
+                    [ACCOUNT_SETTINGS_PREVIEW_MACHINE, fp],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
+            if let Some(sub) = subject.map(str::trim).filter(|sub| !sub.is_empty()) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)",
+                    [ACCOUNT_SETTINGS_PREVIEW_SUBJECT, sub],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
+        }
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        drop(conn);
+        if inserted > 0 {
+            bump_preview_consent_generation();
+            self.changed();
+        }
+        Ok(())
+    }
+
+    /// Clear all per-account Story S2 preview state (`opt_in`, `machine`,
+    /// `bound_device_id`, and `subject`) atomically in one transaction when an
+    /// account or server is forgotten/switched so the next person starts
+    /// unopted with no stale binding or subject-derived fingerprint.
+    ///
+    /// Writes an explicit `"unset"` tombstone into `ACCOUNT_SETTINGS_PREVIEW_OPT_IN`
+    /// rather than deleting the row so desktop embedded mode (`wire::open_state`
+    /// and `account_move::preview_*_decision`) knows `wire/state.db` is
+    /// authoritative and NEVER falls back to a stale `keeper.db` mirror after a
+    /// daemon-only `hq_server_forget`.
+    pub fn clear_account_settings_preview_state(&self) -> Result<(), StateError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
+        tx.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, 'unset') \
+             ON CONFLICT(key) DO UPDATE SET value = 'unset'",
+            [ACCOUNT_SETTINGS_PREVIEW_OPT_IN],
+        )
+        .map_err(|error| self.sqlite(error))?;
+        tx.execute(
+            "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+            [
+                ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+                ACCOUNT_SETTINGS_BOUND_DEVICE_ID,
+                ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
+            ],
+        )
+        .map_err(|error| self.sqlite(error))?;
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        drop(conn);
+        bump_preview_consent_generation();
+        self.changed();
+        Ok(())
+    }
+
+    /// Enable or disable Story S2 opt-in (`settings_owner` pull +
+    /// `settings_devices` binding; never applies `settings_values`).
+    pub fn set_account_settings_preview_opt_in(
+        &self,
+        enabled: bool,
+        machine: Option<&str>,
+    ) -> Result<(), StateError> {
+        self.set_account_settings_preview_opt_in_for_subject(enabled, machine, None)
+    }
+
+    /// Like [`Self::set_account_settings_preview_opt_in`], atomically
+    /// recording (or clearing on opt-out) the consenting principal's non-secret
+    /// SHA-256 subject hash alongside the opt-in decision.
+    pub fn set_account_settings_preview_opt_in_for_subject(
+        &self,
+        enabled: bool,
+        machine: Option<&str>,
+        subject: Option<&str>,
+    ) -> Result<(), StateError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
+        if enabled {
+            let prev_subject: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    [ACCOUNT_SETTINGS_PREVIEW_SUBJECT],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| self.sqlite(error))?
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            let next_subject = subject
+                .map(str::trim)
+                .filter(|sub| !sub.is_empty())
+                .map(str::to_owned);
+            let principal_changed = prev_subject != next_subject;
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, '1') \
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [ACCOUNT_SETTINGS_PREVIEW_OPT_IN],
+            )
+            .map_err(|error| self.sqlite(error))?;
+            if principal_changed {
+                // Never inherit a previous principal's cached binding or
+                // machine fingerprint across principal transitions (P0 #2).
+                tx.execute(
+                    "DELETE FROM settings WHERE key IN (?1, ?2)",
+                    [
+                        ACCOUNT_SETTINGS_BOUND_DEVICE_ID,
+                        ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+                    ],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
+            if let Some(fp) = machine.map(str::trim).filter(|fp| !fp.is_empty()) {
+                tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [ACCOUNT_SETTINGS_PREVIEW_MACHINE, fp],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
+            if let Some(sub) = next_subject.as_deref() {
+                tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [ACCOUNT_SETTINGS_PREVIEW_SUBJECT, sub],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            } else {
+                tx.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    [ACCOUNT_SETTINGS_PREVIEW_SUBJECT],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, '0') \
+                 ON CONFLICT(key) DO UPDATE SET value = '0'",
+                [ACCOUNT_SETTINGS_PREVIEW_OPT_IN],
+            )
+            .map_err(|error| self.sqlite(error))?;
+            // Delete machine fingerprint, consenting subject, AND cached bound
+            // device ID on opt-out so a disqualified binding can never survive
+            // or be returned in `OptInAnswer` (P0 #2).
+            tx.execute(
+                "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+                [
+                    ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+                    ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
+                    ACCOUNT_SETTINGS_BOUND_DEVICE_ID,
+                ],
+            )
+            .map_err(|error| self.sqlite(error))?;
+        }
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        drop(conn);
+        bump_preview_consent_generation();
+        self.changed();
+        Ok(())
+    }
+
+    /// Record the `settings_devices.device_id` bound under Story S2 opt-in;
+    /// no-op when already stored identically so idle wakes do not loop.
+    pub fn set_account_settings_bound_device_id(&self, device_id: &str) -> Result<(), StateError> {
+        if self.account_settings_bound_device_id().as_deref() == Some(device_id) {
+            return Ok(());
+        }
+        self.set(ACCOUNT_SETTINGS_BOUND_DEVICE_ID, device_id)
+    }
+}
+
+/// Whether `data_dir` is currently open for account settings preview and sync
+/// work (Story S2 single lock seam). Delegates directly to the startup
+/// encryption state ([`keeper_keyed::is_dir_shut`]): plain unprotected devices
+/// always return `true`, and locked protected devices fail closed (`false`).
+#[must_use]
+pub fn may_work_now(data_dir: &Path) -> bool {
+    #[cfg(test)]
+    if test_shut::is_shut(data_dir) {
+        return false;
+    }
+    !keeper_keyed::is_dir_shut(data_dir)
+}
+
+/// Plain refusal sentence returned when [`may_work_now`] is `false`.
+#[must_use]
+pub fn locked_sentence() -> &'static str {
+    keeper_keyed::Why::Locked.sentence()
+}
+
+#[cfg(test)]
+pub(crate) mod test_shut {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static SHUT_DIRS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn key(dir: &Path) -> PathBuf {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(crate) struct Guard(PathBuf);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = map.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        }
+    }
+
+    /// Mark `dir` shut for [`super::may_work_now`] for the lifetime of the
+    /// returned guard without mutating global `keeper_keyed` state.
+    pub(crate) fn shut(dir: &Path) -> Guard {
+        let k = key(dir);
+        let mut map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        *map.entry(k.clone()).or_insert(0) += 1;
+        Guard(k)
+    }
+
+    pub(crate) fn is_shut(dir: &Path) -> bool {
+        let k = key(dir);
+        let map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        map.keys().any(|root| k.starts_with(root))
+    }
 }
 
 /// `daemon.mode` before anything is created (KD/AD-1): `None` when
@@ -783,6 +1166,250 @@ pub fn mode_before_state(lock: &DataLock) -> Result<Option<DaemonMode>, StateErr
         .find_map(|(_, value)| DaemonMode::parse(value.trim()))
         .unwrap_or(DaemonMode::Embedded);
     Ok(Some(mode))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StateFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn state_file_stamp(path: &Path) -> Result<Option<StateFileStamp>, StateError> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StateError::Io {
+            path: path.to_path_buf(),
+            error,
+        }),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            Err(StateError::Io {
+                path: path.to_path_buf(),
+                error: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "wire/state.db (or sidecar) is a symbolic link or not a regular file",
+                ),
+            })
+        }
+        Ok(meta) => {
+            #[cfg(unix)]
+            let (dev, ino, ctime, ctime_nsec) = {
+                use std::os::unix::fs::MetadataExt as _;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            };
+            Ok(Some(StateFileStamp {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+                #[cfg(unix)]
+                ctime,
+                #[cfg(unix)]
+                ctime_nsec,
+            }))
+        }
+    }
+}
+
+fn state_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn state_readonly_uri(path: &Path, query: &str) -> Result<String, StateError> {
+    let raw = path.to_str().ok_or_else(|| StateError::Io {
+        path: path.to_path_buf(),
+        error: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is not valid UTF-8"),
+    })?;
+    #[cfg(windows)]
+    let normalized = {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/");
+        if stripped.starts_with('/') {
+            stripped
+        } else {
+            format!("/{stripped}")
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = raw.to_owned();
+
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    for ch in normalized.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    Ok(format!("file:{encoded}?{query}"))
+}
+
+fn is_state_readonly_cantinit(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.extended_code == rusqlite::ffi::SQLITE_READONLY_CANTINIT
+    )
+}
+
+fn query_state_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if table.is_none() {
+        return Ok(None);
+    }
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+}
+
+/// Strictly read-only single-key lookup against `<data_dir>/wire/state.db`'s
+/// `settings` table with **zero** filesystem mutations (never creates `-wal` or
+/// `-shm` sidecar files on a checkpointed WAL database, never ignores an
+/// uncheckpointed WAL, and refuses symlinks fail-closed).
+///
+/// Returns `Ok(None)` when `data_dir`, `wire/`, `wire/state.db`, the `settings`
+/// table, or `key` does not exist yet.
+pub fn read_setting_readonly(data_dir: &Path, key: &str) -> Result<Option<String>, StateError> {
+    let path = data_dir.join(STATE_DB);
+    if let Some(wire_dir) = path.parent() {
+        match std::fs::symlink_metadata(wire_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(StateError::Io {
+                    path: wire_dir.to_path_buf(),
+                    error,
+                });
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err(StateError::Io {
+                    path: wire_dir.to_path_buf(),
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "wire directory is a symbolic link or not a directory",
+                    ),
+                });
+            }
+            Ok(_) => {}
+        }
+    }
+    if state_file_stamp(&path)?.is_none() {
+        return Ok(None);
+    }
+    let dir = std::fs::canonicalize(data_dir).map_err(|error| StateError::Io {
+        path: data_dir.to_path_buf(),
+        error,
+    })?;
+    let db_path = dir.join(STATE_DB);
+    let wal_path = state_sidecar_path(&db_path, "-wal");
+    let shm_path = state_sidecar_path(&db_path, "-shm");
+    store::opened(STATE_DB);
+    let sqlite = |error| StateError::Sqlite {
+        path: db_path.clone(),
+        error,
+    };
+    let flags = OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+    for attempt in 0..3 {
+        let Some(stamp_before) = state_file_stamp(&db_path)? else {
+            return Ok(None);
+        };
+        let wal_before = state_file_stamp(&wal_path)?;
+        let shm_before = state_file_stamp(&shm_path)?;
+        let wal_len_before = wal_before.as_ref().map_or(0, |s| s.len);
+
+        if wal_before.is_none() || (wal_len_before == 0 && shm_before.is_none()) {
+            let uri = state_readonly_uri(&db_path, "mode=ro&immutable=1")?;
+            let conn = Connection::open_with_flags(&uri, flags).map_err(sqlite)?;
+            let result = query_state_setting(&conn, key);
+            drop(conn);
+            let stamp_after = state_file_stamp(&db_path)?;
+            let wal_after = state_file_stamp(&wal_path)?;
+            let shm_after = state_file_stamp(&shm_path)?;
+            let sidecars_unchanged = if wal_before.is_none() {
+                wal_after.is_none() && shm_after == shm_before
+            } else {
+                wal_after.as_ref().map_or(0, |s| s.len) == 0 && shm_after.is_none()
+            };
+            if stamp_after.as_ref() == Some(&stamp_before) && sidecars_unchanged {
+                return result.map_err(sqlite);
+            }
+            continue;
+        }
+
+        if wal_len_before > 0 && shm_before.is_none() {
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            return Err(StateError::Io {
+                path: db_path,
+                error: std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "wire/state.db has an uncheckpointed WAL without a shared-memory index; \
+                     refusing to create sidecar files during read-only inspection",
+                ),
+            });
+        }
+
+        let uri = state_readonly_uri(&db_path, "mode=ro&readonly_shm=1")?;
+        let conn = Connection::open_with_flags(&uri, flags).map_err(sqlite)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
+        let _ = conn.pragma_update(None, "query_only", "ON");
+        match query_state_setting(&conn, key) {
+            Ok(value) => return Ok(value),
+            Err(error) if is_state_readonly_cantinit(&error) => {
+                drop(conn);
+                let wal_now = state_file_stamp(&wal_path)?;
+                if wal_now.as_ref().map_or(0, |s| s.len) > 0 {
+                    return Err(sqlite(error));
+                }
+                let Some(immutable_before) = state_file_stamp(&db_path)? else {
+                    return Ok(None);
+                };
+                let imm_uri = state_readonly_uri(&db_path, "mode=ro&immutable=1")?;
+                let imm_conn = Connection::open_with_flags(&imm_uri, flags).map_err(sqlite)?;
+                let result = query_state_setting(&imm_conn, key);
+                drop(imm_conn);
+                let immutable_after = state_file_stamp(&db_path)?;
+                let wal_after = state_file_stamp(&wal_path)?;
+                if immutable_after.as_ref() == Some(&immutable_before)
+                    && wal_after.as_ref().map_or(0, |s| s.len) == 0
+                {
+                    return result.map_err(sqlite);
+                }
+            }
+            Err(error) => return Err(sqlite(error)),
+        }
+    }
+
+    Err(StateError::Io {
+        path: db_path,
+        error: std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "wire/state.db changed concurrently during read-only inspection",
+        ),
+    })
 }
 
 /// `keys`' values in `<data_dir>/keeper.db`'s `settings` table, opened

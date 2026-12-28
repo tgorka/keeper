@@ -55,6 +55,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useUnkeptFile } from "@/lib/close-edits";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
+import { KEPT } from "@/lib/field-marks";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
 import {
   recordingNoteStub,
@@ -568,6 +569,7 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
         </p>
       </div>
       <Textarea
+        {...KEPT}
         ref={bodyRef}
         className="min-h-24 text-sm"
         data-testid={NOTE_STUB_BODY_TESTID}

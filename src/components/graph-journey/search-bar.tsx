@@ -50,6 +50,7 @@ import {
   useCypherHelp,
 } from "./use-search";
 import "./search-bar.css";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 
 /** Where a query is written, whichever panel holds it. */
 const QUERY_FIELD = ".journey-cypher :is(textarea, [contenteditable='true'])";
@@ -161,6 +162,7 @@ function PlainQuery({ query, onChange, onRun, onLeave }: CypherPanelProps) {
   return (
     <div className="journey-cypher">
       <textarea
+        {...NOTHING_TO_KEEP}
         className="journey-cypher-field"
         aria-label="Cypher query"
         rows={3}

@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ACCOUNT_OFFERS_TITLE, offerUrlHost } from "@/lib/account-offers";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP, SECRET } from "@/lib/field-marks";
 import type {
   AccountVm,
   IpcError,
@@ -440,6 +441,7 @@ function PasswordTab({
       <div className="flex flex-col gap-2">
         <Label htmlFor="homeserver">Homeserver</Label>
         <Input
+          {...NOTHING_TO_KEEP}
           id="homeserver"
           name="homeserver"
           type="text"
@@ -453,6 +455,7 @@ function PasswordTab({
       <div className="flex flex-col gap-2">
         <Label htmlFor="username">Username</Label>
         <Input
+          {...NOTHING_TO_KEEP}
           id="username"
           name="username"
           type="text"
@@ -466,6 +469,7 @@ function PasswordTab({
       <div className="flex flex-col gap-2">
         <Label htmlFor="password">Password</Label>
         <Input
+          {...SECRET}
           ref={passwordField}
           id="password"
           name="password"
@@ -706,6 +710,7 @@ function BeeperTab({ addMode, addAccount, onDone }: TabProps) {
       <div className="flex flex-col gap-2">
         <Label htmlFor="beeper-email">Email</Label>
         <Input
+          {...NOTHING_TO_KEEP}
           id="beeper-email"
           name="beeper-email"
           type="email"
@@ -722,6 +727,7 @@ function BeeperTab({ addMode, addAccount, onDone }: TabProps) {
         <div className="flex flex-col gap-2">
           <Label htmlFor="beeper-code">Login code</Label>
           <Input
+            {...SECRET}
             id="beeper-code"
             name="beeper-code"
             type="text"

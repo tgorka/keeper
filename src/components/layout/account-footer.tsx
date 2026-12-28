@@ -74,6 +74,7 @@ import { accountHueVar } from "@/lib/account-hue";
 import { initials } from "@/lib/account-initials";
 import { isBeeperAccount } from "@/lib/beeper";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import {
   type AccountVm,
   type ConnectionStatus,
@@ -238,8 +239,9 @@ function SignOutDialog({
       // On success this row unmounts (account removed); no need to close.
     } catch (raw) {
       logFailure("account.signOut")(raw);
-      // A cleanup failure keeps the account signed in; close for a retry.
-      close();
+      // A cleanup failure keeps the account signed in, which is said here.
+      setSigningOut(false);
+      setError("Could not sign out. Please try again.");
     }
   }
 
@@ -286,18 +288,19 @@ function SignOutDialog({
         {armed && (
           <div className="flex flex-col gap-2">
             <Input
+              {...NOTHING_TO_KEEP}
               aria-label={`Type ${userId} to confirm deletion`}
               autoComplete="off"
               value={typedIdentity}
               onChange={(event) => setTypedIdentity(event.target.value)}
               className={FOCUS_RING}
             />
-            {error && (
-              <p role="alert" className="text-destructive text-sm">
-                {error}
-              </p>
-            )}
           </div>
+        )}
+        {error && (
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
         )}
 
         <AlertDialogFooter className="sm:flex-col sm:items-stretch sm:gap-2">
@@ -348,7 +351,10 @@ function SignOutDialog({
                   type="button"
                   variant="secondary"
                   disabled={signingOut}
-                  onClick={() => setArmed(true)}
+                  onClick={() => {
+                    setArmed(true);
+                    setError(null);
+                  }}
                 >
                   …and delete this Account's archive
                 </Button>

@@ -15,6 +15,7 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
 import { keptDraftsChanged } from "./close-edits";
+import { followEnds, isEnded } from "./kept-accounts";
 import { HeldWords, markPreAnswerEdit, type Turn, turnNow } from "./kept-texts";
 
 /** Unsaved text and what it belongs to: a key no other thing a person edits has. */
@@ -122,8 +123,9 @@ const domainFor = (kind?: Unsaved["kind"]) =>
 
 /**
  * Keeps what `unsaved` answers when the editor goes away: while the person is taken elsewhere, or
- * with `always` however it goes. Returns `bind()` to lock this editor's turn synchronously on the
- * first dirty edit so a pre-answer identity transition can never misattribute words typed early.
+ * with `always` however it goes, or `"never"`: such an editor is asked only while it stands. Returns
+ * `bind()` to lock this editor's turn synchronously on the first dirty edit so a pre-answer identity
+ * transition can never misattribute words typed early.
  */
 function nextMountedVersion(entry: MountedDraft, text: string, explicit?: number): number {
   if (explicit !== undefined) return explicit;
@@ -135,7 +137,7 @@ function nextMountedVersion(entry: MountedDraft, text: string, explicit?: number
 
 export function useKeptDraft(
   unsaved: () => (Unsaved & { words?: HeldWords; version?: number }) | null,
-  always = false,
+  always: boolean | "never" = false,
 ): () => void {
   const latest = useRef(unsaved);
   const meta = useRef<Partial<Pick<Unsaved, "kind" | "key" | "name">>>({});
@@ -159,7 +161,7 @@ export function useKeptDraft(
     mounted.add(entry);
     return () => {
       mounted.delete(entry);
-      const left = always || leaving ? latest.current() : null;
+      const left = always !== "never" && (always || leaving) ? latest.current() : null;
       if (left !== null) {
         const { words: own, version, ...rest } = left;
         const ver = nextMountedVersion(entry, rest.text, version);
@@ -354,6 +356,10 @@ export function discardDraft(draft: KeptDraft): void {
     keptDraftsChanged(kept.values());
   }
 }
+
+followEnds(() => {
+  for (const draft of [...kept.values()]) if (isEnded(draft.words.nodeId)) discardDraft(draft);
+});
 
 /**
  * The device's account or its domains changed: what was kept of any is forgotten, also of those that

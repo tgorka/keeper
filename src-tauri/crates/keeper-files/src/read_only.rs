@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, SystemTime};
 
 use keeper_files_api::rows::Entry as FileEntry;
@@ -106,19 +106,57 @@ pub fn clear_bindings_cache() {
     bump_bindings_revision();
 }
 
-/// Invalidate any cached [`LocalStore`] binding snapshot for `db_path` and
-/// advance [`bindings_revision`]. Subsequent read-only lookups on an existing
+/// Invalidate any cached [`LocalStore`] binding snapshot for `db_path`, and
+/// advance [`bindings_revision`] where there was one. Subsequent read-only lookups on an existing
 /// store fail closed until an authorized store owner publishes a coherent
 /// snapshot.
 pub fn invalidate_bindings(db_path: &Path) {
     let key = cache_path_key(db_path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    bindings_cache()
+    forget_locked(&key);
+}
+
+/// [`invalidate_bindings`] of `key` for whoever holds its [`path_lock`]. Where
+/// nothing is published nothing is taken back, and nobody is told: whoever
+/// asks again for a locked folder would be told by his own question to ask
+/// again.
+fn forget_locked(key: &Path) {
+    let published = bindings_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(&key);
-    bump_bindings_revision();
+        .remove(key);
+    if published.is_some() {
+        bump_bindings_revision();
+    }
+}
+
+/// How long between two looks at whether a writer of this program is done.
+const WRITER_AGAIN: Duration = Duration::from_millis(1);
+
+/// Waits for `lock`, a [`path_lock`], which is held as long as somebody writes
+/// into the store; `None` once the deadline of this thread is over.
+fn before_deadline<'a>(lock: &'a Mutex<()>, key: &Path) -> Option<MutexGuard<'a, ()>> {
+    if !keeper_private::under_deadline() {
+        return Some(lock.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if keeper_private::deadline_over() => return None,
+            Err(TryLockError::WouldBlock) => wait_a_turn(key),
+        }
+    }
+}
+
+/// One turn of waiting for the [`path_lock`] of `key`.
+fn wait_a_turn(key: &Path) {
+    #[cfg(test)]
+    tests::invoke_waiting_hook(key);
+    #[cfg(not(test))]
+    let _ = key;
+    std::thread::sleep(WRITER_AGAIN);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,7 +524,9 @@ fn read_all_bindings_tx(tx: &rusqlite::Transaction<'_>) -> Result<RawFileBinding
 /// Refresh the in-memory bindings cache from an open [`LocalStore`] connection
 /// after opening or committing a change. Bumps [`BINDINGS_REVISION`] when
 /// `force_bump` is `true`, the cached bindings changed, or freshness could not
-/// be verified (in which case the cached entry is invalidated).
+/// be verified (in which case the cached entry is invalidated). Under a
+/// deadline that is over nothing is read and nothing taken back: opening wrote
+/// nothing, and what is published counts only while it fits the file.
 pub(crate) fn refresh_bindings_from_conn(
     path: &Path,
     owner_epoch: u64,
@@ -495,24 +535,61 @@ pub(crate) fn refresh_bindings_from_conn(
 ) {
     let key = cache_path_key(path);
     let lock = path_lock(&key);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    if keeper_private::deadline_over() {
-        bindings_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
-        bump_bindings_revision();
+    let Some(_guard) = before_deadline(&lock, &key) else {
         return;
+    };
+    refresh_locked(key, owner_epoch, conn, force_bump, false);
+}
+
+/// `work` writes into the store at `path` through `conn`, and where `wrote`
+/// says that it did, the bindings are read and published anew before anybody
+/// who meets the changed file is answered: between the two it is not the file
+/// the published ones were read from, and a drive would seem unreadable to
+/// whoever asks just then. A storage error leaves nothing published. Once this
+/// thread's deadline is over, nothing is written any more.
+///
+/// # Errors
+///
+/// `work`'s own, or `search_too_long` when the deadline was over before it.
+pub(crate) fn write_and_publish<T>(
+    path: &Path,
+    owner_epoch: u64,
+    conn: &mut rusqlite::Connection,
+    force_bump: bool,
+    wrote: impl FnOnce(&T) -> bool,
+    work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, FilesError>,
+) -> Result<T, FilesError> {
+    let key = cache_path_key(path);
+    let lock = path_lock(&key);
+    let guard = before_deadline(&lock, &key);
+    if guard.is_none() || keeper_private::deadline_over() {
+        return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+            "search_too_long".to_owned(),
+        )));
     }
-    if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
-        bindings_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
-        bump_bindings_revision();
-        return;
+    let done = work(conn);
+    match &done {
+        Ok(value) if wrote(value) => refresh_locked(key, owner_epoch, conn, force_bump, true),
+        Err(FilesError::Storage(_)) => forget_locked(&key),
+        Ok(_) | Err(_) => {}
     }
+    done
+}
+
+/// [`refresh_bindings_from_conn`] of `key` for whoever holds its
+/// [`path_lock`]. After a write of its own (`wrote`) what was published is
+/// taken back when it cannot be read anew, whatever stopped it.
+fn refresh_locked(
+    key: PathBuf,
+    owner_epoch: u64,
+    conn: &mut rusqlite::Connection,
+    force_bump: bool,
+    wrote: bool,
+) {
     let snapshot = capture_coherent_snapshot(&key, owner_epoch, conn);
+    if snapshot.is_none() && !wrote && keeper_private::deadline_over() {
+        return;
+    }
     let mut cache = bindings_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -531,10 +608,7 @@ pub(crate) fn refresh_bindings_from_conn(
             );
             changed
         }
-        _ => {
-            cache.remove(&key);
-            true
-        }
+        _ => cache.remove(&key).is_some(),
     };
     drop(cache);
     if force_bump || changed {
@@ -542,17 +616,24 @@ pub(crate) fn refresh_bindings_from_conn(
     }
 }
 
-/// Invalidate cached bindings after a [`LocalStore`] write or commit error
+/// Invalidate cached bindings after an error of a [`LocalStore`]'s opening,
 /// where on-disk freshness is uncertain.
 pub(crate) fn invalidate_bindings_on_error(path: &Path) {
-    invalidate_bindings(path);
+    let key = cache_path_key(path);
+    let lock = path_lock(&key);
+    let guard = before_deadline(&lock, &key);
+    if guard.is_some() {
+        forget_locked(&key);
+    }
 }
 
 /// Checkpoint (non-blocking) and snapshot bindings from `conn` before closing
 /// it, drop `conn`, and publish the post-close [`DbStat`] only when on-disk
 /// metadata matches the pre-close snapshot (or an expected clean unlink of an
 /// empty WAL) and `owner_epoch` is still current. Otherwise invalidate the
-/// cached entry so subsequent reads fail closed.
+/// cached entry so subsequent reads fail closed. A search that was cut off
+/// closes what it opened, and leaves what is published as it is: it wrote
+/// nothing, and it counts only while it fits the file.
 pub(crate) fn sync_bindings_on_close(
     path: &Path,
     owner_epoch: u64,
@@ -560,15 +641,9 @@ pub(crate) fn sync_bindings_on_close(
 ) {
     let key = cache_path_key(path);
     let lock = path_lock(&key);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-
-    if keeper_private::deadline_over() {
+    let guard = before_deadline(&lock, &key);
+    if guard.is_none() || keeper_private::deadline_over() {
         drop(conn);
-        bindings_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
-        bump_bindings_revision();
         return;
     }
 
@@ -603,11 +678,9 @@ pub(crate) fn sync_bindings_on_close(
 
     let Some((stat_mid, raw)) = capture_coherent_snapshot(&key, owner_epoch, &mut conn) else {
         drop(conn);
-        bindings_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
-        bump_bindings_revision();
+        if !keeper_private::deadline_over() {
+            forget_locked(&key);
+        }
         return;
     };
 
@@ -645,10 +718,7 @@ pub(crate) fn sync_bindings_on_close(
             );
             changed
         }
-        _ => {
-            cache.remove(&key);
-            true
-        }
+        _ => cache.remove(&key).is_some(),
     };
     drop(cache);
     if changed {
@@ -656,14 +726,49 @@ pub(crate) fn sync_bindings_on_close(
     }
 }
 
+/// What is published of the store `key`, of this domain, while it was read
+/// from the very file `stat` tells of.
+fn published(
+    key: &Path,
+    stat: &DbStat,
+    server: &str,
+    domain: &str,
+) -> Option<(bool, Vec<DriveCandidate>)> {
+    let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
+    bindings_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .filter(|entry| entry.epoch == epoch && entry.stat == *stat)
+        .map(|entry| entry.raw.for_domain(server, domain))
+}
+
 fn load_domain_bindings(
     db_path: &Path,
     server: &str,
     domain: &str,
+    cancelled: &AtomicBool,
 ) -> Result<Option<(bool, Vec<DriveCandidate>)>, FilesError> {
     let key = cache_path_key(db_path);
     let lock = path_lock(&key);
-    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _guard = loop {
+        // The published bindings fit the file nearly always, and then nobody
+        // is waited for. They do not while this program is between a write and
+        // what it publishes of it ([`write_and_publish`]), and are looked at
+        // again on every turn: one write may follow another at once, and the
+        // lock between them is seldom to be had.
+        if let Some(found) =
+            read_db_stat(db_path)?.and_then(|stat| published(&key, &stat, server, domain))
+        {
+            return Ok(Some(found));
+        }
+        match lock.try_lock() {
+            Ok(guard) => break guard,
+            Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) if cancelled.load(Ordering::Acquire) => return Ok(None),
+            Err(TryLockError::WouldBlock) => wait_a_turn(&key),
+        }
+    };
 
     let Some(stat) = read_db_stat(db_path)? else {
         bindings_cache()
@@ -672,16 +777,8 @@ fn load_domain_bindings(
             .remove(&key);
         return Ok(None);
     };
-
-    let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
-    let cache = bindings_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some(entry) = cache
-        .get(&key)
-        .filter(|entry| entry.epoch == epoch && entry.stat == stat)
-    {
-        return Ok(Some(entry.raw.for_domain(server, domain)));
+    if let Some(found) = published(&key, &stat, server, domain) {
+        return Ok(Some(found));
     }
 
     Err(FilesError::Storage(
@@ -728,7 +825,11 @@ pub fn verified_drives_cancellable(
     if cancelled.load(Ordering::Acquire) {
         return Ok(None);
     }
-    let Some((left, candidates)) = load_domain_bindings(&layout.local_db, server, domain)? else {
+    let loaded = load_domain_bindings(&layout.local_db, server, domain, cancelled)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let Some((left, candidates)) = loaded else {
         return Ok(Some(DomainBindings::Active(ReadOnlyDrives::default())));
     };
     if left {
@@ -919,6 +1020,12 @@ mod tests {
         &SLOTS
     }
 
+    fn waiting_slots() -> &'static Mutex<HashMap<PathBuf, PathHook>> {
+        static SLOTS: LazyLock<Mutex<HashMap<PathBuf, PathHook>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &SLOTS
+    }
+
     struct HookGuard {
         key: PathBuf,
         slots: &'static Mutex<HashMap<PathBuf, PathHook>>,
@@ -954,6 +1061,30 @@ mod tests {
         HookGuard {
             key,
             slots: after_close_slots(),
+        }
+    }
+
+    /// `hook` at every turn somebody waits for a writer of `path`.
+    fn on_waiting(path: &Path, hook: PathHook) -> HookGuard {
+        let key = cache_path_key(path);
+        waiting_slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), hook);
+        HookGuard {
+            key,
+            slots: waiting_slots(),
+        }
+    }
+
+    pub(super) fn invoke_waiting_hook(key: &Path) {
+        let hook = waiting_slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if let Some(hook) = hook {
+            hook(key);
         }
     }
 
@@ -1851,10 +1982,24 @@ mod tests {
         assert!(rev1 > rev0);
         assert!(!rx.has_changed().expect("watch open"));
 
+        // Something is published, and taken back: that is told, once.
+        let publish = || {
+            drop(
+                LocalStore::open(&layout.local_db, "https://srv.example", "work").expect("a store"),
+            );
+        };
+        publish();
+        let _ = *rx.borrow_and_update();
         invalidate_bindings(&layout.local_db);
         assert!(
             rx.has_changed().expect("watch open"),
             "invalidate_bindings must mark subscriber changed immediately"
+        );
+        let _ = *rx.borrow_and_update();
+        invalidate_bindings(&layout.local_db);
+        assert!(
+            !rx.has_changed().expect("watch open"),
+            "with nothing published nothing is taken back, and nobody is told"
         );
         let rev2 = *rx.borrow_and_update();
         assert!(rev2 > rev1);
@@ -1865,6 +2010,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
+        publish();
         rt.block_on(async {
             let mut waiter = subscribe_bindings_revision();
             let task = tokio::spawn(async move {
@@ -1913,7 +2059,10 @@ mod tests {
             "uncancelled sync_bindings_on_close control must execute SQLite statements"
         );
 
-        // Cancelled close must execute ZERO SQLite statements and invalidate cache.
+        // Cancelled close must execute ZERO SQLite statements, and take back
+        // nothing of what is published.
+        let published = bindings_revision();
+        let known = verified_drives(&layout, "https://hq.example", "mine").expect("published");
         let cancelled_stmts = Arc::new(AtomicUsize::new(0));
         {
             let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
@@ -1936,6 +2085,154 @@ mod tests {
             cancelled_stmts.load(Ordering::SeqCst),
             0,
             "cancelled sync_bindings_on_close must execute ZERO SQLite statements"
+        );
+        assert_eq!(bindings_revision(), published);
+        assert_eq!(
+            verified_drives(&layout, "https://hq.example", "mine").expect("still published"),
+            known
+        );
+    }
+
+    /// One pass writes again and again and has the store's lock again at once.
+    /// Whoever asks between two of its writes is answered by what was published
+    /// after the first, and waits for no gap in the lock.
+    #[test]
+    fn a_reader_is_answered_while_writes_follow_one_another() {
+        use super::{current_cache_epoch, path_lock, refresh_locked};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let layout = Layout::under(dir.path());
+        let (server, domain) = ("https://srv.example", "work");
+        let store = LocalStore::open(&layout.local_db, server, domain).expect("open");
+        bind_verified_drive(&store, server, domain, "files", &dir.path().join("files"));
+        let known = verified_drives(&layout, server, domain).expect("published");
+
+        let key = cache_path_key(&layout.local_db);
+        let lock = path_lock(&key);
+        let writing = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut conn = rusqlite::Connection::open(&layout.local_db).expect("the writer");
+        conn.execute("INSERT INTO meta (key, value) VALUES ('first', '1')", [])
+            .expect("the first write");
+        let (waits, waiting) = mpsc::channel();
+        let _hook = on_waiting(
+            &layout.local_db,
+            Arc::new(move |_| {
+                let _ = waits.send(());
+            }),
+        );
+        std::thread::scope(|scope| {
+            let (answer, answered) = mpsc::channel();
+            let layout = &layout;
+            scope.spawn(move || {
+                let _ = answer.send(verified_drives(layout, server, domain));
+            });
+            waiting
+                .recv_timeout(Duration::from_secs(10))
+                .expect("it waits for what is written to be published");
+            refresh_locked(key.clone(), current_cache_epoch(), &mut conn, false, true);
+            // The lock is not let go before the answer.
+            let given = answered.recv_timeout(Duration::from_secs(10));
+            drop(writing);
+            assert_eq!(given.expect("answered").expect("read"), known);
+        });
+    }
+
+    /// A search that is cut off waits out nobody's write, whether it opens a
+    /// store, writes into one or closes it, and writes nothing any more. What
+    /// is published stays, and so does what everybody was told.
+    #[test]
+    fn who_is_cut_off_waits_for_no_writer_and_takes_nothing_back() {
+        use super::{current_cache_epoch, path_lock, refresh_bindings_from_conn};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let layout = Layout::under(dir.path());
+        let (server, domain) = ("https://srv.example", "work");
+        let open = || LocalStore::open(&layout.local_db, server, domain);
+        let store = open().expect("open");
+        bind_verified_drive(&store, server, domain, "files", &dir.path().join("files"));
+        let known = verified_drives(&layout, server, domain).expect("published");
+        let told = bindings_revision();
+        let too_long = |error: FilesError| {
+            matches!(
+                error,
+                FilesError::Replica(keeper_ports::ReplicaError::Client(ref code))
+                    if code == "search_too_long"
+            )
+        };
+
+        let closing = Mutex::new(Some(open().expect("another")));
+        let opens: &(dyn Fn() -> bool + Sync) = &|| open().is_err_and(too_long);
+        let writes: &(dyn Fn() -> bool + Sync) = &|| store.set_brought("late").is_err_and(too_long);
+        let closes: &(dyn Fn() -> bool + Sync) = &|| {
+            drop(
+                closing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(),
+            );
+            true
+        };
+        let lock = path_lock(&cache_path_key(&layout.local_db));
+        for (what, act) in [("open", opens), ("write", writes), ("close", closes)] {
+            let writing = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let off = Arc::new(AtomicBool::new(false));
+            let (waits, waiting) = mpsc::channel();
+            let _hook = on_waiting(
+                &layout.local_db,
+                Arc::new(move |_| {
+                    let _ = waits.send(());
+                }),
+            );
+            std::thread::scope(|scope| {
+                let (end, ended) = mpsc::channel();
+                let under = Arc::clone(&off);
+                scope.spawn(move || {
+                    let at = Instant::now() + Duration::from_secs(600);
+                    let _ = end.send(keeper_private::with_deadline(at, under, act));
+                });
+                let waited = waiting.recv_timeout(Duration::from_secs(10));
+                off.store(true, Ordering::SeqCst);
+                // The writer goes on until it is over.
+                let over = ended.recv_timeout(Duration::from_secs(10));
+                drop(writing);
+                waited.unwrap_or_else(|_| panic!("{what} waits for the writer"));
+                assert!(
+                    over.unwrap_or_else(|_| panic!("{what} is cut off")),
+                    "{what}"
+                );
+            });
+        }
+        assert!(
+            store.brought().expect("read").is_empty(),
+            "nothing was written late"
+        );
+
+        // Cut off with nobody in the way: while it opens, and as it closes.
+        let cut_off = |act: &dyn Fn()| {
+            let at = Instant::now() + Duration::from_secs(600);
+            keeper_private::with_deadline(at, Arc::new(AtomicBool::new(true)), act);
+        };
+        cut_off(&|| {
+            let mut conn = rusqlite::Connection::open(&layout.local_db).expect("opened");
+            refresh_bindings_from_conn(&layout.local_db, current_cache_epoch(), &mut conn, false);
+        });
+        let closing = std::cell::Cell::new(Some(open().expect("another")));
+        cut_off(&|| drop(closing.take()));
+
+        assert_eq!(bindings_revision(), told, "nobody was told of a change");
+        assert_eq!(
+            verified_drives(&layout, server, domain).expect("still published"),
+            known
         );
     }
 

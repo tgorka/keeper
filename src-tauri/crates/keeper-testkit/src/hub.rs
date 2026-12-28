@@ -601,6 +601,18 @@ impl Replica for HubReplica {
         Ok(())
     }
 
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(local.units.contains(&unit.scopes) && !local.granted.contains(&unit.scopes))
+    }
+
+    fn unsubscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.units.remove(&unit.scopes);
+        local.granted.remove(&unit.scopes);
+        Ok(())
+    }
+
     fn set_window(&self, _base: &WindowBase, _units: &[String]) -> Result<(), ReplicaError> {
         Ok(())
     }

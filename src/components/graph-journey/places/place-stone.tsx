@@ -27,6 +27,7 @@ import { toast } from "sonner";
 import { underDialog } from "@/lib/chord";
 import type { DomainVm, GraphRiverEdgeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { savedWhen } from "@/lib/field-marks";
 import {
   DRAWN_FACE,
   MULTI_STONE_FACE,
@@ -196,6 +197,7 @@ function Field({ field }: { field: PlaceField }) {
         {field.label}
       </label>
       <input
+        {...field.typed}
         id={id}
         type="text"
         autoComplete="off"
@@ -250,6 +252,7 @@ function NumberControl({ control, off, busy, label, of, change }: ControlProps<"
   return (
     <span className="place-setting-number">
       <input
+        {...savedWhen(typed === null)}
         type="text"
         inputMode="numeric"
         autoComplete="off"
@@ -382,6 +385,16 @@ function Setting({ setting, driveOf }: { setting: PlaceSetting } & Pick<FromPlac
 
 const asksFor = ({ choices, fields, settings }: PlaceFace) =>
   (choices?.length ?? 0) + (fields?.length ?? 0) + (settings?.length ?? 0) > 0;
+
+/** What a place says to who does not see its lead change. */
+function Heard({ face }: { face: PlaceFace }) {
+  if (face.heard === undefined) return null;
+  return (
+    <p role="status" className="sr-only">
+      {face.heard}
+    </p>
+  );
+}
 
 /** What a stone asks in place: its choices, then what may be written, or its settings. */
 function Asked({
@@ -1405,6 +1418,7 @@ function Stone({
               {announcement}
             </p>
           )}
+          <Heard face={face} />
         </div>
       </div>
     </li>
@@ -1467,6 +1481,7 @@ export function PlaceStrip({
         </div>
         <div className="place-stone-pin">{pin}</div>
       </div>
+      <Heard face={face} />
       {/* Elsewhere the note is the whole stone's; of settings it says what could not be read. */}
       {face.settings !== undefined && face.note && (
         <p className="place-setting-note" role="status">

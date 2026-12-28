@@ -10,6 +10,7 @@ import { DialogFooter } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { goToView } from "@/lib/go-to-view";
 import { roomInvite } from "@/lib/ipc/client";
 import type { RoomCreatedVm } from "@/lib/ipc/gen/RoomCreatedVm";
@@ -45,6 +46,14 @@ export function NewGroup({
   const [name, setName] = useState("");
   const [people, setPeople] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const keptName = useKeptField(
+    { of: "new group name", name: "New group: its name", text: name, account: accountId },
+    setName,
+  );
+  const keptPeople = useKeptField(
+    { of: "new group people", name: "New group: its people", text: people, account: accountId },
+    setPeople,
+  );
   const ready = name.trim() !== "" && typed(people).length > 0 && accountId !== "";
 
   const make = async () => {
@@ -54,6 +63,8 @@ export function NewGroup({
     setError(null);
     try {
       const room = await roomCreate(accountId, name.trim(), typed(people));
+      keptName.settle();
+      keptPeople.settle();
       newChatStore.getState().rememberAccount(accountId);
       if (goToView("inbox")) {
         roomsStore.getState().selectRoom({ accountId: room.accountId, roomId: room.roomId });
@@ -79,6 +90,7 @@ export function NewGroup({
       <div className="flex flex-col gap-1.5">
         <Label htmlFor={`${id}-name`}>Group name</Label>
         <Input
+          {...keptName.field}
           id={`${id}-name`}
           value={name}
           readOnly={busy}
@@ -88,6 +100,7 @@ export function NewGroup({
       <div className="flex flex-col gap-1.5">
         <Label htmlFor={`${id}-people`}>People</Label>
         <Textarea
+          {...keptPeople.field}
           id={`${id}-people`}
           rows={3}
           value={people}

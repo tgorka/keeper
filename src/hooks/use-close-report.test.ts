@@ -141,7 +141,7 @@ afterEach(async () => {
 it("reports counts, including comments and an initial zero, without repeating one", async () => {
   const { unmount } = renderHook(useCloseReport);
   await settle();
-  const session = { key: "session", text: "private" };
+  const session = { key: "session", kind: "session", text: "private" } as const;
   await act(async () => {
     editor().comments = [
       {

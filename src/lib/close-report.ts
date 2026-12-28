@@ -15,6 +15,7 @@ import { editCounts, followEdits } from "@/lib/close-edits";
 import {
   chatDraftRevision,
   draftsWritten,
+  type FlushReason,
   failedChatDrafts,
   followFailedChatDrafts,
   hasActiveChatWrites,
@@ -56,6 +57,8 @@ export const WORDS_AT_LEAST_MS = 1_500;
 export const ANSWERED_WITHIN_MS = 5_000;
 /** Bound for an immediate shutdown flush, inside Rust's 3 s `WRITTEN_WITHIN`. */
 export const STOP_ANSWERED_WITHIN_MS = 2_000;
+/** How long the page may take for its answer, by why it is asked. */
+const stopAnsweredWithin = (_reason: FlushReason): number => STOP_ANSWERED_WITHIN_MS;
 const AGAIN_MS = 250;
 const AGAIN_LATER_MS = 5_000;
 const KEPT_TOAST = "kept-text";
@@ -272,7 +275,7 @@ export function startCloseReport(): CloseReport {
     // deadline inside Rust's 3 s `WRITTEN_WITHIN`. Starting `writeAllNow(reason)` first invokes
     // every registered writer synchronously up to its first `await`, so dirty notes and recording
     // notes rescue synchronously BEFORE `flushTexts` snapshots `untold()`.
-    const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
+    const deadline = Date.now() + stopAnsweredWithin(reason);
     const remainingMs = () => Math.max(0, deadline - Date.now());
     const runBoundedWriting = () => {
       const writing = writeAllNow(reason).then(async (all) => (await draftsWritten()) && all);

@@ -41,6 +41,13 @@ pub trait Platform: Send + Sync {
     /// Wired in Story 1.3 via the shell's `DesktopPlatform` (macOS Keychain).
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError>;
 
+    /// Strictly non-mutating equivalent of [`Platform::keychain_get`] for
+    /// read-only previews (Story S2): must NEVER migrate entries between OS
+    /// stores, delete legacy copies, or trigger credential mutations.
+    fn keychain_get_readonly(&self, key: &str) -> Result<Option<String>, CoreError> {
+        self.keychain_get(key)
+    }
+
     /// Delete a secret stored under `key`.
     /// Wired in Story 1.3 via the shell's `DesktopPlatform` (macOS Keychain).
     fn keychain_delete(&self, key: &str) -> Result<(), CoreError>;
@@ -267,6 +274,13 @@ impl SecretCache {
             state.held.insert(key.to_owned(), fresh.clone());
         }
         Ok(fresh)
+    }
+
+    /// Return a previously memoized answer for `key` without calling into the
+    /// OS keychain (`None` on a cache miss).
+    #[must_use]
+    pub fn peek(&self, key: &str) -> Option<Option<String>> {
+        self.lock().held.get(key).cloned()
     }
 
     /// Drop the held answer for `key` so the next [`SecretCache::read_through`]

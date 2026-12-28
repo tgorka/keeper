@@ -66,6 +66,7 @@ import { useWindowedRows } from "@/components/ui/window-list";
 import { useMeetingsOf } from "@/hooks/use-recording-meetings";
 import { countLabel, SESSIONS } from "@/lib/count-label";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import type { IpcError, RecordingFilterVm, RecordingHitVm } from "@/lib/ipc/client";
 import {
   listenRecordingsReconciled,
@@ -487,6 +488,7 @@ export function RecordingsPane() {
             menus; everything selected becomes a removable chip below. */}
         <InputGroup>
           <InputGroupInput
+            {...NOTHING_TO_KEEP}
             placeholder="Search recordings"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -494,6 +496,7 @@ export function RecordingsPane() {
           />
           <InputGroupAddon align="inline-end">
             <input
+              {...NOTHING_TO_KEEP}
               type="date"
               aria-label="Start date"
               className="bg-transparent text-muted-foreground text-xs outline-none"
@@ -501,6 +504,7 @@ export function RecordingsPane() {
               onChange={(e) => setStartDate(e.target.value === "" ? null : e.target.value)}
             />
             <input
+              {...NOTHING_TO_KEEP}
               type="date"
               aria-label="End date"
               className="bg-transparent text-muted-foreground text-xs outline-none"
@@ -512,6 +516,7 @@ export function RecordingsPane() {
 
         <div className="flex flex-wrap items-center gap-2">
           <input
+            {...NOTHING_TO_KEEP}
             {...NO_TEXT_SUBSTITUTION}
             type="text"
             placeholder="Participant"

@@ -60,6 +60,12 @@ fn set(built: &Arc<Hq>) -> bool {
     set
 }
 
+/// Makes `built` the service of a test's process, as [`ensure`] does the window's.
+#[cfg(test)]
+pub(crate) fn serve_for_test(built: &Arc<Hq>) {
+    assert!(set(built), "one service a process");
+}
+
 /// A command's answer, byte-for-byte as the webview reads it: what this
 /// process's own `Hq` answered (embedded), or what keeperd's answered over
 /// the pair (daemon mode, story E05 S2), as the JSON it sent. Untagged, so
@@ -257,6 +263,112 @@ pub fn init_shell() {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Story S2: generation-checked live consent policy reconciling any
+/// persisted `settings_owner` registration (explicit or window-held,
+/// completed or pending) BEFORE the replica owner thread starts or sends
+/// any pull round. The unit stays where the account's own sync works
+/// ([`crate::account_ipc::settings_sync_here`]), as it did before the preview.
+/// Elsewhere it goes whenever this device is locked, not explicitly opted in,
+/// or signed in as a different OIDC principal than the consenting one or
+/// the active agents-server pairing.
+pub(crate) struct EmbeddedConsentPolicy {
+    platform: Arc<dyn keeper_core::platform::Platform>,
+    /// The service whose replicas ask; empty until it is built.
+    hq: Arc<OnceLock<std::sync::Weak<Hq>>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    arrivals: keeper_daemon::arrivals_here::Watch,
+}
+
+impl EmbeddedConsentPolicy {
+    pub(crate) fn new(
+        platform: Arc<dyn keeper_core::platform::Platform>,
+        hq: Arc<OnceLock<std::sync::Weak<Hq>>>,
+    ) -> Self {
+        Self {
+            platform,
+            hq,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            arrivals: keeper_daemon::arrivals_here::Watch::default(),
+        }
+    }
+}
+
+impl keeper_replica::UnitExclusionPolicy for EmbeddedConsentPolicy {
+    fn generation(&self) -> u64 {
+        let hq_gen = self
+            .hq
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map_or(0, |hq| hq.pairing_generation());
+        crate::account_ipc::preview_consent_generation()
+            .wrapping_add(keeper_keyed::generation())
+            .wrapping_add(crate::account_ipc::account_generation())
+            .wrapping_add(hq_gen)
+    }
+    fn may_work_now(&self) -> bool {
+        self.platform
+            .data_dir()
+            .ok()
+            .is_some_and(|dir| crate::ipc::state::may_work_now(&dir))
+    }
+    fn excluded_scope_keys(&self) -> Vec<String> {
+        let allowed = self.platform.data_dir().ok().is_some_and(|dir| {
+            if !crate::ipc::state::may_work_now(&dir) {
+                return false;
+            }
+            let service = self.hq.get().and_then(std::sync::Weak::upgrade);
+            if service
+                .as_ref()
+                .is_some_and(|hq| crate::account_ipc::settings_sync_here(hq))
+            {
+                return true;
+            }
+            // What arrives is transcribed here by the same records, whatever the
+            // person said of the preview. Before the one look at what an older keeper
+            // did nothing is excluded, whoever is signed in: it would be gone.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let kept = self.arrivals.kept(|| crate::wire::arrivals_here(&dir));
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if kept == Some(keeper_daemon::arrivals_here::Kept::NotYet) {
+                return true;
+            }
+            // Who is signed in is asked of the secret store: not where nothing turns
+            // on it.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let listed = kept.filter(keeper_daemon::arrivals_here::Kept::needs_records);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if listed.is_none()
+                && !matches!(crate::account_move::preview_opt_in_decision(&dir), Ok(Some(said)) if said == "1")
+            {
+                return false;
+            }
+            let Some(hq) = service else {
+                return false;
+            };
+            let Ok(principal) = crate::account_ipc::current_preview_principal_readonly(
+                self.platform.as_ref(),
+                &dir,
+            ) else {
+                return false;
+            };
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if listed.is_some_and(|kept| {
+                let subject = crate::account_ipc::arrivals_subject(&principal, Some(&hq));
+                kept.may_hold_records(subject.as_deref())
+            }) {
+                return true;
+            }
+            crate::account_ipc::embedded_effective_opt_in(&dir, &principal, Some(&hq))
+                .unwrap_or(false)
+        });
+        if allowed {
+            Vec::new()
+        } else {
+            vec!["settings_owner".to_owned()]
+        }
+    }
+}
+
 /// The service, built and started now if it is not yet: setup's, or — on
 /// the iPhone, when an action on a notification launched keeper in the
 /// background and no setup runs — the only thing that launch opens. Either
@@ -281,14 +393,31 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     // (R-HQ-94 and amendment 2 (4)).
     let host_platform = Arc::clone(&platform);
     let models_platform = Arc::clone(&platform);
+    let opt_in_platform = Arc::clone(&platform);
+    let policy_hq: Arc<OnceLock<std::sync::Weak<Hq>>> = Arc::new(OnceLock::new());
+    let policy_hq_for_policy = Arc::clone(&policy_hq);
+    let opener = SyncularOpener::with_exclusion_policy(Arc::new(EmbeddedConsentPolicy::new(
+        opt_in_platform,
+        policy_hq_for_policy,
+    )));
+    let gate_platform = Arc::clone(&platform);
     let hq = Hq::new(
         platform,
-        Arc::new(SyncularOpener),
+        Arc::new(opener),
         Arc::new(HttpRoutes::new()),
         sign_in,
         "keeper".to_owned(),
         move || crate::account_ipc::device_hosts(host_platform.as_ref()),
     );
+    let _ = policy_hq.set(Arc::downgrade(&hq));
+    // Guard scheduled/silent attestation and pairing persistence when this
+    // device's protected store is locked (Round 10, P1 #3).
+    hq.set_may_work_now(Arc::new(move || {
+        gate_platform
+            .data_dir()
+            .ok()
+            .is_some_and(|dir| crate::ipc::state::may_work_now(&dir))
+    }));
     if !set(&hq) {
         return HQ.get().map_or(hq, Arc::clone);
     }
@@ -408,7 +537,16 @@ pub fn account_changed() {
         });
         return;
     }
-    reconcile();
+    let Some(hq) = HQ.get().cloned() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = hq.reconcile().await {
+            tracing::warn!(%error, "the agents server did not follow its setting");
+        }
+        // What waited for this sign-in goes on by itself.
+        hq.look_again();
+    });
 }
 
 /// How long keeper's end waits for what it has sent ([`settle_for_quit`]).
@@ -763,19 +901,43 @@ async fn held_left() {
     }
 }
 
-/// Forget the server: this device's copies of it, then its pairing.
+/// Forget the server: clear Story S2 preview consent/binding state, then
+/// remove this device's copies of it and its pairing.
 #[tauri::command]
-pub async fn hq_server_forget() -> Result<Relayed<HqStatusVm>, IpcError> {
+pub async fn hq_server_forget(
+    state: tauri::State<'_, crate::ipc::AppState>,
+) -> Result<Relayed<HqStatusVm>, IpcError> {
     // The models come through this server's general domain (story 121.3).
     crate::org_models::interrupt();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if in_daemon_mode() {
-        // Forgetting keeps the address; keeperd's own store already holds it.
-        let status = crate::relay::call("hq_server_forget", serde_json::json!({})).await?;
+        // Forgetting keeps the address; keeperd's own store already holds it
+        // and clears Story S2 preview state atomically under `opt_in_gate`.
+        // Also serialize under `RUNTIME.gate` and bump the window's lifecycle
+        // generation so any queued `account_settings_preview_opt_in` is
+        // invalidated instead of restoring consent after forget (P0 #4).
+        let status = crate::account_ipc::with_daemon_server_forget(async move {
+            crate::relay::call("hq_server_forget", serde_json::json!({})).await
+        })
+        .await?;
         held_left().await;
         return Ok(Relayed::Pair(status));
     }
-    let status = hq()?.forget().await.map_err(error)?;
+    // Embedded / mobile: stop the opt-in follower under `RUNTIME.gate` +
+    // `EMBEDDED_OPT_IN_GATE` and clear authoritative preview state (`"unset"`
+    // tombstone in `wire/state.db` + delete `keeper.db` mirror keys)
+    // BEFORE forgetting the server. Propagate any failure so
+    // `hq_server_forget` never reports success while consent or binding
+    // survives. The replicas go with the server, and what they hold.
+    let data_dir = state
+        .platform
+        .data_dir()
+        .map_err(crate::ipc::to_ipc_error)?;
+    let service = hq()?;
+    let status = crate::account_ipc::with_embedded_server_forget(&data_dir, async move {
+        service.forget().await.map_err(error)
+    })
+    .await?;
     mirror_server_url();
     Ok(Relayed::Here(status))
 }
@@ -787,13 +949,54 @@ pub async fn hq_pair_start() -> Result<Relayed<HqPairCodeVm>, IpcError> {
     hq()?.pair_start().await.map_err(error).map(Relayed::Here)
 }
 
-/// Redeem a code, or a pairing link, typed or pasted on this device.
-#[tauri::command]
-pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
+async fn hq_pair_redeem_with(
+    data_dir: Result<std::path::PathBuf, IpcError>,
+    code: String,
+) -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let paired = hq()?.pair_redeem(&code).await.map_err(error);
+    let data_dir = data_dir?;
+    let service = hq()?;
+    // Invalidate any prior accountless/per-account Story S2 preview consent
+    // and bump `account_gen` across manual QR re-pairing so replacing the
+    // server or actor never inherits prior consent (Round 9, P0 #1).
+    let paired = crate::account_ipc::with_embedded_pairing(&data_dir, async move {
+        service.pair_redeem(&code).await.map_err(error)
+    })
+    .await;
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
+    mirror_server_url();
+    Ok(status)
+}
+
+/// Redeem a code, or a pairing link, typed or pasted on this device.
+#[tauri::command]
+pub async fn hq_pair_redeem(
+    state: tauri::State<'_, crate::ipc::AppState>,
+    code: String,
+) -> Result<HqStatusVm, IpcError> {
+    let data_dir = state
+        .platform
+        .data_dir()
+        .map_err(crate::ipc::state::to_ipc_error);
+    hq_pair_redeem_with(data_dir, code).await
+}
+
+async fn hq_pair_offer_accept_with(
+    data_dir: Result<std::path::PathBuf, IpcError>,
+) -> Result<HqStatusVm, IpcError> {
+    if in_daemon_mode() {
+        return Err(pair_refusal());
+    }
+    let data_dir = data_dir?;
+    let service = hq()?;
+    let paired = crate::account_ipc::with_embedded_pairing(&data_dir, async move {
+        service.accept_offer().await.map_err(error)
+    })
+    .await;
     // Also after a failure: the pairing may be kept, and what came after it not.
     crate::notify_permission::look();
     let status = paired?;
@@ -803,16 +1006,14 @@ pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
 
 /// Pair with the server of the link a scanned QR opened.
 #[tauri::command]
-pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
-    if in_daemon_mode() {
-        return Err(pair_refusal());
-    }
-    let paired = hq()?.accept_offer().await.map_err(error);
-    // Also after a failure: the pairing may be kept, and what came after it not.
-    crate::notify_permission::look();
-    let status = paired?;
-    mirror_server_url();
-    Ok(status)
+pub async fn hq_pair_offer_accept(
+    state: tauri::State<'_, crate::ipc::AppState>,
+) -> Result<HqStatusVm, IpcError> {
+    let data_dir = state
+        .platform
+        .data_dir()
+        .map_err(crate::ipc::state::to_ipc_error);
+    hq_pair_offer_accept_with(data_dir).await
 }
 
 /// Forget the link a scanned QR opened.
@@ -2246,10 +2447,12 @@ mod tests {
     async fn pairing_a_code_in_daemon_mode_is_refused() {
         crate::shell_mode::act_as_shell_for_test();
         for refused in [
-            hq_pair_redeem("0000-0000".to_owned())
+            hq_pair_redeem_with(Ok(std::path::PathBuf::new()), "0000-0000".to_owned())
                 .await
                 .expect_err("refused"),
-            hq_pair_offer_accept().await.expect_err("refused"),
+            hq_pair_offer_accept_with(Ok(std::path::PathBuf::new()))
+                .await
+                .expect_err("refused"),
         ] {
             assert_eq!(refused.message, PAIR_IN_DAEMON_MODE);
             assert_eq!(refused.code, IpcErrorCode::Unsupported);
