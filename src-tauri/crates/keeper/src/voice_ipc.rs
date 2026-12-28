@@ -1197,7 +1197,7 @@ pub fn watched() -> bool {
         voice.turn.state(),
         TurnState::Idle | TurnState::Failed { .. }
     );
-    voice.turn.armed() || !rests || voice.away.is_away()
+    voice.turn.armed() || !rests || voice.away.is_open()
 }
 
 /// The system says where keeper is. Away for too long, a question that is still being heard ends here, as
@@ -1205,12 +1205,23 @@ pub fn watched() -> bool {
 /// that nobody has used yet has nothing to end.
 #[cfg(any(test, target_os = "ios"))]
 pub fn seen(screen: Screen) {
+    told(|away| away.seen(screen, now()));
+}
+
+/// The page says that keeper is back on the screen: nothing is refused any more, until the next look.
+#[cfg(any(test, target_os = "ios"))]
+pub fn back() {
+    told(Away::back);
+}
+
+#[cfg(any(test, target_os = "ios"))]
+fn told(what: impl FnOnce(&mut Away)) {
     if VOICE.get().is_none() {
         return;
     }
     let mut voice = voice();
     let was_away = voice.away.is_away();
-    voice.away.seen(screen, now());
+    what(&mut voice.away);
     mind_away(&mut voice);
     if voice.away.over(now)
         && matches!(
@@ -1782,8 +1793,12 @@ mod tests {
         assert_eq!(voice().turn.state(), &TurnState::Failed { reason });
         assert!(!open());
 
-        // Back on the screen the button works at once.
-        seen(Screen::Front);
+        // Back on the screen the button works at once, by the page's word; and if nobody came back, that
+        // word gives no more time.
+        back();
+        seen(Screen::Away);
+        assert!(voice().away.over(now));
+        back();
         transition(TurnEvent::WakeMatched);
         transition(TurnEvent::FinalHeard("what time is it".to_owned()));
         assert!(matches!(voice().turn.state(), TurnState::Heard { .. }));

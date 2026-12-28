@@ -40,18 +40,32 @@ pub struct Moment {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Away {
     since: Option<Moment>,
+    /// What `since` was before somebody but the system said that keeper is back ([`Away::back`]).
+    before: Option<Moment>,
 }
 
 impl Away {
     /// keeper is there `now`. Told twice that it is away, the first one counts.
     pub fn seen(&mut self, screen: Screen, now: Moment) {
         match screen {
-            Screen::Front => self.since = None,
+            Screen::Front => *self = Self::default(),
             Screen::Between => {}
             Screen::Away => {
-                self.since.get_or_insert(now);
+                let began = self.before.take().unwrap_or(now);
+                self.since.get_or_insert(began);
             }
         }
+    }
+
+    /// The page says that keeper is back, a moment before the system does. That counts at once, and for good
+    /// when keeper is next [`seen`](Self::seen) in front; seen away, the time goes on from where it began.
+    pub fn back(&mut self) {
+        self.before = self.since.take().or(self.before);
+    }
+
+    /// Whether it is still to be seen that keeper is in front.
+    pub fn is_open(&self) -> bool {
+        self.since.is_some() || self.before.is_some()
     }
 
     /// Whether keeper is off the screen.
@@ -99,6 +113,34 @@ mod tests {
         // In front with something over it, nobody left.
         away.seen(Screen::Between, at(0, 0));
         assert!(!away.over(|| at(limit * 9, limit * 9)));
+    }
+
+    #[test]
+    fn the_pages_word_counts_until_the_system_is_asked() {
+        let limit = 15 * MINUTE;
+        let left = || {
+            let mut away = Away::default();
+            away.seen(Screen::Away, at(0, 0));
+            away.back();
+            // Said twice, and something over keeper: still nobody has seen it.
+            away.back();
+            away.seen(Screen::Between, at(1, 1));
+            assert!(!away.over(|| at(limit * 9, limit * 9)));
+            assert!(!away.is_away() && away.is_open());
+            away
+        };
+        // It was not so: the time goes on as if nothing was said.
+        let mut away = left();
+        away.seen(Screen::Away, at(2, 2));
+        assert!(!away.over(|| at(limit - 1, limit - 1)));
+        assert!(away.over(|| at(limit, limit)));
+        // It was: the next time begins anew.
+        let mut away = left();
+        away.seen(Screen::Front, at(2, 2));
+        assert!(!away.is_open());
+        away.seen(Screen::Away, at(limit, limit));
+        assert!(!away.over(|| at(limit * 2 - 1, limit * 2 - 1)));
+        assert!(away.over(|| at(limit * 2, limit * 2)));
     }
 
     #[test]

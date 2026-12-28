@@ -4,8 +4,8 @@
 //! That keeper is away only the system says: a page behind a locked screen stops running, and what it said
 //! may come late. It is asked again and again while it matters, as an app that listens goes on running, and
 //! one that was stopped meanwhile, with the microphone taken by another, finds out at its next look how long
-//! that was. That keeper is back the page says too (`lifecycle::app_lifecycle_changed`): it is told by the
-//! system, and a moment before the system calls keeper active.
+//! that was. That keeper is back the page says too (`lifecycle::app_lifecycle_changed`), a moment before the
+//! system calls keeper active: its word counts until the next look.
 
 use std::time::Duration;
 
