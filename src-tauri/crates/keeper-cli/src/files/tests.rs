@@ -127,8 +127,8 @@ fn open_device(world: &World, replica: Arc<FilesReplica>, actor: &str, client: &
     }
 }
 
-/// `Files` over `replica`, its state under `dir`, fetching from the world's store.
-fn files_over(world: &World, replica: &Arc<FilesReplica>, dir: &Path) -> Files {
+/// The way to the world's store, its plans under `dir`.
+fn transfer(world: &World, dir: &Path) -> Arc<dyn ScopedFileTransfer> {
     let slot = StoreSlot::default();
     slot.set(
         announced_store(
@@ -150,14 +150,17 @@ fn files_over(world: &World, replica: &Arc<FilesReplica>, dir: &Path) -> Files {
     let mut config = TransferConfig::contract(dir.join("plans"));
     config.threshold = PART_BYTES;
     config.part_bytes = PART_BYTES;
-    let transfer: Arc<dyn ScopedFileTransfer> = Arc::new(
+    Arc::new(
         StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("store transfer"),
-    );
+    )
+}
 
+/// `Files` over `replica`, its state under `dir`, fetching from the world's store.
+fn files_over(world: &World, replica: &Arc<FilesReplica>, dir: &Path) -> Files {
     Files::new(
         SERVER_URL,
         replica.source(DOMAIN),
-        Some(transfer),
+        Some(transfer(world, dir)),
         &Layout::under(dir),
     )
     .expect("open files")
@@ -4383,6 +4386,60 @@ fn cli_check_and_release_mode_filter_card_stats_flushed_and_round() {
         chk.get("round").is_none(),
         "what a round did is told to nobody: {chk}"
     );
+}
+
+/// A save that waited goes on as a conflict copy, or its file is made again, under a request of
+/// its own: whoever could be told of it before hears what became of it. The door has read the
+/// deleted file while it was there: of one that nobody read, nobody can tell what was in it.
+#[test]
+fn a_save_that_became_a_copy_or_was_made_again_is_told() {
+    for (is_gone, outcome) in [(false, "conflict_copy"), (true, "recreated")] {
+        let world = World::new();
+        let (first, theirs, mine) = (b"first\n", b"theirs, sent first\n", b"what waited here\n");
+        let sized = |bytes: &[u8]| (world.store.seed(bytes), bytes.len() as u64);
+        let (content, size) = sized(first);
+        let folder = &world.folder_a;
+        let id = world
+            .server
+            .create_file("owner", folder, "plan.md", &content, size);
+        let dev = person(&world, "ed", "ed.1", Role::Editor);
+        let mut args = test_args(dev.dir.path(), SERVER_URL, DOMAIN, PathBuf::new());
+        (args.actor, args.client) = ("ed".to_owned(), "ed.1".to_owned());
+        let source = dev.replica.source(DOMAIN);
+        let route = || Some(transfer(&world, dev.dir.path()));
+        if is_gone {
+            let door = open_door(&args, SERVER_URL, &source, route());
+            let seen = json!({ "flushed": [id] });
+            door.read_sent(SERVER_URL, &source, &seen).expect("read");
+        }
+        let at = Target::Entry(id.clone());
+        dev.files.get(&at, &mut |_| {}).expect("read");
+        dev.replica.set_online(false);
+        world.store.set_reachable(false);
+        let from = write_local(dev.dir.path(), "mine.md", mine);
+        let put = dev.files.put(&from, &at, &mut |_| {}).expect("it waits");
+        if is_gone {
+            world.server.delete_entry("owner", &id);
+        } else {
+            let (content, size) = sized(theirs);
+            world.server.replace_file("owner", &id, &content, size);
+        }
+        world.store.set_reachable(true);
+        dev.replica.set_online(true);
+        dev.replica.pull();
+        let check = Command::Check {
+            drive: DRIVE.to_owned(),
+            path: None,
+            choose: None,
+        };
+        let told = super::run_opened(&args, SERVER_URL, &source, route(), &dev.files, &check);
+        let told = told.expect("answered");
+        let flushed = told["flushed"].as_array().expect("a list");
+        assert_eq!(flushed.len(), 1, "{outcome}: {told}");
+        assert_eq!(flushed[0]["outcome"], outcome, "{told}");
+        assert_ne!(flushed[0]["request_id"], put.request_id.as_str(), "{told}");
+        assert!(dev.files.pending().expect("queue").is_empty(), "{told}");
+    }
 }
 
 #[test]

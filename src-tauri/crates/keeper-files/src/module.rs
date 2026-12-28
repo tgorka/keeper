@@ -1238,7 +1238,7 @@ pub fn call(
         Ok(reports) => {
             let told = reports
                 .iter()
-                .filter(|report| !logs.contains(&report.request_id));
+                .filter(|report| !logs.contains(&report.waited_as));
             (told.map(put_answer).collect::<Vec<_>>(), None)
         }
         Err(e) => (Vec::new(), Some(failure_answer(&e))),
@@ -1270,6 +1270,7 @@ fn call_restricted(
 ) -> Result<Value, OpError> {
     // A log that goes with them is told to nobody (D-94), and a restricted
     // view sees only puts its replica lets out.
+    read_what_waits(maintenance, view);
     let visible_ids: HashSet<String> = view
         .pending()
         .unwrap_or_default()
@@ -1278,15 +1279,7 @@ fn call_restricted(
         .map(|put| put.request_id)
         .collect();
     let (flushed, flush_error) = match maintenance.flush() {
-        Ok(reports) => {
-            let told: Vec<Value> = reports
-                .iter()
-                .filter(|report| visible_ids.contains(&report.request_id))
-                .map(put_answer)
-                .filter(|answer| view.source.replica.lets_out(answer))
-                .collect();
-            (told, None)
-        }
+        Ok(reports) => (told_of(maintenance, view, &reports, &visible_ids), None),
         Err(e) => (Vec::new(), Some(restricted_maintenance_failure(&e))),
     };
     let at = json!(view.at());
@@ -1302,6 +1295,55 @@ fn call_restricted(
         answer["round_error"] = restricted_maintenance_failure(&error);
     }
     Ok(answer)
+}
+
+/// Where another device changed a file whose save waits here, nobody may have read its new text
+/// yet, and the door of `view` would leave that save out, and so what becomes of it: the texts
+/// are read for a moment. What cannot be read now stays left out.
+pub fn read_what_waits(maintenance: &Files, view: &Files) {
+    let Some(door) = &view.door else { return };
+    let waits = maintenance.pending().unwrap_or_default();
+    if waits.is_empty() {
+        return;
+    }
+    let files: Vec<Value> = waits
+        .iter()
+        .map(|put| json!([put.entry_id(), put.conflict_of]))
+        .collect();
+    let waits = json!({ "flushed": files });
+    if let Err(error) = door.read_sent(&maintenance.at.server, &maintenance.source, &waits) {
+        tracing::debug!(%error, "files: what waits could not be read for the door");
+    }
+}
+
+/// What `view` hears of `reports`: of the puts it could see wait (`visible`, by the request they
+/// waited under), and through a door only what that lets out. Nobody has read yet what was just
+/// sent, a conflict copy above all: it is read for a moment first.
+fn told_of(
+    maintenance: &Files,
+    view: &Files,
+    reports: &[PutReport],
+    visible: &HashSet<String>,
+) -> Vec<Value> {
+    let reports = reports.iter();
+    let mut told: Vec<Value> = reports
+        .filter(|report| visible.contains(&report.waited_as))
+        .map(put_answer)
+        .collect();
+    if !view.lesser || told.is_empty() {
+        return told;
+    }
+    if let Some(door) = &view.door {
+        let sent = json!({ "flushed": told });
+        if door
+            .read_sent(&maintenance.at.server, &maintenance.source, &sent)
+            .is_err()
+        {
+            return Vec::new();
+        }
+    }
+    told.retain(|answer| view.source.replica.lets_out(answer));
+    told
 }
 
 /// Fast read wrapper for read-only verbs: never flushes pending puts and never
@@ -1339,6 +1381,7 @@ fn call_read_flushing(
             // A log that goes with them is told to nobody (D-94), and a
             // restricted view sees only puts its replica lets out.
             let visible_ids: HashSet<String> = if view.lesser {
+                read_what_waits(maintenance, view);
                 view.pending()
                     .unwrap_or_default()
                     .into_iter()
@@ -1353,15 +1396,7 @@ fn call_read_flushing(
                     .collect()
             };
             match maintenance.flush() {
-                Ok(reports) => {
-                    let told: Vec<Value> = reports
-                        .iter()
-                        .filter(|report| visible_ids.contains(&report.request_id))
-                        .map(put_answer)
-                        .filter(|answer| !view.lesser || view.source.replica.lets_out(answer))
-                        .collect();
-                    (told, None)
-                }
+                Ok(reports) => (told_of(maintenance, view, &reports, &visible_ids), None),
                 Err(e) => {
                     let error = if view.lesser {
                         restricted_maintenance_failure(&e)

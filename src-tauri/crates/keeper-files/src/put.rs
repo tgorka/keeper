@@ -143,6 +143,9 @@ impl Dropped {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PutReport {
     pub request_id: String,
+    /// The request it waited under until now: what becomes a copy, or is made again, goes
+    /// under another.
+    pub waited_as: String,
     pub entry_id: String,
     pub content_id: String,
     pub size: u64,
@@ -269,6 +272,7 @@ fn cannot_be_read(put: &Pending) -> bool {
 fn waits(pending: &Pending) -> PutReport {
     PutReport {
         request_id: pending.request_id.clone(),
+        waited_as: pending.request_id.clone(),
         entry_id: pending.entry_id().to_owned(),
         content_id: pending.content_id.clone(),
         size: pending.size,
@@ -831,6 +835,7 @@ impl Files {
         };
         let changed = |op: &PendingOp, content_id: String, size: u64| PutReport {
             request_id: String::new(),
+            waited_as: String::new(),
             entry_id: match op {
                 PendingOp::Create { entry_id, .. } | PendingOp::Replace { entry_id, .. } => {
                     entry_id.clone()
@@ -1719,6 +1724,7 @@ impl Files {
     ) -> Result<PutReport, FilesError> {
         let mut report = PutReport {
             request_id: pending.request_id.clone(),
+            waited_as: pending.request_id.clone(),
             entry_id: pending.entry_id().to_owned(),
             content_id: pending.content_id.clone(),
             size: pending.size,

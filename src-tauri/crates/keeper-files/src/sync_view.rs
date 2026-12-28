@@ -738,6 +738,7 @@ mod tests {
     fn a_flush_is_tallied_by_outcome() {
         let report = |outcome| PutReport {
             request_id: String::new(),
+            waited_as: String::new(),
             entry_id: String::new(),
             content_id: String::new(),
             size: 0,

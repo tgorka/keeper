@@ -51,10 +51,10 @@ use std::time::{Duration, Instant};
 use clap::{ArgMatches, FromArgMatches as _};
 use keeper_files::after_stop::HeldChoice;
 use keeper_files::module::{
-    failure_answer as files_failure, put_answer, restricted_command_failure,
+    failure_answer as files_failure, put_answer, read_what_waits, restricted_command_failure,
     restricted_maintenance_failure, FilesBinding, Opener,
 };
-use keeper_files::{Files, FilesError, Layout, Target};
+use keeper_files::{Files, FilesError, Layout, PutReport, Target};
 use keeper_files_api::catalogue::MODULE;
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -1229,6 +1229,7 @@ pub(crate) fn run_opened(
     let door = open_door(args, url, source, transfer);
     let unknown = |error: ReplicaError| failure("replica", &error.to_string());
     let view = files.view_behind(&door);
+    read_what_waits(files, &view);
     let visible_put_ids: std::collections::HashSet<String> = view
         .pending()
         .unwrap_or_default()
@@ -1239,12 +1240,13 @@ pub(crate) fn run_opened(
     let mut flushed = Vec::new();
     match files.flush() {
         Ok(reports) => {
-            for report in &reports {
-                if !visible_put_ids.contains(&report.request_id) {
-                    continue;
-                }
-                let told = door.without(url, source, put_answer(report));
-                flushed.extend(told.map_err(unknown)?);
+            let seen = |report: &&PutReport| visible_put_ids.contains(&report.waited_as);
+            let told: Vec<Value> = reports.iter().filter(seen).map(put_answer).collect();
+            // Nobody has read yet what was just sent, a conflict copy above all.
+            let sent = json!({ "flushed": told });
+            door.read_sent(url, source, &sent).map_err(unknown)?;
+            for answer in told {
+                flushed.extend(door.without(url, source, answer).map_err(unknown)?);
             }
         }
         Err(e) => {

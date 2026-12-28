@@ -583,7 +583,16 @@ impl Door {
     }
 
     /// What was just sent from here is mostly unread yet: read it for a moment, to tell of it.
-    fn read_sent(&self, server: &str, source: &Source, answer: &Value) -> Result<(), ReplicaError> {
+    /// `answer` has the reports as [`Door::without`] gets them.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn read_sent(
+        &self,
+        server: &str,
+        source: &Source,
+        answer: &Value,
+    ) -> Result<(), ReplicaError> {
         let sent = sent_ids(answer);
         if sent.is_empty() {
             return Ok(());
