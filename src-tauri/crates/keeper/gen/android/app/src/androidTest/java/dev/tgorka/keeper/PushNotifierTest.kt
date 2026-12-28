@@ -55,7 +55,7 @@ class PushNotifierTest {
   }
 
   @Test
-  fun aLockedScreenSaysThatSomethingArrivedAndNothingOfWhat() {
+  fun whatIsLeftForALockedScreenSaysThatSomethingArrivedAndNothingOfWhat() {
     val shown = posted(
       """{"tag":"$tag","group":"session-7","title":"Ada wants to run a command","subtitle":"alpha",
          "body":"rm secret-report.txt","category":"approval","user_info":{"session":"s1"},

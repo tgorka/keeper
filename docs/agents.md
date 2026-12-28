@@ -1317,8 +1317,9 @@ with the tablet for a device run.
 **On a locked Android screen** a notification of an agent is private and brings keeper's generic
 words for the outside: *keeper*, *Open keeper to see what arrived.*, no name, no request, no action
 (`PushBridge.kt`; `PushNotifierTest` on a device). Whether they stand there instead of the whole is
-the system's own setting, *Sensitive notifications* or *Hide content* for the lock screen: where it
-is off, Android shows a private notification whole, and no app can change that for itself.
+the system's setting, and no app can change it for itself: a private notification is shown whole
+unless *Sensitive notifications* is turned **off**, or on a Samsung *Hide content* is turned **on**.
+What the setting is called depends on the device.
 
 **Proved on Linux:** the table, the fit over the whole request, an invisible character of
 every class refusing *Approve once*, the ids grammar, the fold of a second delivery, the
