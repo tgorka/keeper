@@ -1,4 +1,12 @@
-import { lazy, type MouseEvent, Suspense, useCallback, useEffect, useState } from "react";
+import {
+  lazy,
+  type MouseEvent,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react";
 import { AccountDialogs } from "@/components/account/account-dialogs";
 import { AgentShowBanner } from "@/components/layout/agent-show-banner";
 import { ChatsRoom } from "@/components/layout/chats-room";
@@ -219,8 +227,9 @@ export function AppShell() {
   // Restore the fold from the last run (Story 45.20, FR-198), in the same place
   // and for the same reason: the drawer is unmounted on the phone tier and can
   // be unmounted for a whole session, so a restore that lived inside it would
-  // silently not happen. Idempotent, like `hydratePanels`.
-  useEffect(() => {
+  // silently not happen. Idempotent, like `hydratePanels`. Before the first
+  // drawing: a menu that was left folded would else stand wide for a moment.
+  useLayoutEffect(() => {
     if (phone) {
       return;
     }
