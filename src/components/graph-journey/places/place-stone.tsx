@@ -1127,6 +1127,7 @@ function Stone({
     };
   }, []);
   const wasCrumb = useRef<string | undefined>(undefined);
+  const wasView = useRef<string | undefined>(undefined);
   const appliedReturnSeq = useRef<number>(face.returnTo?.seq ?? 0);
   const [announcement, setAnnouncement] = useState("");
   const [restoredRow, setRestoredRow] = useState<string | null>(null);
@@ -1146,10 +1147,14 @@ function Stone({
 
   // Entry into a `crumb` sub-view focuses its back control ("All settings") and announces it;
   // returning to the top-level list restores the saved scroll offset and category row focus.
+  // One whose name changes under the person (a room that was looked up) is still the same view.
   useLayoutEffect(() => {
     const prevCrumb = wasCrumb.current;
+    const prevView = wasView.current;
+    const view = face.crumb === undefined ? undefined : (face.bodyKey ?? face.crumb);
     wasCrumb.current = face.crumb;
-    if (face.crumb !== undefined && face.crumb !== prevCrumb) {
+    wasView.current = view;
+    if (view !== undefined && view !== prevView) {
       if (body.current !== null) body.current.scrollTop = 0;
       stone.current
         ?.querySelector<HTMLElement>("[data-place-back], [data-focus-home]")
@@ -1184,7 +1189,7 @@ function Stone({
         face.rows.find((candidate) => candidate.id === targetRow)?.title ?? prevCrumb ?? title;
       setAnnouncement(restoredTitle);
     }
-  }, [face.crumb, face.returnTo, face.rows, title]);
+  }, [face.crumb, face.bodyKey, face.returnTo, face.rows, title]);
 
   const focus = useKeptFocus(body, rows);
   const drilled = face.crumb !== undefined;

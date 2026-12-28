@@ -1387,6 +1387,22 @@ describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-0
     expect(cancel).toHaveBeenCalledTimes(3);
   });
 
+  it("takes the focus from nobody when the open view is only called something else", async () => {
+    const Card = () => <textarea aria-label="Draft" />;
+    const body = async () => Card;
+    const open = (crumb: string, bodyKey: string) =>
+      place("messages", { crumb, body, bodyKey, cancel: () => {}, rows: [], acts: [], empty: "" });
+    const { redraw } = stone(open("Looking for its room…", "draft:1"));
+    const field = await screen.findByRole("textbox", { name: "Draft" });
+    field.focus();
+    redraw(open("Team", "draft:1"));
+    expect(screen.getByRole("heading", { name: "Team" })).toBeInTheDocument();
+    expect(field).toHaveFocus();
+    // Another one under the same name is another view.
+    redraw(open("Team", "draft:2"));
+    expect(field).not.toHaveFocus();
+  });
+
   it("restores focus, scroller scrollTop, and body scrollTop via returnTo when leaving a crumb sub-view", () => {
     const cancel = vi.fn();
     const rows: PlaceRow[] = [
