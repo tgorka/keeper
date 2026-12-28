@@ -13,6 +13,7 @@
  * nothing by itself, and taking it down leaves what it leads to alone.
  */
 import type { ComponentType } from "react";
+import type { DeleteRequest } from "../journey-action-dialog";
 import type { SearchQuestion } from "../search-question";
 
 // ── What keeper keeps for the person on this device ──────────────────────────────────────────
@@ -172,6 +173,8 @@ export type PlaceTarget =
   | { to: "search"; id: string }
   /** Keeper's own viewer over the map, which stays as it is under it. */
   | { to: "open"; what: Opened }
+  /** The map's own question before it deletes a file (D-95): the one act there is for it. */
+  | { to: "delete"; request: DeleteRequest }
   /** Off this stone to the map under it, as Escape leads. */
   | { to: "under" }
   /** Somewhere the map does not draw: a chat, a settings section, another window. */
@@ -237,8 +240,8 @@ export interface PlaceRow {
   atMs?: number | null;
   /** New since the person last looked. */
   fresh?: boolean;
-  /** It belongs to the row above it that is not inset: a file under its drive. */
-  inset?: boolean;
+  /** It belongs to the row above it that is not inset: a file under its drive; `2`: to the one that is inset once. */
+  inset?: boolean | 2;
   /** The id of a feature that is part of this one: the strip on its folder has this row too. */
   part?: string;
   target?: PlaceTarget;

@@ -17,6 +17,16 @@ import type { WriteBackProblem } from "@/lib/ipc/gen/WriteBackProblem";
 import { type DriveHere, driveName } from "./drive-name";
 import type { Lead } from "./leads";
 
+/** A version of a file that its folder lists: the one that kept its name, or a conflict copy. */
+export interface VersionThere {
+  path: string;
+  entryId: string;
+  /** Its node's link; `null` while it has none. */
+  link: string | null;
+  /** When it was changed last, as the drive says. */
+  atMs: number | null;
+}
+
 /** Where the original of a conflict is, once it was looked up. */
 export interface Original {
   /** Its title on the map, or its file's name. */
@@ -27,6 +37,8 @@ export interface Original {
   folderLink: string | null;
   /** What Files can show of it: the original, or its copy where the original is gone. */
   entry: { folder: string; entryId: string } | null;
+  /** The versions that are there, the one that kept its name first. */
+  there?: readonly VersionThere[];
 }
 
 /** The overview as the feeds share it (`signals.ts`). */

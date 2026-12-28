@@ -13,7 +13,8 @@
  *   tied to the main file's (`graph.edit_version`, D-90);
  * - Add a web page or another address: a node alone, which stands for it (D-83, D-93); no drive has a part in it;
  * - Delete: the entry (desktop `keeper_files::organise` deletes a folder with everything in it),
- *   then `archive_tree` (the node and what only it holds).
+ *   then `archive_tree` (the node and what only it holds). A file that somebody names by its place in the
+ *   drive ({@link FileToDelete}) may have no node, and then the first step is all.
  * A drive step that landed is never reported as failed: what the map could not take is said as a
  * `notice` beside it.
  *
@@ -70,6 +71,16 @@ export interface NodeDriveTarget {
   path: string;
   name: string;
   isRoot: boolean;
+}
+
+/** A file named by where it lies in its drive: a version of one that has another (D-95). */
+export interface FileToDelete extends Pick<NodeDriveTarget, "entryId" | "drive" | "path" | "name"> {
+  /** The map has no node for it. */
+  bare: boolean;
+  /** Why it may not go: asked before the question, and again as it is answered. `null`: it may. */
+  refuse(): Promise<string | null>;
+  /** The drive has it no more. */
+  gone(): void;
 }
 
 /** Where something new goes. */
@@ -780,11 +791,19 @@ export async function planDeleteJourneyNode(
   domain: DomainVm,
   node: GraphRiverNodeVm,
   shell?: JourneyFilesShell,
+  file?: FileToDelete,
 ): Promise<DeleteNodePlan> {
   const target = { server: domain.server, domain: domain.domain };
-  const { view, driveTarget } = await resolveNodeDriveTarget(client, domain, node.id, false);
+  const { view, driveTarget } =
+    file?.bare === true
+      ? { view: null, driveTarget: { ...file, kind: "file" as const, isRoot: false } }
+      : await resolveNodeDriveTarget(client, domain, node.id, false);
+  const refusal = (await file?.refuse()) ?? null;
+  if (refusal !== null) {
+    return { question: `Delete “${file?.name}”?`, detail: "", refusal, driveTarget };
+  }
 
-  if (isProtectedRootView(view) || driveTarget?.isRoot === true) {
+  if ((view !== null && isProtectedRootView(view)) || driveTarget?.isRoot === true) {
     return {
       question: `Delete “${node.title}”?`,
       detail: "",
@@ -794,8 +813,8 @@ export async function planDeleteJourneyNode(
   }
 
   // A variant is no link that breaks: it is a file of its own from then on (D-90).
-  const varied = view.variants?.length ?? 0;
-  const links = Math.max(0, view.incoming_total - varied);
+  const varied = view?.variants?.length ?? 0;
+  const links = Math.max(0, (view?.incoming_total ?? 0) - varied);
   const left =
     varied === 0
       ? ""
@@ -873,8 +892,11 @@ export async function deleteJourneyNode(
   node: GraphRiverNodeVm,
   plan: DeleteNodePlan,
   shell?: JourneyFilesShell,
+  file?: FileToDelete,
 ): Promise<{ proposed?: boolean; notice?: string }> {
-  if (plan.refusal !== null) throw new Error(plan.refusal);
+  // What was so as the question came may be over by the time it is answered.
+  const refusal = plan.refusal ?? (await file?.refuse()) ?? null;
+  if (refusal !== null) throw new Error(refusal);
   const target = { server: domain.server, domain: domain.domain };
   const { driveTarget } = plan;
 
@@ -897,6 +919,8 @@ export async function deleteJourneyNode(
       if (outcome === "proposed") proposed = true;
     }
     if (proposed) return { proposed };
+    file?.gone();
+    if (file?.bare === true) return { proposed };
     // The node, and for a folder everything only it holds: nothing of it stays on the map.
     const refused = await graphStep(client, target, { kind: "archive_tree", node_id: node.id });
     if (refused !== null) {

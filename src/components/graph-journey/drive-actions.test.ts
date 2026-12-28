@@ -610,6 +610,50 @@ describe("drive-actions operations", () => {
     expect(webPlan.refusal).toMatch(/not empty/i);
   });
 
+  it("deletes a file it has no node for by where it lies, and asks each time whether it may", async () => {
+    const calls: string[] = [];
+    const client = stubClient((op) => {
+      calls.push(op);
+      throw new Error(`unexpected ${op}`);
+    });
+    const shell: JourneyFilesShell = {
+      rename: vi.fn(),
+      deletePlan: vi.fn(async (_domain, _drive, path) => ({
+        question: `Delete “${path}”?`,
+        detail: "It is deleted from the drive “main”.",
+        confirm: "Delete",
+        refusal: null,
+      })),
+      delete: vi.fn(async () => undefined),
+    };
+    const refuse = vi.fn(async (): Promise<string | null> => null);
+    const gone = vi.fn();
+    const path = "plans/week 1.sync-conflict-20261221-101500-mac2.md";
+    const file = { entryId: "e-2", drive: "main", path, name: "week 1", bare: true, refuse, gone };
+    const node = makeNode({ id: "entry tgdrive e-2" });
+
+    const plan = await planDeleteJourneyNode(client, DOMAIN, node, shell, file);
+    expect(plan).toMatchObject({ question: `Delete “${path}”?`, refusal: null });
+    expect(plan.detail).toBe("It is deleted from the drive “main”.");
+    // The other version went while the question stood.
+    refuse.mockResolvedValueOnce("It is the last.");
+    await expect(deleteJourneyNode(client, DOMAIN, node, plan, shell, file)).rejects.toThrow(
+      "It is the last.",
+    );
+    expect(shell.delete).not.toHaveBeenCalled();
+    expect(await deleteJourneyNode(client, DOMAIN, node, plan, shell, file)).toEqual({
+      proposed: false,
+    });
+    expect(shell.delete).toHaveBeenCalledExactlyOnceWith("tgdrive", "main", path);
+    expect(gone).toHaveBeenCalledOnce();
+    // There is nothing of it on the map to take away, and nothing to look up.
+    expect(calls).toEqual([]);
+
+    refuse.mockResolvedValue("It is the last.");
+    const refused = await planDeleteJourneyNode(client, DOMAIN, node, shell, file);
+    expect(refused).toMatchObject({ question: "Delete “week 1”?", refusal: "It is the last." });
+  });
+
   it("surfaces graph.edit refusals and protects root collections from rename or delete", async () => {
     const rootNode = makeNode({ id: "col-root", kind: "Collection", title: "tgdrive" });
     const rootClient = stubClient(() => makeView({ node: rootNode, parent: null }));

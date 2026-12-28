@@ -1,0 +1,247 @@
+/** The rows of a file in two versions: whose each is, what opens it, and when a copy may go (`two-versions.ts`). */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  filesReadonlyList: vi.fn(),
+  frontendErrorReport: vi.fn(async () => undefined),
+}));
+const land = vi.hoisted(() => vi.fn(() => true));
+vi.mock("./requested-place", async (original) => ({
+  ...(await original<typeof import("./requested-place")>()),
+  landOnRiverNodeNow: land,
+}));
+
+import type { PlaceRow } from "@/components/graph-journey/places/contract";
+import { filesReadonlyList } from "@/lib/ipc/client";
+import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
+import { platformStore } from "@/lib/stores/platform";
+import {
+  domainFixture,
+  driveFixture,
+  overviewFixture,
+  SYNC_SERVER,
+} from "@/test/drives-sync-fixture";
+import { listedDrives, NOT_READ, type SyncRead, type VersionThere } from "./sync-state";
+import { ANOTHER_VERSION, LAST_LEFT, versionFrom, versionsWith } from "./two-versions";
+import { pairOf } from "./version-pair";
+
+const device = (clientId: string, name: string, thisDevice = false): HqDeviceVm => ({
+  clientId,
+  name,
+  thisDevice,
+  addedAtMs: null,
+  revoked: false,
+  sharing: "off" as HqDeviceVm["sharing"],
+  figures: null,
+});
+const DEVICES = [
+  device("ana.0a1b2c3d", "harbor laptop", true),
+  device("ana.9f8e7d6c", "Ana's Mac"),
+  // An id longer than what a name takes of it.
+  device("01kxharborofaverylongname.5e6f7a8b", "the shed"),
+];
+const PLAN = "plans/week 1.md";
+const copyOf = (from: string, stamp = "20261221-101500") =>
+  `plans/week 1.sync-conflict-${stamp}-${from}.md`;
+const HERE = copyOf("ana.0a1b2c3d");
+const THERE = copyOf("ana.9f8e7d6c", "20261222-080000");
+
+const there = (
+  path: string,
+  link: string | null = null,
+  atMs: number | null = 5,
+): VersionThere => ({
+  path,
+  entryId: `e:${path}`,
+  link,
+  atMs,
+});
+const readOf = (conflicts: string[], versions?: VersionThere[], writable = true): SyncRead => ({
+  ...NOT_READ,
+  vm: overviewFixture(
+    domainFixture("alpha", {
+      writable,
+      writesSentence: writable ? "Writable." : "Read-only copy.",
+      drives: [driveFixture("main", { conflicts })],
+    }),
+  ),
+  originals: {
+    [`alpha/main/${PLAN}`]: {
+      title: "Week 1",
+      link: null,
+      folderLink: null,
+      entry: null,
+      there: versions,
+    },
+  },
+});
+const rowsOf = (read: SyncRead, most = 9): PlaceRow[] =>
+  versionsWith(DEVICES)(read, listedDrives(read)[0], most);
+const act = (row: PlaceRow, id: string) => row.acts?.find((one) => one.id === id);
+const listing = (...paths: string[]) =>
+  vi.mocked(filesReadonlyList).mockResolvedValue({
+    entries: paths.map((path) => ({ id: `e:${path}`, path, kind: "file" })),
+  } as never);
+
+const phone = platformStore.getState().disclosure;
+beforeEach(() => void land.mockClear());
+afterEach(() => platformStore.setState({ disclosure: phone }));
+
+describe("whose a copy is", () => {
+  it.each([
+    ["ana.0a1b2c3d", "The version from this device"],
+    ["ana.9f8e7d6c", "The version from Ana's Mac"],
+    // The second copy of one second has its number behind.
+    ["ana.9f8e7d6c-2", "The version from Ana's Mac"],
+    ["01kxharborofaverylongname.5e6f7a", "The version from the shed"],
+    // Somebody else's, or one the directory has forgotten.
+    ["bea.77aa88bb", ANOTHER_VERSION],
+    // The editor of notes writes a device's name, over what lay there: that may be anybody's words.
+    ["harbor-laptop", "The version that was on this device"],
+    ["Ana-s-Mac", "The version that was on Ana's Mac"],
+    ["shed-pc", "The version that was on shed-pc"],
+    ["Ana-s-Mac-2", "The version that was on Ana-s-Mac-2"],
+  ])("%s is said as %s", (label, said) => {
+    expect(versionFrom(copyOf(label), PLAN, DEVICES)).toBe(said);
+  });
+
+  it("is said of a file without an ending, and of a page", () => {
+    const from = (copy: string, kept: string) => versionFrom(copy, kept, DEVICES);
+    const mark = "sync-conflict-20261221-101500-ana.9f8e7d6c";
+    expect(from(`Makefile.${mark}`, "Makefile")).toBe("The version from Ana's Mac");
+    // Before anybody looked, the end of the id is taken for an ending.
+    expect(from(`Makefile.${mark}`, "Makefile.9f8e7d6c")).toBe("The version from Ana's Mac");
+    expect(from(`Ridge.page.${mark}.html`, "Ridge.page.html")).toBe("The version from Ana's Mac");
+  });
+
+  it("is nobody's while the devices are not known, or two have one name", () => {
+    expect(versionFrom(HERE, PLAN, [])).toBe(ANOTHER_VERSION);
+    const twins = [device("ana.1", "mac"), device("ana.2", "mac")];
+    expect(versionFrom(copyOf("mac"), PLAN, twins)).toBe("The version that was on mac");
+  });
+});
+
+describe("a file in two versions", () => {
+  it("stands with its versions under it, the newest first, each opened over the stone", () => {
+    const link = "keeper://d/alpha/node/n-1";
+    const rows = rowsOf(readOf([HERE, THERE], [there(PLAN), there(HERE), there(THERE, link)]));
+    expect(rows.map(({ title, detail, inset }) => [title, detail, inset])).toEqual([
+      ["Week 1", "Kept its name, in plans", true],
+      ["The version from Ana's Mac", "Beside Week 1", 2],
+      ["The version from this device", "Beside Week 1", 2],
+    ]);
+    expect(rows.map(({ atMs }) => atMs)).toEqual([
+      5,
+      Date.UTC(2026, 11, 22, 8),
+      Date.UTC(2026, 11, 21, 10, 15),
+    ]);
+    expect(rows[1].target).toEqual({ to: "file", link });
+    // Without a node it opens as the entry it is, and the map goes nowhere for it.
+    const { target } = rows[2];
+    if (target?.to !== "elsewhere") throw new Error("it opens nothing");
+    target.run();
+    expect(land).toHaveBeenCalledExactlyOnceWith(
+      "",
+      expect.objectContaining({
+        open: true,
+        bare: { domain: "alpha", entryId: `e:${HERE}`, path: HERE },
+      }),
+    );
+  });
+
+  it("tells two copies of one device apart by the hour", () => {
+    const later = copyOf("ana.0a1b2c3d", "20261221-150000");
+    const rows = rowsOf(readOf([HERE, later], [there(PLAN), there(HERE), there(later)]));
+    expect(rows[1].title).toBe(rows[2].title);
+    expect(rows[1].detail).toMatch(/^Beside Week 1, set aside at /);
+    expect(rows[1].detail).not.toBe(rows[2].detail);
+  });
+
+  it("says no more than is known before anybody looked", () => {
+    const rows = rowsOf(readOf([HERE]));
+    expect(rows[0].detail).toBe("Two versions, in plans");
+    // To Files, as long as nobody knows where it lies.
+    expect(rows.map(({ target, acts }) => [target?.to, acts ?? []])).toEqual([
+      ["elsewhere", []],
+      [undefined, []],
+    ]);
+  });
+
+  it("lists as many files as it is asked for", () => {
+    const conflicts = [1, 2, 3, 4].map(
+      (n) => `plans/week ${n}.sync-conflict-2026122${n}-101500-ana.9f8e7d6c.md`,
+    );
+    const rows = rowsOf(readOf(conflicts), 3);
+    expect(rows.map(({ id }) => id).filter((id) => !id.includes("sync-conflict"))).toEqual(
+      [4, 3, 2].map((n) => `conflict:alpha/main/plans/week ${n}.md`),
+    );
+    expect(rows).toHaveLength(6);
+  });
+});
+
+describe("what can be done with a copy", () => {
+  const read = readOf([HERE], [there(PLAN), there(HERE)]);
+
+  it("compares it with the file, but no pages", () => {
+    const target = act(rowsOf(read)[1], "compare")?.target;
+    if (target?.to !== "open") throw new Error("it compares nothing");
+    expect(target.what).toMatchObject({ module: "sync", title: "Week 1" });
+    expect(pairOf(target.what.id)).toEqual({
+      domain: "alpha",
+      kept: { path: PLAN, entryId: `e:${PLAN}` },
+      copy: { path: HERE, entryId: `e:${HERE}` },
+      from: "The version from this device",
+    });
+    const page = "plans/Ridge.page.html";
+    const copy = "plans/Ridge.page.sync-conflict-20261221-101500-ana.9f8e7d6c.html";
+    const pages = readOf([copy]);
+    pages.originals = {
+      [`alpha/main/${page}`]: {
+        title: "Ridge",
+        link: null,
+        folderLink: null,
+        entry: null,
+        there: [there(page), there(copy)],
+      },
+    };
+    expect(rowsOf(pages)[1].acts?.map(({ id }) => id)).toEqual(["delete"]);
+  });
+
+  it("asks the map's own question, of the drive's file and its node where it has one", () => {
+    const target = act(rowsOf(read)[1], "delete")?.target;
+    if (target?.to !== "delete") throw new Error("it asks nothing");
+    const { kind, places, file } = target.request;
+    expect(kind).toBe("delete");
+    expect(places?.[0].drive).toEqual({ server: SYNC_SERVER, domain: "alpha" });
+    expect(file).toMatchObject({ entryId: `e:${HERE}`, drive: "main", path: HERE, bare: true });
+    const noded = readOf([HERE], [there(PLAN), there(HERE, "keeper://d/alpha/node/n-2")]);
+    const its = act(rowsOf(noded)[1], "delete")?.target;
+    expect(its).toMatchObject({ request: { places: [{ id: "n-2" }], file: { bare: false } } });
+  });
+
+  it("lets no last version go: by what was read, and by what is there as it is asked", async () => {
+    const alone = rowsOf(readOf([HERE], [there(HERE)]));
+    expect(alone[0]).toMatchObject({ detail: "Not here any more, in plans", target: undefined });
+    expect(alone[1].acts).toEqual([]);
+    expect(alone[1].target).toBeDefined();
+
+    const target = act(rowsOf(read)[1], "delete")?.target;
+    const file = target?.to === "delete" ? target.request.file : undefined;
+    listing(PLAN, HERE);
+    expect(await file?.refuse()).toBeNull();
+    // The other was deleted meanwhile, wherever that was.
+    listing(HERE, "plans/week 2.md");
+    expect(await file?.refuse()).toBe(LAST_LEFT);
+    vi.mocked(filesReadonlyList).mockRejectedValue(new Error("offline"));
+    await expect(file?.refuse()).rejects.toThrow("offline");
+  });
+
+  it("is off with its reason where the drive is only read, and is not there on a phone", () => {
+    const only = readOf([HERE], [there(PLAN), there(HERE)], false);
+    expect(act(rowsOf(only)[1], "delete")?.off).toBe("Read-only copy.");
+    expect(act(rowsOf(read)[1], "delete")?.off).toBeNull();
+    platformStore.setState({ disclosure: {} as never });
+    expect(rowsOf(read)[1].acts?.map(({ id }) => id)).toEqual(["compare"]);
+  });
+});

@@ -43,6 +43,7 @@ import {
   deleteJourneyNode,
   destinationOf,
   driveNameOf,
+  type FileToDelete,
   makeVariant,
   planDeleteJourneyNode,
   planVariant,
@@ -72,7 +73,8 @@ export type JourneyActionRequest = InDrives &
     /** `address` is one that was pasted on the place. */
     | { kind: "add-page"; parentId: string; parentTitle: string; address?: string }
     | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
-    | { kind: "delete"; node: GraphRiverNodeVm }
+    /** With `file` the drive's file is named too, and the map may have no node for it. */
+    | { kind: "delete"; node: GraphRiverNodeVm; file?: FileToDelete }
     /** A file of its own that starts as this one is, kept beside its main file (D-90). */
     | { kind: "variant"; node: GraphRiverNodeVm }
     // Other dialogs' (`LeaveOutDialog`, `RulesDialog`, `BundleDialog`, `PromoteDialog`, `ConversationChatDialog`), which stand in this one's place.
@@ -94,6 +96,9 @@ export type JourneyActionRequest = InDrives &
         title: string;
       }
   );
+
+/** What asks before a file goes, for whoever leads to it from elsewhere. */
+export type DeleteRequest = Extract<JourneyActionRequest, { kind: "delete" }>;
 
 export type JourneyActionOutcome =
   | {
@@ -295,7 +300,8 @@ export function JourneyActionDialog({
     let live = true;
     setPlanningDelete(true);
     if (!again) requestAnimationFrame(() => cancelRef.current?.focus());
-    void planDeleteJourneyNode(client, domain, { ...request.node, id: target }, filesShell).then(
+    const { node, file } = request;
+    void planDeleteJourneyNode(client, domain, { ...node, id: target }, filesShell, file).then(
       (plan) => {
         if (!live) return;
         setDeletePlan(plan);
@@ -543,6 +549,7 @@ export function JourneyActionDialog({
         { ...request.node, id: target },
         deletePlan as DeleteNodePlan,
         filesShell,
+        request.file,
       );
       onComplete({
         kind: "deleted",

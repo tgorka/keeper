@@ -1,7 +1,7 @@
 /**
  * Sync on the river map (epic-journey-places, E06-REQ-17): a row a drive with its one state, and
- * under it its files in two versions and the ones that were not sent. A file in two versions leads to
- * the file on the map or to where it is settled; everything else opens its drive on this stone, with
+ * under it its files in two versions, each with its versions together (`two-versions.ts`), and the ones
+ * that were not sent. A version opens over the stone; everything else opens its drive on this stone, with
  * all that the Sync view says of it (`sync-stone-body.tsx`, which comes with the press). It stands on
  * the drives' nodes of the module `sync`, on each with that drive's alone (graph-modules E05 S1).
  * Under the drives stands what they follow outside keeper, which `sync-connections.ts` says (D-88).
@@ -27,18 +27,22 @@ import { filesSyncNow } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type Drill, drillOf, useDrill } from "./drill";
-import { type FollowedOf, followedStore, LateConnections, readingWith, SAID_MS } from "./followed";
+import {
+  type FollowedOf,
+  followedStore,
+  LateConnections,
+  readingWith,
+  SAID_MS,
+  type VersionsOf,
+} from "./followed";
 import { loadingPlace, SYNC_SIGN } from "./later";
-import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { publishPlace } from "./published";
 import { CONFLICTS_LISTED, readSyncAgain, syncSignal, useSignal } from "./signals";
 import {
-  conflictLead,
   conflictsOf,
   conflictTitle,
-  folderOf,
   type ListedDrive,
   listedDrives,
   refusedOf,
@@ -46,7 +50,6 @@ import {
   type SyncRead,
   stateWords,
   syncReading,
-  versionsWords,
 } from "./sync-state";
 import { settingsIn, syncIn } from "./within";
 
@@ -62,6 +65,8 @@ export const loadSyncStoneBody = () =>
 
 type Opens = Pick<Drill<SyncAt>, "open" | "back" | "leave">;
 
+/** So many files in two versions stand on the stone, each with its versions; the rest is in the drive's account. */
+export const CONFLICTS_SHOWN = 3;
 /** The right bank holds about four stones: some files in two versions, and the notices. */
 const CONFLICTS_ON_THE_BANK = 3;
 
@@ -128,12 +133,13 @@ const opensDrive = (
   id: string,
   { domain, drive }: ListedDrive,
   file: SyncShown["file"] = null,
+  conflicts = false,
 ): Pick<PlaceRow, "id" | "opens" | "target"> => ({
   id,
   opens: true,
   target: {
     to: "elsewhere",
-    run: () => go.open({ domain: domain.domain, drive: drive?.drive ?? null, file }, id),
+    run: () => go.open({ domain: domain.domain, drive: drive?.drive ?? null, file, conflicts }, id),
   },
 });
 
@@ -149,18 +155,29 @@ function driveRow(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow {
 }
 
 /** What stands under a drive's row: its files in two versions, then the ones that were not sent. */
-function filesUnder(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow[] {
+function filesUnder(
+  read: SyncRead,
+  one: ListedDrive,
+  go: Opens,
+  versions: VersionsOf | null,
+): PlaceRow[] {
   const { domain, drive } = one;
   if (drive === null) return [];
   const mark = { domain: domain.domain, server: read.vm?.server ?? null };
-  const conflicts = conflictsOf(domain.domain, drive);
+  const conflicts = conflictsOf(domain.domain, drive).length;
   const refused = refusedOf(domain, drive);
   const more = (id: string, left: number, words: string): PlaceRow[] =>
     left <= 0
       ? []
       : [
           {
-            ...opensDrive(go, `${id}:${domain.domain}/${drive.drive}`, one),
+            ...opensDrive(
+              go,
+              `${id}:${domain.domain}/${drive.drive}`,
+              one,
+              null,
+              id === "conflicts",
+            ),
             title: `${countLabel(left, { one: "more file", many: "more files" })} ${words}`,
             tone: "warn",
             icon: "warning",
@@ -169,22 +186,9 @@ function filesUnder(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow[] {
           },
         ];
   return [
-    ...conflicts.slice(0, CONFLICTS_LISTED).map((conflict): PlaceRow => {
-      const folder = folderOf(conflict.path);
-      return {
-        id: `conflict:${conflict.key}`,
-        title: conflictTitle(conflict, read),
-        detail:
-          folder === "" ? versionsWords(conflict) : `${versionsWords(conflict)}, in ${folder}`,
-        icon: "conflict",
-        tone: "warn",
-        inset: true,
-        drive: mark,
-        atMs: conflict.atMs,
-        target: leadTo(conflictLead(conflict, read)),
-      };
-    }),
-    ...more("conflicts", conflicts.length - CONFLICTS_LISTED, "in two versions"),
+    ...(versions?.(read, one, CONFLICTS_SHOWN) ?? []),
+    // They stand in the account of the drive, all of them.
+    ...more("conflicts", versions === null ? 0 : conflicts - CONFLICTS_SHOWN, "in two versions"),
     ...refused.slice(0, CONFLICTS_LISTED).map(
       ({ id, name, sentence, at }): PlaceRow => ({
         ...opensDrive(go, id, one, at),
@@ -225,6 +229,8 @@ interface SyncStands {
   of?: readonly string[] | null;
   /** What the drives follow outside keeper; `null` while its code is not here. */
   followed?: FollowedOf | null;
+  /** The versions of a file that has two; `null` while that code is not here either. */
+  versions?: VersionsOf | null;
   /** The drive open on it, and where its list goes on after that. */
   open?: SyncAt | null;
   returnTo?: PlaceReturn | null;
@@ -241,6 +247,7 @@ export function syncVm(
     settings = null,
     of = null,
     followed = null,
+    versions = null,
     open = null,
     returnTo = null,
     go = syncDrill,
@@ -297,7 +304,7 @@ export function syncVm(
       ...(settings === null ? [] : [settings.act]),
     ],
     rows: [
-      ...drives.flatMap((one) => [driveRow(read, one, go), ...filesUnder(read, one, go)]),
+      ...drives.flatMap((one) => [driveRow(read, one, go), ...filesUnder(read, one, go, versions)]),
       ...(follows?.rows ?? []),
     ],
     empty: failed === null ? "No drive is on this device." : "What was not read is not listed.",
@@ -333,6 +340,7 @@ export function syncVm(
         settings,
         of: domains,
         followed,
+        versions,
         go,
       });
       return vm && { reading: vm.reading, face: settingsIn(vm.face, domains) };
@@ -346,7 +354,7 @@ export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) 
   const read = useSignal(syncSignal);
   const hidden = useHiddenViews().includes("sync");
   const settings = useSettingsHere("sync");
-  const followed = useStore(followedStore, ({ of }) => of);
+  const { of: followed, versions } = useStore(followedStore);
   const { at: open, returnTo } = useDrill(syncDrill);
   // Its drive is not among them any more: the list stands again.
   const gone =
@@ -384,8 +392,8 @@ export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) 
       timers.current.add(timer);
       return refused;
     };
-    return syncVm(read, runs, run, { at, settings, followed, open, returnTo });
-  }, [read, runs, hidden, at, settings, followed, open, returnTo]);
+    return syncVm(read, runs, run, { at, settings, followed, versions, open, returnTo });
+  }, [read, runs, hidden, at, settings, followed, versions, open, returnTo]);
   useEffect(() => publishPlace("sync", vm), [vm]);
   useEffect(() => () => publishPlace("sync", null), []);
   return hidden ? null : <LateConnections />;

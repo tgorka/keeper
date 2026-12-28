@@ -60,6 +60,7 @@ import {
   offlineRuns,
   originalsOf,
   type SyncRead,
+  type VersionThere,
 } from "./sync-state";
 
 type PlaceId = (typeof PLACE_ORDER)[number] | typeof THE_LINE;
@@ -245,7 +246,7 @@ const LOOK_AGAIN_MS = 60_000;
 // Kept past the signal: how long a drive has been offline and where a file is do not start over
 // because the person left the map for a moment.
 let runs: Record<string, OfflineRun> = {};
-const found = new Map<string, { atMs: number; original: Original | null }>();
+const found = new Map<string, { atMs: number; of: string; original: Original | null }>();
 
 let readSync: (() => Promise<void>) | null = null;
 
@@ -328,7 +329,10 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
   };
 });
 
-/** The conflicts of `vm` that were not looked up yet, or had no node a while ago. */
+/** The copies that were looked for: with another one, or one less, a file is looked up again. */
+const copiesOf = (conflict: Conflict): string => conflict.copies.join("\n");
+
+/** The conflicts of `vm` that were not looked up as they are now, or had no node a while ago. */
 function toLookUp(vm: DrivesSyncVm): Conflict[] {
   const listed = vm.domains.flatMap(({ domain, drives }) =>
     drives.flatMap((drive) =>
@@ -339,9 +343,11 @@ function toLookUp(vm: DrivesSyncVm): Conflict[] {
   const keys = new Set(listed.map(({ key }) => key));
   for (const key of found.keys()) if (!keys.has(key)) found.delete(key);
   const before = Date.now() - LOOK_AGAIN_MS;
-  return listed.filter(({ key }) => {
-    const known = found.get(key);
-    return known === undefined || (known.original?.link == null && known.atMs < before);
+  return listed.filter((conflict) => {
+    const known = found.get(conflict.key);
+    return (
+      known?.of !== copiesOf(conflict) || (known.original?.link == null && known.atMs < before)
+    );
   });
 }
 
@@ -358,7 +364,9 @@ async function findOriginals(vm: DrivesSyncVm): Promise<boolean> {
       await findInFolder(domain, drive, folder, conflicts);
     } catch (raw: unknown) {
       logFailure("places.conflicts")(raw);
-      for (const { key } of conflicts) found.set(key, { atMs: Date.now(), original: null });
+      for (const one of conflicts) {
+        found.set(one.key, { atMs: Date.now(), of: copiesOf(one), original: null });
+      }
     }
   }
   return folders.size > 0;
@@ -380,14 +388,24 @@ async function findInFolder(
       .find((entry) => entry !== undefined);
     const shown = file ?? at(conflict.copies[0]);
     const node = file === undefined ? null : await nodeOf(domain, file);
+    const there: VersionThere[] = [];
+    for (const entry of [file, ...conflict.copies.map(at)]) {
+      if (entry === undefined) continue;
+      const { path, id: entryId, mtimeMs: atMs, node: mark } = entry;
+      // Of a copy the listing's mark is enough: without one it opens as the entry it is.
+      const its = mark?.lifecycle === "active" ? nodeLink(domain, mark.id) : null;
+      there.push({ path, entryId, link: entry === file ? (node?.link ?? null) : its, atMs });
+    }
     if (node === null) folderNode ??= nodeOfFolder(domain, drive, folder).catch(noAnswer);
     found.set(conflict.key, {
       atMs: Date.now(),
+      of: copiesOf(conflict),
       original: {
         title: node?.title ?? file?.name ?? fileName(conflict.path),
         link: node?.link ?? null,
         folderLink: node === null ? ((await folderNode)?.link ?? null) : null,
         entry: shown === undefined ? null : { folder, entryId: shown.id },
+        there,
       },
     });
   }

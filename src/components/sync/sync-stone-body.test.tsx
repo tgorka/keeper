@@ -32,9 +32,11 @@ import {
 } from "@/lib/ipc/client";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import type { WriteBackProblemVm } from "@/lib/ipc/gen/WriteBackProblemVm";
+import { followedStore } from "@/lib/places/followed";
 import { publishedStore, showPlaces } from "@/lib/places/published";
 import { CONFLICTS_LISTED, SYNC_EVERY_MS } from "@/lib/places/signals";
-import { SyncPlace, syncDrill } from "@/lib/places/sync";
+import { CONFLICTS_SHOWN, SyncPlace, syncDrill } from "@/lib/places/sync";
+import { versionsWith } from "@/lib/places/two-versions";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
@@ -147,6 +149,8 @@ async function open(id: string, domain: string) {
 }
 
 beforeEach(() => {
+  // Its code comes once a map has drawn, and there is none here.
+  followedStore.setState({ versions: versionsWith([]) });
   overview.mockReset();
   vi.mocked(filesSyncNow).mockReset();
   vi.mocked(filesSyncReveal).mockClear();
@@ -186,7 +190,8 @@ describe("a drive on the Sync stone", () => {
     ).toHaveAttribute("aria-valuenow", "41");
     fireEvent.click(within(drive).getByRole("button", { name: /^Show all 6/ }));
     const twice = within(drive).getByRole("list", { name: /two versions|Conflict/i });
-    expect(within(twice).getAllByRole("listitem")).toHaveLength(6);
+    // Each of the six with its copy under it.
+    expect(within(twice).getAllByRole("listitem")).toHaveLength(12);
 
     expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
     expect(screen.queryByRole("button", { name: /Open Sync/ })).toBeNull();
@@ -211,13 +216,13 @@ describe("a drive on the Sync stone", () => {
     expect(leading.map(({ id }) => id)).toEqual([
       "drive:makidrive/main",
       // Not looked up yet, these lead to Files as before.
-      ...rows.filter(({ id }) => id.startsWith("conflict:")).map(({ id }) => id),
+      ...many(CONFLICTS_SHOWN, (at) => `conflict:makidrive/main/plans/plan-${22 - at}.md`),
       "conflicts:makidrive/main",
       ...many(CONFLICTS_LISTED, (at) => `sync:refused:makidrive:main:raw/shot-${at}.tiff`),
       "refused:makidrive/main",
     ]);
     const { title } = rows.find(({ id }) => id === "conflicts:makidrive/main") ?? {};
-    expect(title).toBe("3 more files in two versions");
+    expect(title).toBe("20 more files in two versions");
 
     await press("drive:makidrive/main", "Makidrive");
     expect(screen.getByRole("button", { name: "All drives" })).toHaveFocus();
@@ -299,6 +304,7 @@ describe("a drive on the Sync stone", () => {
           path: "wharf/plan.md",
           node: { id: "n-plan", title: "Plan", lifecycle: "active", kind: "Resource" },
         },
+        { id: "e2", name: copy.slice(6), path: copy, node: null },
       ],
     } as never);
     await stand(
@@ -310,19 +316,91 @@ describe("a drive on the Sync stone", () => {
       ),
     );
     const file = { to: "file", link: "keeper://d/makidrive/node/n-plan" };
+    const id = "conflict:makidrive/main/wharf/plan.md";
     const onTheList = () =>
       publishedStore
         .getState()
-        .places.find(({ id }) => id === "sync")
-        ?.face.rows.find(({ id }) => id === "conflict:makidrive/main/wharf/plan.md")?.target;
-    await waitFor(() => expect(onTheList()).toEqual(file));
+        .places.find((place) => place.id === "sync")
+        ?.face.rows.filter((row) => row.id.startsWith(id)) ?? [];
+    await waitFor(() => expect(onTheList()[0]?.target).toEqual(file));
+    const listed = onTheList();
+    expect(listed.map(({ title }) => title)).toEqual(["Plan", "The version that was on mac2"]);
     const drive = await press("drive:makidrive/main", "Makidrive");
     onTarget.mockClear();
-    fireEvent.click(within(drive).getByRole("button", { name: copy }));
+    fireEvent.click(within(drive).getByRole("button", { name: /^Plan/ }));
     expect(onTarget).toHaveBeenCalledExactlyOnceWith(file);
     // The map gives the focus back to the row it left through.
-    expect(onRow).toHaveBeenLastCalledWith(`main/${copy}`);
-    expect(rowOf(`main/${copy}`)).toHaveTextContent(copy);
+    expect(onRow).toHaveBeenLastCalledWith(id);
+    // The copy has what its row on the list has: to open it, to compare it, and the map's question before it goes.
+    const its = within(drive).getByRole("list", { name: "Versions of Plan" });
+    onTarget.mockClear();
+    fireEvent.click(
+      within(its).getByRole("button", { name: /^Compare The version that was on mac2/ }),
+    );
+    fireEvent.click(
+      within(its).getByRole("button", { name: /^Delete… The version that was on mac2/ }),
+    );
+    expect(onTarget.mock.calls.map(([target]) => target.to)).toEqual(["open", "delete"]);
+    expect(onTarget.mock.calls[0][0]).toEqual(listed[1].acts?.[0].target);
+  });
+
+  it("says why a copy of a drive that is only read stays", async () => {
+    const copy = "quay/plan.sync-conflict-20261221-101510-mac2.md";
+    vi.mocked(filesReadonlyList).mockResolvedValue({
+      entries: ["quay/plan.md", copy].map((path) => ({
+        id: path,
+        name: path.slice(5),
+        path,
+        kind: "file",
+        mtimeMs: null,
+        node: null,
+      })),
+    } as never);
+    const only = "Read-only copy of its git repository.";
+    await stand(
+      overviewFixture(
+        domainFixture("makidrive", {
+          displayName: "Makidrive",
+          writable: false,
+          writesSentence: only,
+          drives: [driveFixture("main", { conflicts: [copy] })],
+        }),
+      ),
+    );
+    const drive = await press("drive:makidrive/main", "Makidrive");
+    const gone = await within(drive).findByRole("button", { name: /^Delete…/ });
+    onTarget.mockClear();
+    fireEvent.click(gone);
+    expect(await within(drive).findByRole("alert")).toHaveTextContent(only);
+    expect(onTarget).not.toHaveBeenCalled();
+  });
+
+  it("has all of them in sight for whoever asked for the rest", async () => {
+    const conflicts = many(8, copyOf);
+    vi.mocked(filesReadonlyList).mockResolvedValue({ entries: [] } as never);
+    const vm = overviewFixture(
+      domainFixture("makidrive", {
+        displayName: "Makidrive",
+        drives: [driveFixture("main", { conflicts })],
+      }),
+    );
+    await stand(vm);
+    const files = (drive: HTMLElement) =>
+      within(within(drive).getByRole("list", { name: /^Conflict copies/ })).getAllByRole("list")
+        .length;
+    const folded = await open("drive:makidrive/main", "Makidrive");
+    expect(files(folded)).toBe(5);
+    fireEvent.click(within(folded).getByRole("button", { name: /^Show all 8/ }));
+    expect(files(folded)).toBe(8);
+    act(() => syncDrill.back());
+    const seen = vi.mocked(Element.prototype.scrollIntoView);
+    seen.mockClear();
+    const rest = await open("conflicts:makidrive/main", "Makidrive");
+    expect(files(rest)).toBe(8);
+    expect(rest.querySelector("[data-shown]")).toHaveTextContent("Conflict copies");
+    // The account begins with what waits to be sent: they are brought into sight, and have the focus.
+    expect(seen.mock.contexts).toEqual([rest.querySelector("[data-shown]")]);
+    expect(rest.querySelector("[data-shown]")).toHaveFocus();
   });
 });
 

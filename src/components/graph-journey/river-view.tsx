@@ -3002,6 +3002,9 @@ export default function RiverView({
         setRefusal(null);
         setOpened(target.what);
         return;
+      case "delete":
+        setActionDialog(target.request);
+        return;
       case "under":
         walk.toUnder();
         return;

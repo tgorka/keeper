@@ -30,11 +30,13 @@ import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { ConnectionVm } from "@/lib/ipc/gen/ConnectionVm";
 import type { DriveConnectionsVm } from "@/lib/ipc/gen/DriveConnectionsVm";
 import { nodeLink } from "@/lib/links/keeper-link";
-import { type Followed, type FollowedOf, giveFollowed, SAID_MS } from "./followed";
+import { myDevicesSignal } from "./devices-signal";
+import { type Followed, type FollowedOf, followedStore, giveFollowed, SAID_MS } from "./followed";
 import { leadTo } from "./leads";
 import { CONFLICTS_LISTED, type Heard, streamed, useSignal } from "./signals";
 import { conflictId } from "./sync-conflict";
 import { fileName, folderOf } from "./sync-state";
+import { versionsWith } from "./two-versions";
 
 export const connectionsSignal = streamed<ConnectionsVm>(
   "places.connections",
@@ -284,8 +286,10 @@ export const followedOf =
     };
   };
 
-/** Renders nothing: the Sync place puts what it says on its stone. */
+/** Renders nothing: the Sync place puts what it says on its stone, the versions of a file that has two among it. */
 export function SyncConnections() {
+  const mine = useSignal(myDevicesSignal).value;
+  useEffect(() => followedStore.setState({ versions: versionsWith(mine?.devices ?? []) }), [mine]);
   const heard = useSignal(connectionsSignal);
   const asked = useStore(askedStore, ({ last }) => last);
   useEffect(() => giveFollowed(followedOf(heard, asked)), [heard, asked]);

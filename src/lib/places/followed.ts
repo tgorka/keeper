@@ -1,11 +1,12 @@
 /**
- * What the drives follow outside keeper, for the Sync stone (D-88): said by `sync-connections.ts`, whose
- * code comes once the map has drawn, and put under the drives by `sync.tsx`. This much is in the map's
- * own chunk.
+ * What the drives follow outside keeper, for the Sync stone (D-88), and the versions of a file that has two:
+ * said by `sync-connections.ts` and `two-versions.ts`, whose code comes once the map has drawn, and put
+ * under the drives by `sync.tsx`. This much is in the map's own chunk.
  */
 import { createStore } from "zustand/vanilla";
 import type { PlaceReading, PlaceRow } from "@/components/graph-journey/places/contract";
 import { laterCode } from "./later";
+import type { ListedDrive, SyncRead } from "./sync-state";
 
 /** How long the stone says what a press did, whatever changes meanwhile: an upload alone says something new every few seconds. */
 export const SAID_MS = 20_000;
@@ -21,7 +22,12 @@ export interface Followed {
 /** By the drives it is asked of; `null`: of all. */
 export type FollowedOf = (domains: readonly string[] | null) => Followed;
 
-export const followedStore = createStore<{ of: FollowedOf | null }>(() => ({ of: null }));
+/** The rows of the first `most` files in two versions of a drive, each file with its versions together. */
+export type VersionsOf = (read: SyncRead, one: ListedDrive, most: number) => PlaceRow[];
+
+export const followedStore = createStore<{ of: FollowedOf | null; versions: VersionsOf | null }>(
+  () => ({ of: null, versions: null }),
+);
 
 export const giveFollowed = (of: FollowedOf | null): void => followedStore.setState({ of });
 

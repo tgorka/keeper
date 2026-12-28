@@ -286,6 +286,7 @@ import {
 import { sourcesFake } from "./sources-fake";
 import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
+import { isTwice, twiceCopies, twiceDelete, twiceEntries, twiceText } from "./two-versions-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
 
@@ -8886,7 +8887,7 @@ function mockDriveCard(domain: string, drive: string, folder: string | null) {
     writeBack: null,
   };
 }
-/** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions, 2 could not be sent. */
+/** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions (`&twice=`), 2 could not be sent. */
 const TROUBLE = {
   queue: {
     count: 38,
@@ -8910,10 +8911,6 @@ const TROUBLE = {
     problem: "failed" as const,
     sentence: "This file could not be sent. keeper tries again.",
   })),
-  conflicts: Array.from(
-    { length: 6 },
-    (_, at) => `Plans/week ${at + 1}.sync-conflict-20261221-1015${10 + at}-mac2.md`,
-  ),
 };
 
 function mockDrivesSync(): DrivesSyncVm {
@@ -8980,7 +8977,7 @@ function mockDrivesSync(): DrivesSyncVm {
                 // On the map (`?river=drives`) a file of it has two versions, to be followed there.
                 conflicts:
                   drivesSyncParam === "trouble"
-                    ? TROUBLE.conflicts
+                    ? twiceCopies()
                     : riverParam === "drives"
                       ? [MOCK_SURVEY_COPY]
                       : [],
@@ -9292,7 +9289,8 @@ function madeNote(id: string, path: string, title: string, text: string) {
 }
 
 function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
-  return (MOCK_READ_ONLY_TREE[path] ?? []).map((entry) => ({
+  const listed = path === "Plans" ? twiceEntries() : (MOCK_READ_ONLY_TREE[path] ?? []);
+  return listed.map((entry) => ({
     ...entry,
     local: mockLocal(entry),
     node:
@@ -9845,6 +9843,14 @@ const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => un
     return entry.path;
   },
   files_delete_plan: (payload): DeletePlanVm => {
+    if (isTwice(String(payload.path))) {
+      return {
+        question: `Delete “${String(payload.path).slice("Plans/".length)}”?`,
+        detail: `It is deleted from the drive “${String(payload.drive)}” on every device that holds it. The drive's history keeps the delete, so it can be reversed.`,
+        confirm: "Delete",
+        refusal: null,
+      };
+    }
     if (payload.path === "") {
       return payload.domain === MOCK_EMPTY.domain
         ? mockDriveDeletePlan(MOCK_EMPTY.drive, true)
@@ -9873,6 +9879,10 @@ const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => un
         };
   },
   files_delete: (payload): null => {
+    if (isTwice(String(payload.path))) {
+      twiceDelete(String(payload.path));
+      return null;
+    }
     if (payload.path === "") {
       if (payload.domain !== MOCK_EMPTY.domain) {
         filesRefusal(
@@ -11605,7 +11615,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     mockOpenLeafEntryId = entryId;
     const contentId = payload.contentId == null ? undefined : String(payload.contentId);
     const text =
-      versionBody(entryId, contentId) ?? mockLeafTexts.get(entryId) ?? riverLeafText(entryId);
+      versionBody(entryId, contentId) ??
+      twiceText(entryId) ??
+      mockLeafTexts.get(entryId) ??
+      riverLeafText(entryId);
     if (text === null) {
       return Promise.reject({
         code: "INVALID_ARGUMENT",
