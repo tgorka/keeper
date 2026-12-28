@@ -2342,7 +2342,7 @@ provisional until the coordinator allocates it at landing.
   reader that joins a path asks the manifest (`keeper-cli files ls`, the Files pane).
 - **Release on macOS (decision 2):** the owner chose (R2) on 2026-11-30: *Release* and the sweep
   probe open vnode file descriptors via macOS `libproc` (`proc_listpids`, `proc_pidinfo`,
-  `proc_pidfdinfo`) in the composition root (`crates/keeper-daemon/src/macos_open_probe.rs`, wired
+  `proc_pidfdinfo`) in the `keeper` shell crate (`crates/keeper/src/macos_open_probe.rs`, wired
   behind `keeper_files::local::Probes`; `keeper-folder` stays `unsafe`-free and returns `Unknown`
   outside Linux). Sweeps capture one `(vst_dev, vst_ino)` snapshot per `release()` pass via
   `Probes::open_pass`, comparing device IDs in `u32` so Darwin sign-extended `MetadataExt::dev()`
@@ -2355,9 +2355,6 @@ provisional until the coordinator allocates it at landing.
   same-UID system daemons such as `routined`), and files held only via `NSDocument` or `mmap`
   without a retained fd are invisible to `libproc`; unlinking rather than truncating leaves existing
   readers intact. Phones (`ios`, `android`) and Windows keep (R1) (`OpenUnknown`) until 119.5 / AC12.
-  Since 2026-12-28 `keeperd` asks by the same probe, and nobody is said to have a file open before
-  macOS has told the asking process of its own handle on that very file: what refuses depends on who
-  asks, and a service may be told less than an app.
 - **What it amends:** none; it binds 119.2, 119.4, 119.5 and 119.6. **Status / owner:** decided for
   story 119.1 (DF/OQ-12), 2026-11-30.
 
