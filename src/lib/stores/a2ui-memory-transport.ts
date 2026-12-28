@@ -450,6 +450,9 @@ export function createMemoryA2uiTransport(
       if (Object.keys(typed).length === 0) map.delete(surfaceId);
       else map.set(surfaceId, JSON.parse(JSON.stringify(typed)) as Record<string, unknown>);
     },
+    owner: () => currentOwner,
+    typists: (surfaceId) =>
+      [...typedByOwner].filter(([, map]) => map.has(surfaceId)).map(([owner]) => owner),
     draw(surfaceId, panel, beside, origins) {
       const existing = surfaces.get(surfaceId);
       dismissed.delete(surfaceId);

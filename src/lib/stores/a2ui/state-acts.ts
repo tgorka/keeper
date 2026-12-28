@@ -93,6 +93,8 @@ export function stateDrive(
 export type WhyNot =
   /** The server was not reached, and nothing was sent. */
   | "offline"
+  /** Something of keeper answered, and cannot say yet how the file stands; nothing was sent. */
+  | "not_ready"
   /** This device's own copy of the drive could not be read. */
   | "unread"
   | "taken"
@@ -189,14 +191,21 @@ async function follows(drive: StateDrive, folder: string, so: (there: FileEntry[
   }
 }
 
+/**
+ * Whether a refusal that can be asked again later is no lack of a connection: the server answered and this device
+ * has not read enough yet (`history_unread`), or keeper itself is locked or still opening.
+ */
+const connected = (error: unknown): boolean =>
+  isCoreError(error) &&
+  ["history_unread", "locked", "not_open", "no_home", "unavailable"].includes(error.reason);
+
 /** What the server says of `id` before anything is asked for; an outcome where there is nothing to ask. */
 async function before(drive: StateDrive, id: string): Promise<LastEvent | null | Outcome> {
   try {
     return await drive.last(id);
   } catch (error: unknown) {
-    const { kind } = refusalOf(error);
     // Nothing was sent yet.
-    if (kind === "offline") return not("offline");
+    if (refusalOf(error).kind === "offline") return not(connected(error) ? "not_ready" : "offline");
     logSaved("a2ui.saved_history", error);
     return null;
   }
@@ -272,6 +281,15 @@ export async function renameState(
   }
   await follows(drive, folder, landed);
   return DONE;
+}
+
+/** Why `state` cannot be changed now, asked of the server without changing anything; `null` where it answers. */
+export async function whyNotNow(
+  drive: StateDrive,
+  state: FileState,
+): Promise<Exclude<Outcome, { kind: "done" }> | null> {
+  const last = await before(drive, state.id);
+  return isOutcome(last) && last.kind !== "done" ? last : null;
 }
 
 /** Removes `state`, as it is in the list and no later version of it. */
@@ -367,6 +385,7 @@ const DID: Record<Act, string> = { rename: "renamed", remove: "deleted", back: "
 /** Why, where it takes a sentence of its own. That nothing was done is certain with each of them. */
 const WHY: Record<Exclude<WhyNot, "taken" | "bad_name" | "gone" | "changed">, string> = {
   offline: "The drive cannot be reached right now.",
+  not_ready: "keeper cannot tell yet how this file stands on the drive.",
   unread: "keeper could not read this drive.",
   behind: "The drive has something newer than this device.",
   forbidden: "The drive does not let you do this.",
@@ -397,6 +416,6 @@ export function outcomeSentence(
     case "changed":
       return `Somebody changed ${state} meanwhile. Nothing was ${did}.`;
     default:
-      return `${WHY[outcome.why]} Nothing was ${did}.${outcome.why === "behind" ? " Try again in a moment." : ""}`;
+      return `${WHY[outcome.why]} Nothing was ${did}.${["behind", "not_ready"].includes(outcome.why) ? " Try again in a moment." : ""}`;
   }
 }

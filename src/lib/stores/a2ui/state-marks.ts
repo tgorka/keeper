@@ -10,7 +10,7 @@
 
 /** How long one piece of the work may take. */
 const PIECE_MS = 6;
-/** After how many values the clock is looked at. */
+/** After how many steps the clock is looked at. */
 const LOOK_EVERY = 512;
 
 /** Lets the window draw and hear between two pieces of long work. */
@@ -85,6 +85,10 @@ const keyOf = (name: string): number => {
 const isBag = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Whether a window tells this number from its neighbours: not a whole one past 2^53, nor what became infinite. */
+const isExact = (one: number): boolean =>
+  Number.isFinite(one) && (!Number.isInteger(one) || Number.isSafeInteger(one));
+
 interface Open {
   readonly at: number;
   readonly held: Record<string, unknown> | readonly unknown[];
@@ -149,15 +153,18 @@ async function treeOf(value: unknown, pieces: Pieces): Promise<Tree | null> {
       open.push({ at, held, names, count, next: 0, high: 0, low: 0 });
       return;
     }
-    if (Number.isInteger(one) && !Number.isSafeInteger(one)) exact = false;
+    if (typeof one === "number" && !isExact(one)) exact = false;
     if (kind !== SCALAR) mark(kind === OBJECT ? 4 : 5, "");
     else mark(typeof one === "string" ? 6 : typeof one === "number" ? 7 : 8, String(one));
     marked(at);
   };
 
   enter(value, 0);
+  // Every step counts, also one that only closes a container.
+  let steps = 0;
   for (let top = open[open.length - 1]; top !== undefined; top = open[open.length - 1]) {
-    if (size % LOOK_EVERY === 0) await pieces.pause();
+    steps += 1;
+    if (steps % LOOK_EVERY === 0) await pieces.pause();
     if (top.next === top.count) {
       open.pop();
       mark(top.names === null ? 9 : 10, `${top.high}.${top.low}`);
@@ -174,8 +181,8 @@ async function treeOf(value: unknown, pieces: Pieces): Promise<Tree | null> {
 }
 
 /**
- * What is compared of a saved state; `null` for what is none, and where it holds a whole number that a window
- * cannot tell from the next one: nobody could say then that it did not change.
+ * What is compared of a saved state; `null` for what is none, and where it holds a number that a window cannot
+ * tell from the next one: nobody could say then that it did not change.
  */
 export async function marksOf(
   saved: unknown,

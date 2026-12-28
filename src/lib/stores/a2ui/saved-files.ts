@@ -24,6 +24,7 @@ import {
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
 import { logSaved } from "@/lib/stores/a2ui/saved-states";
 import { fileKey, marksHeld, marksOf } from "@/lib/stores/a2ui/state-marks";
+import A2UI_LIMITS from "../../../../syncular/limits.json";
 
 /** What is asked of a drive here. */
 export type StateFiles = Pick<PageFiles, "list" | "folder" | "put" | "bring" | "text">;
@@ -40,7 +41,13 @@ export interface FileState {
   readonly revision: string;
   /** What it holds, whatever it is called. */
   readonly contentId: string | null;
+  /** In bytes, where the drive says. */
+  readonly size: number | null;
 }
+
+/** Whether a listing says already that a file is too large to be a saved state: it is not fetched then. */
+export const isTooLarge = ({ size }: { readonly size: number | null }): boolean =>
+  size !== null && size > A2UI_LIMITS.a2uiKeptFileMaxBytes;
 
 /** How many folders of other names are looked into for a panel whose title changed since. */
 const OTHER_FOLDERS = 30;
@@ -67,10 +74,10 @@ const statesIn = (entries: readonly FileEntry[]): FileEntry[] =>
   entries.filter(({ dir, name }) => !dir && isSavedPanel(name)).sort(newestFirst);
 
 const shown = (place: DrivePlace, entry: FileEntry): FileState => {
-  const { id, name, path, changedMs, revision, contentId } = entry;
+  const { id, name, path, changedMs, revision, contentId, size } = entry;
   const told = readFileName(name);
   const at = told.at ?? (changedMs > 0 ? new Date(changedMs) : null);
-  return { from: "drive", id, place, name: told.name, at, path, revision, contentId };
+  return { from: "drive", id, place, name: told.name, at, path, revision, contentId, size };
 };
 
 /** A saved state's text, brought to this device where it is not here yet. */
@@ -105,7 +112,7 @@ async function panelOf(
   if (known !== undefined) return known;
   let offline: unknown = null;
   for (const entry of states.slice(0, TRIES)) {
-    if (nobodys.has(fileKey(entry))) continue;
+    if (nobodys.has(fileKey(entry)) || isTooLarge(entry)) continue;
     try {
       const file = jsonOf(await textOf(files, entry.id));
       const found = panelIn(file);
@@ -235,7 +242,7 @@ export type SaveEnd =
   | { readonly kind: "unknown"; readonly open: OpenSave; readonly taken: boolean };
 
 /** The list reads these of a file that was just sent. */
-const UNREAD = { revision: "", contentId: null };
+const UNREAD = { revision: "", contentId: null, size: null };
 
 const fold = (name: string) => name.normalize("NFC").toLowerCase();
 

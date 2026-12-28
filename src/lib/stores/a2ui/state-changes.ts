@@ -6,7 +6,7 @@
  * unavailable, and is asked for again the next time the list is read.
  */
 import type { StateFiles } from "@/lib/stores/a2ui/saved-files";
-import { type FileState, jsonOf, textOf } from "@/lib/stores/a2ui/saved-files";
+import { type FileState, isTooLarge, jsonOf, textOf } from "@/lib/stores/a2ui/saved-files";
 import { checked, type DeviceState, logSaved } from "@/lib/stores/a2ui/saved-states";
 import {
   changeBetween,
@@ -45,6 +45,7 @@ const read = (
     if (row.from === "device") {
       return marksOf((await checked({ kept_id: row.id })).saved, pieces);
     }
+    if (isTooLarge(row)) return null;
     const text = await textOf(filesOf(row), row.id);
     await pieces.turn();
     return marksOf(jsonOf(text), pieces);

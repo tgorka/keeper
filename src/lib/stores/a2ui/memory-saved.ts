@@ -54,6 +54,9 @@ export interface SavedHost {
   /** What the person at work typed on it; and what a restore brings back. */
   typed(surfaceId: string): Record<string, unknown>;
   setTyped(surfaceId: string, typed: Record<string, unknown>): void;
+  /** Who is signed in, and everybody who typed on it and did not send it. */
+  owner(): string;
+  typists(surfaceId: string): readonly string[];
   /** Draws `saved` as `surfaceId`, a new document; answers its revision. */
   draw(surfaceId: string, saved: SavedPanel, beside: boolean, origins: Origins): number;
 }
@@ -67,6 +70,9 @@ interface Kept {
   origins: Origins;
   /** What of it is lost, where it was damaged. */
   damaged: boolean;
+  /** Everybody whose typed text it holds; {@link SavedHost.typed}'s is of `by`. */
+  typists: readonly string[];
+  by: string;
 }
 
 type Handlers = Pick<
@@ -89,8 +95,8 @@ export interface MemorySaved {
   forgetNext(): void;
   /** A kept state of which only its values can still be read. */
   damage(id: string): void;
-  /** A panel that could neither be drawn nor kept. */
-  leave(panel: LeftPanel): void;
+  /** A panel that could neither be drawn nor kept, and who typed on it. */
+  leave(panel: LeftPanel, typists?: readonly string[]): void;
 }
 
 /**
@@ -149,7 +155,7 @@ function differ(saved: unknown, now: unknown, path: readonly string[], out: Valu
 
 export function createMemorySaved(host: SavedHost): MemorySaved {
   let kept: Kept[] = [];
-  let left: LeftPanel[] = [];
+  let left: (LeftPanel & { readonly typists?: readonly string[] })[] = [];
   let made = 0;
   let forget = false;
   const next = () => {
@@ -180,8 +186,10 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       return id;
     }
     const { origins } = surface;
+    const typists = host.typists(surfaceId);
+    const saved = savedOf(surfaceId, surface);
     kept = [
-      { id, surfaceId, why, saved: savedOf(surfaceId, surface), origins, damaged: false },
+      { id, surfaceId, why, saved, origins, damaged: false, typists, by: host.owner() },
       ...kept,
     ];
     letGo(surface.panelId, WEIGHT[why] > 0 ? id : null);
@@ -246,7 +254,9 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
         : newer(found.saved)
           ? "a2ui_saved_newer"
           : null;
-      return { saved: found.damaged ? null : found.saved, reason, changed: false, kept: found };
+      const { typed, ...others } = found.saved;
+      const saved = found.by === host.owner() ? found.saved : others;
+      return { saved: found.damaged ? null : saved, reason, changed: false, kept: found };
     }
     if (typeof input.text !== "string") throw host.refuse("INVALID_ARGUMENT", "a2ui_saved_source");
     const damaged: Reading = {
@@ -393,7 +403,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       return {
         ...(ofSurface === null ? {} : { panel_id: ofSurface }),
         kept: rows.map(
-          ({ id, surfaceId, why, saved, damaged }): KeptPanel => ({
+          ({ id, surfaceId, why, saved, damaged, by }): KeptPanel => ({
             kept_id: id,
             panel_id: saved.panel_id,
             surface_id: surfaceId,
@@ -402,14 +412,22 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
             kept_at_ms: saved.saved_at_ms,
             bytes: JSON.stringify(saved).length,
             raw: damaged,
-            has_typed: saved.typed != null,
+            has_typed: saved.typed != null && by === host.owner(),
             here: damaged || newer(saved) ? [] : placesOf(saved.panel_id),
           }),
         ),
-        left,
+        left: left.map(({ typists: _, ...panel }) => panel),
       };
     },
     "a2ui.kept_remove": async ({ kept_id, surface_id }) => {
+      // As `keeper-a2ui`'s `remove`: what somebody else typed is not theirs to delete, though the row is listed.
+      const typists =
+        kept.find(({ id }) => id === kept_id)?.typists ??
+        left.find((panel) => panel.surface_id === surface_id)?.typists ??
+        [];
+      if (typists.some((one) => one !== host.owner())) {
+        throw host.refuse("CONFLICT", "a2ui_typed_owner_changed");
+      }
       const before = kept.length + left.length;
       kept = kept.filter(({ id }) => id !== kept_id);
       left = left.filter((panel) => panel.surface_id !== surface_id);
@@ -428,8 +446,8 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
     damage(id) {
       kept = kept.map((one) => (one.id === id ? { ...one, damaged: true } : one));
     },
-    leave(panel) {
-      left = [...left, panel];
+    leave(panel, typists = []) {
+      left = [...left, { ...panel, typists }];
     },
   };
 }

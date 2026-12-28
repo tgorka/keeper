@@ -80,6 +80,8 @@ export interface MemoryDrive {
   waiting(): readonly string[];
   /** The next move, removal or reversal arrives, and its answer is lost; with `cut` the connection goes with it. */
   loseNextChange(cut?: "cut"): void;
+  /** From now on this device hears of no change, though it is connected; `false`: of all of them at once. */
+  setBehind(domain: string, behind: boolean): void;
   /** Moves or removes an entry as another device would. */
   change(domain: string, id: string, to: string | null): void;
 }
@@ -102,7 +104,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
   let queue: { domain: string; path: string; text: string }[] = [];
   let lose = false;
   let cut = false;
-  /** What this device knew of a domain when the connection went with an answer. */
+  /** What this device knows of a domain where that is not what the server has. */
   let known: { domain: string; entries: Map<string, Entry> } | null = null;
   let made = 0;
   const calls: { operation: string; input: unknown }[] = [];
@@ -129,6 +131,12 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     happened.push({ id, entry, operation });
     return id;
   };
+  /** The same bytes are the same content, whichever file holds them. */
+  const contentOf = (text: string) => {
+    let sum = 0x811c9dc5;
+    for (const char of text) sum = Math.imul(sum ^ (char.codePointAt(0) ?? 0), 0x01000193) >>> 0;
+    return `content-${text.length}-${sum.toString(16)}`;
+  };
   const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
   /** `entry` as it is once it has another place, no place, or its place again. */
   const change = (domain: string, entry: Entry, path: string | null, back = false): string => {
@@ -151,6 +159,12 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     folders(domain, above);
     add(domain, above, true);
   };
+  /** The server's entry; a change of it goes by the revision this device knows. */
+  const relied = (domain: string, id: string): { entry: Entry; heard: Entry | undefined } => {
+    const entry = byId(domain, id);
+    if (known?.domain !== domain) return { entry, heard: entry };
+    return { entry, heard: [...known.entries.values()].find((one) => one.id === id) };
+  };
   const reached = () => {
     if (offline) throw refusal("UNAVAILABLE", "offline");
   };
@@ -165,7 +179,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     path,
     kind: dir ? "dir" : "file",
     revision: String(revision),
-    content_id: dir ? undefined : `content-${id}`,
+    content_id: dir ? undefined : contentOf(text),
     mtime_ms: at,
     size: text.length,
   });
@@ -252,16 +266,18 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     "files.move": ({ entry: id, to_drive, to }) => {
       reached();
       const [domain, path] = [String(to_drive), String(to)];
-      const entry = byId(domain, String(id));
+      const { entry, heard } = relied(domain, String(id));
       const there = of(domain).get(fold(path));
-      if (there !== undefined && there.id !== entry.id) throw refusal("REFUSED", "conflict");
+      const taken = there !== undefined && there.id !== entry.id;
+      if (taken || heard?.revision !== entry.revision) throw refusal("REFUSED", "conflict");
       return answered({ outcome: "accepted", event_id: change(domain, entry, path) });
     },
     "files.delete": ({ target, entry: id, expected_revision: expected }) => {
       reached();
       const { domain } = target as { domain: string };
-      const entry = byId(domain, String(id));
-      if (String(entry.revision) !== expected) throw refusal("CONFLICT", "files.changed");
+      const { entry, heard } = relied(domain, String(id));
+      const same = [entry, heard].every((one) => String(one?.revision) === expected);
+      if (!same) throw refusal("CONFLICT", "files.changed");
       return answered({ outcome: "accepted", event_id: change(domain, entry, null) });
     },
     "files.reverse": ({ target, event_id }) => {
@@ -348,6 +364,9 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     loseNextChange(with_) {
       lose = true;
       cut = with_ === "cut";
+    },
+    setBehind(domain, behind) {
+      known = behind ? { domain, entries: new Map(of(domain)) } : null;
     },
     change(domain, id, to) {
       change(domain, byId(domain, id), to);

@@ -135,6 +135,20 @@ export async function readPlaces(client: Pick<CoreClient, "call">): Promise<read
   return drives.map(({ place }) => place).filter((one) => one.own || used.includes(placeKey(one)));
 }
 
+/**
+ * Whose `place` is by what its server says now: the person's own alone, or read by others too. `unknown` where the
+ * directory is not of now, whatever it said another time.
+ */
+export async function whoseNow(
+  client: Pick<CoreClient, "call">,
+  place: DrivePlace,
+): Promise<"own" | "others" | "unknown"> {
+  const { state, drives } = await drivesHere(client);
+  const now = drives.find((one) => placeKey(one.place) === placeKey(place));
+  if (state !== "current" || now === undefined || now.place.readers === null) return "unknown";
+  return now.place.own ? "own" : "others";
+}
+
 /** Who can read a file on `place`, as a sentence; `secluded`: it is kept from agents. */
 export function readersSentence({ label, own, readers }: DrivePlace, secluded = false): string {
   if (own) {

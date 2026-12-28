@@ -1,4 +1,4 @@
-/** Renaming, removing and bringing back over an in-memory drive (D-125); `saved-states.trial.ts` does it on a real one. */
+/** Renaming, removing and bringing back over an in-memory drive (D-125); `state-acts.trial.ts` does it on a real one. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemoryDrive, MEMORY_SERVER } from "@/lib/stores/a2ui/memory-drive";
 import type { FileState } from "@/lib/stores/a2ui/saved-files";
@@ -240,6 +240,28 @@ describe("a new name", () => {
     expect(of("gone")).toBe("“Tides” is not there any more. Somebody moved or removed it.");
     expect(of("changed")).toBe("Somebody changed “Tides” meanwhile. Nothing was deleted.");
     expect(outcomeSentence("remove", { kind: "not", why: "gone" })).toMatch(/^This state is not/);
+  });
+
+  it.each(["history_unread", "locked"])("does not blame the connection for %s", async (reason) => {
+    const last = async () => {
+      throw { code: "UNAVAILABLE", reason, message: "", retryable: true };
+    };
+    const outcome = await removeState({ ...drive, last }, sweep);
+    if (outcome.kind === "done") throw new Error("done");
+    expect(outcomeSentence("remove", outcome)).toBe(
+      "keeper cannot tell yet how this file stands on the drive. Nothing was deleted. Try again in a moment.",
+    );
+    expect(paths()).toContain(at("0712-First-sweep"));
+  });
+
+  it("is refused where this device is behind, and says what it hears of it, or that it heard nothing", async () => {
+    memory.setBehind("harbor", true);
+    memory.change("harbor", sweep.id, at("0712-Theirs"));
+    expect(await renameState(drive, sweep, "Mine")).toEqual({ kind: "not", why: "behind" });
+    expect(await removeState(drive, sweep)).toEqual({ kind: "not", why: "changed" });
+    setTimeout(() => memory.setBehind("harbor", false), 400);
+    expect(await renameState(drive, sweep, "Mine")).toEqual({ kind: "not", why: "changed" });
+    expect(paths()).toContain(at("0712-Theirs"));
   });
 
   it("does not blame the connection where this device's own copy cannot be read", async () => {

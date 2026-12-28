@@ -4,6 +4,7 @@ import {
   forgetMarksForTest,
   marksHeld,
   marksOf,
+  Pieces,
   type StateMarks,
 } from "@/lib/stores/a2ui/state-marks";
 
@@ -131,6 +132,23 @@ describe("what changed between two saved states (D-125)", () => {
     expect(was).toEqual(now);
     expect([await marksOf(was), await marksOf(now)]).toEqual([null, null]);
     expect(await values({ id: 9_007_199_254_740_991, x: 1.5e-7 }, { id: 2, x: 1.5e-7 })).toBe(1);
+  });
+
+  it("does not call two numbers the same that both became infinite", async () => {
+    const [was, now] = ['{"n":1e400}', '{"n":1e500}'].map((text) => file(JSON.parse(text) as Bag));
+    expect([await marksOf(was), await marksOf(now)]).toEqual([null, null]);
+  });
+
+  it("lets the window go on while it closes what is nested as well as while it opens it", async () => {
+    const deep = 100_001;
+    let nested: unknown = 1;
+    for (let at = 0; at < deep; at += 1) nested = [nested];
+    const pieces = new Pieces();
+    const pause = vi.spyOn(pieces, "pause").mockResolvedValue();
+    await marksOf(file({ nested }), pieces);
+    // Once in, once out.
+    expect(pause.mock.calls.length).toBeGreaterThan((2 * deep) / 512 - 2);
+    expect(pause.mock.calls.length).toBeLessThan((2 * deep) / 512 + 10);
   });
 
   it("knows what is no saved state", async () => {
