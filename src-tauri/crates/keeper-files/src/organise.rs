@@ -1753,7 +1753,7 @@ mod tests {
             cancelled: false,
             summary: String::new(),
         };
-        assert_eq!(run_summary(&run), "1 sent with no answer yet.");
+        assert_eq!(run_summary(&run, 0), "1 sent with no answer yet.");
     }
 
     #[test]
