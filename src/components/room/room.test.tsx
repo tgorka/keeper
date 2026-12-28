@@ -349,6 +349,23 @@ describe("focus, and whose a key is", () => {
     expect(mounts).toBe(1);
   });
 
+  it("hears none of its keys while something of the map's stands over it", () => {
+    const onBack = vi.fn();
+    const { again, onLeave } = drawn({ onBack });
+    fireEvent.click(button("Full screen"));
+    again({ makesWay: true });
+    const hidden = document.querySelector<HTMLElement>(".room");
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "ArrowLeft", altKey: true });
+    sizeKey();
+    expect(hidden?.dataset.size).toBe("full");
+    expect(onBack).not.toHaveBeenCalled();
+    expect(onLeave).not.toHaveBeenCalled();
+    again({ makesWay: false });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(size()).toBe("stone");
+  });
+
   it("matches wrapped Notes columns with transparent background on the stone and not in full screen", () => {
     const css = readFileSync(resolve(__dirname, "./room.css"), "utf8");
     const match = css.match(/([^}]+)\{\s*background:\s*transparent;\s*\}/);

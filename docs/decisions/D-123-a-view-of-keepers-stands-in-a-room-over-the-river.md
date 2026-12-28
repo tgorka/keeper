@@ -167,13 +167,17 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   palette's `Open …` do the same (`go-there.ts`). The menu's `River` alone has no row, for every such list stands in it. `Full screen`,
   the second act of a thing that has both, holds this once (`fullOnceStore`): what the person chose for that view is not touched. The map's
   own `FaceList` scrolls it, handed in by the map, with its fades, its rail and the line that says how many there are. The list covers the stone and never takes its place: unmounted, a draft open on it would
-  be closed. Over a view it uses the room's `makeWay`, as the search does. It is no visit, so Back never leads to it. While it is open
+  be closed. Over a view it uses the room's `makeWay`, as the search does, from the press on and not only once the list is
+  loaded: a view that came back between would take the keyboard. While it makes way a room owns no key. A native view on the stone gives way to
+  the list by `data-over-view`. It is no visit, so Back never leads to it. While it is open
   it shows every place, so that every feed reads (`showAlso`). Options lists the places only where there is no such button.
 - **One line says what needs the person (Story 4.1: E04-REQ-02).** `needOf` (`needs-the-person.ts`) picks one of four over what the feeds
   read; a short drop of a link is none, by the rule of the notices, and a recording that failed has a notice. The shell gives the element to
   the map's bar (`JourneyShell.Line`) and to a room's in full screen, both loaded once the map has drawn. Only the map's reads: it shows
   itself as `THE_LINE`, by which the recordings feed asks whether one runs and the sync signal goes on, also under full screen.
-  The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
+  `Stop` cannot be taken back, so it hears no press that was meant for what stood there before, by the same measure as a draft's `Send`
+  (`lib/presses.ts`). The River's colours are for its art and hold under `.journey-view` alone: a room's bar and the list that stands for a
+  failed map have keeper's own. The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
 - **One meaning for the search key (Story 4.1: E04-REQ-06).** `Alt K` / `⌘K` unfolds the River's search wherever keeper has the focus and
   a healthy River stands under it (`openRiverSearch`); else, and under a dialog, it opens the palette as before. Full screen, of a room or
   of a file, makes way too: `makesWay` uncovers the map and hides the room, in both sizes. Escape gives the focus back to the element

@@ -79,7 +79,7 @@ function Own({
   return Drawn === null ? null : createElement(Drawn, props);
 }
 
-/** The palette's commands are keeper's app window's; anywhere else `>` says so. */
+/** The palette's commands are keeper's app window's; anywhere else on a computer `>` says so. */
 const NOT_HERE = "keeper's commands are in its own window.";
 
 /** keeper's own commands come first and win; the saved ones are asked where those know no answer. */

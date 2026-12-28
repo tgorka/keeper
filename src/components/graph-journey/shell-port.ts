@@ -314,7 +314,9 @@ export interface JourneyShell {
    * on the web, where no feature stands. A node that no module opens is the `LeafViewer`'s.
    */
   nodeOpen?(module: string): Promise<ComponentType<NodeOpenProps>>;
-  /** Bar command handlers (desktop / detached shell); absent on the Web UI. */
+  /** Says a sentence where the person is, also when a view covers the map. Without it the map says it itself. */
+  say?(sentence: string): void;
+  /** Bar command handlers (desktop / detached shell); absent on the Web UI, a phone and a tablet. */
   commands?: JourneyCommandsShell;
   /** The conversation on the map; absent on the web and in a node's own window. */
   talk?: TalkPort;

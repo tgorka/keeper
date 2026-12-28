@@ -14,6 +14,7 @@ import {
   Suspense,
   useEffect,
 } from "react";
+import { toast } from "sonner";
 import { useStore } from "zustand";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
@@ -276,6 +277,7 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   placesList,
   Line,
+  say: (sentence) => void toast(sentence, { id: "journey-says" }),
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);
     // An archived node is not on the map.

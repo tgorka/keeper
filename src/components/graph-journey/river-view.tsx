@@ -1840,7 +1840,8 @@ export default function RiverView({
   const listPart = useMemo(() => placesListOf(shell), [shell]);
   const PlacesList = usePressed(listPart, listing, {
     close: () => setListing(false),
-    refuse: (sentence) => setRefusal(sentence),
+    // A view in full screen covers what the map says.
+    refuse: (sentence) => sentence && (shell?.say ?? setRefusal)(sentence),
     until: "press",
   });
   const overStone = listing && PlacesList !== null;
@@ -2158,10 +2159,12 @@ export default function RiverView({
   const toFound = useRef(false);
   /** Out of the bar: down into the answer, or one step of Escape (EXPERIENCE.md › Escape). */
   const leaveBar = (to: "answer" | "bar") => {
+    // Nothing to go down to: the cursor stays where it is.
+    if (to === "answer" && found === null) return;
     // The stones are out of reach under a view, and what was asked leads off it by itself, once the bar is folded.
     if (room !== null) {
       search.fold();
-      if (to === "answer" && found !== null) {
+      if (to === "answer") {
         toFound.current = anew;
         if (!anew) room.door.leave(() => void focusFound());
         return;
@@ -2172,12 +2175,9 @@ export default function RiverView({
       return;
     }
     if (to === "answer") {
-      // Nothing to go down to: the cursor stays where it is.
-      if (found === null) return;
       search.fold();
       focusFound();
     } else if (search.unfolded) {
-      search.fold();
       if (!searchRef.current?.back() && !focusFound()) focusHome();
     } else if (search.answer !== null || search.waiting) {
       search.end();
@@ -2295,7 +2295,8 @@ export default function RiverView({
   roomRef.current = room;
   const anew = useRoomGivesWay(
     room,
-    search.unfolded || overStone,
+    // Also while the list is still on its way: a view that came back between would take the keyboard.
+    search.unfolded || listing,
     search.asking ?? answering,
     search.presses,
     () => {
@@ -4577,11 +4578,7 @@ export default function RiverView({
   // Linux `Alt+A` is also owned here (story 3.4), before the body-only restriction.
   const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
   fromNowhere.current = (event) => {
-    if (shellCovered) return;
-    if (
-      document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !== null
-    )
-      return;
+    if (shellCovered || underDialog()) return;
 
     if (ASK_HANDOFF.get()?.handleRiverAltA(event, askHost, cancelPendingAskRef)) return;
 

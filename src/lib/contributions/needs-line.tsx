@@ -6,8 +6,16 @@
  * same. What is chosen, and in which words, is `needs-the-person.ts`.
  */
 import "./needs-line.css";
-import { ChevronDown, Mic, Pause, TriangleAlert, VenetianMask } from "lucide-react";
-import { type FocusEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, CirclePause, Mic, TriangleAlert, VenetianMask } from "lucide-react";
+import {
+  type FocusEvent,
+  type FocusEventHandler,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
 import { formatElapsed } from "@/hooks/use-recording-session";
@@ -21,6 +29,7 @@ import { type LineNow, lineStore } from "@/lib/places/line-now";
 import { type Need, needOf } from "@/lib/places/needs-the-person";
 import { publishedStore, showAlso, THE_LINE } from "@/lib/places/published";
 import { syncSignal, useSignal } from "@/lib/places/signals";
+import { followPresses, meantForAnother } from "@/lib/presses";
 import { incognitoStore, useGlobalIncognito } from "@/lib/stores/incognito";
 
 /** Below this much of map there is no room for the words beside Options. */
@@ -32,8 +41,9 @@ const ICON = {
   sync: TriangleAlert,
   incognito: VenetianMask,
 };
+/** Not the map's own `Pause`: an icon both draw leaves its first load for a file of its own (`check:journey-chunks`). */
 const iconOf = ({ what, clock }: Need) =>
-  what === "recording" && clock?.sinceMs === null ? Pause : ICON[what];
+  what === "recording" && clock?.sinceMs === null ? CirclePause : ICON[what];
 
 /** Where it leads, in words. */
 const WAY = {
@@ -74,6 +84,13 @@ export default function NeedsLine() {
   );
   const waiting = needing(useAllPlaces(places));
 
+  // Options has `Stop` too while there is no room here, and what is in an open menu may move under a press as this does.
+  const stops = need?.stop !== undefined;
+  const beganAt = useRef(0);
+  useLayoutEffect(() => {
+    if (stops) beganAt.current = Date.now();
+  }, [stops]);
+
   const line = useRef<HTMLDivElement>(null);
   const [narrow, setNarrow] = useState(false);
   useLayoutEffect(() => {
@@ -93,7 +110,9 @@ export default function NeedsLine() {
       need,
       folded: narrow,
       lead: () => need !== null && lead(need),
-      stop: () => need !== null && void stop(need),
+      stop: () => {
+        if (need !== null && !meantForAnother(beganAt.current)) void stop(need);
+      },
     });
   }, [need, narrow]);
   useEffect(() => () => lineStore.setState(lineStore.getInitialState(), true), []);
@@ -185,23 +204,44 @@ function Said({ need, lead, stop }: Pick<LineNow, "need" | "lead" | "stop">) {
             <span className="needs-words">{need.text}</span>
             {need.clock !== undefined && <Clock {...need.clock} />}
           </button>
-          {need.stop !== undefined && (
-            <button
-              type="button"
-              className="needs-stop"
-              aria-label="Stop the recording and save it"
-              onFocus={onFocus}
-              onClick={stop}
-            >
-              Stop
-            </button>
-          )}
+          {need.stop !== undefined && <Stop onFocus={onFocus} onPress={stop} />}
           <span className="needs-mark" aria-hidden>
             <Icon />
           </span>
         </>
       )}
     </>
+  );
+}
+
+/** Ends the recording, and that cannot be taken back: a press that was on its way to what stood here before is none for it. */
+function Stop({ onFocus, onPress }: { onFocus: FocusEventHandler<HTMLElement>; onPress(): void }) {
+  const button = useRef<HTMLButtonElement>(null);
+  const cameAt = useRef(0);
+  useEffect(followPresses, []);
+  useLayoutEffect(() => {
+    const came = () => {
+      cameAt.current = Date.now();
+    };
+    came();
+    // It also comes back from under the unfolded search, and when the window grows. The clock beside it changes nothing of it.
+    const sized = new ResizeObserver(came);
+    if (button.current !== null) sized.observe(button.current);
+    return () => sized.disconnect();
+  }, []);
+  return (
+    <button
+      ref={button}
+      type="button"
+      className="needs-stop"
+      aria-label="Stop the recording and save it"
+      onFocus={onFocus}
+      onClick={() => {
+        if (!meantForAnother(cameAt.current)) onPress();
+      }}
+    >
+      Stop
+    </button>
   );
 }
 

@@ -25,6 +25,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
@@ -265,7 +266,7 @@ export interface SearchBarHandle {
   /** Unfold and put the cursor in the field, its text selected. */
   open(): void;
   focus(): void;
-  /** The focus goes where it was when `open` took it, with the cursor there; `false` when that is gone. */
+  /** Folds, and the focus goes where it was when `open` took it, with the cursor there; `false` when it did not get there. */
   back(): boolean;
 }
 
@@ -500,20 +501,21 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     held.current = null;
     if (unfolded && document.activeElement === document.body) focusField();
   });
-  const from = useRef<Element | null>(null);
+  const from = useRef<HTMLElement | null>(null);
   useImperativeHandle(
     ref,
     () => ({
       back: () => {
         const was = from.current;
-        from.current = null;
-        if (!(was instanceof HTMLElement) || !was.isConnected || was === document.body)
-          return false;
-        was.focus({ preventScroll: true });
-        return true;
+        // What stands under an unfolded bar is out of reach until the fold is drawn.
+        flushSync(search.fold);
+        // With nobody to give it to, an open file takes it back itself: from nobody, and not from a folded field.
+        fieldNow()?.blur();
+        was?.focus({ preventScroll: true });
+        return was !== document.body && was === document.activeElement;
       },
       open: () => {
-        if (!unfolded) from.current = document.activeElement;
+        if (!unfolded) from.current = document.activeElement as HTMLElement | null;
         wanted.current = { query: cypher, select: true };
         search.unfold();
         // Already unfolded, nothing is drawn again.
@@ -524,11 +526,15 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
       },
       focus: focusPill,
     }),
-    [search.unfold, unfolded, cypher, focusField, focusPill],
+    [search.unfold, search.fold, unfolded, cypher, fieldNow, focusField, focusPill],
   );
   useEffect(() => {
     if (unfolded) void loadPanel().catch(logPanel);
-    else setNotice(null);
+    else {
+      setNotice(null);
+      // However it was left, the next visit does not lead back to before this one.
+      from.current = null;
+    }
   }, [unfolded]);
   // A search goes without them; what refused them is said where they would stand.
   const chips = usePressed(FACE_FILTER, unfolded, { refuse: setNotice });

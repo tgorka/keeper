@@ -10,15 +10,18 @@ import "./places-list.css";
 import { ArrowRight, TriangleAlert } from "lucide-react";
 import {
   type ComponentType,
+  type FocusEvent,
   type KeyboardEvent,
   type MouseEvent,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { flushSync } from "react-dom";
+import { underDialog } from "@/lib/chord";
 import { iconFor } from "@/lib/contributions/icons";
 import { type ListedPlace, nameOf } from "@/lib/places/all-places";
 import { useAllPlaces } from "@/lib/places/all-places-here";
@@ -65,6 +68,8 @@ const PITCH = { share: 0, least: 34, most: 34 };
 const PAGER = { next: "Next places", first: "Back to the first place" };
 const keyOf = ({ key }: ListedPlace) => key;
 const nothing = () => {};
+const isNowhere = (target: EventTarget | null) =>
+  target === null || target === document.body || target === document.documentElement;
 
 export function PlacesList({ places, map, onClose }: PlacesListProps) {
   const heading = useId();
@@ -101,15 +106,35 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     if (ended) close.current();
   }, [ended]);
 
+  // Whoever stands on a row that goes away, for its feature or its view did, stands on the one that takes its place.
+  const stood = useRef<{ key: string; at: number } | null>(null);
+  const onFocus = ({ target }: FocusEvent<HTMLElement>) => {
+    const row = target.closest(".places-row")?.querySelector<HTMLElement>("[data-listed]");
+    const at = rows.findIndex(({ key }) => key === row?.dataset.listed);
+    stood.current = at < 0 ? null : { key: rows[at].key, at };
+  };
+  // By the person's own hand: React says nothing of what goes with its element.
+  const onBlur = () => {
+    stood.current = null;
+  };
+  useLayoutEffect(() => {
+    if (stood.current === null) return;
+    const { key, at } = stood.current;
+    const now = rows.findIndex((row) => row.key === key);
+    stood.current = now < 0 ? null : { key, at: now };
+    if (now < 0 && isNowhere(document.activeElement))
+      want(rows[Math.min(at, rows.length - 1)]?.key);
+  }, [rows]);
+
   /** Closes it, and the focus is where it was: what is asked next, asks before the person's own eyes. */
   const leave = () => {
     flushSync(onClose);
-    const { activeElement, body } = document;
+    const { activeElement } = document;
     if (opener?.isConnected && opener.closest("[inert]") === null)
       opener.focus({ preventScroll: true });
     // A view or a file that made way for it goes on where they were in it.
     else if (map?.room) {
-      if (activeElement === null || activeElement === body) map.room.door.focus();
+      if (isNowhere(activeElement)) map.room.door.focus();
     } else if (document.querySelector("[data-file-box]") === null)
       document.getElementById("journey-places")?.focus({ preventScroll: true });
   };
@@ -118,6 +143,21 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     leave();
     goThere(row, full);
   };
+
+  // Its title or the empty space in it was pressed, and the focus is nowhere: Escape is the list's still, before anybody's under it.
+  const leaving = useRef(leave);
+  leaving.current = leave;
+  useEffect(() => {
+    const hear = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || !isNowhere(event.target) || underDialog()) return;
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) leaving.current();
+    };
+    window.addEventListener("keydown", hear, true);
+    return () => window.removeEventListener("keydown", hear, true);
+  }, []);
 
   const typed = useRef({ word: "", atMs: 0 });
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -243,7 +283,12 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
   );
   return map === undefined ? (
     // biome-ignore lint/a11y/noStaticElementInteractions: the keys are the rows' own, heard where they bubble to.
-    <div className="places-list places-list-plain" onKeyDown={onKeyDown}>
+    <div
+      className="places-list places-list-plain"
+      onKeyDown={onKeyDown}
+      onFocus={onFocus}
+      onBlur={onBlur}
+    >
       {said}
     </div>
   ) : (
@@ -252,8 +297,12 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
       className="journey-stone journey-stone-expanded places-list"
       data-placed=""
       data-places-list=""
+      // A native view on the stone lies over all the page draws: it gives way (`agents-inside/covers.ts`).
+      data-over-view=""
       style={map.rock}
       onKeyDown={onKeyDown}
+      onFocus={onFocus}
+      onBlur={onBlur}
     >
       <div className="journey-face places-face">{said}</div>
     </div>

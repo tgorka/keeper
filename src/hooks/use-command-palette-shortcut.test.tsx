@@ -3,12 +3,15 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { dispatchPaletteAction } from "@/components/command-palette/actions";
 import { OwnInBar } from "@/components/graph-journey/commands/keepers-own";
+import type { JourneyCommandsShell } from "@/components/graph-journey/shell-port";
 import type { PaletteActionVm } from "@/lib/ipc/client";
+import type { PlatformDisclosureVm } from "@/lib/ipc/gen/PlatformDisclosureVm";
 import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { riverFailureStore } from "@/lib/room/river-state";
 import { chooseRoomSize } from "@/lib/room/rooms";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { onAWideMap, standsOn } from "@/test/places-list-rig";
 import { goToView, inTheShell, mayLeave, roomBox } from "@/test/river-in-the-shell-rig";
@@ -50,6 +53,7 @@ afterEach(() => {
   riverFailureStore.getState().setFailed(false);
   resetLeafDraftsForTest();
   resetRequestedPlaceForTest();
+  platformStore.setState({ disclosure: null });
   ran.mockClear();
 });
 
@@ -62,17 +66,15 @@ const pressEscape = () => fireEvent.keyDown(bar(), { key: "Escape", code: "Escap
 const write = (value: string) => fireEvent.change(bar(), { target: { value } });
 const words = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Words" });
 const Page = () => <textarea aria-label="The page" defaultValue="a page that somebody writes" />;
-const open = () =>
-  inTheShell({
-    more: {
-      commands: {
-        own: async () => OwnInBar,
-        runCommand: (id) => void dispatchPaletteAction(id, null),
-        openPalette: vi.fn(),
-      },
-      LeafViewer: Page,
-    },
-  });
+const OWN: JourneyCommandsShell = {
+  own: async () => OwnInBar,
+  runCommand: (id) => void dispatchPaletteAction(id, null),
+  openPalette: vi.fn(),
+};
+const open = (
+  commands: JourneyCommandsShell | undefined = OWN,
+  more: Parameters<typeof inTheShell>[0] = {},
+) => inTheShell({ ...more, more: { commands, LeafViewer: Page } });
 const inRoom = async (view = "files", full = false) => {
   if (full) act(() => chooseRoomSize(view as "files", true));
   goToView(view);
@@ -98,6 +100,29 @@ describe("the search key", () => {
     pressEscape();
     expect(unfolded()).toBe(false);
     expect(row).toHaveFocus();
+  });
+
+  it("forgets where they were once they went on, and a later visit does not lead back there", async () => {
+    await open();
+    const row = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.notes}"]`,
+    ) as HTMLElement;
+    row.focus();
+    altK();
+    await searches();
+    const options = screen.getByRole("button", { name: "Options" });
+    act(() => options.focus());
+    expect(unfolded()).toBe(false);
+    // By the mouse this time.
+    fireEvent.pointerDown(bar());
+    fireEvent.mouseDown(bar());
+    act(() => bar().focus());
+    fireEvent.click(bar());
+    await searches();
+    pressEscape();
+    expect(unfolded()).toBe(false);
+    expect(row).not.toHaveFocus();
+    expect(river().contains(document.activeElement)).toBe(true);
   });
 
   it("has it with the focus nowhere, and from what stands beside the map", async () => {
@@ -163,6 +188,13 @@ describe("the search key", () => {
       expect(page.selectionStart).toBe(7);
       expect(box()).not.toHaveAttribute("data-hidden");
       expect(document.querySelector(".journey-body")?.hasAttribute("inert")).toBe(full);
+      // Nobody was anywhere, or what had it is gone: the file has it, and never the folded field.
+      act(() => page.blur());
+      altK(document.body);
+      await searches();
+      pressEscape();
+      expect(document.activeElement?.closest(".journey-search")).toBeNull();
+      await waitFor(() => expect(page).toHaveFocus());
     }
     // A question of the file's stands before all of it: the search could not take the focus from it.
     const question = document.createElement("div");
@@ -322,6 +354,52 @@ describe("keeper's own in the bar", () => {
     await waitFor(() => expect(words()).toHaveFocus());
     expect(roomBox()?.dataset.room).toBe("files");
     expect(words().selectionStart).toBe(4);
+  });
+});
+
+describe("before there is an answer", () => {
+  it("Down past the places found does nothing, over a view as on the map", async () => {
+    // The drives never answer.
+    const answer = (operation: string) =>
+      operation === "graph.search" ? new Promise(() => {}) : undefined;
+    await open(OWN, { drives: { answer } });
+    await inRoom();
+    altK();
+    await searches();
+    write("fil");
+    const found = await screen.findByRole("region", { name: "Places" });
+    fireEvent.keyDown(bar(), { key: "ArrowDown" });
+    const place = within(found).getByRole("button", { name: "Files" });
+    expect(place).toHaveFocus();
+    fireEvent.keyDown(place, { key: "ArrowDown" });
+    await settle();
+    expect(unfolded()).toBe(true);
+    expect(bar()).toHaveValue("fil");
+    expect(place).toHaveFocus();
+    expect(roomBox()).toHaveAttribute("data-hidden");
+  });
+});
+
+describe("> where there are no commands of keeper's", () => {
+  it("is searched for on a phone, as any other text", async () => {
+    // Its shell brings none, and Rust says that it is one.
+    platformStore.setState({ disclosure: {} as PlatformDisclosureVm });
+    await inTheShell({ more: { commands: undefined } });
+    altK(river());
+    await searches();
+    write("> harbor");
+    await waitFor(() => expect(answer()).not.toBeNull());
+    expect(screen.queryByText(/its own window/)).toBeNull();
+  });
+
+  it("says where they are in a node's own window, and searches for nothing", async () => {
+    await open({});
+    altK(river());
+    await searches();
+    write("> harbor");
+    expect(await screen.findByText(/its own window/)).toBeInTheDocument();
+    await settle(400);
+    expect(answer()).toBeNull();
   });
 });
 

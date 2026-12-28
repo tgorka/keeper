@@ -62,13 +62,16 @@ export async function inTheShell({
   places = placesFixture(0),
   more = {},
   can = {},
+  drives = {},
 }: {
   places?: PlaceVm[];
   more?: Partial<JourneyShell>;
   /** What this device can do beside notes. */
   can?: Partial<CapabilitiesVm>;
+  /** What the drives answer, where it is not the fixture's. */
+  drives?: Parameters<typeof rig>[0];
 } = {}) {
-  rig();
+  rig(drives);
   const port = placesPort(places, docFixture(0));
   giveShell({ ...shellWith(port), placesList: async () => PlacesList, ...more });
   publishedStore.setState({ places });

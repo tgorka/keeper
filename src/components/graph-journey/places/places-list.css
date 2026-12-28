@@ -5,12 +5,22 @@
   visibility: hidden;
 }
 
+/* keeper's own colours, where it stands for a map that did not come. */
 .places-list {
-  --places-ink: var(--journey-ink, var(--foreground));
-  --places-soft: color-mix(in srgb, var(--places-ink) 82%, var(--river-jade, transparent));
+  --places-ink: var(--foreground);
+  --places-soft: var(--muted-foreground);
   --places-line: color-mix(in srgb, var(--places-ink) 24%, transparent);
-  --places-ring: var(--river-lantern-pane, var(--ring));
-  --places-warn: var(--river-lantern, var(--held));
+  --places-ring: var(--ring);
+  /* Darker than on a page: the row that has the focus is tinted. */
+  --places-warn: color-mix(in srgb, var(--held) 78%, var(--foreground));
+}
+
+/* The River's are for its art, dark in either theme. */
+.journey-view .places-list {
+  --places-ink: var(--journey-ink);
+  --places-soft: color-mix(in srgb, var(--journey-ink) 82%, var(--river-jade));
+  --places-ring: var(--river-lantern-pane);
+  --places-warn: var(--river-lantern);
 }
 
 /* Over the rock's face, and over that of a view which makes way. */

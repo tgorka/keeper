@@ -1,5 +1,5 @@
 /** The list of everything keeper has, on the real River in the shell's real ground (all-in-river E04-REQ-01). */
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { showingStore } from "@/lib/places/published";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -14,8 +14,10 @@ import {
   standsOn,
 } from "@/test/places-list-rig";
 import { goToView, inTheShell, leaveRoom, roomBox } from "@/test/river-in-the-shell-rig";
-import { back, goTo, river } from "@/test/river-map-rig";
+import { back, goTo, river, settle } from "@/test/river-map-rig";
 import { placesFixture } from "../../../../dev/river-places-fixture";
+
+import { PlacesList } from "./places-list";
 
 vi.mock("@/lib/contributions/journey-shell", async () => ({
   DesktopJourneyView: (await import("@/test/map-in-shell")).MapInShell,
@@ -126,6 +128,40 @@ describe("Places beside the path", () => {
     await leaveRoom();
     await openList();
     expect(row("Agents")).toHaveFocus();
+  });
+
+  it("gives the keyboard to the row that takes the place of one that goes away", async () => {
+    const { port } = await inTheShell();
+    await openList();
+    const on = () => (document.activeElement as HTMLElement).dataset.listed;
+    const without = (key: string | undefined) =>
+      act(() => port.publish(placesFixture(0).filter(({ id }) => `place:${id}` !== key)));
+    const gone = "place:recordings";
+    for (let n = 0; n < 40 && on() !== gone; n += 1) press("ArrowDown");
+    press("ArrowDown");
+    const next = on();
+    press("ArrowUp");
+    expect(on()).toBe(gone);
+    without(gone);
+    await waitFor(() => expect(on()).toBe(next));
+    // Somebody who has let go of it is not called back.
+    act(() => (document.activeElement as HTMLElement).blur());
+    without(next);
+    await settle();
+    expect(document.body).toHaveFocus();
+  });
+
+  it("gives it to the one before when the last one goes", async () => {
+    const all = new Map(placesFixture(0).map((place) => [place.id, place]));
+    const drawn = (places: typeof all) => <PlacesList places={places} onClose={() => {}} />;
+    const { rerender } = render(drawn(all));
+    const rows = [...document.querySelectorAll<HTMLElement>("[data-listed]")];
+    const last = rows[rows.length - 1];
+    last.focus();
+    const fewer = new Map(all);
+    fewer.delete(last.dataset.listed?.replace("place:", "") as string);
+    rerender(drawn(fewer));
+    await waitFor(() => expect(rows[rows.length - 2]).toHaveFocus());
   });
 
   it("shows how every feature is while it is open, and only then", async () => {

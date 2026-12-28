@@ -19,6 +19,7 @@ import { draftsStore } from "@/lib/stores/drafts";
 import { homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { focusAsInABrowser } from "./inert-focus";
 import { mayLeave } from "./river-in-the-shell-rig";
 
 /** A map of 1440 x 900 on Linux for each test, and nothing of one test left for the next. */
@@ -28,6 +29,7 @@ export function onAWideMap(): void {
       [FEATURE_STONE, FACE_FILTER, SEARCH_ANSWER, OPEN_FILE, RIVER_MENU].map((part) => part.load()),
     ),
   );
+  focusAsInABrowser();
   const linux = platformStore.getState().desktop;
   beforeEach(() => {
     platformStore.setState({ desktop: { ...linux, chord: "linux" } as typeof linux });

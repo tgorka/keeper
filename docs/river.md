@@ -75,20 +75,22 @@ every other place on the map, each once and with what it has to say. A press lea
 view; `Full screen` beside such a row, or **Shift Enter**, opens the view of a thing that has both in full screen, this once: the size you
 chose for it stays. `River` is no row in it: `Back to river` is that way. The arrows, `Home`, `End` and the first
 letters move in it, and the row you used last has the focus the next time. `Escape` or `Back to river` closes it and you are where you
-were: the stone under it stays as you left it, with what you wrote there. From a view it stands over that view, which makes way and
+were, also after a press on the empty space in it: the stone under it stays as you left it, with what you wrote there. If the row you are on
+goes away, the one that takes its place has the focus. From a view it stands over that view, which makes way and
 comes back with its cursor; a row leads to another view in its place, after the same question about unsaved work as ever. The list is
-no step of Back. If the map cannot be opened, `Places` is in what stands instead of it. In a node's own window, on a phone and on a
+no step of Back. If it could not be loaded, keeper says so where you are, and the view is back. If the map cannot be opened, `Places` is in what stands instead of it. In a node's own window, on a phone and on a
 tablet `Options` lists the places of the map.
 
 **One key is keeper's search**, `Alt K`, on a Mac `⌘K`: on the map, in an open file, in a view on the stone or in full screen, in a text
 field, beside the map. The bar has the cursor and what stands there makes way; `Escape` leads back, with the cursor where it was. It finds
 what is in your drives and, under `Places`, keeper's own places by name: `↓` leads to them, `←` and `→` move among them, and `↓` again leads to the results. `>` and a word finds the
-commands of the palette, and `Enter` runs the marked one. What you write over a view asks that view nothing: only `Enter`, `↓` to
+commands of the palette, and `Enter` runs the marked one; on a phone and a tablet, which have none, `>` is searched for like any text. What you write over a view asks that view nothing: only `Enter`, `↓` to
 the results or a press on one leads off it, after its question if it has one, and Back leads to it again. Under a dialog, in Keeperbook and
 the companion's own view, and without a River, the key opens the palette; T3 Code's own client keeps the keys it takes.
 
 **What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
-recording that runs, with its time and `Stop`; one that was paused by itself; a drive that is offline for long, was not read, or has files in
+recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
+there); one that was paused by itself; a drive that is offline for long, was not read, or has files in
 two versions or not sent; incognito for every chat. A press leads there. On an ordinary day nothing stands there. On a map narrower than
 1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it. A view in full screen has it in
 its own bar, beside `Places`. That button says to who hears the screen how many places need them.

@@ -1,7 +1,12 @@
 /* The one thing that needs the person, at the right of a bar (`needs-line.tsx`; pictures 3 and 4). It has its own place before Options:
  * coming and going it moves neither that, nor the search, nor the path. */
 .needs-line {
-  --needs-ink: var(--journey-ink, var(--foreground));
+  /* keeper's own colours, in the bar of a room. */
+  --needs-ink: var(--foreground);
+  --needs-ground: var(--background);
+  --needs-ring: var(--ring);
+  --needs-warn: var(--held);
+  --needs-live: var(--recording-red);
   position: relative;
   display: flex;
   align-items: center;
@@ -9,6 +14,15 @@
   min-width: 0;
   color: var(--needs-ink);
   font-size: 13px;
+}
+
+/* The River's are for its art, dark in either theme. */
+.journey-view .needs-line {
+  --needs-ink: var(--journey-ink);
+  --needs-ground: var(--river-pill);
+  --needs-ring: var(--river-lantern);
+  --needs-warn: var(--river-lantern);
+  --needs-live: var(--place-live);
 }
 
 .needs-line > button {
@@ -21,7 +35,7 @@
   border: 1px solid color-mix(in srgb, var(--needs-ink) 30%, transparent);
   border-radius: 9px;
   padding: 5px 10px;
-  background: color-mix(in srgb, var(--river-pill, var(--background)) 86%, transparent);
+  background: color-mix(in srgb, var(--needs-ground) 86%, transparent);
   color: inherit;
   font-weight: 500;
   white-space: nowrap;
@@ -33,7 +47,7 @@
 }
 
 .needs-line > button:focus-visible {
-  outline: 2px solid var(--river-lantern, var(--ring));
+  outline: 2px solid var(--needs-ring);
   outline-offset: 2px;
 }
 
@@ -55,11 +69,11 @@
 
 /* A shape and words say what it is; the colour only finds it sooner. */
 .needs-line[data-what="recording"] .needs-go > svg {
-  color: var(--recording-red);
+  color: var(--needs-live);
 }
 
 .needs-line:is([data-what="stands"], [data-what="sync"]) .needs-go > svg {
-  color: var(--river-lantern, var(--held));
+  color: var(--needs-warn);
 }
 
 .needs-stop {
@@ -109,7 +123,7 @@
   height: 20px;
   border: 1px solid color-mix(in srgb, var(--needs-ink) 40%, transparent);
   border-radius: 50%;
-  background: var(--river-pill, var(--background));
+  background: var(--needs-ground);
 }
 
 .needs-mark > svg {
@@ -118,11 +132,11 @@
 }
 
 .needs-line[data-what="recording"] > .needs-mark {
-  color: var(--recording-red);
+  color: var(--needs-live);
 }
 
 .needs-line:is([data-what="stands"], [data-what="sync"]) > .needs-mark {
-  color: var(--river-lantern, var(--held));
+  color: var(--needs-warn);
 }
 
 @container (max-width: 1020px) {

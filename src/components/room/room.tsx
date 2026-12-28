@@ -216,10 +216,12 @@ export default function RoomOverRiver(props: RoomProps) {
       back,
       // Once what stood over it has gone.
       focus: () => void requestAnimationFrame(focusIn),
+      // Nobody is in it while something of the map's stands over it, wherever the pointer was last.
       owns: (event) =>
-        through.current === event ||
-        (event.target instanceof Node && box.current?.contains(event.target) === true) ||
-        (pointing.current && (event.target == null || isNowhere(event.target))),
+        !latest.current.makesWay &&
+        (through.current === event ||
+          (event.target instanceof Node && box.current?.contains(event.target) === true) ||
+          (pointing.current && (event.target == null || isNowhere(event.target)))),
     };
     handle.current = mine;
     return () => {
@@ -253,16 +255,24 @@ export default function RoomOverRiver(props: RoomProps) {
   const nowhere = useRef(onRoomKey);
   nowhere.current = onRoomKey;
   useEffect(() => {
-    // With the focus nowhere a key goes to the page, and the map under full screen does not listen.
+    // With the focus nowhere a key goes to the page, and the map under full screen does not listen. While something of the map's
+    // stands over the room, it is that one's.
     const hear = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || !isNowhere(event.target)) return;
+      if (
+        latest.current.makesWay ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        !isNowhere(event.target)
+      )
+        return;
       if (underDialog() || !nowhere.current(event)) return;
       event.preventDefault();
       event.stopPropagation();
     };
     // Before a button that has the focus takes its Enter.
     const hearSize = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Enter" || !event.shiftKey || event.isComposing) return;
+      if (latest.current.makesWay || event.key !== "Enter" || !event.shiftKey) return;
+      if (event.isComposing) return;
       const { mod, option } = readChord(event);
       if (!mod || option || underDialog()) return;
       event.preventDefault();

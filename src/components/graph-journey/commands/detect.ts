@@ -3,6 +3,7 @@
  * so `river-view` guards `graph.search` without pulling the parser into its initial chunk.
  */
 import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
+import { platformStore } from "@/lib/stores/platform";
 
 /** Text that begins as a Cypher query does, after optional comments. */
 export const CLAUSE =
@@ -17,8 +18,9 @@ export const isQuery = (text: string): boolean => CLAUSE.test(text);
 export const isSlashSyntax = (trimmed: string): boolean =>
   /^\/(?:[\p{L}\p{N}-][^\s/]*)?(?=\s|$)/u.test(trimmed);
 
-/** `>` and what follows it: the palette's commands, which the bar has too where keeper's shell brings them. */
-export const isOwnCommand = (text: string): boolean => text.trimStart().startsWith(">");
+/** `>` and what follows it: the palette's commands, which the bar has too. A phone and a tablet have none, and there it is text. */
+export const isOwnCommand = (text: string): boolean =>
+  text.trimStart().startsWith(">") && platformStore.getState().disclosure === null;
 
 /** The word before the first `::`, when `text` is one word with one; `null` otherwise. */
 const headOf = (trimmed: string): string | null => {
