@@ -6,7 +6,7 @@
  * same. What is chosen, and in which words, is `needs-the-person.ts`.
  */
 import "./needs-line.css";
-import { ChevronDown, CirclePause, Mic, TriangleAlert, VenetianMask } from "lucide-react";
+import { ChevronDown, CirclePause, Mic, MicOff, TriangleAlert, VenetianMask } from "lucide-react";
 import {
   type FocusEvent,
   type FocusEventHandler,
@@ -37,6 +37,7 @@ export const LINE_NEEDS_PX = 1_150;
 
 const ICON = {
   recording: Mic,
+  silent: MicOff,
   stands: TriangleAlert,
   sync: TriangleAlert,
   incognito: VenetianMask,
@@ -48,6 +49,7 @@ const iconOf = ({ what, clock }: Need) =>
 /** Where it leads, in words. */
 const WAY = {
   recording: "Go to Recordings",
+  silent: "Go to Recordings",
   stands: "Go to Recordings",
   sync: "Go to Sync",
   incognito: "Go to the switch",

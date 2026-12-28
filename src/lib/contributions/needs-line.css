@@ -72,7 +72,7 @@
   color: var(--needs-live);
 }
 
-.needs-line:is([data-what="stands"], [data-what="sync"]) .needs-go > svg {
+.needs-line:is([data-what="silent"], [data-what="stands"], [data-what="sync"]) .needs-go > svg {
   color: var(--needs-warn);
 }
 
@@ -135,7 +135,7 @@
   color: var(--needs-live);
 }
 
-.needs-line:is([data-what="stands"], [data-what="sync"]) > .needs-mark {
+.needs-line:is([data-what="silent"], [data-what="stands"], [data-what="sync"]) > .needs-mark {
   color: var(--needs-warn);
 }
 
