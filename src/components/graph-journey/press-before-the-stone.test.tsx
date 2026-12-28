@@ -48,6 +48,12 @@ it("does not walk two folders deep by a double click on one", async () => {
   fireEvent.doubleClick(row("journal"), { detail: 2 });
   await settle(200);
   expect(crumbs()).toEqual(["All drives", "wiki"]);
+  // Nor does it open a file that came under it.
+  const opens = vi.fn();
+  row("Harbor notes").addEventListener("dblclick", opens);
+  fireEvent.click(row("Harbor notes"), { detail: 2 });
+  fireEvent.doubleClick(row("Harbor notes"), { detail: 2 });
+  expect(opens).not.toHaveBeenCalled();
   // A press of its own leads there as ever, by a pointer and by a key.
   fireEvent.click(row("journal"), { detail: 1 });
   await isAt("All drives", "wiki", "journal");
