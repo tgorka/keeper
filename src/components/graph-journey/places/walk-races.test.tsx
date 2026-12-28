@@ -166,6 +166,39 @@ describe("a step while a frame is on its way", () => {
     resetRequestedPlaceForTest();
   });
 
+  it("puts nothing back once it failed and they stayed, though the drive changes there", async () => {
+    let broken = false;
+    const transport = rig({
+      answer: (op) => {
+        if (broken && op === "graph.river") {
+          throw { code: "UNAVAILABLE", reason: "gone", message: "not now", retryable: true };
+        }
+        return undefined;
+      },
+    });
+    await opened();
+    goTo("Messages");
+    await heading("Messages");
+    // Over the same stone, with one drive less.
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "neuradrive" }));
+    await settle(200);
+    // What was read before is forgotten, so the step has to ask, and is refused.
+    broken = true;
+    act(() => transport.emit([], true));
+    await screen.findByRole("button", { name: "Retry" });
+    const asked = transport.calls.length;
+    fireEvent.click(back());
+    await waitFor(() => expect(transport.calls.length).toBeGreaterThan(asked));
+    await settle(200);
+    expect(screen.getByRole("heading", { name: "Messages" })).toBeInTheDocument();
+    broken = false;
+    act(() => transport.emit([], true));
+    await settle(300);
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Messages" })).toBeInTheDocument();
+  });
+
   it("is overtaken by a stone pressed after it, however slow it was", async () => {
     const slow = gate((op) => op === "graph.view_node");
     slow.rig();

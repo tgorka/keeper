@@ -150,3 +150,35 @@ it("reads the stone they stay at when the one a step looked for is gone", async 
   await waitFor(() => expect(fresh()).toBe(true));
   expect(result.current.frame?.focus).toBe(home);
 });
+
+it("reads a stone that changed on the way to it, though a step before still looks for its own", async () => {
+  const { state, result, fresh } = await standing();
+  const lookup = gate();
+  state.lookup = lookup.shut;
+  const { shown } = result.current;
+  act(() => void result.current.revisit({ ...shown, focus: RIVER_IDS.notes }, 0));
+  const { shut, open } = gate();
+  state.held = shut;
+  act(() => result.current.travel(RIVER_IDS.sessions, 2));
+  act(() => state.change());
+  await open();
+  await waitFor(() => expect(result.current.frame?.focus).toBe(RIVER_IDS.sessions));
+  await waitFor(() => expect(fresh()).toBe(true));
+  expect(result.current.settled()).toBe(true);
+  await lookup.open();
+  expect(result.current.frame?.focus).toBe(RIVER_IDS.sessions);
+});
+
+it("says of a frame whether a step brought it", async () => {
+  const { state, result, fresh } = await standing();
+  expect(result.current.stepped).toBe(false);
+  act(() => result.current.travel(RIVER_IDS.notes, 2));
+  act(() => state.change());
+  await waitFor(() => expect(result.current.frame?.focus).toBe(RIVER_IDS.notes));
+  await waitFor(() => expect(fresh()).toBe(true));
+  expect(result.current.stepped).toBe(true);
+  const { frame } = result.current;
+  act(() => state.change());
+  await waitFor(() => expect(result.current.frame).not.toBe(frame));
+  expect(result.current.stepped).toBe(false);
+});

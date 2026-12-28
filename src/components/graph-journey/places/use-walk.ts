@@ -449,7 +449,9 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   // biome-ignore lint/correctness/useExhaustiveDependencies: each frame that lands.
   useEffect(() => {
     const visit = landing.current;
-    if (visit !== null && frame !== null && sameFocus(frame.focus, visit.request.focus)) {
+    // Read again where they are: the step failed, and they went on with something there.
+    if (visit !== null && !now.current.view.river.stepped) landing.current = null;
+    else if (visit !== null && frame !== null && sameFocus(frame.focus, visit.request.focus)) {
       landing.current = null;
       putBack(visit);
       return;
