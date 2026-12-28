@@ -150,6 +150,9 @@ pub struct Drives {
     every: (Duration, Duration),
     /// Rounds run (tests).
     rounds: std::sync::atomic::AtomicU64,
+    /// [`Self::pretend_once_a_look_failed`].
+    #[cfg(test)]
+    pretends: AtomicBool,
 }
 
 impl Default for Drives {
@@ -172,6 +175,8 @@ impl Drives {
             write_back: Mutex::new(None),
             every: (round, sweep),
             rounds: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            pretends: AtomicBool::new(false),
         }
     }
 
@@ -209,6 +214,8 @@ impl Drives {
             let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
             said.0.contains_key(&(Pass::WriteBack, domain.to_owned()))
         };
+        #[cfg(test)]
+        let failed = failed && !self.pretends.load(Ordering::SeqCst);
         if failed {
             return None;
         }
@@ -217,13 +224,14 @@ impl Drives {
         u32::try_from(cards.values().map(WriteBackVm::unsent).sum::<usize>()).ok()
     }
 
-    /// The last look at the folders of `domain` failed, and from here on it is as if one had
-    /// run: a test's domain that no server links is never looked at.
+    /// Whether a look at the folders of `domain` has failed by now. If so, every failed one is
+    /// from here on as good as one that ran: a test's domain that no server links has none.
     #[cfg(test)]
-    pub(crate) fn pretend_after_a_failed_look(&self, domain: &str) -> bool {
-        let key = (Pass::WriteBack, domain.to_owned());
-        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
-        said.0.remove(&key).is_some()
+    pub(crate) fn pretend_once_a_look_failed(&self, domain: &str) -> bool {
+        let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        let failed = said.0.contains_key(&(Pass::WriteBack, domain.to_owned()));
+        self.pretends.fetch_or(failed, Ordering::SeqCst);
+        failed
     }
 
     /// The domains write-back follows now.

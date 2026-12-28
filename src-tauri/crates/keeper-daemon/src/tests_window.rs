@@ -1745,7 +1745,7 @@ async fn drive_settings_streams_through_keeperd_and_beats_chosen_daemon_settings
 async fn has_looked(headless: &Headless) -> bool {
     eventually(Duration::from_secs(5), || {
         let drives = headless.drives();
-        crate::device_source::here().is_some() && drives.pretend_after_a_failed_look("tgdrive")
+        crate::device_source::here().is_some() && drives.pretend_once_a_look_failed("tgdrive")
     })
     .await
 }
