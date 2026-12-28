@@ -29,6 +29,7 @@ import type { RiverTransport } from "../../../../dev/river-transport";
 import { LeafViewer } from "../leaf-viewer";
 import { FEATURE_STONE, OPEN_FILE } from "../pressed";
 import RiverView from "../river-view";
+import type { JourneyShell } from "../shell-port";
 import { useOpenFile } from "./use-open-file";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
@@ -47,10 +48,13 @@ const NOTES = nodeLink("tgdrive", RIVER_IDS.notes);
 let transport: RiverTransport;
 /** Whether the drive's import has made the file's node. */
 let hasNode = false;
+/** What the drive says to a save. */
+let saved: { outcome: string; entry_id?: string };
 
 beforeAll(() => Promise.all([FEATURE_STONE, OPEN_FILE].map((part) => part.load())));
 beforeEach(() => {
   hasNode = false;
+  saved = { outcome: "accepted" };
   resetRequestedPlaceForTest();
   primaryViewStore.setState({ view: RIVER_VIEW });
   for (const [side, size] of [
@@ -93,9 +97,9 @@ const write = (text: string) =>
 const calls = (operation: string) =>
   transport.calls.filter((call) => call.operation === operation).map(({ input }) => input);
 
-async function onTheMap() {
+async function onTheMap(more: Partial<JourneyShell> = {}) {
   transport = rig({
-    answer: (operation) => (operation === "files.put" ? { outcome: "accepted" } : undefined),
+    answer: (operation) => (operation === "files.put" ? saved : undefined),
   });
   const port = placesPort(placesFixture(0), docFixture(0));
   const shell = {
@@ -103,6 +107,7 @@ async function onTheMap() {
     LeafViewer,
     nodeOfEntry: async (_domain: string, entry: string) =>
       hasNode && entry === PLAN.entryId ? NODE : null,
+    ...more,
   };
   const view = render(<RiverView shell={shell} />);
   await screen.findByRole("list", { name: "All drives entries" });
@@ -222,6 +227,50 @@ it.each([
   expect(viewer()?.querySelector(drawn)?.getAttribute("src")).toContain("e-plan");
   expect(calls("graph.view_node")).toEqual([]);
   expect(vi.mocked(filesReadonlyText)).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["a picture", "Harbor.png", "image/png", "img"],
+  ["a PDF", "Harbor.pdf", "application/pdf", "embed"],
+])("is a step of Back and Forward as %s", async (_, name, media_type, drawn) => {
+  vi.mocked(filesReadonlyGet).mockImplementation(async (_domain, id) => ({
+    name: id === PLAN.entryId ? name : `${id}.md`,
+    media_type: id === PLAN.entryId ? media_type : "text/markdown",
+    size_bytes: 12,
+    fetched: false,
+    drive_id: null,
+  }));
+  const isThere = () =>
+    waitFor(() => expect(viewer()?.querySelector(drawn) ?? null).not.toBeNull());
+  await onTheMap();
+  act(() => {
+    landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-1"), { open: true });
+  });
+  await text(leafEntryId("f-notes-1"));
+  ask();
+  await isThere();
+  await settle();
+  fireEvent.click(back());
+  await text(leafEntryId("f-notes-1"));
+  fireEvent.click(forward());
+  await isThere();
+  expect(box()).toHaveTextContent(name);
+});
+
+it("is opened again by Forward as the entry that a save made of it", async () => {
+  await onTheMap();
+  ask();
+  await text("e-plan");
+  write("Mine.");
+  saved = { outcome: "recreated", entry_id: "e-plan-2" };
+  fireEvent.click(inBar("Save"));
+  await waitFor(() => expect(leafDraftsStore.getState().openLeaf?.entryId).toBe("e-plan-2"));
+  await settle();
+  fireEvent.click(back());
+  await waitFor(() => expect(box()).toBeNull());
+  await settle();
+  fireEvent.click(forward());
+  await text("e-plan-2");
 });
 
 it("is known by its name in the drive where the read tells nothing of it", async () => {
@@ -353,6 +402,21 @@ it.each<[string, (search: HTMLElement) => unknown]>([
   await settle(1000);
   expect(box()).not.toHaveAttribute("inert");
   expect(document.querySelector("[data-search-answer]")).toBeNull();
+});
+
+it("keeps its conversation by an id, not by where it lies, and by its node once it has one", async () => {
+  const seen: { openAs?: string; keptAs?: string }[] = [];
+  const FileWorkspace: JourneyShell["FileWorkspace"] = ({ children, openAs, keptAs }) => {
+    seen.push({ openAs, keptAs });
+    return children({});
+  };
+  await onTheMap({ FileWorkspace });
+  ask();
+  await text("e-plan");
+  const openAs = "entry tgdrive e-plan";
+  expect(seen.pop()).toEqual({ openAs, keptAs: openAs });
+  await nodeComes();
+  expect(seen.pop()).toEqual({ openAs, keptAs: nodeLink("tgdrive", NODE) });
 });
 
 it("steps between files of both kinds by Back and Forward", async () => {

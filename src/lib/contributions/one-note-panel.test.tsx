@@ -1,5 +1,5 @@
 /** A note that the map's file frame has open has no second editor in Notes, and whoever presses it there is led to the first (all-in-river Epic 3, Story 3.4). */
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const ipc = vi.hoisted(() => ({ open: vi.fn(), list: vi.fn(), plan: vi.fn() }));
@@ -19,8 +19,11 @@ vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
 import { PanelStrip } from "@/components/layout/panel-strip";
 import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
-import { bareLeaf } from "@/lib/leaf-key";
+import { bareLeaf } from "@/lib/bare-leaf";
+import { resetRequestedPlaceForTest, useRequestedNode } from "@/lib/places/requested-place";
 import { riverGroundStore } from "@/lib/room/river-state";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { homeStore } from "@/lib/stores/home";
 import {
   type KeptOpenLeaf,
   leafDraftsStore,
@@ -30,6 +33,8 @@ import { resetNotesEditorStoreForTest } from "@/lib/stores/notes-editor";
 import { resetNotesListStoreForTest } from "@/lib/stores/notes-list";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
+import { primaryViewStore } from "@/lib/stores/primary-view";
+import { homeVm } from "@/test/home-vm";
 import { withRangeRects } from "@/test/layout";
 import { settleNoteEditorBoot } from "@/test/note-editor-boot";
 import { NOTE_ON_THE_MAP_SENTENCE, SHOW_ON_THE_MAP_LABEL } from "./one-note-panel";
@@ -57,12 +62,26 @@ const ELSEWHERE: KeptOpenLeaf = {
 const target = (noteId: string) => ({ kind: "note", vaultId: "v1", noteId }) as const;
 const inFrame = (leaf: KeptOpenLeaf | null) => leafDraftsStore.setState({ openLeaf: leaf });
 const editor = () => document.querySelector('[data-slot="note-editor-host"]');
-const onLeave = vi.fn();
+/** The map, asked to bring the note before the person: also from under an answer, which no room could. */
+const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>();
+const led = (file: object) =>
+  expect(goNode).toHaveBeenCalledExactlyOnceWith(
+    "",
+    undefined,
+    true,
+    expect.objectContaining(file),
+  );
+let offMap: () => void;
 let restoreRects: () => void;
 
 beforeEach(() => {
   restoreRects = withRangeRects();
-  onLeave.mockReset();
+  goNode.mockReset().mockResolvedValue(null);
+  resetRequestedPlaceForTest();
+  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
+  homeStore.getState().applyHome(homeVm());
+  primaryViewStore.setState({ view: "notes" });
+  offMap = renderHook(() => useRequestedNode(goNode, false)).unmount;
   resetPanelsStoreForTest();
   // The list of Notes shows neither of the two: a search lets none through, or it is not read yet.
   resetNotesListStoreForTest();
@@ -95,6 +114,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await settleNoteEditorBoot();
+  offMap();
+  resetRequestedPlaceForTest();
   riverGroundStore.getState().setMounted(false);
   resetLeafDraftsForTest();
   resetNotesEditorStoreForTest();
@@ -110,7 +131,7 @@ function notesRoom() {
       face={{ left: 200, top: 120, width: 900, height: 500 }}
       makesWay={false}
       handle={handle}
-      onLeave={onLeave}
+      onLeave={() => {}}
       onSize={() => {}}
       onNeed={() => {}}
     >
@@ -130,9 +151,9 @@ it("says of a panel that had it where it is, leads there by a press alone, and h
   expect(editor()).toBeNull();
   expect(ipc.open).not.toHaveBeenCalled();
   // Whoever only opens Notes stays there.
-  expect(onLeave).not.toHaveBeenCalled();
+  expect(goNode).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: SHOW_ON_THE_MAP_LABEL }));
-  expect(onLeave).toHaveBeenCalledExactlyOnceWith("elsewhere");
+  await waitFor(() => led({ noteId: "n1" }));
   act(() => inFrame(null));
   await waitFor(() => expect(editor()).not.toBeNull());
   expect(screen.queryByText(NOTE_ON_THE_MAP_SENTENCE)).toBeNull();
@@ -146,10 +167,10 @@ it.each<[string, KeptOpenLeaf]>([
   notesRoom();
   await press("n2");
   await waitFor(() => expect(editor()).not.toBeNull());
-  expect(onLeave).not.toHaveBeenCalled();
+  expect(goNode).not.toHaveBeenCalled();
   await settleNoteEditorBoot();
   await press("n1");
-  await waitFor(() => expect(onLeave).toHaveBeenCalledExactlyOnceWith("elsewhere"));
+  await waitFor(() => led({ noteId: "n1" }));
   expect(editor()).toBeNull();
   expect(ipc.open.mock.calls.map(([, id]) => id)).toEqual(["n2"]);
 });
@@ -168,7 +189,7 @@ it.each<[string, KeptOpenLeaf, boolean, boolean]>([
     expect(await screen.findByText(NOTE_ON_THE_MAP_SENTENCE)).toBeInTheDocument();
     expect(ipc.open).not.toHaveBeenCalled();
   }
-  expect(onLeave).not.toHaveBeenCalled();
+  expect(goNode).not.toHaveBeenCalled();
 });
 
 it("changes nothing where no map stands under Notes", async () => {

@@ -27,8 +27,9 @@ vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }));
 
 import { toast } from "sonner";
+import { bareLeaf } from "@/lib/bare-leaf";
 import type { PlatformDisclosureVm } from "@/lib/ipc/client";
-import { bareLeaf, type NamedFile } from "@/lib/leaf-key";
+import type { NamedFile } from "@/lib/leaf-key";
 import { leadToOpenNote, newNote, openNote, todaysJournal } from "@/lib/open-note";
 import {
   requestedNodeStore,
@@ -53,9 +54,12 @@ const FILE = {
   vaultId: "v1",
   noteId: "n1",
   title: "2026-12-28",
+  inVault: "journal/2026-12-28.md",
   domain: "alpha",
   path: "notes/journal/2026-12-28.md",
 };
+/** The same, once its folder was listed. */
+const LISTED = { ...FILE, entryId: "e-1" };
 const EMPTY = {
   title: null,
   body: null,
@@ -134,11 +138,13 @@ describe("a new note", () => {
         vaultId: "v1",
         noteId: "n1",
         title: "Untitled",
+        inVault: "Untitled.md",
         domain: "alpha",
         path: "notes/Untitled.md",
         notices: ["Said."],
       },
       folder: "",
+      unseen: expect.any(Function),
     });
     // No entry was looked for, and no panel holds it: an empty one could not go again.
     expect(ipc.list).not.toHaveBeenCalled();
@@ -250,9 +256,9 @@ describe("today's journal and a recent note", () => {
     ipc.list.mockResolvedValue(listing("k-1", "k-journal"));
     await act(() => todaysJournal());
     expect(ipc.journal).not.toHaveBeenCalled();
+    const link = "keeper://d/alpha/node/k-1";
     const named = {
-      file: FILE,
-      link: "keeper://d/alpha/node/k-1",
+      file: { ...LISTED, node: "k-1" },
       folder: "keeper://d/alpha/node/k-journal",
     };
     expect(await make()).toEqual(named);
@@ -262,20 +268,20 @@ describe("today's journal and a recent note", () => {
     // On its way still when the map finds that it does not know the node.
     goNode.mockReset().mockReturnValue(new Promise(() => {}));
     await act(() => openNote(REF));
-    expect(goNode).toHaveBeenCalledExactlyOnceWith(named.link, expect.any(Function), true);
+    expect(goNode).toHaveBeenCalledExactlyOnceWith(link, expect.any(Function), true);
     // It is the note itself then.
     const missing = goNode.mock.lastCall?.[1] as () => void;
     act(() => missing());
-    expect(goNode).toHaveBeenLastCalledWith(named.folder, undefined, true, FILE);
+    expect(goNode).toHaveBeenLastCalledWith(named.folder, undefined, true, named.file);
   });
 
   it.each([
-    ["its file has no node", listing(null, "k-journal"), "keeper://d/alpha/node/k-journal"],
-    ["the drive has not got it", listing(null, null, false), ""],
-  ])("open as themselves where %s", async (_, listed, folder) => {
+    ["its file has no node", listing(null, "k-journal"), "keeper://d/alpha/node/k-journal", LISTED],
+    ["the drive has not got it", listing(null, null, false), "", FILE],
+  ])("open as themselves where %s", async (_, listed, folder, file) => {
     ipc.list.mockResolvedValue(listed);
     await act(() => openNote(REF));
-    expect(goNode).toHaveBeenCalledExactlyOnceWith(folder, undefined, true, FILE);
+    expect(goNode).toHaveBeenCalledExactlyOnceWith(folder, undefined, true, file);
   });
 
   it("open as themselves when their folder cannot be listed", async () => {
@@ -310,6 +316,25 @@ describe("today's journal and a recent note", () => {
 });
 
 describe("a note that the frame has open", () => {
+  it("is led to there from Notes, though a panel has it too", async () => {
+    vaults();
+    notesVaultsStore.getState().setActiveVaultId("v1");
+    panelsStore.getState().setActiveTarget({ kind: "note", vaultId: "v1", noteId: "n1" });
+    panelsStore.getState().openPanel({ kind: "note", vaultId: "v1", noteId: "n2" });
+    riverGroundStore.getState().setMounted(true);
+    // Opened as a file of its drive, by its entry.
+    leafDraftsStore
+      .getState()
+      .setOpenLeaf(bareLeaf({ domain: "alpha", entryId: "e-1", path: FILE.path }, DRIVE));
+    for (const ask of [todaysJournal, () => openNote(REF)]) {
+      primaryViewStore.setState({ view: "notes" });
+      goNode.mockClear();
+      await act(ask);
+      expect(goNode).toHaveBeenCalledExactlyOnceWith("", undefined, true, LISTED);
+      expect(panel()).toMatchObject({ noteId: "n2" });
+    }
+  });
+
   const vaults = () => notesVaultsStore.getState().setVaults([VAULT as never]);
   const note = { vaultId: "v1", noteId: "n1", path: REF.path };
 
@@ -339,7 +364,12 @@ describe("a note that the frame has open", () => {
       led = await leadToOpenNote(note);
     });
     expect(led).toBe(true);
-    expect(goNode).toHaveBeenLastCalledWith("", undefined, true, entry);
+    expect(goNode).toHaveBeenLastCalledWith(
+      "",
+      undefined,
+      true,
+      expect.objectContaining({ noteId: "n1", entryId: "e-1" }),
+    );
     leafDraftsStore.getState().setOpenLeaf(null);
     leafDraftsStore.getState().setOpenLeaf(bareLeaf({ ...entry, entryId: "e-2" }, DRIVE));
     expect(await leadToOpenNote(note)).toBe(false);

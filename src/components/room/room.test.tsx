@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { createRef, useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pathLink } from "@/lib/links/keeper-link";
 import { isQuiet } from "@/lib/quiet";
 import { type Rect, type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest, roomSizeStore } from "@/lib/room/rooms";
@@ -427,20 +428,21 @@ describe("what a view may ask", () => {
     expect(onLeave).toHaveBeenLastCalledWith("elsewhere");
   });
 
-  it("leads to a note that is open below, by its vault and its id, and to a file by the node it got since", () => {
+  it("leads to one the map had no node for by the node it got since, and before by where it lies", () => {
     const { onLeave } = drawn();
     const drive = { server: "https://hq.example.org", domain: "harbor" };
-    const note = { vaultId: "v1", noteId: "n1" };
+    const link = pathLink("harbor", "notes/Week plan.md");
     const found = { node: { id: "k" }, place: { drive, id: "k" }, path: [] };
-    const open = { node: { id: "note v1 n1" }, place: { drive, id: "note v1 n1" }, path: [] };
-    act(() =>
-      leafDraftsStore.setState({ openLeaf: { ...open, bare: true, note, found } as never }),
-    );
-    expect(room.leadToOpen({ ...note, noteId: "n2" })).toBe(false);
-    expect(room.leadToOpen({ ...note, vaultId: "v2" })).toBe(false);
-    expect(room.leadToOpen({ domain: "harbor", node: "other" })).toBe(false);
+    const id = "note v1 n1";
+    const open = { node: { id, link }, place: { drive, id }, path: [], bare: true };
+    act(() => leafDraftsStore.setState({ openLeaf: open as never }));
+    const inFiles = { domain: "harbor", entryId: "e-1", path: "notes/Week plan.md" };
+    expect(room.leadToOpen({ ...inFiles, path: "notes/Other.md" })).toBe(false);
+    expect(room.leadToOpen({ ...inFiles, domain: "highlands" })).toBe(false);
+    expect(room.leadToOpen({ domain: "harbor", node: "k" })).toBe(false);
     expect(onLeave).not.toHaveBeenCalled();
-    expect(room.leadToOpen(note)).toBe(true);
+    expect(room.leadToOpen(inFiles)).toBe(true);
+    act(() => leafDraftsStore.setState({ openLeaf: { ...open, found } as never }));
     expect(room.leadToOpen({ domain: "harbor", node: "k" })).toBe(true);
     expect(onLeave).toHaveBeenCalledTimes(2);
   });

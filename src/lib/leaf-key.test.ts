@@ -1,6 +1,7 @@
 /** By what names an open file is known, and when two are one. */
 import { expect, it } from "vitest";
-import { bareLeaf, isSameLeaf, keptLeaf, knownLeaf, leafKey } from "@/lib/leaf-key";
+import { bareLeaf } from "@/lib/bare-leaf";
+import { isSameLeaf, keptLeaf, knownLeaf, leafKey } from "@/lib/leaf-key";
 import type { KeptOpenLeaf } from "@/lib/stores/leaf-drafts";
 
 const drive = { server: "https://hq.example", domain: "harbor" };

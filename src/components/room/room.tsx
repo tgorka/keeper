@@ -23,13 +23,12 @@ import {
   useState,
 } from "react";
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
-import { isNote } from "@/lib/notes/gone";
+import { pathLink } from "@/lib/links/keeper-link";
 import { keepQuiet } from "@/lib/quiet";
 import { PaneWidthProvider } from "@/lib/room/pane-width";
 import {
   type EntryRef,
   type LeaveWhy,
-  type NoteRef,
   type Rect,
   type Room,
   RoomContext,
@@ -379,19 +378,16 @@ export default function RoomOverRiver(props: RoomProps) {
       },
       bar: () => {},
       place: (ids: unknown) => latest.current.onPlace?.(latest.current.view, ids),
-      leadToOpen: (file: EntryRef | NoteRef) => {
+      leadToOpen: ({ domain, node, entryId, path }: EntryRef) => {
         const open = leafDraftsStore.getState().openLeaf;
-        if ("vaultId" in file) {
-          if (!isNote(open?.note, file)) return false;
-          latest.current.onLeave("elsewhere");
-          return true;
-        }
-        const { domain, node, entryId } = file;
         if (open?.place.drive.domain !== domain) return false;
         const its = [open.place.id, open.node.id, open.found?.place.id];
         const matchesNode = node !== undefined && its.includes(node);
         const matchesEntry = entryId !== undefined && open.entryId === entryId;
-        if (!matchesNode && !matchesEntry) return false;
+        // A note is open before its drive has said which entry it is.
+        const liesThere =
+          path !== undefined && open.bare === true && open.node.link === pathLink(domain, path);
+        if (!matchesNode && !matchesEntry && !liesThere) return false;
         latest.current.onLeave("elsewhere");
         return true;
       },

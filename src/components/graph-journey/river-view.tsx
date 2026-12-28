@@ -150,6 +150,7 @@ import {
 } from "./layout";
 import type { MapMenuState } from "./map-menu";
 import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from "./new-window";
+import type { LeaveFor } from "./open-file/follow-file";
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, resolveFileOpenMode } from "./open-file-mode";
 import { maybeNotebook } from "./page-parts";
@@ -2747,7 +2748,7 @@ export default function RiverView({
    * `go` once the open file lets them. It may think long, and they may write in it by then: it is closed only
    * once it is sure they go.
    */
-  const leaveFor = (asked: number, may: () => boolean, go: () => void, stays: () => void) => {
+  const leaveFor: LeaveFor = (asked, may, go, stays) => {
     const door = file.door.current;
     if (door === null) go();
     else
@@ -2757,6 +2758,7 @@ export default function RiverView({
     link: string,
     onMissing?: () => void,
     open?: RequestRiverNodeOptions["open"],
+    leave = leaveFor,
   ): Promise<LocatedRiverNode | null> => {
     const previous = awaitingNodeArrival.current;
     if (previous !== null) {
@@ -2830,7 +2832,7 @@ export default function RiverView({
           };
         }
       };
-      leaveFor(asked, may, go, stays);
+      leave(asked, may, go, stays);
     });
   };
   const goNodeLink = async (
@@ -2856,6 +2858,8 @@ export default function RiverView({
               setSelection,
               followNodeLink,
               leaveFor,
+              notes: shell?.notes,
+              refuse: setRefusal,
             },
             {
               file: bare,
@@ -5567,6 +5571,7 @@ export default function RiverView({
             onJump={jump}
             onGo={goTo}
             onLink={(link) => places.links.read(link)}
+            tick={river.tick}
             onOpen={openViewer}
             refuse={setRefusal}
             onAskAboutFile={

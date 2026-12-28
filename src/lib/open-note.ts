@@ -11,20 +11,22 @@
  * whoever stays has no note made. What makes a note, where it goes and that an empty one goes again are Rust's rules.
  */
 import { createNote, journalToday, makeNote, openJournalToday } from "@/hooks/use-notes-actions";
+import { letNoteGo } from "@/hooks/use-notes-body";
+import { isOpenNow, linkOf } from "@/lib/bare-leaf";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import { goToView, viewIsThere } from "@/lib/go-to-view";
 import { filesDriveOf, notesDeletePlan } from "@/lib/ipc/client";
 import type { DriveOfVm } from "@/lib/ipc/gen/DriveOfVm";
 import type { NoteRefVm } from "@/lib/ipc/gen/NoteRefVm";
-import { type BareNote, bareLeaf, isSameLeaf, type NamedFile } from "@/lib/leaf-key";
-import { nodeLink } from "@/lib/links/keeper-link";
-import { isNote, type NoteId } from "@/lib/notes/gone";
+import type { BareFile, BareNote, NamedFile } from "@/lib/leaf-key";
+import { nodeLink, pathLink } from "@/lib/links/keeper-link";
+import type { NoteId } from "@/lib/notes/gone";
 import { asking, placeOnMap } from "@/lib/open-entry";
 import { canLandOnRiverNow, landOnRiverNodeNow } from "@/lib/places/requested-place";
 import { riverGroundStore } from "@/lib/room/river-state";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
-import { readNoteDocument } from "@/lib/stores/notes-editor";
+import { notesEditorStore, readNoteDocument } from "@/lib/stores/notes-editor";
 import {
   ensureNotesVaultsHydrated,
   notesVaultsStore,
@@ -60,18 +62,18 @@ function bareNote(
 ): BareNote {
   const vault = vaultOf(vaultId);
   const at = vault === null || path === undefined ? null : filePathForNote(vault, path);
-  return { vaultId, noteId, title, domain: drive?.domain, path: at?.relativePath };
+  const { domain } = drive ?? {};
+  return { vaultId, noteId, title, inVault: path, domain, path: at?.relativePath };
 }
 
-/** The entry of the note in its drive, as its folder lists it; `null` while the drive has not got it. */
-async function listed(note: NoteAt, drive: DriveOfVm | null) {
-  const { path } = bareNote(note, drive);
+/** What the folder it lies in says of a note's file; `null` where that cannot be asked. */
+async function listed({ path }: BareNote, drive: DriveOfVm | null) {
   if (drive === null || path === undefined) return null;
   const folder = path.slice(0, Math.max(path.lastIndexOf("/"), 0));
   try {
     const listing = await filesReadonlyListAll(drive.domain, drive.drive, folder);
     const entry = listing.entries.find((one) => one.path === path);
-    return { ...placeOnMap(entry, listing), entryId: entry?.id ?? null, listing };
+    return { ...placeOnMap(entry, listing), entryId: entry?.id, listing };
   } catch (raw: unknown) {
     logFailure("notes.listFolder")(raw);
     return null;
@@ -82,48 +84,85 @@ async function listed(note: NoteAt, drive: DriveOfVm | null) {
  * The id of the entry of a note in an editor, once its drive has it. The editor knows where the file lies by now: a
  * title that is written renames it.
  */
-export async function entryOfOpenNote({ vaultId, noteId }: NoteId): Promise<string | null> {
-  const path = readNoteDocument(vaultId, noteId).path ?? undefined;
-  return (await listed({ vaultId, noteId, path }, await driveOfVault(vaultId)))?.entryId ?? null;
+export async function entryOfOpenNote({ vaultId, noteId, path }: NoteAt): Promise<string | null> {
+  const now = readNoteDocument(vaultId, noteId).path ?? path;
+  const drive = await driveOfVault(vaultId);
+  return (await listed(bareNote({ vaultId, noteId, path: now }, drive), drive))?.entryId ?? null;
 }
 
 /**
- * Whether `entryId` of `domain` is the file of this note. Where the note lies is asked by its id alone, of the plan of
- * a deletion, which reads and nothing more: the list of Notes has only what its search lets through.
+ * Tells the link of the file of a note in an editor, each time it lies elsewhere: once its body has come, and as a
+ * title renames it. Answers what ends it.
  */
-export async function isFileOfNote(
-  { vaultId, noteId }: NoteId,
-  domain: string,
-  entryId: string,
-): Promise<boolean> {
-  const drive = await driveOfVault(vaultId);
-  if (drive?.domain !== domain) return false;
-  try {
-    const { path } = await notesDeletePlan(vaultId, noteId);
-    return (await listed({ vaultId, noteId, path }, drive))?.entryId === entryId;
-  } catch (raw: unknown) {
-    logFailure("notes.whereItLies")(raw);
-    return false;
-  }
+export function onNoteFile({ vaultId, noteId }: NoteId, heard: (link: string) => void): () => void {
+  let was: string | null = null;
+  const look = () => {
+    const { path } = readNoteDocument(vaultId, noteId);
+    if (path === null || path === was) return;
+    was = path;
+    void driveOfVault(vaultId).then((drive) => {
+      const at = bareNote({ vaultId, noteId, path }, drive);
+      if (was === path) heard(at.domain && at.path ? pathLink(at.domain, at.path) : "");
+    });
+  };
+  const off = notesEditorStore.subscribe(look);
+  look();
+  return () => {
+    was = null;
+    off();
+  };
 }
 
-/** Where the note is on the map: by its node, else as itself. */
+/** The note by all it is known by: its entry and its node too, where its drive has it. */
 async function named(note: NoteAt): Promise<NamedFile> {
   const drive = await driveOfVault(note.vaultId);
   const file = bareNote(note, drive);
-  const { openLeaf } = leafDraftsStore.getState();
   // Open as a note, it is brought before the person as it is, whatever the map has got for it since.
-  if (isSameLeaf(openLeaf, bareLeaf(file))) return { file, folder: "" };
-  const at = await listed(note, drive);
-  const link = (id: string | null | undefined) =>
-    drive === null || id == null ? "" : nodeLink(drive.domain, id);
-  return { file, link: link(at?.node), folder: link(at?.listing.collection) };
+  const at = isOpenNow(file) ? null : await listed(file, drive);
+  if (at === null || drive === null) return { file, folder: "" };
+  const { collection } = at.listing;
+  return {
+    file: { ...file, entryId: at.entryId, node: at.node ?? undefined },
+    folder: collection ? nodeLink(drive.domain, collection) : "",
+  };
+}
+
+/**
+ * The note as the map has it open, by whatever name; `null`: it has not. Where the note lies is asked by its id alone,
+ * of the plan of a deletion, which reads and nothing more: the list of Notes has only what its search lets through.
+ */
+async function openAs(note: NoteAt): Promise<BareFile | null> {
+  const { openLeaf } = leafDraftsStore.getState();
+  if (openLeaf === null || !riverGroundStore.getState().mounted) return null;
+  const drive = await driveOfVault(note.vaultId);
+  const itself = bareNote(note, drive);
+  if (isOpenNow(itself)) return itself;
+  // Another note is open, or a file of another drive.
+  if (openLeaf.note !== undefined || drive?.domain !== openLeaf.place.drive.domain) return null;
+  try {
+    const path = note.path ?? (await notesDeletePlan(note.vaultId, note.noteId)).path;
+    const { file } = await named({ ...note, path });
+    return isOpenNow(file) ? file : null;
+  } catch (raw: unknown) {
+    logFailure("notes.whereItLies")(raw);
+    return null;
+  }
+}
+
+/** Whether the map's file frame has the note open, as the note it is or as the file of a drive. */
+export const isNoteOpen = async (note: NoteAt): Promise<boolean> => (await openAs(note)) !== null;
+
+/** Leads to the note where the map has it open, also under an answer; `false`: it has not. */
+export async function leadToOpenNote(note: NoteAt): Promise<boolean> {
+  const file = await openAs(note);
+  return file !== null && toTheMap({ file, folder: "" });
 }
 
 /** `false`: the river cannot be asked for it. */
-function toTheMap({ file, folder, link }: NamedFile): boolean {
+function toTheMap({ file, folder }: NamedFile): boolean {
   const itself = () => landOnRiverNodeNow(folder, { open: true, bare: file });
-  return link === undefined || link === ""
+  const link = linkOf(file);
+  return link === null || isOpenNow(file)
     ? itself()
     : landOnRiverNodeNow(link, { open: true, onMissing: () => void itself() });
 }
@@ -156,6 +195,7 @@ export async function newNote(): Promise<void> {
     return {
       file: { ...bareNote({ vaultId, noteId: id, path, title }, drive), notices },
       folder: "",
+      unseen: () => void letNoteGo(vaultId, id).catch(logFailure("notes.letGo")),
     };
   };
   landOnRiverNodeNow("", { open: true, bare: said("notes.new", make) });
@@ -208,19 +248,19 @@ export async function openNote(ref: NoteRefVm): Promise<void> {
     return;
   }
   if (!viewIsThere("notes")) return;
-  // Open in the room they are in, it is not opened a second time over the map.
-  const { panels, openPanel } = panelsStore.getState();
-  if (
-    primaryViewStore.getState().view === "notes" &&
-    panels.some((panel) => sameTarget(panel.target, target))
-  ) {
-    openPanel(target);
-    return;
-  }
+  const note = { ...ref, noteId: ref.id };
   const still = asking();
   await ensureNotesVaultsHydrated();
-  const file = await named({ ...ref, noteId: ref.id });
-  if (still()) toTheMap(file);
+  // Open in the room they are in, it is not opened a second time over the map; open there, not here either.
+  const { panels, openPanel } = panelsStore.getState();
+  const isHere =
+    primaryViewStore.getState().view === "notes" &&
+    panels.some((panel) => sameTarget(panel.target, target)) &&
+    !(await isNoteOpen(note));
+  const file = isHere ? null : await named(note);
+  if (!still()) return;
+  if (file === null) openPanel(target);
+  else toTheMap(file);
 }
 
 /** Another note, which one that is open over the map links to. */
@@ -228,23 +268,6 @@ export async function openLinkedNote(note: NoteId): Promise<void> {
   const still = asking();
   const bare = bareNote(note, await driveOfVault(note.vaultId));
   if (still()) landOnRiverNodeNow("", { open: true, bare });
-}
-
-/**
- * Leads to the note where the map's file frame has it open, as the note it is or as the file of a drive.
- * `false`: it has not.
- */
-export async function leadToOpenNote(note: NoteAt): Promise<boolean> {
-  const { openLeaf } = leafDraftsStore.getState();
-  if (openLeaf === null || !riverGroundStore.getState().mounted) return false;
-  const drive = await driveOfVault(note.vaultId);
-  const file = bareNote(note, drive);
-  if (isNote(openLeaf.note, note)) return toTheMap({ file, folder: "" });
-  const { entryId, place } = openLeaf;
-  const { domain, path } = file;
-  if (entryId === undefined || domain !== place.drive.domain || path === undefined) return false;
-  if ((await listed(note, drive))?.entryId !== entryId) return false;
-  return toTheMap({ file: { domain, path, entryId }, folder: "" });
 }
 
 provideNoteLead(leadToOpenNote);

@@ -23,11 +23,12 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { useStore } from "zustand";
 import { underDialog } from "@/lib/chord";
 import { coreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { knownLeaf } from "@/lib/leaf-key";
+import { entryKey, knownLeaf } from "@/lib/leaf-key";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
@@ -37,12 +38,14 @@ import type { JourneyActionOutcome } from "../journey-action-dialog";
 import { journeyFocusOf, openFileWindow } from "../new-window";
 import { isAskAboutKey, isAskAboutRepeat } from "../places/keys";
 import type { LinkState } from "../places/links";
+import { usePressed } from "../pressed";
 import type { JourneyShell } from "../shell-port";
 import type { TalkState } from "../talk/talk-host";
-import type { RiverFocus } from "../use-river";
+import type { RiverFocus, RiverTick } from "../use-river";
 import { FileBar, type FrameFileControl } from "./file-bar";
 import { followEntry } from "./follow-entry";
 import { createFrameStore } from "./frame-store";
+import { noteEditorOf } from "./note-editor";
 import { openMade } from "./open-made";
 import type { FileDoor, FileLeaveOptions, OpenFileState, OpenLeaf } from "./use-open-file";
 
@@ -87,6 +90,8 @@ export interface OpenFileProps {
   onJump(node: GraphRiverNodeVm, depth: number): void;
   onGo(to: RiverFocus): void;
   onLink(link: string): Promise<LinkState>;
+  /** Another each time the graph moved, or may have. */
+  tick?: RiverTick;
   onOpen(node: GraphRiverNodeVm, path: readonly GraphRiverNodeVm[], mode: "inside"): void;
   onMutated(outcome: JourneyActionOutcome): void;
   refuse(sentence: string | null): void;
@@ -365,34 +370,67 @@ function Frame(props: OpenFileProps) {
 
   // ── What the map learns of a file it had no node for ──
 
-  const isBare = knownLeaf(leaf) === null;
+  /** Written beside what it was opened as, with the entry it is by now. */
+  const learn = useCallback((part: Partial<OpenLeaf>) => {
+    const { file, leaf } = latest.current;
+    const entryId = leafDraftsStore.getState().openLeaf?.entryId ?? leaf.entryId;
+    file.learn({ ...leaf, entryId, ...part });
+  }, []);
+  // A save may make it again as another entry, which is the one that Back leads to.
+  const entryNow = useStore(leafDraftsStore, ({ openLeaf }) =>
+    openLeaf?.place.id === leaf.place.id ? openLeaf.entryId : undefined,
+  );
   useEffect(() => {
-    const { place, note } = latest.current.leaf;
+    const { leaf } = latest.current;
+    if (leaf.bare && entryNow !== undefined && entryNow !== leaf.entryId)
+      learn({ entryId: entryNow });
+  }, [entryNow, learn]);
+  const isBare = knownLeaf(leaf) === null;
+  const lookForNode = useRef<() => void>(() => {});
+  useEffect(() => {
+    const { leaf, shell } = latest.current;
+    const { place, note } = leaf;
     const { drive } = place;
     // A note whose vault is no folder of a drive here comes to no map.
     if (!isBare || drive.domain === "") return;
-    return followEntry({
+    const entry = followEntry({
       drive,
       entryId: async () => {
-        // A save may have made it again as another entry.
-        const known = leafDraftsStore.getState().openLeaf?.entryId;
-        if (known !== undefined || note === undefined) return known ?? null;
-        const entry = (await latest.current.shell.notes?.entryOf(note)) ?? null;
-        if (entry !== null && mounted.current)
-          leafDraftsStore.getState().setOpenLeafEntryId(drive.domain, place.id, entry);
+        const known = () =>
+          (leafDraftsStore.getState().openLeaf ?? latest.current.leaf).entryId ?? null;
+        const entry = note === undefined ? null : await shell.notes?.entryOf(note);
+        if (entry == null) return known();
+        if (entry !== known() && mounted.current) learn({ entryId: entry });
         return entry;
       },
       nodeOfEntry: async (domain, entry) =>
         (await latest.current.shell.nodeOfEntry?.(domain, entry)) ?? null,
       onLink: (link) => latest.current.onLink(link),
       onNode: ({ node, path }, id) => {
-        const { file, leaf } = latest.current;
         const found = { node: { ...node, id }, place: { drive, id }, path };
-        learnt.current = () => file.learn({ ...leaf, row: node.id, found });
+        learnt.current = () => learn({ row: node.id, found });
         again();
       },
     });
-  }, [isBare]);
+    lookForNode.current = entry.look;
+    entry.look();
+    // Its body has come, or a title renamed it: only then can the drive be asked for it.
+    const off =
+      note &&
+      shell.notes?.onFile(note, (link) => {
+        const { node } = latest.current.leaf;
+        if (mounted.current && link !== node.link) learn({ node: { ...node, link } });
+        entry.look();
+      });
+    return () => {
+      lookForNode.current = () => {};
+      off?.();
+      entry.stop();
+    };
+  }, [isBare, learn]);
+  const { tick } = props;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the tick itself says that the graph moved.
+  useEffect(() => lookForNode.current(), [tick]);
 
   // ── The box ──
 
@@ -536,22 +574,37 @@ function Frame(props: OpenFileProps) {
   /** Deleted: its step goes from the walk once the file is closed. */
   const gone = useRef<JourneyActionOutcome | null>(null);
   const onGone = useCallback(() => pass(closed), [pass, closed]);
-  const onTitle = useCallback((title: string) => {
-    const { file, leaf } = latest.current;
-    if (leaf.node.title !== title) file.learn({ ...leaf, node: { ...leaf.node, title } });
-  }, []);
-  const Note = shell.notes?.Editor;
-  const theNote = leaf.note !== undefined && Note !== undefined && (
+  const onTitle = useCallback(
+    (title: string) => {
+      const { node } = latest.current.leaf;
+      if (node.title !== title) learn({ node: { ...node, title } });
+    },
+    [learn],
+  );
+  const { note } = leaf;
+  const editor = note === undefined || shell.notes === undefined ? null : noteEditorOf(shell.notes);
+  const Note = usePressed(editor, true, { refuse: props.refuse });
+  const theNote = note !== undefined && editor !== null && (
     <NoteSheet label={leaf.node.title}>
-      <Note
-        {...leaf.note}
-        notices={leaf.notices}
-        frame={store.host.viewer}
-        onTitle={onTitle}
-        onGone={onGone}
-      />
+      {Note !== null && (
+        <Note
+          vaultId={note.vaultId}
+          noteId={note.noteId}
+          notices={leaf.notices}
+          frame={store.host.viewer}
+          onTitle={onTitle}
+          onGone={onGone}
+        />
+      )}
     </NoteSheet>
   );
+  /** What its conversation is kept by: the best there is of it, and never where it lies. */
+  const keptAs =
+    known?.node.link ??
+    (leaf.entryId === undefined ? leaf.node.id : entryKey(leaf.place.drive.domain, leaf.entryId));
+  // A note whose vault is in no drive here has no address that a conversation could be about. It keeps its
+  // host for as long as it is open, or its editor would be another one.
+  const [hosted] = useState(leaf.node.link !== "");
   const viewer = (hooks: WorkspaceHooks) => (
     <MayChange value={shell.changes !== false}>
       <Suspense fallback={null}>
@@ -721,13 +774,14 @@ function Frame(props: OpenFileProps) {
       )}
       <div className={cn("journey-file-sheet", onStone && !speaks && RIVER)}>
         <Suspense fallback={null}>
-          {/* A note whose vault is in no drive here has no address that a conversation could be about. */}
-          {Host === undefined || leaf.node.link === "" ? (
+          {Host === undefined || !hosted ? (
             <LazyFileWorkspace label={leaf.node.title}>{theNote || viewer({})}</LazyFileWorkspace>
           ) : (
             <Host
               label={leaf.node.title}
               fileLink={leaf.node.link}
+              openAs={leaf.node.id}
+              keptAs={keptAs}
               domain={leaf.place.drive}
               alone={onStone}
               openCompanion={shell.commands?.openCompanion}

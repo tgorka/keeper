@@ -51,8 +51,8 @@ export interface KeptOpenLeaf {
    * node's id (`src/lib/leaf-key.ts`), and no act on a node may use them.
    */
   bare?: true;
-  /** The note it is, which the note editor holds and keeps by itself. */
-  note?: NoteId;
+  /** The note it is, which the note editor holds and keeps by itself, with its path in the vault when it was opened. */
+  note?: NoteId & { path?: string };
   /** What the map has got for a `bare` one since. */
   found?: Pick<KeptOpenLeaf, "node" | "place" | "path">;
 }
@@ -98,11 +98,8 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
         state.openLeaf.place.drive.domain === openLeaf.place.drive.domain &&
         state.openLeaf.place.id === openLeaf.place.id
       ) {
-        // One that was opened by its entry may have another by now: a save made it again.
         const keptEntryId =
-          openLeaf.entryId === undefined || openLeaf.bare
-            ? state.openLeaf.entryId
-            : openLeaf.entryId;
+          openLeaf.entryId === undefined ? state.openLeaf.entryId : openLeaf.entryId;
         const keptNode =
           openLeaf.node.id === openLeaf.place.id &&
           state.openLeaf.node.id !== state.openLeaf.place.id

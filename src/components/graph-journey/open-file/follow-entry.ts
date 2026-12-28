@@ -1,9 +1,8 @@
 /**
- * Waits for the node of a file that was opened as an entry of its drive (`src/lib/leaf-key.ts`). The drive's import
- * makes it seconds later, or once there is a network again, and the graph then tells that it moved: nothing is
- * asked by the clock.
+ * Looks for the node of a file that was opened as an entry of its drive (`src/lib/leaf-key.ts`). The drive's import
+ * makes it seconds later, or once there is a network again, and the map hears then that the graph moved: whoever
+ * asks looks at once, at each such tick, and when the file itself lies elsewhere, and never by the clock.
  */
-import { coreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { nodeLink } from "@/lib/links/keeper-link";
@@ -21,12 +20,11 @@ export interface FollowEntry {
 
 const logEntry = logFailure("journey.followEntry");
 
-/** Answers what ends the waiting. */
-export function followEntry(of: FollowEntry): () => void {
+export function followEntry(of: FollowEntry): { look(): void; stop(): void } {
   const { drive } = of;
   let over = false;
   let looks = false;
-  /** The graph moved while it was looked into. */
+  /** It was told to look while it did. */
   let again = false;
   const look = async () => {
     again = looks;
@@ -40,26 +38,18 @@ export function followEntry(of: FollowEntry): () => void {
         const found = node === null ? "gone" : await of.onLink(nodeLink(drive.domain, node));
         if (over) return;
         if (node !== null && typeof found !== "string") {
-          stop();
+          over = true;
           of.onNode(found.hit, node);
-          return;
         }
-      } while (again);
+      } while (again && !over);
     } finally {
       looks = false;
     }
   };
-  const lookNow = () => void look().catch(logEntry);
-  const watch = coreClient().watch(
-    "graph.watch",
-    { target: { server: drive.server, domain: drive.domain } },
-    { onEvent: lookNow, onEnd: () => {} },
-  );
-  const stop = () => {
-    over = true;
-    watch.stop();
+  return {
+    look: () => void look().catch(logEntry),
+    stop() {
+      over = true;
+    },
   };
-  watch.started.catch(logEntry);
-  lookNow();
-  return stop;
 }

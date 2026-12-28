@@ -13,7 +13,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
 }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
-import { bareLeaf } from "@/lib/leaf-key";
+import { bareLeaf } from "@/lib/bare-leaf";
 import { openEntry } from "@/lib/open-entry";
 import {
   type LocatedRiverNode,

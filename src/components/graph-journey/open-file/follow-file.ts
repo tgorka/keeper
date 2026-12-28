@@ -5,14 +5,25 @@
  * `open-note.ts`, which may only make it here. It is loaded by the first that does.
  */
 import type { Dispatch, RefObject, SetStateAction } from "react";
+import { bareLeaf, isOpenNow, linkOf } from "@/lib/bare-leaf";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
-import { type BareFile, bareLeaf, isSameLeaf, type NamedFile } from "@/lib/leaf-key";
+import type { BareFile, NamedFile } from "@/lib/leaf-key";
 import type { LocatedRiverNode, RequestRiverNodeOptions } from "@/lib/places/requested-place";
-import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import type { Opened } from "../places/contract";
 import type { Walk } from "../places/use-walk";
+import { came, OPEN_FILE } from "../pressed";
 import type { SearchQuestion } from "../search-question";
+import type { JourneyNotesShell } from "../shell-port";
+import { noteEditorOf } from "./note-editor";
 import type { FileDoor, OpenLeaf } from "./use-open-file";
+
+/** `go` once the open file lets them go, and they are still to. */
+export type LeaveFor = (
+  asked: number,
+  may: () => boolean,
+  go: () => void,
+  stays: () => void,
+) => void;
 
 /** What the map lends it: what is so now, and its ways to go somewhere. */
 export interface FollowOnMap {
@@ -46,9 +57,11 @@ export interface FollowOnMap {
     link: string,
     onMissing: () => void,
     open: RequestRiverNodeOptions["open"],
+    leave: LeaveFor,
   ): Promise<LocatedRiverNode | null>;
-  /** `go` once the open file lets them go, and they are still to. */
-  leaveFor(asked: number, may: () => boolean, go: () => void, stays: () => void): void;
+  leaveFor: LeaveFor;
+  notes: JourneyNotesShell | undefined;
+  refuse(sentence: string | null): void;
 }
 
 export interface FileToFollow {
@@ -65,59 +78,99 @@ type Followed = Promise<LocatedRiverNode | null>;
 
 export async function followFile(on: FollowOnMap, asked: FileToFollow): Followed {
   const { file } = asked;
-  return typeof file === "function" ? followMade(on, file, asked) : follow(on, { ...asked, file });
+  return typeof file === "function"
+    ? followMade(on, file, asked)
+    : follow(on, { ...asked, file }, on.leaveFor);
 }
 
-/** Nobody who stays with the open file has one made. It is there still while the new one is made, and goes for it. */
-function followMade(
+/** Their yes to leaving `door`'s file, as it was then. */
+interface Yes {
+  readonly door: FileDoor;
+  readonly version: number;
+}
+
+const askToLeave = (door: FileDoor | null): Promise<Yes | null | false> =>
+  new Promise((done) => {
+    if (door === null) done(null);
+    else
+      door.ask(
+        () => done({ door, version: door.editVersion() }),
+        () => done(false),
+      );
+  });
+
+/** Another look at whether the pen is up. */
+const PEN_LOOK_MS = 100;
+
+/**
+ * The way out of the open file for whoever said yes before the new one was made. That holds for the very file, with
+ * nothing written in it since: else they are asked again. Nothing goes from under a pen. It is closed in the same
+ * breath as they go, so Back leads to it.
+ */
+const leaveBy = (on: FollowOnMap, yes: Yes | null): LeaveFor => {
+  const leave: LeaveFor = (asked, may, go, stays) => {
+    const door = on.now.current.door.current;
+    if (door?.penDown()) setTimeout(() => leave(asked, may, go, stays), PEN_LOOK_MS);
+    else if (door === null || door !== yes?.door || door.editVersion() !== yes.version)
+      on.leaveFor(asked, may, go, stays);
+    else if (asked === on.walk.ticket() && may()) door.closeApproved(go);
+    else stays();
+  };
+  return leave;
+};
+
+/**
+ * Nobody who stays with the open file has one made, and nobody who went elsewhere meanwhile. What shows it is loaded
+ * while they are asked, and before it is made: it is seen at once then, and goes with whoever closes it.
+ */
+async function followMade(
   on: FollowOnMap,
   make: () => Promise<NamedFile | null>,
   asked: FileToFollow,
 ): Followed {
-  const { walk } = on;
-  const { door } = on.now.current;
+  const { walk, now, notes, refuse } = on;
   const turn = walk.press();
-  return new Promise((done) => {
-    const goOn = async (close: FileDoor["closeApproved"]) => {
-      const made = await make();
-      if (made === null) return done(null);
-      const { file, folder, link } = made;
-      const itself = () => follow(on, { ...asked, file, folder });
-      const go = () => {
-        let missing = false;
-        const astray = () => {
-          missing = true;
-        };
-        const gone = () => (missing ? itself() : null);
-        done(link ? on.followNodeLink(link, astray, true).then((at) => at ?? gone()) : itself());
-      };
-      // The very one that is open already stays as it is.
-      if (isOpenNow(file)) go();
-      else close(go);
-    };
-    const stays = () => done(null);
-    if (door.current === null) void goOn((go) => go());
-    else
-      door.current.ask(() => {
-        const { current } = door;
-        if (turn !== walk.ticket() || current === null) stays();
-        else void goOn(current.closeApproved);
-      }, stays);
-  });
+  const isTheirs = () => turn === walk.ticket();
+  const parts = Promise.all([
+    came(OPEN_FILE, refuse),
+    notes === undefined || came(noteEditorOf(notes), refuse),
+  ]);
+  const yes = await askToLeave(now.current.door.current);
+  if (yes === false || !isTheirs()) return null;
+  if ((await parts).includes(false) || !isTheirs()) return null;
+  const made = await make();
+  if (made === null) return null;
+  const at = isTheirs() ? await show(on, made, asked, leaveBy(on, yes)) : null;
+  if (at === null) made.unseen?.();
+  return at;
+}
+
+async function show(
+  on: FollowOnMap,
+  { file, folder }: NamedFile,
+  asked: FileToFollow,
+  leave: LeaveFor,
+): Followed {
+  const itself = () => follow(on, { ...asked, file, folder }, leave);
+  const link = linkOf(file);
+  // The very one that is open already stays as it is, by whatever name it is.
+  if (link === null || isOpenNow(file)) return itself();
+  let missing = false;
+  const astray = () => {
+    missing = true;
+  };
+  const at = await on.followNodeLink(link, astray, true, leave);
+  return at ?? (missing ? itself() : null);
 }
 
 /** An answer is on its way, or words are written that are not asked yet. A query waits until it is run. */
 const willAnswer = ({ searching, unfolded, searchQuestion }: FollowOnMap["now"]["current"]) =>
   searching || unfolded || (searchQuestion.how !== "cypher" && searchQuestion.text !== "");
 
-const isOpenNow = (file: BareFile): boolean => {
-  const { openLeaf } = leafDraftsStore.getState();
-  return openLeaf !== null && isSameLeaf(openLeaf, bareLeaf(file));
-};
-
 async function follow(
   on: FollowOnMap,
   { file, folder, onMissing, open }: FileToFollow & { file: BareFile },
+  leave: LeaveFor,
 ): Followed {
   const { now, map, walk } = on;
   const drive = now.current.atlas?.drives.find(({ domain }) => domain === file.domain);
@@ -135,7 +188,7 @@ async function follow(
     const astray = () => {
       here = true;
     };
-    const there = await on.followNodeLink(folder, astray, may);
+    const there = await on.followNodeLink(folder, astray, may, leave);
     if (there === null && !here) return null;
     if (there !== null) bare.path = now.current.frame?.path ?? [];
   }
@@ -163,6 +216,6 @@ async function follow(
       done({ ...bare.place.drive, node: bare.place.id, title: bare.node.title });
     };
     if (isOpen) go();
-    else on.leaveFor(asked, may, go, () => done(null));
+    else leave(asked, may, go, () => done(null));
   });
 }

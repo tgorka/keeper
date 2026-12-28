@@ -230,6 +230,40 @@ describe("OpenFileWorkspace (story 1.5; C1-REQ-16, C1-REQ-17, CV/AD-3, CV/AD-5, 
     );
   });
 
+  it("keeps the conversation of a file without a node by its id, and goes on with it as the node comes", async () => {
+    const { transcriptCalls } = setupMockCompanion({});
+    const path = "keeper://d/alpha/path/wiki/Harbor%20plan.md";
+    const entry = "entry alpha e-1";
+    const file = (keptAs: string) => (
+      <OpenFileWorkspace label="Harbor plan" fileLink={path} openAs={entry} keptAs={keptAs}>
+        {() => <div>File body</div>}
+      </OpenFileWorkspace>
+    );
+    const view = render(file(entry));
+    fireEvent.click(await screen.findByRole("button", { name: /Draw the berth map again/ }));
+    await screen.findByText("Ready on Draw the berth map again.");
+    const kept = () => Object.values(localStorage).join();
+    // INV-1: no address of a person's file.
+    expect(kept()).toContain(entry);
+    expect(kept()).not.toMatch(/Harbor|wiki/);
+
+    view.rerender(file(FILE_LINK));
+    await waitFor(() => expect(kept()).toContain(FILE_LINK));
+    expect(kept()).not.toContain(entry);
+    // It is the same file: what stands beside it stays as it is.
+    expect(screen.getByText("Ready on Draw the berth map again.")).toBeInTheDocument();
+    expect(transcriptCalls).toEqual(["t-berths"]);
+    view.unmount();
+
+    // Opened by its node another time, it has its conversation.
+    render(
+      <OpenFileWorkspace label="Harbor plan" fileLink={FILE_LINK}>
+        {() => <div>File body</div>}
+      </OpenFileWorkspace>,
+    );
+    expect(await screen.findByText("Ready on Draw the berth map again.")).toBeInTheDocument();
+  });
+
   it("opens the local pinned conversation when the file has no previous conversation", async () => {
     setupMockCompanion({});
     const pinned: PinnedConversationVm = {

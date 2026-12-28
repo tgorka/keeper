@@ -107,6 +107,17 @@ export function writeFileConversation(fileLink: string, threadId: string): void 
   writeAll(all);
 }
 
+/** The file has another name since, as the node the map got for it: its conversation goes on under that one. */
+export function carryFileConversation(from: string, to: string): void {
+  const all = readAll();
+  const its = all[from];
+  if (its === undefined || from === to || to.trim() === "") return;
+  delete all[from];
+  const there = all[to];
+  if (there === undefined || there.atMs < its.atMs) all[to] = its;
+  writeAll(all);
+}
+
 export function clearFileConversation(fileLink: string): void {
   if (fileLink.trim() === "") return;
   const all = readAll();

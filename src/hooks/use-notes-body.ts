@@ -156,6 +156,16 @@ function release(
 }
 
 /**
+ * A new note that was made and that no editor came to have goes as one does whose editor was closed before
+ * anybody wrote in it: only a release removes it.
+ */
+export async function letNoteGo(vaultId: string, noteId: string): Promise<void> {
+  const subscriptionId = await notesOpen(vaultId, noteId, () => {});
+  const request = { text: null, baseRev: "", discard: mayDiscard(vaultId, noteId) };
+  release(vaultId, noteId, subscriptionId, request, null);
+}
+
+/**
  * Write one note's buffer now and adopt the acknowledgement. Resolves `true`
  * when the buffer is on disk — including when there was nothing to write, and
  * including when nobody has the note open at all — and `false` when the write

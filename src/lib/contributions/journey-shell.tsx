@@ -56,7 +56,7 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
-import { entryOfOpenNote } from "@/lib/open-note";
+import { entryOfOpenNote, onNoteFile } from "@/lib/open-note";
 import { openSetting } from "@/lib/open-setting";
 import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
@@ -83,7 +83,6 @@ provideDictationCapture(async (options) =>
   (await import("@/components/voice/dictation-capture")).startDictationCapture(options),
 );
 
-const NoteInFrame = lazy(() => import("./note-in-frame"));
 const MapCorner = lazy(() => import("./map-corner"));
 const OpenFileWorkspace = lazy(() => import("@/components/workspace/open-file-workspace"));
 
@@ -258,7 +257,11 @@ export const desktopJourneyShell: JourneyShell = {
   },
   keeperbook: riverParts,
   playsMedia: true,
-  notes: { Editor: NoteInFrame, entryOf: entryOfOpenNote },
+  notes: {
+    editor: async () => (await import("./note-in-frame")).default,
+    entryOf: entryOfOpenNote,
+    onFile: onNoteFile,
+  },
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),

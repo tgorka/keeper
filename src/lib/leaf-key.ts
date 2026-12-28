@@ -8,16 +8,15 @@
  * Whoever compares two open files does it here ({@link isSameLeaf}): one may be known by its entry, and the
  * other by the node that came for it since.
  */
-import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
-import { pathLink } from "@/lib/links/keeper-link";
+import type { DomainVm } from "@/lib/core/gen/operations";
 import type { NoteId } from "@/lib/notes/gone";
 import type { KeptOpenLeaf } from "@/lib/stores/leaf-drafts";
 
 export type LeafKey = `node ${string}` | `entry ${string}` | `note ${string}`;
 
-const noteKey = ({ vaultId, noteId }: NoteId): LeafKey => `note ${vaultId} ${noteId}`;
+export const noteKey = ({ vaultId, noteId }: NoteId): LeafKey => `note ${vaultId} ${noteId}`;
 export const entryKey = (domain: string, entryId: string): LeafKey => `entry ${domain} ${entryId}`;
-const nodeKey = (drive: DomainVm | undefined, id: string): LeafKey =>
+export const nodeKey = (drive: DomainVm | undefined, id: string): LeafKey =>
   `node ${drive?.server} ${drive?.domain} ${id}`;
 
 /** A file of a drive for which the map has no node, as whoever names it knows it. */
@@ -31,9 +30,13 @@ export interface BareEntry {
 /** A note of a vault, which its own editor opens whether or not a drive or the map knows its file. */
 export interface BareNote extends NoteId {
   title: string;
-  /** The drive its vault is a folder of, and its path there, as far as they are known. */
+  /** Its path in the vault. */
+  inVault?: string;
+  /** The drive its vault is a folder of, and its path, its entry and its node there, as far as they are known. */
   domain?: string;
   path?: string;
+  entryId?: string;
+  node?: string;
   /** What keeper has to tell the person who had it made. */
   notices?: readonly string[];
 }
@@ -42,32 +45,11 @@ export type BareFile = BareEntry | BareNote;
 
 /** Where a file is that was named: at its node, else itself, over the stone of its folder where that has a node. */
 export interface NamedFile {
-  /** The link of its node. */
-  link?: string;
   file: BareFile;
   /** The link of its folder; `""` where that has no node. */
   folder: string;
-}
-
-/** Of a note in a vault that is no folder of a drive here. */
-const NO_DRIVE: DomainVm = { server: "", domain: "" };
-
-/** A leaf for `file`. What stands where its node would is made of its name and its address in the drive. */
-export function bareLeaf(file: BareFile, drive: DomainVm = NO_DRIVE): KeptOpenLeaf {
-  const { domain, path } = file;
-  const isNote = "vaultId" in file;
-  const id = isNote ? noteKey(file) : entryKey(file.domain, file.entryId);
-  const node: GraphRiverNodeVm = {
-    id,
-    kind: "Resource",
-    link: domain === undefined || path === undefined ? "" : pathLink(domain, path),
-    priority: "normal",
-    title: isNote ? file.title : file.path.slice(file.path.lastIndexOf("/") + 1),
-  };
-  const its = isNote
-    ? { note: { vaultId: file.vaultId, noteId: file.noteId } }
-    : { entryId: file.entryId };
-  return { node, place: { drive, id }, path: [], bare: true, ...its };
+  /** Runs where it was made and nobody came to see it. */
+  unseen?(): void;
 }
 
 /** The leaf as the map knows it: `null` while it has no node for the file. */

@@ -567,6 +567,7 @@ export function ReadOnlyRootBrowser({
         domain: root.domain,
         node: entry.node?.id,
         entryId: entry.id,
+        path: entry.path,
       })
     ) {
       return;

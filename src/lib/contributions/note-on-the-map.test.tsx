@@ -13,6 +13,7 @@ const ipc = vi.hoisted(() => ({
   close: vi.fn(),
   save: vi.fn(),
   list: vi.fn(),
+  journal: vi.fn(),
 }));
 const tray = vi.hoisted(() => ({ tell: (_: unknown) => {} }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -33,7 +34,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   notesBufferReport: vi.fn(async () => {}),
   notesClose: ipc.close,
   notesCreate: ipc.create,
+  notesDeletePlan: vi.fn(async (_: string, id: string) => ({ path: PATHS[id] ?? `${id}.md` })),
   notesDiff: vi.fn(async () => null),
+  notesJournalToday: ipc.journal,
   notesOpen: ipc.open,
   notesSave: ipc.save,
   notesTagTree: vi.fn(async () => ({ nodes: [] })),
@@ -49,8 +52,15 @@ import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { tellNoteGone } from "@/lib/notes/gone";
-import { entryOfOpenNote, openNote } from "@/lib/open-note";
+import {
+  entryOfOpenNote,
+  leadToOpenNote,
+  onNoteFile,
+  openLinkedNote,
+  openNote,
+} from "@/lib/open-note";
 import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { riverGroundStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
@@ -59,21 +69,38 @@ import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/not
 import { activePanel, panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
+import { refuseInertFocus } from "@/test/inert-focus";
 import { withRangeRects } from "@/test/layout";
 import { settleNoteEditorBoot } from "@/test/note-editor-boot";
 import { back, crumbs, forward, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
+import { leafEntryId } from "../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
 import type { RiverTransport } from "../../../dev/river-transport";
 import NoteInFrame from "./note-in-frame";
 
+/** The day's journal, which is also the file `JOURNAL_NODE` of the drive. */
+const JOURNAL: NoteRefVm = {
+  vaultId: "v1",
+  id: "journal",
+  path: "journal/2026-12-28.md",
+  title: "2026-12-28",
+};
+const JOURNAL_NODE = "f-notes-0";
+const PATHS: Record<string, string> = { journal: JOURNAL.path };
 const VAULT = { id: "v1", profileId: "p1", name: "Garden", subfolder: "notes" };
 const NODE = "f-notes-0";
+const NOTES = {
+  editor: async () => NoteInFrame,
+  entryOf: entryOfOpenNote,
+  onFile: onNoteFile,
+};
 let transport: RiverTransport;
 let made = 0;
 /** The bodies on the disk, and what the drive and the map have of them. */
 let bodies: Map<string, string>;
 let hasNode = false;
 let restoreRects: (() => void) | null = null;
+let allowInertFocus: () => void;
 
 beforeAll(async () => {
   restoreRects = withRangeRects();
@@ -81,6 +108,7 @@ beforeAll(async () => {
 });
 afterAll(() => restoreRects?.());
 beforeEach(() => {
+  allowInertFocus = refuseInertFocus();
   made = 0;
   hasNode = false;
   bodies = new Map();
@@ -114,7 +142,8 @@ beforeEach(() => {
       async (_vault: string, id: string, tell: (batch: NoteBodyBatch) => void) => {
         const text = bodies.get(id);
         if (text === undefined) throw { code: "internal", message: `no such note: ${id}` };
-        const body = { kind: "reset", text, frontmatter: "", rev: "r1", path: `${id}.md` } as const;
+        const path = PATHS[id] ?? `${id}.md`;
+        const body = { kind: "reset", text, frontmatter: "", rev: "r1", path } as const;
         tell({ ...body, cursor: null } as NoteBodyBatch);
         return `sub-${id}`;
       },
@@ -136,23 +165,28 @@ beforeEach(() => {
       conflictCopy: null,
     };
   });
-  ipc.list.mockReset().mockImplementation(async () => ({
-    path: "notes",
+  const entry = (id: string, path: string, node: string) => ({
+    id,
+    path: `notes/${path}`,
+    kind: "file",
+    node: { id: node, lifecycle: "active" },
+  });
+  ipc.list.mockReset().mockImplementation(async (_domain, _drive, path: string) => ({
+    path,
     collection: null,
-    entries: hasNode
-      ? [
-          {
-            id: "e-1",
-            path: "notes/new-1.md",
-            kind: "file",
-            node: { id: NODE, lifecycle: "active" },
-          },
-        ]
-      : [],
+    entries: [
+      ...(path === "notes" && hasNode ? [entry("e-1", "new-1.md", NODE)] : []),
+      ...(path === "notes/journal"
+        ? [entry(leafEntryId(JOURNAL_NODE), JOURNAL.path, JOURNAL_NODE)]
+        : []),
+    ],
   }));
+  ipc.journal.mockReset().mockResolvedValue(JOURNAL);
 });
 afterEach(async () => {
+  allowInertFocus();
   await settleNoteEditorBoot();
+  riverGroundStore.getState().setMounted(false);
   resetRequestedPlaceForTest();
   resetLeafDraftsForTest();
   resetNotesEditorStoreForTest();
@@ -176,7 +210,7 @@ function Keeper() {
     ...shellWith(placesPort(placesFixture(0), docFixture(0))),
     LeafViewer,
     nodeOfEntry: async () => (hasNode ? NODE : null),
-    notes: { Editor: NoteInFrame, entryOf: entryOfOpenNote },
+    notes: NOTES,
   };
   return <RiverView shell={shell} />;
 }
@@ -461,4 +495,245 @@ describe("a note in the frame", () => {
     expect(ipc.create).toHaveBeenCalledOnce();
     expect(editor()).toBe(was);
   });
+});
+
+/** Opens a file of the drive by its node, as a link does. */
+async function openFile(id: string) {
+  act(() => {
+    landOnRiverNodeNow(nodeLink("tgdrive", id), { open: true });
+  });
+  await fileIsThere(id);
+}
+async function fileIsThere(id: string) {
+  await waitFor(() =>
+    expect(box()?.querySelector(".cm-content")).toHaveTextContent(`Text of ${leafEntryId(id)}.`),
+  );
+  await settle();
+}
+const journal = () => act(async () => dispatchPaletteAction("notes-journal-today", null));
+
+describe("today's journal on the real map", () => {
+  it.each<[string, () => Promise<unknown>]>([
+    ["its node", () => openFile(JOURNAL_NODE)],
+    [
+      "its entry",
+      async () => {
+        const entryId = leafEntryId(JOURNAL_NODE);
+        const bare = { domain: "tgdrive", entryId, path: `notes/${JOURNAL.path}` };
+        act(() => {
+          landOnRiverNodeNow("", { open: true, bare });
+        });
+        await fileIsThere(JOURNAL_NODE);
+      },
+    ],
+  ])("stays as it is where it is open by %s: its words, its cursor and its room", async (_, open) => {
+    await onTheMap();
+    await open();
+    write("Mine.");
+    act(() => editor().dispatch({ selection: { anchor: 3 } }));
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(box()?.dataset.room).toBe("full"));
+    const was = editor();
+    await journal();
+    await waitFor(() => expect(ipc.journal).toHaveBeenCalledOnce());
+    await settle(200);
+    expect(question()).toBeNull();
+    expect(editor()).toBe(was);
+    expect(holds()).toContain("Mine.");
+    expect(editor().state.selection.main.anchor).toBe(3);
+    expect(box()?.dataset.room).toBe("full");
+    // Nor has the note editor opened it a second time.
+    expect(ipc.open).not.toHaveBeenCalled();
+  });
+
+  it("opens as the file it is, and Back leads to the one that was open", async () => {
+    await onTheMap();
+    await openFile("f-notes-1");
+    await journal();
+    await fileIsThere(JOURNAL_NODE);
+    expect(ipc.open).not.toHaveBeenCalled();
+    // Off the file, and then to the one before it.
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull());
+    await settle();
+    fireEvent.click(back());
+    await fileIsThere("f-notes-1");
+  });
+
+  it("opens as the note it is where its drive has not got it, and Back leads to the open file", async () => {
+    ipc.list.mockResolvedValue({ path: "notes/journal", collection: null, entries: [] });
+    bodies.set("journal", "# 2026-12-28\n");
+    await onTheMap();
+    await openFile("f-notes-1");
+    await journal();
+    await noteIsThere("# 2026-12-28\n");
+    fireEvent.click(back());
+    await fileIsThere("f-notes-1");
+  });
+});
+
+describe("a yes that is old by the time the note is made", () => {
+  /** The note is being made: `finish` makes it. */
+  async function madeSlowly() {
+    let finish = () => {};
+    const make = ipc.create.getMockImplementation() as (vault: string) => Promise<unknown>;
+    ipc.create.mockImplementation(async (vault: string) => {
+      await new Promise<void>((done) => {
+        finish = done;
+      });
+      return make(vault);
+    });
+    await onTheMap();
+    await openFile("f-notes-1");
+    write("Mine.");
+    await newNote();
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(ipc.create).toHaveBeenCalledOnce());
+    expect(box()?.querySelector(".cm-content")).toHaveTextContent("Mine.");
+    return () => act(async () => finish());
+  }
+
+  it("does not hold for what is written since: they are asked again, and whoever stays has no note", async () => {
+    const finish = await madeSlowly();
+    write(" More.");
+    fireEvent.input(editor().contentDOM);
+    await finish();
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    await settle(100);
+    expect(holds()).toContain("Mine. More.");
+    // Nobody came to see it, and nothing is left of it.
+    await waitFor(() => expect(bodies.size).toBe(0));
+  });
+
+  it("does not hold for another file, which stays where it is", async () => {
+    const finish = await madeSlowly();
+    act(() => {
+      landOnRiverNodeNow(nodeLink("tgdrive", "f-readme"), { open: true });
+    });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await fileIsThere("f-readme");
+    const was = editor();
+    await finish();
+    await settle(200);
+    expect(editor()).toBe(was);
+    await waitFor(() => expect(bodies.size).toBe(0));
+  });
+
+  it("waits for a pen that has come down since, and takes nothing from under it", async () => {
+    const finish = await madeSlowly();
+    const was = editor();
+    fireEvent.pointerDown(was.contentDOM);
+    await finish();
+    await settle(300);
+    expect(editor()).toBe(was);
+    fireEvent.pointerUp(was.contentDOM);
+    await waitFor(() => expect(holds()).toBe(""));
+    expect(bodies.size).toBe(1);
+  });
+
+  it("goes for both files at once: Back leads to the one that was left", async () => {
+    const finish = await madeSlowly();
+    await finish();
+    await waitFor(() => expect(holds()).toBe(""));
+    await settle();
+    fireEvent.click(back());
+    await fileIsThere("f-notes-1");
+  });
+});
+
+describe("a note's place in its drive", () => {
+  const open = () => leafDraftsStore.getState().openLeaf;
+
+  it("is known from the start where its drive has it", async () => {
+    // The node is not on the map yet, and only the listing knows of the entry.
+    ipc.list.mockResolvedValue({
+      path: "notes",
+      collection: null,
+      entries: [{ id: "e-old", path: "notes/old-1.md", kind: "file", node: null }],
+    });
+    bodies.set("old-1", "Old words.");
+    await onTheMap();
+    await act(async () => tray.tell(recent));
+    await waitFor(() => expect(open()?.note?.noteId).toBe("old-1"));
+    expect(open()?.entryId).toBe("e-old");
+  });
+
+  it("is looked for once its body says where it lies, with no word of the graph", async () => {
+    // One that another note links to: nobody knows its path before it is open.
+    bodies.set("new-1", "Linked.");
+    hasNode = true;
+    await onTheMap();
+    await act(() => openLinkedNote({ vaultId: "v1", noteId: "new-1" }));
+    await noteIsThere("Linked.");
+    const was = editor();
+    await waitFor(() => expect(open()?.found?.place.id).toBe(NODE));
+    expect(open()).toMatchObject({
+      entryId: "e-1",
+      node: { link: "keeper://d/tgdrive/path/notes/new-1.md" },
+    });
+    expect(editor()).toBe(was);
+  });
+
+  it("is kept by Back and Forward as it was learnt", async () => {
+    await onTheMap();
+    await newNote();
+    await noteIsThere();
+    write("Mine.");
+    hasNode = true;
+    act(() => transport.emit());
+    await waitFor(() => expect(open()?.found).toBeDefined());
+    await settle();
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull());
+    await settle();
+    fireEvent.click(forward());
+    await waitFor(() =>
+      expect(open()).toMatchObject({ entryId: "e-1", note: { noteId: "new-1" } }),
+    );
+    await noteIsThere("Mine.");
+  });
+});
+
+it("two quick presses make one note, and it is there", async () => {
+  await onTheMap();
+  await act(async () => {
+    dispatchPaletteAction("notes-new", null);
+    dispatchPaletteAction("notes-new", null);
+  });
+  await noteIsThere();
+  await settle(200);
+  expect(bodies.size).toBe(1);
+  // Pressed again with it open: the empty one goes for the new one.
+  await newNote();
+  await waitFor(() => expect(ipc.create).toHaveBeenCalledTimes(2));
+  await noteIsThere();
+  await waitFor(() => expect(bodies.size).toBe(1));
+});
+
+it("is led to from under an answer, with the cursor in it", async () => {
+  await onTheMap();
+  riverGroundStore.getState().setMounted(true);
+  await newNote();
+  await noteIsThere();
+  write("Mine.");
+  const was = editor();
+  const search = screen.getByRole("searchbox");
+  fireEvent.focus(search);
+  act(() => search.focus());
+  fireEvent.change(search, { target: { value: "Harbor" } });
+  await waitFor(() => expect(document.querySelector("[data-search-answer]")).not.toBeNull());
+  fireEvent.blur(search);
+  await waitFor(() => expect(box()).toHaveAttribute("inert"));
+  await settle();
+  let led = false;
+  await act(async () => {
+    led = await leadToOpenNote({ vaultId: "v1", noteId: "new-1" });
+  });
+  expect(led).toBe(true);
+  await waitFor(() => expect(box()).not.toHaveAttribute("inert"));
+  expect(editor()).toBe(was);
+  expect(holds()).toBe("Mine.");
 });

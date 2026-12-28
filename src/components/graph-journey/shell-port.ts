@@ -100,9 +100,11 @@ export interface NoteInFrameProps extends NoteId {
 
 /** Bridge to keeper's notes (all-in-river E03-REQ-08): only the app window has them. */
 export interface JourneyNotesShell {
-  Editor: ComponentType<NoteInFrameProps>;
-  /** The id of a note's entry in its drive, once that has it. */
-  entryOf(note: NoteId): Promise<string | null>;
+  editor(): Promise<ComponentType<NoteInFrameProps>>;
+  /** The id of a note's entry in its drive, once that has it. `path` is where it lay when it was opened. */
+  entryOf(note: NoteId & { path?: string }): Promise<string | null>;
+  /** Tells the link of the open note's file each time it lies elsewhere. Answers what ends it. */
+  onFile(note: NoteId, heard: (link: string) => void): () => void;
 }
 
 /** What draws a thing its module opens (`node/open/v1`, D-77), over the map. */
