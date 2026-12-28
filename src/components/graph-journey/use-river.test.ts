@@ -8,6 +8,7 @@ import type {
   GraphWatchOutput,
   ViewNode,
 } from "@/lib/core/gen/operations";
+import { domainsMoved } from "@/lib/domains-moved";
 import {
   findNodes,
   RIVER_DOMAIN,
@@ -16,7 +17,7 @@ import {
   riverViewNode,
 } from "../../../dev/river-fixture";
 import { driveKey } from "./atlas";
-import { useRiver } from "./use-river";
+import { FIRST_WAIT_MS, useRiver } from "./use-river";
 
 afterEach(() => resetCoreClientForTest());
 
@@ -26,6 +27,9 @@ function river() {
   let hear = (_: GraphWatchOutput) => {};
   const state = {
     asked,
+    /** What this device lists, and whether the drive's graph is on it. */
+    domains: () => Promise.resolve([RIVER_DOMAIN]),
+    here: true,
     held: Promise.resolve(),
     lookup: Promise.resolve(),
     /** Something of the drive changed. */
@@ -39,7 +43,7 @@ function river() {
   };
   resetCoreClientForTest({
     async call(operation: string, input: unknown) {
-      if (operation === "app.domains") return { domains: [RIVER_DOMAIN] };
+      if (operation === "app.domains") return { domains: await state.domains() };
       if (operation === "graph.find" || operation === "graph.view_node") {
         await state.lookup;
         return operation === "graph.find"
@@ -51,6 +55,14 @@ function river() {
       }
       asked.push(input as GraphRiverInput);
       await state.held;
+      if (!state.here) {
+        throw {
+          code: "UNAVAILABLE",
+          reason: "graph_unavailable",
+          message: "This domain's graph is not on this device yet.",
+          retryable: true,
+        };
+      }
       return riverFrame(input as GraphRiverInput);
     },
     watch: (_: string, __: unknown, { onEvent }: { onEvent(event: GraphWatchOutput): void }) => {
@@ -181,4 +193,61 @@ it("says of a frame whether a step brought it", async () => {
   act(() => state.change());
   await waitFor(() => expect(result.current.frame).not.toBe(frame));
   expect(result.current.stepped).toBe(false);
+});
+
+it("has its drive once the device is paired, with no new start", async () => {
+  const state = river();
+  state.domains = async () => [];
+  const { result } = renderHook(() => useRiver());
+  await waitFor(() => expect(result.current.status).toBe("no-domain"));
+
+  state.domains = async () => [RIVER_DOMAIN];
+  act(() => domainsMoved());
+  await waitFor(() => expect(result.current).toMatchObject({ status: "ready", error: null }));
+
+  // Another change of the domains leaves the map on screen alone.
+  const { frame } = result.current;
+  const before = state.asked.length;
+  await act(async () => domainsMoved());
+  expect(result.current.frame).toBe(frame);
+  expect(state.asked).toHaveLength(before);
+});
+
+it("asks again when the device was paired while its drives were being read", async () => {
+  const state = river();
+  let answer = () => {};
+  state.domains = () =>
+    new Promise((resolve) => {
+      answer = () => resolve([]);
+    });
+  const { result } = renderHook(() => useRiver());
+  await waitFor(() => expect(result.current.status).toBe("loading"));
+  state.domains = async () => [RIVER_DOMAIN];
+  act(() => domainsMoved());
+  await act(async () => answer());
+  await waitFor(() => expect(result.current.status).toBe("ready"));
+});
+
+it("draws a drive whose graph comes after it, unasked", async () => {
+  const state = river();
+  state.here = false;
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const { result, unmount } = renderHook(() => useRiver());
+    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    const before = state.asked.length;
+    await act(() => vi.advanceTimersByTimeAsync(FIRST_WAIT_MS));
+    expect(result.current.status).toBe("unavailable");
+    expect(state.asked.length).toBeGreaterThan(before);
+
+    state.here = true;
+    await act(() => vi.advanceTimersByTimeAsync(FIRST_WAIT_MS * 2));
+    await waitFor(() => expect(result.current).toMatchObject({ status: "ready", error: null }));
+    const drawn = state.asked.length;
+    await act(() => vi.advanceTimersByTimeAsync(FIRST_WAIT_MS * 20));
+    expect(state.asked).toHaveLength(drawn);
+    unmount();
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -16,6 +16,7 @@ import type {
   GraphRiverStoneVm,
   GraphWatchOutput,
 } from "@/lib/core/gen/operations";
+import { onDomainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
 import { isQuiet, onQuiet } from "@/lib/quiet";
 import { Atlas, type AtlasFrame, driveKey, isGone, notHere } from "./atlas";
@@ -469,6 +470,22 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     };
   }, [loadDomains]);
 
+  // A device that is paired while the map says "No drive" has one then, and is asked again: also where that
+  // was told while the drives were being read, and their answer is from before.
+  const moved = useRef(false);
+  const none = state.status === "no-domain";
+  useEffect(() => {
+    const again = () => {
+      moved.current = false;
+      loadDomains();
+    };
+    if (none && moved.current) again();
+    return onDomainsMoved(() => {
+      if (none) again();
+      else moved.current = true;
+    });
+  }, [none, loadDomains]);
+
   // One watch per drive (and per Retry, which reopens it: a watch refused while the graph was not
   // here stays closed otherwise): an event re-reads the current frame in place; an end reopens it
   // once.
@@ -609,6 +626,29 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     }, wait);
     return () => clearTimeout(timer);
   }, [missing, atlas, load, invalidateDrive, state.frame]);
+
+  // The same where no drive's graph is here yet: its rows come a while after the device was paired.
+  const bare = atlas !== null && state.frame === null && state.status === "unavailable";
+  useEffect(() => {
+    if (!bare || atlas === null) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const askIn = (wait: number) => {
+      timer = setTimeout(() => {
+        atlas.forget();
+        for (const drive of atlas.drives) invalidateDrive(drive);
+        setWatchEpoch((n) => n + 1);
+        void load(atlas, latest.current.asked, false).then(() => {
+          if (!stopped) askIn(Math.min(wait * 2, LONGEST_WAIT_MS));
+        });
+      }, wait);
+    };
+    askIn(FIRST_WAIT_MS);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [bare, atlas, load, invalidateDrive]);
 
   // The paint mark of each settled step, once its frame is in the DOM and the browser has had a
   // frame to draw it. A later step never cancels an earlier one's pending mark; unmount does.
