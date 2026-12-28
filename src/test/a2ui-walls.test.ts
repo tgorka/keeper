@@ -52,21 +52,25 @@ const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "account_preview_set",
 ]);
 
+/** What `stores/account` opens: the sheet that asks before a setup link is taken, and the one that asks for such a link. */
+const OPENS = ["openSetup", "openEntry"];
 /**
  * The person's accounts (all-in-river E04-REQ-03): the questions before one is signed out, forgotten or loses its archive, the acts that
- * open them, the stores that open a verification or a setup, and by their names in `client.ts` the commands that carry them out, for all
+ * open them, the store that opens a verification, what opens a setup, and by their names in `client.ts` the commands that carry them out, for all
  * accounts and for one.
  */
 const ACCOUNT = new RegExp(
   [
     "account-(acts|dialogs|footer|section|setup-sheet|share-sheet)|accounts-in-options|keeper-account-dialog|use-sign-out",
     "command-palette/actions|settings/settings-dialog",
-    // By the whole name: `stores/accounts` and `stores/account-status` only say who is signed in.
-    "stores/(account|verification)(\\.ts)?$",
+    // `stores/accounts`, `stores/account-status` and `stores/account` say who is signed in, and a surface may know that. What the last
+    // of them opens is named below.
+    "stores/verification(\\.ts)?$",
     `^(${[
       "signOut",
       "deleteAccountArchive",
       "account(SignIn|SignOut|Forget|Share|SetupConfirm)",
+      ...OPENS,
       "login(Password|Oidc|Beeper)",
       "backup(Restore|SavedRecoveryKey)",
       "hq(DeviceRevoke|PairRedeem)",
@@ -82,6 +86,7 @@ const WHOLE = "*";
 const ACCOUNT_COMMANDS: ReadonlySet<string> = new Set([
   "sign_out",
   "delete_account_archive",
+  ...OPENS,
   "account_sign_in",
   "account_sign_out",
   "account_forget",
@@ -209,6 +214,9 @@ function parse(file: string, text: string): Found[] {
       ts.isStringLiteral(node.argument.literal)
     ) {
       found.push({ line: lineOf(node), specifier: node.argument.literal.text, names: [] });
+    } else if (ts.isIdentifier(node) && OPENS.includes(node.text)) {
+      // They are no import: the store that has them is read for who is signed in.
+      found.push({ line: lineOf(node), names: [node.text] });
     } else if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
       found.push({ line: lineOf(node), names: [], literal: node.text });
     }
@@ -468,10 +476,11 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     ],
     [
       MIRROR,
-      'import { accountStore } from "@/lib/stores/account";',
-      "imports @/lib/stores/account",
+      "const ask = (link: string) => accountStore.getState().openSetup(link);",
+      "imports openSetup",
     ],
-    [MIRROR, 'import { accountStore } from "./account";', "imports ./account"],
+    [CATALOG, "const { openEntry } = accountStore.getState();", "imports openEntry"],
+    [MIRROR, 'const ask = accountStore.getState()["openSetup"];', "names openSetup"],
     [MIRROR, 'import { loginPassword } from "@/lib/ipc/client";', "imports loginPassword"],
     [MIRROR, 'import { loginOidc } from "@/lib/ipc/client";', "imports loginOidc"],
     [MIRROR, 'import { loginBeeper } from "@/lib/ipc/client";', "imports loginBeeper"],
@@ -507,6 +516,7 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     for (const line of [
       'import { useAccountsStore } from "@/lib/stores/accounts";',
       'import { useAccountStatus } from "@/lib/stores/account-status";',
+      'import { accountStore } from "@/lib/stores/account";',
       'import { a2uiActionEmit } from "@/lib/ipc/client";',
     ])
       expect(approvalViolations(mutated(MIRROR, line)), line).toEqual([]);
