@@ -44,6 +44,14 @@ way off it, a stone, a flag, the path, a link, Back, or another file: save it, l
 who wrote nothing, not even when others wrote in the file meanwhile. An answer in the search only covers the file, which
 stands there again when the answer goes. While the focus or the pointer is in the file, the map's keys mean nothing.
 
+**The River has the whole window.** The side menu is hidden, and what it held is in `Places`, `Options`, the line at the right of the bar and
+the search. The first time keeper says so once, with `Show it`. **Alt Shift B** (**⌘⇧B** on a Mac) shows the menu and hides it again, in a
+text field too; so do `Side menu` in `Options` and `Show side menu` in Settings › Notifications & dock › Background & dock. It is this
+device's choice and stays; how you folded the menu and its groups stays apart from it. **Where nothing else leads out the menu stands by
+itself**, whatever you chose: where there is no River (it failed, or this device's home hides it), beside Keeperbook's own view, beside a
+view whose room could not be drawn, and when the River has not come for two seconds. Hiding it stops nothing: a recording, a sync and incognito go
+on, and the line says them.
+
 **Chats, Archive, Agents, Files, Notes, Graph, Sync, Home, Approvals, Bridges, Recording, Recordings and Settings open on the stone too**
 (every desktop view besides Keeperbook and Companion), which grows for them, whether you came by the menu, a flag, a stone, a
 shortcut or a link. Graph is offered only where its commands are linked (macOS); elsewhere it is absent from the menu, Places and palette
@@ -61,8 +69,8 @@ what you wrote in it. keeper remembers for each view which you chose, on this de
 panel or composer step inside the view, then full screen, then the view; `Back to river` closes it at once, and the map is as you left it,
 with an open file on its stone. **Alt 1** to **Alt 5** are the flags everywhere while the River stands — on the map, inside rooms, on
 surrounding shell chrome such as the sidebar and banners, and on non-editing open files in stone or full screen (routing through the
-file's save guard). On Linux they belong to the flags whenever the River ground is mounted (non-room views such as
-Keeperbook and Companion keep view chords, and macOS keeps **⌘1** to **⌘5** for views and **Alt 1** to **Alt 5** for flags). Every
+file's save guard). On Linux they belong to the flags whenever the River ground is mounted, under the conversation in the whole window too
+(Keeperbook keeps view chords, and macOS keeps **⌘1** to **⌘5** for views and **Alt 1** to **Alt 5** for flags). Every
 room, the River itself, and Settings can be opened by name from the search, from the command palette (`Commands` in `Options`; Notes keeps
 **⌘6** / **Alt+6**) and the macOS menu bar, gated by this device's capabilities and home. Raising keeper with its global summon
 hotkey leaves the window on the River or whichever room you were in; links (`keeper://`), notifications, tray note actions, start
@@ -81,14 +89,19 @@ goes away, the one that takes its place has the focus. While it stands nothing u
 flags and their chords lead on, as every place in sight does. From a view it stands over that view, which makes way and
 comes back with its cursor; a row leads to another view in its place, after the same question about unsaved work as ever. The list is
 no step of Back. If it could not be loaded, keeper says so where you are, and the view is back. If the map cannot be opened, `Places` is in what stands instead of it, and `Close` closes the list there. In a node's own window, on a phone and on a
-tablet `Options` lists the places of the map.
+tablet `Options` lists the places of the map. A drive that is not on this device yet keeps nobody from it: `Places` opens on a map without a stone as well.
+
+**The conversation with an agent in the whole window** has no menu beside it either: `Places` and the line stand in its own bar, before
+`Shrink to map`, which keeps its corner. The list opens over the river, T3 Code's page gives way to it and is as it was when it closes; nothing is
+loaded again ([companion.md](companion.md)).
 
 **One key is keeper's search**, `Alt K`, on a Mac `⌘K`: on the map, in an open file, in a view on the stone or in full screen, in a text
 field, beside the map. The bar has the cursor and what stands there makes way; `Escape` leads back, with the cursor where it was. It finds
 what is in your drives and, under `Places`, keeper's own places by name: `↓` leads to them, `←` and `→` move among them, and `↓` again leads to the results. `>` and a word finds the
 commands of the palette, and `Enter` runs the marked one; on a phone and a tablet, which have none, `>` is searched for like any text. What you write over a view asks that view nothing: only `Enter`, `↓` to
-the results or a press on one leads off it, after its question if it has one, and Back leads to it again. Under a dialog, in Keeperbook and
-the companion's own view, and without a River, the key opens the palette; T3 Code's own client keeps the keys it takes.
+the results or a press on one leads off it, after its question if it has one, and Back leads to it again. Under a dialog, in Keeperbook
+and without a River, the key opens the palette; over the conversation in the whole window it is the River's search too, and T3 Code's own
+client keeps the keys it takes.
 
 **What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
 recording that runs, with its time and `Stop` (which hears no press in the half second after it appears: that one was meant for what stood
@@ -106,7 +119,7 @@ its own bar, beside `Places`. That button says to who hears the screen how many 
 device, what keeper can sync of a Beeper account, incognito for it alone, and last `Sign out…`. Under the accounts stand `Add account`,
 `Share this setup` where you are signed in to a keeper account, `Incognito for everyone`, `Do not disturb`, and `Exit full screen` while
 the window is in it. Signing out asks as it does from the menu, about the account you pressed, and deleting an archive goes on asking for the
-account's name to be typed. `Options` signs nobody out by itself. The menu has all of it too. A node's own window, a phone and a tablet have no such group.
+account's name to be typed. `Options` signs nobody out by itself. The menu has all of it too, where it is shown. A node's own window, a phone and a tablet have no such group.
 
 **Chats are filtered at the head of their own list.** `Filter` offers your accounts, Spaces and Networks, one of each at a time, and it
 is the same filter as the menu's: what you choose in one is chosen in the other. What is on stands under it as a chip, whose cross takes that one
@@ -634,10 +647,20 @@ ask `file.owns(event)`, and nothing is done to a stone while `room` is not `null
 
 **Without the map** (`src/lib/room/river-state.ts`), the shell tracks three states — `"there"`, `"not-yet"` (before the shell registry
 answers) and `"not-here"` (absent, hidden by this device's home, or failed). In `"not-yet"` and `"not-here"`, views open directly without
-`<Ground>` and the side menu stays visible. If the map chunk fails to load or throws in the main window, `JourneyErrorBoundary` offers
+`<Ground>`. If the map chunk fails to load or throws in the main window, `JourneyErrorBoundary` offers
 **Settings**, **Logs** (Debug mode under Updates & about), **Update** and — on desktop — **Quit** beside **Retry**, while `FeedsBoundary`
 isolates failing feature feeds so the map and any standing room stay alive. A scanned pairing QR (`keeper://agents/pair`) opens as a
 standalone confirmation dialog over whatever screen is up without navigating to Settings.
+
+**Whether the side menu stands** is one pure function, `sideMenuShows` (`src/lib/stores/side-menu.ts`), with every case in its test: the
+choice, the map, whether what the person is in stands over it, and how long they wait. The map counts as there once its bar does
+(`riverGroundStore.search`), for only that leads anywhere. A view that takes the window without `<Ground>` has the menu beside it by itself: to
+let that go, give it `Places` first.
+
+**The conversation in the whole window** (`Whole` in `ground.tsx`) stands over the map as a room in full screen does, under its own bar, which
+takes the line and `Places` from `BarEnd`. It is one element whatever becomes of the map, for the native view lies on a part of it. To the map
+it is a room that is `apart`: no step of Back. What stood open on the map stays there, covered and with its boxes, so whatever asks the page
+what floats over a view leaves out `[data-covered]` (`agents-inside/covers.ts`), and of the two slots only the one in sight speaks to the shell.
 
 ### An open file
 

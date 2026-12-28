@@ -20,7 +20,7 @@ import { AppToaster } from "@/components/layout/app-toaster";
 import { publishedStore } from "@/lib/places/published";
 import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
-import { resetCompanionForTest } from "@/lib/stores/companion";
+import { companionStore, resetCompanionForTest } from "@/lib/stores/companion";
 import {
   COMPANION_VIEW,
   companionInsideStore,
@@ -278,6 +278,33 @@ describe("the conversation on its stone and in the whole window", () => {
     await settle();
     const back = document.querySelector<HTMLElement>(".journey-visits .journey-visit");
     expect(back?.getAttribute("aria-label") ?? "").not.toContain("Companion");
+  });
+});
+
+describe("without the menu's entry", () => {
+  it("the companion is followed all the same, and stands in Places", async () => {
+    // Nobody has asked yet whether it is switched on: the menu's entry did.
+    resetCompanionForTest();
+    const companion = companionFake("on", Date.now(), manyThreads(Date.now()));
+    const asked: string[] = [];
+    drawShell({
+      can: { companionInside: true },
+      drives: {
+        answer: (operation, input) => {
+          if (!operation.startsWith("companion.")) return undefined;
+          asked.push(operation);
+          return companion.call(operation, input);
+        },
+      },
+    });
+    await mapStands();
+    expect(sideMenu()).toBeNull();
+    await waitFor(() => expect(companionStore.getState().active).not.toBeNull());
+    // Not read once only: it waits for what changes.
+    await waitFor(() => expect(asked).toContain("companion.next"));
+    fireEvent.click(document.getElementById("journey-places") as HTMLElement);
+    const all = within(await screen.findByRole("list", { name: "Places" }));
+    expect(all.getByRole("button", { name: /^Companion/ })).toBeInTheDocument();
   });
 });
 
