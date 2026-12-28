@@ -341,7 +341,9 @@ fn two_saves_arrive_as_one_in_every_order_and_stay_the_persons_own() {
 }
 
 /// A note made where nobody is reached, and saved once more: it arrives whole, as one file, and in the
-/// first round after the connection is back where the last save had settled before.
+/// first round after the connection is back where the last save had settled before. Not so on a phone
+/// that was started without one: there the first save stands in the queue until that round, and the
+/// file goes with the next.
 #[test]
 fn a_new_note_saved_twice_arrives_whole_in_every_order() {
     every_order(&["+"], |who, (after_a, after_b, back)| {
@@ -361,12 +363,13 @@ fn a_new_note_saved_twice_arrives_whole_in_every_order() {
         whole.sort();
         dev.go("p");
         let is_first = world.live() == whole;
+        let is_late = who != Who::Computer && format!("{after_a}{after_b}").contains('r');
         dev.go("PP");
         if world.live() != whole {
             Some("the drive has not the one new file")
         } else if !dev.files.pending().expect("queue").is_empty() {
             Some("something still waits")
-        } else if !is_first && after_b.contains('P') {
+        } else if !is_first && after_b.contains('P') && !is_late {
             Some("only in a later round")
         } else {
             None
