@@ -130,7 +130,9 @@ export const useBehindRoom = (
 /**
  * What of the map takes the stone from the room: the search while it unfolds over the stones, and for good the answer that somebody
  * asks for meanwhile: another question, or the same one once more (`presses`). What was asked before the room opened, and is only read
- * again, leads nobody out of it.
+ * again, leads nobody out of it. Nor does a pause in what they write in the unfolded bar: the view may have a question of its own before it
+ * goes, and that is for whoever pressed Enter or went to the answer, not for the middle of a word. When the view stays, `stays` is told.
+ * What it says is whether there is such an answer.
  */
 export function useRoomGivesWay(
   room: RoomOnRiver | null,
@@ -138,7 +140,8 @@ export function useRoomGivesWay(
   question: SearchQuestion | null,
   presses: number,
   onLeftForSearch?: () => void,
-): void {
+  stays?: () => void,
+): boolean {
   const door = room?.door;
   const asked = question && asks(question);
   useLayoutEffect(() => {
@@ -149,12 +152,16 @@ export function useRoomGivesWay(
   const stood = useRef({ asked, presses });
   const leftRef = useRef(onLeftForSearch);
   leftRef.current = onLeftForSearch;
+  const staysRef = useRef(stays);
+  staysRef.current = stays;
   if (door === undefined) stood.current = { asked, presses };
+  const pressed = presses !== stood.current.presses;
+  const anew = asked !== null && (pressed || asked !== stood.current.asked);
   useEffect(() => {
-    if (door === undefined || asked === null) return;
-    if (asked === stood.current.asked && presses === stood.current.presses) return;
+    if (door === undefined || !anew || (unfolded && !pressed)) return;
     stood.current = { asked, presses };
     // Not while React runs its effects: the view is unmounted at once, and what is typed in it kept.
-    queueMicrotask(() => door.leave(() => leftRef.current?.()));
-  }, [door, asked, presses]);
+    queueMicrotask(() => door.leave(() => leftRef.current?.(), staysRef.current));
+  }, [door, anew, asked, presses, pressed, unfolded]);
+  return anew;
 }

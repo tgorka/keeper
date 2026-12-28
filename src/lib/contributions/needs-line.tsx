@@ -2,11 +2,11 @@
  * The line at the right of a bar: the one thing that needs the person, while it does (all-in-river E04-REQ-02).
  * The shell gives it to the map's bar and to that of a room in full screen, once the map has drawn.
  *
- * {@link NeedsLine} is the map's: it reads, and says to `lineStore` what there is. {@link RoomLine} shows the
+ * {@link NeedsLine} is the map's: it reads, and says to `lineStore` what there is. {@link RoomEnd} shows the
  * same. What is chosen, and in which words, is `needs-the-person.ts`.
  */
 import "./needs-line.css";
-import { Mic, Pause, TriangleAlert, VenetianMask } from "lucide-react";
+import { ChevronDown, Mic, Pause, TriangleAlert, VenetianMask } from "lucide-react";
 import { type FocusEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
@@ -111,7 +111,7 @@ export default function NeedsLine() {
       />
       {/* What the button Places and Options are called with, by these ids (`river-view.tsx`). */}
       <span id="journey-places-need" hidden>
-        {waiting === 0 ? "" : `${waiting} ${waiting === 1 ? "needs" : "need"} you`}
+        {waitingWords(waiting)}
       </span>
       <span id="journey-options-need" hidden>
         {narrow ? need?.text : ""}
@@ -120,15 +120,32 @@ export default function NeedsLine() {
   );
 }
 
-/** The same line at the right of a room's bar in full screen. */
-export function RoomLine() {
+/** The same line at the right of a room's bar in full screen, and the way to the list of all places. */
+export function RoomEnd({ onPlaces }: { onPlaces(): void }) {
   const now = useStore(lineStore);
+  const waiting = needing(useAllPlaces(useStore(publishedStore, (s) => s.places)));
   return (
-    <div className="needs-line" data-what={now.need?.what}>
-      <Said {...now} />
-    </div>
+    <>
+      <div className="needs-line" data-what={now.need?.what}>
+        <Said {...now} />
+      </div>
+      <button
+        type="button"
+        className="room-button"
+        aria-label={waiting === 0 ? "Places" : `Places, ${waitingWords(waiting)}`}
+        // As the map's: a press leaves the cursor in the view, for the way back.
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={onPlaces}
+      >
+        Places
+        <ChevronDown aria-hidden />
+      </button>
+    </>
   );
 }
+
+const waitingWords = (count: number): string =>
+  count === 0 ? "" : `${count} ${count === 1 ? "needs" : "need"} you`;
 
 function Said({ need, lead, stop }: Pick<LineNow, "need" | "lead" | "stop">) {
   const go = useRef<HTMLButtonElement>(null);

@@ -37,6 +37,8 @@ export interface ListedPlace {
   said: Said | null;
   /** Its stone on the map; `null` where it has none now. */
   place: string | null;
+  /** What that stone is called, where it is not `title`: who looks for `Messages` means Chats. */
+  stone?: string;
   /** Its view; `null` for what lives on the map alone. */
   view: string | null;
 }
@@ -67,6 +69,7 @@ export function allPlaces({ views, companion, places, marks = {} }: AllPlaces): 
       icon: icon === null ? { place: "agent" } : { view: icon },
       said: marks[id] ?? saidOf(stone),
       place: stone?.id ?? null,
+      ...(stone === undefined || stone.title === title ? {} : { stone: stone.title }),
       view: id,
     };
   });

@@ -51,7 +51,7 @@ export interface Room {
   readonly width: number;
   readonly height: number;
   readonly size: RoomSize;
-  /** `true` while the room stands on the stone and makes way for something unfolded on the map. */
+  /** `true` while the room makes way for something unfolded on the map. */
   readonly hidden?: boolean;
   /** Several stones in the one box, by name; `null` where the view has one face. */
   readonly faces: Readonly<Record<string, Rect>> | null;

@@ -288,7 +288,7 @@ export default function RoomOverRiver(props: RoomProps) {
       (size === "stone" ? fullButton : backButton).current?.focus({ preventScroll: true });
   }, [size]);
   // Whoever folds the search again goes on where they were.
-  const hidden = makesWay && onStone;
+  const hidden = makesWay;
   const wasHidden = useRef(hidden);
   useEffect(() => {
     if (wasHidden.current === hidden) return;

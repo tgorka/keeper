@@ -2,14 +2,24 @@
  * Lazy-loaded command runtime for the river search bar (epic-commands, CV/AD-6).
  * Loaded when the search bar unfolds so the map's initial chunk stays under budget.
  */
-import { createElement, type KeyboardEvent, type ReactNode } from "react";
+import {
+  createElement,
+  type FunctionComponent,
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useState,
+} from "react";
 import { nextIndex } from "@/components/slash-menu/slash-menu";
 import { DictationMic, insertDictatedText } from "@/components/voice/dictation-mic";
+import { logFailure } from "@/lib/failure";
 import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
 import { NOT_ASKED_HERE } from "../cypher/contract";
+import { PlaceGlyph } from "../places/icons";
 import type { JourneyCommandsShell } from "../shell-port";
 import { CommandMenu } from "./command-menu";
-import { isSlashSyntax } from "./detect";
+import { isOwnCommand, isSlashSyntax } from "./detect";
+import type { OwnInBarProps } from "./keepers-own";
 import { openNixi } from "./nixi";
 import {
   type CommandSuggestion,
@@ -44,6 +54,33 @@ export interface CommandRuntimeSnapshot {
 
 const opensCypher = ({ module, action }: RegistryCommandVm) =>
   module === "graph" && action === "cypher";
+
+/** What stands under the bar of keeper's own hears a key of the field first (`keepers-own.tsx`). */
+const ownKeys: OwnInBarProps["keys"] = { current: null };
+let ownInBar: FunctionComponent<OwnInBarProps> | null = null;
+
+/** keeper's places and commands in the bar, once the shell has brought what draws them: the first word asks for it. */
+function Own({
+  load,
+  ...props
+}: OwnInBarProps & { load: NonNullable<JourneyCommandsShell["own"]> }) {
+  const [Drawn, setDrawn] = useState(() => ownInBar);
+  useEffect(() => {
+    if (Drawn !== null) return;
+    let live = true;
+    load().then((came) => {
+      ownInBar = came;
+      if (live) setDrawn(() => came);
+    }, logFailure("journey.ownInBar"));
+    return () => {
+      live = false;
+    };
+  }, [Drawn, load]);
+  return Drawn === null ? null : createElement(Drawn, props);
+}
+
+/** The palette's commands are keeper's app window's; anywhere else `>` says so. */
+const NOT_HERE = "keeper's commands are in its own window.";
 
 /** keeper's own commands come first and win; the saved ones are asked where those know no answer. */
 function read(
@@ -84,8 +121,18 @@ export function deriveCommands(
   drivesOf: DrivesLookup,
   highlight: number,
   feedback: string | null,
-  here: Pick<CommandActions, "saved" | "queries"> = {},
+  here: Pick<CommandActions, "saved" | "queries" | "shell"> = {},
 ): CommandRuntimeSnapshot {
+  if (isOwnCommand(text)) {
+    // `keepers-own.tsx` finds and draws them.
+    const message = here.shell?.own ? null : ({ tone: "hint", text: NOT_HERE } as const);
+    return {
+      parsed: { kind: "incomplete", reason: NOT_HERE },
+      suggestions: [],
+      highlight: 0,
+      message,
+    };
+  }
   const { parsed, suggestions } = read(text, commands, drivesOf, here);
   const safeHighlight = suggestions.length === 0 ? 0 : Math.min(highlight, suggestions.length - 1);
   const going = suggestions[safeHighlight]?.saved ?? (parsed.kind === "go" ? parsed.saved : null);
@@ -103,6 +150,10 @@ export function deriveCommands(
 }
 
 export interface CommandActions {
+  text?: string;
+  cypher?: boolean;
+  unfolded?: boolean;
+  onLeave?(to: "answer" | "bar"): void;
   shell?: JourneyCommandsShell;
   /** Whether Cypher is answered here; `true` where nothing is said. */
   queries?: boolean;
@@ -204,6 +255,7 @@ export function handleCommandKey(
   snap: CommandRuntimeSnapshot,
   actions: CommandActions,
 ): boolean {
+  if (ownKeys.current?.(event)) return true;
   const { suggestions, highlight, parsed } = snap;
   if (event.key === "Tab" && !event.shiftKey && suggestions.length > 0 && !dismissed) {
     event.preventDefault();
@@ -262,7 +314,31 @@ export function renderCommandMenu(
   snap: CommandRuntimeSnapshot,
   actions: CommandActions,
 ): ReactNode {
-  if (!open) return null;
+  const { text = "", shell, saved, getInput, onDone, onLeave } = actions;
+  const own =
+    shell?.own !== undefined &&
+    saved !== undefined &&
+    actions.unfolded === true &&
+    actions.cypher !== true &&
+    // A command of the bar's own is no name of a place.
+    (isOwnCommand(text) || (!open && text.trim() !== ""))
+      ? createElement(Own, {
+          load: shell.own,
+          text,
+          places: saved.places.byId,
+          keys: ownKeys,
+          Glyph: PlaceGlyph,
+          Menu: CommandMenu,
+          field: () => getInput?.() ?? null,
+          onDone: () => {
+            onDone();
+            onLeave?.("bar");
+          },
+          onAnswer: () => onLeave?.("answer"),
+          onCommand: (id) => shell.runCommand?.(id),
+        })
+      : null;
+  if (own !== null || !open) return own;
   return createElement(CommandMenu, {
     commands: {
       open,

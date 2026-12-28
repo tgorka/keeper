@@ -24,6 +24,7 @@ import {
   Sparkles,
   Sun,
   Trash2,
+  Zap,
 } from "lucide-react";
 import { useMemo } from "react";
 import type { CoreClient } from "@/lib/core";
@@ -819,6 +820,17 @@ function menuFor({
         shortcut: searchChord,
         onSelect: openSearch,
       },
+      ...(shell?.commands?.openPalette === undefined
+        ? []
+        : [
+            {
+              kind: "item" as const,
+              id: "map-commands",
+              label: "Commands",
+              icon: <Zap className="size-3.5" />,
+              onSelect: shell.commands.openPalette,
+            },
+          ]),
       ...(talk === null
         ? []
         : [

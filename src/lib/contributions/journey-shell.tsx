@@ -62,6 +62,7 @@ import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, drawnStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
@@ -69,6 +70,7 @@ import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { roomsStore } from "@/lib/stores/rooms";
 
 export { companionShell, setSubjectLoaderForTest };
 
@@ -136,12 +138,14 @@ const baseJourneyRecovery: JourneyRecovery = {
 };
 
 /** The line beside Options (E04-REQ-02). It comes once the map has drawn, and one that does not come takes nothing down. */
-const LateLine = lazy(() =>
-  import("./needs-line").catch((raw: unknown) => {
+const LateLine = lazy(async (): Promise<{ default: ComponentType }> => {
+  try {
+    return await import("./needs-line");
+  } catch (raw) {
     logFailure("journey.needsLine")(raw);
     return { default: () => null };
-  }),
-);
+  }
+});
 function Line() {
   const drawn = useStore(drawnStore, (s) => s.drawn);
   return drawn ? (
@@ -284,6 +288,14 @@ export const desktopJourneyShell: JourneyShell = {
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
   commands: {
     openCompanion: (target) => openCompanion(target),
+    own: async () => (await import("@/components/graph-journey/commands/keepers-own")).OwnInBar,
+    runCommand: (id) =>
+      void import("@/components/command-palette/actions")
+        .then(({ dispatchPaletteAction }) =>
+          dispatchPaletteAction(id, roomsStore.getState().selected),
+        )
+        .catch(logFailure("journey.runCommand")),
+    openPalette: () => commandPaletteStore.getState().open(),
     pinnedCompanion: ensurePinnedCompanion,
     moduleDrives: (module) => {
       const create = createsStore.getState()[module];

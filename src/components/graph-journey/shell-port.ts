@@ -4,7 +4,7 @@
  * (`src/lib/contributions/journey-shell.tsx`); the Web UI's binding does not, so the journey chunk
  * imports no shell command and the extension page bundles none (`check:web-extension`).
  */
-import type { ComponentType } from "react";
+import type { ComponentType, FunctionComponent } from "react";
 import type { OpenFileWorkspaceProps } from "@/components/workspace/open-file-workspace";
 import type { RiverTalkProps } from "@/components/workspace/river-talk";
 import type { LeftOutPort } from "@/hooks/use-left-out";
@@ -19,6 +19,7 @@ import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import type { AboutSectionProps, AskAttemptOptions } from "@/lib/places/about-section";
 import type { SourcesPort } from "@/lib/sources/port";
 import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
+import type { OwnInBarProps } from "./commands/keepers-own";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
 
 export type {
@@ -175,6 +176,12 @@ export interface JourneyConversationShell {
  */
 export interface JourneyCommandsShell {
   openCompanion?: OpenCompanion;
+  /** What the bar finds of keeper itself: its places by name, and behind `>` the palette's commands (all-in-river E04-REQ-06). */
+  own?(): Promise<FunctionComponent<OwnInBarProps>>;
+  /** Runs one of those commands, by its id. */
+  runCommand?(id: string): void;
+  /** Opens the palette, where those commands stand by themselves. */
+  openPalette?(): void;
   /** Read the device's pinned companion conversation, if any (Story 2.3). */
   pinnedCompanion?: ReadPinnedCompanion;
   /** Drives the module's nodes offer for `module::action::<drive>` completion; `null` while loading. */

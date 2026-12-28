@@ -172,6 +172,14 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   the map's bar (`JourneyShell.Line`) and to a room's in full screen, both loaded once the map has drawn. Only the map's reads: it shows
   itself as `THE_LINE`, by which the recordings feed asks whether one runs and the sync signal goes on, also under full screen.
   The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
+- **One meaning for the search key (Story 4.1: E04-REQ-06).** `Alt K` / `⌘K` unfolds the River's search wherever keeper has the focus and
+  a healthy River stands under it (`openRiverSearch`); else, and under a dialog, it opens the palette as before. Full screen, of a room or
+  of a file, makes way too: `makesWay` uncovers the map and hides the room, in both sizes. Escape gives the focus back to the element
+  that had it. The bar finds the rows of the list under `Places` and runs the palette's commands behind `>`, by the palette's own code
+  (`JourneyCommandsShell.own`, so that the web page carries none of it). An answer to what is written over a view stands on the stone
+  while the bar is unfolded, and the view is asked to go only by Enter, by the way down to the answer or by a press on it: before, a pause
+  in the writing was enough, and its question came in the middle of a word. Refused: the same key for the palette over a room, for it had
+  two meanings a step apart.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

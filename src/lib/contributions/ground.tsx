@@ -20,6 +20,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import type { RoomHandle, RoomProps } from "@/components/room/room";
 import { underDialog } from "@/lib/chord";
 import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
@@ -79,16 +80,15 @@ function generation(): LazyRoom {
 
 let roomOverRiver = generation();
 
-/** The line of the map's bar, which full screen covers (E04-REQ-02). One that does not come leaves the bar as it was. */
-const RoomLine = lazy(() =>
-  import("./needs-line").then(
-    (module) => ({ default: module.RoomLine }),
-    (raw: unknown) => {
-      logFailure("shell.roomLine")(raw);
-      return { default: () => null };
-    },
-  ),
-);
+/** The line and `Places` of the map's bar, which full screen covers (E04-REQ-01, E04-REQ-02). What does not come leaves the bar as it was. */
+const RoomEnd = lazy(async (): Promise<{ default: ComponentType<{ onPlaces(): void }> }> => {
+  try {
+    return { default: (await import("./needs-line")).RoomEnd };
+  } catch (raw) {
+    logFailure("shell.roomEnd")(raw);
+    return { default: () => null };
+  }
+});
 
 /** A view that has not answered for this long whether it may go is left by the next press, with what can be kept kept. */
 export const VIEW_THINKS_MS = 3_000;
@@ -421,6 +421,19 @@ function Standing({
     }),
     [leave, open, makeWay],
   );
+  const isCovered = useRef(false);
+  /** Opens something of the map's from a view: in full screen the map has to be in reach before anything in it can have the focus. */
+  const overView = useCallback(
+    (open: (() => void) | undefined) => {
+      if (open === undefined) return;
+      if (!isCovered.current) return open();
+      flushSync(() => makeWay(true));
+      open();
+      // By then what was opened holds the way itself.
+      requestAnimationFrame(() => makeWay(false));
+    },
+    [makeWay],
+  );
   const rooms = useMemo<RoomGround>(
     () => ({
       isHere: isRoomHere,
@@ -437,11 +450,15 @@ function Standing({
       connect: (handlers) => {
         walkHandlers.current = handlers;
         registerWindowTopsReader(handlers?.readTops ?? null);
+        riverGroundStore.setState({
+          search: handlers?.search === undefined ? null : () => overView(handlers.search),
+        });
       },
       reportMapPlace: (snapshot) => setWindowMapPlace(snapshot),
     }),
-    [pass, runKeepingDrafts],
+    [pass, runKeepingDrafts, overView],
   );
+  const openList = useCallback(() => overView(walkHandlers.current?.list), [overView]);
   const onBack = useCallback(() => {
     if (!walkHandlers.current?.back()) onLeave();
   }, [onLeave]);
@@ -480,7 +497,9 @@ function Standing({
   const prefer = asked?.prefer;
   const height = asked?.height;
   const stones = needPx > 0 ? undefined : asked?.stones;
-  const covered = id !== null && size === "full";
+  // What is asked for over the view, the search or the list of places, is the map's: full screen makes way for it too.
+  const covered = id !== null && size === "full" && !makesWay;
+  isCovered.current = covered;
   const title = view?.title ?? "";
   const onRiver = useMemo<RoomOnRiver | null>(
     () =>
@@ -541,7 +560,7 @@ function Standing({
               onSize={setSize}
               end={
                 <Suspense fallback={null}>
-                  <RoomLine />
+                  <RoomEnd onPlaces={openList} />
                 </Suspense>
               }
               onNeed={(px) =>

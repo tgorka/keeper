@@ -63,7 +63,7 @@ with an open file on its stone. **Alt 1** to **Alt 5** are the flags everywhere 
 surrounding shell chrome such as the sidebar and banners, and on non-editing open files in stone or full screen (routing through the
 file's save guard). On Linux they belong to the flags whenever the River ground is mounted (non-room views such as
 Keeperbook and Companion keep view chords, and macOS keeps **⌘1** to **⌘5** for views and **Alt 1** to **Alt 5** for flags). Every
-room, the River itself, and Settings can be opened by name from the command palette (**⌘K** on a Mac, **Alt+K** on Linux; Notes keeps
+room, the River itself, and Settings can be opened by name from the search, from the command palette (`Commands` in `Options`; Notes keeps
 **⌘6** / **Alt+6**) and the macOS menu bar, gated by this device's capabilities and home. Raising keeper with its global summon
 hotkey leaves the window on the River or whichever room you were in; links (`keeper://`), notifications, tray note actions, start
 views, and an agent's `window.show` (whose **Back** restores the room that was open) all land over the River without losing drafts
@@ -79,11 +79,18 @@ comes back with its cursor; a row leads to another view in its place, after the 
 no step of Back. If the map cannot be opened, `Places` is in what stands instead of it. In a node's own window, on a phone and on a
 tablet `Options` lists the places of the map.
 
+**One key is keeper's search**, `Alt K`, on a Mac `⌘K`: on the map, in an open file, in a view on the stone or in full screen, in a text
+field, beside the map. The bar has the cursor and what stands there makes way; `Escape` leads back, with the cursor where it was. It finds
+what is in your drives and, under `Places`, keeper's own places by name: `↓` leads to them, `←` and `→` move among them, and `↓` again leads to the results. `>` and a word finds the
+commands of the palette, and `Enter` runs the marked one. What you write over a view asks that view nothing: only `Enter`, `↓` to
+the results or a press on one leads off it, after its question if it has one, and Back leads to it again. Under a dialog, in Keeperbook and
+the companion's own view, and without a River, the key opens the palette; T3 Code's own client keeps the keys it takes.
+
 **What needs you is said at the right of the bar**, before `Options`, and only while it is so. It is one thing, the gravest first: a
 recording that runs, with its time and `Stop`; one that was paused by itself; a drive that is offline for long, was not read, or has files in
 two versions or not sent; incognito for every chat. A press leads there. On an ordinary day nothing stands there. On a map narrower than
 1150 px, and while the search is unfolded, it is a mark on `Options`, whose menu begins with it. A view in full screen has it in
-its own bar. The button `Places` says to who hears the screen how many places need them.
+its own bar, beside `Places`. That button says to who hears the screen how many places need them.
 
 **Settings stays on the River.** Opening the Settings stone lists the categories available on this device after any
 unapplied-setting warnings and their folder links, keeping the map's light, motion and pinned flags at the top level.

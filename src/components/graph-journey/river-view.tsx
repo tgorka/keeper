@@ -57,6 +57,7 @@ import {
   type ViewPairing,
 } from "@/components/context-view/share-selection";
 import type { PagePress } from "@/components/keeperbook/river/river-parts";
+import { underDialog } from "@/lib/chord";
 import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -1885,7 +1886,6 @@ export default function RiverView({
     (opened !== null && NodeOpen !== null) ||
     (actionDialog !== null && ActionDialog !== null) ||
     (topics !== null && topics.act !== "done" && TopicDialog !== null);
-  const modalOpen = room?.covered === true || (file.covers && OpenFile !== null) || mapModal;
   const [contextMenu, setContextMenu] = useState<MapMenuState | null>(null);
   const RiverMenu = usePressed(RIVER_MENU, contextMenu !== null, {
     close: () => setContextMenu(null),
@@ -1955,6 +1955,9 @@ export default function RiverView({
       if (sentence !== null) search.stop();
     },
   });
+  /** An open file covers the map, but for what is asked for over it: the search, the list of places. */
+  const filesOver = file.covers && !search.unfolded && !overStone;
+  const modalOpen = room?.covered === true || (filesOver && OpenFile !== null) || mapModal;
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
@@ -2150,13 +2153,21 @@ export default function RiverView({
   const focusFound = (): boolean =>
     answerStone?.focusFoundOn(mapRef.current, top, setRevealFound) ?? false;
 
+  /** They went from the bar to the answer, which has the focus once the view has gone. */
+  const toFound = useRef(false);
   /** Out of the bar: down into the answer, or one step of Escape (EXPERIENCE.md › Escape). */
   const leaveBar = (to: "answer" | "bar") => {
-    // The stones are out of reach under a view, and what was asked leads off it by itself.
+    // The stones are out of reach under a view, and what was asked leads off it by itself, once the bar is folded.
     if (room !== null) {
       search.fold();
-      if (to === "answer" && found !== null) room.door.leave(() => void focusFound());
-      else room.door.focus();
+      if (to === "answer" && found !== null) {
+        toFound.current = anew;
+        if (!anew) room.door.leave(() => void focusFound());
+        return;
+      }
+      // Back to the view: what they asked over it was a look.
+      if (anew) search.end();
+      room.door.focus();
       return;
     }
     if (to === "answer") {
@@ -2166,7 +2177,7 @@ export default function RiverView({
       focusFound();
     } else if (search.unfolded) {
       search.fold();
-      if (!focusFound()) focusHome();
+      if (!searchRef.current?.back() && !focusFound()) focusHome();
     } else if (search.answer !== null || search.waiting) {
       search.end();
       focusAfter.current = RIVER_HOME;
@@ -2281,15 +2292,20 @@ export default function RiverView({
   standingRef.current = standing;
   const roomRef = useRef(room);
   roomRef.current = room;
-  useRoomGivesWay(
+  const anew = useRoomGivesWay(
     room,
     search.unfolded || overStone,
     search.asking ?? answering,
     search.presses,
     () => {
       askedHere.current = !standingRef.current;
+      if (toFound.current) focusFound();
+      toFound.current = false;
     },
+    () => leaveBar("bar"),
   );
+  /** What they ask from a view stands on the stone while they write: to the map that view is gone, and there again once they go back to it. */
+  const roomHere = anew && search.unfolded ? null : room;
   const [fileWay, setFileWay] = useState(0);
   useEffect(() => {
     if (room === null) setFileWay(0);
@@ -2400,6 +2416,8 @@ export default function RiverView({
         return true;
       },
       forward: () => walkedRef.current.goForward(),
+      search: () => searchRef.current?.open(),
+      list: () => setListing(true),
       readTops: () => ({ entries: tops.current.entries.top, matches: tops.current.matches.top }),
     });
     return () => rooms.connect(null);
@@ -4240,7 +4258,15 @@ export default function RiverView({
 
   /** The view's own keys outside the map: the search chord anywhere, the menu key, and I / Esc. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (covered || modalOpen || file.owns(event.nativeEvent)) return;
+    if (covered || mapModal) return;
+    // The River view's own search, not the shell's palette (Flow C step 1), from an open file too; not under a question it asks.
+    if (!event.defaultPrevented && isSearchChord(event.nativeEvent) && !underDialog()) {
+      event.preventDefault();
+      event.stopPropagation();
+      searchRef.current?.open();
+      return;
+    }
+    if (modalOpen || file.owns(event.nativeEvent)) return;
     if (
       (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) &&
       event.target instanceof HTMLElement &&
@@ -4250,13 +4276,6 @@ export default function RiverView({
       event.target.dispatchEvent(
         new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
       );
-      return;
-    }
-    if (isSearchChord(event.nativeEvent)) {
-      // The River view's own search, not the shell's palette (Flow C step 1).
-      event.preventDefault();
-      event.stopPropagation();
-      searchRef.current?.open();
       return;
     }
     const placesKey = placeKey(event.nativeEvent);
@@ -4932,7 +4951,7 @@ export default function RiverView({
             role="alert"
             className="journey-error"
             inert={modalOpen}
-            aria-hidden={file.covers || undefined}
+            aria-hidden={filesOver || undefined}
           >
             <p>{refusal}</p>
             <button type="button" className="journey-error-retry" onClick={() => setRefusal(null)}>
@@ -4960,7 +4979,7 @@ export default function RiverView({
             role="alert"
             className="journey-error"
             inert={modalOpen}
-            aria-hidden={file.covers || undefined}
+            aria-hidden={filesOver || undefined}
           >
             <p>{error}</p>
             <button type="button" className="journey-error-retry" onClick={retryRead}>
@@ -4977,7 +4996,7 @@ export default function RiverView({
             onRefused={setRefusal}
           />
         )}
-        <div className="journey-body" inert={modalOpen} aria-hidden={file.covers || undefined}>
+        <div className="journey-body" inert={modalOpen} aria-hidden={filesOver || undefined}>
           <div className="journey-map-shell" {...files.handlers}>
             <nav
               ref={mapRef}
@@ -5171,7 +5190,7 @@ export default function RiverView({
                   found={found}
                   search={search}
                   mapDrives={mapDrives}
-                  sunk={search.unfolded && (found === null || cypher || room !== null)}
+                  sunk={search.unfolded && (found === null || cypher || roomHere !== null)}
                   picked={picked?.id ?? null}
                   canOpenFound={canOpenFound}
                   onPickFound={(hit) => {
@@ -5323,7 +5342,7 @@ export default function RiverView({
                   talkOpen={talk?.open === true}
                   filed={filed}
                   onFace={file.setFace}
-                  room={room}
+                  room={roomHere}
                   hideMultiRocks={fileWay > 0 || overStone}
                   list={
                     overStone
