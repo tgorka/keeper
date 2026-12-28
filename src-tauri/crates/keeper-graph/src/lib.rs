@@ -123,6 +123,8 @@ mod contract_tests;
 mod outcome_tests;
 #[cfg(all(test, feature = "module", unix))]
 mod wire_tests;
+#[cfg(all(test, unix))]
+mod worker_for_tests;
 #[cfg(test)]
 mod write_tests;
 #[cfg(all(feature = "module", unix))]
