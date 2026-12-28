@@ -14,8 +14,9 @@
  * What a person types lives under `/draft`, in the mirror's memory: every change is remembered
  * there, and a remount draws it again. A batch from Rust reaches only `/state`.
  *
- * A redraw takes the field a person types in away and draws another in its place. Both happen in one
- * task, so no key falls between them, and `field-focus.ts` gives the focus and the caret back. While an
+ * A redraw takes the whole drawing away and puts another in its place. Both happen in one task, so
+ * nobody sees an empty panel, its scroll stands, and no key falls between them; `field-focus.ts` gives
+ * the focus and the caret back. While an
  * input method composes a word nothing is redrawn; the mirror's last word is drawn once it is over.
  */
 import type { ReactCatalogComponent } from "@a2ui/react";
@@ -237,7 +238,8 @@ export function useSurfaceSession(
       }
     };
 
-    const publish = (painted: A2uiListenMeta | null) => {
+    /** `redrawn`: the drawing is another one. The renderer empties its place first, and fills it a step later. */
+    const publish = (painted: A2uiListenMeta | null, redrawn = false) => {
       if (disposed) {
         return;
       }
@@ -258,12 +260,12 @@ export function useSurfaceSession(
           },
         }));
       const giveBack = heldFocus(place?.current ?? null, surfaceId);
-      if (giveBack === null) {
+      if (giveBack === null && !redrawn) {
         say();
         return;
       }
       flushSync(say);
-      giveBack();
+      giveBack?.();
     };
 
     settle(build(), true);
@@ -278,7 +280,7 @@ export function useSurfaceSession(
       const meta = waits;
       waits = null;
       settle(build(), true);
-      publish(meta);
+      publish(meta, true);
     });
 
     const unlisten = mirror.listen(surfaceId, (messages, meta) => {
@@ -308,7 +310,7 @@ export function useSurfaceSession(
       if (deleted) {
         attachDraft();
       }
-      publish(meta);
+      publish(meta, definition);
     });
 
     const unlistenHydrated = mirror.onDraftHydrated(surfaceId, (hydrated) => {

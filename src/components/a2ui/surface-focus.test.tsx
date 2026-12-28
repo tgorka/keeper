@@ -139,6 +139,16 @@ describe("a redraw while a person types", () => {
     });
   });
 
+  it("is never an empty panel either for whoever only reads it, whose scroll would go", async () => {
+    await open(drawing(NOTE));
+    await act(async () => {
+      store.agent.upsert(ID, { components: drawing(NOTE, TICK) });
+      // The very task the batch came in: whatever is painted next is whole.
+      expect(screen.getByLabelText("Seen")).toBeInTheDocument();
+    });
+    expect(document.body).toHaveFocus();
+  });
+
   it("finds the item of a list by its own place in it", async () => {
     const list = (label: string): Parts => [
       {
