@@ -162,6 +162,11 @@ export function Ground({ view, pane, under = UNDER_FULL_SCREEN }: GroundProps) {
       leaveKeepingDrafts(() => setRoomFailed(true));
     });
   }, []);
+  const roomless = roomFailed && view !== null;
+  useLayoutEffect(() => {
+    riverGroundStore.setState({ roomless });
+    return () => riverGroundStore.setState({ roomless: false });
+  }, [roomless]);
   if ((mapFailed || roomFailed) && view !== null) return pane;
   return (
     <Standing
@@ -216,13 +221,22 @@ function Standing({
   roomIdRef.current = id;
   // Mirror `<Ground>`'s live mount state so Linux `Alt+1..5` yield to River flags only
   // while `river-view.tsx` is actually mounted to handle them (never in Settings/Keeperbook/Companion).
-  useLayoutEffect(() => {
-    riverGroundStore.getState().setMounted(true);
-    return () => riverGroundStore.getState().setMounted(false);
-  }, []);
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
+  useLayoutEffect(() => {
+    riverGroundStore.getState().setMounted(true);
+    riverGroundStore.setState({
+      focus: () => {
+        if (room.current !== null) room.current.focus();
+        else findOpener(null, ground.current)?.focus({ preventScroll: true });
+      },
+    });
+    return () => {
+      riverGroundStore.getState().setMounted(false);
+      riverGroundStore.setState({ focus: null });
+    };
+  }, []);
   const walkHandlers = useRef<RoomWalkHandlers | null>(null);
   const roomPlaces = useRef(new Map<string, RoomPlaceIds>());
   const [face, setFace] = useState<Rect | null | undefined>(undefined);

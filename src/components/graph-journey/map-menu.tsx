@@ -16,6 +16,7 @@ import {
   MessageCircle,
   MessageCirclePlus,
   Package,
+  PanelLeft,
   Pencil,
   Pin as PinIcon,
   PinOff,
@@ -934,6 +935,18 @@ function menuFor({
         disabled: frame === null,
         onSelect: () => setInspector(!inspectorOpen),
       },
+      ...(shell?.sideMenu === undefined
+        ? []
+        : [
+            {
+              kind: "item" as const,
+              id: "map-side-menu",
+              label: "Side menu",
+              icon: <PanelLeft className="size-3.5" />,
+              checked: shell.sideMenu.shown(),
+              onSelect: shell.sideMenu.toggle,
+            },
+          ]),
     ];
     if (windowsOpen && frame !== null) {
       entries.push(

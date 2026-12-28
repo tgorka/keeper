@@ -14,9 +14,10 @@ import { useLayoutEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RiverViewProps } from "@/components/graph-journey/river-view";
 import { AppShell } from "@/components/layout/app-shell";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { MAP_COMES_MS } from "@/lib/stores/side-menu";
 import { Ground } from "./ground";
 import { JOURNEY_FAILED_SENTENCE, JOURNEY_LOADING_SENTENCE } from "./journey-view";
 
@@ -138,6 +139,8 @@ afterEach(() => {
   feedsChunk.failNext = 0;
   feedsChunk.throwRender = false;
   riverFailureStore.getState().setFailed(false);
+  riverGroundStore.setState({ search: null, roomless: false });
+  vi.useRealTimers();
   primaryViewStore.setState({ view: "inbox" as PrimaryView });
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
 });
@@ -222,7 +225,10 @@ describe("Ground and FeedsBoundary failure isolation (E01-REQ-11)", () => {
     expect(await screen.findByText("The queue")).toBeInTheDocument();
     expect(document.querySelector(".room")).toBeNull();
     expect(riverFailureStore.getState().failed).toBe(false);
+    // No bar with `Places` stands over it, which the side menu goes by.
+    expect(riverGroundStore.getState().roomless).toBe(true);
     await act(async () => view.rerender(<Ground view={null} pane={null} />));
+    expect(riverGroundStore.getState().roomless).toBe(false);
     view.rerender(sync);
     await waitFor(() => expect(document.querySelector(".room")).not.toBeNull());
     expect(roomChunk.loads).toBe(loadsBefore + 2);
@@ -319,7 +325,40 @@ describe("Ground and FeedsBoundary failure isolation (E01-REQ-11)", () => {
       "there",
     );
 
-    fireEvent.click(within(nav).getByRole("button", { name: "Sync" }));
+    // The menu stood for want of the River, and goes with that.
+    act(() => riverGroundStore.setState({ search: () => {} }));
+    expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
+    act(() => primaryViewStore.getState().setView("sync"));
     await waitFor(() => expect(document.querySelector(".room")).not.toBeNull());
+  });
+
+  it("shows the menu to whoever waits two seconds for a map whose bar does not come", async () => {
+    vi.useFakeTimers();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    // This map never says that its bar stands.
+    render(<AppShell />);
+    const nav = () => screen.queryByRole("navigation", { name: "Views" });
+    act(() => void vi.advanceTimersByTime(MAP_COMES_MS - 1));
+    expect(nav()).toBeNull();
+    act(() => void vi.advanceTimersByTime(1));
+    expect(nav()).toBeInTheDocument();
+    vi.useRealTimers();
+    act(() => riverGroundStore.setState({ search: () => {} }));
+    expect(nav()).toBeNull();
+  });
+
+  it("shows the menu at once beside a view whose room did not come, and hides it with that view", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const bar = () => riverGroundStore.setState({ search: () => {} });
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    render(<AppShell />);
+    await screen.findByRole("button", { name: /^Ping map/ });
+    act(bar);
+    const nav = () => screen.queryByRole("navigation", { name: "Views" });
+    expect(nav()).toBeNull();
+    act(() => riverGroundStore.setState({ roomless: true }));
+    expect(nav()).toBeInTheDocument();
+    act(() => riverGroundStore.setState({ roomless: false }));
+    expect(nav()).toBeNull();
   });
 });

@@ -41,6 +41,7 @@ import {
 import { homeStore } from "@/lib/stores/home";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { sideMenuStore } from "@/lib/stores/side-menu";
 import { homeVm } from "@/test/home-vm";
 import { insideFake } from "../../../dev/companion-inside-fixture";
 import { Ground, VIEW_THINKS_MS } from "./ground";
@@ -139,6 +140,8 @@ beforeEach(() => {
     capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true },
     hydrated: true,
   });
+  // The menu is one of the ways to a view here, so it is shown.
+  sideMenuStore.setState({ shown: true });
 });
 afterEach(() => {
   cleanup();

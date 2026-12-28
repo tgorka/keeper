@@ -6,8 +6,8 @@
  *   gated off by capabilities, or failed to load/render.
  * - `"there"`: the River is present and healthy; desktop views in `ROOMS` stand in rooms over it.
  *
- * When the state is `"not-yet"` or `"not-here"`, views open directly without `<Ground>` and the
- * side menu is forced visible (overriding any `ui.menu = hidden` preference in Epic 4).
+ * When the state is `"not-yet"` or `"not-here"`, views open directly without `<Ground>`. Whether the side
+ * menu stands beside them then is `sideMenuShows` (`@/lib/stores/side-menu`).
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
@@ -57,6 +57,10 @@ export interface RiverGroundState {
   setMounted: (mounted: boolean) => void;
   /** Unfolds the River's search from wherever the person is; `null` while no map stands that has one. */
   search: (() => void) | null;
+  /** Gives the focus to what the person is in: the view over the map, else what stands in the river. `null` while neither does. */
+  focus: (() => void) | null;
+  /** A view of `ROOMS` is drawn without its room, which failed: no bar with `Places` stands over it. */
+  roomless: boolean;
 }
 
 /**
@@ -70,6 +74,8 @@ export interface RiverGroundState {
 export const riverGroundStore = createStore<RiverGroundState>()((set) => ({
   mounted: false,
   search: null,
+  focus: null,
+  roomless: false,
   setMounted: (mounted) => set((state) => (state.mounted === mounted ? state : { mounted })),
 }));
 

@@ -1,15 +1,11 @@
 /**
  * What only the menu held, with no menu mounted (all-in-river E04-REQ-03): keeper's real shell with the real River and Options, and
- * nothing where the menu stands. One test for each act of the menu's foot, as `account-acts.ts` lists them.
+ * no menu beside it, as on any device where nobody asked for one. One test for each act of the menu's foot, as `account-acts.ts` lists them.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountVm } from "@/lib/ipc/client";
 
-vi.mock("@/components/layout/sidebar-pane", async (original) => ({
-  ...(await original<object>()),
-  SidebarPane: () => null,
-}));
 vi.mock("@/lib/contributions/journey-shell", async () => ({
   DesktopJourneyView: (await import("@/test/map-in-shell")).MapInShell,
 }));

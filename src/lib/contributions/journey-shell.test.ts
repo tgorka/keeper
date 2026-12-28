@@ -45,3 +45,16 @@ describe("the accounts in Options", () => {
       expect(shell.Accounts).toBeUndefined();
   });
 });
+
+describe("the side menu in Options", () => {
+  it("is the app window's alone, and says how it stands now", () => {
+    const { sideMenu } = desktopJourneyShell;
+    expect(sideMenu?.shown()).toBe(false);
+    sideMenu?.toggle();
+    expect(sideMenu?.shown()).toBe(true);
+    sideMenu?.toggle();
+    expect(sideMenu?.shown()).toBe(false);
+    for (const shell of [detachedJourneyShell, phoneJourneyShell, tabletJourneyShell])
+      expect(shell.sideMenu).toBeUndefined();
+  });
+});

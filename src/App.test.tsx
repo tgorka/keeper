@@ -101,6 +101,7 @@ import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { sideMenuStore } from "@/lib/stores/side-menu";
 import { wizardStore } from "@/lib/stores/wizard";
 import { homeVm } from "@/test/home-vm";
 import App from "./App";
@@ -166,6 +167,8 @@ describe("App", () => {
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
     primaryViewStore.getState().setView("inbox");
     leadingDrawerStore.getState().close();
+    // The shell is told by its menu here.
+    sideMenuStore.setState({ shown: true });
   });
 
   afterEach(() => {

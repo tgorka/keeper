@@ -302,6 +302,8 @@ export interface JourneyShell {
    * dialogs that ask do not stand, and on a phone and a tablet, whose drawer has them.
    */
   Accounts?: ComponentType<MenuPartProps>;
+  /** keeper's side menu, which Options shows and hides (E04-REQ-04). Absent where there is none, as `placesList` is. */
+  sideMenu?: { shown(): boolean; toggle(): void };
   /** The one thing that needs the person, right before Options, once the map has drawn (E04-REQ-02). Absent where `placesList` is. */
   Line?: ComponentType;
   /**

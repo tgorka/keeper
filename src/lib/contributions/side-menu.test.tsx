@@ -1,0 +1,463 @@
+/**
+ * The side menu is hidden until somebody asks for it, and nobody is locked in by that (all-in-river E04-REQ-04): keeper's real shell
+ * with the real River under it. The rule itself has its table in `side-menu.test.ts`; here each case is a window.
+ */
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SidebarPane } from "@/components/layout/sidebar-pane";
+
+const menu = vi.hoisted(() => ({ drawn: 0 }));
+vi.mock("@/components/layout/sidebar-pane", async (original) => {
+  const real = await original<{ SidebarPane: typeof SidebarPane }>();
+  return {
+    ...real,
+    SidebarPane: (props: ComponentProps<typeof SidebarPane>) => {
+      menu.drawn += 1;
+      return <real.SidebarPane {...props} />;
+    },
+  };
+});
+vi.mock("@/lib/contributions/journey-shell", async () => ({
+  DesktopJourneyView: (await import("@/test/map-in-shell")).MapInShell,
+}));
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<object>()),
+  encryptionPosture: async () => false,
+  configLayers: async () => ({ tiers: [], faults: [], overrides: [] }),
+  incognitoGetGlobal: async () => false,
+  incognitoGetAccount: async () => null,
+  dndGetGlobal: async () => false,
+}));
+vi.mock("@/components/keeperbook/keeperbook-view", () => ({
+  default: () => <section aria-label="The shelf" />,
+}));
+
+import { BackgroundSection } from "@/components/settings/settings-dialog";
+import { readCookies } from "@/components/ui/cookie-writer";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import type { AccountVm } from "@/lib/ipc/client";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
+import { chooseRoomSize } from "@/lib/room/rooms";
+import { accountDialogsStore } from "@/lib/stores/account-dialogs";
+import { accountsStore } from "@/lib/stores/accounts";
+import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
+import {
+  MAP_COMES_MS,
+  readSideMenuForTest,
+  showSideMenu,
+  sideMenuStore,
+} from "@/lib/stores/side-menu";
+import {
+  readSidebarFold,
+  resetSidebarFoldForTest,
+  sidebarFoldCookie,
+} from "@/lib/stores/sidebar-fold";
+import {
+  enterRow,
+  list,
+  onAWideMap,
+  button as placesButton,
+  press,
+  standsOn,
+} from "@/test/places-list-rig";
+import { roomBox } from "@/test/river-in-the-shell-rig";
+import { settle } from "@/test/river-map-rig";
+import {
+  drawShell,
+  mapStands,
+  menuChord,
+  sideMenu,
+  sideMenuKept,
+  tabTo,
+} from "@/test/shell-on-the-river";
+
+const bob: AccountVm = {
+  accountId: "id-bob",
+  userId: "@bob:example.org",
+  homeserverUrl: "https://matrix.example.org/",
+  hueIndex: 0,
+  provider: "password",
+};
+
+onAWideMap();
+beforeEach(() => {
+  sideMenuKept();
+  menu.drawn = 0;
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  sideMenuKept();
+  resetSidebarFoldForTest();
+  accountsStore.setState({ accounts: [], filterAccountId: null });
+  accountDialogsStore.getState().close();
+});
+
+const goTo = (view: string) => act(() => primaryViewStore.getState().setView(view as PrimaryView));
+const options = () => screen.getByRole("button", { name: /^Options/ });
+const words = () =>
+  screen
+    .getAllByRole("status")
+    .map((one) => one.textContent)
+    .filter((text) => text?.startsWith("The side menu"));
+const entry = () => screen.getByRole("menuitemcheckbox", { name: "Side menu" });
+const setting = () => screen.getByRole("switch", { name: "Show side menu" });
+
+describe("a start", () => {
+  it("without a choice draws no menu at any moment", async () => {
+    drawShell();
+    await mapStands();
+    await settle();
+    expect(menu.drawn).toBe(0);
+    expect(placesButton()).toBeVisible();
+  });
+
+  it("with the menu chosen has it in the first drawing, folded as it was left", async () => {
+    sideMenuKept(true);
+    // biome-ignore lint/suspicious/noDocumentCookie: arranging cookie state is this test's subject
+    document.cookie = sidebarFoldCookie({ menu: true, groups: { spaces: true, networks: false } });
+    drawShell();
+    expect(sideMenu()).toBeInTheDocument();
+    expect(sideMenu()).toHaveClass("w-12");
+    await mapStands();
+    expect(sideMenu()).toBeInTheDocument();
+  });
+
+  it("does not touch how the menu is folded while it is hidden and as it comes back", async () => {
+    const fold = { menu: true, groups: { spaces: false, networks: true } };
+    // biome-ignore lint/suspicious/noDocumentCookie: arranging cookie state is this test's subject
+    document.cookie = sidebarFoldCookie(fold);
+    drawShell();
+    await mapStands();
+    menuChord();
+    expect(sideMenu()).toHaveClass("w-12");
+    menuChord();
+    expect(readSidebarFold(document.cookie)).toEqual(fold);
+  });
+});
+
+describe("shown and hidden again", () => {
+  it("by the chord, Options and the setting, with one state in all three and after a restart", async () => {
+    const both = () =>
+      drawShell({
+        beside: (
+          <TooltipProvider>
+            <BackgroundSection open />
+          </TooltipProvider>
+        ),
+      });
+    const drawn = both();
+    await mapStands();
+    expect(setting()).not.toBeChecked();
+
+    menuChord();
+    expect(sideMenu()).toBeInTheDocument();
+    expect(words()).toEqual(["The side menu is shown."]);
+    expect(setting()).toBeChecked();
+
+    fireEvent.click(options());
+    await screen.findByRole("menu");
+    expect(entry()).toBeChecked();
+    fireEvent.click(entry());
+    expect(sideMenu()).toBeNull();
+    expect(words()).toEqual(["The side menu is hidden."]);
+    expect(setting()).not.toBeChecked();
+
+    // The switch says itself how it stands: nothing is said a second time.
+    fireEvent.click(setting());
+    expect(sideMenu()).toBeInTheDocument();
+    expect(words()).toEqual([]);
+
+    drawn.unmount();
+    sideMenuStore.setState({ shown: false });
+    readSideMenuForTest();
+    both();
+    expect(sideMenu()).toBeInTheDocument();
+    await mapStands();
+    fireEvent.click(setting());
+    expect(sideMenu()).toBeNull();
+    expect(readCookies()).toContain("shown%3A0");
+  });
+
+  it("from a text field too, and not where an editor took the key, a key is held or a question stands", async () => {
+    drawShell({ beside: <textarea aria-label="Words" /> });
+    await mapStands();
+    const field = screen.getByRole("textbox", { name: "Words" });
+    field.focus();
+    menuChord(field);
+    expect(sideMenu()).toBeInTheDocument();
+    // Showing it takes the cursor from nobody.
+    expect(field).toHaveFocus();
+    fireEvent.keyDown(field, { key: "B", altKey: true, shiftKey: true, repeat: true });
+    expect(sideMenu()).toBeInTheDocument();
+
+    const takes = (event: KeyboardEvent) => event.preventDefault();
+    field.addEventListener("keydown", takes);
+    menuChord(field);
+    expect(sideMenu()).toBeInTheDocument();
+    field.removeEventListener("keydown", takes);
+
+    // The conversations' own key is another one.
+    fireEvent.keyDown(field, { key: "b", altKey: true });
+    expect(sideMenu()).toBeInTheDocument();
+
+    act(() => accountsStore.getState().hydrateAll([bob]));
+    act(() => accountDialogsStore.getState().ask({ what: "sign-out", accountId: bob.accountId }));
+    await screen.findByRole("alertdialog");
+    menuChord();
+    expect(sideMenuStore.getState().shown).toBe(true);
+  });
+});
+
+describe("where nothing else leads out the menu stands, whatever was chosen", () => {
+  it("as the map fails, and goes again once it is back", async () => {
+    drawShell();
+    await mapStands();
+    act(() => riverFailureStore.getState().setFailed(true));
+    expect(sideMenu()).toBeInTheDocument();
+    expect(sideMenuStore.getState().shown).toBe(false);
+    act(() => riverFailureStore.getState().setFailed(false));
+    expect(sideMenu()).toBeNull();
+  });
+
+  it("where this device's home hides the River, from the first drawing on", () => {
+    drawShell({ view: "sync", hides: ["journey"] });
+    expect(sideMenu()).toBeInTheDocument();
+  });
+
+  it("beside Keeperbook, and is gone again on the River", async () => {
+    drawShell();
+    await mapStands();
+    goTo("keeperbook");
+    expect(sideMenu()).toBeInTheDocument();
+    await screen.findByRole("region", { name: "The shelf" });
+    goTo(RIVER_VIEW);
+    expect(sideMenu()).toBeNull();
+  });
+
+  it("beside a view whose room could not be drawn", async () => {
+    drawShell();
+    await mapStands();
+    act(() => riverGroundStore.setState({ roomless: true }));
+    expect(sideMenu()).toBeInTheDocument();
+  });
+
+  it("after two seconds without an answer of what there is, and not a moment before", async () => {
+    vi.useFakeTimers();
+    const { registry } = shellRegistryStore.getState();
+    shellRegistryStore.setState({ registry: null });
+    drawShell();
+    act(() => void vi.advanceTimersByTime(MAP_COMES_MS - 1));
+    expect(menu.drawn).toBe(0);
+    act(() => void vi.advanceTimersByTime(1));
+    expect(sideMenu()).toBeInTheDocument();
+    vi.useRealTimers();
+    act(() => shellRegistryStore.setState({ registry }));
+    await mapStands();
+    expect(sideMenu()).toBeNull();
+  });
+
+  it("says so to whoever presses its chord there", async () => {
+    drawShell();
+    await mapStands();
+    goTo("keeperbook");
+    menuChord();
+    expect(sideMenuStore.getState()).toMatchObject({ shown: true, said: "" });
+    menuChord();
+    expect(sideMenu()).toBeInTheDocument();
+    expect(sideMenuStore.getState()).toMatchObject({ shown: false, said: "" });
+  });
+});
+
+describe("where the keyboard is as the menu goes", () => {
+  it("gives it to the stone, and in a view to where they were in it", async () => {
+    sideMenuKept(true);
+    drawShell();
+    await mapStands();
+    const inMenu = () => within(sideMenu() as HTMLElement).getByRole("button", { name: "Files" });
+    inMenu().focus();
+    menuChord();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        document.querySelector('[data-place="river"] [data-stone-button]'),
+      ),
+    );
+
+    menuChord();
+    expect(document.activeElement).toHaveAttribute("data-stone-button");
+    goTo("sync");
+    await waitFor(() => expect(roomBox()).not.toBeNull());
+    inMenu().focus();
+    menuChord();
+    await waitFor(() => expect(roomBox()).toContainElement(document.activeElement as HTMLElement));
+  });
+
+  it("gives it back to the line they were writing, when they came from there", async () => {
+    sideMenuKept(true);
+    drawShell({ beside: <textarea aria-label="Words" /> });
+    await mapStands();
+    const field = screen.getByRole("textbox", { name: "Words" });
+    const menu = within(sideMenu() as HTMLElement);
+    field.focus();
+    menu.getByRole("button", { name: "Files" }).focus();
+    menu.getByRole("button", { name: "Settings" }).focus();
+    menuChord();
+    await waitFor(() => expect(field).toHaveFocus());
+  });
+
+  it("takes a list of choices that is open with it, and leaves a dialog that is open where it is", async () => {
+    sideMenuKept(true);
+    accountsStore.getState().hydrateAll([bob]);
+    drawShell();
+    await mapStands();
+    const opener = screen.getByRole("button", { name: `Account menu for ${bob.userId}` });
+    opener.focus();
+    fireEvent.pointerDown(opener, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out…" }));
+    const dialog = await screen.findByRole("alertdialog");
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
+    act(() => showSideMenu(false));
+    expect(sideMenu()).toBeNull();
+    await settle();
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    // What opened it is gone: the stone has the focus then, and not nothing.
+    fireEvent.click(cancel);
+    await waitFor(() => expect(document.activeElement).toHaveAttribute("data-stone-button"));
+
+    act(() => showSideMenu(true));
+    const again = screen.getByRole("button", { name: `Account menu for ${bob.userId}` });
+    again.focus();
+    fireEvent.pointerDown(again, { button: 0, ctrlKey: false });
+    const item = await screen.findByRole("menuitem", { name: "Sign out…" });
+    item.focus();
+    menuChord(item);
+    expect(screen.queryByRole("menu")).toBeNull();
+    await waitFor(() => expect(document.activeElement).toHaveAttribute("data-stone-button"));
+  });
+});
+
+describe("without the menu, by the keyboard alone", () => {
+  /** What the menu draws here, but for the River they are on. */
+  const rows = () =>
+    presentViews(shellRegistryStore.getState().registry, capabilitiesStore.getState(), []).filter(
+      ({ id }) => id !== RIVER_VIEW,
+    );
+
+  it("leads to each row of the menu, from the map and from a view in full screen", async () => {
+    drawShell();
+    await mapStands();
+    const all = rows();
+    expect(all.length).toBeGreaterThan(8);
+    for (const { id, title } of all) {
+      const inView = roomBox();
+      // In full screen the view's own bar has the button, once that came.
+      const places =
+        inView?.dataset.size === "full"
+          ? await within(inView).findByRole("button", { name: /^Places/ })
+          : placesButton();
+      tabTo(() => places);
+      enterRow();
+      await screen.findByRole("list", { name: "Places" });
+      for (const letter of title.slice(0, 8)) press(letter);
+      await waitFor(() =>
+        expect((document.activeElement as HTMLElement).dataset.listed).toBe(`view:${id}`),
+      );
+      const listed = document.activeElement as HTMLElement;
+      // A thing with a stone goes there; its view is the row's second act, by Shift Enter.
+      const isRoom = within(listed.closest(".places-row") as HTMLElement).queryByRole("button", {
+        name: /^Full screen/,
+      });
+      if (isRoom === null) enterRow();
+      else press("Enter", { shiftKey: true });
+      await waitFor(() => expect(primaryViewStore.getState().view).toBe(id));
+      expect(list()).toBeNull();
+      if (id === "keeperbook") {
+        // Their own view has no `Places` yet: the menu is there, and leads out.
+        const river = within(sideMenu() as HTMLElement).getByRole("button", { name: "River" });
+        tabTo(() => river);
+        fireEvent.click(river);
+        await mapStands();
+        continue;
+      }
+      expect(sideMenu()).toBeNull();
+      await waitFor(() => expect(roomBox()?.dataset.room).toBe(id));
+      await settle(0);
+    }
+    // A dozen views, each with its pane.
+  }, 90_000);
+
+  it("leads to every act of the menu's foot by Options", async () => {
+    accountsStore.getState().hydrateAll([bob]);
+    drawShell();
+    await mapStands();
+    tabTo(options);
+    enterRow();
+    await screen.findByRole("menu");
+    const met = new Set<string>();
+    const name = () => {
+      const { activeElement: on } = document;
+      return on?.getAttribute("aria-label") ?? on?.textContent ?? "";
+    };
+    for (let step = 0; step < 80 && !met.has(name()); step += 1) {
+      met.add(name());
+      if (name().startsWith(bob.userId)) press("ArrowRight");
+      press("ArrowDown");
+    }
+    for (const act of [
+      `Filter inbox to ${bob.userId}`,
+      "Settings",
+      "Sign out…",
+      "Add account",
+      "Incognito for everyone",
+      "Do not disturb",
+      "Side menu",
+    ])
+      expect([...met]).toContain(act);
+    // Of one account, which says which of its three kinds it is once that was read.
+    expect([...met].some((one) => /^Incognito(,|$)/.test(one))).toBe(true);
+  });
+
+  it("opens `Places` also where no drive is on this device", async () => {
+    drawShell({ drives: { domains: [] } });
+    await screen.findByText("No drive is on this device.");
+    expect(sideMenu()).toBeNull();
+    tabTo(placesButton);
+    enterRow();
+    expect(await screen.findByRole("list", { name: "Places" })).toBeInTheDocument();
+    fireEvent.click(within(list() as HTMLElement).getByRole("button", { name: /^Files/ }));
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe("files"));
+  });
+});
+
+describe("the room it leaves", () => {
+  const band = () => [...document.querySelectorAll("[data-tauri-drag-region]")];
+
+  it("gives a Mac's band one colour, and two again beside the menu", async () => {
+    drawShell({ can: { overlayTitleBar: true } });
+    await mapStands();
+    expect(band()).toHaveLength(1);
+    expect(band()[0]).toHaveClass("bg-background", "flex-1");
+    menuChord();
+    expect(band()).toHaveLength(2);
+    expect(band()[0]).toHaveClass("bg-sidebar");
+  });
+
+  it("keeps the view and the map mounted as it goes and comes", async () => {
+    act(() => chooseRoomSize("sync", false));
+    drawShell();
+    await mapStands();
+    goTo("sync");
+    await waitFor(() => expect(roomBox()).not.toBeNull());
+    const [view, map] = [roomBox(), document.querySelector(".journey-view")];
+    menuChord();
+    menuChord();
+    expect(roomBox()).toBe(view);
+    expect(document.querySelector(".journey-view")).toBe(map);
+    expect(standsOn()).toBeNull();
+  });
+});

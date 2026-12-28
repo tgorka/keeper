@@ -76,6 +76,7 @@ import {
   voiceHotkeyGet,
   voiceHotkeySet,
 } from "@/lib/ipc/client";
+import { sideMenuChord } from "@/lib/side-menu";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useSettingLocked } from "@/lib/stores/config-layers";
@@ -86,6 +87,7 @@ import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-
 import { ANDROID_FACTS, DESKTOP_FACTS } from "@/lib/stores/platform";
 import { ensureRecordingSettingsHydrated } from "@/lib/stores/recording-settings";
 import { presentSections, useShellRegistry } from "@/lib/stores/shell-registry";
+import { showSideMenu, useSideMenu } from "@/lib/stores/side-menu";
 import { verificationStore } from "@/lib/stores/verification";
 import { useVoiceStore } from "@/lib/stores/voice";
 import { wizardStore } from "@/lib/stores/wizard";
@@ -656,6 +658,28 @@ const DOCK_BADGE_OPTIONS: ReadonlyArray<{ value: DockBadgeMode; label: string }>
   { value: "off", label: "Off" },
 ];
 
+/** Whether the side menu stands beside the River (all-in-river E04-REQ-04): this device's, and in no file of settings. */
+function SideMenuRow() {
+  const shown = useSideMenu((s) => s.shown);
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between gap-2">
+        <Label htmlFor="side-menu">Show side menu</Label>
+        <Switch
+          id="side-menu"
+          aria-describedby="side-menu-about"
+          checked={shown}
+          onCheckedChange={(next) => showSideMenu(next)}
+        />
+      </div>
+      <p id="side-menu-about" className="text-muted-foreground">
+        On the River, Places has every view. {sideMenuChord()} shows the menu and hides it. Where
+        the River is not there, the menu always is.
+      </p>
+    </div>
+  );
+}
+
 /**
  * Background & dock section (Story 10.3, FR-53): a dock-badge-mode `RadioGroup` (all
  * unreads / mentions only / off), a "Launch at login" `Switch` (off by default, backed by
@@ -835,6 +859,7 @@ export function BackgroundSection({ open }: { open: boolean }) {
           </div>
         </div>
       )}
+      <SideMenuRow />
       <p className="text-muted-foreground">{BACKGROUND_QUIT_SENTENCE}</p>
       <WindowLaunchSettings open={open} />
     </div>

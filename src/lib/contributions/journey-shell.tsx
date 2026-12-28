@@ -65,6 +65,7 @@ import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, drawnStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { toggleSideMenu } from "@/lib/side-menu";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
@@ -74,6 +75,7 @@ import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
+import { sideMenuStore } from "@/lib/stores/side-menu";
 
 export { companionShell, setSubjectLoaderForTest };
 
@@ -280,6 +282,7 @@ export const desktopJourneyShell: JourneyShell = {
   placesList,
   Line,
   Accounts: AccountsInOptions,
+  sideMenu: { shown: () => sideMenuStore.getState().shown, toggle: toggleSideMenu },
   say: (sentence) => void toast(sentence, { id: "journey-says" }),
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);
@@ -352,6 +355,7 @@ export const phoneJourneyShell: JourneyShell = {
   placesList: undefined,
   Line: undefined,
   Accounts: undefined,
+  sideMenu: undefined,
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,
@@ -396,6 +400,7 @@ export const detachedJourneyShell: JourneyShell = {
   placesList: undefined,
   Line: undefined,
   Accounts: undefined,
+  sideMenu: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
   notes: undefined,

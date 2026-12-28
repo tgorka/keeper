@@ -45,6 +45,22 @@
   max-height: 60vh;
 }
 
+/* On a map without a stone: no drive is on this device, or none has come yet. */
+.journey-map > .places-list-plain {
+  position: absolute;
+  z-index: 3;
+  top: 72px;
+  right: 16px;
+  left: 16px;
+  max-height: calc(100% - 96px);
+  margin-inline: auto;
+  border: 1px solid var(--places-line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: color-mix(in srgb, var(--river-pill) 94%, black);
+  color: var(--places-ink);
+}
+
 .places-head {
   display: flex;
   flex: none;

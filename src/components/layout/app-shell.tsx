@@ -31,6 +31,7 @@ import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
 import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import { useSearchShortcuts } from "@/hooks/use-search-shortcuts";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useSideMenuShortcut, useSideMenuShows } from "@/hooks/use-side-menu";
 import { useEditorsKey } from "@/hooks/use-turn";
 import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
@@ -55,6 +56,7 @@ import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import { useHasApprovals } from "@/lib/stores/proposed-drafts";
 import { useSearchStore } from "@/lib/stores/search";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
+import { useSideMenu } from "@/lib/stores/side-menu";
 import { hydrateSidebarFold, sidebarFoldStore, useSidebarFold } from "@/lib/stores/sidebar-fold";
 import { useOpenTranscriptPath } from "@/lib/stores/transcription";
 import { useVerificationModalOpen } from "@/lib/stores/verification";
@@ -277,7 +279,7 @@ export function AppShell() {
   const view = activeView?.component !== null ? activeView : undefined;
   // The River is the ground of the views in `ROOMS` where this device has it (D-123): they stand over it, in the same place of the
   // page, so that it is one mount through all of them. When the River is not ready yet or not here (absent, hidden by home, or failed),
-  // views open directly without `<Ground>` and the side menu stays visible (E01-REQ-11).
+  // views open directly without `<Ground>` (E01-REQ-11).
   const riverState = useRiverState();
   useEffect(() => () => riverFailureStore.getState().setFailed(false), []);
   const riverHere = riverState === "there";
@@ -293,6 +295,10 @@ export function AppShell() {
   const phoneLayout =
     phone &&
     (isReducedCapabilityPlatform(capabilityState) || (view?.id !== "journey" && !companionHere));
+  // The side menu is hidden where `Places` holds all of it, unless this device's person wants it; never where nothing else leads out.
+  const menuShows = useSideMenuShows(inGround);
+  useSideMenuShortcut(!phoneLayout);
+  const menuSaid = useSideMenu((s) => s.said);
   // Whether ANY panel is holding something (Story 59.13).
   //
   // It decides whether the strip is mounted at all beside a view whose
@@ -413,7 +419,7 @@ export function AppShell() {
             black bar in dark, and that is the whole of the reported black strip. */}
         {overlayTitleBar && (
           <div className="flex h-7 shrink-0">
-            {!phone && (
+            {!phone && menuShows && (
               // biome-ignore lint/a11y/noStaticElementInteractions: the band is window chrome with no accessible semantics — an empty 28px strip whose only affordance is dragging the window with a pointer, which has no keyboard or AT analogue (the OS moves windows through its own Window menu).
               <div
                 data-tauri-drag-region
@@ -444,6 +450,11 @@ export function AppShell() {
         {capabilityState.capabilities.recording && hidden.includes("recording") && (
           <HiddenRecordingBanner />
         )}
+        {!phoneLayout && (
+          <p role="status" className="sr-only">
+            {menuSaid}
+          </p>
+        )}
         <div className="flex min-h-0 min-w-0 flex-1" key={editors}>
           {phoneLayout ? (
             // The single-pane stack replaces the sidebar + panes row (Story
@@ -458,12 +469,14 @@ export function AppShell() {
                   the control is absent rather than present-and-inert. A
                   disabled button whose only answer is "your window is too
                   narrow" is a worse answer than no button. */}
-              <SystemHints.Provider value={companionHere}>
-                <SidebarPane
-                  collapsed={companionHere ? !menuBeside : sidebarCollapsed}
-                  onToggleFold={narrow ? null : companionHere ? toggleBeside : toggleFold}
-                />
-              </SystemHints.Provider>
+              {menuShows && (
+                <SystemHints.Provider value={companionHere}>
+                  <SidebarPane
+                    collapsed={companionHere ? !menuBeside : sidebarCollapsed}
+                    onToggleFold={narrow ? null : companionHere ? toggleBeside : toggleFold}
+                  />
+                </SystemHints.Provider>
+              )}
               {companionHere ? (
                 <LazyCompanionView />
               ) : inGround ? (

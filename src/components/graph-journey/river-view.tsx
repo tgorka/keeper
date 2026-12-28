@@ -88,6 +88,7 @@ import {
   useRequestedPlace,
 } from "@/lib/places/requested-place";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
+import { RIVER_HOME } from "@/lib/room/river-home";
 import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
@@ -279,8 +280,6 @@ const faceRect = (
 const FILTER_FIELD = "[data-filter-field]";
 /** The search stone when it stands in the river. */
 const FOUND_STONE = "[data-search-answer]";
-/** What takes focus on whatever stands in the river: the stone's name. */
-const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
 /** How long the first landscape may take to be decoded and to fade in. */
 const ARRIVES_MS = 1_500;
 /** How long a row that is come back to may take to be listed. */
@@ -4932,6 +4931,24 @@ export default function RiverView({
         : { ...PLACE_STONE_VM.node, title: named.title };
   askLiveRef.current.crumbs = crumbs;
   askLiveRef.current.lastCrumb = lastCrumb;
+  const listOn = (rock?: Rect) =>
+    PlacesList && (
+      <PlacesList
+        places={places.byId}
+        map={
+          rock && {
+            rock,
+            Glyph: PlaceGlyph,
+            List: FaceList,
+            room,
+            standing: onPlace,
+            turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
+            leaving: leaveList,
+          }
+        }
+        onClose={() => setListing(false)}
+      />
+    );
 
   return (
     <DriveLookContext value={look}>
@@ -5198,6 +5215,8 @@ export default function RiverView({
                   )}
                 </div>
               )}
+              {/* There is no rock without a drive, and `Places` leads on all the same. */}
+              {frame === null && overStone && listOn()}
               {frame !== null && (
                 <JourneyMap
                   connections={Connections}
@@ -5377,25 +5396,7 @@ export default function RiverView({
                   onFace={file.setFace}
                   room={roomHere}
                   hideMultiRocks={fileWay > 0 || overStone}
-                  list={
-                    overStone
-                      ? (rock) => (
-                          <PlacesList
-                            places={places.byId}
-                            map={{
-                              rock,
-                              Glyph: PlaceGlyph,
-                              List: FaceList,
-                              room,
-                              standing: onPlace,
-                              turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
-                              leaving: leaveList,
-                            }}
-                            onClose={() => setListing(false)}
-                          />
-                        )
-                      : null
-                  }
+                  list={overStone ? listOn : null}
                   onAskBeside={setAskBeside}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
