@@ -29,6 +29,53 @@
   color: var(--river-lantern-pane);
   border-color: var(--river-edge-links-to);
 }
+/* The line and `Places`, which any view in full screen has (`needs-line.tsx`). The bar is dark in either theme, and so are their
+ * colours here. The line gives way first, to an ellipsis, and then the chord's label. */
+.companion-bar[data-slot="companion-bar"] {
+  container-type: inline-size;
+}
+.companion-end {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.companion-bar .needs-line {
+  --needs-ink: var(--river-edge-contains);
+  --needs-ground: var(--river-pill);
+  --needs-ring: var(--river-lantern-pane);
+  --needs-warn: var(--river-lantern);
+  --needs-live: var(--place-live);
+}
+.companion-bar .needs-line > button {
+  height: 32px;
+  border-color: color-mix(in srgb, var(--river-edge-contains) 18%, transparent);
+  border-radius: 6px;
+  background: var(--river-pill);
+}
+.companion-bar .room-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  border-width: 1px;
+  border-radius: 6px;
+  padding-inline: 10px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.companion-bar .room-button svg {
+  width: 16px;
+  height: 16px;
+}
+@container (max-width: 900px) {
+  [data-slot="companion-bar"]:has(.needs-go) .companion-key {
+    display: none;
+  }
+}
 .companion-bar button:hover {
   color: var(--river-lantern-pane);
   background: var(--river-scrim-strong);

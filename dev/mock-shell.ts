@@ -1443,12 +1443,21 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
 /** What `shell_registry` answers here: the committed snapshot (story 124.1). */
 export const MOCK_SHELL_REGISTRY = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
 
+/**
+ * `?joins=600`: the River joins that many milliseconds after the page first asked for the registry, as on a real start, where that
+ * answer comes before this device's drives are bound. Without it the committed registry is there from the first answer on and never moves.
+ */
+const riverJoinsMs = Number(new URLSearchParams(window.location.search).get("joins") ?? 0);
+let registryAskedAt: number | null = null;
+/** How long the River is still to come; from the first question on, however slow the page was until then. */
+const riverComesIn = (): number => {
+  registryAskedAt ??= performance.now();
+  return registryAskedAt + riverJoinsMs - performance.now();
+};
+
 const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
   build_commit: "0000000mock",
-  shell_registry: MOCK_SHELL_REGISTRY,
-  // The committed registry never moves here: the follow is registered and never told.
-  shell_registry_follow: null,
   // A few registry actions for the palette and the ⌘? sheet, their chords
   // spelled as Rust spells them for this build (`chord_label`: the Mac's
   // glyphs, or Linux's Alt/Ctrl+Alt). A viewing aid; the Rust tests own it.
@@ -13505,6 +13514,19 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     sheets: null,
   }),
   // The optional account (Epic 82) — see the fixtures above HANDLERS.
+  shell_registry: () =>
+    riverComesIn() <= 0
+      ? MOCK_SHELL_REGISTRY
+      : {
+          ...MOCK_SHELL_REGISTRY,
+          views: MOCK_SHELL_REGISTRY.views.filter(({ id }) => id !== "journey"),
+        },
+  shell_registry_follow: (payload) => {
+    const follower = payload.onChange as MockChannel<number>;
+    const later = riverComesIn();
+    if (later > 0) setTimeout(() => follower.onmessage?.(1), later + 20);
+    return null;
+  },
   account_state: () => accountVm,
   account_subscribe: (payload) => {
     accountWatcher = payload.channel as MockChannel<OrgAccountVm>;

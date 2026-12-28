@@ -54,6 +54,8 @@ export interface JourneyViewProps extends RiverViewProps {
    * Left unset by detached windows and the web build so this wrapper stays decoupled from shell stores.
    */
   recovery?: JourneyRecovery;
+  /** What the main window says under the loading sentence, once that has stood for a while. */
+  meanwhile?: ReactNode;
 }
 
 /**
@@ -81,6 +83,26 @@ function nextGeneration(view: LazyExoticComponent<ComponentType<RiverViewProps>>
 
 /** What shows while the journey's chunk loads. */
 export const JOURNEY_LOADING_SENTENCE = "Opening the river map…";
+/** The same while the River itself is on its way, at a start (`app-shell.tsx`): one face from the first moment to the map. */
+export const JourneyLoading = ({
+  known = true,
+  children,
+}: {
+  /** `false` while it is not known whether it is the River that opens: the sentence's place is kept, and nothing says so. */
+  known?: boolean;
+  children?: ReactNode;
+}) => (
+  <section
+    aria-busy="true"
+    aria-label={known ? "River" : undefined}
+    className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm"
+  >
+    <p className="relative">
+      {known ? JOURNEY_LOADING_SENTENCE : "\u00a0"}
+      {children}
+    </p>
+  </section>
+);
 /** What shows when the chunk could not load or the map threw. */
 export const JOURNEY_FAILED_SENTENCE = "The river map could not open.";
 
@@ -217,7 +239,7 @@ function RiverReady({ onReady }: { onReady?: () => void }) {
   return null;
 }
 
-export function JourneyView({ crumb, onFailed, recovery, ...props }: JourneyViewProps) {
+export function JourneyView({ crumb, onFailed, recovery, meanwhile, ...props }: JourneyViewProps) {
   // Retry remounts the boundary, whose render then reads the generation a failure started.
   // Failure clears only once `<View />` actually resolves and commits (`RiverReady`), so an async
   // retry never flickers back to `"there"` before the chunk succeeds.
@@ -238,13 +260,7 @@ export function JourneyView({ crumb, onFailed, recovery, ...props }: JourneyView
         fallback={
           <>
             {crumb}
-            <section
-              aria-busy="true"
-              aria-label="River"
-              className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm"
-            >
-              {JOURNEY_LOADING_SENTENCE}
-            </section>
+            <JourneyLoading>{meanwhile}</JourneyLoading>
           </>
         }
       >

@@ -4,11 +4,15 @@
  * they were; inside its client the shell hears that key, and the keyboard then stays in the client.
  * Where the shell cannot make the view, nothing is asked of it; the keys that are down are followed all the
  * same, for the focus that goes back to a control of keeper's waits for them everywhere.
+ *
+ * It also follows the companion for as long as it stands: its list, who needs the person, whether it is switched on. The menu's entry
+ * did, and a window without the menu would know none of it.
  */
 import { useEffect } from "react";
 import { useMedia } from "@/hooks/use-media";
 import { underDialog } from "@/lib/chord";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { lookAtCompanion, useCompanion, watchCompanion } from "@/lib/stores/companion";
 import {
   canBeMade,
   followCompanionInside,
@@ -16,10 +20,24 @@ import {
   NARROW,
   toggleCompanion,
   useCompanionInside,
+  useOpensHere,
 } from "@/lib/stores/companion-inside";
+
+function useFollowed(): void {
+  const here = useOpensHere();
+  const on = useCompanion((s) => s.on);
+  const told = useCompanion((s) => s.told);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `told` is the ask to look again.
+  useEffect(() => {
+    if (here) void lookAtCompanion();
+  }, [here, told]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: as above.
+  useEffect(() => (here && on === true ? watchCompanion() : undefined), [here, on, told]);
+}
 
 export function useCompanionInsideHere(): void {
   const made = useCapabilitiesStore((s) => canBeMade(s.capabilities));
+  useFollowed();
   useEffect(followKeys, []);
   useEffect(() => {
     if (!made) return;

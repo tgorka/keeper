@@ -160,12 +160,16 @@ describe("the question about unsaved words hears only what was meant for it", ()
 
   it("not the second click of two on what led to it, though it falls on Discard", async () => {
     await inTheFile();
+    // By when the hand made it, and not by how long this machine takes to draw the question.
+    const pressed = performance.now();
+    const second = () => lateClick(discard(), performance.now() - pressed);
     fireEvent.click(flag("Recordings"), { detail: 1 });
     await waitFor(() => expect(question()).not.toBeNull());
-    fireEvent.click(discard(), { detail: 2 });
-    await settle(600);
+    second();
+    expect(question()).not.toBeNull();
     // On a slow machine it is heard late, and is the second of two all the same.
-    lateClick(discard(), 550);
+    await settle(600);
+    second();
     expect(question()).not.toBeNull();
     fireEvent.click(discard(), { detail: 1 });
     await waitFor(() => expect(question()).toBeNull());
