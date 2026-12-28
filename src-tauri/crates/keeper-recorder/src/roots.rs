@@ -902,6 +902,7 @@ mod tests {
                 end_ts: None,
                 durability: None,
                 profile_id: None,
+                folders: None,
                 limit: None,
             },
         )
@@ -932,6 +933,7 @@ mod tests {
             end_ts: None,
             durability: None,
             profile_id: None,
+            folders: None,
             limit: None,
         };
 
@@ -1205,6 +1207,7 @@ mod tests {
             end_ts: None,
             durability: None,
             profile_id: None,
+            folders: None,
             limit: None,
         };
         let row = search_recordings_in(&data, &roots, every.clone())
