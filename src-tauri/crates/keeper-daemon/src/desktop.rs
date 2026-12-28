@@ -1103,6 +1103,18 @@ impl Dispatch for LiveDispatch {
         Dispatch::call(&wire, door, call_id, operation, input)
     }
 
+    fn call_from(
+        &self,
+        door: Door,
+        t3_thread: Option<Arc<str>>,
+        call_id: &str,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> BoxFuture<'static, Reply> {
+        let wire: WireDispatcher = self.0.call_dispatcher();
+        Dispatch::call_from(&wire, door, t3_thread, call_id, operation, input)
+    }
+
     fn watch(&self, door: Door, operation: &str, input: serde_json::Value) -> Stream {
         Dispatch::watch(&self.0.wire(), door, operation, input)
     }

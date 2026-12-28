@@ -41,6 +41,8 @@ One JSON object per line, ended by `\n`. Each side's first line is `hello`:
 {"type":"hello","wire":"keeper.wire.v1","app_version":"0.12.0","catalogue_digest":"…","max_line_bytes":4194304,"max_in_flight":64}
 ```
 
+A client that T3 started in a conversation may say so with `"t3_thread":"<its id>"` in its `hello` (at most 512 ASCII letters, digits and `-._~:%`, a letter or a digit first). keeper shows it at a panel drawn over that connection as what T3 told, and nothing else reads it: it proves nothing, no answer depends on it, and one of another shape is passed over. `keeper-cli mcp` reads it from `T3CODE_THREAD_ID`, the one variable of T3's that passes when the program clears its environment, and only where it has that shape.
+
 Then the client sends `call`, `watch`, `describe` or `cancel`, each naming its call by a `call_id` (a ULID, upper case), many at once on one connection:
 
 ```json
