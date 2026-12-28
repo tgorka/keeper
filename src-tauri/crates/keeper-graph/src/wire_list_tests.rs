@@ -1406,4 +1406,13 @@ fn budget_protects_guidance_create_content_old_and_clears_hand_in_on_left_out() 
     assert!(kept.iter().all(|e| e.left_out == Some(true)));
     assert!(kept.iter().all(|e| e.hand_in.is_none()));
     assert!(weighs(&kept) < 5_000, "{}", weighs(&kept));
+
+    // 5) Stripping a Guidance entry in the priority pass after loop 1 saturated list_left must not overshoot list_left.
+    let mut mixed = vec![guidance_create(200)];
+    for _ in 0..6 {
+        mixed.push(heavy("open", 0, 5_000));
+    }
+    mixed.push(heavy("approved", 0, 10));
+    let kept = within_budget(mixed, 50, 1_500);
+    assert!(kept.iter().all(|e| e.status == "open"));
 }

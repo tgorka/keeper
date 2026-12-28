@@ -114,10 +114,20 @@ function goOn(from: WireProposalVm, decision: Decision, came: NonNullable<Came>)
   const state = proposedChangesStore.getState();
   if (came === "decided") sayDecided(`${SAID[decision]}: ${name}`);
   else if (!showsCard) {
-    const why = came === "refused" ? state.refused[keyOf(from)] : NOT_CONFIRMED;
-    const whileOpen =
-      current !== undefined && keyOf(current) === keyOf(from) && current.status === "open";
-    sayDecided(`${name}: ${why}`, came === "coming" ? { key: keyOf(from), whileOpen } : undefined);
+    const sameKey = current !== undefined && keyOf(current) === keyOf(from);
+    const alreadyDecided =
+      sameKey && (current.status === "approved" || current.status === "rejected");
+    if (!(came === "coming" && alreadyDecided)) {
+      const why = came === "refused" ? state.refused[keyOf(from)] : NOT_CONFIRMED;
+      const whileStatus =
+        sameKey && (current.status === "open" || current.status === "expired")
+          ? current.status
+          : undefined;
+      sayDecided(
+        `${name}: ${why}`,
+        came === "coming" ? { key: keyOf(from), whileStatus } : undefined,
+      );
+    }
   }
   if (!isHere || came !== "decided") return;
   const at = entries.findIndex(({ proposalId }) => proposalId === from.proposalId);

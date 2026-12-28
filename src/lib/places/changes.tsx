@@ -130,7 +130,9 @@ function changeRow(
   { answers, go }: Pick<ChangesState, "answers" | "go">,
 ): PlaceRow {
   const { head, more, first } = changeSaid(proposal);
-  const weighs = WEIGHS.flatMap(([sentence, short]) => (first.includes(sentence) ? [short] : []));
+  const weighs = [
+    ...new Set(WEIGHS.flatMap(([sentence, short]) => (first.includes(sentence) ? [short] : []))),
+  ];
   // In the line that is shown whole: a long sentence is cut, and that there is more must not go with it.
   const and = more === 0 ? [] : [more === 1 ? "And one more change" : `And ${more} more changes`];
   return {
@@ -287,12 +289,13 @@ export function ChangesPlace() {
   useEffect(() => {
     const { of } = lastDecidedStore.getState();
     if (of === undefined) return;
-    const stillOpen =
-      !of.whileOpen ||
-      (proposals.value?.entries.some((one) => one.status === "open" && keyOf(one) === of.key) ??
-        false);
+    const match = proposals.value?.entries.find((one) => keyOf(one) === of.key);
+    const stillWaits =
+      of.whileStatus !== undefined
+        ? match?.status === of.whileStatus
+        : match?.status !== "approved" && match?.status !== "rejected";
     const stillComing = answers.decided[of.key]?.confirmed === "coming";
-    if (!stillOpen || !stillComing) sayDecided(null);
+    if (!stillWaits || !stillComing) sayDecided(null);
   }, [proposals, answers.decided]);
   // The place goes with its last change, but not from under a person.
   const [left, setLeft] = useState(0);

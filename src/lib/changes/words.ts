@@ -803,7 +803,11 @@ const everyName = ({ names, edges }: WireOperationVm): WireNameVm[] => [
  * The operations with every name that another thing on the card shares told apart: by the folder each lies in, where that is known
  * and differs, else by the id. A merge is mostly of two things of one name. What is compared is what a person sees.
  */
-const norm = (text: string): string => quoted(text).normalize("NFC");
+const norm = (text: string): string =>
+  quoted(text)
+    .normalize("NFC")
+    .replace(/ +/g, " ")
+    .replace(/[\uFE0E\uFE0F]/g, "");
 
 function toldApart(operations: readonly WireOperationVm[]): WireOperationVm[] {
   const folders = new Map<string, Map<string, string | undefined>>();

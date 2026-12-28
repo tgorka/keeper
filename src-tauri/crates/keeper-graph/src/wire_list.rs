@@ -346,32 +346,37 @@ pub(crate) fn within_budget(
 
     let mut now_left = now;
     // Priority pass: present texts of `create_content` on `Guidance` nodes.
-    for (idx, entry) in entries.iter_mut().enumerate() {
-        if !is_open(entry) || entry.left_out == Some(true) {
+    for idx in 0..entries.len() {
+        if !is_open(&entries[idx]) || entries[idx].left_out == Some(true) {
             continue;
         }
         if !saved[idx].iter().any(|(_, _, _, priority)| *priority) {
             continue;
         }
-        let before = bytes(entry);
+        let before = bytes(&entries[idx]);
         let mut need_now = 0usize;
         for (op_idx, val_idx, old, priority) in &saved[idx] {
             if *priority {
                 need_now = need_now.saturating_add(old.len());
-                entry.operations[*op_idx].values[*val_idx].old = Some(old.clone());
+                entries[idx].operations[*op_idx].values[*val_idx].old = Some(old.clone());
             }
         }
-        let after = bytes(entry);
+        let after = bytes(&entries[idx]);
         let delta = after.saturating_sub(before);
         if need_now <= now_left && delta <= list_left {
             now_left -= need_now;
             list_left -= delta;
             saved[idx].retain(|(_, _, _, priority)| !*priority);
         } else {
-            strip(entry);
+            strip(&mut entries[idx]);
             saved[idx].clear();
-            let stripped = bytes(entry);
-            list_left = list_left.saturating_add(before.saturating_sub(stripped));
+            list_left = list.saturating_sub(
+                entries
+                    .iter()
+                    .filter(|entry| is_open(entry))
+                    .map(bytes)
+                    .sum::<usize>(),
+            );
         }
     }
 

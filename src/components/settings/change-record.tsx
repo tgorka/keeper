@@ -51,7 +51,7 @@ export function keyedItems<T>(
  */
 export function QuotedData({ text }: { text: string }) {
   return (
-    <q className="box-decoration-clone rounded bg-muted px-1 py-px text-foreground">
+    <q className="box-decoration-clone whitespace-pre-wrap rounded bg-muted px-1 py-px text-foreground">
       <bdi>{quoted(text)}</bdi>
     </q>
   );

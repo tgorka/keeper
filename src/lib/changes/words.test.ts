@@ -709,6 +709,26 @@ describe("what the second review found", () => {
     );
     expect(nfc).toContain("(in “Home”)");
     expect(nfc).toContain("(in “Archive”)");
+    // Repeated ASCII spaces collapse visually in HTML and collide in toldApart (both titles and parent folders).
+    const spaces = merge(
+      name("My Notes", "Collection", { id: "id-sp1", folder: "Home" }),
+      name("My  Notes", "Collection", { id: "id-sp2", folder: "Decoy" }),
+    );
+    expect(spaces).toContain("(in “Home”)");
+    expect(spaces).toContain("(in “Decoy”)");
+    const spaceParents = merge(
+      name("Notes", "Collection", { id: "id-fp1", folder: "My Notes" }),
+      name("Notes", "Collection", { id: "id-fp2", folder: "My  Notes" }),
+    );
+    expect(spaceParents).toContain("“id-fp1”");
+    expect(spaceParents).toContain("“id-fp2”");
+    // Redundant emoji variation selector (\uFE0F) visually matches the bare emoji and collides in toldApart.
+    const emojiVs = merge(
+      name("📝 Notes", "Collection", { id: "id-e1", folder: "Home" }),
+      name("📝\uFE0F Notes", "Collection", { id: "id-e2", folder: "Decoy" }),
+    );
+    expect(emojiVs).toContain("(in “Home”)");
+    expect(emojiVs).toContain("(in “Decoy”)");
   });
 
   it("6: moving or deleting a folder with both own and parent rules warns", () => {

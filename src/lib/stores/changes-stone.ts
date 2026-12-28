@@ -13,8 +13,8 @@ export const changesDrill = drillOf<string>(CHANGES_PLACE_ID);
 
 export interface LastDecidedOf {
   key: string;
-  /** True while the change itself still waited in `open` when the pending answer came back. */
-  whileOpen: boolean;
+  /** Status the change still held when the pending answer came back (`"open"` or `"expired"`). */
+  whileStatus?: "open" | "expired";
 }
 
 /** `Approved: Archive “Old plan”`, or what came of an answer to a change that is not open any more, until the stone is left. */

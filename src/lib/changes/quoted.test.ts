@@ -30,6 +30,16 @@ describe("between quotation marks", () => {
     ],
     ["a bare variation selector", "\uFE0F", "[U+FE0F]"],
     [
+      "Mongolian FVS4 and unassigned default-ignorable code points",
+      "\u180FNotes\u2065\u{E0000}",
+      "[U+180F]Notes[U+2065][U+E0000]",
+    ],
+    [
+      "dangling emoji joiners and ZWNJ after emoji",
+      "📝\u200D Notes 📝\u200C Notes ❤️\u200D",
+      "📝[U+200D] Notes 📝[U+200C] Notes ❤️[U+200D]",
+    ],
+    [
       "non-ASCII space separators",
       "My\u00A0Notes\u200Ahere\u3000",
       "My[U+00A0]Notes[U+200A]here[U+3000]",
@@ -43,6 +53,7 @@ describe("between quotation marks", () => {
       "क्\u200Dष",
       "👩\u200D👧",
       "👩🏽\u200D🚀",
+      "👩\u200D⚕\uFE0F",
       "❤\uFE0F",
       "❤\uFE0F\u200D🔥",
       "My Notes",

@@ -52,7 +52,7 @@ function scrolls(box: HTMLElement | null) {
 const scroller = () => document.querySelector("[data-view]") as HTMLElement;
 const rectOf = (element: Element) => {
   if (element.matches("[data-over-card]"))
-    return { left: 0, top: view - 40, width: 400, height: 40 };
+    return { left: 0, top: view - 30, width: 400, height: 30 };
   if (element.matches("[data-view]")) return { left: 0, top: 0, width: 420, height: view };
   const card = { ...place, top: place.top - (scroller()?.scrollTop ?? 0) };
   if (element.closest("[data-buttons]") === null) return card;
@@ -230,11 +230,13 @@ describe("a card nobody sees", () => {
     const menu = document.createElement("div");
     menu.setAttribute("role", "menu");
     document.body.appendChild(menu);
-    // Dismisses immediately on mousedown, as RiverContextMenu does, before click runs (even within 10 ms).
+    // Dismisses immediately on mousedown, as RiverContextMenu does, before pointerup/click runs (even within 10 ms).
     act(() => {
       window.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
       window.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
       menu.remove();
+      window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
     });
     expect(click()).toBe(false);
     await pass(RIPE_MS - 50);
@@ -242,7 +244,8 @@ describe("a card nobody sees", () => {
     await pass(100);
     expect([still.ready, click()]).toEqual([true, true]);
 
-    // Even a slow (>500 ms) press that began while the menu was open and closed it on mousedown must not approve on release.
+    // Even a slow (>500 ms) press that began while the menu was open and closed it on mousedown must not approve on release,
+    // even if `says` updates in place while the pointer is held (and `ready` stays false while held).
     const slowMenu = document.createElement("div");
     slowMenu.setAttribute("role", "menu");
     document.body.appendChild(slowMenu);
@@ -251,7 +254,9 @@ describe("a card nobody sees", () => {
       window.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
       slowMenu.remove();
     });
+    rerender(<Card says="c" />);
     await pass(RIPE_MS + 100);
+    expect(still.ready).toBe(false);
     act(() => {
       window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
       window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
@@ -259,6 +264,39 @@ describe("a card nobody sees", () => {
     expect(click()).toBe(false);
     await pass(RIPE_MS + 50);
     expect(click()).toBe(true);
+
+    // An open modal overlay (`[aria-modal="true"]` / `[role="alertdialog"]`, e.g. AddAccountOverlay or InboxDropDialog)
+    // blocks the card when it is a sibling, even briefly between two looks, while a modal containing the card (SettingsDialog) does not.
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    rerender(<Card says="d" />);
+    await pass(2_000);
+    expect([still.ready, still.whole]).toEqual([false, false]);
+    modal.remove();
+    await pass(RIPE_MS - 50);
+    expect([still.ready, click()]).toEqual([false, false]);
+    await pass(100);
+    expect([still.ready, still.whole, click()]).toEqual([true, true, true]);
+
+    // Toggling aria-modal="true" briefly between looks also restarts the cooldown.
+    const toggling = document.createElement("div");
+    document.body.appendChild(toggling);
+    act(() => toggling.setAttribute("aria-modal", "true"));
+    await pass(20);
+    act(() => toggling.removeAttribute("aria-modal"));
+    await pass(RIPE_MS - 50);
+    expect(click()).toBe(false);
+    await pass(100);
+    expect(click()).toBe(true);
+    toggling.remove();
+
+    // A modal wrapping the card itself (like SettingsDialog) does not block its own card.
+    act(() => container.setAttribute("aria-modal", "true"));
+    await pass(LOOK_AGAIN);
+    expect([still.ready, click()]).toEqual([true, true]);
+    act(() => container.removeAttribute("aria-modal"));
 
     // A menu inside an inert layer does not block the active card.
     const hiddenLayer = document.createElement("div");
@@ -455,41 +493,39 @@ describe("a card longer than what shows of it", () => {
   });
 
   it("clips seen text above a sticky [data-over-card] alert until scrolled past it", async () => {
-    // Card has 500px total (end at 464px); view is 300px, and [data-over-card] hides bottom 40px (260..300).
+    // Card has 500px total (end at 464px); view is 300px, and [data-over-card] covers bottom 30px (270..300).
     place = { ...place, height: 500 };
     render(<Card says="a" overCard />);
     await pass(1_000);
-    // Initial visible above over-card: [0, 260]. Scrolling to 200 shows [200, 460] above over-card,
-    // leaving 460..464 still behind [data-over-card].
+    // At scrollTop=170, [170, 470] would cover 464 without [data-over-card]; with it at top=270, visible stops at 440 < 464.
+    await scroll(170);
+    await pass(500);
+    expect(still.whole).toBe(false);
+    // Scrolling to the bottom (scrollTop=200) lifts 464 above [data-over-card] (200+270=470 >= 464), marking it whole.
     await scroll(200);
-    await pass(500);
-    expect(still.whole).toBe(false);
-    // Grow slightly so scrollTop can move 20px more, lifting 464 above the alert.
-    place = { ...place, height: 540 };
-    await scroll(240);
-    await pass(500);
-    expect(still.whole).toBe(false);
-    // Now remove over-card (or scroll further past end): once every pixel above buttons is above over-card, whole is true.
-    place = { ...place, height: 500 };
-    await scroll(0);
-    const { rerender } = render(<Card says="b" overCard />);
-    await pass(1_000);
-    // Without over-card, [0, 300] + [200, 500] covers 464; WITH over-card at top=260, [0, 260] + [200, 460] stops at 460 < 464.
-    await scroll(200);
-    await pass(500);
-    expect(still.whole).toBe(false);
-    rerender(<Card says="b" overCard={false} />);
     await pass(500);
     expect(still.whole).toBe(true);
   });
 
-  it("resets whole when content above buttons expands at the same width (e.g. Show all)", async () => {
-    place = { ...place, height: 280 };
+  it("resets whole when content above buttons expands (same width, after resize, or with a scrollbar)", async () => {
+    place = { ...place, height: 240 };
     render(<Card says="a" />);
     await pass(1_000);
     expect(still.whole).toBe(true);
-    // Expanding content at the same width adds unread pixels below.
-    place = { ...place, height: 900 };
+    // 1) Pure resize / side-menu toggle keeps whole true, then expanding at the new width resets whole.
+    place = { ...place, width: 600, height: 220 };
+    await pass(LOOK_AGAIN);
+    expect(still.whole).toBe(true);
+    place = { ...place, width: 600, height: 900 };
+    await pass(LOOK_AGAIN);
+    expect(still.whole).toBe(false);
+    // 2) Expanding at the same tick as a vertical scrollbar narrows width by 15px also resets whole.
+    place = { ...place, width: 400, height: 240 };
+    cleanup();
+    render(<Card says="b" />);
+    await pass(1_000);
+    expect(still.whole).toBe(true);
+    place = { ...place, width: 385, height: 900 };
     await pass(LOOK_AGAIN);
     expect(still.whole).toBe(false);
   });

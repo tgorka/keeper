@@ -9,9 +9,14 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { read, ruleTextsUnknown, takenFrom } from "@/lib/changes/words";
+import { plain, read, ruleTextsUnknown, takenFrom } from "@/lib/changes/words";
 import { logFailure } from "@/lib/failure";
-import { type WireProposalsVm, type WireProposalVm, wireProposalDecide } from "@/lib/ipc/client";
+import {
+  type WireOperationVm,
+  type WireProposalsVm,
+  type WireProposalVm,
+  wireProposalDecide,
+} from "@/lib/ipc/client";
 
 export type Decision = "approve" | "reject";
 /** A change by what stood on the screen: another revision of it is another change. */
@@ -67,13 +72,30 @@ export const useProposedChanges = <T>(select: (state: ProposedChangesState) => T
 export const changedSince = ({ operations }: Pick<WireProposalVm, "operations">): boolean =>
   operations.some(({ changedSinceProposed }) => changedSinceProposed);
 
+const missingMergeEdge = ({ kind, values, edges = [] }: WireOperationVm): boolean => {
+  if (kind !== "merge_nodes") return false;
+  const raw = values.find(({ field }) => field === "edges")?.new;
+  const list = raw === undefined ? null : read(raw);
+  if (!Array.isArray(list)) return false;
+  const known = new Set(edges.map(({ id }) => id));
+  return list.some((one) => {
+    const id =
+      typeof one === "object" && one !== null && !Array.isArray(one) && "id" in one
+        ? plain((one as { id: unknown }).id)
+        : "";
+    return id === "" || !known.has(id);
+  });
+};
+
 /**
- * What the change is about and this device cannot name: also an end of a tie (or an edge operation without its endpoints) and the
- * file a text would be taken from, which `approvable` does not ask.
+ * What the change is about and this device cannot name: also an end of a tie (or an edge operation / merge edge without its
+ * endpoints) and the file a text would be taken from, which `approvable` does not ask.
  */
 export const notNamed = ({ operations, handIn }: WireProposalVm): boolean =>
   operations.some(
-    ({ kind, edges }) => kind.endsWith("_edge") && (edges === undefined || edges.length === 0),
+    (op) =>
+      (op.kind.endsWith("_edge") && (op.edges === undefined || op.edges.length === 0)) ||
+      missingMergeEdge(op),
   ) ||
   [
     ...operations.flatMap(({ names, edges = [] }) => [

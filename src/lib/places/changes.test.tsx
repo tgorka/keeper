@@ -990,6 +990,105 @@ describe("second review mends on the stone", () => {
       ),
     );
   });
+
+  it("blocks Approve on merge_nodes missing an edge in op.edges, preserves spaces in QuotedData, and deduplicates row warnings", async () => {
+    const mergeMissingEdge = change("p-merge-edge", {
+      operations: [
+        {
+          kind: "merge_nodes",
+          names: [
+            { id: "n1", title: "My  Notes", kind: "Collection" },
+            { id: "n2", title: "Old", kind: "Collection" },
+          ],
+          values: [
+            { field: "target_revision", old: null, new: JSON.stringify("1"), generated: false },
+            { field: "absorbed", old: null, new: JSON.stringify([{ id: "n2" }]), generated: false },
+            {
+              field: "edges",
+              old: null,
+              new: JSON.stringify([{ id: "e-missing" }]),
+              generated: false,
+            },
+          ],
+          changedSinceProposed: false,
+        },
+      ],
+    });
+    const dupRule = change("p-dup-rule", {
+      operations: [
+        {
+          kind: "create_content",
+          names: [{ id: "r1", title: "Rules", kind: "Guidance" }],
+          mentions: [{ id: "f1", title: "guide.md", kind: "Resource" }],
+          values: [
+            {
+              field: "body",
+              old: JSON.stringify([{ inline_text: "Existing rule." }]),
+              new: JSON.stringify({
+                external_ref: { kind: "internal", resource_node_id: "f1" },
+              }),
+              generated: false,
+            },
+          ],
+          changedSinceProposed: false,
+        },
+      ],
+    });
+    await show(mergeMissingEdge, dupRule);
+    const listRow = place()?.face.rows.find((row) => row.id === "p-dup-rule");
+    const count = listRow?.detail?.split("Silences a rule for agents").length ?? 0;
+    expect(count).toBe(2); // appears exactly once, not duplicated for TWO_TEXTS + TAKEN_TEXT
+
+    const card = await open("p-merge-edge");
+    expect(card.getByText(NOT_NAMED)).toBeInTheDocument();
+    expect(button("Approve")).toBeDisabled();
+    const qEl = screen.getByRole("article").querySelector("q");
+    expect(qEl?.className).toContain("whitespace-pre-wrap");
+  });
+
+  it("clears NOT_CONFIRMED when a rejected expired proposal confirms, and skips it if already decided in the stream", async () => {
+    let answer1: (one: WireDecisionVm) => void = () => {};
+    vi.mocked(wireProposalDecide).mockReturnValueOnce(
+      new Promise((resolve) => (answer1 = resolve)),
+    );
+    await show(
+      change("p1", { status: "expired", approvable: false }),
+      change("p2", { operations: [archive("Tides")] }),
+    );
+    act(() => changesDrill.open("p1", "p1"));
+    await screen.findByRole("article");
+    await calmly("Reject");
+    act(() => changesDrill.open("p2", "p2"));
+    await act(async () => answer1({ ok: true, sentence: "pending" }));
+    expect(
+      document.querySelector("[data-changes-stone-body] [role=status]")?.textContent,
+    ).toContain(NOT_CONFIRMED);
+    // Once Rust pushes p1 as rejected, the expired-rejection pending banner clears immediately.
+    say(
+      change("p1", { status: "rejected", approvable: false }),
+      change("p2", { operations: [archive("Tides")] }),
+    );
+    await waitFor(() =>
+      expect(document.querySelector("[data-changes-stone-body] [role=status]")?.textContent).toBe(
+        "",
+      ),
+    );
+
+    // If Rust already pushed p2 as approved before the pending decision reply resolves, never show NOT_CONFIRMED.
+    let answer2: (one: WireDecisionVm) => void = () => {};
+    vi.mocked(wireProposalDecide).mockReturnValueOnce(
+      new Promise((resolve) => (answer2 = resolve)),
+    );
+    say(change("p2", { operations: [archive("Tides")] }), change("p3"));
+    await calmly("Approve");
+    act(() => changesDrill.open("p3", "p3"));
+    say(
+      change("p2", { status: "approved", approvable: false, operations: [archive("Tides")] }),
+      change("p3"),
+    );
+    await act(async () => answer2({ ok: true, sentence: "pending" }));
+    expect(document.querySelector("[data-changes-stone-body] [role=status]")?.textContent).toBe("");
+  });
 });
 
 describe("a press that is no answer", () => {

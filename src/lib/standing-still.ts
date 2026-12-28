@@ -31,19 +31,24 @@ const LOOK_MS = 250;
 
 /** What takes a stone out of reach while something else stands over it: it stays where it stood, and nobody sees it. */
 const COVERED = '[inert], [aria-hidden="true"], [data-covered], [data-sunk], [data-listing]';
-const COVERS = ["inert", "aria-hidden", "data-covered", "data-sunk", "data-listing"];
+const OVERLAY = '[role="menu"], [role="alertdialog"], [aria-modal="true"]';
+const COVERS = ["inert", "aria-hidden", "data-covered", "data-sunk", "data-listing", "aria-modal"];
 
-/** Whether an active menu (`Options`, right-click, history) is open over the page. */
-function hasActiveMenu(): boolean {
-  for (const menu of document.querySelectorAll('[role="menu"]')) {
-    if (menu.closest(COVERED) === null) return true;
+/** Whether an active menu or modal overlay stands over `card` (excluding a dialog containing `card`, like SettingsDialog). */
+function hasActiveOverlay(card: Element): boolean {
+  for (const el of document.querySelectorAll(OVERLAY)) {
+    if (!el.contains(card) && el.closest(COVERED) === null) return true;
   }
   return false;
 }
 
 /** Where a card stands and how large it is, in whole pixels: what nobody sees is no movement. `null`: nobody sees the card. */
 function placeOf(card: Element): string | null {
-  if (document.visibilityState === "hidden" || card.closest(COVERED) !== null || hasActiveMenu())
+  if (
+    document.visibilityState === "hidden" ||
+    card.closest(COVERED) !== null ||
+    hasActiveOverlay(card)
+  )
     return null;
   const { left, top, width, height } = card.getBoundingClientRect();
   return [left, top, width, height].map(Math.round).join(" ");
@@ -97,11 +102,13 @@ export function useStandsStill(
   const cuts = useRef<readonly Element[]>([]);
   // Until then what `bringIntoSight` has just jumped to does not count as read, so the person sees it and "Read the rest first."
   const holdReadUntil = useRef(0);
+  // A pointer press that began while the card was covered holds the card unready across `says` updates until release.
+  const downCovered = useRef(false);
 
   const look = useCallback((): Seen => {
     const now = Date.now();
     const was = seen.current;
-    const place = card.current === null ? null : placeOf(card.current);
+    const place = card.current === null || downCovered.current ? null : placeOf(card.current);
     if (card.current === null || buttons.current === null || place === null) {
       seen.current = NOWHERE;
     } else {
@@ -116,14 +123,21 @@ export function useStandsStill(
       const end = buttons.current.getBoundingClientRect().top - top;
       const roundedWidth = Math.round(width);
       const roundedEnd = Math.round(end);
-      // Expanding content above the buttons at the same width (e.g. `Show all` in Settings) adds unread lines;
-      // reflowing at another width after it was all read keeps it read.
-      if (
-        read.current.unseen === null &&
-        read.current.width === roundedWidth &&
-        roundedEnd > read.current.end + 2
-      ) {
-        read.current = UNREAD;
+      // Expanding content above the buttons (e.g. `Show all` in Settings, even after a resize or scrollbar) adds unread lines;
+      // pure reflow at another width after it was all read keeps it read while keeping width/end current.
+      if (read.current.unseen === null) {
+        if (read.current.width === roundedWidth && roundedEnd > read.current.end + 2) {
+          read.current = UNREAD;
+        } else if (read.current.width !== roundedWidth) {
+          if (
+            roundedEnd > read.current.end + 2 &&
+            roundedWidth * roundedEnd > read.current.width * read.current.end * 1.5
+          ) {
+            read.current = UNREAD;
+          } else {
+            read.current = { ...read.current, width: roundedWidth, end: roundedEnd };
+          }
+        }
       }
       const span = spanInSight(card.current, cuts.current);
       if (read.current.unseen !== null && span !== null && now >= holdReadUntil.current) {
@@ -176,12 +190,12 @@ export function useStandsStill(
     resize();
     const resized = new ResizeObserver(resize);
     if (card.current !== null) resized.observe(card.current);
-    // Something may come over it and go again between two looks, including a menu mounted anywhere in the document.
-    const hasMenuNode = (nodes: NodeList): boolean => {
+    // Something may come over it and go again between two looks, including a menu or modal mounted anywhere in the document.
+    const hasOverlayNode = (nodes: NodeList): boolean => {
       for (const node of nodes) {
         if (
           node instanceof Element &&
-          (node.matches('[role="menu"]') || node.querySelector('[role="menu"]') !== null)
+          (node.matches(OVERLAY) || node.querySelector(OVERLAY) !== null)
         ) {
           return true;
         }
@@ -193,8 +207,8 @@ export function useStandsStill(
         records.some(
           (record) =>
             record.type === "attributes" ||
-            hasMenuNode(record.addedNodes) ||
-            hasMenuNode(record.removedNodes),
+            hasOverlayNode(record.addedNodes) ||
+            hasOverlayNode(record.removedNodes),
         )
       ) {
         watch();
@@ -206,27 +220,27 @@ export function useStandsStill(
       attributeFilter: COVERS,
       childList: true,
     });
-    let downCovered = false;
     const onDown = (event: Event) => {
+      if (event.type === "pointerdown") downCovered.current = false;
+      if (card.current !== null && placeOf(card.current) === null) downCovered.current = true;
       watch();
-      if (event.type === "pointerdown") downCovered = seen.current.place === null;
-      else if (seen.current.place === null) downCovered = true;
     };
     const onUp = () => {
-      if (!downCovered) return;
-      downCovered = false;
+      if (!downCovered.current) return;
+      downCovered.current = false;
       seen.current = NOWHERE;
       watch();
     };
-    const clearDown = () => {
-      downCovered = false;
+    const onMove = (event: Event) => {
+      if (downCovered.current && (event as PointerEvent).buttons === 0) onUp();
     };
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("mousedown", onDown, true);
     window.addEventListener("pointerup", onUp, true);
     window.addEventListener("mouseup", onUp, true);
-    window.addEventListener("pointercancel", clearDown, true);
-    window.addEventListener("blur", clearDown);
+    window.addEventListener("pointercancel", onUp, true);
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("blur", onUp);
     window.addEventListener("scroll", watch, true);
     window.addEventListener("resize", resize);
     document.addEventListener("visibilitychange", watch);
@@ -239,8 +253,9 @@ export function useStandsStill(
       window.removeEventListener("mousedown", onDown, true);
       window.removeEventListener("pointerup", onUp, true);
       window.removeEventListener("mouseup", onUp, true);
-      window.removeEventListener("pointercancel", clearDown, true);
-      window.removeEventListener("blur", clearDown);
+      window.removeEventListener("pointercancel", onUp, true);
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("blur", onUp);
       window.removeEventListener("scroll", watch, true);
       window.removeEventListener("resize", resize);
       document.removeEventListener("visibilitychange", watch);
