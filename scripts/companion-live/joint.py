@@ -294,16 +294,7 @@ class Whole(World):
             within,
         )
 
-    def side_menu(self):
-        """These scenarios go by keeper's side menu, which is hidden until somebody asks for it."""
-        kept = "(localStorage.getItem('keeper.cookies') ?? '').includes('keeper_side_menu=shown%3A1')"
-        wait("the map", lambda: self.own("document.querySelector('.journey-map') !== null"), 30)
-        if not self.own(kept):
-            self.key("alt+shift+b")
-        wait("the side menu", lambda: self.own(f"{kept} && document.querySelector('nav[aria-label=Views]') !== null"))
-
     def join(self):
-        self.side_menu()
         self.tap(self.named("Settings"))
         self.tap(self.named("Agents & voice"))
         self.tap(self.SWITCH)
@@ -321,14 +312,10 @@ class Whole(World):
         )
 
     def place_on_map(self, title):
-        """Go to a feature's stone from the map's own list of places."""
+        """Go to a feature's stone from the map's own menu."""
         self.go("River")
-        self.tap("document.getElementById('journey-places')", within=20)
-        self.tap(
-            "[...document.querySelectorAll('.places-go')].find((e) =>"
-            f" e.querySelector('.places-name')?.textContent === {json.dumps(title)})",
-            within=20,
-        )
+        self.tap(self.named("Options"), within=20)
+        self.tap(self.named(title, "[role=menuitem]"))
         wait(f"the stone {title}", lambda: self.text(".place-stone-title") == title)
 
     def map_row(self, title):
