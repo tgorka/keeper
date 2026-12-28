@@ -66,7 +66,13 @@ pub const DAEMON_AGENT_KEYS: &[&str] = &[
 ];
 
 /// Keys that are always device-local even outside `settings.travel.json`.
-const EXTRA_LOCAL_ONLY_KEYS: &[&str] = &["daemon.mode", "settings-device-id"];
+const EXTRA_LOCAL_ONLY_KEYS: &[&str] = &[
+    "daemon.mode",
+    "settings-device-id",
+    "account.settings_preview_opt_in",
+    "account.settings_preview_machine",
+    "account.settings_bound_device_id",
+];
 
 /// Substrings indicating a key name may hold credential/protection material
 /// that must never be echoed verbatim.
@@ -369,6 +375,17 @@ pub struct LocalSnapshot {
     /// Whether local file layers (`~/.keeper/keeper*.toml`,
     /// `settings/keeper.toml`) were actually loaded into `file_layer_pins`.
     pub file_layers_inspected: bool,
+    /// Whether machine-local catalog keys/values in `keeper_settings`,
+    /// `pending_changed`, and `synced_base` have been translated to portable
+    /// references using a live [`crate::Translate`] (`RecordCatalog`).
+    pub catalog_translated: bool,
+    /// Bare catalog-translated keys whose local stored key or value could not
+    /// be translated into a portable reference by the live catalog (so raw
+    /// machine-local IDs are never compared directly against account records).
+    pub untranslated_local_keys: BTreeSet<String>,
+    /// Bare catalog-translated keys whose remote account reference could not
+    /// resolve to a local drive/provider on this device in the live catalog.
+    pub untranslated_remote_keys: BTreeSet<String>,
     /// Effective device ID (`account.<id>.device_id`, `settings-device-id`, or
     /// legacy `sync.db` device row), if known.
     pub device_id: Option<String>,
@@ -1088,6 +1105,24 @@ impl EntrySlot {
     }
 }
 
+/// Computes live split-store divergences between `keeper.db` and
+/// `wire/state.db` across [`DAEMON_AGENT_KEYS`].
+#[must_use]
+pub fn compute_store_divergences(
+    keeper_settings: &BTreeMap<String, String>,
+    daemon_settings: &BTreeMap<String, String>,
+) -> BTreeMap<String, (Option<String>, Option<String>)> {
+    let mut divergences = BTreeMap::new();
+    for key in DAEMON_AGENT_KEYS {
+        let k_val = keeper_settings.get(*key).cloned();
+        let d_val = daemon_settings.get(*key).cloned();
+        if k_val != d_val && (k_val.is_some() || d_val.is_some()) {
+            divergences.insert((*key).to_owned(), (k_val, d_val));
+        }
+    }
+    divergences
+}
+
 /// Compute the dry-run diff between a device's read-only local snapshot and
 /// a slice of synced account records (assuming `AccountState::Synced`).
 #[must_use]
@@ -1393,6 +1428,9 @@ pub fn diff_with_context(
                         moved: local.moved,
                         in_pending_set,
                         split_store_drift,
+                        catalog_translated: local.catalog_translated,
+                        untranslated_local: local.untranslated_local_keys.contains(bare),
+                        untranslated_remote: local.untranslated_remote_keys.contains(bare),
                         policy,
                     })
                 }
@@ -1440,6 +1478,9 @@ struct EvalInput<'a> {
     moved: bool,
     in_pending_set: bool,
     split_store_drift: bool,
+    catalog_translated: bool,
+    untranslated_local: bool,
+    untranslated_remote: bool,
     policy: FirstSyncPolicy,
 }
 
@@ -1515,22 +1556,64 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
                 }
             }
             KeyCategory::ActiveWork => {
-                match active_work_transition(inp.bare, inp.local_val, Some(remote)) {
-                    ActiveWorkTransition::AlreadySame => (
-                        DiffOutcome::Unchanged,
-                        "Pin matches effective local setting.".to_owned(),
-                    ),
-                    ActiveWorkTransition::SafeDisable => (
-                        DiffOutcome::WouldApplyFromAccount,
-                        "Account pin disables active work; safe to apply.".to_owned(),
-                    ),
-                    ActiveWorkTransition::NeedsApproval(note) => {
-                        (DiffOutcome::RequiresApproval, note.to_owned())
+                if is_catalog_translated(inp.bare)
+                    && (inp.untranslated_remote
+                        || (inp.local_val.is_some()
+                            && (!inp.catalog_translated || inp.untranslated_local)))
+                {
+                    let note = if inp.bare == "notes.embedding_model" {
+                        EMBEDDING_APPROVAL_NOTE
+                    } else if inp.untranslated_remote {
+                        "Account pin references a drive or provider not present on this device; would remain unresolved until a matching local resource exists."
+                    } else {
+                        "Uses machine-local IDs locally vs portable reference on account; waits for explicit confirmation."
+                    };
+                    (DiffOutcome::RequiresApproval, note.to_owned())
+                } else {
+                    match active_work_transition(inp.bare, inp.local_val, Some(remote)) {
+                        ActiveWorkTransition::AlreadySame => (
+                            DiffOutcome::Unchanged,
+                            "Pin matches effective local setting.".to_owned(),
+                        ),
+                        ActiveWorkTransition::SafeDisable => (
+                            DiffOutcome::WouldApplyFromAccount,
+                            "Account pin disables active work; safe to apply.".to_owned(),
+                        ),
+                        ActiveWorkTransition::NeedsApproval(note) => {
+                            (DiffOutcome::RequiresApproval, note.to_owned())
+                        }
                     }
                 }
             }
             _ => {
-                if inp.local_val == Some(remote) {
+                if is_catalog_translated(inp.bare) {
+                    if inp.untranslated_remote {
+                        (
+                            DiffOutcome::RequiresApproval,
+                            "Account pin references a drive or provider not present on this device; would remain unresolved until a matching local resource exists."
+                                .to_owned(),
+                        )
+                    } else if inp.local_val.is_some()
+                        && (!inp.catalog_translated || inp.untranslated_local)
+                    {
+                        (
+                            DiffOutcome::RequiresApproval,
+                            "Uses machine-local ID locally vs portable reference on account; verify with live catalog."
+                                .to_owned(),
+                        )
+                    } else if inp.local_val == Some(remote) {
+                        (
+                            DiffOutcome::Unchanged,
+                            "Pin matches this device's current value.".to_owned(),
+                        )
+                    } else {
+                        (
+                            DiffOutcome::WouldApplyFromAccount,
+                            "Allowlisted account/device pin; overrides chosen preference unless a higher local file pins it."
+                                .to_owned(),
+                        )
+                    }
+                } else if inp.local_val == Some(remote) {
                     (
                         DiffOutcome::Unchanged,
                         "Pin matches this device's current value.".to_owned(),
@@ -1575,6 +1658,15 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
                 );
             }
             if inp.in_pending_set {
+                if is_catalog_translated(inp.bare)
+                    && (!inp.catalog_translated || inp.untranslated_local)
+                {
+                    return (
+                        DiffOutcome::RequiresApproval,
+                        "Pending local catalog reference could not be translated to a portable account reference; stays local and would not push."
+                            .to_owned(),
+                    );
+                }
                 if let Err(refusal) = validate_outbound(inp.bare, local) {
                     return refusal;
                 }
@@ -1615,10 +1707,62 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
                     FirstSyncPolicy::AccountWinsAll => {}
                 }
             }
-            evaluate_inbound_safety(inp.bare, inp.category, None, remote)
+            evaluate_inbound_safety_with_catalog(
+                inp.bare,
+                inp.category,
+                None,
+                remote,
+                inp.catalog_translated,
+                inp.untranslated_local,
+                inp.untranslated_remote,
+            )
         }
 
         (Some(local), Some(remote)) => {
+            if is_catalog_translated(inp.bare) {
+                if !inp.catalog_translated || inp.untranslated_local {
+                    if !inp.catalog_translated && local == remote {
+                        // Exact string match only when offline literal equals
+                        // (e.g., empty string or already-portable sentinel).
+                        return if inp.split_store_drift {
+                            (
+                                DiffOutcome::Unchanged,
+                                "Live daemon value already matches account (stale keeper.db copy only)."
+                                    .to_owned(),
+                            )
+                        } else {
+                            (
+                                DiffOutcome::Unchanged,
+                                "Already matches account.".to_owned(),
+                            )
+                        };
+                    }
+                    return match inp.category {
+                        KeyCategory::ActiveWork => {
+                            let note = if inp.bare == "notes.embedding_model" {
+                                EMBEDDING_APPROVAL_NOTE
+                            } else {
+                                "Uses machine-local IDs locally vs portable reference on account (not directly comparable without live catalog) and starts active work; waits for explicit confirmation."
+                            };
+                            (DiffOutcome::RequiresApproval, note.to_owned())
+                        }
+                        _ => (
+                            DiffOutcome::RequiresApproval,
+                            "Uses machine-local ID locally vs portable reference on account; not comparable offline without live catalog translation."
+                                .to_owned(),
+                        ),
+                    };
+                }
+                if inp.untranslated_remote {
+                    let note = if inp.bare == "notes.embedding_model" {
+                        EMBEDDING_APPROVAL_NOTE
+                    } else {
+                        "Account references a drive or provider not present on this device; would remain unresolved until a matching local resource exists."
+                    };
+                    return (DiffOutcome::RequiresApproval, note.to_owned());
+                }
+            }
+
             if local == remote {
                 return if inp.split_store_drift {
                     (
@@ -1631,24 +1775,6 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
                         DiffOutcome::Unchanged,
                         "Already matches account.".to_owned(),
                     )
-                };
-            }
-
-            if is_catalog_translated(inp.bare) {
-                return match inp.category {
-                    KeyCategory::ActiveWork => {
-                        let note = if inp.bare == "notes.embedding_model" {
-                            EMBEDDING_APPROVAL_NOTE
-                        } else {
-                            "Uses machine-local IDs locally vs portable reference on account (not directly comparable without live catalog) and starts active work; waits for explicit confirmation."
-                        };
-                        (DiffOutcome::RequiresApproval, note.to_owned())
-                    }
-                    _ => (
-                        DiffOutcome::RequiresApproval,
-                        "Uses machine-local ID locally vs portable reference on account; not comparable offline without live catalog translation."
-                            .to_owned(),
-                    ),
                 };
             }
 
@@ -1699,7 +1825,15 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
                 }
             }
 
-            evaluate_inbound_safety(inp.bare, inp.category, Some(local), remote)
+            evaluate_inbound_safety_with_catalog(
+                inp.bare,
+                inp.category,
+                Some(local),
+                remote,
+                inp.catalog_translated,
+                inp.untranslated_local,
+                inp.untranslated_remote,
+            )
         }
     }
 }
@@ -1766,6 +1900,18 @@ pub fn evaluate_inbound_safety(
     local: Option<&str>,
     remote: &str,
 ) -> (DiffOutcome, String) {
+    evaluate_inbound_safety_with_catalog(bare, category, local, remote, false, false, false)
+}
+
+fn evaluate_inbound_safety_with_catalog(
+    bare: &str,
+    category: KeyCategory,
+    local: Option<&str>,
+    remote: &str,
+    catalog_translated: bool,
+    untranslated_local: bool,
+    untranslated_remote: bool,
+) -> (DiffOutcome, String) {
     match category {
         KeyCategory::Consent => match consent_transition(bare, local, Some(remote)) {
             ConsentTransition::AlreadySame => (
@@ -1782,26 +1928,49 @@ pub fn evaluate_inbound_safety(
                     .to_owned(),
             ),
         },
-        KeyCategory::ActiveWork => match active_work_transition(bare, local, Some(remote)) {
-            ActiveWorkTransition::AlreadySame => (
-                DiffOutcome::Unchanged,
-                "Account value matches this device's effective default/value.".to_owned(),
-            ),
-            ActiveWorkTransition::SafeDisable => (
-                DiffOutcome::WouldApplyFromAccount,
-                "Account value disables active work; safe to apply.".to_owned(),
-            ),
-            ActiveWorkTransition::NeedsApproval(note) => {
-                (DiffOutcome::RequiresApproval, note.to_owned())
+        KeyCategory::ActiveWork => {
+            if is_catalog_translated(bare) && untranslated_remote && !remote.trim().is_empty() {
+                let note = if bare == "notes.embedding_model" {
+                    EMBEDDING_APPROVAL_NOTE
+                } else {
+                    "Account references a drive or provider not present on this device; would remain unresolved until a matching local resource exists."
+                };
+                return (DiffOutcome::RequiresApproval, note.to_owned());
             }
-        },
+            match active_work_transition(bare, local, Some(remote)) {
+                ActiveWorkTransition::AlreadySame => (
+                    DiffOutcome::Unchanged,
+                    "Account value matches this device's effective default/value.".to_owned(),
+                ),
+                ActiveWorkTransition::SafeDisable => (
+                    DiffOutcome::WouldApplyFromAccount,
+                    "Account value disables active work; safe to apply.".to_owned(),
+                ),
+                ActiveWorkTransition::NeedsApproval(note) => {
+                    (DiffOutcome::RequiresApproval, note.to_owned())
+                }
+            }
+        }
         KeyCategory::SafePreference => {
-            if is_catalog_translated(bare) && local.is_some() {
-                (
-                    DiffOutcome::RequiresApproval,
-                    "Uses machine-local ID locally vs portable reference on account; verify with live catalog."
-                        .to_owned(),
-                )
+            if is_catalog_translated(bare) {
+                if untranslated_remote && !remote.trim().is_empty() {
+                    (
+                        DiffOutcome::RequiresApproval,
+                        "Account references a drive or provider not present on this device; would remain unresolved until a matching local resource exists."
+                            .to_owned(),
+                    )
+                } else if local.is_some() && (!catalog_translated || untranslated_local) {
+                    (
+                        DiffOutcome::RequiresApproval,
+                        "Uses machine-local ID locally vs portable reference on account; verify with live catalog."
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        DiffOutcome::WouldApplyFromAccount,
+                        "Allowlisted preference; would apply from account.".to_owned(),
+                    )
+                }
             } else {
                 (
                     DiffOutcome::WouldApplyFromAccount,
@@ -2700,5 +2869,162 @@ mod tests {
             .collect();
         assert_eq!(by_conflict["favorites_collapsed"], &DiffOutcome::Refused);
         assert_eq!(by_conflict["recording.fps"], &DiffOutcome::Refused);
+    }
+
+    #[test]
+    fn live_catalog_translation_distinguishes_matching_conflicting_and_unresolved_refs() {
+        let dev = "01JDEV10000000000000000000";
+        let mut local = LocalSnapshot {
+            keeper_settings: BTreeMap::from([
+                (
+                    "notes.active_vault".to_owned(),
+                    "files:https://hq.example/alpha/notes".to_owned(),
+                ),
+                (
+                    "tasks.ledger_vault".to_owned(),
+                    "files:https://hq.example/alpha/old-tasks".to_owned(),
+                ),
+            ]),
+            synced_base: BTreeMap::from([(
+                "tasks.ledger_vault".to_owned(),
+                "files:https://hq.example/alpha/old-tasks".to_owned(),
+            )]),
+            catalog_translated: true,
+            untranslated_remote_keys: BTreeSet::from(["notes.embedding_model".to_owned()]),
+            moved: true,
+            device_id: Some(dev.to_owned()),
+            ..LocalSnapshot::default()
+        };
+        let remote = vec![
+            device_record(
+                dev,
+                "notes.active_vault",
+                "files:https://hq.example/alpha/notes",
+            ),
+            device_record(
+                dev,
+                "tasks.ledger_vault",
+                "files:https://hq.example/alpha/new-tasks",
+            ),
+            person_record(
+                "notes.embedding_model",
+                r#"{"provider":"openai:https://api.example.test","model":"text-embedding-3-small"}"#,
+            ),
+            person_record("account.settings_preview_opt_in", "1"),
+        ];
+
+        let report = diff(
+            &local,
+            &remote,
+            FirstSyncPolicy::AccountWinsDefault,
+            RedactionMode::Strict,
+        );
+        let by_key: BTreeMap<&str, (&DiffOutcome, &str)> = report
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), (&e.outcome, e.reason.as_str())))
+            .collect();
+
+        assert_eq!(by_key["notes.active_vault"].0, &DiffOutcome::Unchanged);
+        assert_eq!(
+            by_key["tasks.ledger_vault"].0,
+            &DiffOutcome::WouldApplyFromAccount
+        );
+        assert_eq!(
+            by_key["notes.embedding_model"].0,
+            &DiffOutcome::RequiresApproval
+        );
+        assert_eq!(by_key["notes.embedding_model"].1, EMBEDDING_APPROVAL_NOTE);
+        assert_eq!(
+            by_key["account.settings_preview_opt_in"].0,
+            &DiffOutcome::Refused,
+            "remote account must never opt a device into preview sync"
+        );
+
+        // If `tasks.ledger_vault`'s remote drive is missing locally, live
+        // preview holds it for approval instead of predicting WouldApplyFromAccount.
+        local
+            .untranslated_remote_keys
+            .insert("tasks.ledger_vault".to_owned());
+        let unresolved = diff(
+            &local,
+            &remote,
+            FirstSyncPolicy::AccountWinsDefault,
+            RedactionMode::Strict,
+        );
+        let tasks_entry = unresolved
+            .entries
+            .iter()
+            .find(|e| e.key == "tasks.ledger_vault")
+            .expect("tasks.ledger_vault entry");
+        assert_eq!(tasks_entry.outcome, DiffOutcome::RequiresApproval);
+
+        // If local `notes.active_vault` failed local catalog translation, even
+        // an accidental string match must not report Unchanged.
+        local
+            .untranslated_local_keys
+            .insert("notes.active_vault".to_owned());
+        let untranslated_local = diff(
+            &local,
+            &remote,
+            FirstSyncPolicy::AccountWinsDefault,
+            RedactionMode::Strict,
+        );
+        let notes_entry = untranslated_local
+            .entries
+            .iter()
+            .find(|e| e.key == "notes.active_vault")
+            .expect("notes.active_vault entry");
+        assert_eq!(notes_entry.outcome, DiffOutcome::RequiresApproval);
+
+        // Pending local-only catalog key whose local translation failed (no
+        // remote record yet) must NOT predict WouldPushToAccount — records.rs
+        // returns Written::StaysHere when translation fails.
+        let mut pending_untranslated = LocalSnapshot {
+            keeper_settings: BTreeMap::from([(
+                "notes.active_vault".to_owned(),
+                "files-deadbeef".to_owned(),
+            )]),
+            pending_changed: BTreeSet::from(["notes.active_vault".to_owned()]),
+            catalog_translated: true,
+            untranslated_local_keys: BTreeSet::from(["notes.active_vault".to_owned()]),
+            device_id: Some("dev-1".to_owned()),
+            ..LocalSnapshot::default()
+        };
+        let pending_report = diff(
+            &pending_untranslated,
+            &[],
+            FirstSyncPolicy::AccountWinsDefault,
+            RedactionMode::Strict,
+        );
+        let pending_entry = pending_report
+            .entries
+            .iter()
+            .find(|e| e.key == "notes.active_vault")
+            .expect("pending notes.active_vault entry");
+        assert_eq!(pending_entry.outcome, DiffOutcome::RequiresApproval);
+        assert!(
+            pending_report
+                .entries
+                .iter()
+                .all(|e| e.outcome != DiffOutcome::WouldPushToAccount),
+            "untranslated local catalog key must never predict WouldPushToAccount"
+        );
+        // Same if catalog was not translated at all (offline preview).
+        pending_untranslated.catalog_translated = false;
+        pending_untranslated.untranslated_local_keys.clear();
+        let offline_pending = diff(
+            &pending_untranslated,
+            &[],
+            FirstSyncPolicy::AccountWinsDefault,
+            RedactionMode::Strict,
+        );
+        assert!(
+            offline_pending
+                .entries
+                .iter()
+                .all(|e| e.outcome != DiffOutcome::WouldPushToAccount),
+            "untranslated offline pending catalog key must never predict WouldPushToAccount"
+        );
     }
 }

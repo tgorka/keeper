@@ -249,8 +249,12 @@ export function transcriptionMockHandlers(
             {
               profileId: "p1",
               name: "alpha",
-              here: where === "here",
+              here: where === "here" || where === "waits",
               elsewhere: where === "elsewhere" ? "studio-mac" : null,
+              waits:
+                where === "waits"
+                  ? "It waits until you sign in to your account, and then goes on by itself. 3 recordings wait."
+                  : null,
             },
           ],
           refusal: null,

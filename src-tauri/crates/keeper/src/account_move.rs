@@ -97,12 +97,226 @@ pub(crate) fn clear_seeded(data_dir: &Path, account_id: &str) {
     }
 }
 
-/// Cheap readiness check for the `Hq::changes()` watcher: returns `true` only
-/// when `account_id` still needs either its initial move or its one-time
-/// template seeding AND the required replica grants have arrived. When no
-/// general domain exists yet, returns `false` once moved so unrelated replica
-/// ticks never trigger redundant syncs.
+/// Canonical read-only lookup of this installation's Story S2 preview opt-in
+/// decision (`Some("1")` = opted in, `Some("0")` = explicitly opted out,
+/// `None` = confirmed unset, tombstoned `"unset"`, or invalid/empty present
+/// authoritative row).
+///
+/// On desktop (`macos`/`linux`) `wire/state.db` is checked FIRST via a
+/// fallible getter; fallback to `keeper.db` happens ONLY after a confirmed
+/// missing row (`Ok(None)`), NEVER after a read error, an `"unset"` tombstone,
+/// or an existing empty/whitespace row.
+pub(crate) fn preview_opt_in_decision(data_dir: &Path) -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(raw) = crate::wire::preview_opt_in_raw(data_dir)? {
+        return match raw.as_str() {
+            "1" => Ok(Some("1".to_owned())),
+            "0" => Ok(Some("0".to_owned())),
+            _ => Ok(None),
+        };
+    }
+    keeper_core::org_account::settings_sync::read_setting_readonly(
+        data_dir,
+        "account.settings_preview_opt_in",
+    )
+    .map(|opt| {
+        opt.and_then(|v| match v.trim() {
+            "1" => Some("1".to_owned()),
+            "0" => Some("0".to_owned()),
+            _ => None,
+        })
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// Canonical read-only lookup of this installation's cached Story S2 machine
+/// fingerprint. On desktop, once `wire/state.db` holds ANY authoritative
+/// opt-in row (`"1"`, `"0"`, or `"unset"`), `wire/state.db` is the sole
+/// authority (preventing a deleted daemon fingerprint from falling back to a
+/// stale `keeper.db` mirror).
+pub(crate) fn preview_machine_decision(data_dir: &Path) -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let wire_has_decision = crate::wire::preview_opt_in_raw(data_dir)?.is_some();
+        let wire_machine = crate::wire::preview_machine_raw(data_dir)?;
+        if wire_machine.is_some() || wire_has_decision {
+            return Ok(wire_machine);
+        }
+    }
+    keeper_core::org_account::settings_sync::read_setting_readonly(
+        data_dir,
+        "account.settings_preview_machine",
+    )
+    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map_err(|error| error.to_string())
+}
+
+/// Canonical read-only lookup of this installation's cached Story S2 bound
+/// device ID (desktop treats `wire/state.db` as sole authority once it holds
+/// any authoritative opt-in row including `"unset"`).
+pub(crate) fn preview_bound_device_decision(data_dir: &Path) -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let wire_has_decision = crate::wire::preview_opt_in_raw(data_dir)?.is_some();
+        let wire_bound = crate::wire::preview_bound_device_raw(data_dir)?;
+        if wire_bound.is_some() || wire_has_decision {
+            return Ok(wire_bound);
+        }
+    }
+    keeper_core::org_account::settings_sync::read_setting_readonly(
+        data_dir,
+        "account.settings_bound_device_id",
+    )
+    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map_err(|error| error.to_string())
+}
+
+/// Canonical read-only lookup of this installation's Story S2 consenting OIDC
+/// principal hash (`account.settings_preview_subject`). On desktop, once
+/// `wire/state.db` holds ANY authoritative opt-in row (`"1"`, `"0"`, or
+/// `"unset"`), `wire/state.db` is the sole authority.
+pub(crate) fn preview_subject_decision(data_dir: &Path) -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let wire_has_decision = crate::wire::preview_opt_in_raw(data_dir)?.is_some();
+        let wire_subject = crate::wire::preview_subject_raw(data_dir)?;
+        if wire_subject.is_some() || wire_has_decision {
+            return Ok(wire_subject);
+        }
+    }
+    keeper_core::org_account::settings_sync::read_setting_readonly(
+        data_dir,
+        "account.settings_preview_subject",
+    )
+    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map_err(|error| error.to_string())
+}
+
+/// Read-only view of whether an OIDC account descriptor is configured on this
+/// installation and, if so, which principal `(iss, sub)` is currently signed
+/// in. Accountless consent (`stored_subject == None`) is ONLY eligible under
+/// [`PreviewPrincipal::NoAccountConfigured`]; once an account descriptor
+/// exists, consent MUST match the exact signed-in principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PreviewPrincipal {
+    NoAccountConfigured,
+    SignedOut,
+    SignedIn(String),
+}
+
+/// Returns `Ok(true)` ONLY when the stored consenting principal hash is
+/// eligible for `principal`:
+/// - `None` (accountless opt-in) is ONLY eligible under `NoAccountConfigured`.
+/// - `Some(expected)` is ONLY eligible under `SignedIn(cur)` with `cur == expected`.
+#[cfg(test)]
+pub(crate) fn preview_subject_matches(
+    data_dir: &Path,
+    principal: &PreviewPrincipal,
+) -> Result<bool, String> {
+    let stored = preview_subject_decision(data_dir)?;
+    Ok(match (stored.as_deref(), principal) {
+        (None, PreviewPrincipal::NoAccountConfigured) => true,
+        (Some(expected), PreviewPrincipal::SignedIn(cur)) => cur == expected,
+        _ => false,
+    })
+}
+
+/// Principal-verified Story S2 preview opt-in lookup: if `opt_in` is `"1"`
+/// but the stored consenting principal hash is ineligible for `principal`
+/// (wrong person, signed out, or accountless opt-in after an account was
+/// configured), returns `Ok(None)` fail-closed.
+#[cfg(test)]
+pub(crate) fn preview_opt_in_decision_for_subject(
+    data_dir: &Path,
+    principal: &PreviewPrincipal,
+) -> Result<Option<String>, String> {
+    let raw = preview_opt_in_decision(data_dir)?;
+    if raw.as_deref() == Some("1") && !preview_subject_matches(data_dir, principal)? {
+        return Ok(None);
+    }
+    Ok(raw)
+}
+
+/// Expected-subject-verified Story S2 opt-in lookup (supports both OIDC
+/// `(iss, sub)` hashes and manual `(server, actor_id)` hashes).
+pub(crate) fn preview_opt_in_decision_for_expected(
+    data_dir: &Path,
+    expected_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    let raw = preview_opt_in_decision(data_dir)?;
+    if raw.as_deref() == Some("1")
+        && preview_subject_decision(data_dir)?.as_deref() != expected_subject
+    {
+        return Ok(None);
+    }
+    Ok(raw)
+}
+
+/// Expected-subject-verified Story S2 machine fingerprint lookup.
+pub(crate) fn preview_machine_decision_for_expected(
+    data_dir: &Path,
+    expected_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    if preview_subject_decision(data_dir)?.as_deref() != expected_subject {
+        return Ok(None);
+    }
+    preview_machine_decision(data_dir)
+}
+
+/// Expected-subject-verified Story S2 bound device ID lookup.
+pub(crate) fn preview_bound_device_decision_for_expected(
+    data_dir: &Path,
+    expected_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    if preview_subject_decision(data_dir)?.as_deref() != expected_subject {
+        return Ok(None);
+    }
+    preview_bound_device_decision(data_dir)
+}
+
+/// Principal-verified Story S2 machine fingerprint lookup: returns `Ok(None)`
+/// whenever the stored consenting principal hash is ineligible for `principal`.
+#[cfg(test)]
+pub(crate) fn preview_machine_decision_for_subject(
+    data_dir: &Path,
+    principal: &PreviewPrincipal,
+) -> Result<Option<String>, String> {
+    if !preview_subject_matches(data_dir, principal)? {
+        return Ok(None);
+    }
+    preview_machine_decision(data_dir)
+}
+
+/// Principal-verified Story S2 bound device ID lookup: returns `Ok(None)`
+/// whenever the stored consenting principal hash is ineligible for `principal`.
+#[cfg(test)]
+pub(crate) fn preview_bound_device_decision_for_subject(
+    data_dir: &Path,
+    principal: &PreviewPrincipal,
+) -> Result<Option<String>, String> {
+    if !preview_subject_matches(data_dir, principal)? {
+        return Ok(None);
+    }
+    preview_bound_device_decision(data_dir)
+}
+
+/// Story S2 zero-application & strict opt-in gate: while Story S2 is active
+/// (before S3–S6 owner approval), legacy embedded `account_move` paths MUST
+/// NEVER subscribe `settings_owner`, bind `settings_devices`, or apply
+/// `settings_values` — regardless of whether `account.settings_preview_opt_in`
+/// is unset (`None`), opted out (`"0"`), or opted in (`"1"`).
+#[must_use]
+pub(crate) fn legacy_apply_blocked_in_s2(_data_dir: &Path) -> bool {
+    true
+}
+
+/// Cheap readiness check for the `Hq::changes()` watcher: disabled in Story S2
+/// (`legacy_apply_blocked_in_s2`) so unopted embedded devices never subscribe
+/// `settings_owner` or trigger legacy settings application.
 pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> bool {
+    if legacy_apply_blocked_in_s2(data_dir) {
+        return false;
+    }
     if has_seeded(data_dir, account_id) {
         return false;
     }
@@ -113,12 +327,19 @@ pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> boo
         return false;
     };
     let source = &link.source;
-    // Subscribe the person's settings unit if needed so its first pull arrives.
-    if let Err(error) = source
-        .replica
-        .subscribe(Unit::of("settings_owner", &source.actor))
-    {
-        tracing::warn!(%error, "seed: could not subscribe personal settings unit");
+    let subscribed = crate::account_ipc::with_embedded_subscribe_lock(|| {
+        if legacy_apply_blocked_in_s2(data_dir) {
+            return Err("legacy apply blocked in s2".to_owned());
+        }
+        source
+            .replica
+            .subscribe(Unit::of("settings_owner", &source.actor))
+            .map_err(|error| error.to_string())
+    });
+    if let Err(error) = subscribed {
+        if error != "legacy apply blocked in s2" {
+            tracing::warn!(%error, "seed: could not subscribe personal settings unit");
+        }
         return false;
     }
     let personal_ready = source
@@ -163,6 +384,15 @@ pub(crate) fn bound_id(data_dir: &Path, account_id: &str) -> Option<String> {
     registry::stored_settings(data_dir, &[key.as_str()])
         .ok()
         .and_then(|mut rows| rows.remove(&key))
+}
+
+/// Clears the legacy `account.<id>.device_id` row on sign-out so it cannot
+/// linger across account transitions (Round 11, Finding #1).
+pub(crate) fn clear_bound_id(data_dir: &Path, account_id: &str) {
+    let key = bound_key(account_id);
+    if let Err(error) = registry::delete_setting(data_dir, &key) {
+        tracing::warn!(%error, %key, "move: failed to clear legacy account device_id on sign-out");
+    }
 }
 
 /// This install's own device id, from the device-local identity file.
@@ -364,6 +594,9 @@ pub(crate) fn records(
     sub: &str,
     slug: &str,
 ) {
+    if legacy_apply_blocked_in_s2(data_dir) {
+        return;
+    }
     let Some(hq) = crate::hq_ipc::service() else {
         return;
     };
@@ -621,20 +854,46 @@ fn keep_device_restore(
     }
 }
 
-/// Forget this device's move and seed state for `account_id` when another
-/// person signs in on it or the account is forgotten.
+/// Forget this device's move, seed, and Story S2 preview state (`opt_in`,
+/// `bound_device_id`, `preview_machine`) for `account_id` when another person
+/// signs in on it or the account is forgotten.
+///
+/// Clears both `keeper.db` and (in embedded desktop mode) authoritative
+/// `wire/state.db` plus releases any open embedded `settings_owner`
+/// subscription. Daemon-mode callers also clear `keeperd`'s `wire/state.db`
+/// asynchronously via `account_settings_preview_forget`.
 pub(crate) fn forget(data_dir: &Path, account_id: &str) {
+    crate::account_ipc::stop_embedded_opt_in_follower_for_forget();
     for key in [
         move_once::marker(account_id),
         moved::changed_key(account_id),
         bridge::base_key(account_id),
         bound_key(account_id),
         seed::marker(account_id),
+        "account.settings_preview_opt_in".to_owned(),
+        "account.settings_bound_device_id".to_owned(),
+        "account.settings_preview_machine".to_owned(),
+        "account.settings_preview_subject".to_owned(),
     ] {
         if let Err(error) = registry::delete_setting(data_dir, &key) {
             tracing::warn!(%error, %key, "account: the previous person's move state stayed");
         }
     }
+    crate::account_ipc::bump_preview_consent_generation();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !crate::hq_ipc::in_daemon_mode() {
+        let nothing = keeper_daemon::arrivals_here::ArrivalsHere::default();
+        let emptied = crate::wire::keep_arrivals_here(data_dir, &nothing);
+        if let Err(error) = emptied.and_then(|()| crate::wire::clear_preview_state(data_dir)) {
+            tracing::warn!(
+                %error,
+                "account: could not clear previous person's preview state in the wire state store"
+            );
+        }
+        crate::account_ipc::embedded_unsubscribe_if_open();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    crate::account_ipc::embedded_unsubscribe_if_open();
 }
 
 /// Converge's step 5b (blocking): move this device's part into the person's
@@ -654,6 +913,9 @@ pub(crate) fn step(
     account_id: &str,
     sub: &str,
 ) -> Option<MovedFacts> {
+    if legacy_apply_blocked_in_s2(data_dir) {
+        return None;
+    }
     let hq = crate::hq_ipc::service()?;
     let linked = link(&hq, data_dir, account_id, sub, slug)?;
     let catalog = catalog_of(platform, data_dir, account_id, None)?;
@@ -801,23 +1063,59 @@ pub(crate) fn step(
 /// The person's provider and Matrix offer records, as the records the offers
 /// read. Git drives ended with 121.4 and are offered no more. Empty without a
 /// linked personal domain.
+///
+/// Disabled during Story S2 (`legacy_apply_blocked_in_s2`) and always gated by
+/// lock admission, verified principal, and effective pairing-owned consent so
+/// retained `settings_values` rows from a previous person's pairing can never
+/// cross account boundaries after sign-out (Round 10, P0 #1).
 pub(crate) fn offer_records(
+    platform: &dyn Platform,
     data_dir: &Path,
     account_id: &str,
 ) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
     let Some(hq) = crate::hq_ipc::service() else {
         return Default::default();
     };
-    let Some((domain, _)) = personal(&hq) else {
+    offer_records_with(&hq, platform, data_dir, account_id)
+}
+
+pub(crate) fn offer_records_with(
+    hq: &Hq,
+    platform: &dyn Platform,
+    data_dir: &Path,
+    account_id: &str,
+) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
+    let Some((domain, _)) = personal(hq) else {
         return Default::default();
     };
+    let Some(link) = hq.domain_link(&domain) else {
+        return Default::default();
+    };
+    offer_records_from_source(Some(hq), platform, data_dir, account_id, link.source)
+}
+
+fn offer_records_from_source(
+    hq: Option<&Hq>,
+    platform: &dyn Platform,
+    data_dir: &Path,
+    account_id: &str,
+    source: keeper_ports::Source,
+) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
+    if legacy_apply_blocked_in_s2(data_dir) || !crate::ipc::state::may_work_now(data_dir) {
+        return Default::default();
+    }
+    let Ok(principal) = crate::account_ipc::current_preview_principal_readonly(platform, data_dir)
+    else {
+        return Default::default();
+    };
+    if !crate::account_ipc::embedded_effective_opt_in(data_dir, &principal, hq).unwrap_or(false) {
+        return Default::default();
+    }
     // Only person records are read here: the id names no record.
     let Some(device_id) = bound_id(data_dir, account_id) else {
         return Default::default();
     };
-    let Some(settings) = settings(&hq, &domain, &device_id) else {
-        return Default::default();
-    };
+    let settings = Settings::linked(source, device_id);
     let read = |kind: OfferKind| {
         settings
             .offers(kind)
@@ -983,5 +1281,948 @@ mod tests {
         // Malformed choice value was skipped while valid keys seeded.
         assert_eq!(table.get("recording.fps"), None);
         assert!(has_seeded(dir.path(), "acct"));
+    }
+
+    /// B2 + Finding #1 + Finding #2 + Finding #6 regressions:
+    /// - Fresh unset install blocks legacy embedded application (`legacy_apply_blocked_in_s2`),
+    /// - Switching between daemon and embedded desktop modes preserves `"1"` and `"0"` in all directions,
+    /// - Authoritative `wire/state.db` read errors NEVER fall back to stale `keeper.db` `"1"`,
+    /// - `forget` clears `opt_in`, `bound_device_id`, and `preview_machine` in BOTH stores.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn preview_opt_in_decision_survives_all_desktop_mode_transitions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Fresh install: unset, AND legacy embedded subscribe/bind/apply stays blocked in S2.
+        assert_eq!(preview_opt_in_decision(dir.path()).expect("unset"), None);
+        assert!(legacy_apply_blocked_in_s2(dir.path()));
+
+        // 1. Daemon opt-in ("1" written only to wire/state.db) -> embedded sees "1".
+        {
+            let daemon = crate::wire::as_the_daemon(dir.path(), "daemon-test");
+            let store = daemon.store();
+            store
+                .set_account_settings_preview_opt_in(true, Some(&"a".repeat(64)))
+                .expect("daemon opt-in");
+            store
+                .set_account_settings_bound_device_id("01JDAEMONDEV00000000000000")
+                .expect("daemon bound id");
+        }
+        assert_eq!(
+            preview_opt_in_decision(dir.path())
+                .expect("daemon->embedded opt-in")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            preview_bound_device_decision(dir.path())
+                .expect("bound id")
+                .as_deref(),
+            Some("01JDAEMONDEV00000000000000")
+        );
+        assert_eq!(
+            preview_machine_decision(dir.path())
+                .expect("machine")
+                .as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+
+        // 2. Embedded overrides to opt-out ("0") -> daemon sees "0" (not opted in).
+        crate::account_ipc::persist_embedded_preview_opt_in_for_test(dir.path(), false, None, None)
+            .expect("embedded opt-out");
+        assert_eq!(
+            preview_opt_in_decision(dir.path())
+                .expect("embedded opt-out")
+                .as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            preview_machine_decision(dir.path()).expect("machine cleared on opt-out"),
+            None
+        );
+        {
+            let daemon = crate::wire::as_the_daemon(dir.path(), "daemon-test-2");
+            let store = daemon.store();
+            assert_eq!(
+                store
+                    .try_account_settings_preview_opt_in_raw()
+                    .expect("try opt_in")
+                    .as_deref(),
+                Some("0")
+            );
+            assert!(!store.account_settings_preview_opted_in());
+        }
+
+        // 3. Embedded opts back in ("1") with machine "b" -> daemon sees "1".
+        crate::account_ipc::persist_embedded_preview_opt_in_for_test(
+            dir.path(),
+            true,
+            Some(&"b".repeat(64)),
+            None,
+        )
+        .expect("embedded opt-in");
+        {
+            let daemon = crate::wire::as_the_daemon(dir.path(), "daemon-test-3");
+            let store = daemon.store();
+            assert!(store.account_settings_preview_opted_in());
+            // 4. Daemon opts out ("0", deletes machine) -> embedded sees "0" AND
+            //    `machine == None` even though keeper.db still held "1" and "b".
+            store
+                .set_account_settings_preview_opt_in(false, None)
+                .expect("daemon opt-out");
+            // Non-destructive startup seed MUST NOT overwrite authoritative "0".
+            store
+                .seed_account_settings_preview_opt_in_if_absent(true, Some(&"b".repeat(64)))
+                .expect("seed if absent is no-op");
+            assert_eq!(
+                store
+                    .try_account_settings_preview_opt_in_raw()
+                    .expect("still 0")
+                    .as_deref(),
+                Some("0")
+            );
+        }
+        assert_eq!(
+            preview_opt_in_decision(dir.path())
+                .expect("daemon->embedded opt-out overrides stale keeper.db")
+                .as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            preview_machine_decision(dir.path())
+                .expect("daemon opt-out machine deletion overrides stale keeper.db"),
+            None
+        );
+
+        // 5. Finding #6: daemon-only forget writes `"unset"` tombstone in
+        //    `wire/state.db`, so even if `keeper.db` still holds stale `"1"`,
+        //    machine, and bound_device_id, embedded mode sees None for all three!
+        registry::set_setting(
+            dir.path(),
+            "account.settings_bound_device_id",
+            "01JSTALEKEEPERDB0000000000",
+        )
+        .expect("stale keeper.db bound");
+        {
+            let daemon = crate::wire::as_the_daemon(dir.path(), "daemon-forget-test");
+            let store = daemon.store();
+            store
+                .clear_account_settings_preview_state()
+                .expect("daemon forget");
+        }
+        assert_eq!(
+            preview_opt_in_decision(dir.path()).expect("opt_in tombstoned"),
+            None
+        );
+        assert_eq!(
+            preview_bound_device_decision(dir.path()).expect("bound_device_id tombstoned"),
+            None
+        );
+        assert_eq!(
+            preview_machine_decision(dir.path()).expect("machine tombstoned"),
+            None
+        );
+
+        // Full `forget` also removes the `keeper.db` mirror keys.
+        forget(dir.path(), "acct");
+        assert_eq!(
+            keeper_core::org_account::settings_sync::read_setting_readonly(
+                dir.path(),
+                "account.settings_bound_device_id"
+            )
+            .expect("keeper.db cleared"),
+            None
+        );
+
+        // 6. Round 4 #5: an existing empty or whitespace-only authoritative row
+        //    in `wire/state.db` MUST NOT look absent and fall back to stale `"1"`
+        //    in `keeper.db`.
+        registry::set_setting(dir.path(), "account.settings_preview_opt_in", "1")
+            .expect("stale keeper.db opt-in");
+        for blank in ["", "   "] {
+            {
+                let daemon = crate::wire::as_the_daemon(dir.path(), "blank-row-test");
+                let store = daemon.store();
+                store
+                    .set(keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN, blank)
+                    .expect("write blank authoritative row");
+                assert_eq!(
+                    store
+                        .try_account_settings_preview_opt_in_raw()
+                        .expect("present empty row"),
+                    Some(String::new())
+                );
+                assert!(!store.account_settings_preview_opted_in());
+            }
+            assert_eq!(
+                preview_opt_in_decision(dir.path()).expect("blank authoritative row"),
+                None,
+                "present blank authoritative row ({blank:?}) must NEVER fall back to stale keeper.db '1'"
+            );
+        }
+
+        // 7. Finding #2: unreadable authoritative `wire/state.db` MUST fail
+        //    closed (Err) and NEVER fall back to stale `"1"` in `keeper.db`.
+        let state_db = dir.path().join(keeper_daemon::state::STATE_DB);
+        std::fs::write(&state_db, b"not a valid sqlite database")
+            .expect("corrupt the wire state store");
+        assert!(
+            preview_opt_in_decision(dir.path()).is_err(),
+            "authoritative wire state read error must NOT fall back to stale keeper.db '1'"
+        );
+    }
+
+    /// B1 deterministic concurrency regression exercising the PRODUCTION
+    /// `run_embedded_preview_opt_in` function: while a legacy sync holds
+    /// `RUNTIME.gate`, `run_embedded_preview_opt_in` MUST wait until the gate
+    /// is released before persisting `"1"`.
+    #[tokio::test]
+    async fn embedded_preview_opt_in_serializes_against_runtime_sync_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_path = dir.path().to_path_buf();
+
+        // Simulate an in-flight sync holding RUNTIME.gate.
+        let legacy_guard = crate::account_ipc::lock_runtime_gate_for_test().await;
+
+        let dir_for_opt_in = dir_path.clone();
+        let opt_in_task = tokio::spawn(async move {
+            crate::account_ipc::run_embedded_preview_opt_in(dir_for_opt_in, true, None).await
+        });
+
+        // Yield briefly: production `run_embedded_preview_opt_in` MUST still be
+        // waiting on RUNTIME.gate and must NOT have persisted `"1"` yet.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            !opt_in_task.is_finished(),
+            "production opt-in must wait for in-flight sync holding RUNTIME.gate"
+        );
+        assert_eq!(
+            preview_opt_in_decision(&dir_path).expect("still unset"),
+            None
+        );
+
+        // Sync finishes and releases RUNTIME.gate.
+        drop(legacy_guard);
+
+        let answer = opt_in_task
+            .await
+            .expect("join opt-in")
+            .expect("production opt-in succeeds once gate releases");
+        assert!(answer.opted_in);
+        assert_eq!(
+            preview_opt_in_decision(&dir_path)
+                .expect("persisted")
+                .as_deref(),
+            Some("1")
+        );
+
+        // Clean up background follower spawned by production opt-in, AND verify
+        // `clear_embedded_preview_state` propagates failure on corrupt store
+        // rather than falsely reporting success.
+        crate::account_ipc::clear_embedded_preview_state(&dir_path)
+            .await
+            .expect("embedded clear succeeds on healthy store");
+        assert_eq!(
+            preview_opt_in_decision(&dir_path).expect("cleared to None"),
+            None
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let state_db = dir_path.join(keeper_daemon::state::STATE_DB);
+            std::fs::write(&state_db, b"corrupt sqlite bytes")
+                .expect("corrupt the wire state store");
+            assert!(
+                crate::account_ipc::clear_embedded_preview_state(&dir_path)
+                    .await
+                    .is_err(),
+                "clear_embedded_preview_state must fail loudly when the authoritative wire state cannot be cleared"
+            );
+        }
+    }
+
+    /// Round 6 (P0 #3): a concurrent opt-in request that entered before (or
+    /// while) a sign-out / account transition held `RUNTIME.gate` MUST be
+    /// rejected once the gate releases, and MUST NOT persist consent, machine
+    /// fingerprint, or subject — covering BOTH the shared daemon/embedded
+    /// gate validator (`acquire_checked_opt_in_context`) AND the full embedded
+    /// opt-in path (`run_embedded_preview_opt_in_checked`).
+    #[tokio::test]
+    async fn concurrent_opt_in_with_obsolete_account_generation_is_rejected_and_persists_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_path = dir.path().to_path_buf();
+
+        // Simulate sign-out holding `RUNTIME.gate` while an opt-in entered
+        // with the previous account generation.
+        let sign_out_gate = crate::account_ipc::lock_runtime_gate_for_test().await;
+        let (gen_at_entry, identity_at_entry) = crate::account_ipc::capture_account_opt_in_epoch();
+
+        // Embedded opt-in enters while sign-out holds RUNTIME.gate.
+        let dir_emb = dir_path.clone();
+        let id_emb = identity_at_entry.clone();
+        let emb_task = tokio::spawn(async move {
+            crate::account_ipc::run_embedded_preview_opt_in_checked(
+                dir_emb,
+                true,
+                gen_at_entry,
+                id_emb,
+            )
+            .await
+        });
+
+        // Shared daemon+embedded context validator also enters while sign-out
+        // holds RUNTIME.gate (proving the daemon branch is serialized too).
+        let id_daemon = identity_at_entry.clone();
+        let dir_daemon = dir_path.clone();
+        let daemon_check_task = tokio::spawn(async move {
+            crate::account_ipc::check_opt_in_context_for_test(
+                &dir_daemon,
+                true,
+                gen_at_entry,
+                id_daemon,
+            )
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !emb_task.is_finished() && !daemon_check_task.is_finished(),
+            "both embedded and daemon opt-in paths must wait behind RUNTIME.gate"
+        );
+
+        // Sign-out finishes: bumps account generation and releases RUNTIME.gate.
+        crate::account_ipc::bump_account_generation_for_test();
+        drop(sign_out_gate);
+
+        let emb_err = emb_task
+            .await
+            .expect("join embedded opt-in")
+            .expect_err("stale embedded opt-in must be rejected after sign-out");
+        assert!(
+            emb_err.message.contains("signed-in account changed"),
+            "unexpected embedded rejection: {}",
+            emb_err.message
+        );
+        let daemon_err = daemon_check_task
+            .await
+            .expect("join daemon check")
+            .expect_err("stale daemon opt-in must be rejected after sign-out");
+        assert!(
+            daemon_err.message.contains("signed-in account changed"),
+            "unexpected daemon rejection: {}",
+            daemon_err.message
+        );
+
+        assert_eq!(
+            preview_opt_in_decision(&dir_path).expect("still unset"),
+            None,
+            "rejected stale opt-in must persist zero consent"
+        );
+        assert_eq!(
+            preview_machine_decision(&dir_path).expect("no machine"),
+            None,
+            "rejected stale opt-in must persist zero machine fingerprint"
+        );
+        assert_eq!(
+            preview_subject_decision(&dir_path).expect("no subject"),
+            None,
+            "rejected stale opt-in must persist zero subject"
+        );
+    }
+
+    /// Round 6 (P1 #4): consenting principal hash durably binds Story S2
+    /// consent, bound device ID, and machine fingerprint to Person A so even a
+    /// hard crash mid-account-switch disqualifies them under Person B or
+    /// signed-out state; AND `rollback_new_session_on_failed_switch` deletes a
+    /// newly stored OIDC session from the keychain when preview cleanup fails.
+    #[tokio::test]
+    async fn subject_binding_disqualifies_stale_consent_across_crash_and_rollback_deletes_new_session(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let subject_a = crate::account_ipc::preview_subject_hash("https://id.example", "alice");
+        let subject_b = crate::account_ipc::preview_subject_hash("https://id.example", "bob");
+        let fp_a = "a".repeat(64);
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            crate::account_ipc::persist_embedded_preview_opt_in_for_test(
+                dir.path(),
+                true,
+                Some(&fp_a),
+                Some(&subject_a),
+            )
+            .expect("persist Person A consent");
+            crate::wire::persist_preview_bound_device(dir.path(), "01JPERSONADEV0000000000000")
+                .expect("persist Person A bound device");
+        }
+        registry::set_setting(
+            dir.path(),
+            "account.settings_bound_device_id",
+            "01JPERSONADEV0000000000000",
+        )
+        .expect("mirror bound id");
+
+        // Person A matches -> all three read back cleanly.
+        let principal_a = PreviewPrincipal::SignedIn(subject_a);
+        let principal_b = PreviewPrincipal::SignedIn(subject_b);
+        assert_eq!(
+            preview_opt_in_decision_for_subject(dir.path(), &principal_a)
+                .expect("Person A opt-in")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            preview_machine_decision_for_subject(dir.path(), &principal_a)
+                .expect("Person A machine")
+                .as_deref(),
+            Some(fp_a.as_str())
+        );
+        assert_eq!(
+            preview_bound_device_decision_for_subject(dir.path(), &principal_a)
+                .expect("Person A bound")
+                .as_deref(),
+            Some("01JPERSONADEV0000000000000")
+        );
+
+        // Simulated hard crash: Person B is now signed in (or signed out /
+        // account removed), while Person A's rows still sit on disk. Every
+        // helper MUST fail closed!
+        for other in [
+            &principal_b,
+            &PreviewPrincipal::SignedOut,
+            &PreviewPrincipal::NoAccountConfigured,
+        ] {
+            assert_eq!(
+                preview_opt_in_decision_for_subject(dir.path(), other)
+                    .expect("disqualified opt-in"),
+                None
+            );
+            assert_eq!(
+                preview_machine_decision_for_subject(dir.path(), other)
+                    .expect("disqualified machine"),
+                None
+            );
+            assert_eq!(
+                preview_bound_device_decision_for_subject(dir.path(), other)
+                    .expect("disqualified bound"),
+                None
+            );
+        }
+
+        // Round 7 (P0 #2): an accountless opt-in (`subject == None`) is ONLY
+        // eligible under `NoAccountConfigured`, and immediately becomes
+        // ineligible once an account is configured (`SignedOut` or `SignedIn`).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::account_ipc::persist_embedded_preview_opt_in_for_test(dir.path(), true, None, None)
+            .expect("accountless opt-in");
+        assert_eq!(
+            preview_opt_in_decision_for_subject(dir.path(), &PreviewPrincipal::NoAccountConfigured)
+                .expect("accountless under no account")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            preview_opt_in_decision_for_subject(dir.path(), &PreviewPrincipal::SignedOut)
+                .expect("accountless under signed out"),
+            None
+        );
+        assert_eq!(
+            preview_opt_in_decision_for_subject(dir.path(), &principal_b)
+                .expect("accountless under signed in"),
+            None
+        );
+
+        // Round 7 (P0 #4): a queued embedded opt-in waiting behind
+        // `with_embedded_server_forget` MUST be rejected once server forget
+        // completes, persisting ZERO consent.
+        let dir_forget = tempfile::tempdir().expect("tempdir forget");
+        let dir_forget_path = dir_forget.path().to_path_buf();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let forget_dir = dir_forget_path.clone();
+        let forget_task = tokio::spawn(async move {
+            crate::account_ipc::with_embedded_server_forget(&forget_dir, async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                Ok::<(), keeper_core::vm::IpcError>(())
+            })
+            .await
+        });
+        entered_rx.await.expect("forget entered RUNTIME.gate");
+        let (gen_before_forget, id_before_forget) =
+            crate::account_ipc::capture_account_opt_in_epoch();
+        let opt_dir = dir_forget_path.clone();
+        let queued_opt_in = tokio::spawn(async move {
+            crate::account_ipc::run_embedded_preview_opt_in_checked(
+                opt_dir,
+                true,
+                gen_before_forget,
+                id_before_forget,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !queued_opt_in.is_finished(),
+            "queued opt-in must wait for with_embedded_server_forget"
+        );
+        let _ = release_tx.send(());
+        forget_task
+            .await
+            .expect("join forget")
+            .expect("server forget succeeds");
+        queued_opt_in
+            .await
+            .expect("join queued opt-in")
+            .expect_err("queued opt-in must be rejected after server forget");
+        assert_eq!(
+            preview_opt_in_decision(&dir_forget_path).expect("still cleared after server forget"),
+            None
+        );
+
+        // Rollback proof: if `converge` fails to clear Person A's preview state
+        // after `oidc::sign_in` persisted Person B's session into Keychain,
+        // `rollback_new_session_on_failed_switch` deletes Person B's session.
+        struct MemPlatform {
+            dir: std::path::PathBuf,
+            items: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        }
+        impl Platform for MemPlatform {
+            fn data_dir(&self) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn keychain_set(
+                &self,
+                key: &str,
+                value: &str,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                self.items
+                    .lock()
+                    .expect("lock")
+                    .insert(key.to_owned(), value.to_owned());
+                Ok(())
+            }
+            fn keychain_get(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Ok(self.items.lock().expect("lock").get(key).cloned())
+            }
+            fn keychain_delete(&self, key: &str) -> Result<(), keeper_core::error::CoreError> {
+                self.items.lock().expect("lock").remove(key);
+                Ok(())
+            }
+            fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(
+                &self,
+                _: &str,
+            ) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+        }
+        let platform = MemPlatform {
+            dir: dir.path().to_path_buf(),
+            items: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        let key = keeper_core::org_account::session::session_key("acme");
+        platform
+            .keychain_set(&key, "{\"iss\":\"https://id.example\",\"sub\":\"bob\"}")
+            .expect("seed new session");
+        assert!(platform.keychain_get(&key).expect("read").is_some());
+        crate::account_ipc::rollback_new_session_on_failed_switch(&platform, "acme").await;
+        assert_eq!(
+            platform.keychain_get(&key).expect("read after rollback"),
+            None,
+            "failed account-switch cleanup must delete the newly stored session"
+        );
+    }
+
+    /// Round 8 (P0 #2 & P1 #5):
+    /// 1. Embedded principal lookup (`current_preview_principal_at`) MUST fail
+    ///    closed (`Err(())`) on malformed `account.toml` and on valid symlinked
+    ///    `account.toml`, and `run_embedded_preview_opt_in_checked_at` MUST
+    ///    refuse accountless opt-in when `account.toml` is corrupt or a symlink
+    ///    (never collapsing descriptor faults into `NoAccountConfigured`).
+    /// 2. Embedded opt-out (`enabled: false`) MUST clear cached
+    ///    `account.settings_bound_device_id` and return `bound_device_id: None`.
+    #[tokio::test]
+    async fn embedded_principal_lookup_fails_closed_on_faulty_or_symlinked_descriptor_and_opt_out_clears_binding(
+    ) {
+        struct MemPlatform {
+            dir: std::path::PathBuf,
+            items: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        }
+        impl Platform for MemPlatform {
+            fn data_dir(&self) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn keychain_set(
+                &self,
+                key: &str,
+                value: &str,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                self.items
+                    .lock()
+                    .expect("lock")
+                    .insert(key.to_owned(), value.to_owned());
+                Ok(())
+            }
+            fn keychain_get(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Ok(self.items.lock().expect("lock").get(key).cloned())
+            }
+            fn keychain_delete(&self, key: &str) -> Result<(), keeper_core::error::CoreError> {
+                self.items.lock().expect("lock").remove(key);
+                Ok(())
+            }
+            fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(
+                &self,
+                _: &str,
+            ) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let toml_path = dir.path().join("account.toml");
+        let platform: std::sync::Arc<dyn Platform> = std::sync::Arc::new(MemPlatform {
+            dir: dir.path().to_path_buf(),
+            items: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+
+        // 1. Absent descriptor -> NoAccountConfigured.
+        assert_eq!(
+            crate::account_ipc::current_preview_principal_at(platform.as_ref(), &toml_path),
+            Ok(PreviewPrincipal::NoAccountConfigured)
+        );
+
+        // 2. Malformed descriptor -> Err(()) fail-closed, NEVER NoAccountConfigured,
+        //    and embedded opt-in refuses without persisting anything.
+        std::fs::write(&toml_path, "version = \"broken\"\n[[[").expect("write corrupt toml");
+        assert!(
+            crate::account_ipc::current_preview_principal_at(platform.as_ref(), &toml_path)
+                .is_err(),
+            "malformed account.toml must return Err(()) fail-closed"
+        );
+        let (gen, id) = crate::account_ipc::capture_account_opt_in_epoch();
+        let err = crate::account_ipc::run_embedded_preview_opt_in_checked_at(
+            std::sync::Arc::clone(&platform),
+            dir.path().to_path_buf(),
+            toml_path.clone(),
+            true,
+            gen,
+            id.clone(),
+        )
+        .await
+        .expect_err("malformed account.toml must refuse accountless opt-in");
+        assert!(
+            err.message.contains("Could not verify"),
+            "unexpected refusal on malformed account.toml: {}",
+            err.message
+        );
+        assert_eq!(
+            preview_opt_in_decision(dir.path()).expect("opt-in remains unset"),
+            None
+        );
+
+        // 3. Valid symlinked descriptor (Unix) -> Err(()) fail-closed, NEVER
+        //    followed even if the target is a valid account descriptor.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real-account.toml");
+            std::fs::write(
+                &target,
+                "version = 1\nid = \"acme\"\nname = \"Acme\"\n\n[auth]\nissuer = \"https://id.example\"\nclient_id = \"keeper\"\n\n[config]\nurl = \"https://git.example/acme/config.git\"\nbranch = \"main\"\n",
+            )
+            .expect("write valid target toml");
+            std::fs::remove_file(&toml_path).expect("remove corrupt toml");
+            std::os::unix::fs::symlink(&target, &toml_path).expect("symlink account.toml");
+            assert!(
+                crate::account_ipc::current_preview_principal_at(platform.as_ref(), &toml_path)
+                    .is_err(),
+                "symlinked account.toml must return Err(()) fail-closed"
+            );
+            let (gen, id) = crate::account_ipc::capture_account_opt_in_epoch();
+            crate::account_ipc::run_embedded_preview_opt_in_checked_at(
+                std::sync::Arc::clone(&platform),
+                dir.path().to_path_buf(),
+                toml_path.clone(),
+                true,
+                gen,
+                id,
+            )
+            .await
+            .expect_err("symlinked account.toml must refuse opt-in");
+            assert_eq!(
+                preview_opt_in_decision(dir.path()).expect("still unset after symlink refusal"),
+                None
+            );
+            std::fs::remove_file(&toml_path).expect("remove symlink");
+        }
+
+        // 4. Embedded opt-out (enabled: false) clears cached bound device ID
+        //    and returns `bound_device_id: None` (P0 #2).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            crate::account_ipc::persist_embedded_preview_opt_in_for_test(
+                dir.path(),
+                true,
+                None,
+                None,
+            )
+            .expect("seed opt-in");
+            crate::wire::persist_preview_bound_device(dir.path(), "01JSTALEBOUNDDEV0000000000")
+                .expect("seed bound device");
+        }
+        registry::set_setting(
+            dir.path(),
+            "account.settings_bound_device_id",
+            "01JSTALEBOUNDDEV0000000000",
+        )
+        .expect("mirror bound device");
+        let answer =
+            crate::account_ipc::run_embedded_preview_opt_in(dir.path().to_path_buf(), false, None)
+                .await
+                .expect("embedded opt-out succeeds");
+        assert!(!answer.opted_in);
+        assert_eq!(
+            answer.bound_device_id, None,
+            "embedded opt-out must NEVER return a cached binding"
+        );
+        assert_eq!(
+            preview_bound_device_decision(dir.path()).expect("bound cleared"),
+            None,
+            "embedded opt-out must delete cached bound device ID"
+        );
+
+        // 5. Round 9 (P1 #4): `current_preview_principal_at` MUST read OIDC
+        //    sessions strictly via `keychain_get_readonly` and NEVER call the
+        //    mutating `keychain_get` path (which migrates Linux credentials).
+        struct ReadonlyOnlyPlatform {
+            dir: std::path::PathBuf,
+            items: std::collections::HashMap<String, String>,
+        }
+        impl Platform for ReadonlyOnlyPlatform {
+            fn data_dir(&self) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn keychain_set(&self, _: &str, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Err(keeper_core::error::CoreError::Unsupported(
+                    "mutating keychain_set forbidden in read-only principal lookup".to_owned(),
+                ))
+            }
+            fn keychain_get(
+                &self,
+                _: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Err(keeper_core::error::CoreError::Unsupported(
+                    "mutating keychain_get forbidden in read-only principal lookup".to_owned(),
+                ))
+            }
+            fn keychain_get_readonly(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Ok(self.items.get(key).cloned())
+            }
+            fn keychain_delete(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Err(keeper_core::error::CoreError::Unsupported(
+                    "mutating keychain_delete forbidden in read-only principal lookup".to_owned(),
+                ))
+            }
+            fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(
+                &self,
+                _: &str,
+            ) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+        }
+        let dir_ro = tempfile::tempdir().expect("tempdir ro");
+        let ro_toml = dir_ro.path().join("account.toml");
+        let toml_text = "version = 1\nid = \"acme\"\nname = \"Acme\"\n\n[auth]\nissuer = \"https://id.example\"\nclient_id = \"keeper\"\n\n[config]\nurl = \"https://git.example/acme/config.git\"\nbranch = \"main\"\n";
+        std::fs::write(&ro_toml, toml_text).expect("write valid descriptor");
+        let parsed = keeper_core::org_account::descriptor::load_readonly_nofollow(&ro_toml)
+            .expect("parse")
+            .expect("some");
+        let stored_session = keeper_core::org_account::session::StoredSession::new(
+            &parsed,
+            keeper_core::org_account::session::SessionDraft {
+                iss: "https://id.example".to_owned(),
+                sub: "alice".to_owned(),
+                login: "alice".to_owned(),
+                display_name: "Alice".to_owned(),
+                email: None,
+                roles: Vec::new(),
+                access_token: "tok".to_owned(),
+                refresh_token: None,
+                access_expires_ms: Some(i64::MAX),
+                id_token: String::new(),
+                sign_in: Some("s1".to_owned()),
+            },
+        );
+        let mut items = std::collections::HashMap::new();
+        items.insert(
+            keeper_core::org_account::session::session_key("acme"),
+            serde_json::to_string(&stored_session).expect("serialize session"),
+        );
+        let ro_platform = ReadonlyOnlyPlatform {
+            dir: dir_ro.path().to_path_buf(),
+            items,
+        };
+        let expected_alice =
+            crate::account_ipc::preview_subject_hash("https://id.example", "alice");
+        assert_eq!(
+            crate::account_ipc::current_preview_principal_at(&ro_platform, &ro_toml),
+            Ok(PreviewPrincipal::SignedIn(expected_alice)),
+            "principal lookup must succeed via keychain_get_readonly without calling keychain_get"
+        );
+
+        // 6. Round 10/11 (P0 #1 + Finding #1): seed a REAL open personal
+        //    replica containing Alice's `offer:provider:*` row, retain
+        //    `account.acme.moved = 1` + `account.acme.device_id`, replace the
+        //    keychain session with Bob under the same `"acme"` descriptor, and
+        //    prove `offer_records_from_source` returns empty offers without
+        //    leaking Alice's replica row. Also verify `clear_bound_id` clears
+        //    the legacy device ID key.
+        let personal_hub = Hub::new();
+        let (personal_src, personal_rep) = personal_hub.owner_source("beta", "alice", "desk.1");
+        let offer_json = serde_json::json!({
+            "kind": "openai",
+            "name": "Alice Provider",
+            "base_url": "https://api.example/v1",
+            "credential": "own",
+            "devices": []
+        })
+        .to_string();
+        let mut offer_row = Map::new();
+        offer_row.insert(
+            "id".to_owned(),
+            Value::String("*/offer:provider:openai:https://api.example/v1".to_owned()),
+        );
+        offer_row.insert("owner_actor".to_owned(), Value::String("alice".to_owned()));
+        offer_row.insert("device".to_owned(), Value::String("*".to_owned()));
+        offer_row.insert(
+            "key".to_owned(),
+            Value::String("offer:provider:openai:https://api.example/v1".to_owned()),
+        );
+        offer_row.insert("value".to_owned(), Value::String(offer_json));
+        offer_row.insert("value_blob".to_owned(), Value::Null);
+        offer_row.insert("revision".to_owned(), Value::Number(1.into()));
+        offer_row.insert(
+            "updated_by_client".to_owned(),
+            Value::String("desk.1".to_owned()),
+        );
+        offer_row.insert("updated_at_ms".to_owned(), Value::Number(100.into()));
+        personal_hub.put(keeper_settings::records::VALUES, offer_row);
+        Replica::sync_now(personal_rep.as_ref());
+        // Positive control: the open replica genuinely holds Alice's provider offer!
+        let raw_offers = Settings::linked(
+            personal_src.clone(),
+            "01JPERSONADEVICE0000000000".to_owned(),
+        )
+        .offers(OfferKind::Provider)
+        .expect("read raw offers");
+        assert_eq!(
+            manifest::from_offer_values::<ProviderRecord>(&raw_offers).len(),
+            1,
+            "positive control: Alice's personal replica must contain 1 provider offer"
+        );
+
+        let bob_session = keeper_core::org_account::session::StoredSession::new(
+            &parsed,
+            keeper_core::org_account::session::SessionDraft {
+                iss: "https://id.example".to_owned(),
+                sub: "bob".to_owned(),
+                login: "bob".to_owned(),
+                display_name: "Bob".to_owned(),
+                email: None,
+                roles: Vec::new(),
+                access_token: "tok-bob".to_owned(),
+                refresh_token: None,
+                access_expires_ms: Some(i64::MAX),
+                id_token: String::new(),
+                sign_in: Some("s2".to_owned()),
+            },
+        );
+        let mut bob_items = std::collections::HashMap::new();
+        bob_items.insert(
+            keeper_core::org_account::session::session_key("acme"),
+            serde_json::to_string(&bob_session).expect("serialize bob session"),
+        );
+        let bob_platform = ReadonlyOnlyPlatform {
+            dir: dir_ro.path().to_path_buf(),
+            items: bob_items,
+        };
+        registry::set_setting(dir_ro.path(), "account.acme.moved", "1").expect("moved");
+        registry::set_setting(
+            dir_ro.path(),
+            "account.acme.device_id",
+            "01JPERSONADEVICE0000000000",
+        )
+        .expect("legacy bound id");
+        let (providers, matrix) =
+            offer_records_from_source(None, &bob_platform, dir_ro.path(), "acme", personal_src);
+        assert!(
+            providers.is_empty() && matrix.is_empty(),
+            "legacy offer_records must remain disabled in S2 across sign-out and same-descriptor account switch even with an open replica holding offers"
+        );
+        clear_bound_id(dir_ro.path(), "acme");
+        assert_eq!(
+            bound_id(dir_ro.path(), "acme"),
+            None,
+            "clear_bound_id must remove legacy account.<id>.device_id"
+        );
     }
 }

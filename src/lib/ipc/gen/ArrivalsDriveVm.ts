@@ -11,4 +11,8 @@ here: boolean,
 /**
  * The name of the person's other device that does.
  */
-elsewhere: string | null, };
+elsewhere: string | null, 
+/**
+ * Why it does not run now though it is turned on here, as a sentence.
+ */
+waits: string | null, };
