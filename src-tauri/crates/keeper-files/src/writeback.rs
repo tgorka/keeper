@@ -104,8 +104,8 @@ pub const FOREIGN_SENTENCE: &str =
     "This is not the folder keeper was given. Nothing in it is sent until you choose it again.";
 /// A folder moved to another drive above the bound.
 pub const MOVED_AS_NEW_SENTENCE: &str = "This folder moved to another drive as new files.";
-/// A file here that another save of it, made in keeper, goes before.
-pub const AFTER_A_SAVE_SENTENCE: &str = "This file was also saved in keeper itself, and that version is sent first. This one stays here on the disk. keeper sends it afterwards, and keeps both where they differ.";
+/// A file here that another version of it, which waits already, goes before.
+pub const AFTER_A_SAVE_SENTENCE: &str = "Another version of this file waits to be sent, and goes first. This one stays here on the disk. keeper sends it afterwards, and keeps both where they differ.";
 /// Any other failure of one path; the rest of the folder goes on.
 pub const FAILED_SENTENCE: &str = "This file could not be sent. keeper tries again.";
 /// A file that was sent, and of which the server has not told the end.
@@ -3798,7 +3798,12 @@ impl Files {
                     || self
                         .local
                         .seen(&entry.id)?
-                        .is_some_and(|seen| seen.content_id == content_id);
+                        .is_some_and(|seen| seen.content_id == content_id)
+                    || self.queue.load()?.iter().any(|put| {
+                        // On its way as a copy, of which the ledger says nothing yet.
+                        put.conflict_of.as_deref() == Some(entry.id.as_str())
+                            && put.content_id == content_id
+                    });
                 if had {
                     self.record_sample(
                         &entry.id,
@@ -3867,6 +3872,25 @@ impl Files {
                 return Ok(false);
             }
         };
+        // One copy at a time: what becomes of the one on its way is waited for, and
+        // this file, written again meanwhile, is looked at after it.
+        let is_after_a_copy = conflict_of.as_deref().map(|of| self.has_copy_under_way(of));
+        match is_after_a_copy {
+            None | Some(Ok(false)) => {}
+            Some(Ok(true)) => {
+                report
+                    .problems
+                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::AfterASave));
+                return Ok(false);
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "files: a put could not be planned");
+                report
+                    .problems
+                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+                return Ok(false);
+            }
+        }
         // A copy planned before any send (no base known): what this device
         // has at the path is the original's place here, so the copy's bytes
         // can leave it once the server takes them (119.3).
@@ -3999,6 +4023,18 @@ impl Files {
             &seen.content_id,
             &holds,
         ))
+    }
+
+    /// Whether a conflict copy of the entry `of` waits here and nobody knows yet
+    /// what becomes of it. One that was refused is no reason to wait.
+    fn has_copy_under_way(&self, of: &str) -> Result<bool, FilesError> {
+        for put in self.queue.load()? {
+            let is_open = put.refused.is_none() && !put.is_refused_for_good();
+            if put.conflict_of.as_deref() == Some(of) && is_open && !self.is_lost(&put)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// [`Files::base_of`] of the changed file at `abs`, after a save that the

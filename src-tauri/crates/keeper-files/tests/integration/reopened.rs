@@ -757,6 +757,42 @@ fn written_in_the_folder(fate: Fate, folder: Folder) {
     }
 }
 
+/// No save from the map at all: a program writes a file whose folder never had it, and the server does not
+/// say what became of the copy that makes. It is made once, however often a pass looks, and no second one
+/// goes beside it while the first is on its way.
+#[test]
+fn a_copy_nobody_has_confirmed_is_not_made_again() {
+    let world = World::new();
+    let id = world.file(&world.root, "a.md", OLD.as_bytes());
+    let dev = device(&world, true);
+    dev.pass();
+    dev.stands(&world, Stands::Unsent);
+    let copies = |when: &str| {
+        let queue = dev.files.pending().expect("queue");
+        let copies = queue.iter().filter(|put| put.conflict_of.is_some());
+        assert_eq!(copies.count(), 1, "{when}: {queue:?}");
+    };
+    fs::write(dev.path("a.md"), "the program's 1\n").expect("written");
+    for n in 1..=4 {
+        dev.pass();
+        copies(&format!("pass {n}"));
+    }
+    for n in 2..=5 {
+        fs::write(dev.path("a.md"), format!("the program's {n}\n")).expect("written");
+        dev.pass();
+        copies(&format!("write {n}"));
+    }
+    for _ in 0..4 {
+        dev.back(&world);
+        dev.pass();
+    }
+    dev.back(&world);
+    assert_eq!(on_the_server(&world, &[OLD], &id), OLD, "nobody passed it");
+    assert_eq!(live_with(&world, "the program's 5\n"), 1);
+    // The first copy was under way when the file was written again: that one, and the last.
+    assert!(live_files(&world) <= 3, "{:?}", world.live_copies());
+}
+
 /// The command line puts the drive's own file in its folder over what was saved from the map: that the
 /// file lies there does not mean that it has those words, or that its name is free.
 #[test]
