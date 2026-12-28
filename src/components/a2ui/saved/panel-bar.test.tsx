@@ -814,6 +814,9 @@ describe("after a dismissal", () => {
       expect(screen.getByRole("button", { name: /^Saved states/ })).toHaveFocus(),
     );
     expect(state()).toEqual(birds(2, 1, 8));
+    // The focus that left it does not bring the notice back.
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 400)));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   });
 
   it("by the pointer leaves the focus where it was", async () => {
