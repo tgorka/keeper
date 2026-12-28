@@ -89,7 +89,6 @@ import type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
 import type { OldVersionsKeepVm } from "./gen/OldVersionsKeepVm";
 import type { OldVersionsSettingVm } from "./gen/OldVersionsSettingVm";
 import type { PersonVm } from "./gen/PersonVm";
-import type { PhoneRoundVm } from "./gen/PhoneRoundVm";
 import type { PickedLeftVm } from "./gen/PickedLeftVm";
 import type { ProposedFoldersVm } from "./gen/ProposedFoldersVm";
 import type { ProposedTextsVm } from "./gen/ProposedTextsVm";
@@ -5406,9 +5405,9 @@ export async function filesSetReleaseMode(
   await invoke<null>("files_set_release_mode", { domain, drive, mode });
 }
 
-/** Run one foreground keeper-files round on a phone; returns what there is to say of it (119.5). */
-export async function filesPhoneRound(): Promise<PhoneRoundVm> {
-  return await invoke<PhoneRoundVm>("files_phone_round");
+/** Run one foreground keeper-files round on a phone; returns what could not be done in it (119.5). */
+export async function filesPhoneRound(): Promise<string[]> {
+  return await invoke<string[]>("files_phone_round");
 }
 
 /**

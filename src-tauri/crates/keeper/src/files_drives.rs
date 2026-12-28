@@ -18,6 +18,7 @@
 //! themselves are still read and written here, in the drive's folder,
 //! through `keeper-paths`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -234,65 +235,88 @@ pub(crate) fn drive_folder(
 
 // ── the shell's held domains ───────────────────────────────────────────
 
+/// What this device holds, and how far that can be believed, from one read.
+pub(crate) struct HeldNow {
+    /// Every held domain's drives with a folder on this device.
+    pub drives: Vec<HeldDrive>,
+    /// Whether these are all there is. On a phone or a tablet they are not until the agents server
+    /// has opened what the device holds, which comes after the window, nor where a domain could not
+    /// be read. A computer's answer is taken as it always was.
+    pub whole: bool,
+    /// Whose they are: the server, and who the person is there. `None` for nobody, and as long as
+    /// it is not known.
+    pub who: Option<(String, String)>,
+    /// The domains this device opens, whether or not they could be read.
+    pub domains: BTreeSet<String>,
+}
+
 /// Every held domain's drives with a folder on this device; nothing when the
 /// agents server is not started.
 pub(crate) fn held() -> Vec<HeldDrive> {
+    held_now().drives
+}
+
+/// [`HeldNow`] of the process's agents server, or of keeperd's drives.
+pub(crate) fn held_now() -> HeldNow {
+    let all = |drives| HeldNow {
+        drives,
+        whole: true,
+        who: None,
+        domains: BTreeSet::new(),
+    };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
-        return daemon::keeperds::drives();
+        return all(daemon::keeperds::drives());
     }
-    crate::hq_ipc::service().map_or_else(Vec::new, |hq| held_of(&hq))
+    let mut now = match crate::hq_ipc::service() {
+        Some(hq) => held_now_of(&hq),
+        None => HeldNow {
+            whole: false,
+            ..all(Vec::new())
+        },
+    };
+    now.whole |= cfg!(desktop);
+    now
 }
 
-/// Whether [`held`] tells all there is. On a phone or a tablet it does not until the agents
-/// server has opened what this device holds, and that comes after the window. A computer's
-/// answer is taken as it always was.
-pub(crate) fn known() -> bool {
-    cfg!(desktop) || crate::hq_ipc::service().is_some_and(|hq| known_of(&hq))
-}
-
-/// [`known`] of `hq`. What the server said last stands while it is away: a removed device holds
+/// [`HeldNow`] of `hq`. What the server said last stands while it is away: a removed device holds
 /// nothing to read, and a domain that was left is not among the domains.
-pub(crate) fn known_of(hq: &keeper_hq_client::Hq) -> bool {
+pub(crate) fn held_now_of(hq: &keeper_hq_client::Hq) -> HeldNow {
     use keeper_accounts::DomainsState;
     use keeper_hq_client::vm::HqHolderVm;
 
-    match hq.status().borrow().holder {
-        None | Some(HqHolderVm::Failed) => return false,
-        Some(HqHolderVm::Nobody) => return true,
-        Some(HqHolderVm::Person { .. }) => {}
-    }
+    let (nobody, who) = match &hq.status().borrow().holder {
+        None | Some(HqHolderVm::Failed) => (false, None),
+        Some(HqHolderVm::Nobody) => (true, None),
+        Some(HqHolderVm::Person {
+            server, actor_id, ..
+        }) => (false, Some((server.clone(), actor_id.clone()))),
+    };
     let view = hq.domains().borrow().clone();
-    match view.state {
-        DomainsState::NotConnected | DomainsState::Removed => true,
-        // Paired this moment: the server has not said yet which domains there are.
-        _ if view.read_at_ms.is_none() => false,
-        _ => view
-            .domains
-            .iter()
-            .all(|entry| crate::files_readonly_ipc::open_cached(hq, &entry.name).is_ok()),
-    }
-}
-
-/// [`held`] of `hq`'s domains.
-pub(crate) fn held_of(hq: &keeper_hq_client::Hq) -> Vec<HeldDrive> {
-    let names: Vec<String> = hq
-        .domains()
-        .borrow()
-        .domains
-        .iter()
-        .map(|entry| entry.name.clone())
-        .collect();
-    let mut out = Vec::new();
-    for domain in names {
-        let listed = crate::files_readonly_ipc::open_cached(hq, &domain)
-            .and_then(|files| held_in(&files, &domain).map_err(|error| error.to_string()));
+    // A removed device opens nothing, and neither does one with no server: that is known.
+    let opens = !matches!(
+        view.state,
+        DomainsState::NotConnected | DomainsState::Removed
+    );
+    let mut now = HeldNow {
+        drives: Vec::new(),
+        // Of one paired this moment the server has not said yet which domains there are.
+        whole: nobody || (who.is_some() && (!opens || view.read_at_ms.is_some())),
+        who,
+        domains: view.domains.into_iter().map(|entry| entry.name).collect(),
+    };
+    for domain in &now.domains {
+        let listed = crate::files_readonly_ipc::open_cached(hq, domain)
+            .and_then(|files| held_in(&files, domain).map_err(|error| error.to_string()));
         match listed {
-            Ok(drives) => out.extend(drives),
-            Err(error) => tracing::debug!(%domain, %error, "files: drives not listed"),
+            Ok(drives) => now.drives.extend(drives),
+            Err(error) => {
+                tracing::debug!(%domain, %error, "files: drives not listed");
+                now.whole &= nobody || !opens;
+            }
         }
     }
-    out
+    now
 }
 
 /// `domain` opened with a transfer (a fetch may follow). In daemon mode the

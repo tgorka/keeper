@@ -27,6 +27,8 @@ use super::*;
 const SERVER_URL: &str = "http://stand-in";
 const DOMAIN: &str = "alpha";
 const DRIVE: &str = "tg";
+/// What a round says that failed in nothing.
+const NOTHING: [String; 0] = [];
 
 struct World {
     server: Arc<FilesServer>,
@@ -254,8 +256,7 @@ fn s1195_ac1_the_phones_folder_is_assigned_with_no_url_or_credential() {
     // One phone round materializes the default-pinned note and leaves the
     // unpinned file virtual.
     let mut wb = WriteBack::new().without_watcher();
-    let sentences = phone_round(&files, &mut wb);
-    assert_eq!(sentences, PhoneRoundVm::default());
+    assert_eq!(phone_round(&files, &mut wb).failed, NOTHING);
     assert!(assigned.join("10-notes/welcome.md").is_file());
     assert!(!assigned.join("docs/archive.bin").exists());
 }
@@ -322,7 +323,7 @@ fn s1195_m1_a_moved_container_keeps_the_drives_binding() {
     let folder = assign_phone_folder(&platform, &before, &files, DRIVE, &drive_id)
         .expect("assign in container A");
     let mut wb = WriteBack::new().without_watcher().with_settle_ms(0);
-    assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
+    assert_eq!(phone_round(&files, &mut wb).failed, NOTHING);
     let note = folder.join("10-notes/welcome.md");
     assert!(note.is_file());
     let generation = files.local_store().folder_generation(DRIVE).expect("gen");
@@ -401,7 +402,7 @@ fn what_waits_on_a_phone_is_on_the_drives_card() {
     let folder = assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id)
         .expect("assign phone folder");
     let mut wb = phone_write_back(DOMAIN).with_settle_ms(0);
-    assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
+    assert_eq!(phone_round(&files, &mut wb).failed, NOTHING);
 
     world.store.set_reachable(false);
     replica.set_online(false);
@@ -410,11 +411,12 @@ fn what_waits_on_a_phone_is_on_the_drives_card() {
     }
     let _ = phone_round(&files, &mut wb);
     for round in 0..3 {
-        let said = phone_round(&files, &mut wb);
-        assert_eq!(said.failed, Vec::<String>::new(), "round {round}");
-        assert_eq!(said.goes_on.len(), 1, "round {round}: {said:?}");
-        assert!(said.goes_on[0].contains("Waiting for the network"));
+        let ran = phone_round(&files, &mut wb);
+        assert_eq!(ran.failed, NOTHING, "round {round}");
+        assert!(round == 0 || !ran.goes_on, "nothing changes any more");
         let card = crate::files_ipc::write_back_card(DOMAIN, DRIVE).expect("the drive's card");
+        let waits = |line: &keeper_files::writeback::WriteBackProblemVm| line.problem.waits();
+        assert!(card.problems.iter().all(waits), "{:?}", card.problems);
         let mut named: Vec<_> = card.problems.iter().map(|line| &*line.path).collect();
         named.sort_unstable();
         assert_eq!(
@@ -427,7 +429,7 @@ fn what_waits_on_a_phone_is_on_the_drives_card() {
     world.store.set_reachable(true);
     replica.set_online(true);
     replica.pull();
-    assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
+    assert_eq!(phone_round(&files, &mut wb).failed, NOTHING);
     let card = crate::files_ipc::write_back_card(DOMAIN, DRIVE).expect("the drive's card");
     assert!(card.problems.is_empty(), "{:?}", card.problems);
 }
@@ -459,17 +461,18 @@ async fn a_start_without_the_server_finds_the_notes_vault() {
     server.fall_silent();
     hq.start().await.expect("starts on a train");
     assert!(hq.domain_link("tgdrive").is_none(), "nothing is linked");
-    assert!(crate::files_drives::known_of(&hq));
+    assert!(crate::files_drives::held_now_of(&hq).whole);
 
     let platform = RecordingPlatform::new(data_dir.path().to_path_buf());
     let mut vaults = Vec::new();
-    let sentences = rounds(&platform, data_dir.path(), &hq, "launch", || {
-        vaults = crate::files_drives::held_of(&hq)
+    let ran = rounds(&platform, data_dir.path(), &hq, "launch", || {
+        vaults = crate::files_drives::held_now_of(&hq)
+            .drives
             .iter()
             .filter_map(crate::notes_files::register_drive)
             .collect();
     });
-    assert_eq!(sentences, PhoneRoundVm::default());
+    assert_eq!(ran, Ran::default());
     assert_eq!(
         vaults.len(),
         1,
@@ -494,58 +497,56 @@ async fn the_launch_round_waits_until_the_domains_are_open() {
     );
     let early = tokio::time::timeout(Duration::from_millis(100), opened(&hq)).await;
     assert!(early.is_err(), "nobody knows yet whose device this is");
-    assert!(!crate::files_drives::known_of(&hq));
+    assert!(!crate::files_drives::held_now_of(&hq).whole);
     hq.start().await.expect("starts");
     tokio::time::timeout(Duration::from_secs(5), opened(&hq))
         .await
         .expect("nobody's: known");
-    assert!(crate::files_drives::known_of(&hq));
+    assert!(crate::files_drives::held_now_of(&hq).whole);
     hq.shutdown().await;
 }
 
-/// Whoever asks for a round while one waits gets that one, which begins later; two never run at once.
+/// A round goes on while it sends, while what waits changes, and while a file settles. A connection
+/// that is not there ends it after a save has come to wait, and what is done ends it too.
 #[test]
-fn rounds_take_turns() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+fn a_round_goes_on_until_nothing_changes_any_more() {
+    let world = World::new();
+    world.folder("10-notes");
+    let (replica, files, _state) = fresh_files(&world, "phone.1");
+    let data_dir = TempDir::new().expect("data_dir");
+    let platform = RecordingPlatform::new(data_dir.path().to_path_buf());
+    let drive_id = files.reference(DRIVE).drive_id();
+    let folder =
+        assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id).expect("folder");
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(100);
+    let mut chain = |what: &str| {
+        let mut rounds = 1;
+        while phone_round(&files, &mut wb).goes_on {
+            replica.pull();
+            rounds += 1;
+            assert!(rounds < 9, "it never ends: {what}");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        (rounds, files.pending().expect("the queue").len())
+    };
+    assert_eq!(chain("nothing to do").0, 1);
 
-    let turns = Turns::default();
-    let (began, ran, beside) = (
-        AtomicUsize::new(0),
-        AtomicUsize::new(0),
-        AtomicUsize::new(0),
-    );
-    let (open, shut) = std::sync::mpsc::channel::<()>();
-    let shut = Mutex::new(shut);
-    let round = || {
-        if began.fetch_add(1, Ordering::SeqCst) > ran.load(Ordering::SeqCst) {
-            beside.fetch_add(1, Ordering::SeqCst);
-        }
-        shut.lock().expect("shut").recv().expect("opened");
-        ran.fetch_add(1, Ordering::SeqCst);
-    };
-    let settle = |what: &str, done: &dyn Fn() -> bool| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !done() {
-            assert!(std::time::Instant::now() < deadline, "not in time: {what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    std::thread::scope(|scope| {
-        scope.spawn(|| turns.take(round));
-        settle("the first runs", &|| began.load(Ordering::SeqCst) == 1);
-        scope.spawn(|| turns.take(round));
-        settle("the second waits", &|| turns.waits.load(Ordering::SeqCst));
-        for _ in 0..5 {
-            assert_eq!(turns.take(round), None, "the one that waits is theirs");
-        }
-        let pressed = scope.spawn(|| turns.own(round));
-        for _ in 0..3 {
-            open.send(()).expect("a round goes on");
-        }
-        pressed.join().expect("a person gets a round of their own");
-    });
-    assert_eq!(ran.load(Ordering::SeqCst), 3);
-    assert_eq!(beside.load(Ordering::SeqCst), 0);
+    let note = folder.join("10-notes/new.md");
+    std::fs::create_dir_all(folder.join("10-notes")).expect("the vault");
+    replica.set_online(false);
+    world.store.set_reachable(false);
+    std::fs::write(&note, "line A\n").expect("saved");
+    let (rounds, waiting) = chain("offline");
+    assert!(rounds > 1, "the first found it settling");
+    assert_eq!(waiting, 1, "it waits in the queue");
+    assert_eq!(chain("still offline"), (1, 1));
+
+    replica.set_online(true);
+    world.store.set_reachable(true);
+    let (rounds, waiting) = chain("back");
+    assert!(rounds > 1, "it sent something");
+    assert_eq!(waiting, 0);
+    assert_eq!(chain("done"), (1, 0));
 }
 
 /// A device that was just paired is linked before its drives' rows are there.
@@ -634,7 +635,7 @@ fn an_empty_folder_is_a_vault_once_the_drive_has_its_folder_here() {
         let found = vaults();
         assert_eq!(found.len(), 1);
         assert!(folder.join("round six").is_dir());
-        assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
+        assert_eq!(phone_round(&files, &mut wb).failed, NOTHING);
     }
 }
 
@@ -643,6 +644,7 @@ fn an_empty_folder_is_a_vault_once_the_drive_has_its_folder_here() {
 mod on_its_own {
     use keeper_daemon::test_support::{holding_tgdrive_opened, Discovers};
     use keeper_ports::LinkState;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
     use super::*;
     use crate::phone_wakes::{follow, Pace, Rounds};
@@ -650,7 +652,7 @@ mod on_its_own {
     const SETTLES: Duration = Duration::from_millis(300);
     const PACE: Pace = Pace {
         settle: Duration::from_millis(50),
-        second: Duration::from_millis(550),
+        next: Duration::from_millis(550),
         between: Duration::from_secs(60),
         look: Duration::from_millis(50),
     };
@@ -660,6 +662,8 @@ mod on_its_own {
         here: Mutex<(Files, WriteBack)>,
         /// How many of its next rounds only look, and send nothing.
         only_look: Mutex<usize>,
+        /// Held by the round that runs, a person's Refresh too.
+        turn: Mutex<()>,
     }
 
     impl Phone {
@@ -670,20 +674,29 @@ mod on_its_own {
                 replica: Arc::clone(replica),
                 here: Mutex::new((files, wb)),
                 only_look: Mutex::new(only_look),
+                turn: Mutex::new(()),
             })
         }
 
         /// How many saves stand in the queue.
         fn waiting(&self) -> usize {
-            let here = self.here.lock().expect("no round runs");
+            let here = self.here.lock().expect("no round failed");
             here.0.pending().expect("the queue").len()
         }
 
-        /// Both rounds of a save.
-        async fn saved(&self) {
-            self.run("note_save");
-            tokio::time::sleep(PACE.second).await;
-            self.run("note_save_settled");
+        fn round(&self) -> bool {
+            let mut only_look = self.only_look.lock().expect("one round at a time");
+            if *only_look > 0 {
+                *only_look -= 1;
+                // The look is over, and something waits for the next round.
+                return true;
+            }
+            let mut here = self.here.lock().expect("one round at a time");
+            let (files, wb) = &mut *here;
+            self.replica.pull();
+            let ran = phone_round(files, wb);
+            self.replica.pull();
+            ran.goes_on
         }
     }
 
@@ -694,18 +707,11 @@ mod on_its_own {
         fn arrived(&self, _: &Hq, _: &str) -> Result<(usize, bool), String> {
             Ok((1, true))
         }
-        fn run(&self, _: &'static str) {
-            let mut only_look = self.only_look.lock().expect("one round at a time");
-            if *only_look > 0 {
-                *only_look -= 1;
-                return;
-            }
-            let mut here = self.here.lock().expect("one round at a time");
-            let (files, wb) = &mut *here;
-            self.replica.pull();
-            phone_round(files, wb);
-            self.replica.pull();
+        fn run(&self, _: &'static str) -> bool {
+            let _turn = self.turn.lock().expect("one round at a time");
+            self.round()
         }
+        fn belongs_changed(&self) {}
     }
 
     /// The files of the drive, and what is in them.
@@ -744,6 +750,7 @@ mod on_its_own {
         link: Arc<keeper_testkit::FakeReplica>,
         task: tokio::task::JoinHandle<()>,
         phone: Arc<Phone>,
+        wanted: UnboundedSender<&'static str>,
         _dir: TempDir,
     }
 
@@ -760,8 +767,10 @@ mod on_its_own {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let rounds = Arc::clone(&phone) as Arc<dyn Rounds>;
+            let (wanted, asked) = unbounded_channel();
             Self {
-                task: tokio::spawn(follow(Arc::clone(&hq), rounds, PACE)),
+                task: tokio::spawn(follow(Arc::clone(&hq), rounds, PACE, asked)),
+                wanted,
                 link: opener.live().pop().expect("its replica"),
                 hq,
                 phone,
@@ -769,24 +778,33 @@ mod on_its_own {
             }
         }
 
-        /// The connection returns once, and nothing is pressed: one file, `new.md`, has `text`.
-        async fn sends_by_itself(self, world: &World, text: &str) {
-            assert!(
-                in_the_drive(world).is_empty(),
-                "nothing went without a connection"
-            );
+        /// As keeper saves a note: it is written, and rounds are asked for and not waited for.
+        fn saves(&self, note: &Path, text: &str) {
+            std::fs::write(note, text).expect("saved");
+            self.wanted.send("note_save").expect("keeper follows");
+        }
+
+        /// The connection is there from now on.
+        fn connects(&self, world: &World) {
             self.phone.replica.set_online(true);
             world.store.set_reachable(true);
             self.link.set(LinkState::Connected);
+        }
+
+        /// Nothing is pressed, and the drive has one file, `new.md`, with `text`.
+        async fn has_sent(self, world: &World, text: &str) {
             let whole = [("new.md".to_owned(), text.to_owned())];
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while in_the_drive(world) != whole {
-                let late = std::time::Instant::now() > deadline;
-                assert!(!late, "the drive has {:?}", in_the_drive(world));
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            until("the drive has it", || in_the_drive(world) == whole).await;
             self.task.abort();
             self.hq.shutdown().await;
+        }
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "not in time: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -800,26 +818,29 @@ mod on_its_own {
         let (replica, files, note, _dirs) = offline(&world);
         let phone = Phone::of(&replica, files, 0);
         let keeper = Running::over(Arc::clone(&phone)).await;
-        std::fs::write(&note, "line A\n").expect("saved");
-        phone.saved().await;
-        assert_eq!(phone.waiting(), 1, "the first save waits");
-        std::fs::write(&note, "line A\nline B\n").expect("saved again");
-        keeper.sends_by_itself(&world, "line A\nline B\n").await;
+        keeper.saves(&note, "line A\n");
+        until("the first save waits", || phone.waiting() == 1).await;
+        keeper.saves(&note, "line A\nline B\n");
+        assert!(in_the_drive(&world).is_empty(), "nothing went without it");
+        keeper.connects(&world);
+        keeper.has_sent(&world, "line A\nline B\n").await;
     }
 
-    /// The first round that sends makes the folder, and only the next one its file.
+    /// The first round that sends makes the folder, and only the next one its file: also after a
+    /// start whose first round does no more than look the drive's folder over.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_note_in_a_new_folder_goes_when_the_connection_returns() {
-        let world = World::new();
-        let (replica, files, note, _dirs) = offline(&world);
-        std::fs::write(&note, "line A\n").expect("saved");
-        let keeper = Running::over(Phone::of(&replica, files, 0)).await;
-        keeper.sends_by_itself(&world, "line A\n").await;
+        for only_look in [0, 1] {
+            let world = World::new();
+            let (replica, files, note, _dirs) = offline(&world);
+            std::fs::write(&note, "line A\n").expect("saved");
+            let keeper = Running::over(Phone::of(&replica, files, only_look)).await;
+            keeper.connects(&world);
+            keeper.has_sent(&world, "line A\n").await;
+        }
     }
 
-    /// The second round comes after a start too: the first may do no more than look the drive's folder
-    /// over, as after a hard stop. What was queued before the start goes with it, and nobody presses
-    /// anything.
+    /// What was queued before a start goes with it, though its first round sends nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_waited_before_a_start_goes_though_the_first_round_sends_nothing() {
         let world = World::new();
@@ -827,7 +848,9 @@ mod on_its_own {
         let (replica, files, note, dirs) = offline(&world);
         let before = Phone::of(&replica, files, 0);
         std::fs::write(&note, "line A\n").expect("saved");
-        before.saved().await;
+        while before.round() {
+            tokio::time::sleep(PACE.next).await;
+        }
         assert_eq!(before.waiting(), 1, "it waits as keeper ends");
         drop(before);
 
@@ -844,7 +867,33 @@ mod on_its_own {
         )
         .expect("files");
         let keeper = Running::over(Phone::of(&replica, files, 1)).await;
-        keeper.sends_by_itself(&world, "line A\n").await;
+        keeper.connects(&world);
+        keeper.has_sent(&world, "line A\n").await;
+    }
+
+    /// Review of f34d623fc: a note is saved while a Refresh runs that has looked at the drive
+    /// already, and takes its time. The round that sees the save finds it settling, however long it
+    /// had to wait, and what sends it is counted from there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_note_saved_during_a_refresh_goes() {
+        let world = World::new();
+        world.folder("10-notes");
+        let (replica, files, note, _dirs) = offline(&world);
+        let phone = Phone::of(&replica, files, 0);
+        let keeper = Running::over(Arc::clone(&phone)).await;
+        keeper.connects(&world);
+        let refresh = Arc::clone(&phone);
+        let (looked, has_looked) = tokio::sync::oneshot::channel();
+        let refresh = tokio::task::spawn_blocking(move || {
+            let _turn = refresh.turn.lock().expect("one round at a time");
+            refresh.round();
+            looked.send(()).expect("told");
+            std::thread::sleep(PACE.next * 2);
+        });
+        has_looked.await.expect("it has looked");
+        keeper.saves(&note, "line A\n");
+        refresh.await.expect("the Refresh ended");
+        keeper.has_sent(&world, "line A\n").await;
     }
 }
 
@@ -868,7 +917,7 @@ fn saved_over(
     rules.push(path.to_owned());
     files.set_pin_rules(DRIVE, &rules).expect("pinned");
     let mut wb = WriteBack::new().without_watcher().with_settle_ms(settle_ms);
-    assert_eq!(phone_round(&files, &mut wb), PhoneRoundVm::default());
+    assert_eq!(phone_round(&files, &mut wb).failed, NOTHING);
     let here = folder.join(path);
     assert_eq!(std::fs::read(&here).expect("it is here"), b"# Before\n");
 
@@ -888,22 +937,22 @@ fn saved_over(
 fn a_save_that_settles_or_waits_is_not_told_as_a_strangers() {
     let note = "10-notes/welcome.md";
     let (_world, _replica, files, mut wb, _dirs) = saved_over(60_000, note, "# Mine\n");
-    assert_eq!(
-        phone_round(&files, &mut wb),
-        PhoneRoundVm::default(),
-        "it settles"
-    );
+    let ran = phone_round(&files, &mut wb);
+    assert_eq!(ran.failed, NOTHING, "it settles");
+    assert!(ran.goes_on);
 
     let (world, replica, files, mut wb, _dirs) = saved_over(0, note, "# Mine\n");
     world.store.set_reachable(false);
     replica.set_online(false);
     for round in 0..4 {
-        let said = phone_round(&files, &mut wb);
-        assert_eq!(said.failed, Vec::<String>::new(), "round {round}");
-        if round == 3 {
-            assert_eq!(said.goes_on.len(), 1, "it waits: {said:?}");
-        }
+        assert_eq!(
+            phone_round(&files, &mut wb).failed,
+            NOTHING,
+            "round {round}"
+        );
     }
+    let card = wb.card(DRIVE).expect("the drive's card");
+    assert!(card.problems.iter().any(|line| line.problem.waits()));
 }
 
 /// What keeper does not send is no save that waits: that its place is taken is told, each time.
@@ -915,8 +964,6 @@ fn a_file_that_keeper_cannot_send_is_still_told() {
         path: path.to_owned(),
     };
     for _ in 0..3 {
-        let said = phone_round(&files, &mut wb);
-        assert_eq!(said.failed, [told.sentence()]);
-        assert_eq!(said.goes_on, Vec::<String>::new());
+        assert_eq!(phone_round(&files, &mut wb).failed, [told.sentence()]);
     }
 }

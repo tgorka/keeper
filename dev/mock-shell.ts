@@ -13400,7 +13400,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     return [];
   },
   files_set_release_mode: (): null => null,
-  files_phone_round: () => ({ failed: [], goesOn: [] }),
+  files_phone_round: (): string[] => [],
   picked_take: (payload) => payload.paths,
   picked_left: () => ({
     sentence: null,

@@ -4,7 +4,7 @@
 //! until the agents server has opened what this device holds; without its
 //! server a round sends nothing, and gives the drives that are here their folders.
 //! While keeper is in front a round follows each link that comes or comes back
-//! (`phone_wakes`). There is one at a time ([`Turns`]).
+//! (`phone_wakes`), and so do keeper's own saves. There is one at a time.
 //!
 //! Decisions live in ungated functions taking `&dyn Platform`, paths, `&Files`,
 //! and `&mut WriteBack` so macOS tests exercise them directly; the Tauri
@@ -12,10 +12,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(desktop))]
 use std::sync::OnceLock;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use keeper_core::platform::Platform;
 use keeper_core::vm::IpcError;
@@ -27,13 +27,15 @@ use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::roles::DeviceUse;
 use keeper_hq_client::vm::HqHolderVm;
 use keeper_hq_client::Hq;
-use serde::Serialize;
-use ts_rs::TS;
 
 /// Subfolder of the app data directory where a phone's keeper-files drive
 /// folders live (distinct from `sync` and `hq`).
 #[cfg_attr(desktop, allow(dead_code))]
 pub(crate) const FILES_PHONE_DIR: &str = "files";
+
+/// What a phone's passes found in the drives' folders changed. Mirrored by `files-cards-events.ts`.
+#[cfg(not(desktop))]
+const FILES_CARDS_CHANGED_EVENT: &str = "keeper://files-cards-changed";
 
 /// App handle remembered on mobile launch/command so keeper's own note save
 /// can arm a foreground round without threading `AppHandle` through
@@ -41,36 +43,22 @@ pub(crate) const FILES_PHONE_DIR: &str = "files";
 #[cfg(not(desktop))]
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
-/// One round at a time, whoever asks. One that is asked for while another waits for its turn is
-/// that one, which begins after both were asked for and finds what either would.
-#[cfg_attr(desktop, allow(dead_code))]
-#[derive(Default)]
-struct Turns {
-    waits: AtomicBool,
-    runs: Mutex<()>,
-}
-
-#[cfg_attr(desktop, allow(dead_code))]
-impl Turns {
-    /// `round` in its turn; `None` when one that waits does its work.
-    fn take<T>(&self, round: impl FnOnce() -> T) -> Option<T> {
-        if self.waits.swap(true, Ordering::SeqCst) {
-            return None;
-        }
-        let _runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        self.waits.store(false, Ordering::SeqCst);
-        Some(round())
-    }
-
-    /// `round` in its turn, for a person who waits for what it says.
-    fn own<T>(&self, round: impl FnOnce() -> T) -> T {
-        let _runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        round()
-    }
-}
-
+/// Held by the round that runs. Those that keeper runs by itself have one follower
+/// (`phone_wakes`), which waits here for a person's Refresh and *Sync now*, and they for it.
 #[cfg(not(desktop))]
-static TURNS: LazyLock<Turns> = LazyLock::new(Turns::default);
+static TURN: Mutex<()> = Mutex::new(());
+
+/// What asks the follower for rounds, by the reason; what is asked before it listens waits for it.
+#[cfg(not(desktop))]
+static WANTED: LazyLock<Wanted> = LazyLock::new(|| {
+    let (ask, asked) = tokio::sync::mpsc::unbounded_channel();
+    (ask, Mutex::new(Some(asked)))
+});
+#[cfg(not(desktop))]
+type Wanted = (
+    tokio::sync::mpsc::UnboundedSender<&'static str>,
+    Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<&'static str>>>,
+);
 
 /// One watcher-less [`WriteBack`] per held domain, kept across phone rounds
 /// so settling paths carry from one pass to the next.
@@ -124,45 +112,40 @@ pub(crate) fn assign_phone_folder(
     Ok(folder)
 }
 
-/// What a round has to say to the person, each sentence once.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct PhoneRoundVm {
-    /// What keeper could not do, or will not.
+/// A round that was run.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) struct Ran {
+    /// What keeper could not do, or will not, each sentence once. What only waits is on the drive's
+    /// card, for as long as it does.
     pub failed: Vec<String>,
-    /// What waits, or was done another way: keeper goes on with it by itself.
-    pub goes_on: Vec<String>,
+    /// Whether one more is to follow (`phone_wakes`).
+    pub goes_on: bool,
 }
 
-impl PhoneRoundVm {
+#[cfg_attr(desktop, allow(dead_code))]
+impl Ran {
     fn fail(&mut self, sentence: String) {
         if !self.failed.contains(&sentence) {
             self.failed.push(sentence);
         }
-    }
-
-    fn go_on(&mut self, sentence: String) {
-        if !self.goes_on.contains(&sentence) {
-            self.goes_on.push(sentence);
-        }
-    }
-
-    fn add(&mut self, more: Self) {
-        more.failed.into_iter().for_each(|said| self.fail(said));
-        more.goes_on.into_iter().for_each(|said| self.go_on(said));
     }
 }
 
 /// One phone round on an opened domain: run [`Files::on_round`] (pins and
 /// release sweeps) followed by [`Files::write_back`], and say what there is to say of it.
 ///
+/// It goes on where a save left the queue or came into it, where write-back changed something, so
+/// that its next pass is due (`WriteBack::wait`), and while a file still settles. What only waits
+/// for the network is as it was before, and ends it.
+///
 /// A pinned file with other bytes than keeper put there is not written over. Where these are the
 /// person's own save that settles, waits or went in this very round, nothing is wrong and nothing
 /// is said of it; of any other the person hears.
 #[cfg_attr(desktop, allow(dead_code))]
-pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> PhoneRoundVm {
-    let mut said = PhoneRoundVm::default();
+pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> Ran {
+    let mut ran = Ran::default();
+    let waited = files.pending().ok();
     let mut modified: Vec<((String, String), String)> = Vec::new();
     match files.on_round() {
         Ok(report) => {
@@ -173,27 +156,30 @@ pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> PhoneRoundVm {
                             let at = (pinned.entry.entry.drive.clone(), path.clone());
                             modified.push((at, refusal.sentence()));
                         }
-                        _ => said.fail(refusal.sentence()),
+                        _ => ran.fail(refusal.sentence()),
                     }
                 }
                 for (path, error) in &pinned.failed {
-                    said.fail(format!("{path}: {error}"));
+                    ran.fail(format!("{path}: {error}"));
                 }
             }
             for release in report.edge.iter().chain(report.scheduled.iter()) {
                 if let Some(sentence) = &release.sentence {
-                    said.fail(sentence.clone());
+                    ran.fail(sentence.clone());
                 }
                 for refusal in &release.refused {
-                    said.fail(refusal.sentence());
+                    ran.fail(refusal.sentence());
                 }
             }
         }
-        Err(error) => said.fail(error.to_string()),
+        Err(error) => ran.fail(error.to_string()),
     }
     let mut own: HashSet<(String, String)> = HashSet::new();
     match files.write_back(wb) {
         Ok(report) => {
+            let settles = wb.next_settle_ms(crate::files_ipc::now_epoch_ms());
+            ran.goes_on =
+                wb.wait(Duration::ZERO) || settles.is_some() || waited != files.pending().ok();
             for drive in report.drives {
                 let waiting = drive.problems.iter().filter(|line| line.problem.waits());
                 let saves = waiting
@@ -202,22 +188,20 @@ pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> PhoneRoundVm {
                     .chain(&drive.uploaded);
                 own.extend(saves.map(|path| (drive.drive.clone(), path.clone())));
                 for line in drive.problems {
-                    if line.problem.waits() || line.problem == WriteBackProblem::MovedAsNew {
-                        said.go_on(line.sentence);
-                    } else {
-                        said.fail(line.sentence);
+                    if !line.problem.waits() && line.problem != WriteBackProblem::MovedAsNew {
+                        ran.fail(line.sentence);
                     }
                 }
             }
         }
-        Err(error) => said.fail(error.to_string()),
+        Err(error) => ran.fail(error.to_string()),
     }
     for (at, sentence) in modified {
         if !own.contains(&at) {
-            said.fail(sentence);
+            ran.fail(sentence);
         }
     }
-    said
+    ran
 }
 
 /// What keeps a domain's passes on a phone, with its drives' cards where the window reads them.
@@ -274,7 +258,7 @@ fn rounds(
     hq: &Hq,
     when: &'static str,
     placed: impl FnOnce(),
-) -> PhoneRoundVm {
+) -> Ran {
     let names: Vec<String> = hq
         .domains()
         .borrow()
@@ -283,7 +267,7 @@ fn rounds(
         .map(|entry| entry.name.clone())
         .collect();
     forget_all_but(&names);
-    let mut said = PhoneRoundVm::default();
+    let mut ran = Ran::default();
     let mut linked = Vec::new();
     for domain in &names {
         if let Some(link) = hq.domain_link(domain) {
@@ -312,7 +296,7 @@ fn rounds(
                 assign_phone_folder(platform, data_dir, &files, &drive.name, &drive_id)
             {
                 tracing::warn!(%domain, drive = %drive.name, %error, when, "files: phone folder assign failed");
-                said.fail(error);
+                ran.fail(error);
             }
         }
         if is_linked {
@@ -324,34 +308,35 @@ fn rounds(
         let wb = domain_write_back(domain);
         let mut wb = wb.lock().unwrap_or_else(PoisonError::into_inner);
         let of_domain = phone_round(&files, &mut wb);
-        for sentence in of_domain.failed.iter().chain(&of_domain.goes_on) {
+        ran.goes_on |= of_domain.goes_on;
+        for sentence in of_domain.failed {
             tracing::info!(%domain, when, %sentence, "files: phone round");
+            ran.fail(sentence);
         }
-        said.add(of_domain);
     }
-    said
+    ran
 }
 
 #[cfg(not(desktop))]
-fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> PhoneRoundVm {
-    use tauri::Manager as _;
+fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Ran {
+    use tauri::{Emitter as _, Manager as _};
 
     let Some(hq) = crate::hq_ipc::service() else {
         forget_all_but(&[]);
-        return PhoneRoundVm::default();
+        return Ran::default();
     };
     let platform = Arc::clone(&app.state::<crate::ipc::AppState>().platform);
     let data_dir = match platform.data_dir() {
         Ok(dir) => dir,
         Err(error) => {
             tracing::warn!(%error, when, "files: phone round skipped");
-            return PhoneRoundVm {
-                failed: vec![format!("no data directory: {error}")],
-                ..PhoneRoundVm::default()
-            };
+            let mut ran = Ran::default();
+            ran.fail(format!("no data directory: {error}"));
+            return ran;
         }
     };
-    let said = rounds(platform.as_ref(), &data_dir, &hq, when, || {
+    let cards = crate::files_ipc::cards_now();
+    let ran = rounds(platform.as_ref(), &data_dir, &hq, when, || {
         crate::notes_vault::register(app);
     });
     // A role may have followed its folder in the round, and the vaults' own files have come.
@@ -359,7 +344,13 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> PhoneRoundVm 
     crate::sessions_root::refresh(app);
     // What an earlier run waited to send may have gone now.
     crate::picked_ipc::settle();
-    said
+    // Files shows what waits from the drive's card, and nobody presses Refresh for it.
+    if crate::files_ipc::cards_now() != cards {
+        if let Err(error) = app.emit(FILES_CARDS_CHANGED_EVENT, ()) {
+            tracing::warn!(%error, "files: the window was not told of the drives' cards");
+        }
+    }
+    ran
 }
 
 /// What `phone_wakes` asks of this shell.
@@ -378,76 +369,90 @@ impl crate::phone_wakes::Rounds for AppRounds {
         files.drives_arrived().map_err(|error| error.to_string())
     }
 
-    fn run(&self, when: &'static str) {
-        TURNS.take(|| run_phone_rounds(&self.0, when));
+    fn run(&self, when: &'static str) -> bool {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        // It may have waited for a Refresh, and keeper may be behind other apps by now.
+        self.in_front() && run_phone_rounds(&self.0, when).goes_on
+    }
+
+    fn belongs_changed(&self) {
+        let names: Vec<String> = crate::hq_ipc::service().map_or_else(Vec::new, |hq| {
+            let view = hq.domains();
+            let names = view
+                .borrow()
+                .domains
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            names
+        });
+        forget_all_but(&names);
+        crate::notes_vault::register(&self.0);
+        crate::sessions_root::refresh(&self.0);
     }
 }
 
-/// From the start on: the launch round, as soon as there are domains to run it over, and then one
-/// for each link that comes or comes back.
+/// From the start on: the launch round, as soon as there are domains to run it over, and then those
+/// for whatever happens (`phone_wakes`).
 #[cfg(not(desktop))]
 pub(crate) fn begin(app: &tauri::AppHandle) {
     let _ = APP.set(app.clone());
-    let app = app.clone();
+    let asked = WANTED
+        .1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(asked) = asked else {
+        return;
+    };
+    let rounds = Arc::new(AppRounds(app.clone()));
     tauri::async_runtime::spawn(async move {
         let Some(hq) = crate::hq_ipc::wait_service().await else {
             return;
         };
         opened(&hq).await;
-        phone_files_all(&app, "launch");
-        let rounds = Arc::new(AppRounds(app));
-        crate::phone_wakes::follow(hq, rounds, crate::phone_wakes::PACE).await;
+        rounds_from_now("launch");
+        crate::phone_wakes::follow(hq, rounds, crate::phone_wakes::PACE, asked).await;
     });
 }
 
-/// Run a keeper-files round across every held domain on a blocking thread
-/// (launch, foreground resume, or after a note save).
+/// A round as soon as none runs, and as many after it as it takes (`phone_wakes`).
 #[cfg(not(desktop))]
-pub(crate) fn phone_files_all(app: &tauri::AppHandle, when: &'static str) {
-    let _ = APP.set(app.clone());
-    let app = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        TURNS.take(|| run_phone_rounds(&app, when));
-    });
+pub(crate) fn rounds_from_now(why: &'static str) {
+    let _ = WANTED.0.send(why);
 }
 
 /// One round, now and here: what was sent outside of one is off the drives' cards when this returns.
 #[cfg(not(desktop))]
 pub(crate) fn round_now(when: &'static str) {
     if let Some(app) = APP.get() {
-        TURNS.own(|| run_phone_rounds(app, when));
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = run_phone_rounds(app, when);
     }
 }
 
-/// Arm a foreground phone round after keeper saves a note into a keeper-files
-/// vault, plus a follow-up pass once write-back's settle window has elapsed so
-/// the edit uploads while keeper is in front.
+/// Keeper saved a note into a keeper-files vault: the round that first sees it finds it still
+/// settling, and is followed by those that send it.
 #[cfg(not(desktop))]
 pub(crate) fn arm_after_save() {
-    let Some(app) = APP.get().cloned() else {
-        return;
-    };
-    phone_files_all(&app, "note_save");
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(crate::phone_wakes::PACE.second).await;
-        phone_files_all(&app, "note_save_settled");
-    });
+    rounds_from_now("note_save");
 }
 
 /// Pull-to-refresh / manual keeper-files round on a phone (119.5).
 ///
 /// On phones runs the same foreground round on a blocking thread and returns
-/// what there is to say of it; on desktop nothing, because
+/// what keeper could not do in it; on desktop nothing, because
 /// desktop runs its own background drivers.
 #[tauri::command]
 pub async fn files_phone_round(
     #[allow(unused_variables)] app: tauri::AppHandle,
-) -> Result<PhoneRoundVm, IpcError> {
+) -> Result<Vec<String>, IpcError> {
     #[cfg(not(desktop))]
     {
         let _ = APP.set(app.clone());
         tauri::async_runtime::spawn_blocking(move || {
-            TURNS.own(|| run_phone_rounds(&app, "command"))
+            let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+            run_phone_rounds(&app, "command").failed
         })
         .await
         .map_err(|error| IpcError {
@@ -459,7 +464,7 @@ pub async fn files_phone_round(
     }
     #[cfg(desktop)]
     {
-        Ok(PhoneRoundVm::default())
+        Ok(Vec::new())
     }
 }
 

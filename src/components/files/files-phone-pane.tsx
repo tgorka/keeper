@@ -31,6 +31,7 @@ import { IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
 import type { ReadOnlyRootVm } from "@/lib/ipc/client";
 import { filesPhoneRound } from "@/lib/ipc/client";
+import { listenFilesCardsChanged } from "@/lib/ipc/files-cards-events";
 import { useShellOffline } from "@/lib/stores/account-status";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { filesTargetStore } from "@/lib/stores/files-target";
@@ -92,8 +93,6 @@ export function FilesPhonePane() {
   const [readOnly, setReadOnly] = useState<ReadOnlyRootVm | null>(null);
   /** Rust's sentence for the last thing that went wrong: one sink, one line. */
   const [notice, setNotice] = useState<string | null>(null);
-  /** What the last refresh said of what goes on by itself, as a save that waits for the network. */
-  const [word, setWord] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   // "Open in Files" from another view: open the drive the waiting target names; its browser takes
@@ -114,11 +113,24 @@ export function FilesPhonePane() {
 
   const back = () => {
     setNotice(null);
-    setWord(null);
     if (readOnly !== null) {
       setReadOnly(null);
     }
   };
+
+  // A round that nobody pressed for sent what waited, or found something: the drive's card is read again.
+  useEffect(() => {
+    let gone = false;
+    let unlisten: (() => void) | undefined;
+    listenFilesCardsChanged(() => setRootsReload((n) => n + 1)).then((off) => {
+      if (gone) off();
+      else unlisten = off;
+    }, logFailure("phoneFiles.listenCards"));
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     if (readOnly === null || refreshing) {
@@ -126,15 +138,13 @@ export function FilesPhonePane() {
     }
     setRefreshing(true);
     setNotice(null);
-    setWord(null);
     let failure: string | null = null;
     try {
       try {
-        const { failed, goesOn } = await filesPhoneRound();
-        if (failed.length > 0) {
-          failure = failed.join(" ");
+        const sentences = await filesPhoneRound();
+        if (sentences.length > 0) {
+          failure = sentences.join(" ");
         }
-        setWord(goesOn.length > 0 ? goesOn.join(" ") : null);
       } catch (raw: unknown) {
         logFailure("phoneFiles.phoneRound")(raw);
         failure = syncErrorMessage(raw);
@@ -298,14 +308,6 @@ export function FilesPhonePane() {
           className="shrink-0 border-border border-b bg-destructive/10 px-4 py-2 text-destructive text-sm"
         >
           {notice}
-        </p>
-      )}
-      {word !== null && (
-        <p
-          role="status"
-          className="shrink-0 border-border border-b px-4 py-2 text-muted-foreground text-sm"
-        >
-          {word}
         </p>
       )}
       {body}

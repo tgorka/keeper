@@ -261,10 +261,13 @@ const WAITS: ReadonlySet<WriteBackProblem> = new Set([
 /** What keeper goes on with by itself: it is listed, and asks nothing of the person. */
 const GOES_ON: ReadonlySet<WriteBackProblem> = new Set([...WAITS, "movedAsNew"]);
 
-/** How many files of the drive's folder wait to be sent. */
-export function waitsToGo(writeBack: WriteBackVm | null): number {
+/** How many files of the drive's folder wait to be sent, and for what, each reason once. */
+export function waitsToGo(writeBack: WriteBackVm | null): { count: number; why: string[] } {
   const waiting = (writeBack?.problems ?? []).filter(({ problem }) => WAITS.has(problem));
-  return new Set(waiting.map(({ escaped, path }) => escaped ?? path)).size;
+  return {
+    count: new Set(waiting.map(({ escaped, path }) => escaped ?? path)).size,
+    why: [...new Set(waiting.map(({ sentence }) => sentence))],
+  };
 }
 
 /** How many files of the drive's folder wait for the person: what the folded card says of them. */
@@ -276,7 +279,8 @@ export function needsAttention(writeBack: WriteBackVm | null): number {
 
 /**
  * The drive on this device. `folded` (a phone) keeps it to one line above the files, which counts what
- * waits to be sent and what needs the person; what is wrong with the drive or its folder as a whole is said in full above it.
+ * waits to be sent and what needs the person. Why something waits is said above it for as long as it does,
+ * and so is in full what is wrong with the drive or its folder as a whole.
  */
 export function DriveCard({
   card,
@@ -323,6 +327,11 @@ export function DriveCard({
         {faults}
         {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
         {card.writeBack !== null ? <FolderFaults writeBack={card.writeBack} /> : null}
+        {waiting.why.map((why) => (
+          <p key={why} role="status" className="text-muted-foreground">
+            {why}
+          </p>
+        ))}
         <details className="group">
           <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
             <ChevronRight
@@ -330,7 +339,7 @@ export function DriveCard({
               className="size-4 shrink-0 transition-transform group-open:rotate-90 motion-reduce:transition-none"
             />
             <span className="min-w-0 flex-1">{count}</span>
-            {waiting > 0 ? <span className="shrink-0">{waiting} waiting</span> : null}
+            {waiting.count > 0 ? <span className="shrink-0">{waiting.count} waiting</span> : null}
             {wrong > 0 ? (
               <span className="shrink-0 font-medium text-destructive">
                 {wrong} {wrong === 1 ? "needs" : "need"} attention

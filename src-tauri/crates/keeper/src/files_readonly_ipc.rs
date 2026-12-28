@@ -1295,7 +1295,7 @@ mod tests {
             // Notes finds its vaults through this one, and knows that it has seen all.
             let cached = open_cached(&hq, "tgdrive").is_ok();
             assert_eq!(cached, last_word == "listed", "{last_word}");
-            assert!(crate::files_drives::known_of(&hq), "{last_word}");
+            assert!(crate::files_drives::held_now_of(&hq).whole, "{last_word}");
             type Way = fn(&Hq, &str) -> Result<Files, String>;
             let ways: [Way; 3] = [read_here, open_to_fetch, open_served];
             if last_word == "listed" {

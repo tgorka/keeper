@@ -130,6 +130,16 @@ fn write_back_cards() -> std::sync::MutexGuard<'static, HashMap<String, Cards>> 
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Every card as it is now.
+#[cfg(not(desktop))]
+pub(crate) fn cards_now() -> HashMap<String, std::collections::BTreeMap<String, WriteBackVm>> {
+    let copy = |cards: &Cards| cards.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    write_back_cards()
+        .iter()
+        .map(|(domain, cards)| (domain.clone(), copy(cards)))
+        .collect()
+}
+
 /// `drive`'s write-back card in `domain`, after the last pass.
 pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> {
     let cards = write_back_cards().get(domain).cloned()?;
@@ -272,6 +282,8 @@ pub async fn files_set_roles(
     drive: String,
     roles: BTreeMap<String, String>,
 ) -> Result<(), IpcError> {
+    // Also where keeperd holds the drives, whose own rule lets a role be the drive itself.
+    let set = roles_of(&roles).map_err(refusal)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         crate::relay::call(
@@ -283,7 +295,6 @@ pub async fn files_set_roles(
         roles_changed(&app);
         return Ok(());
     }
-    let set = roles_of(&roles).map_err(refusal)?;
     with_files_here(domain, move |files| {
         files.set_roles_pinned(&drive, &set, crate::files_drives::this_device_use())
     })
@@ -325,11 +336,11 @@ pub(crate) fn held_differ(app: &tauri::AppHandle) {
 fn roles_changed(app: &tauri::AppHandle) {
     #[cfg(desktop)]
     crate::notes_vault::refresh(app);
-    // A drive has its folder on a phone, and a vault its files, after the next round.
+    // A drive has its folder on a phone, and a vault its files, after the next rounds.
     #[cfg(not(desktop))]
     {
         crate::notes_vault::register(app);
-        crate::files_phone::phone_files_all(app, "roles");
+        crate::files_phone::rounds_from_now("roles");
     }
     crate::sessions_root::refresh(app);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -575,8 +586,7 @@ pub fn spawn_write_back_driver() -> bool {
     true
 }
 
-#[cfg_attr(not(desktop), allow(dead_code))]
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()

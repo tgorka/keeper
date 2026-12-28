@@ -22,7 +22,7 @@ use crate::headless::Headless;
 use crate::state::StateStore;
 use crate::{Core, HostState, Start, StateSlot};
 
-/// A device paired as `ana` on `server`: its one keychain item.
+/// A device paired as `ana` on `server`: its one keychain item, empty once it was deleted.
 pub struct Paired {
     pub dir: PathBuf,
     pub key: String,
@@ -48,9 +48,13 @@ impl Platform for Paired {
         Ok(())
     }
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
-        Ok((key == self.key).then(|| self.item().clone()))
+        let item = self.item();
+        Ok((key == self.key && !item.is_empty()).then(|| item.clone()))
     }
-    fn keychain_delete(&self, _: &str) -> Result<(), CoreError> {
+    fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
+        if key == self.key {
+            self.item().clear();
+        }
         Ok(())
     }
     fn open_url(&self, _: &str) -> Result<(), CoreError> {

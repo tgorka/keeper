@@ -444,6 +444,10 @@ describe("the drive card on a phone", () => {
     });
     expect(screen.getByText("1 waiting")).toBeVisible();
     expect(screen.queryByText(/attention/)).toBeNull();
+    // Why it waits stands beside the folded line, in no alert.
+    const why = { selector: "[role=status]" };
+    expect(screen.getByText("Sentence of waitingForNetwork.", why)).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
     unmount();
     const second = show({
       writeBack: {
