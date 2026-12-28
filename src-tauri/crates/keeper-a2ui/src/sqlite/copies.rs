@@ -82,23 +82,41 @@ pub(super) fn leave(conn: &Connection, dir: &Path, version: usize) -> Result<(),
     let part = dir.join(named(version) + PART);
     let left = remove(&part)
         .and_then(|()| write(conn, dir, &part, version))
-        .and_then(|()| fs::rename(&part, dir.join(named(version))).map_err(storage));
-    if let Err(error) = left {
-        let _ = remove(&part);
-        return Err(PortError::Storage(format!(
-            "no copy of a2ui.db could be left, so it stays at schema version {version}: {error}"
-        )));
-    }
+        .and_then(|without| {
+            fs::rename(&part, dir.join(named(version))).map_err(storage)?;
+            Ok(without)
+        });
+    let without = match left {
+        Ok(without) => without,
+        Err(error) => {
+            let _ = remove(&part);
+            return Err(PortError::Storage(format!(
+                "no copy of a2ui.db could be left, so it stays at schema version {version}: {error}"
+            )));
+        }
+    };
     // The name has to be on the disk before the step is.
     #[cfg(unix)]
     fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(storage)?;
-    tracing::info!(version, "a2ui: a copy of a2ui.db was left before its step");
+    tracing::info!(
+        version,
+        typed = without.typed,
+        kept = without.kept,
+        "a2ui: a copy of a2ui.db was left before its step, without so many texts typed and not sent and kept states too old for it"
+    );
     Ok(())
 }
 
-fn write(conn: &Connection, dir: &Path, part: &Path, version: usize) -> Result<(), PortError> {
+/// How many rows a copy was left without.
+#[derive(Debug, PartialEq, Eq)]
+struct LeftOut {
+    typed: usize,
+    kept: usize,
+}
+
+fn write(conn: &Connection, dir: &Path, part: &Path, version: usize) -> Result<LeftOut, PortError> {
     // Empty first, with the file's own rights: nobody reads it who could not read that.
     fs::File::create_new(part).map_err(storage)?;
     let rights = fs::metadata(dir.join(FILE)).map_err(storage)?.permissions();
@@ -111,11 +129,12 @@ fn write(conn: &Connection, dir: &Path, part: &Path, version: usize) -> Result<(
     let copy =
         Connection::open_with_flags(part, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(storage)?;
     is_whole(conn, &copy, version)?;
-    leave_out(&copy, version, now_ms())?;
+    let without = leave_out(&copy, version, now_ms())?;
     copy.close().map_err(|(_, error)| storage(error))?;
     fs::File::open(part)
         .and_then(|file| file.sync_all())
-        .map_err(storage)
+        .map_err(storage)?;
+    Ok(without)
 }
 
 /// Whether `copy` is what `from` is: its schema, as many rows in every table, and no
@@ -149,7 +168,8 @@ fn is_whole(from: &Connection, copy: &Connection, version: usize) -> Result<(), 
 }
 
 /// Take out of `copy` what is not to lie in a second place, and its pieces.
-fn leave_out(copy: &Connection, version: usize, now: u64) -> Result<(), PortError> {
+fn leave_out(copy: &Connection, version: usize, now: u64) -> Result<LeftOut, PortError> {
+    let mut without = LeftOut { typed: 0, kept: 0 };
     copy.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
         .map_err(storage)?;
     let typed_on_kept = version >= 8 && has_table(copy, "kept_typed")?;
@@ -162,23 +182,26 @@ fn leave_out(copy: &Connection, version: usize, now: u64) -> Result<(), PortErro
         .map_err(storage)?;
     }
     if typed_on_kept {
-        copy.execute_batch("DELETE FROM kept_typed;")
+        without.typed += copy
+            .execute("DELETE FROM kept_typed", [])
             .map_err(storage)?;
     }
     if version >= 8 && has_table(copy, "typed")? {
-        copy.execute_batch("DELETE FROM typed;").map_err(storage)?;
+        without.typed += copy.execute("DELETE FROM typed", []).map_err(storage)?;
     }
     if version >= 7 && has_table(copy, "kept")? {
         let passed = kept::time_at_most(copy, now)?;
         if let Some(too_old) = passed.checked_sub(LIMITS.kept_ttl_ms.saturating_sub(STAYS_MS)) {
-            copy.execute(
-                "DELETE FROM kept WHERE counted_from_ms <= ?1",
-                params![to_sql(too_old)],
-            )
-            .map_err(storage)?;
+            without.kept = copy
+                .execute(
+                    "DELETE FROM kept WHERE counted_from_ms <= ?1",
+                    params![to_sql(too_old)],
+                )
+                .map_err(storage)?;
         }
     }
-    copy.execute_batch("VACUUM").map_err(storage)
+    copy.execute_batch("VACUUM").map_err(storage)?;
+    Ok(without)
 }
 
 /// A damaged store may lack a table, and opens all the same.
@@ -352,6 +375,13 @@ mod tests {
             })
             .expect("rows");
         assert_eq!(kept, [(2, 72)]);
+        // The log says how much it was.
+        let again = dir.path().join("again");
+        conn.execute("VACUUM INTO ?1", [again.to_str().expect("a name")])
+            .expect("the store as it is");
+        let again = Connection::open(again).expect("conn");
+        let without = leave_out(&again, 8, now).expect("left out");
+        assert_eq!(without, LeftOut { typed: 2, kept: 1 });
         let there: i64 = conn
             .query_row("SELECT COUNT(*) FROM kept_typed", [], |r| r.get(0))
             .expect("rows");
