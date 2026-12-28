@@ -1,0 +1,305 @@
+/**
+ * The saved states of the in-memory stand-in for `keeper-a2ui` (`a2ui-memory-transport.ts`), for tests and the
+ * dev pages only. It answers `a2ui.state_export`, `state_check`, `surface_restore`, `state_keep` and `kept_list`
+ * in the shapes and by the order of the real store's; it checks nothing of a definition, and its bounds, its
+ * clock and its disk are none. What the real ones do is `keeper-a2ui`'s tests' to say.
+ */
+import type {
+  KeptPanel,
+  KeptWhy,
+  PanelNow,
+  SavedPanel,
+  StateCheckOutput,
+  ValueDifference,
+} from "@/lib/core/gen/modules/a2ui";
+import { formatPointer } from "@/lib/stores/a2ui-pointer";
+import { A2UI_KNOWN_CATALOG_IDS, type A2uiCalls } from "@/lib/stores/a2ui-transport";
+
+/** A surface of the stand-in, as far as saving one needs it. */
+export interface SavableSurface {
+  panelId: string;
+  revision: number;
+  catalogId: string;
+  title?: string;
+  slot?: string;
+  components: Record<string, unknown>[];
+  state: unknown;
+  /** Drawn from a saved state. */
+  restored: boolean;
+  /** No agent holds a token of it here. */
+  unheard: boolean;
+}
+
+/** What the stand-in lends its saved half. */
+export interface SavedHost {
+  readonly surfaces: ReadonlyMap<string, SavableSurface>;
+  /** Dismissed panels that still have a row: a state can take their place. */
+  readonly dismissed: ReadonlyMap<string, string>;
+  now(): number;
+  refuse(code: string, reason: string): Error;
+  /** What the person at work typed on it; and what a restore brings back. */
+  typed(surfaceId: string): Record<string, unknown>;
+  setTyped(surfaceId: string, typed: Record<string, unknown>): void;
+  /** Draws `saved` as `surfaceId`, a new document; answers its revision. */
+  draw(surfaceId: string, saved: SavedPanel, beside: boolean): number;
+}
+
+interface Kept {
+  id: string;
+  surfaceId: string;
+  why: KeptWhy;
+  saved: SavedPanel;
+  /** What of it is lost, where it was damaged. */
+  damaged: boolean;
+}
+
+type Handlers = Pick<
+  { [K in keyof A2uiCalls]: (input: A2uiCalls[K]["input"]) => Promise<A2uiCalls[K]["output"]> },
+  | "a2ui.state_export"
+  | "a2ui.state_check"
+  | "a2ui.surface_restore"
+  | "a2ui.state_keep"
+  | "a2ui.kept_list"
+>;
+
+export interface MemorySaved {
+  readonly handlers: Handlers;
+  /** Puts by the state of a surface that goes or is replaced. */
+  keep(surfaceId: string, surface: SavableSurface, why: KeptWhy): string;
+  /** What is kept, newest first. */
+  kept(): readonly { id: string; surfaceId: string; why: KeptWhy }[];
+  /** A kept state of which only its values can still be read. */
+  damage(id: string): void;
+}
+
+const isBag = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+/** Stands for the file's SHA-256: it changes when anything of it does. */
+function digestOf(saved: Omit<SavedPanel, "digest">): string {
+  let sum = 0x811c9dc5;
+  for (const char of JSON.stringify(saved)) {
+    sum = Math.imul(sum ^ (char.codePointAt(0) ?? 0), 0x01000193) >>> 0;
+  }
+  return sum.toString(16).padStart(8, "0").repeat(8);
+}
+
+/** The values under `/state` that differ, each by its pointer. */
+function differ(saved: unknown, now: unknown, path: readonly string[], out: ValueDifference[]) {
+  const both = [saved, now];
+  if (both.every(isBag) || both.every(Array.isArray)) {
+    const [was, is] = both as [Record<string, unknown>, Record<string, unknown>];
+    for (const key of new Set([...Object.keys(was), ...Object.keys(is)])) {
+      const at = [...path, key];
+      if (!(key in was)) out.push({ path: formatPointer(at), change: "added" });
+      else if (!(key in is)) out.push({ path: formatPointer(at), change: "removed" });
+      else differ(was[key], is[key], at, out);
+    }
+    return;
+  }
+  if (JSON.stringify(saved) !== JSON.stringify(now)) {
+    out.push({ path: formatPointer(path), change: "changed" });
+  }
+}
+
+export function createMemorySaved(host: SavedHost): MemorySaved {
+  let kept: Kept[] = [];
+  let made = 0;
+  const next = () => {
+    made += 1;
+    return made.toString(16).padStart(32, "0");
+  };
+
+  const savedOf = (surfaceId: string, surface: SavableSurface): SavedPanel => {
+    const typed = host.typed(surfaceId);
+    return {
+      format: 1,
+      panel_id: surface.panelId,
+      ...(surface.title === undefined ? {} : { title: surface.title }),
+      saved_at_ms: host.now(),
+      catalog_id: surface.catalogId,
+      ...(surface.slot === undefined ? {} : { slot: surface.slot }),
+      components: copy(surface.components),
+      state: copy(surface.state) as Record<string, unknown>,
+      ...(Object.keys(typed).length === 0 ? {} : { typed: copy(typed) }),
+    };
+  };
+  const keep = (surfaceId: string, surface: SavableSurface, why: KeptWhy): string => {
+    const id = next();
+    kept = [{ id, surfaceId, why, saved: savedOf(surfaceId, surface), damaged: false }, ...kept];
+    return id;
+  };
+
+  /** The surfaces of the panel `panelId`, a dismissed one with a row among them. */
+  const placesOf = (panelId: string): string[] =>
+    [
+      ...[...host.surfaces].map(([id, surface]) => [id, surface.panelId] as const),
+      ...host.dismissed,
+    ]
+      .filter(([, of]) => of === panelId)
+      .map(([id]) => id)
+      .sort();
+  const newer = (saved: SavedPanel) =>
+    saved.format !== 1 || !A2UI_KNOWN_CATALOG_IDS.includes(saved.catalog_id);
+
+  interface Reading {
+    saved: SavedPanel | null;
+    reason: string | null;
+    changed: boolean;
+    kept: Kept | null;
+  }
+  const read = (input: { text?: string | null; kept_id?: string | null }): Reading => {
+    if (typeof input.kept_id === "string") {
+      const found = kept.find(({ id }) => id === input.kept_id);
+      if (found === undefined) throw host.refuse("NOT_FOUND", "a2ui_unknown_kept");
+      const reason = found.damaged
+        ? "a2ui_saved_damaged"
+        : newer(found.saved)
+          ? "a2ui_saved_newer"
+          : null;
+      return { saved: found.damaged ? null : found.saved, reason, changed: false, kept: found };
+    }
+    if (typeof input.text !== "string") throw host.refuse("INVALID_ARGUMENT", "a2ui_saved_source");
+    const damaged: Reading = {
+      saved: null,
+      reason: "a2ui_saved_damaged",
+      changed: false,
+      kept: null,
+    };
+    let file: unknown;
+    try {
+      file = JSON.parse(input.text);
+    } catch {
+      return damaged;
+    }
+    if (!isBag(file) || typeof file.panel_id !== "string" || !isBag(file.state)) return damaged;
+    const { digest, ...saved } = file as SavedPanel;
+    const changed = saved.format === 1 && digest !== digestOf(saved);
+    return {
+      saved: saved as SavedPanel,
+      reason: newer(saved as SavedPanel) ? "a2ui_saved_newer" : null,
+      changed,
+      kept: null,
+    };
+  };
+  const live = (surfaceId: string): SavableSurface => {
+    const surface = host.surfaces.get(surfaceId);
+    if (surface === undefined) throw host.refuse("NOT_FOUND", "a2ui_unknown_surface");
+    return surface;
+  };
+  const nowOf = (saved: SavedPanel): PanelNow[] =>
+    [...host.surfaces]
+      .filter(([, surface]) => surface.panelId === saved.panel_id)
+      .map(([surface_id, surface]) => {
+        const values: ValueDifference[] = [];
+        differ(saved.state, surface.state, ["state"], values);
+        return {
+          surface_id,
+          restored: surface.restored,
+          title_differs: (saved.title ?? null) !== (surface.title ?? null),
+          drawing_differs:
+            saved.catalog_id !== surface.catalogId ||
+            JSON.stringify(saved.components) !== JSON.stringify(surface.components),
+          values_differ: values.length,
+          values: values.slice(0, 50),
+        };
+      });
+
+  const handlers: Handlers = {
+    "a2ui.state_export": async ({ surface_id, include_typed, tags }) => {
+      const surface = live(surface_id);
+      const { typed, ...rest } = savedOf(surface_id, surface);
+      const { format, panel_id, title, ...more } = rest;
+      const file = {
+        format,
+        panel_id,
+        ...(title == null ? {} : { title }),
+        ...(tags == null || tags.length === 0 ? {} : { tags }),
+        ...more,
+        ...(include_typed === true && typed != null ? { typed } : {}),
+      };
+      const text = `${JSON.stringify({ ...file, digest: digestOf(file) }, null, 2)}\n`;
+      return { surface_id, revision: surface.revision, text };
+    },
+    "a2ui.state_check": async (input) => {
+      const { saved, reason, changed, kept: from } = read(input);
+      const answer: StateCheckOutput = {
+        drawable: reason === null,
+        changed,
+        now: saved === null ? [] : nowOf(saved),
+        here: saved === null || reason !== null ? [] : placesOf(saved.panel_id),
+        ...(reason === null ? {} : { reason }),
+        ...(saved === null ? {} : { saved: copy(saved) }),
+      };
+      if (from?.damaged !== true) return answer;
+      return { ...answer, parts: { state: copy(from.saved.state), lost: ["definition"] } };
+    },
+    "a2ui.surface_restore": async (input) => {
+      const { saved, reason, changed, kept: from } = read(input);
+      if (saved === null || reason !== null) {
+        throw host.refuse("INVALID_ARGUMENT", reason ?? "a2ui_saved_damaged");
+      }
+      if (typeof input.here !== "string") {
+        const surface_id = `restored_${next()}`;
+        const revision = host.draw(surface_id, saved, true);
+        host.setTyped(surface_id, saved.typed ?? {});
+        return { surface_id, revision, changed };
+      }
+      const surface_id = input.here;
+      const present = host.surfaces.get(surface_id);
+      const panelId = present?.panelId ?? host.dismissed.get(surface_id);
+      if (panelId === undefined) throw host.refuse("NOT_FOUND", "a2ui_unknown_surface");
+      if (panelId !== saved.panel_id) throw host.refuse("INVALID_ARGUMENT", "a2ui_other_panel");
+      const undo = present === undefined ? null : keep(surface_id, present, "restored_over");
+      // What keeper kept by itself is live again; what the person put there stays.
+      if (from !== null && from.why !== "saved") kept = kept.filter((one) => one !== from);
+      const revision = host.draw(surface_id, saved, false);
+      host.setTyped(surface_id, saved.typed ?? {});
+      return { surface_id, revision, changed, ...(undo === null ? {} : { undo }) };
+    },
+    "a2ui.state_keep": async ({ surface_id }) => {
+      const surface = live(surface_id);
+      const kept_id = keep(surface_id, surface, "saved");
+      return { surface_id, kept_id, panel_id: surface.panelId, kept_at_ms: host.now() };
+    },
+    "a2ui.kept_list": async ({ panel_id, surface_id }) => {
+      const ofSurface =
+        typeof surface_id === "string"
+          ? (host.surfaces.get(surface_id)?.panelId ??
+            host.dismissed.get(surface_id) ??
+            kept.find((one) => one.surfaceId === surface_id)?.saved.panel_id ??
+            null)
+          : null;
+      const asked = typeof surface_id === "string" ? ofSurface : (panel_id ?? null);
+      const every = typeof surface_id !== "string" && typeof panel_id !== "string";
+      const rows = kept.filter(({ saved }) => every || saved.panel_id === asked);
+      return {
+        ...(ofSurface === null ? {} : { panel_id: ofSurface }),
+        kept: rows.map(
+          ({ id, surfaceId, why, saved, damaged }): KeptPanel => ({
+            kept_id: id,
+            panel_id: saved.panel_id,
+            surface_id: surfaceId,
+            ...(saved.title == null ? {} : { title: saved.title }),
+            why,
+            kept_at_ms: saved.saved_at_ms,
+            bytes: JSON.stringify(saved).length,
+            raw: damaged,
+            has_typed: saved.typed != null,
+            here: damaged || newer(saved) ? [] : placesOf(saved.panel_id),
+          }),
+        ),
+        left: [],
+      };
+    },
+  };
+  return {
+    handlers,
+    keep,
+    kept: () => kept.map(({ id, surfaceId, why }) => ({ id, surfaceId, why })),
+    damage(id) {
+      kept = kept.map((one) => (one.id === id ? { ...one, damaged: true } : one));
+    },
+  };
+}

@@ -94,6 +94,11 @@ export interface A2uiSurfaceEntry {
    * for none: such a surface opens in the Panel Strip.
    */
   slot: string | null;
+  /**
+   * No agent can hear of a click on it: the person restored it from a saved state, or it came from
+   * another device (D-125). Its buttons rest, and no action is sent. As the last definition batch said.
+   */
+  unheard: boolean;
   /** How many definitions (`updateComponents`) have been applied. */
   definitionRev: number;
   components: readonly Record<string, unknown>[];
@@ -183,7 +188,10 @@ export interface A2uiMirror {
   listen(surfaceId: string, listener: A2uiListener): () => void;
   /** Called when `a2ui.typed_get` hydrates `/draft` for `surfaceId` without overwriting newer typing. */
   onDraftHydrated(surfaceId: string, listener: A2uiDraftHydratedListener): () => void;
-  /** Emits a click; `false` when the surface is gone or an action is still pending. */
+  /**
+   * Emits a click; `false` when the surface is gone, an action is still pending or no agent would hear
+   * of it.
+   */
   emitAction(surfaceId: string, request: A2uiActionRequest): boolean;
   rememberDraft(surfaceId: string, value: unknown, sourceDraftGen?: number): void;
   /** Monotonic generation of the latest programmatic `/draft` hydration or reset for `surfaceId`. */
@@ -4602,6 +4610,7 @@ export function createA2uiMirror(
           catalogId: body.catalogId,
           catalogKnown,
           slot: entry?.slot ?? null,
+          unheard: entry?.unheard ?? false,
           definitionRev: entry?.definitionRev ?? 0,
           // Nothing of a surface this keeper cannot draw is kept to draw.
           components: catalogKnown ? (entry?.components ?? []) : [],
@@ -4679,11 +4688,11 @@ export function createA2uiMirror(
     if (entry !== null && typeof batch.title === "string") {
       entry = { ...entry, title: batch.title };
     }
-    // A batch that carries a definition says the surface's slot, by its absence too; one that
-    // carries only `/state` keeps the slot the surface had.
+    // A batch that carries a definition says the surface's slot and whether anybody hears of it, by
+    // their absence too; one that carries only `/state` keeps what the surface had.
     if (entry !== null && definesSurface(batch)) {
       const slot = typeof batch.slot === "string" && batch.slot !== "" ? batch.slot : null;
-      entry = { ...entry, slot };
+      entry = { ...entry, slot, unheard: batch.unheard === true };
     }
     return { entry, applied, catalogUnknown };
   };
@@ -5422,7 +5431,7 @@ export function createA2uiMirror(
     },
     emitAction(surfaceId, request) {
       const entry = store.getState().surfaces[surfaceId];
-      if (disposed || entry === undefined || entry.pendingActionId !== null) {
+      if (disposed || entry === undefined || entry.pendingActionId !== null || entry.unheard) {
         return false;
       }
       // Cloned before the lock: a context JSON cannot carry refuses the click and locks nothing.

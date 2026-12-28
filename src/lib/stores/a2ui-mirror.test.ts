@@ -1123,6 +1123,30 @@ describe("the opening boundary (E03.1b)", () => {
   });
 });
 
+describe("a panel no agent hears of (D-125)", () => {
+  it("sends no click, by what its last definition said", async () => {
+    const { transport, calls, agent } = createMemoryA2uiTransport();
+    const mirror = createA2uiMirror(transport, { report: () => undefined });
+    agent.upsert(ID, { components: COMPONENTS });
+    mirror.start();
+    const click = () =>
+      mirror.emitAction(ID, { event: "send", sourceComponentId: "root", context: {} });
+    const unheard = () => mirror.store.getState().surfaces[ID]?.unheard;
+    const sent = () => calls.filter(({ operation }) => operation === "a2ui.action_emit").length;
+    expect([unheard(), click(), sent()]).toEqual([false, true, 1]);
+    await Promise.resolve();
+    await vi.waitFor(() =>
+      expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBeNull(),
+    );
+    agent.adopt(ID);
+    expect([unheard(), click(), sent()]).toEqual([true, false, 1]);
+    // A change of `/state` alone says nothing of it.
+    agent.patch(ID, [{ path: "/state/status", value: "closed" }]);
+    expect([unheard(), click(), sent()]).toEqual([true, false, 1]);
+    mirror.dispose();
+  });
+});
+
 describe("the graph catalog and slots (RJ/AD-6, RJ/AD-7)", () => {
   const SLOT = "graph/journey-finder-agent/v1";
 
