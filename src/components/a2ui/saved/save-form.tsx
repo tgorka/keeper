@@ -18,6 +18,7 @@ import { Label } from "@/components/ui/label";
 import { coreClient } from "@/lib/core";
 import { oweNode } from "@/lib/stores/a2ui/nodes-owed";
 import { panelFollows } from "@/lib/stores/a2ui/panel-nodes";
+import { nodesNamed } from "@/lib/stores/a2ui/panel-page";
 import {
   askAgain,
   folderOf,
@@ -370,15 +371,17 @@ export function SaveForm({
       show({ kind: "ask", places: asks, question, before: to.label, earlier });
       return null;
     }
+    const parsed = JSON.parse(text) as { panel_id: string; components?: unknown };
+    const inFile = new Set(nodesNamed(parsed.components, now.same.domain));
     const save = await saveState(filesOf(coreClient(), now.same), {
       place: now.same,
       // Which panel it is, its own text says.
-      panelId: panelId ?? (JSON.parse(text) as { panel_id: string }).panel_id,
+      panelId: panelId ?? parsed.panel_id,
       folder: known !== null ? { path: known } : { wanted: folder },
       name,
       at,
       text,
-      about: named.map((one) => one.id),
+      about: named.map((one) => one.id).filter((nodeId) => inFile.has(nodeId)),
     });
     // It was sent: what fails from here on is no failure of the save.
     await rememberPlace(now.same).catch((error: unknown) => logSaved("a2ui.save_place", error));

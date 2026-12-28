@@ -3,7 +3,6 @@
  * other. Their titles are keeper's own reading of this device's graph, for whoever saves; nothing of them is written.
  */
 import { useEffect, useState } from "react";
-import { useStore } from "zustand";
 import { nodeRefResolver } from "@/components/a2ui/node-ref-resolver";
 import { coreClient } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
@@ -20,11 +19,14 @@ export interface NamedNode {
 
 const NONE: readonly NamedNode[] = [];
 
-/** The nodes of the drive's own domain that the panel names and this device can show; none while they are looked for. */
+/**
+ * The nodes of the drive's own domain that the panel named when the form opened and this device can show; none while
+ * they are looked for. Captured once on open so an agent redrawing while the form stands never adds nodes under the
+ * person.
+ */
 export function useNamedNodes(surfaceId: string, place: DrivePlace | null): readonly NamedNode[] {
-  const components = useStore(
-    a2uiApp().store,
-    ({ surfaces }) => surfaces[surfaceId]?.components ?? null,
+  const [components] = useState(
+    () => a2uiApp().store.getState().surfaces[surfaceId]?.components ?? null,
   );
   const ids = place === null ? [] : nodesNamed(components, place.domain);
   const asked = place === null ? "" : `${placeKey(place)} ${ids.join(" ")}`;

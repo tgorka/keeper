@@ -267,4 +267,57 @@ describe("a saved panel in the graph, through the window", () => {
     await waitFor(() => expect(graph.links).toHaveLength(2));
     expect(new Set(graph.links.map(([, to]) => to))).toEqual(new Set([REEDS]));
   });
+
+  it("ignores nodes an agent injects while the form is open, and ties only what was shown and saved", async () => {
+    // Start with TIDES already in the graph, NOT named by the panel when SaveForm opens.
+    graph.add({ id: TIDES, title: "Tide tables" });
+    const withLink = (ids: readonly string[]) => {
+      const drawn = BIRDS_COMPONENTS.map((one) =>
+        one.id === "root"
+          ? { ...one, children: [...(one.children as string[]), "named_nodes"] }
+          : one,
+      );
+      store.agent.upsert(BIRDS_ID, {
+        ...{ title: BIRDS_TITLE, state: birds(2, 1, 8), catalogId: KEEPER_GRAPH_CATALOG_ID },
+        components: [
+          ...drawn,
+          {
+            id: "named_nodes",
+            component: "NodeList",
+            nodes: ids.map((id) => `keeper://d/harbor/node/${id}`),
+          },
+        ],
+      });
+    };
+    withLink([REEDS]);
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    expect(await within(asked).findByText("Reed beds")).toBeInTheDocument();
+    // Hostile agent injects TIDES while SaveForm is open, before the person submits.
+    act(() => withLink([REEDS, TIDES]));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(within(asked).queryByText("Tide tables")).toBeNull();
+    fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: "Dawn" } });
+    await press("Save state", asked);
+    await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    expect(new Set(graph.links.map(([, to]) => to))).toEqual(new Set([REEDS]));
+    expect(graph.links.some(([, to]) => to === TIDES)).toBe(false);
+
+    // If the agent removes REEDS before submit, only what is both shown and in the saved file (TIDES) is tied.
+    graph.settle();
+    await press("Save state");
+    const second = await form();
+    expect(await within(second).findByText("Reed beds")).toBeInTheDocument();
+    expect(await within(second).findByText("Tide tables")).toBeInTheDocument();
+    act(() => withLink([TIDES]));
+    fireEvent.change(within(second).getByLabelText("State name"), { target: { value: "Noon" } });
+    await press("Save state", second);
+    await waitFor(() => expect(nodeOf("Noon")).toBeDefined());
+    const noonId = nodeOf("Noon")?.id;
+    await waitFor(() =>
+      expect(graph.links.filter(([from]) => from === noonId)).toEqual([[noonId, TIDES]]),
+    );
+  });
 });
