@@ -545,6 +545,11 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Replica(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => {
             ErrorCode::Unavailable
         }
+        FilesError::Replica(ReplicaError::Remote { code, .. })
+            if code == keeper_private::UNREAD =>
+        {
+            ErrorCode::Unavailable
+        }
         FilesError::Refused { .. }
         | FilesError::Local(_)
         | FilesError::Declined(_)
@@ -559,7 +564,15 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Reentrant(_)
         | FilesError::Replica(_) => ErrorCode::Internal,
     };
-    let op = OpError::new(code, code_of(error), error.to_string());
+    let detail = match error {
+        FilesError::Replica(ReplicaError::Rejected { code, message })
+            if code == keeper_private::CODE =>
+        {
+            message.clone()
+        }
+        _ => error.to_string(),
+    };
+    let op = OpError::new(code, code_of(error), detail);
     match detail_of(error) {
         Some(detail) => op.with_data(json!({ "detail": detail })),
         None => op,
@@ -1065,8 +1078,8 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
 }
 
 /// `verb`'s answer beside what every files answer carries: first the queue
-/// is committed (`flushed`, or `flush_error`), then the round runs (`round`,
-/// or `round_error`), as 116.4's verbs did.
+/// is committed (`flushed`, or `flush_error`), then the round runs
+/// (`round_error`, where it failed), as 116.4's verbs did.
 ///
 /// # Errors
 /// `verb`'s own error; the queue's and the round's are part of the answer.
@@ -1099,9 +1112,9 @@ pub fn call(
     if let Some(flush_error) = flush_error {
         answer["flush_error"] = flush_error;
     }
-    match round {
-        Ok(round) => answer["round"] = json!(round),
-        Err(error) => answer["round_error"] = failure_answer(&error),
+    // What it did is about files nobody asked for here, and a number tells of them, too.
+    if let Err(error) = round {
+        answer["round_error"] = failure_answer(&error);
     }
     Ok(answer)
 }
@@ -6136,5 +6149,16 @@ mod tests {
                 "subscribe_drives must not update window after cancel"
             );
         }
+    }
+
+    #[test]
+    fn op_error_uses_uniform_sentence_for_private_rejection() {
+        let err = op_error(&FilesError::Replica(ReplicaError::Rejected {
+            code: keeper_private::CODE.to_owned(),
+            message: keeper_private::SENTENCE.to_owned(),
+        }));
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
+        assert_eq!(err.detail, keeper_private::SENTENCE);
     }
 }
