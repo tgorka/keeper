@@ -17,7 +17,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 vi.mock("@/lib/open-setting", () => ({ openSetting: vi.fn(), openProposedTexts: vi.fn() }));
 
 import { PlaceStone } from "@/components/graph-journey/places/place-stone";
-import { WIRE_CHANGED_SINCE_PROPOSED } from "@/components/settings/change-record";
+import { NOT_SHOWN, WIRE_CHANGED_SINCE_PROPOSED } from "@/components/settings/change-record";
 import { GONE, NOT_NAMED, STANDS } from "@/components/settings/changes-stone-body";
 import { KIND_NOT_KNOWN, TOUCHES_RULES } from "@/lib/changes/words";
 import {
@@ -284,6 +284,34 @@ describe("one change, whole on the stone", () => {
     expect(button("Approve")).toBeDisabled();
     await calmly("Reject");
     expect(sent()).toEqual([["p1", "1", "reject"]]);
+  });
+
+  it.each<[string, string, string, number, boolean]>([
+    ["a new file", "create", "file", 9, true],
+    ["a file that is replaced", "replace", "file", 9, true],
+    ["a file made empty", "replace", "file", 0, false],
+    ["a new folder", "create", "dir", 0, false],
+    ["a file that moves", "move", "file", 9, false],
+  ])("says before the buttons that nobody can see what is in it: %s", async (_what, kind, is, size, says) => {
+    const values = [{ field: "size", old: null, new: String(size), generated: false }];
+    const names = [named("Tides.md", is), named("Trips", "dir")];
+    const file = { kind, names, values, changedSinceProposed: false };
+    await show(change("p1", { module: "files", operations: [file] }));
+    const card = await open("p1");
+    const said = card.queryByText(NOT_SHOWN.one);
+    expect(said !== null).toBe(says);
+    if (said === null) return;
+    const after = said.compareDocumentPosition(button("Approve"));
+    expect(after & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    say(
+      change("p1", {
+        module: "files",
+        status: "approved",
+        approvable: false,
+        operations: [file, file],
+      }),
+    );
+    expect(card.queryByText(NOT_SHOWN.one) ?? card.queryByText(NOT_SHOWN.many)).toBeNull();
   });
 
   it("says where the kind is not known, as with a keeperd of before", async () => {

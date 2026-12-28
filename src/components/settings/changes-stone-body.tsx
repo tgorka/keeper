@@ -13,6 +13,7 @@ import type { PlaceBodyProps } from "@/components/graph-journey/places/contract"
 import {
   HandIn,
   keyedItems,
+  NotShown,
   OperationsRecord,
   QuotedData,
   whyRefused,
@@ -173,6 +174,7 @@ function ChangeCard({ proposal }: { proposal: WireProposalVm }) {
       )}
       {proposal.handIn !== undefined && <HandIn handIn={proposal.handIn} />}
 
+      <NotShown proposal={proposal} />
       {isOpen ? (
         <WhyNot proposal={proposal} />
       ) : (

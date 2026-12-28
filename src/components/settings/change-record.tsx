@@ -23,6 +23,12 @@ export const WIRE_CHANGED_SINCE_PROPOSED =
 export const WIRE_NO_PROPOSED_REVISION =
   "This delete recorded no revision of the file, so what it would delete cannot be shown, and it cannot be approved.";
 
+/** What is in a file that a change makes or replaces: only its name, its place and its size are known here. */
+export const NOT_SHOWN = {
+  one: "keeper cannot show here what is in this file. If you approve it, you do so unseen.",
+  many: "keeper cannot show here what is in these files. If you approve them, you do so unseen.",
+};
+
 const VALUE_PREVIEW_LIMIT = 512;
 
 export function keyedItems<T>(
@@ -155,6 +161,19 @@ function OperationItem({ operation, isOpen }: { operation: WireOperationVm; isOp
       {refused !== null ? <p className="text-held text-xs">{refused}</p> : null}
     </li>
   );
+}
+
+/** Above the buttons: that a person would say yes to a text they have not seen. An empty file has none. */
+export function NotShown({ proposal }: { proposal: WireProposalVm }) {
+  if (proposal.module !== "files" || proposal.status !== "open") return null;
+  const files = proposal.operations.filter(
+    ({ kind, names: [name], values }) =>
+      (kind === "create" || kind === "replace") &&
+      name?.kind !== "dir" &&
+      !values.some(({ field, new: size }) => field === "size" && size === "0"),
+  );
+  if (files.length === 0) return null;
+  return <p className="text-held text-sm">{files.length === 1 ? NOT_SHOWN.one : NOT_SHOWN.many}</p>;
 }
 
 /** How many there are of each kind, and every one of them. */

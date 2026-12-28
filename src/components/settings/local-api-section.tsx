@@ -6,7 +6,7 @@
  * and on builds where the wire IPC commands answer `unsupported` (AD-179).
  */
 import { useEffect, useId, useRef, useState } from "react";
-import { HandIn, OperationsRecord } from "@/components/settings/change-record";
+import { HandIn, NotShown, OperationsRecord } from "@/components/settings/change-record";
 import { DecideChange } from "@/components/settings/decide-change";
 import { Button } from "@/components/ui/button";
 import { whyKept } from "@/lib/changes/words";
@@ -168,6 +168,7 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
       {kept !== null ? <p className="text-xs text-held">{kept}</p> : null}
       {proposal.handIn === undefined ? null : <HandIn handIn={proposal.handIn} />}
       <OperationsRecord proposal={proposal} />
+      <NotShown proposal={proposal} />
       <DecideChange key={keyOf(proposal)} proposal={proposal} card={card} />
     </article>
   );

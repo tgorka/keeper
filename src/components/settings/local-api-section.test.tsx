@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  NOT_SHOWN,
   WIRE_CHANGED_SINCE_PROPOSED,
   WIRE_HAND_IN,
   WIRE_NO_PLACE,
@@ -787,6 +788,7 @@ describe("LocalApiSection", () => {
     });
     const file = screen.getByRole("article", { name: "File proposal pf" });
     expect(within(file).getByText(/it replaces a file that waits in the inbox/)).toBeTruthy();
+    expect(within(file).getByText(NOT_SHOWN.one)).toBeTruthy();
     expect(within(file).queryByText(KEPT_FOR_YOU)).toBeNull();
   });
 
