@@ -3,8 +3,12 @@
  * entry, told by its entry, the folders above it with it; for the tests of saved panels and the dev page only.
  *
  * Strict like real Rust (`keeper-graph` / `keeper-files`):
- * - Newly queued `add_entry` / `set_title` / `archive_node` edits live in the local overlay and do NOT appear in
- *   `files.ls` (`showNodes`) until {@link MemoryGraph.settle} runs (simulating `kg_file_refs` sync).
+ * - Newly queued `add_entry` / `set_title` / `archive_node` / `connect` edits live in the local overlay and do NOT
+ *   appear in `files.ls` (`showNodes`) or `graph.cypher` until {@link MemoryGraph.settle} runs (simulating accepted
+ *   `kg_file_refs` / `kg_nodes` / `kg_edges` sync).
+ * - `add_entry` for a new entry walks parent folders and checks whether each folder's bound node is *active*
+ *   (`way()` / `made_folders()` in `entry_edits/mod.rs`); an archived folder node causes a second unmarked `Collection`
+ *   node to be created.
  * - `set_title` refuses empty or unchanged titles (`plan.rs:183`).
  * - `graph.view_node` and `graph.river` throw `CoreError` (`NOT_FOUND` / `unknown_domain`) for unknown nodes or wrong
  *   domains, and `graph.river` / `graph.cypher` filter archived nodes.
@@ -104,19 +108,25 @@ export function createMemoryGraph(
 ): MemoryGraph {
   const autoSettle = options?.autoSettle ?? false;
   const nodes: MemoryNode[] = [];
-  /** Accepted replica state visible to `files.ls` (`kg_file_refs`), keyed by node id. */
+  /** Accepted replica state visible to `files.ls` (`kg_file_refs`) and `graph.cypher`, keyed by node id. */
   const replica = new Map<string, ReplicaNode>();
   const links: [string, string][] = [];
+  /** Accepted replica edges visible to `graph.cypher` (`kg_edges`). */
+  const replicaLinks: [string, string][] = [];
   const conversations = new Map<string, readonly (readonly [string, unknown, string | null])[]>();
   let mood: GraphMood = "well";
   let ambiguousLinks = false;
-  const of = (entry: string) => nodes.find((node) => node.entry === entry);
+  const of = (entry: string) =>
+    nodes.find((node) => node.entry === entry && node.active) ??
+    nodes.findLast((node) => node.entry === entry);
   const byId = (id: string) => nodes.find((node) => node.id === id);
 
   const settle = () => {
     for (const node of nodes) {
       replica.set(node.id, { title: node.title, active: node.active });
     }
+    replicaLinks.length = 0;
+    for (const edge of links) replicaLinks.push(edge);
   };
 
   drive.showNodes((entry) => {
@@ -152,7 +162,7 @@ export function createMemoryGraph(
     if (at === null) return null;
     const above = at.path.slice(0, Math.max(0, at.path.lastIndexOf("/")));
     const holder = above === "" ? null : drive.idAt(domain, above);
-    if (holder !== null && of(holder) === undefined) place(holder);
+    if (holder !== null && !of(holder)?.active) place(holder);
     const name = at.path.slice(at.path.lastIndexOf("/") + 1);
     const outside = !at.dir && (isSavedPanel(name) || /\.panel\.md$/i.test(name));
     return addNode(
@@ -214,7 +224,9 @@ export function createMemoryGraph(
         const held = links.some(([a, b]) => a === edit.node_id && b === to);
         if (held) return no("They are already connected this way.");
         if (!byId(edit.node_id)?.active || !byId(to)?.active) return no("This node is not here.");
-        links.push([edit.node_id, to]);
+        const edge: [string, string] = [edit.node_id, to];
+        links.push(edge);
+        if (autoSettle) replicaLinks.push(edge);
         return yes();
       }
       default:
@@ -227,15 +239,15 @@ export function createMemoryGraph(
     }
     const from = /a\.id = '([^']+)'/.exec(query)?.[1];
     if (from !== undefined) {
-      const active = links
-        .filter(([a, b]) => a === from && byId(a)?.active && byId(b)?.active)
+      const active = replicaLinks
+        .filter(([a, b]) => a === from && replica.get(a)?.active && replica.get(b)?.active)
         .map(([, b]) => [b]);
       return { problem: null, rows: active.map((row) => row.map((value) => ({ value }))) };
     }
     const thread = /t3_thread = '([^']+)'/.exec(query)?.[1] ?? "";
     const found = (conversations.get(thread) ?? []).filter(([id]) => {
       const existing = byId(id);
-      return existing === undefined || existing.active;
+      return existing === undefined || replica.get(id)?.active === true;
     });
     return { problem: null, rows: found.map((row) => row.map((value) => ({ value }))) };
   };

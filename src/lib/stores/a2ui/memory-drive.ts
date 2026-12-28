@@ -128,6 +128,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     text: string;
     entryId?: string;
     expectedRevision?: string;
+    proposed?: boolean;
   }[] = [];
   let lose = false;
   let cut = false;
@@ -271,6 +272,19 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
         const { domain } = target as { domain: string };
         const entry = byId(domain, String(old));
         const text = new TextDecoder().decode(written);
+        const waits = queue.some(
+          (one) => one.domain === domain && one.entryId === entry.id && !one.proposed,
+        );
+        if (waits) {
+          throw Object.assign(refusal("CONFLICT", "files.changed"), {
+            data: { entry_id: entry.id, revision: String(entry.revision), waiting: true },
+          });
+        }
+        if (String(entry.revision) !== expected) {
+          throw Object.assign(refusal("CONFLICT", "files.changed"), {
+            data: { entry_id: entry.id, revision: String(entry.revision), waiting: false },
+          });
+        }
         if (!offline) refused(domain);
         const end = next;
         next = null;
@@ -287,6 +301,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
             text,
             entryId: entry.id,
             expectedRevision: String(expected),
+            proposed: true,
           });
           return { outcome: "proposed", entry_id: entry.id, content_id: contentOf(text) };
         }
@@ -300,7 +315,6 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
           });
           return { outcome: "queued", entry_id: entry.id };
         }
-        if (String(entry.revision) !== expected) throw refusal("CONFLICT", "files.changed");
         const updated = {
           ...entry,
           text,
@@ -316,7 +330,9 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       if (new TextEncoder().encode(name).byteLength > 255) {
         throw refusal("INVALID_ARGUMENT", "bad_name");
       }
-      const waits = queue.some((one) => one.domain === domain && fold(one.path) === fold(at));
+      const waits = queue.some(
+        (one) => one.domain === domain && fold(one.path) === fold(at) && !one.proposed,
+      );
       if (waits || of(domain).has(fold(at))) throw refusal("CONFLICT", "files.exists");
       const text = new TextDecoder().decode(written);
       if (!offline) refused(domain);
@@ -329,7 +345,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
         return { outcome: "conflict_copy", content_id: contentOf(text) };
       }
       if (end === "proposed") {
-        queue.push({ domain, path: at, text });
+        queue.push({ domain, path: at, text, proposed: true });
         made += 1;
         return { outcome: "proposed", entry_id: `entry-${made}`, content_id: contentOf(text) };
       }
