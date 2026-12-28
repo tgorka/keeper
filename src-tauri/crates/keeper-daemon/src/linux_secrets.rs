@@ -31,26 +31,37 @@
 //! rule refuses them by.
 //!
 //! An unlock prompt the person leaves alone is given up on after
-//! [`PROMPT_SECONDS`]; `dbus-secret-service` does not dismiss it then (its
-//! prompt path never reaches the caller), so the desktop's dialog stays until
-//! the person answers or closes it, and a later call on a still-locked keyring
-//! opens another beside it. Every call here holds its key's lock
-//! ([`KeyLocks`]): a read's move from keyutils and a write of the same key
-//! cannot interleave, and calls on one key wait on its prompt one at a time.
-//! A call on another key never waits behind that prompt; it may raise its
-//! own.
+//! [`PROMPT_SECONDS`]; interactive unlock prompting is gated to at most once
+//! per lock episode ([`PromptGate`]) so repeated calls while the keyring stays
+//! locked never raise unlock dialogs in a loop, and the gate resets as soon as
+//! any Secret Service read sees the keyring unlocked. Every call here holds
+//! its key's lock ([`KeyLocks`]): a read's move from keyutils and a write of
+//! the same key cannot interleave, and calls on one key wait on its prompt one
+//! at a time. A non-prompting call uses the single persistent D-Bus connection
+//! and Secret Service session ([`PersistentSession`]), releasing that lock
+//! before any bounded interactive prompt opens so an unanswered desktop dialog
+//! never starves other keys.
+//!
+//! Store selection is dynamic rather than frozen once at process startup: when
+//! a desktop session bus is configured (or the Secret Service has already
+//! answered in this process), an unavailable or restarting Secret Service
+//! daemon returns [`KEYRING_UNAVAILABLE`] rather than `Ok(None)` so `keeperd`
+//! and the window never mistake a closed or restarting keyring for an unpaired
+//! device, and automatically recover on the next call once the daemon answers.
+//! Pure headless environments with no session bus continue using keyutils
+//! alone.
 //!
 //! The memo in front of this (`ipc::KEYCHAIN_CACHE`) stays the caller's.
 //!
 //! `keeperd` reads quietly ([`get_quiet`]) everywhere but its one start
-//! check: a locked Secret Service item is an error there, never an unlock
-//! prompt, so a background service that asks again never raises a dialog
-//! (finding 2), and a keyutils copy is returned without being moved (the
-//! move writes the Secret Service, which may prompt).
+//! check: a locked Secret Service item or locked default collection is an
+//! error there, never an unlock prompt, so a background service that asks
+//! again never raises a dialog (finding 2), and a keyutils copy is returned
+//! without being moved (the move writes the Secret Service, which may prompt).
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use dbus_secret_service::{EncryptionType, SecretService};
 use keeper_core::platform::desktop::LastingSecret;
@@ -156,17 +167,239 @@ fn stamped_set(
 /// item would hang on a prompter nobody answers.
 const PROMPT_SECONDS: u64 = 60;
 
-/// The Secret Service under one service name, over D-Bus. Items carry the
-/// service and the key as attributes, in the `default` collection (the login
-/// keyring); the secret crosses the local session bus in the clear, as
-/// libsecret's own `plain` session does.
+/// One persistent Secret Service connection/session kept for the lifetime of
+/// the process, reconnecting at most once per call when the cached session
+/// goes stale (for example after `gnome-keyring-daemon` restarts).
+struct PersistentSession<S> {
+    slot: Mutex<Option<S>>,
+}
+
+impl<S> PersistentSession<S> {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    /// Run `op` against the kept session, connecting lazily if empty. If the
+    /// call reused an existing session and `op` returns a stale-session error
+    /// (`is_stale`), drop the cached session, reconnect once, and retry `op`
+    /// once. A fresh connection that immediately returns a stale error is
+    /// dropped without a second reconnect in the same call.
+    fn with_retry<T, E>(
+        &self,
+        connect: impl Fn() -> Result<S, E>,
+        is_stale: impl Fn(&E) -> bool,
+        mut op: impl FnMut(&S) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let reused = guard.is_some();
+        let service = match guard.as_ref() {
+            Some(service) => service,
+            None => guard.insert(connect()?),
+        };
+        match op(service) {
+            Ok(value) => Ok(value),
+            Err(error) if is_stale(&error) => {
+                *guard = None;
+                if !reused {
+                    return Err(error);
+                }
+                let fresh = guard.insert(connect()?);
+                let retry = op(fresh);
+                if let Err(ref retry_error) = retry {
+                    if is_stale(retry_error) {
+                        *guard = None;
+                    }
+                }
+                retry
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Gate interactive unlock prompts to at most one per lock episode so repeated
+/// calls while the keyring stays locked never pop unlock dialogs in a loop.
+/// Cleared as soon as any Secret Service call observes the keyring unlocked.
+struct PromptGate {
+    prompted_while_locked: AtomicBool,
+}
+
+impl PromptGate {
+    const fn new() -> Self {
+        Self {
+            prompted_while_locked: AtomicBool::new(false),
+        }
+    }
+
+    /// Claim the single interactive unlock prompt for the current lock
+    /// episode. Returns `true` only on the first call since the last unlocked
+    /// observation.
+    fn try_begin_prompt(&self) -> bool {
+        !self.prompted_while_locked.swap(true, Ordering::AcqRel)
+    }
+
+    /// Clear the lock-episode latch once the Secret Service is observed
+    /// unlocked (any unlocked item read, successful write, or unlocked default
+    /// collection).
+    fn note_unlocked(&self) {
+        self.prompted_while_locked.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn is_prompted(&self) -> bool {
+        self.prompted_while_locked.load(Ordering::Acquire)
+    }
+}
+
+/// Whether a `dbus-secret-service` error indicates a broken D-Bus connection
+/// or stale Secret Service session (such as after `gnome-keyring-daemon`
+/// restarts) that warrants dropping the cached connection and reconnecting
+/// once.
+fn is_reconnectable(error: &dbus_secret_service::Error) -> bool {
+    matches!(
+        error,
+        dbus_secret_service::Error::Dbus(_) | dbus_secret_service::Error::Unavailable
+    )
+}
+
+/// Whether the default collection exists and is currently locked. An encrypted
+/// binary login keyring (such as `gnome-keyring`'s default `login.keyring`)
+/// cannot even decrypt item attributes while locked, so `SearchItems` returns
+/// empty lists; checking `default.is_locked()` prevents reporting a locked
+/// login keyring as `Ok(None)` (unpaired).
+fn default_collection_is_locked(ss: &SecretService) -> Result<bool, dbus_secret_service::Error> {
+    match ss.get_default_collection() {
+        Ok(collection) => collection.is_locked(),
+        Err(dbus_secret_service::Error::NoResult) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Format a read error from the Secret Service without leaking secret bytes,
+/// mapping transport/availability failures to [`KEYRING_UNAVAILABLE`] and
+/// lock/prompt refusals to [`LOCKED`].
+fn worded_read_error(error: dbus_secret_service::Error) -> String {
+    match error {
+        dbus_secret_service::Error::Locked | dbus_secret_service::Error::Prompt => {
+            LOCKED.to_owned()
+        }
+        dbus_secret_service::Error::Dbus(_) | dbus_secret_service::Error::Unavailable => {
+            KEYRING_UNAVAILABLE.to_owned()
+        }
+        other => format!("could not read secret: {other}"),
+    }
+}
+
+fn worded_write_error(error: dbus_secret_service::Error) -> String {
+    match error {
+        dbus_secret_service::Error::Locked | dbus_secret_service::Error::Prompt => {
+            LOCKED.to_owned()
+        }
+        dbus_secret_service::Error::Dbus(_) | dbus_secret_service::Error::Unavailable => {
+            format!("could not store secret: {KEYRING_UNAVAILABLE}")
+        }
+        other => format!("could not store secret: {other}"),
+    }
+}
+
+fn worded_delete_error(error: dbus_secret_service::Error) -> String {
+    match error {
+        dbus_secret_service::Error::Locked | dbus_secret_service::Error::Prompt => {
+            format!("could not delete secret: {LOCKED}")
+        }
+        other => format!("could not delete secret: {other}"),
+    }
+}
+
+enum FastGet {
+    Found(Vec<u8>),
+    Missing,
+    Locked,
+}
+
+enum FastSet {
+    Done,
+    NeedsPrompt,
+}
+
+enum FastDelete {
+    Done,
+    NeedsPrompt,
+}
+
+/// The Secret Service under one service name, over one kept D-Bus connection
+/// and Secret Service session. Items carry the service and the key as
+/// attributes, in the `default` collection (the login keyring); the secret
+/// crosses the local session bus in the clear, as libsecret's own `plain`
+/// session does.
 struct SecretServiceStore {
     service: &'static str,
+    session: PersistentSession<SecretService>,
+    prompt_gate: PromptGate,
+    seen: AtomicBool,
 }
 
 impl SecretServiceStore {
-    fn connect(&self) -> Result<SecretService, dbus_secret_service::Error> {
+    const fn new(service: &'static str) -> Self {
+        Self {
+            service,
+            session: PersistentSession::new(),
+            prompt_gate: PromptGate::new(),
+            seen: AtomicBool::new(false),
+        }
+    }
+
+    /// Connect the persistent session with prompt timeout `0` so the shared
+    /// session mutex can never be held across a 60-second interactive prompt.
+    fn connect_persistent(&self) -> Result<SecretService, dbus_secret_service::Error> {
+        SecretService::connect_with_max_prompt_timeout(EncryptionType::Plain, 0)
+    }
+
+    /// Open a one-off bounded prompting connection ONLY after releasing the
+    /// shared session mutex and winning [`PromptGate::try_begin_prompt`].
+    fn connect_prompting(&self) -> Result<SecretService, dbus_secret_service::Error> {
         SecretService::connect_with_max_prompt_timeout(EncryptionType::Plain, PROMPT_SECONDS)
+    }
+
+    fn note_seen(&self) {
+        if !self.seen.swap(true, Ordering::AcqRel) {
+            tracing::info!("secrets: stored in the Secret Service (kept across reboots)");
+        }
+    }
+
+    fn seen(&self) -> bool {
+        self.seen.load(Ordering::Acquire)
+    }
+
+    fn note_unlocked(&self) {
+        self.note_seen();
+        self.prompt_gate.note_unlocked();
+    }
+
+    fn with_service_retry<T>(
+        &self,
+        op: impl FnMut(&SecretService) -> Result<T, dbus_secret_service::Error>,
+    ) -> Result<T, dbus_secret_service::Error> {
+        self.session
+            .with_retry(|| self.connect_persistent(), is_reconnectable, op)
+    }
+
+    /// Whether the Secret Service currently answers on the session bus, using
+    /// the single kept connection with no prompt and no write.
+    fn probe_answers(&self) -> bool {
+        let answer = self.with_service_retry(|ss| {
+            ss.search_items(self.attributes("keeper-store-probe"))
+                .map(drop)
+        });
+        match answer {
+            Ok(()) => {
+                self.note_seen();
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     fn attributes<'a>(&self, key: &'a str) -> HashMap<&'a str, &'a str> {
@@ -176,85 +409,104 @@ impl SecretServiceStore {
             ("target", "default"),
         ])
     }
-}
 
-impl Store for SecretServiceStore {
-    fn get_quiet(&self, key: &str) -> Result<Option<String>, String> {
-        let worded = |error: dbus_secret_service::Error| format!("could not read secret: {error}");
-        let ss = self.connect().map_err(worded)?;
-        let found = ss.search_items(self.attributes(key)).map_err(worded)?;
-        let Some(item) = found.unlocked.first() else {
-            return if found.locked.is_empty() {
-                Ok(None)
-            } else {
-                Err(LOCKED.to_owned())
-            };
-        };
-        let bytes = item.get_secret().map_err(worded)?;
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| "could not read secret: it is not text".to_owned())
+    /// Perform a quiet lookup on the persistent session without prompting.
+    fn fast_get(&self, key: &str) -> Result<FastGet, dbus_secret_service::Error> {
+        self.with_service_retry(|ss| {
+            let found = ss.search_items(self.attributes(key))?;
+            if let Some(item) = found.unlocked.first() {
+                let bytes = item.get_secret()?;
+                return Ok(FastGet::Found(bytes));
+            }
+            if !found.locked.is_empty() || default_collection_is_locked(ss)? {
+                return Ok(FastGet::Locked);
+            }
+            Ok(FastGet::Missing)
+        })
     }
 
-    fn get(&self, key: &str) -> Result<Option<String>, String> {
-        let worded = |error: dbus_secret_service::Error| format!("could not read secret: {error}");
-        let ss = self.connect().map_err(worded)?;
-        let found = ss.search_items(self.attributes(key)).map_err(worded)?;
-        let item = if let Some(item) = found.unlocked.first() {
-            item
-        } else if let Some(item) = found.locked.first() {
-            item.unlock().map_err(worded)?;
-            item
-        } else {
-            return Ok(None);
-        };
-        let bytes = item.get_secret().map_err(worded)?;
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| "could not read secret: it is not text".to_owned())
-    }
-
-    fn set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String> {
-        let worded = |error: dbus_secret_service::Error| format!("could not store secret: {error}");
-        let ss = self.connect().map_err(worded)?;
+    /// Interactive unlock + read on a one-off bounded connection, called ONLY
+    /// after the shared session mutex is released and [`PromptGate`] permits.
+    fn prompting_get(&self, key: &str) -> Result<Option<String>, String> {
+        let ss = self.connect_prompting().map_err(worded_read_error)?;
         let attributes = self.attributes(key);
-        let found = ss.search_items(attributes.clone()).map_err(worded)?;
+        let found = ss
+            .search_items(attributes.clone())
+            .map_err(worded_read_error)?;
+        let bytes = if let Some(item) = found.unlocked.first() {
+            item.get_secret().map_err(worded_read_error)?
+        } else if let Some(item) = found.locked.first() {
+            item.unlock().map_err(worded_read_error)?;
+            item.get_secret().map_err(worded_read_error)?
+        } else {
+            // Encrypted binary login keyring: unlock the default collection,
+            // then search again once its attributes are decrypted.
+            match ss.get_default_collection() {
+                Ok(collection) => {
+                    collection.ensure_unlocked().map_err(worded_read_error)?;
+                }
+                Err(dbus_secret_service::Error::NoResult) => {
+                    self.note_unlocked();
+                    return Ok(None);
+                }
+                Err(error) => return Err(worded_read_error(error)),
+            }
+            let after = ss.search_items(attributes).map_err(worded_read_error)?;
+            let Some(item) = after.unlocked.first() else {
+                self.note_unlocked();
+                return Ok(None);
+            };
+            item.get_secret().map_err(worded_read_error)?
+        };
+        self.note_unlocked();
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| "could not read secret: it is not text".to_owned())
+    }
+
+    /// Interactive unlock/create + write on a one-off bounded connection,
+    /// called ONLY after the shared session mutex is released and
+    /// [`PromptGate`] permits.
+    fn prompting_set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String> {
+        let ss = self.connect_prompting().map_err(worded_write_error)?;
+        let attributes = self.attributes(key);
+        let found = ss
+            .search_items(attributes.clone())
+            .map_err(worded_write_error)?;
         let stamp = generation.map(|generation| generation.to_string());
-        let mut stamped = attributes.clone();
+        let mut stamped = attributes;
         if let Some(stamp) = &stamp {
             stamped.insert(GENERATION, stamp);
         }
-        // An item that exists is given the value, then its stamp
-        // ([`stamped_set`]), on the item `set` unlocks as it did before
-        // stamps.
         let item = if let Some(item) = found.unlocked.first() {
             Some(item)
         } else if let Some(item) = found.locked.first() {
-            item.unlock().map_err(worded)?;
+            item.unlock().map_err(worded_write_error)?;
             Some(item)
         } else {
             None
         };
         if let Some(item) = item {
-            return stamped_set(
+            stamped_set(
                 true,
                 || {
                     item.set_secret(value.as_bytes(), "text/plain")
-                        .map_err(worded)
+                        .map_err(worded_write_error)
                 },
                 || match &stamp {
-                    Some(_) => item.set_attributes(stamped).map_err(worded),
+                    Some(_) => item.set_attributes(stamped).map_err(worded_write_error),
                     None => Ok(()),
                 },
                 || {},
-            );
+            )?;
+            self.note_unlocked();
+            return Ok(());
         }
         let collection = default_or_created(ss.get_default_collection(), || {
             ss.create_collection(LOGIN_COLLECTION_LABEL, "default")
         })
-        .map_err(worded)?;
-        collection.ensure_unlocked().map_err(worded)?;
-        // A new item is created with its stamp, in one call.
+        .map_err(worded_write_error)?;
+        collection.ensure_unlocked().map_err(worded_write_error)?;
         collection
             .create_item(
                 &format!("keeper: {key}"),
@@ -264,34 +516,237 @@ impl Store for SecretServiceStore {
                 "text/plain",
             )
             .map(drop)
-            .map_err(worded)
+            .map_err(worded_write_error)?;
+        self.note_unlocked();
+        Ok(())
+    }
+
+    /// Interactive delete on a one-off bounded connection when locked items
+    /// or a locked default collection remain, called ONLY after the shared
+    /// session mutex is released.
+    fn prompting_delete(&self, key: &str) -> Result<(), String> {
+        let ss = self.connect_prompting().map_err(worded_delete_error)?;
+        let attributes = self.attributes(key);
+        let found = ss
+            .search_items(attributes.clone())
+            .map_err(worded_delete_error)?;
+        if found.unlocked.is_empty() && found.locked.is_empty() {
+            match ss.get_default_collection() {
+                Ok(collection) => {
+                    collection.ensure_unlocked().map_err(worded_delete_error)?;
+                }
+                Err(dbus_secret_service::Error::NoResult) => {
+                    self.note_unlocked();
+                    return Ok(());
+                }
+                Err(error) => return Err(worded_delete_error(error)),
+            }
+            let after = ss.search_items(attributes).map_err(worded_delete_error)?;
+            for item in after.unlocked.iter().chain(after.locked.iter()) {
+                item.delete().map_err(worded_delete_error)?;
+            }
+        } else {
+            for item in found.unlocked.iter().chain(found.locked.iter()) {
+                item.delete().map_err(worded_delete_error)?;
+            }
+        }
+        self.note_unlocked();
+        Ok(())
+    }
+}
+
+impl Store for SecretServiceStore {
+    fn get_quiet(&self, key: &str) -> Result<Option<String>, String> {
+        match self.fast_get(key).map_err(worded_read_error)? {
+            FastGet::Found(bytes) => {
+                self.note_unlocked();
+                String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| "could not read secret: it is not text".to_owned())
+            }
+            FastGet::Locked => {
+                self.note_seen();
+                Err(LOCKED.to_owned())
+            }
+            FastGet::Missing => {
+                self.note_unlocked();
+                Ok(None)
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        match self.fast_get(key).map_err(worded_read_error)? {
+            FastGet::Found(bytes) => {
+                self.note_unlocked();
+                String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| "could not read secret: it is not text".to_owned())
+            }
+            FastGet::Missing => {
+                self.note_unlocked();
+                Ok(None)
+            }
+            FastGet::Locked => {
+                self.note_seen();
+                if !self.prompt_gate.try_begin_prompt() {
+                    return Err(LOCKED.to_owned());
+                }
+                self.prompting_get(key)
+            }
+        }
+    }
+
+    fn set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String> {
+        let stamp = generation.map(|generation| generation.to_string());
+        let fast = self.with_service_retry(|ss| {
+            let attributes = self.attributes(key);
+            let found = ss.search_items(attributes.clone())?;
+            let mut stamped = attributes;
+            if let Some(stamp) = &stamp {
+                stamped.insert(GENERATION, stamp);
+            }
+            if let Some(item) = found.unlocked.first() {
+                if let Err(error) = item.set_secret(value.as_bytes(), "text/plain") {
+                    if matches!(
+                        error,
+                        dbus_secret_service::Error::Locked | dbus_secret_service::Error::Prompt
+                    ) {
+                        return Ok(FastSet::NeedsPrompt);
+                    }
+                    return Err(error);
+                }
+                if stamp.is_some() {
+                    if let Err(error) = item.set_attributes(stamped) {
+                        if matches!(
+                            error,
+                            dbus_secret_service::Error::Locked | dbus_secret_service::Error::Prompt
+                        ) {
+                            return Ok(FastSet::NeedsPrompt);
+                        }
+                        return Err(error);
+                    }
+                }
+                return Ok(FastSet::Done);
+            }
+            if !found.locked.is_empty() {
+                return Ok(FastSet::NeedsPrompt);
+            }
+            let collection = match ss.get_default_collection() {
+                Ok(collection) => collection,
+                Err(dbus_secret_service::Error::NoResult) => return Ok(FastSet::NeedsPrompt),
+                Err(error) => return Err(error),
+            };
+            if collection.is_locked()? {
+                return Ok(FastSet::NeedsPrompt);
+            }
+            match collection.create_item(
+                &format!("keeper: {key}"),
+                stamped,
+                value.as_bytes(),
+                true,
+                "text/plain",
+            ) {
+                Ok(_) => Ok(FastSet::Done),
+                Err(dbus_secret_service::Error::Locked | dbus_secret_service::Error::Prompt) => {
+                    Ok(FastSet::NeedsPrompt)
+                }
+                Err(error) => Err(error),
+            }
+        });
+        match fast.map_err(worded_write_error)? {
+            FastSet::Done => {
+                self.note_unlocked();
+                Ok(())
+            }
+            FastSet::NeedsPrompt => {
+                self.note_seen();
+                if !self.prompt_gate.try_begin_prompt() {
+                    return Err(LOCKED.to_owned());
+                }
+                self.prompting_set(key, value, generation)
+            }
+        }
     }
 
     fn generation(&self, key: &str) -> Option<u64> {
-        let ss = self.connect().ok()?;
-        let found = ss.search_items(self.attributes(key)).ok()?;
-        let item = found.unlocked.first().or_else(|| found.locked.first())?;
-        // An item's attributes read with no unlock.
-        item.get_attributes()
-            .ok()?
-            .get(GENERATION)
-            .and_then(|stamp| stamp.parse().ok())
+        let stamp = self
+            .with_service_retry(|ss| {
+                let found = ss.search_items(self.attributes(key))?;
+                let Some(item) = found.unlocked.first().or_else(|| found.locked.first()) else {
+                    return Ok(None);
+                };
+                // An item's attributes read with no unlock.
+                let attrs = item.get_attributes()?;
+                Ok(attrs
+                    .get(GENERATION)
+                    .and_then(|stamp| stamp.parse::<u64>().ok()))
+            })
+            .ok()?;
+        self.note_seen();
+        stamp
     }
 
     fn delete(&self, key: &str) -> Result<(), String> {
-        let worded =
-            |error: dbus_secret_service::Error| format!("could not delete secret: {error}");
-        let ss = self.connect().map_err(worded)?;
-        let found = ss.search_items(self.attributes(key)).map_err(worded)?;
-        for item in found.unlocked.iter().chain(found.locked.iter()) {
-            item.delete().map_err(worded)?;
+        let fast = self.with_service_retry(|ss| {
+            let found = ss.search_items(self.attributes(key))?;
+            let mut needs_prompt = !found.locked.is_empty();
+            if found.unlocked.is_empty()
+                && found.locked.is_empty()
+                && default_collection_is_locked(ss)?
+            {
+                needs_prompt = true;
+            }
+            for item in &found.unlocked {
+                match item.delete() {
+                    Ok(()) => {}
+                    Err(
+                        dbus_secret_service::Error::Locked | dbus_secret_service::Error::Prompt,
+                    ) => {
+                        needs_prompt = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(if needs_prompt {
+                FastDelete::NeedsPrompt
+            } else {
+                FastDelete::Done
+            })
+        });
+        match fast.map_err(worded_delete_error)? {
+            FastDelete::Done => {
+                self.note_unlocked();
+                Ok(())
+            }
+            FastDelete::NeedsPrompt => {
+                self.note_seen();
+                if !self.prompt_gate.try_begin_prompt() {
+                    return Err(format!("could not delete secret: {LOCKED}"));
+                }
+                self.prompting_delete(key)
+            }
         }
-        Ok(())
     }
 }
 
 /// A quiet read's answer for an item the Secret Service keeps locked.
 pub const LOCKED: &str = "could not read secret: the keyring is locked";
+
+/// A read's answer when a desktop session bus is present (or the Secret
+/// Service previously answered in this process) but `org.freedesktop.secrets`
+/// did not answer (absent, restarting, or crashed).
+pub const KEYRING_UNAVAILABLE: &str = "could not read secret: the desktop keyring did not answer";
+
+/// Whether `error` indicates a closed, locked, or non-answering desktop
+/// keyring rather than a missing credential.
+#[must_use]
+pub fn is_closed_error(error: &str) -> bool {
+    error == LOCKED
+        || error == KEYRING_UNAVAILABLE
+        || error.contains("the keyring is locked")
+        || error.contains("the desktop keyring did not answer")
+}
 
 /// The label a login keyring keeper creates carries, as gnome-keyring's own.
 const LOGIN_COLLECTION_LABEL: &str = "Login";
@@ -393,54 +848,88 @@ impl Store for KeyutilsStore {
     }
 }
 
-/// Whether a Secret Service answers on this session bus. Asked once, with a
-/// search for an item that never exists: a search needs no unlocked
-/// collection, so no prompt, and nothing is written. Any answer means the
-/// service is there; a D-Bus failure (no session bus, no
-/// `org.freedesktop.secrets`) means it is not. Each D-Bus call is bounded at
-/// two seconds by the library.
-fn secret_service_answers(store: &SecretServiceStore) -> bool {
-    let answer = store.connect().and_then(|ss| {
-        ss.search_items(store.attributes("keeper-store-probe"))
-            .map(drop)
-    });
-    match answer {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::info!(%error, "secrets: no Secret Service answered; using the session keyring");
-            false
-        }
+/// Whether `DBUS_SESSION_BUS_ADDRESS` is explicitly set to a usable address
+/// (not unset, blank, or `"disabled:"`).
+fn session_bus_configured_in(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|addr| !addr.is_empty() && !addr.eq_ignore_ascii_case("disabled:"))
+}
+
+/// Whether `DBUS_SESSION_BUS_ADDRESS` is explicitly `"disabled:"`.
+fn session_bus_disabled_in(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|addr| addr.eq_ignore_ascii_case("disabled:"))
+}
+
+fn session_bus_configured() -> bool {
+    session_bus_configured_in(std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref())
+}
+
+fn session_bus_disabled() -> bool {
+    session_bus_disabled_in(std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref())
+}
+
+/// Whether the standard systemd user session bus socket (`$XDG_RUNTIME_DIR/bus`)
+/// exists on disk.
+fn default_user_bus_exists() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join("bus"))
+        .is_some_and(|bus| bus.exists())
+}
+
+/// Pure decision rule for whether the current call expects the Secret Service
+/// (with keyutils as legacy fallback) vs pure headless keyutils-only mode:
+/// - If the Secret Service was already seen in this process or
+///   `DBUS_SESSION_BUS_ADDRESS` names a usable bus -> always Secret Service
+///   (so an absent/restarting daemon returns [`KEYRING_UNAVAILABLE`], never
+///   `Ok(None)`).
+/// - Else if `DBUS_SESSION_BUS_ADDRESS` is not `"disabled:"` and the default
+///   user bus socket exists and Secret Service answers -> Secret Service.
+/// - Otherwise -> pure keyutils-only mode.
+fn use_secret_service(
+    seen: bool,
+    bus_env: Option<&str>,
+    default_bus: bool,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    if seen || session_bus_configured_in(bus_env) {
+        return true;
     }
+    !session_bus_disabled_in(bus_env) && default_bus && probe()
 }
 
-/// The stores this process uses, chosen once.
-struct Stores {
-    primary: Box<dyn Store + Send + Sync>,
-    /// keyutils beside a Secret Service primary: an older keeper's secrets,
-    /// and the ones the Secret Service would not take. `None` exactly when
-    /// the primary is keyutils itself, i.e. secrets end with the session.
-    legacy: Option<KeyutilsStore>,
-}
+/// The process's single persistent Secret Service store (one D-Bus connection
+/// and Secret Service session for the lifetime of the process).
+static SECRET_SERVICE: SecretServiceStore = SecretServiceStore::new(crate::secrets::SERVICE);
 
-static STORES: LazyLock<Stores> = LazyLock::new(|| {
-    let service = crate::secrets::SERVICE;
-    let secret_service = SecretServiceStore { service };
-    if secret_service_answers(&secret_service) {
-        tracing::info!("secrets: stored in the Secret Service (kept across reboots)");
-        Stores {
-            primary: Box::new(secret_service),
-            legacy: Some(KeyutilsStore { service }),
-        }
-    } else {
+/// The process's kernel keyutils session keyring store.
+static KEYUTILS: KeyutilsStore = KeyutilsStore {
+    service: crate::secrets::SERVICE,
+};
+
+/// Log the keyutils-only fallback warning at most once per process.
+static LOGGED_KEYUTILS: AtomicBool = AtomicBool::new(false);
+
+/// Choose `(primary, legacy)` dynamically on every call (never frozen once at
+/// startup).
+fn stores_for_call() -> (&'static dyn Store, Option<&'static dyn Store>) {
+    let env = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    if use_secret_service(
+        SECRET_SERVICE.seen(),
+        env.as_deref(),
+        default_user_bus_exists(),
+        || SECRET_SERVICE.probe_answers(),
+    ) {
+        return (&SECRET_SERVICE, Some(&KEYUTILS));
+    }
+    if !LOGGED_KEYUTILS.swap(true, Ordering::AcqRel) {
         tracing::warn!(
             "secrets: stored in the kernel session keyring; they end with this login session"
         );
-        Stores {
-            primary: Box::new(KeyutilsStore { service }),
-            legacy: None,
-        }
     }
-});
+    (&KEYUTILS, None)
+}
 
 /// One lock per secret key. A read's move from keyutils (`get` old → `set`
 /// primary → clear) and a write of the same key cannot interleave and leave
@@ -503,39 +992,48 @@ impl Drop for KeyHold<'_> {
 
 static KEY_LOCKS: KeyLocks = KeyLocks::new();
 
-fn legacy() -> Option<&'static dyn Store> {
-    STORES.legacy.as_ref().map(|store| store as &dyn Store)
-}
-
 /// Whether this process keeps secrets across a reboot (a Secret Service
-/// answered), or only until logout (the session keyring alone). The same
-/// fact [`write`] refuses a [`LastingSecret`] by: there is no second check.
+/// currently answers on the single persistent connection), or only until
+/// logout (the session keyring alone). Probed dynamically rather than frozen
+/// at process start, so a Secret Service that starts after `keeperd` or
+/// `keeper` becomes persistent without restarting the process.
 pub fn persistent() -> bool {
-    STORES.legacy.is_some()
+    if session_bus_disabled() && !SECRET_SERVICE.seen() {
+        return false;
+    }
+    if !SECRET_SERVICE.seen() && !session_bus_configured() && !default_user_bus_exists() {
+        return false;
+    }
+    SECRET_SERVICE.probe_answers()
 }
 
 /// Read a secret, moving one keyutils holds into the Secret Service.
 pub fn get(key: &str) -> Result<Option<String>, String> {
     let _key = KEY_LOCKS.hold(key);
-    read(STORES.primary.as_ref(), legacy(), key, false)
+    let (primary, legacy) = stores_for_call();
+    read(primary, legacy, key, false)
 }
 
 /// Read a secret as [`get`] does, but never prompt: a locked Secret Service
-/// item is an error ([`LOCKED`]), and a keyutils copy is returned where it
-/// is, not moved (`keeperd`'s reads, story E05 S1).
+/// item or locked default collection is an error ([`LOCKED`]), an unavailable
+/// daemon on a session bus is an error ([`KEYRING_UNAVAILABLE`]), and a
+/// keyutils copy is returned where it is, not moved (`keeperd`'s reads,
+/// story E05 S1).
 pub fn get_quiet(key: &str) -> Result<Option<String>, String> {
     let _key = KEY_LOCKS.hold(key);
-    read(STORES.primary.as_ref(), legacy(), key, true)
+    let (primary, legacy) = stores_for_call();
+    read(primary, legacy, key, true)
 }
 
-/// Read a secret as [`get`] does, asking for a locked keyring to be unlocked,
-/// but write nothing: a keyutils copy that counts is answered where it is. For
-/// what another process writes under a lock of its own (the account's session,
-/// D-102): moved without that lock, an old copy could land on a newer one. Its
-/// next write clears the keyutils copy.
+/// Read a secret as [`get`] does, asking for a locked keyring to be unlocked
+/// (at most once per lock episode), but write nothing: a keyutils copy that
+/// counts is answered where it is. For what another process writes under a
+/// lock of its own (the account's session, D-102): moved without that lock, an
+/// old copy could land on a newer one. Its next write clears the keyutils copy.
 pub fn get_in_place(key: &str) -> Result<Option<String>, String> {
     let _key = KEY_LOCKS.hold(key);
-    read(&Asking(STORES.primary.as_ref()), legacy(), key, true)
+    let (primary, legacy) = stores_for_call();
+    read(&Asking(primary), legacy, key, true)
 }
 
 /// A store whose quiet read may ask as well.
@@ -562,13 +1060,15 @@ impl Store for Asking<'_> {
 /// Store a secret.
 pub fn set(key: &str, value: &str) -> Result<(), String> {
     let _key = KEY_LOCKS.hold(key);
-    write(STORES.primary.as_ref(), legacy(), key, value)
+    let (primary, legacy) = stores_for_call();
+    write(primary, legacy, key, value)
 }
 
 /// Delete a secret from both stores.
 pub fn delete(key: &str) -> Result<(), String> {
     let _key = KEY_LOCKS.hold(key);
-    remove(STORES.primary.as_ref(), legacy(), key)
+    let (primary, legacy) = stores_for_call();
+    remove(primary, legacy, key)
 }
 
 /// The read rule. A keyutils copy wins over the Secret Service's: it is
@@ -1594,5 +2094,210 @@ mod tests {
             read(&ss, Some(&keyutils), "token", true),
             Ok(Some("T2".to_owned()))
         );
+    }
+
+    #[test]
+    fn persistent_session_reuses_one_connection_and_reconnects_once_on_stale_error() {
+        use std::sync::atomic::AtomicUsize;
+
+        let session = PersistentSession::<usize>::new();
+        let connects = AtomicUsize::new(0);
+        let connect = || {
+            let id = connects.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok::<usize, &'static str>(id)
+        };
+        let is_stale = |err: &&'static str| *err == "stale";
+
+        // 100 consecutive reads reuse the single connection (1 connect total).
+        for _ in 0..100 {
+            let id = session
+                .with_retry(connect, is_stale, |id| Ok(*id))
+                .expect("read");
+            assert_eq!(id, 1);
+        }
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "100 reads = 1 session");
+
+        // A non-stale error (e.g. Locked) does NOT drop or reconnect the session.
+        assert_eq!(
+            session.with_retry(connect, is_stale, |_| Err::<usize, _>("locked")),
+            Err("locked")
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        // Simulate gnome-keyring-daemon restart: old session 1 fails with stale,
+        // so `with_retry` drops it, reconnects ONCE (session 2), and succeeds.
+        let recovered = session
+            .with_retry(connect, is_stale, |id| {
+                if *id == 1 {
+                    Err("stale")
+                } else {
+                    Ok(*id)
+                }
+            })
+            .expect("reconnected once and succeeded");
+        assert_eq!(recovered, 2);
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+
+        // 100 more reads reuse session 2 with zero additional connects.
+        for _ in 0..100 {
+            let id = session
+                .with_retry(connect, is_stale, |id| Ok(*id))
+                .expect("read after reconnect");
+            assert_eq!(id, 2);
+        }
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+
+        // If the daemon stays down across the reconnect, `with_retry` drops the
+        // broken session and returns the error without looping.
+        assert_eq!(
+            session.with_retry(connect, is_stale, |_| Err::<usize, _>("stale")),
+            Err("stale")
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
+
+        // A subsequent call starts fresh (not reusing a broken handle) and tries
+        // at most one connect when the fresh connection itself returns stale.
+        assert_eq!(
+            session.with_retry(connect, is_stale, |_| Err::<usize, _>("stale")),
+            Err("stale")
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn prompt_gate_allows_at_most_one_prompt_per_lock_episode_and_resets_on_unlock() {
+        use std::sync::atomic::AtomicUsize;
+
+        let gate = PromptGate::new();
+        assert!(!gate.is_prompted());
+        assert!(gate.try_begin_prompt(), "first prompt in episode allowed");
+        assert!(gate.is_prompted());
+        for _ in 0..10 {
+            assert!(
+                !gate.try_begin_prompt(),
+                "repeated calls while locked must never pop dialogs in a loop"
+            );
+        }
+
+        // Any unlocked observation clears the latch for a future lock episode.
+        gate.note_unlocked();
+        assert!(!gate.is_prompted());
+
+        // Concurrent threads racing while locked: exactly one wins the prompt.
+        let winners = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    if gate.try_begin_prompt() {
+                        winners.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(winners.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dynamic_store_selection_expects_secret_service_on_session_bus_and_allows_headless_keyutils()
+    {
+        assert!(session_bus_configured_in(Some(
+            "unix:path=/tmp/dbus-test-123"
+        )));
+        assert!(!session_bus_configured_in(None));
+        assert!(!session_bus_configured_in(Some("")));
+        assert!(!session_bus_configured_in(Some("  ")));
+        assert!(!session_bus_configured_in(Some("disabled:")));
+        assert!(session_bus_disabled_in(Some("disabled:")));
+        assert!(session_bus_disabled_in(Some("DISABLED:")));
+
+        // Session bus set -> always Secret Service even before first answer (so
+        // an absent/restarting daemon returns KEYRING_UNAVAILABLE, never Ok(None)).
+        assert!(use_secret_service(
+            false,
+            Some("unix:abstract=/tmp/dbus-isolated"),
+            false,
+            || panic!("probe not needed when session bus is configured")
+        ));
+        // Previously seen Secret Service -> stays on Secret Service even without env.
+        assert!(use_secret_service(true, None, false, || {
+            panic!("probe not needed once seen")
+        }));
+        // Explicitly disabled bus -> pure keyutils without probing D-Bus.
+        assert!(!use_secret_service(false, Some("disabled:"), true, || {
+            panic!("disabled bus must never probe D-Bus")
+        }));
+        // Pure headless (no env, no default bus socket) -> keyutils alone.
+        assert!(!use_secret_service(false, None, false, || {
+            panic!("no bus socket: no probe")
+        }));
+        // No env, default bus socket present -> promotes iff Secret Service answers.
+        assert!(use_secret_service(false, None, true, || true));
+        assert!(!use_secret_service(false, None, true, || false));
+    }
+
+    #[test]
+    fn closed_error_classifier_recognises_locked_and_unavailable() {
+        assert!(is_closed_error(LOCKED));
+        assert!(is_closed_error(KEYRING_UNAVAILABLE));
+        assert!(!is_closed_error("could not read secret: invalid utf-8"));
+    }
+
+    /// Real D-Bus / Secret Service verification test driven by an isolated
+    /// `dbus-run-session` harness (never touches a desktop session bus).
+    #[test]
+    #[ignore = "requires an isolated dbus-run-session with gnome-keyring-daemon"]
+    fn isolated_dbus_persistent_session_and_restart_recovery() {
+        let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .expect("DBUS_SESSION_BUS_ADDRESS must point to an isolated session bus");
+        assert!(
+            !bus.contains("/run/user/"),
+            "refusing to run against a desktop session bus: {bus}"
+        );
+        let key = std::env::var("KEEPER_TEST_KEY")
+            .unwrap_or_else(|_| "agents-server/https://isolated.example.test".to_owned());
+        let expected = std::env::var("KEEPER_TEST_VALUE")
+            .unwrap_or_else(|_| "isolated-secret-value".to_owned());
+        let reads: usize = std::env::var("KEEPER_TEST_REUSE_READS")
+            .ok()
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(1000);
+
+        if std::env::var_os("KEEPER_TEST_SKIP_SEED").is_none() {
+            set(&key, &expected).expect("seed secret in isolated Secret Service");
+        }
+        assert!(persistent(), "Secret Service must report persistent");
+        for i in 0..reads {
+            let got = get_quiet(&key).unwrap_or_else(|err| panic!("quiet read {i} failed: {err}"));
+            assert_eq!(got.as_deref(), Some(expected.as_str()));
+        }
+
+        if let (Ok(ready_path), Ok(go_path)) = (
+            std::env::var("KEEPER_TEST_RESTART_READY"),
+            std::env::var("KEEPER_TEST_RESTART_GO"),
+        ) {
+            std::fs::write(&ready_path, "ready").expect("write restart ready marker");
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !std::path::Path::new(&go_path).exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for harness restart signal at {go_path}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if std::env::var_os("KEEPER_TEST_EXPECT_LOCKED").is_some() {
+                let err = get_quiet(&key).expect_err("locked keyring must error, never Ok(None)");
+                assert!(
+                    is_closed_error(&err),
+                    "expected closed-keyring error after locked restart, got: {err}"
+                );
+            } else {
+                let after = get_quiet(&key).expect("reconnect once after keyring restart");
+                assert_eq!(after.as_deref(), Some(expected.as_str()));
+            }
+        }
+
+        if std::env::var_os("KEEPER_TEST_KEEP_KEY").is_none() {
+            let _ = delete(&key);
+        }
     }
 }

@@ -181,6 +181,8 @@ export function missingWords({ value: mine, failed }: Heard<MyDevices>): string 
       return missing("no agents server is set");
     case "refused":
       return missing("keeper will not contact the address of your agents server");
+    case "keyringClosed":
+      return missing("your desktop keyring is closed");
     case "notPaired":
       return missing("this device is not connected to your agents server");
     case "removed":

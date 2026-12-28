@@ -1498,7 +1498,9 @@ impl Headless {
             file_set,
         );
         if let Some(hq_ref) = hq.as_ref() {
-            window_host = window_host.with_subject_reader(hq_ref.subject_reader());
+            window_host = window_host
+                .with_subject_reader(hq_ref.subject_reader())
+                .with_retry_wake(hq_ref.retry_waker());
         }
         let window_host = Arc::new(window_host);
         let window = WindowModule::new(

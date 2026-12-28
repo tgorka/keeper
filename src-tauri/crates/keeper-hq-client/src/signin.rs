@@ -26,9 +26,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -144,6 +144,10 @@ pub trait SignIn: Send + Sync {
     /// The account and whether it is signed in; reads the keychain, never
     /// the network.
     fn account(&self) -> AccountState;
+    /// Drop any in-memory cache of [`Self::account`] so the next call re-reads
+    /// the keychain (called on account-changed notifications, reconciles, and
+    /// restarts). Implementations without a cache inherit this no-op.
+    fn invalidate(&self) {}
     /// An access token of `account` — the one whose issuer, client and
     /// scopes the server was checked against, or [`TokenError::Changed`] —
     /// minted for this call alone: the server spends its `jti` and refuses
@@ -167,6 +171,55 @@ impl SignIn for NoAccount {
 type DescriptorFn = dyn Fn() -> Option<AccountDescriptor> + Send + Sync;
 type HttpFn = dyn Fn() -> Result<reqwest::Client, String> + Send + Sync;
 
+/// The subset of [`AccountDescriptor`] that determines session binding,
+/// required-role validity, and the resulting [`AccountSignIn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DescriptorKey {
+    id: String,
+    name: String,
+    issuer: String,
+    client_id: String,
+    token_endpoint: Option<String>,
+    scopes: Vec<String>,
+    extra_scopes: Vec<String>,
+    required_role: Option<String>,
+}
+
+impl DescriptorKey {
+    fn of(d: &AccountDescriptor) -> Self {
+        Self {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            issuer: d.auth.issuer.clone(),
+            client_id: d.auth.client_id.clone(),
+            token_endpoint: d.auth.endpoints.token.clone(),
+            scopes: d.auth.scopes.clone(),
+            extra_scopes: d.auth.extra_scopes.clone(),
+            required_role: d.auth.required_role.clone(),
+        }
+    }
+}
+
+/// Cached [`OrgAccount::account`] state so periodic callers (such as
+/// `drive_settings::follow`) do not poll the OS keyring when nothing changed,
+/// plus the last confirmed signed-in account so a mid-run keyring lock or
+/// crash never logs the person out.
+#[derive(Default)]
+struct AccountCache {
+    descriptor_key: Option<DescriptorKey>,
+    session_gen: u64,
+    invalidations: u64,
+    lock_mtime: Option<SystemTime>,
+    cached: Option<AccountState>,
+    /// Last confirmed [`AccountState::SignedIn`] for its [`DescriptorKey`].
+    /// Preserved across mid-run keychain errors (`AccountError::Internal`) and
+    /// cleared immediately on real sign-out (`Ok(None)`), descriptor change,
+    /// role refusal, or binding mismatch.
+    last_signed_in: Option<(DescriptorKey, AccountSignIn)>,
+    /// Log a closed-keyring fallback once per episode instead of spamming.
+    warned_closed: bool,
+}
+
 /// The configured organisation account (Epic 82): its descriptor and its
 /// session in the keychain, through `org_account`'s own OIDC client. The one
 /// of whichever process holds the agents server, keeper's window or its
@@ -175,6 +228,8 @@ pub struct OrgAccount {
     platform: Arc<dyn Platform>,
     descriptor: Box<DescriptorFn>,
     http: Box<HttpFn>,
+    invalidations: AtomicU64,
+    cache: Mutex<AccountCache>,
 }
 
 impl OrgAccount {
@@ -189,7 +244,17 @@ impl OrgAccount {
             platform,
             descriptor: Box::new(descriptor),
             http: Box::new(http),
+            invalidations: AtomicU64::new(0),
+            cache: Mutex::new(AccountCache::default()),
         }
+    }
+
+    /// Drop the cached steady-state answer so the next [`Self::account`] call
+    /// re-reads the keychain. Retains `last_signed_in` so a mid-run keyring
+    /// lock or crash still preserves the in-memory signed-in account.
+    pub fn invalidate(&self) {
+        self.invalidations.fetch_add(1, Ordering::AcqRel);
+        lock(&self.cache).cached = None;
     }
 }
 
@@ -215,10 +280,39 @@ fn account_of(
 }
 
 impl SignIn for OrgAccount {
+    fn invalidate(&self) {
+        OrgAccount::invalidate(self);
+    }
+
     fn account(&self) -> AccountState {
         let Some(d) = (self.descriptor)() else {
+            let mut cache = lock(&self.cache);
+            cache.descriptor_key = None;
+            cache.cached = None;
+            cache.last_signed_in = None;
+            cache.warned_closed = false;
             return AccountState::NoAccount;
         };
+        let key = DescriptorKey::of(&d);
+        let session_gen = session::change_generation();
+        let inv = self.invalidations.load(Ordering::Acquire);
+        let lock_mtime = self
+            .platform
+            .data_dir()
+            .ok()
+            .and_then(|dir| session::lock_mtime(&dir, &session::session_key(&d.id)));
+        {
+            let cache = lock(&self.cache);
+            if cache.descriptor_key.as_ref() == Some(&key)
+                && cache.session_gen == session_gen
+                && cache.invalidations == inv
+                && cache.lock_mtime == lock_mtime
+            {
+                if let Some(state) = &cache.cached {
+                    return state.clone();
+                }
+            }
+        }
         let session =
             session::load_bound_session(self.platform.as_ref(), &d).and_then(
                 |session| match session {
@@ -226,19 +320,85 @@ impl SignIn for OrgAccount {
                     None => Ok(None),
                 },
             );
+        let unchanged = session::change_generation() == session_gen
+            && self.invalidations.load(Ordering::Acquire) == inv;
+        let mut cache = lock(&self.cache);
         match session {
             Ok(Some(session)) => {
                 let hash = session::preview_subject_hash(&session.iss, &session.sub);
-                AccountState::SignedIn(account_of(&d, session.sign_in, Some(hash)))
+                let signed_in = account_of(&d, session.sign_in, Some(hash));
+                let state = AccountState::SignedIn(signed_in.clone());
+                cache.last_signed_in = Some((key.clone(), signed_in));
+                cache.warned_closed = false;
+                if unchanged {
+                    cache.descriptor_key = Some(key);
+                    cache.session_gen = session_gen;
+                    cache.invalidations = inv;
+                    cache.lock_mtime = lock_mtime;
+                    cache.cached = Some(state.clone());
+                } else {
+                    cache.cached = None;
+                }
+                state
             }
-            Ok(None) => AccountState::SignedOut(account_of(&d, None, None)),
+            Ok(None) => {
+                let state = AccountState::SignedOut(account_of(&d, None, None));
+                cache.last_signed_in = None;
+                cache.warned_closed = false;
+                if unchanged {
+                    cache.descriptor_key = Some(key);
+                    cache.session_gen = session_gen;
+                    cache.invalidations = inv;
+                    cache.lock_mtime = lock_mtime;
+                    cache.cached = Some(state.clone());
+                } else {
+                    cache.cached = None;
+                }
+                state
+            }
             Err(error @ AccountError::Internal(_)) => {
-                tracing::info!(%error, "whether somebody is signed in to the account could not be read");
+                if let Some((held_key, held_account)) = &cache.last_signed_in {
+                    if held_key == &key {
+                        if !cache.warned_closed {
+                            cache.warned_closed = true;
+                            tracing::info!(
+                                %error,
+                                "the secret store did not answer; keeping the signed-in account in memory"
+                            );
+                        }
+                        let state = AccountState::SignedIn(held_account.clone());
+                        if unchanged {
+                            cache.descriptor_key = Some(key);
+                            cache.session_gen = session_gen;
+                            cache.invalidations = inv;
+                            cache.lock_mtime = lock_mtime;
+                            cache.cached = Some(state.clone());
+                        }
+                        return state;
+                    }
+                }
+                if !cache.warned_closed {
+                    cache.warned_closed = true;
+                    tracing::info!(%error, "whether somebody is signed in to the account could not be read");
+                }
+                cache.cached = None;
                 AccountState::Unread(account_of(&d, None, None))
             }
             Err(error) => {
                 tracing::debug!(%error, "the account's session cannot sign this device in to the agents server");
-                AccountState::SignedOut(account_of(&d, None, None))
+                let state = AccountState::SignedOut(account_of(&d, None, None));
+                cache.last_signed_in = None;
+                cache.warned_closed = false;
+                if unchanged {
+                    cache.descriptor_key = Some(key);
+                    cache.session_gen = session_gen;
+                    cache.invalidations = inv;
+                    cache.lock_mtime = lock_mtime;
+                    cache.cached = Some(state.clone());
+                } else {
+                    cache.cached = None;
+                }
+                state
             }
         }
     }
@@ -1083,6 +1243,9 @@ impl Hq {
     /// Sign-in enrolment's view of this configuration (Settings), accounting
     /// for any enrollment credentials waiting in [`Hq::pending_enrolled`].
     pub(super) fn sign_in_vm_with(inner: &Inner, has_pending: bool) -> HqSignInVm {
+        if inner.keyring_closed.is_some() {
+            return HqSignInVm::unavailable();
+        }
         let stale = inner
             .pairing
             .as_ref()
@@ -1200,6 +1363,9 @@ impl Hq {
     /// sign-in of it — is cancelled first, unless its request is sent.
     pub(super) fn consider_sign_in(&self) {
         if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if lock(&self.inner).keyring_closed.is_some() {
             return;
         }
         if !self.may_work_now() {
@@ -2849,5 +3015,134 @@ mod tests {
             notice_sentence("keeper", None, EnrolmentKind::Paired),
             "New device paired with a code: keeper."
         );
+    }
+
+    #[test]
+    fn org_account_caches_signed_in_state_without_repeating_keychain_reads() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingPlatform {
+            inner: Arc<crate::testing::FakePlatform>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl Platform for CountingPlatform {
+            fn data_dir(&self) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                self.inner.data_dir()
+            }
+            fn keychain_set(
+                &self,
+                key: &str,
+                value: &str,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                self.inner.keychain_set(key, value)
+            }
+            fn keychain_get(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.keychain_get(key)
+            }
+            fn keychain_delete(&self, key: &str) -> Result<(), keeper_core::error::CoreError> {
+                self.inner.keychain_delete(key)
+            }
+            fn open_url(&self, url: &str) -> Result<(), keeper_core::error::CoreError> {
+                self.inner.open_url(url)
+            }
+            fn notify(
+                &self,
+                title: &str,
+                body: &str,
+                target: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                self.inner.notify(title, body, target)
+            }
+            fn sidecar_path(
+                &self,
+                name: &str,
+            ) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                self.inner.sidecar_path(name)
+            }
+            fn exclude_from_backup(
+                &self,
+                path: &std::path::Path,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                self.inner.exclude_from_backup(path)
+            }
+            fn set_badge_count(
+                &self,
+                count: Option<u32>,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                self.inner.set_badge_count(count)
+            }
+        }
+
+        let inner = Arc::new(crate::testing::FakePlatform::default());
+        let d = crate::testing::signed_in_account(&inner, "");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let platform = Arc::new(CountingPlatform {
+            inner: Arc::clone(&inner),
+            reads: Arc::clone(&reads),
+        });
+        let now = Arc::new(Mutex::new(d.clone()));
+        let descriptor = Arc::clone(&now);
+        let org = OrgAccount::new(
+            platform as Arc<dyn Platform>,
+            move || Some(descriptor.lock().expect("descriptor").clone()),
+            || Ok(crate::testing::http()),
+        );
+
+        // 100 consecutive steady-state calls read the keychain exactly once.
+        for _ in 0..100 {
+            assert!(matches!(org.account(), AccountState::SignedIn(_)));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // Explicit invalidation refreshes once.
+        org.invalidate();
+        assert!(matches!(org.account(), AccountState::SignedIn(_)));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(matches!(org.account(), AccountState::SignedIn(_)));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        // In-process session change generation refreshes once.
+        session::note_changed();
+        assert!(matches!(org.account(), AccountState::SignedIn(_)));
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+        // Descriptor change refreshes once.
+        let mut updated = d;
+        updated.auth.required_role = Some("missing-role".to_owned());
+        *now.lock().expect("descriptor") = updated;
+        assert!(matches!(org.account(), AccountState::SignedOut(_)));
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn org_account_keeps_in_memory_session_when_keyring_locks_mid_run() {
+        let p = Arc::new(crate::testing::FakePlatform::default());
+        let d = crate::testing::signed_in_account(&p, "");
+        let now = Arc::new(Mutex::new(d.clone()));
+        let org = org(&p, &now);
+
+        let AccountState::SignedIn(before) = org.account() else {
+            panic!("expected signed in before lock");
+        };
+
+        // Simulate mid-run keyring lock/crash: even after invalidation,
+        // OrgAccount keeps using the in-memory signed-in account and NEVER
+        // logs the person out.
+        p.fail_keychain_get.store(true, Ordering::SeqCst);
+        org.invalidate();
+        assert_eq!(org.account(), AccountState::SignedIn(before));
+
+        // Once the keyring unlocks and the session is genuinely removed,
+        // real sign-out is honoured immediately.
+        p.fail_keychain_get.store(false, Ordering::SeqCst);
+        p.keychain_delete(&session::session_key(&d.id))
+            .expect("delete session");
+        org.invalidate();
+        assert!(matches!(org.account(), AccountState::SignedOut(_)));
     }
 }

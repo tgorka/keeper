@@ -3,4 +3,4 @@
 /**
  * Where this device stands with the agents server.
  */
-export type HqPhase = "noServer" | "refused" | "notPaired" | "paired" | "removed";
+export type HqPhase = "noServer" | "refused" | "keyringClosed" | "notPaired" | "paired" | "removed";
