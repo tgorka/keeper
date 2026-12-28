@@ -14,8 +14,7 @@ kind: string, names: Array<WireNameVm>, values: Array<WireValueVm>,
 /**
  * What the operation names changed after it was proposed: its revision
  * here is not the one the proposal recorded, so keeper-hq's revision
- * check would refuse it. Also where what is shown could not be read
- * together, as of one moment.
+ * check would refuse it.
  */
 changedSinceProposed: boolean, 
 /**

@@ -3,4 +3,4 @@
 /**
  * Whether rules that agents follow are written for a place.
  */
-export type WireRulesHere = "own" | "above" | "none";
+export type WireRulesHere = "own" | "above" | "both" | "none";

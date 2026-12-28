@@ -723,13 +723,32 @@ impl Rig {
     }
 
     fn held(&self, n: u32, kind: &str, title: &str) {
-        self.node(n, kind, title, json!({}));
+        self.held_with(n, kind, title, None, json!({}));
+    }
+
+    fn held_with(
+        &self,
+        n: u32,
+        kind: &str,
+        title: &str,
+        description: Option<&str>,
+        properties: Value,
+    ) {
+        self.scripted.set_answer(
+            &format!("graph.get_node:{}", id(n)),
+            vec![map(json!({
+                "id": id(n), "kind": kind, "title": title, "description": description,
+                "description_source_id": null, "properties": properties, "lifecycle": "active",
+                "merged_into_id": null, "revision": "4", "lifecycle_revision": "2", "tags": [],
+            }))],
+        );
         self.rows(
             "kg_nodes",
             &[
-                json!({"id": id(n), "kind": kind, "title": title, "description": null,
-                     "description_source_id": null, "properties": "{}", "lifecycle": "active",
-                     "merged_into_id": null, "revision": "4", "lifecycle_revision": "2"}),
+                json!({"id": id(n), "kind": kind, "title": title, "description": description,
+                     "description_source_id": null, "properties": properties.to_string(),
+                     "lifecycle": "active", "merged_into_id": null, "revision": "4",
+                     "lifecycle_revision": "2"}),
             ],
         );
     }
@@ -987,6 +1006,18 @@ fn a_file_says_which_rules_count_where_it_goes_and_when_it_leaves_a_private_fold
     // In a folder of a folder with rules they come from above.
     rig.entry(58, 51, "Notes.md", "file", "1");
     assert_eq!(rules(&moved(58, 50))[0], Some(WireRulesHere::Above));
+    // A folder with rules of its own inside a folder with rules reports both, so moving it out warns.
+    rig.held(11, "Collection", "Projects");
+    rig.held(12, "Guidance", "Rules of Projects");
+    rig.tie(27, "guidance_scope", 12, 11);
+    rig.entry(59, 51, "Projects", "dir", "1");
+    rig.bound(59, 11, "Collection");
+    assert_eq!(rules(&moved(59, 50))[0], Some(WireRulesHere::Both));
+    // A missing higher ancestor stops the walk without discarding privacy or rules found below.
+    rig.entry(60, 999, "Orphan", "dir", "1");
+    rig.bound(60, 6, "Collection");
+    rig.entry(61, 60, "Child.md", "file", "1");
+    assert_eq!(moved(61, 50).ends_private, Some(true));
 }
 
 #[test]
@@ -996,15 +1027,154 @@ fn a_file_that_is_replaced_says_why_it_waits() {
     rig.drive();
     rig.entry(53, 50, "inbox", "dir", "1");
     rig.entry(54, 53, "Mail.md", "file", "1");
+    rig.entry(55, 50, "Secrets", "dir", "1");
+    rig.bound(55, 6, "Collection");
+    rig.entry(56, 55, "Diary.md", "file", "1");
     let replaced = |file: u32| {
         let op = json!({"op": "replace", "id": id(file), "expected_revision": "1",
                         "content_id": "sha256:new", "size": 9, "mtime_ms": 2000, "mode": null});
         rig.of_file(&op).gated_by
     };
     assert_eq!(replaced(54), Some(WireGatedBy::Inbox));
-    assert_eq!(replaced(52), Some(WireGatedBy::Private));
+    // Public file outside inbox is never falsely called Private.
+    assert_eq!(replaced(52), None);
+    // Confirmed private files report Private for replace, create, move, and delete.
+    assert_eq!(replaced(56), Some(WireGatedBy::Private));
+    let created = json!({"op": "create", "id": id(70), "parent_id": id(55), "name": "New.md",
+                         "kind": "file", "content_id": "sha256:new", "size": 5, "mtime_ms": 2000,
+                         "mode": null});
+    assert_eq!(rig.of_file(&created).gated_by, Some(WireGatedBy::Private));
+    let moved = json!({"op": "move", "id": id(56), "expected_revision": "1",
+                       "parent_id": id(50), "name": "Diary.md"});
+    assert_eq!(rig.of_file(&moved).gated_by, Some(WireGatedBy::Private));
+    let deleted_private = json!({"op": "delete", "id": id(56), "expected_revision": "1"});
+    assert_eq!(
+        rig.of_file(&deleted_private).gated_by,
+        Some(WireGatedBy::Private)
+    );
     let gone = json!({"op": "delete", "id": id(54), "expected_revision": "1"});
     assert_eq!(rig.of_file(&gone).gated_by, None);
+}
+
+#[test]
+fn non_tag_graph_privacy_sources_and_removals_are_detected() {
+    let rig = rig();
+    rig.home();
+    // 1) Title with #private.
+    rig.held_with(11, "Collection", "Vault #private", None, json!({}));
+    rig.held(12, "Resource", "Page");
+    rig.tie(27, "contains", 11, 12);
+    assert_eq!(
+        rig.one(&archive_edge(27)).ends_private,
+        Some(true),
+        "leaving folder private via title"
+    );
+    let rename_open = json!({"op": "update_node", "id": id(11), "expected_revision": "4",
+                             "set": {"title": "Vault"}});
+    assert_eq!(rig.one(&rename_open).ends_private, Some(true));
+    let rename_still = json!({"op": "update_node", "id": id(11), "expected_revision": "4",
+                              "set": {"title": "New #private"}});
+    assert_eq!(rig.one(&rename_still).ends_private, None);
+
+    // 2) Description with #private.
+    rig.held_with(
+        13,
+        "Collection",
+        "Box",
+        Some("Keep #private/work"),
+        json!({}),
+    );
+    rig.tie(28, "contains", 13, 12);
+    assert_eq!(
+        rig.one(&archive_edge(28)).ends_private,
+        Some(true),
+        "leaving folder private via description"
+    );
+    let desc_open = json!({"op": "update_node", "id": id(13), "expected_revision": "4",
+                           "set": {"description": "Plain"}});
+    assert_eq!(rig.one(&desc_open).ends_private, Some(true));
+
+    // 3) Property keeper:tag matching private.
+    rig.held_with(
+        14,
+        "Collection",
+        "Topic",
+        None,
+        json!({"keeper:tag": "private/health"}),
+    );
+    rig.tie(29, "contains", 14, 12);
+    assert_eq!(
+        rig.one(&archive_edge(29)).ends_private,
+        Some(true),
+        "leaving folder private via keeper:tag"
+    );
+    let set_open = json!({"op": "update_node", "id": id(14), "expected_revision": "4",
+                          "set_properties": {"keeper:tag": "public"}});
+    assert_eq!(rig.one(&set_open).ends_private, Some(true));
+    let set_still = json!({"op": "update_node", "id": id(14), "expected_revision": "4",
+                           "set_properties": {"keeper:tag": "private"}});
+    assert_eq!(rig.one(&set_still).ends_private, None);
+    let rem_topic = json!({"op": "update_node", "id": id(14), "expected_revision": "4",
+                           "remove_properties": ["keeper:tag"]});
+    assert_eq!(rig.one(&rem_topic).ends_private, Some(true));
+
+    // 4) Inline text in kg_contents carrying #private or frontmatter tags: [private].
+    rig.held(15, "Collection", "Journal");
+    rig.tie(30, "contains", 15, 12);
+    rig.content(31, 15, "---\ntags: [private]\n---\nSecret");
+    rig.rows(
+        "kg_contents",
+        &[
+            json!({"id": id(31), "owner_node_id": id(15), "revision": "4",
+                 "body": json!({"inline_text": "---\ntags: [private]\n---\nSecret"}).to_string()}),
+        ],
+    );
+    assert_eq!(
+        rig.one(&archive_edge(30)).ends_private,
+        Some(true),
+        "leaving folder private via inline text"
+    );
+    let body_open = json!({"op": "update_content", "id": id(31), "owner_node_id": id(15),
+                           "expected_revision": "4", "body": {"inline_text": "Public now"}});
+    assert_eq!(rig.one(&body_open).ends_private, Some(true));
+    let body_ref = json!({"op": "update_content", "id": id(31), "owner_node_id": id(15),
+                          "expected_revision": "4",
+                          "body": {"reference": {"resource_node_id": id(12), "observed_revision": "4"}}});
+    assert_eq!(rig.one(&body_ref).ends_private, Some(true));
+    let body_still = json!({"op": "update_content", "id": id(31), "owner_node_id": id(15),
+                            "expected_revision": "4", "body": {"inline_text": "Still #private"}});
+    assert_eq!(rig.one(&body_still).ends_private, None);
+}
+
+#[test]
+fn decided_proposals_still_resolve_mentions() {
+    let rig = rig();
+    rig.home();
+    rig.content(30, 2, "Slack water at ten");
+    let row = ProposalRow {
+        id: format!("{}/1", id(90)),
+        proposal_id: id(90),
+        revision: "1".to_owned(),
+        status: "approved".to_owned(),
+        reason: None,
+        digest: "a".repeat(64),
+        change: json!({"ops": [{
+            "op": "update_content", "id": id(30), "owner_node_id": id(2),
+            "expected_revision": "4",
+            "body": {"reference": {"resource_node_id": id(7), "observed_revision": "4"}}
+        }]}),
+        reviewers: vec!["ana".to_owned()],
+        expires_at_ms: None,
+        proposer_actor: "ana".to_owned(),
+        created_at_ms: 1,
+        decided_at_ms: Some(2),
+        decided_by: Some("ana".to_owned()),
+        decided_event_id: None,
+    };
+    let client = GraphClient::new(rig.source.clone());
+    let ops = render("tgdrive", &row, &client, &rig.source, false).0;
+    assert_eq!(ops[0].mentions.len(), 1);
+    assert_eq!(ops[0].mentions[0].title.as_deref(), Some("Diary"));
 }
 
 #[test]
@@ -1172,4 +1342,68 @@ fn small_proposals_over_long_texts_do_not_fill_the_line() {
         values.filter(|value| value.old.is_some()).count()
     };
     assert_eq!(list("approved").iter().map(olds).sum::<usize>(), 0);
+}
+
+fn guidance_create(old_bytes: usize) -> WireProposalVm {
+    serde_json::from_value(json!({
+        "module": "graph", "proposalId": "g", "revision": "1", "server": "s", "domain": "tgdrive",
+        "madeAtMs": 1, "expiresAtMs": null, "door": "mcp", "status": "open", "gated": true,
+        "eventTimeMs": null, "digest": "d", "approvable": true, "counts": [],
+        "operations": [{"kind": "create_content",
+            "names": [{"id": "01G", "title": "Rules", "kind": "Guidance"}],
+            "changedSinceProposed": false,
+            "values": [{"field": "body", "old": format!("[{{\"inline_text\":\"{}\"}}]", "r".repeat(old_bytes)),
+                        "new": "{\"inline_text\":\"Hi\"}", "generated": false}]}],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn budget_protects_guidance_create_content_old_and_clears_hand_in_on_left_out() {
+    // 1) A huge newer entry that becomes left_out must not drain NOW_BUDGET from older entries (Guidance or ordinary).
+    let huge_new = heavy("open", 1_000, 10_000);
+    let rule_add = guidance_create(100);
+    let older_plain = heavy("open", 200, 10);
+    let kept = within_budget(vec![huge_new, rule_add, older_plain], 500, 4_000);
+    assert_eq!(kept[0].left_out, Some(true));
+    assert!(!kept[0].approvable);
+    assert_eq!(kept[1].left_out, None);
+    assert!(kept[1].approvable);
+    assert!(kept[1].operations[0].values[0].old.is_some());
+    assert!(kept[2].operations[0].values[0].old.is_some());
+
+    // 2) Newer ordinary old texts exceeding NOW_BUDGET must yield to Guidance create_content.
+    let newer_ordinary = heavy("open", 400, 10);
+    let older_rule = guidance_create(200);
+    let kept = within_budget(vec![newer_ordinary, older_rule], 300, 20_000);
+    assert!(kept[0].operations[0].values[0].old.is_none());
+    assert!(kept[1].operations[0].values[0].old.is_some());
+    assert!(kept[1].approvable);
+
+    // 3) If even Guidance create_content's old does not fit NOW_BUDGET, mark it left_out and unapprovable.
+    let too_big_rule = guidance_create(500);
+    let kept = within_budget(vec![too_big_rule], 100, 20_000);
+    assert_eq!(kept[0].left_out, Some(true));
+    assert!(!kept[0].approvable);
+    assert!(kept[0].operations.is_empty());
+
+    // 4) Stripped left_out entries must also clear hand_in so huge hand_in titles cannot blow LIST_BUDGET.
+    let huge_hand_in = || -> WireProposalVm {
+        let mut entry = heavy("open", 0, 100);
+        entry.module = "files".to_owned();
+        entry.hand_in = Some(keeper_graph_api::WireHandInVm {
+            place: Some(keeper_graph_api::WireNameVm {
+                id: "01P".to_owned(),
+                title: Some("t".repeat(10_000)),
+                ..Default::default()
+            }),
+            sources: vec![],
+        });
+        entry
+    };
+    let many: Vec<WireProposalVm> = (0..10).map(|_| huge_hand_in()).collect();
+    let kept = within_budget(many, 5_000, 5_000);
+    assert!(kept.iter().all(|e| e.left_out == Some(true)));
+    assert!(kept.iter().all(|e| e.hand_in.is_none()));
+    assert!(weighs(&kept) < 5_000, "{}", weighs(&kept));
 }

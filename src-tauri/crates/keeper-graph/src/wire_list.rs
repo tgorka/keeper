@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use crate::client::GraphClient;
 use crate::protocol::assertion;
 use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SUMMARY};
-use crate::protocol::private::is_private;
+use crate::protocol::private::{is_private, judge, Judged};
 use crate::protocol::tag::normalise;
 use crate::protocol::wire::{NodeView, ProposalRow};
 use crate::protocol::{change, proposal};
@@ -166,9 +166,9 @@ pub fn render(
     for op in ops {
         let (mut rendered_op, op_resolved) =
             render_operation(op, &created, &summary_ids, client, &mut node_cache, open);
+        mentioned(&mut rendered_op, &created, client, &mut node_cache);
         if open {
             texts_there(op, &created, source, &mut rendered_op);
-            mentioned(&mut rendered_op, &created, client, &mut node_cache);
             places.say(&created, &mut rendered_op);
             rendered_op.ends_private = places.ends_private(op, &rendered_op).then_some(true);
         }
@@ -278,44 +278,138 @@ pub fn wire_proposals_from(
 
 /// `entries` in no more than `list` bytes, `now` of them for present values,
 /// so that the list can always be read and every open change at least be
-/// rejected. The newest come first in both. What is there now is left out first,
-/// for the card has words for that; then of an open change its operations, and
-/// it can no longer be approved here; and last a decided one goes whole.
+/// rejected. The newest come first in both. Bare open entries take `list`
+/// first so a stripped `left_out` entry (whose operations and `hand_in` are
+/// both cleared) never drains `now`. Then `now` is spent first on present
+/// texts of `create_content` on `Guidance` nodes (if even those do not fit,
+/// that entry becomes `left_out` and unapprovable so a silencing rule change
+/// is never approved blind), then on remaining present values, and last
+/// decided entries stay while room remains.
 pub(crate) fn within_budget(
     mut entries: Vec<WireProposalVm>,
     now: usize,
     list: usize,
 ) -> Vec<WireProposalVm> {
-    let mut left = now;
-    for value in entries
-        .iter_mut()
-        .flat_map(|entry| &mut entry.operations)
-        .flat_map(|operation| &mut operation.values)
-    {
-        match value.old.as_ref().map(String::len) {
-            Some(bytes) if bytes > left => value.old = None,
-            Some(bytes) => left -= bytes,
-            None => {}
-        }
-    }
     let bytes = |entry: &WireProposalVm| serde_json::to_string(entry).map_or(0, |text| text.len());
     let is_open = |entry: &WireProposalVm| matches!(entry.status, WireProposalStatus::Open);
-    let mut left = list;
-    for entry in entries.iter_mut().filter(|entry| is_open(entry)) {
+    let strip = |entry: &mut WireProposalVm| {
+        entry.operations.clear();
+        entry.hand_in = None;
+        entry.approvable = false;
+        entry.left_out = Some(true);
+    };
+
+    // Temporarily move non-empty `old` values out of open entries so bare
+    // open payloads claim `list` first without `left_out` entries spending `now`.
+    let mut saved: Vec<Vec<(usize, usize, String, bool)>> = vec![Vec::new(); entries.len()];
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        if !is_open(entry) {
+            for op in &mut entry.operations {
+                for val in &mut op.values {
+                    if val.old.as_deref().is_some_and(|s| !s.is_empty()) {
+                        val.old = None;
+                    }
+                }
+            }
+            continue;
+        }
+        for (op_idx, op) in entry.operations.iter_mut().enumerate() {
+            let is_guidance_op = op.kind == "create_content"
+                && op
+                    .names
+                    .first()
+                    .is_some_and(|name| name.kind.as_deref() == Some("Guidance"));
+            for (val_idx, val) in op.values.iter_mut().enumerate() {
+                if val.old.as_deref().is_some_and(|s| !s.is_empty()) {
+                    if let Some(old) = val.old.take() {
+                        let priority = is_guidance_op && val.field == "body";
+                        saved[idx].push((op_idx, val_idx, old, priority));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut list_left = list;
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        if !is_open(entry) {
+            continue;
+        }
         let mut weighs = bytes(entry);
-        if weighs > left {
-            entry.operations.clear();
-            entry.approvable = false;
-            entry.left_out = Some(true);
+        if weighs > list_left {
+            strip(entry);
+            saved[idx].clear();
             weighs = bytes(entry);
         }
-        left = left.saturating_sub(weighs);
+        list_left = list_left.saturating_sub(weighs);
     }
+
+    let mut now_left = now;
+    // Priority pass: present texts of `create_content` on `Guidance` nodes.
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        if !is_open(entry) || entry.left_out == Some(true) {
+            continue;
+        }
+        if !saved[idx].iter().any(|(_, _, _, priority)| *priority) {
+            continue;
+        }
+        let before = bytes(entry);
+        let mut need_now = 0usize;
+        for (op_idx, val_idx, old, priority) in &saved[idx] {
+            if *priority {
+                need_now = need_now.saturating_add(old.len());
+                entry.operations[*op_idx].values[*val_idx].old = Some(old.clone());
+            }
+        }
+        let after = bytes(entry);
+        let delta = after.saturating_sub(before);
+        if need_now <= now_left && delta <= list_left {
+            now_left -= need_now;
+            list_left -= delta;
+            saved[idx].retain(|(_, _, _, priority)| !*priority);
+        } else {
+            strip(entry);
+            saved[idx].clear();
+            let stripped = bytes(entry);
+            list_left = list_left.saturating_add(before.saturating_sub(stripped));
+        }
+    }
+
+    // Remaining `old` values on open entries, newest first.
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        if !is_open(entry) || entry.left_out == Some(true) || saved[idx].is_empty() {
+            continue;
+        }
+        let mut cur = bytes(entry);
+        for (op_idx, val_idx, old, _) in std::mem::take(&mut saved[idx]) {
+            if old.len() > now_left {
+                continue;
+            }
+            entry.operations[op_idx].values[val_idx].old = Some(old);
+            let after = bytes(entry);
+            let delta = after.saturating_sub(cur);
+            if delta <= list_left {
+                let len = entry.operations[op_idx].values[val_idx]
+                    .old
+                    .as_ref()
+                    .map_or(0, String::len);
+                now_left -= len;
+                list_left -= delta;
+                cur = after;
+            } else {
+                entry.operations[op_idx].values[val_idx].old = None;
+            }
+        }
+    }
+
     entries.retain(|entry| {
+        if is_open(entry) {
+            return true;
+        }
         let weighs = bytes(entry);
-        let stays = is_open(entry) || weighs <= left;
-        if stays && !is_open(entry) {
-            left -= weighs;
+        let stays = weighs <= list_left;
+        if stays {
+            list_left -= weighs;
         }
         stays
     });
@@ -339,18 +433,33 @@ fn graph_gate(
     }
 }
 
-/// Why a file's change was gated: only what replaces a file is, by where that
-/// waits, or because it is private. The mark may stand in the file's own text,
-/// which nothing here reads: where it does not wait in the inbox, that is it.
-fn file_gate(operations: &[WireOperationVm], source: &Source) -> Option<WireGatedBy> {
-    let replaced = operations.iter().find(|op| op.kind == "replace")?;
-    let id = &replaced.names.first()?.id;
-    let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
-    match graph.waits_in_inbox(FileAt::Entry(id)) {
-        Some(true) => Some(WireGatedBy::Inbox),
-        Some(false) => Some(WireGatedBy::Private),
-        None => None,
+/// Why a file's change was gated: confirmed private (through any entry it
+/// names), or replacing a file that waits in the inbox. A mark in a file's own
+/// text is not read here, so where neither is confirmed `None` leaves the card
+/// with its honest fallback.
+fn file_gate(
+    operations: &[WireOperationVm],
+    places: &mut Places<'_>,
+    source: &Source,
+) -> Option<WireGatedBy> {
+    if operations.iter().any(|op| {
+        op.ends_private == Some(true)
+            || op
+                .names
+                .iter()
+                .any(|name| places.of_entry(&name.id).is_some_and(|place| place.private))
+    }) {
+        return Some(WireGatedBy::Private);
     }
+    let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
+    let in_inbox = operations.iter().any(|op| {
+        op.kind == "replace"
+            && op
+                .names
+                .first()
+                .is_some_and(|name| graph.waits_in_inbox(FileAt::Entry(&name.id)) == Some(true))
+    });
+    in_inbox.then_some(WireGatedBy::Inbox)
 }
 
 /// What `read` answers, as of one moment: it is read again a few times where
@@ -399,19 +508,46 @@ struct Place {
 /// How far up is looked: as deep as the contract lets collections lie.
 const LEVELS: u32 = 64;
 
-/// A node and every collection above it, each with its tags and whether a rule
-/// is written for it.
+/// A node and every collection above it, each with all four SQLite privacy
+/// sources (`kg_node_tags`, `title`/`description`, `keeper:tag`, inline
+/// `kg_contents`) and whether a rule is written for it.
 const ABOVE: &str = "WITH RECURSIVE up(id, depth) AS ( \
       SELECT id, 0 FROM kg_nodes WHERE graph = ?1 AND id = ?2 \
       UNION SELECT e.from_id, up.depth + 1 FROM up JOIN kg_edges e ON e.to_id = up.id \
        WHERE e.graph = ?1 AND e.type = 'contains' AND e.lifecycle = 'active' AND up.depth < ?3) \
-    SELECT up.depth AS depth, n.title AS title, \
+    SELECT up.depth AS depth, n.title AS title, n.description AS description, n.properties AS properties, \
       (SELECT json_group_array(t.text) FROM kg_node_tags m JOIN kg_tags t ON t.id = m.tag_id \
         WHERE m.graph = ?1 AND m.node_id = up.id) AS tags, \
+      (SELECT json_group_array(CASE WHEN json_valid(c.body) THEN json_extract(c.body, '$.inline_text') END) \
+        FROM kg_contents c WHERE c.graph = ?1 AND c.owner_node_id = up.id) AS texts, \
       EXISTS (SELECT 1 FROM kg_edges g JOIN kg_nodes r ON r.id = g.from_id \
         WHERE g.graph = ?1 AND g.to_id = up.id AND g.type = 'guidance_scope' \
           AND g.lifecycle = 'active' AND r.kind = 'Guidance' AND r.lifecycle = 'active') AS rules \
     FROM up JOIN kg_nodes n ON n.id = up.id";
+
+fn rules_of(own: bool, above: bool) -> WireRulesHere {
+    match (own, above) {
+        (true, true) => WireRulesHere::Both,
+        (true, false) => WireRulesHere::Own,
+        (false, true) => WireRulesHere::Above,
+        (false, false) => WireRulesHere::None,
+    }
+}
+
+fn json_value(text: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(text).ok()
+}
+
+fn inline_text_of(body: &Value) -> Option<&str> {
+    body.get("inline_text").and_then(Value::as_str)
+}
+
+fn topic_is_private(props: &Value) -> bool {
+    props
+        .get("keeper:tag")
+        .and_then(Value::as_str)
+        .is_some_and(is_private)
+}
 
 impl<'a> Places<'a> {
     fn of(source: &'a Source) -> Self {
@@ -441,27 +577,45 @@ impl<'a> Places<'a> {
             return None;
         }
         let depth = |row: &Map<String, Value>| whole(row.get("depth")).unwrap_or(0);
-        let ruled = |row: &&Map<String, Value>| whole(row.get("rules")) == Some(1);
+        let ruled = |row: &Map<String, Value>| whole(row.get("rules")) == Some(1);
         let marked = |row: &Map<String, Value>| {
             let tags = row.get("tags").and_then(Value::as_str).unwrap_or("[]");
             let tags: Vec<String> = serde_json::from_str(tags).unwrap_or_default();
-            tags.iter().any(|tag| is_private(tag))
+            if tags.iter().any(|tag| is_private(tag)) {
+                return true;
+            }
+            if row_text(row, "title").is_some_and(|text| judge(&text) == Judged::Private)
+                || row_text(row, "description").is_some_and(|text| judge(&text) == Judged::Private)
+            {
+                return true;
+            }
+            let props = match row.get("properties") {
+                Some(Value::String(text)) => json_value(text),
+                Some(value @ Value::Object(_)) => Some(value.clone()),
+                _ => None,
+            };
+            if props.as_ref().is_some_and(topic_is_private) {
+                return true;
+            }
+            let texts = row.get("texts").and_then(Value::as_str).unwrap_or("[]");
+            let texts: Vec<Option<String>> = serde_json::from_str(texts).unwrap_or_default();
+            texts
+                .into_iter()
+                .flatten()
+                .any(|text| judge(&text) != Judged::Open)
         };
-        let mut above = rows.iter().filter(|row| depth(row) == 1);
+        let mut above_row = rows.iter().filter(|row| depth(row) == 1);
         // Of several nobody could say which one is meant.
-        let folder = match (above.next(), above.next()) {
+        let folder = match (above_row.next(), above_row.next()) {
             (Some(only), None) => row_text(only, "title"),
             _ => None,
         };
-        let rules = match rows.iter().filter(ruled).map(depth).min() {
-            Some(0) => WireRulesHere::Own,
-            Some(_) => WireRulesHere::Above,
-            None => WireRulesHere::None,
-        };
+        let own = rows.iter().any(|row| depth(row) == 0 && ruled(row));
+        let above = rows.iter().any(|row| depth(row) > 0 && ruled(row));
         Some(Place {
             folder,
             private: rows.iter().any(marked),
-            rules,
+            rules: rules_of(own, above),
         })
     }
 
@@ -488,7 +642,8 @@ impl<'a> Places<'a> {
         self.place(id).is_some_and(|place| place.private)
     }
 
-    /// Whether `op` takes the mark away, or something out of a place with it.
+    /// Whether `op` takes the mark away (via tag, title, description,
+    /// `keeper:tag` or inline text), or takes something out of a place with it.
     fn ends_private(&mut self, op: &Value, operation: &WireOperationVm) -> bool {
         match operation.kind.as_str() {
             "remove_tag" => op
@@ -499,17 +654,83 @@ impl<'a> Places<'a> {
                 .edges
                 .iter()
                 .any(|edge| edge.edge_type == "contains" && self.is_private(&edge.from.id)),
+            "update_content" => operation.values.iter().any(|value| {
+                if value.field != "body" {
+                    return false;
+                }
+                let was_private = value
+                    .old
+                    .as_deref()
+                    .and_then(json_value)
+                    .as_ref()
+                    .and_then(inline_text_of)
+                    .is_some_and(|text| judge(text) != Judged::Open);
+                if !was_private {
+                    return false;
+                }
+                let new_body = json_value(&value.new);
+                new_body
+                    .as_ref()
+                    .and_then(inline_text_of)
+                    .is_none_or(|text| judge(text) == Judged::Open)
+            }),
+            "update_node" => operation
+                .values
+                .iter()
+                .any(|value| match value.field.as_str() {
+                    "title" | "description" => {
+                        let was_private = value
+                            .old
+                            .as_deref()
+                            .and_then(json_value)
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .is_some_and(|text| judge(&text) == Judged::Private);
+                        let stays_private = json_value(&value.new)
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .is_some_and(|text| judge(&text) == Judged::Private);
+                        was_private && !stays_private
+                    }
+                    "set_properties" => {
+                        let was_private = value
+                            .old
+                            .as_deref()
+                            .and_then(json_value)
+                            .is_some_and(|v| topic_is_private(&v));
+                        let stays_private =
+                            json_value(&value.new).is_some_and(|v| topic_is_private(&v));
+                        was_private && !stays_private
+                    }
+                    "remove_properties" => {
+                        let removes_topic = json_value(&value.new)
+                            .and_then(|v| v.as_array().cloned())
+                            .is_some_and(|keys| {
+                                keys.iter().any(|k| k.as_str() == Some("keeper:tag"))
+                            });
+                        removes_topic
+                            && value
+                                .old
+                                .as_deref()
+                                .and_then(json_value)
+                                .is_some_and(|v| topic_is_private(&v))
+                    }
+                    _ => false,
+                }),
             _ => false,
         }
     }
 
     /// The place of a file's entry: of its own node, and of those of the folders
-    /// it lies in.
+    /// it lies in. A missing higher ancestor stops the walk without discarding
+    /// privacy or rules already found below.
     fn of_entry(&mut self, entry: &str) -> Option<Place> {
         let mut found: Option<Place> = None;
+        let mut own = false;
+        let mut above = false;
         let mut current = entry.to_owned();
         for depth in 0..PATH_DEPTH_MAX {
-            let row = entry_row(self.source, &current)?;
+            let Some(row) = entry_row(self.source, &current) else {
+                break;
+            };
             let nodes = self.source.replica.query(
                 "SELECT node_id FROM kg_file_refs WHERE entry_id = ?1",
                 &[Value::from(current.clone())],
@@ -519,22 +740,23 @@ impl<'a> Places<'a> {
                 let Some(place) = self.place(&node) else {
                     continue;
                 };
-                let rules = match (depth, place.rules) {
-                    (0, rules) => rules,
-                    (_, WireRulesHere::None) => WireRulesHere::None,
-                    _ => WireRulesHere::Above,
-                };
+                if depth == 0 {
+                    own |= matches!(place.rules, WireRulesHere::Own | WireRulesHere::Both);
+                    above |= matches!(place.rules, WireRulesHere::Above | WireRulesHere::Both);
+                } else if place.rules != WireRulesHere::None {
+                    above = true;
+                }
                 let known = found.get_or_insert(Place {
                     folder: None,
                     private: false,
                     rules: WireRulesHere::None,
                 });
                 known.private |= place.private;
-                if known.rules == WireRulesHere::None {
-                    known.rules = rules;
-                }
+                known.rules = rules_of(own, above);
             }
-            let parent = row_text(&row, "parent_id")?;
+            let Some(parent) = row_text(&row, "parent_id") else {
+                break;
+            };
             if parent == current {
                 break;
             }
@@ -934,33 +1156,32 @@ fn file_vm(entry: WireProposalRecord, source: &Source, now_ms: u64) -> WirePropo
         .as_ref()
         .and_then(|c| c.get("operations"))
         .and_then(Value::as_array);
-    let mut complete = ops.is_some_and(|ops| !ops.is_empty());
-    let mut operations = Vec::new();
-    let mut counts = Vec::new();
     let open = matches!(status, WireProposalStatus::Open);
-    let read = of_one_moment(source, || {
+    let (operations, counts, complete, gated_by) = of_one_moment(source, || {
         let mut places = Places::of(source);
-        ops.into_iter()
-            .flatten()
-            .map(|op| {
-                let (mut rendered, resolved) = file_operation(op, source);
-                if open {
-                    file_places(&mut places, &mut rendered);
-                } else {
-                    rendered
-                        .values
-                        .iter_mut()
-                        .for_each(|value| value.old = None);
-                }
-                (rendered, resolved)
-            })
-            .collect::<Vec<_>>()
+        let mut operations = Vec::new();
+        let mut counts = Vec::new();
+        let mut complete = ops.is_some_and(|ops| !ops.is_empty());
+        for op in ops.into_iter().flatten() {
+            let (mut rendered, resolved) = file_operation(op, source);
+            if open {
+                file_places(&mut places, &mut rendered);
+            } else {
+                rendered
+                    .values
+                    .iter_mut()
+                    .for_each(|value| value.old = None);
+            }
+            complete &= resolved;
+            increment_count(&mut counts, &rendered.kind);
+            operations.push(rendered);
+        }
+        let gated_by = (entry.gated && open)
+            .then(|| file_gate(&operations, &mut places, source))
+            .flatten();
+        (operations, counts, complete, gated_by)
     });
-    for (rendered, resolved) in read {
-        complete &= resolved;
-        increment_count(&mut counts, &rendered.kind);
-        operations.push(rendered);
-    }
+    let mut complete = complete;
     let hand_in = entry.hand_in.as_ref().map(|hand_in| WireHandInVm {
         place: hand_in.place.as_deref().map(|id| node_name(source, id)),
         sources: hand_in
@@ -986,9 +1207,7 @@ fn file_vm(entry: WireProposalRecord, source: &Source, now_ms: u64) -> WirePropo
     WireProposalVm {
         module: FILES.to_owned(),
         approvable: open && complete,
-        gated_by: (entry.gated && open)
-            .then(|| file_gate(&operations, source))
-            .flatten(),
+        gated_by,
         left_out: None,
         proposal_id: entry.proposal_id,
         revision: entry.revision,

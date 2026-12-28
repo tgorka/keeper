@@ -64,6 +64,8 @@ pub enum WireRulesHere {
     Own,
     /// For a collection it lies in, and so for it too.
     Above,
+    /// For this place itself and for a collection it lies in.
+    Both,
     None,
 }
 
@@ -125,8 +127,7 @@ pub struct WireOperationVm {
     pub values: Vec<WireValueVm>,
     /// What the operation names changed after it was proposed: its revision
     /// here is not the one the proposal recorded, so keeper-hq's revision
-    /// check would refuse it. Also where what is shown could not be read
-    /// together, as of one moment.
+    /// check would refuse it.
     pub changed_since_proposed: bool,
     /// The edges it makes, changes or, in a merge, rewrites, each with the two
     /// things it joins; one this device cannot read is left to `names`, where
