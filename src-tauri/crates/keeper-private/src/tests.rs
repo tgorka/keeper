@@ -2412,13 +2412,15 @@ fn a_private_file_whose_row_goes_meanwhile_stays_out() {
     }
 }
 
-/// So it is with a file nobody had read when the answer was begun, whose text is found to be private in it:
-/// no change and no proposal names it, though an earlier text was open.
+/// So it is with a file nobody had read when the answer was begun: no change and no proposal names it, though
+/// an earlier text was open. If its text is found to be open as well, nothing here says any more what it is.
 #[test]
 fn an_unread_file_whose_row_goes_meanwhile_stays_out() {
-    let (before, now) = ("Plans\n", "Dear diary #private\n");
+    let before = "Plans\n";
     let of = |text: &str| content_id(text.as_bytes());
-    for operation in crate::door::NAME_FILES {
+    let texts = ["Dear diary #private\n", "Dear diary\n"];
+    let cases = crate::door::NAME_FILES.map(|operation| texts.map(|now| (operation, now)));
+    for (operation, now) in cases.into_iter().flatten() {
         let world = World::new();
         world.folder("docs", "root", "Docs");
         world.named("s", "papers.md", "docs", now, false);
