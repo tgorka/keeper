@@ -437,6 +437,19 @@ describe("Find on the stone alone", () => {
       expect(screen.getByRole("menu")).toBeInTheDocument();
     });
 
+    it("with Alt, Ctrl and Meta as well, which go on from the body itself", async () => {
+      render(<Stone />);
+      const search = await screen.findByLabelText("Search recordings");
+      const tag = await screen.findByRole("button", { name: "Tag" });
+      fireEvent.pointerDown(tag, { button: 0, ctrlKey: false });
+      const entry = await screen.findByRole("menuitem", { name: "harbor" });
+      const held = ["altKey", "ctrlKey", "metaKey"].map((held) => ({ [held]: true }));
+      for (const with_ of held) fireEvent.keyDown(entry, { key: "ArrowLeft", ...with_ });
+      expect(onMapKey).not.toHaveBeenCalled();
+      for (const with_ of held) fireEvent.keyDown(search, { key: "ArrowLeft", ...with_ });
+      expect(onMapKey).toHaveBeenCalledTimes(3);
+    });
+
     it("in the transcript, which Escape closes and nothing else with it", async () => {
       render(<Stone />);
       fireEvent.click(await screen.findByRole("button", { name: "Show transcript: Harbor call" }));

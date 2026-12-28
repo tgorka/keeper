@@ -730,10 +730,21 @@ function StoneBody({
       <div
         className="dark room-river place-stone-surface"
         // Also of a menu or a question the body opened: they stand elsewhere on the page, and React brings
-        // their keys here all the same. An arrow would leave the stone, and the question with it.
+        // their keys here all the same. An arrow would leave the stone, and the question with it; so would
+        // Alt with one, Alt with a flag's number and the mouse's own Back, which go on from the body itself.
         onKeyDown={(event) => {
           if (event.key === "Escape" || event.key === "Tab") return;
-          if (event.ctrlKey || event.metaKey || event.altKey) return;
+          const inside = event.currentTarget.contains(event.target as Node);
+          if (inside && (event.ctrlKey || event.metaKey || event.altKey)) return;
+          event.stopPropagation();
+          // What the map did not take, a webview does by itself: it goes back in the page's own history.
+          const steps = event.altKey && /^Arrow(Left|Right)$/.test(event.key);
+          if (steps && !isTypingField(event.target)) event.preventDefault();
+        }}
+        onMouseUp={(event) => {
+          if (event.button !== 3 && event.button !== 4) return;
+          if (event.currentTarget.contains(event.target as Node)) return;
+          event.preventDefault();
           event.stopPropagation();
         }}
       >

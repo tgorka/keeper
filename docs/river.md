@@ -540,7 +540,8 @@ Sync (`src/components/sync/sync-stone-body.tsx`) and `Find` of Recordings are su
 - `drillOf` (`src/lib/places/drill.ts`) holds what is open and where the person comes back to, in memory, until the stone goes.
 - It reads what its feed reads and asks nothing beside it: `lookUpAll` and `syncAnswers` in `signals.ts` are what Sync's needs more.
 - The press loads it, so it is named in `ELSEWHERE` of the chunk check.
-- Its plain keys are its own, also those of a menu or a question it opens elsewhere on the page. Escape and Tab go on.
+- Its plain keys are its own; Alt, Ctrl and Meta go on to the map. Of a menu or a question it opens elsewhere on the page every key is its
+  own, and the mouse's Back and Forward too: nothing takes a question away while its answer is under way. Escape and Tab go on.
 
 ### A view over the map
 
