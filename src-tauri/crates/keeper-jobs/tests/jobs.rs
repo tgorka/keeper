@@ -94,6 +94,50 @@ fn job<'a>(view: &'a vm::DomainJobsVm, id: &str) -> &'a vm::JobVm {
     view.jobs.iter().find(|j| j.id == id).expect("job in view")
 }
 
+/// A job that failed and was run again: the list and the job itself say that it was made good.
+#[test]
+fn a_failed_job_says_that_a_later_run_succeeded() {
+    let (server, replica, jobs, _dir) = world(Role::Editor);
+    let first = jobs.submit(request(RunsOn::Server), NOW).expect("submit");
+    let attempt = claim(&server, &first.job_id);
+    let failed = json!({
+        "job_id": first.job_id,
+        "attempt_id": attempt,
+        "error_code": "test.annotate.broken",
+        "sentence": "It broke.",
+        "retryable": false,
+        "effects": [],
+    });
+    server
+        .command("worker", "w1", "jobs.fail", failed)
+        .expect("failed");
+    replica.sync_now();
+    let good = || {
+        let view = jobs.view(NOW).expect("view");
+        let one = job(&view, &first.job_id);
+        assert_eq!(one.state, JobState::Failed);
+        let shown = jobs.show(&first.job_id).expect("the job").job;
+        assert_eq!(shown.made_good, one.made_good);
+        one.made_good
+    };
+    assert!(!good());
+
+    let again = jobs.submit(request(RunsOn::Server), NOW).expect("submit");
+    let attempt = claim(&server, &again.job_id);
+    assert!(!good(), "it runs, and has not succeeded yet");
+    let done = json!({
+        "job_id": again.job_id,
+        "attempt_id": attempt,
+        "result": { "ok": true },
+        "effects": [],
+    });
+    server
+        .command("worker", "w1", "jobs.complete", done)
+        .expect("complete");
+    replica.sync_now();
+    assert!(good());
+}
+
 /// 122.4-AC1: every listed field reflects the synced job and directory rows.
 #[test]
 fn every_listed_field_is_the_rows() {

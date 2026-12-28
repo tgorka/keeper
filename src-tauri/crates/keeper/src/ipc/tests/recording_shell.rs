@@ -840,6 +840,7 @@ fn profile_destination(root: &Path) -> RecordingDestination {
         kind: RecordingDestinationKind::Profile,
         profile_id: Some("profile-1".to_owned()),
         profile_name: Some("tgdrive".to_owned()),
+        missed: None,
     }
 }
 
@@ -851,6 +852,7 @@ fn folder_destination(root: &Path) -> RecordingDestination {
         kind: RecordingDestinationKind::Folder,
         profile_id: None,
         profile_name: None,
+        missed: None,
     }
 }
 

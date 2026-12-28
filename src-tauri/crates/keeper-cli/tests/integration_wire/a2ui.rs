@@ -59,7 +59,16 @@ struct McpDoor {
 
 impl McpDoor {
     async fn start(state: &Path) -> Self {
-        let mut child = crate::own_home::alone(tokio::process::Command::new(BIN))
+        Self::start_in(state, None).await
+    }
+
+    /// The program as T3 starts it in the conversation `t3_thread`.
+    async fn start_in(state: &Path, t3_thread: Option<&str>) -> Self {
+        let mut command = crate::own_home::alone(tokio::process::Command::new(BIN));
+        // The tests may be run in a conversation of T3 themselves.
+        command.env_remove("T3CODE_THREAD_ID");
+        command.envs(t3_thread.map(|id| ("T3CODE_THREAD_ID", id)));
+        let mut child = command
             .args(["mcp", "--state"])
             .arg(state)
             .stdin(Stdio::piped())
@@ -130,6 +139,87 @@ fn meta_trust(result: &CallToolResult) -> Value {
 
 // ------------------------------------------------------------------- tests
 
+/// A2UI/AD-19, from the program's environment to the panel: what T3 named counts
+/// above what the agent makes up; the agent's word stands where T3 said nothing;
+/// and without either nobody is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panel_is_of_the_conversation_the_program_was_started_in() {
+    let dir = private_dir();
+    let store = open_store(dir.path());
+    let listening = Listening::start(dir.path(), &store, true);
+    let made_up = json!({"agent": "Sedge", "t3_thread": "made-up"});
+    let cases = [
+        ("in_t3", Some("thread:sub%3A1"), Some(made_up.clone())),
+        ("by_agent", None, Some(made_up.clone())),
+        ("odd_name", Some("two words"), Some(made_up)),
+        ("unknown", None, None),
+    ];
+    for (id, t3_thread, said) in cases {
+        let door = McpDoor::start_in(dir.path(), t3_thread).await;
+        let mut input = upsert(id);
+        if let Some(said) = said {
+            input["origin"] = said;
+        }
+        let drawn = door
+            .call(
+                "call_operation",
+                json!({"operation": "a2ui.surface_upsert", "arguments": input}),
+            )
+            .await;
+        assert!(!is_error(&drawn), "{}", text(&drawn));
+        door.close().await;
+    }
+    let mut watch = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("the person's window");
+    let mut origins = std::collections::BTreeMap::new();
+    for _ in 0..4 {
+        let batch = watch.recv().await.expect("a panel");
+        origins.insert(batch.surface_id, json!(batch.origin));
+    }
+    let by_agent = json!({"told_by": "agent", "agent": "Sedge", "t3_thread": "made-up"});
+    assert_eq!(
+        json!(origins),
+        json!({
+            "in_t3": {"told_by": "t3", "agent": "Sedge", "t3_thread": "thread:sub%3A1"},
+            "by_agent": by_agent,
+            "odd_name": by_agent,
+            "unknown": null,
+        })
+    );
+    listening.stop().await;
+}
+
+/// The socket's idea of a conversation's id and the store's are one, letter by
+/// letter and in length: neither crate may name the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_socket_and_the_store_take_the_same_ids() {
+    let longest = keeper_wire_api::T3_THREAD_MAX_BYTES;
+    assert_eq!(
+        keeper_a2ui_api::LIMITS.origin_id_max_bytes,
+        u64::try_from(longest).unwrap()
+    );
+    let dir = private_dir();
+    let store = open_store(dir.path());
+    let listening = Listening::start(dir.path(), &store, true);
+    let client = client(dir.path()).await;
+    let letters = (0..=127_u8).map(char::from).chain(['\u{e9}', '\u{202e}']);
+    let ids = letters
+        .flat_map(|c| [c.to_string(), format!("a{c}")])
+        .chain([String::new(), "a".repeat(longest), "a".repeat(longest + 1)]);
+    let token = create(&client, "orders").await;
+    for (n, id) in ids.enumerate() {
+        let mut input = upsert("orders");
+        input["owner_token"] = json!(token);
+        input["origin"] = json!({"t3_thread": id});
+        let options = through(Door::Mcp, &format!("id-{n}"));
+        let answer = client.call("a2ui.surface_upsert", input, options).await;
+        assert_eq!(answer.is_ok(), keeper_wire_api::is_t3_thread(&id), "{id:?}");
+    }
+    client.close().await;
+    listening.stop().await;
+}
+
 /// E02-REQ-09, E02-REQ-10, wrong token (E02-REQ-26), over a real store and
 /// a real socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -160,6 +250,7 @@ async fn the_wire_reaches_the_store_under_its_rule() {
         for operation in [
             "a2ui.state_check",
             "a2ui.surface_restore",
+            "a2ui.state_keep",
             "a2ui.kept_list",
             "a2ui.kept_remove",
             "a2ui.typed_keep",
@@ -340,6 +431,7 @@ async fn the_mcp_door_says_what_present_does() {
         "a2ui.action_emit",
         "a2ui.state_check",
         "a2ui.surface_restore",
+        "a2ui.state_keep",
         "a2ui.kept_list",
         "a2ui.kept_remove",
         "a2ui.typed_keep",

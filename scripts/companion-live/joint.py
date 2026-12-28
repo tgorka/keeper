@@ -294,7 +294,16 @@ class Whole(World):
             within,
         )
 
+    def side_menu(self):
+        """These scenarios go by keeper's side menu, which is hidden until somebody asks for it."""
+        kept = "(localStorage.getItem('keeper.cookies') ?? '').includes('keeper_side_menu=shown%3A1')"
+        wait("the map", lambda: self.own("document.querySelector('.journey-map') !== null"), 30)
+        if not self.own(kept):
+            self.key("alt+shift+b")
+        wait("the side menu", lambda: self.own(f"{kept} && document.querySelector('nav[aria-label=Views]') !== null"))
+
     def join(self):
+        self.side_menu()
         self.tap(self.named("Settings"))
         self.tap(self.named("Agents & voice"))
         self.tap(self.SWITCH)
@@ -312,10 +321,14 @@ class Whole(World):
         )
 
     def place_on_map(self, title):
-        """Go to a feature's stone from the map's own menu."""
+        """Go to a feature's stone from the map's own list of places."""
         self.go("River")
-        self.tap(self.named("Options"), within=20)
-        self.tap(self.named(title, "[role=menuitem]"))
+        self.tap("document.getElementById('journey-places')", within=20)
+        self.tap(
+            "[...document.querySelectorAll('.places-go')].find((e) =>"
+            f" e.querySelector('.places-name')?.textContent === {json.dumps(title)})",
+            within=20,
+        )
         wait(f"the stone {title}", lambda: self.text(".place-stone-title") == title)
 
     def map_row(self, title):
@@ -700,8 +713,10 @@ def covered(world):
     world.key("F6")
     wait("the focus is keeper's", lambda: world.own("document.hasFocus()"))
     was = world.own("document.activeElement?.dataset.slot")
-    for name, keys in (("palette", "alt+k"), ("sheet", "alt+shift+slash"), ("new-chat", "alt+n")):
-        over(name, lambda: world.key(keys), dialog)
+    # Alt+K is the map's search wherever keeper has the focus; the map lies under the conversation.
+    search = "(document.activeElement?.closest('.journey-search') ?? null)"
+    for name, keys, there in (("search", "alt+k", search), ("sheet", "alt+shift+slash", dialog), ("new-chat", "alt+n", dialog)):
+        over(name, lambda: world.key(keys), there)
         same(world.own("document.activeElement?.dataset.slot"), was, f"the keyboard went back after {name}")
 
     # A menu that stays in the list leaves T3 where it is; without the list it does not.
@@ -1525,4 +1540,815 @@ heard_away.x11_only = "where a program can take no key of the whole desktop's"
 SCENARIOS = [
     *[ways, ways_twice, hasty, hasty_later, shrunk, covered, toasts, keys, asks, told, told_apart, told_keys, told_keys_apart, told_two],
     *[apart, server_goes, access, handed, heard_away],
+]
+
+
+# ------------------------------------------------ without the side menu (4.3)
+
+# T3's client by its upper left corner; what keeper has it in by the edge of its bar, and the
+# list of conversations by its own edge. No page here has these colours of itself.
+MARKS = {"t3": "d0208a", "window": "1fc8a0", "stone": "e0a010", "list": "4060f0"}
+PLACES = (
+    "[...document.querySelectorAll('[data-slot=companion-bar] button')]"
+    ".find((e) => /^Places/.test(e.getAttribute('aria-label') ?? e.textContent.trim()))"
+)
+LISTED = "document.querySelector('.places-list .places-go') !== null"
+MENU = "document.querySelector('nav[aria-label=Views]')"
+FILL, SHRINK = "[data-slot=companion-fill]", "[data-slot=companion-shrink]"
+
+# Looks at the screen until its standard input ends: a row for each change of what is drawn at
+# these spots, which stand one above the other in one look.
+WATCH = """
+import gi, json, select, sys, time
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk
+root, spots, columns = Gdk.get_default_root_window(), json.loads(sys.argv[1]), {}
+for at, (x, y, colour) in enumerate(spots):
+    columns.setdefault(x, []).append((y, bytes.fromhex(colour), at))
+
+def look():
+    seen = [False] * len(spots)
+    for x, column in columns.items():
+        top, last = min(one[0] for one in column), max(one[0] for one in column)
+        part = Gdk.pixbuf_get_from_window(root, x, top, 1, last - top + 1)
+        data, line = part.get_pixels(), part.get_rowstride()
+        for y, colour, at in column:
+            seen[at] = data[(y - top) * line :][:3] == colour
+    return seen
+
+look()
+print("ready", flush=True)
+rows, looks, longest, last = [], 0, 0, time.time()
+while not select.select([sys.stdin], [], [], 0.0005)[0]:
+    seen, now = look(), time.time()
+    looks, longest, last = looks + 1, max(longest, now - last), now
+    if not rows or rows[-1][1] != seen:
+        rows.append([now * 1000, seen])
+print(json.dumps({"rows": rows, "until": last * 1000, "looks": looks, "longest": longest * 1000}))
+"""
+
+# keeper's page at every frame of its own: whether the list of places is in it, or the words
+# that stand for it until it came, and whether the conversation in the whole window is.
+EVERY_FRAME = """(() => {
+  const rows = (window.everyFrame = []);
+  const seen = (css) => [...document.querySelectorAll(css)].some((e) =>
+    e.getClientRects().length > 0 && getComputedStyle(e).visibility === "visible");
+  const look = () => {
+    if (window.everyFrame !== rows) return;
+    rows.push([Date.now(), seen(".places-list, .places-waits"), seen("[data-whole]")]);
+    requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
+  return 1;
+})()"""
+
+
+class Frames:
+    """The screen while something is done (`with`), some hundred times a second, and keeper's
+    page at each of its frames. `spots`: a name, and where on the page which mark is drawn then."""
+
+    def __init__(self, world, **spots):
+        self.world, self.names = world, list(spots)
+        self.spots = [
+            [round(x * world.scale), round(y * world.scale), MARKS[mark]] for x, y, mark in spots.values()
+        ]
+
+    def now(self, what):
+        """A name for what is done from here on, which a span is told with."""
+        self.moments.append((time.time() * 1000, what))
+
+    def __enter__(self):
+        self.moments = [(0, "before")]
+        self.world.own(EVERY_FRAME)
+        look = [sys.executable, "-c", WATCH, json.dumps(self.spots)]
+        self.eye = self.world.start(look, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert self.eye.stdout.readline().strip() == "ready", "the screen cannot be looked at"
+        return self
+
+    def __exit__(self, *failed):
+        said = json.loads(self.eye.communicate("", timeout=20)[0])
+        self.page = self.world.own("(() => { const all = window.everyFrame; window.everyFrame = null; return all; })()")
+        self.looks, self.longest = said["looks"], said["longest"]
+        rows = [(at, dict(zip(self.names, seen))) for at, seen in said["rows"]]
+        ends = [at for at, _ in rows[1:]] + [said["until"]]
+        self.rows = [(at, end, seen) for (at, seen), end in zip(rows, ends)]
+
+    def spans(self, wrong):
+        """Where `wrong` holds of the screen: since when, for how many ms, at which frame of
+        keeper's page and for how many of them."""
+        found = []
+        for at, end, seen in self.rows:
+            if not wrong(seen):
+                continue
+            if found and found[-1][1] == at:
+                found[-1][1] = end
+            else:
+                found.append([at, end])
+        frames = [one[0] for one in self.page]
+        return [
+            {
+                "as": [what for since, what in self.moments if since <= at][-1],
+                "ms": round(end - at, 1),
+                "frame": sum(one < at for one in frames),
+                "frames": sum(at <= one < end for one in frames),
+            }
+            for at, end in found
+        ]
+
+    def told(self):
+        return f"{self.looks} looks, none more than {self.longest:.0f} ms after the last; {len(self.page)} frames"
+
+
+def brief(spans):
+    if not spans:
+        return "never"
+    return f"{len(spans)} times, the longest {max(one['ms'] for one in spans)} ms, {max(one['frames'] for one in spans)} frames"
+
+
+def marked(world):
+    """The marks, on both pages, for as long as these are there."""
+    world.view(
+        "(() => { document.getElementById('marks')?.remove();"
+        " const all = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'marks' }));"
+        " for (const size of ['32px;height:8px', '8px;height:120px'])"
+        " all.appendChild(document.createElement('i')).style ="
+        f" 'position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;background:#{MARKS['t3']};width:' + size;"
+        " return 1; })()"
+    )
+    edge = "outline:4px solid #{}!important;outline-offset:-4px!important"
+    rules = {"companion-bar": "window", "stone-bar": "stone", "agents-sidebar": "list"}
+    css = "".join(f"[data-slot={slot}]{{{edge.format(MARKS[mark])}}}" for slot, mark in rules.items())
+    world.own(
+        "(() => { const all = new CSSStyleSheet();"
+        f" all.replaceSync({json.dumps(css)});"
+        " document.adoptedStyleSheets = [...document.adoptedStyleSheets, all]; return 1; })()"
+    )
+
+
+def lies(world, name, within=15):
+    """T3's client lies on its slot to the pixel, wherever that is: its corners by the screen,
+    and what lies beside them. Answers the slot. (`Whole.stands` knows the one beside the menu.)"""
+    ink, d = "7a20d0", 3
+    world.view(
+        "(() => { document.getElementById('corners')?.remove();"
+        " const all = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'corners' }));"
+        " for (const at of ['left:0;top:0', 'right:0;top:0', 'left:0;bottom:0', 'right:0;bottom:0'])"
+        " all.appendChild(document.createElement('i')).style ="
+        f" 'position:fixed;width:6px;height:6px;z-index:2147483647;pointer-events:none;background:#{ink};' + at;"
+        " return 1; })()"
+    )
+    wide, high = world.size
+
+    def exact():
+        x, y, width, height = world.slot() or (0, 0, 0, 0)
+        if not width:
+            return None
+        right, bottom = x + width, y + height
+        corners = [(x + d, y + d), (right - d, y + d), (x + d, bottom - d), (right - d, bottom - d)]
+        beside = [(x - d, y + d), (right + d, y + d), (x + d, y - d), (x + d, bottom + d)]
+        beside = [(a, b) for a, b in beside if 0 <= a < wide and 0 <= b < high]
+        seen = world.colours(world.shot(name), corners + beside)
+        inner = world.view("[innerWidth, innerHeight]") or [0, 0]
+        world.seen = [(x, y, width, height), inner, seen]
+        fits = abs(inner[0] - width) <= 1 and abs(inner[1] - height) <= 1
+        return (x, y, width, height) if fits and seen[:4] == [ink] * 4 and ink not in seen[4:] else None
+
+    try:
+        at = wait(f"T3 lies exactly on its slot ({name})", exact, within, 0.2)
+    finally:
+        world.view("(document.getElementById('corners')?.remove(), 1)")
+    clear = world.own(
+        f"(() => {{ const [x, y, w, h] = {json.dumps(at)};"
+        " const slot = document.querySelector('[data-slot=companion-inside]');"
+        " return [[0.02, 0.02], [0.98, 0.02], [0.5, 0.5], [0.02, 0.98], [0.98, 0.98]].every(([a, b]) =>"
+        " slot.contains(document.elementFromPoint(x + w * a, y + h * b))); })()"
+    )
+    same(clear, True, f"nothing of keeper's lies under it but the slot ({name})")
+    return at
+
+
+def without_menu(world):
+    """As most people have it: the side menu hidden by its key, which is keeper's."""
+    if world.in_view():
+        world.key("F6")
+        wait("the keyboard is keeper's", lambda: world.own("document.hasFocus()"))
+    world.key("alt+shift+b")
+    wait("the side menu is gone", lambda: world.own(f"{MENU} === null"))
+    world.at_rest(world.slot)
+
+
+def one_load(world, text, how):
+    world.kept(f"the same page, {how}")
+    same(world.view("performance.getEntriesByType('navigation').length"), 1, f"one load, {how}")
+    same(world.draft(), text, f"the draft, {how}")
+
+
+def laid(world, at, dx=0, shown=True):
+    """The view laid by this hand, and not by the page's: for the controls alone."""
+    x, y, width, height = at
+    world.call("companion_inside_place", x=x + dx, y=y, width=width, height=height, shown=shown)
+
+
+def over_places(world):
+    """`Places` out of the conversation in the whole window, without the menu: at no moment is
+    the list, or the words that stand for it, drawn while T3 lies on the screen; by the
+    mouse and by the keyboard, there and back. Then the page is the same, with its draft."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.write("Bring the blanket")
+    without_menu(world)
+    at = lies(world, "before")
+    marked(world)
+    x, y = at[0] + 24, at[1]
+    spots = {"window": (x, y - 2, "window"), "t3": (x, y + 4, "t3")}
+    under = lambda one: one["t3"] and not one["window"]
+    bare = lambda one: one["window"] and not one["t3"]
+    both = {"window": True, "t3": True}
+
+    # The control: a view that is laid on the list is seen by this record.
+    world.tap(PLACES)
+    wait("the list", lambda: world.own(LISTED), 20)
+    world.hidden_now("the list stands there")
+    time.sleep(0.5)
+    with Frames(world, **spots) as fault:
+        laid(world, at)
+        time.sleep(0.15)
+        laid(world, at, shown=False)
+        time.sleep(0.4)
+    found = fault.spans(under)
+    print(f"  the control, the view laid on the list by hand: {found}; {fault.told()}")
+    assert found and sum(one["ms"] for one in found) > 80, f"a view on the list is not seen: {fault.rows}"
+    world.key("Escape")
+    world.shown_now("the control is over")
+    lies(world, "after-the-control")
+
+    failures, gone = [], []
+    for turn, by in enumerate(["mouse", "keys"] * 4):
+        with Frames(world, **spots) as frames:
+            time.sleep(0.2)
+            frames.now("it opens")
+            if by == "mouse":
+                world.tap(PLACES)
+            else:
+                # Escape gave it back to the button.
+                world.own(f"({PLACES}.focus(), 1)")
+                world.key("Return")
+            wait("the list", lambda: world.own(LISTED), 20)
+            time.sleep(0.7)
+            if turn == 0:
+                world.shot("list")
+            frames.now("it closes")
+            world.key("Escape")
+            world.shown_now("the list was closed")
+            time.sleep(0.5)
+        # The record is one of what was done.
+        same([frames.rows[0][2], frames.rows[-1][2]], [both, both], f"the first and the last look, turn {turn}")
+        assert any(not one["t3"] and not one["window"] for _, _, one in frames.rows), f"the list was seen: {frames.rows}"
+        assert any(listed for _, listed, _ in frames.page), "the list was in keeper's page"
+        together = [n for n, (_, listed, whole) in enumerate(frames.page) if listed and whole]
+        same(together, [], "no frame of keeper's page has the list and the conversation")
+        found = frames.spans(under)
+        print(f"  {turn}, by the {by}: on the list {found}; {frames.told()}")
+        failures += [{"turn": turn, "by": by} | one for one in found]
+        gone += [one["ms"] for one in frames.spans(bare) if one["as"] == "it opens"]
+    same(lies(world, "after"), at, "it stands where it stood")
+    one_load(world, "Bring the blanket", "after the list")
+    print(f"  as it opens T3 is gone before the page gives way, by so many ms: {gone}")
+    for when in ("it opens", "it closes"):
+        those = [one for one in failures if one["as"] == when]
+        print(f"  as {when}: T3 on the list {len(those)} times in 8, the longest {max([one['ms'] for one in those], default=0)} ms")
+    assert not failures, f"T3 lay on the list {len(failures)} times: {failures}"
+
+
+over_places.x11_only = "where no program can look at the screen at every frame"
+
+
+def quick(world, css, corner):
+    """Press a button of keeper's the moment it is what lies there, at rest or not."""
+    button = world.one(css)
+    there = lambda: world.own(
+        f"(() => {{ const e = {button}; if (!e) return null; const r = e.getBoundingClientRect();"
+        " const x = r.x + r.width / 2, y = r.y + r.height / 2, at = document.elementFromPoint(x, y);"
+        " return at && e.contains(at) ? [x, y] : null; })()"
+    )
+    x, y = wait(f"{css} can be pressed", there, 10, 0.005)
+    to = corner[0] + round(x * world.scale), corner[1] + round(y * world.scale)
+    world.run("xdotool", "mousemove", *to, "click", 1)
+
+
+def back_and_forth(world):
+    """From the stone to the whole window and back, five times as fast as the button can be
+    pressed: whenever it rests T3 stands where it belongs and fills it, loaded once, with
+    its draft. What the screen had on the way is told."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.place_on_map("Companion")
+    world.twice(world.map_row("Plan the picnic"))
+    world.state("ready", threadId=first, within=40)
+    world.shows("Pack the sandwiches.")
+    wait("the keyboard is in T3", world.in_view, 15)
+    world.keep()
+    world.write("Bring the blanket")
+    world.key("F6")
+    wait("the keyboard is keeper's", lambda: world.own("document.hasFocus()"))
+    world.key("alt+shift+b")
+    wait("the side menu is gone", lambda: world.own(f"{MENU} === null"))
+    world.at_rest(world.slot)
+    marked(world)
+    foot = lambda slot: world.own(f"document.querySelector('[data-slot={slot}]').getBoundingClientRect().bottom - 2")
+    on_stone = lies(world, "stone")
+    spots = {
+        "stone": (on_stone[0] + 24, foot("stone-bar"), "stone"),
+        "t3 on the stone": (on_stone[0] + 24, on_stone[1] + 4, "t3"),
+    }
+    world.tap(world.one(FILL))
+    in_window = lies(world, "window")
+    assert in_window != on_stone, "the whole window is another place"
+    spots |= {
+        "window": (in_window[0] + 24, foot("companion-bar"), "window"),
+        "t3 in the window": (in_window[0] + 24, in_window[1] + 4, "t3"),
+    }
+
+    # The control: laid beside its slot by hand, it is found to be beside it.
+    laid(world, in_window, 40)
+    try:
+        lies(world, "beside", 3)
+    except AssertionError as said:
+        print(f"  the control, the view laid 40 px beside its slot: {str(said)[:160]}")
+    else:
+        raise AssertionError("a view beside its slot is not seen")
+    laid(world, in_window)
+    same(lies(world, "window-again"), in_window, "the control is over")
+    world.tap(world.one(SHRINK))
+    same(lies(world, "stone-again"), on_stone, "back on the stone")
+
+    here = {"stone": True, "t3 on the stone": True, "window": False, "t3 in the window": False}
+    there = {name: not seen for name, seen in here.items()}
+    alone = lambda one: (one["t3 on the stone"] and not one["stone"]) or (one["t3 in the window"] and not one["window"])
+    bare = lambda one: (one["stone"] and not one["t3 on the stone"]) or (one["window"] and not one["t3 in the window"])
+    corner = world.corner()
+    for name, presses in (("back on the stone", [FILL, SHRINK] * 5), ("in the window", [*[FILL, SHRINK] * 5, FILL]), ("and back once more", [SHRINK])):
+        began = time.monotonic()
+        with Frames(world, **spots) as frames:
+            for css in presses:
+                quick(world, css, corner)
+            took = time.monotonic() - began
+            time.sleep(2)
+        ends, place = (there, in_window) if presses[-1] == FILL else (here, on_stone)
+        print(
+            f"  {name}: {len(presses)} presses in {took:.1f} s; on the way T3 where its host was not drawn: {brief(frames.spans(alone))};"
+            f" a host without T3: {brief(frames.spans(bare))}; {frames.told()}"
+        )
+        same(frames.rows[-1][2], ends, f"the screen at rest, {name}")
+        same(world.on_screen(), True, f"T3 is seen, {name}")
+        same(lies(world, name.replace(" ", "-")), place, f"where it belongs, {name}")
+        one_load(world, "Bring the blanket", name)
+    same(world.state()["threadId"], first, "the same conversation")
+
+
+back_and_forth.x11_only = over_places.x11_only
+
+
+# What a letter of the map's own changes: its light, its motion, the inspector, a flag, where it stands.
+ON_THE_MAP = """(() => {
+  const view = document.querySelector(".journey-view");
+  return { light: view?.dataset.light ?? null, motion: view?.dataset.motion ?? null,
+    inspector: document.querySelector(".journey-water-inspector") !== null,
+    flags: document.querySelectorAll(".place-flag").length,
+    at: document.querySelector(".journey-map")?.getAttribute("aria-label") ?? null };
+})()"""
+HEARS = "(window.keys ? (keys.length = 0) : (window.keys = [], addEventListener('keydown', (e) => keys.push(e.key), true)), 1)"
+IN_WINDOW = "document.querySelector('[data-whole]') !== null"
+HAS = (
+    "document.hasFocus() ? (document.activeElement?.getAttribute('aria-label')"
+    " ?? document.activeElement?.textContent?.trim().slice(0, 40) ?? 'nothing') : 'T3'"
+)
+
+
+def writing_on(world):
+    """Half a sentence in T3, `Places` by the mouse, Escape, and writing on: it is told where the
+    letters go, and on the map they do nothing: no flag, no light, no inspector."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.write("Bring the")
+    without_menu(world)
+    world.press_in(world.COMPOSER)
+    world.key("End")
+    wait("the keyboard is in T3", world.in_view)
+    before = world.own(ON_THE_MAP)
+    assert before["at"], f"the map lies under the conversation: {before}"
+    world.tap(PLACES)
+    wait("the list", lambda: world.own(LISTED), 20)
+    time.sleep(0.6)
+    world.key("Escape")
+    world.shown_now("the list was closed")
+    time.sleep(0.4)
+    print(f"  after Escape the keyboard is on: {world.own(HAS)!r}")
+    world.own(HEARS)
+    world.view(HEARS)
+    # Among them are the map's own letters: p, i, l, m.
+    world.type(" pill in time")
+    time.sleep(1)
+    listed = world.own(LISTED)
+    print(f"  keeper heard {''.join(one for one in world.own('window.keys') if len(one) == 1)!r},"
+          f" T3 heard {''.join(one for one in world.view('window.keys') if len(one) == 1)!r}; its draft is {world.draft()!r}")
+    print(f"  the list of places is {'open again, for the space pressed its button' if listed else 'closed'}; the keyboard is on {world.own(HAS)!r}")
+    world.shot("written")
+    same(world.own(ON_THE_MAP), before, "the letters did nothing on the map")
+    same(world.own(IN_WINDOW), True, "and led nowhere")
+    if listed:
+        world.key("Escape")
+        wait("the list is closed", lambda: not world.own(LISTED))
+        world.shown_now("the list was closed again")
+    world.press_in(world.COMPOSER)
+    world.key("End")
+    world.type(" blanket")
+    wait("one press in T3 and the sentence goes on", lambda: world.draft().endswith("blanket"), 8)
+    assert world.draft().startswith("Bring the"), world.draft()
+    same(world.own(ON_THE_MAP), before, "nor after it")
+    one_load(world, world.draft(), "after the letters")
+
+
+def beside_the_menu(world):
+    """The side menu shown and hidden beside the conversation, by its key: T3 never lies on
+    what is beside it, leaves no gap, has its new width at once and never goes."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.write("Bring the blanket")
+    without_menu(world)
+    marked(world)
+    narrow = lies(world, "hidden")
+    world.key("alt+shift+b")
+    wait("the side menu", lambda: world.own(f"{MENU} !== null"))
+    wide = lies(world, "shown")
+    by = wide[0] - narrow[0]
+    same((by > 0, wide[2]), (True, narrow[2] - by), "it gives the menu its room and no more")
+    world.key("alt+shift+b")
+    same(lies(world, "hidden-again"), narrow, "and has it again")
+    # The list begins under its picture, and T3's mark is 120 px high.
+    y = narrow[1] + 106
+    spots = {}
+    for name, at in (("hidden", narrow), ("shown", wide)):
+        spots[f"list, {name}"] = (at[0] - 2, y, "list")
+        spots[f"t3, {name}"] = (at[0] + 4, y, "t3")
+    apart = lambda one: any(one[f"t3, {name}"] and not one[f"list, {name}"] for name in ("hidden", "shown"))
+    gone = lambda one: not one["t3, hidden"] and not one["t3, shown"]
+    world.view("(window.went = 0, document.addEventListener('visibilitychange', () => went++), 1)")
+    worst = 0
+    for turn in range(4):
+        with Frames(world, **spots) as frames:
+            time.sleep(0.2)
+            for what in ("the menu comes", "the menu goes"):
+                frames.now(what)
+                world.key("alt+shift+b")
+                time.sleep(0.7)
+        late = frames.spans(apart)
+        worst = max([worst, *(one["ms"] for one in late)])
+        print(f"  {turn}: beside its new place {late}; not on the screen {frames.spans(gone)}; {frames.told()}")
+        same(frames.rows[-1][2], frames.rows[0][2], "it ends as it began")
+        same([frames.rows[0][2][one] for one in ("list, hidden", "t3, hidden")], [True, True], "both are seen beside each other")
+        assert any(one["t3, shown"] for _, _, one in frames.rows), "it was beside the menu"
+    same(world.view("window.went"), 0, "it was never hidden")
+    same(lies(world, "after"), narrow, "it stands where it stood")
+    one_load(world, "Bring the blanket", "beside the menu")
+    assert worst < 100, f"its new width came {worst} ms late"
+
+
+beside_the_menu.x11_only = over_places.x11_only
+
+
+def round_by_f6(world):
+    """F6 round keeper and T3, there and back, without the side menu and with it; T3 has the
+    letters each time the round ends in it."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.write("Bring")
+    has = lambda css: world.own(f"document.hasFocus() && document.activeElement?.closest({json.dumps(css)}) != null")
+    listed, menu = ("the list", "[data-slot=agents-sidebar]"), ("the menu", "[data-companion-menu]")
+    without_menu(world)
+    text = "Bring"
+    for name, stops in (("without the menu", [listed]), ("with the menu", [menu, listed])):
+        if stops[0] == menu:
+            world.key("F6")
+            wait("the keyboard is keeper's", lambda: world.own("document.hasFocus()"))
+            world.key("alt+shift+b")
+            wait("the side menu", lambda: world.own(f"{MENU} !== null"))
+        world.press_in(world.COMPOSER)
+        world.key("End")
+        for key, way in (("F6", stops), ("shift+F6", stops[::-1])):
+            wait("the keyboard is in T3", world.in_view)
+            for stop, css in way:
+                world.key(key)
+                wait(f"{key}: {stop}, {name}", lambda: has(css), 6)
+                same(world.on_screen(), True, "T3 stays in sight")
+            world.key(key)
+            wait(f"{key}: T3, {name}", world.in_view, 6)
+            # As a hand goes on. Within a tenth of a second the first key was lost once.
+            time.sleep(0.4)
+            world.own(HEARS)
+            world.view(HEARS)
+            world.type(" on")
+            text += " on"
+            try:
+                wait(f"T3 has the letters, {name}", lambda: world.draft() == text, 6)
+            except AssertionError as said:
+                heard = [world.own("window.keys"), world.view("window.keys")]
+                raise AssertionError(f"{said}; {text!r} was written, its draft is {world.draft()!r}; keeper and T3 heard {heard}")
+    one_load(world, text, "after the rounds")
+
+
+def notice_beside(world):
+    """A notice of keeper's while the list of conversations is folded: T3 gives up a band for
+    it, takes it again, and has the keyboard and every letter all the while."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.tap(world.one("[data-slot=companion-conversations]"))
+    whole = world.at_rest(world.slot)
+    world.place_on_map("Companion")
+    x, y, width, height = world.box(world.map_row("Plan the picnic"))
+    world.press(x + 60, y + height / 2)
+    act = (
+        "[...document.querySelectorAll('.place-stone-act')].find((e) => e.textContent.includes('Pin for quick open')"
+        " && e.closest('.place-row')?.innerText.includes('Plan the picnic'))"
+    )
+    x, y, width, height = world.box(act)
+    left, top = world.corner()
+    world.run("xdotool", "mousemove", "--sync", left + round(x + width / 2), top + round(y + height / 2))
+    time.sleep(1)
+    world.tap(act)
+    toast = "document.querySelector('[data-sonner-toast]') !== null"
+    wait("the notice", lambda: world.own(toast), 6, 0.05)
+    world.key("shift+F11")
+    world.shown_now("beside the notice")
+    # The key of the map brings the view, and leaves the keyboard with keeper.
+    world.press_in(world.COMPOSER)
+    wait("the keyboard is in T3", world.in_view, 6)
+    text, heights, began = "", [], time.monotonic()
+    while world.own(toast) and time.monotonic() - began < 15:
+        world.type("boats ")
+        text += "boats "
+        heights.append(world.slot()[3])
+        same([world.on_screen(), world.in_view()], [True, True], "T3 is seen, with the keyboard")
+        if len(heights) == 2:
+            world.shot("notice")
+    assert heights, "the notice went before T3 was there"
+    print(f"  its height beside the notice {min(heights)}, without it {whole[3]}; {len(heights)} words meanwhile")
+    assert min(heights) < whole[3], "T3 gave up a band"
+    wait("T3 has all its room", lambda: world.slot() == whole, 6)
+    world.type("home")
+    wait("every letter is there", lambda: world.draft() == text + "home", 8)
+    same(list(lies(world, "after")), list(whole), "it stands where it stood")
+    one_load(world, text + "home", "after the notice")
+
+
+def dialog_left(world):
+    """A dialog of the map's with words in it, and a notice leads to a conversation over it:
+    Escape there leaves it alone, `Places` leads out to it, and the words are whole."""
+    (first, _), desktop = with_notices(world, PICNIC, GARDEN)
+    world.opened(first)
+    world.go("River")
+    world.hidden_now("the map is shown")
+    without_menu(world)
+    world.tap("document.querySelector('.journey-view [aria-label^=\"New folder in\"]')", within=20)
+    field = "document.querySelector('[data-testid=journey-action-dialog] input')"
+    wait("the dialog", lambda: world.own(f"Boolean({field})"), 15)
+    time.sleep(0.5)
+    world.own(f"({field}.focus(), 1)")
+    world.type("Half a name")
+    words = lambda: world.own(f"{field}?.value ?? null")
+    wait("the words", lambda: words() == "Half a name", 6)
+    world.still("dialog")
+
+    shed = world.conversation("Tidy the shed", "ASK: 1", until_done=False)
+    other = world.start(["python3", "-c", OTHER], stdout=subprocess.PIPE)
+    wait("another program's window", lambda: world.windows("elsewhere"))
+    one = desktop.shown(1, "a notice")
+    desktop.press(one, other)
+    world.state("ready", threadId=shed, within=20)
+    wait("the whole window", lambda: world.own(IN_WINDOW))
+    world.shown_now("the notice was pressed")
+    wait("keeper came forward", lambda: world.run("xdotool", "getactivewindow", "getwindowname") == "keeper")
+    lies(world, "over-the-dialog")
+    same(words(), "Half a name", "the dialog lies under it")
+
+    # Escape by keeper's keyboard, and in T3.
+    world.tap(world.one("[data-slot=agents-sidebar] input"))
+    world.key("Escape", "Escape")
+    time.sleep(0.6)
+    same([words(), world.own(IN_WINDOW)], ["Half a name", True], "keeper's Escape leaves both alone")
+    world.press_in(world.COMPOSER if world.view(f"Boolean({world.COMPOSER})") else "document.body")
+    world.key("Escape")
+    time.sleep(0.6)
+    same(words(), "Half a name", "and T3's too")
+
+    world.tap(PLACES)
+    wait("out to the map", lambda: not world.own(IN_WINDOW))
+    world.hidden_now("the dialog is shown")
+    same([words(), world.own(LISTED)], ["Half a name", False], "the words are whole, and no list lies on them")
+    wait("the keyboard is in the dialog", lambda: world.own(
+        "document.hasFocus() && document.activeElement?.closest('[data-testid=journey-action-dialog]') != null"), 6)
+    world.still("led-out")
+    world.key("Escape")
+    wait("in sight the key is its own", lambda: not world.own(f"Boolean({field})"), 6)
+
+
+# keeper's page from its first moment on: a row for each change of what stands in it.
+EVERY_START = """(() => {
+  if (window.everyStart) return 1;
+  const rows = (window.everyStart = []), began = performance.now();
+  const there = (css) => [...document.querySelectorAll(css)].some((e) => e.getClientRects().length > 0);
+  let last = "", frames = 0;
+  const look = () => {
+    frames += 1;
+    const words = document.getElementById("root")?.textContent ?? "";
+    const now = { river: document.querySelector("[data-river-state]")?.dataset.riverState ?? null,
+      menu: there("nav[aria-label=Views]"), chats: words.includes("Chat list"),
+      opening: words.includes("Opening the river map"), bar: there("#journey-places"),
+      stone: there("[data-place=river]") };
+    const said = JSON.stringify(now);
+    if (said !== last) rows.push([Math.round(performance.now()), frames, now]);
+    last = said;
+    if (!now.stone && performance.now() - began < 60000) requestAnimationFrame(look);
+  };
+  look();
+  return 1;
+})()"""
+
+
+def cold_starts(world):
+    """keeper is closed and begun again three times, without the side menu: frame by frame, is
+    the menu or Chats drawn before the map's bar? On a screen of its own it is a hint alone."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    without_menu(world)
+    asks, drawn = world.asked, []
+    for turn in range(3):
+        time.sleep(1)
+        world.close("keeper")
+        world.app.wait(20)
+        world.pages.clear()
+        met = []
+
+        def first_of_all(origin, expression):
+            # The recorder goes in with the first word there is with the new page.
+            if not met and asks(origin, EVERY_START) == 1:
+                met.append(1)
+            return asks(origin, expression)
+
+        world.asked = first_of_all
+        world.keeper()
+        world.asked = asks
+        wait("the map", lambda: world.own("window.everyStart.at(-1)?.[2].stone"), 40)
+        rows = world.own("window.everyStart")
+        shell = next(at for at, _, one in rows if one["river"] is not None)
+        when = lambda name: next((at - shell for at, _, one in rows if one[name]), None)
+        joined = next((at - shell for at, _, one in rows if one["river"] == "there"), None)
+        early = [(at - shell, one) for at, _, one in rows if (one["menu"] or one["chats"]) and at - shell < (when("bar") or 0)]
+        print(
+            f"  start {turn}: the shell {shell} ms after the page began{', seen from there on alone' if rows[0][2]['river'] is not None else ''};"
+            f" from then on the sentence at {when('opening')}, the River at {joined}, the bar at {when('bar')}, the stone at {when('stone')} ms;"
+            f" {rows[-1][1]} frames, the menu or Chats before the bar: {early or 'never'}"
+        )
+        if early:
+            drawn.append((turn, early, when("bar")))
+    world.still("begun")
+    # The wait of five seconds is over on a machine that is slower than that: then they are meant.
+    assert not [one for one in drawn if one[2] <= 5000], f"drawn before the bar: {drawn}"
+
+
+# keeper's page asks the shell by `fetch`. The view's places may be held back here, as a loaded machine does; they, the wish
+# for the keyboard and the keys the page hears are noted.
+SAYS_LATE = """(() => {
+  if (window.saidAll) return 1;
+  const own = window.fetch;
+  window.saidAll = [];
+  window.heardThen = [];
+  window.placesWait = 0;
+  for (const name of ["keydown", "keyup", "pointerdown", "blur", "focus"])
+    addEventListener(name, (e) => { if (e.target === window || e.code || name === "pointerdown")
+      window.heardThen.push([Date.now(), name, e.code ?? "", e.repeat ? "again" : ""]); }, true);
+  const shown = (body) => {
+    try { return JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(body)).shown; } catch { return null; }
+  };
+  window.fetch = (...all) => {
+    const what = /companion_inside_(place|focus)/.exec(String(all[0]?.url ?? all[0]))?.[1];
+    if (what === undefined) return own(...all);
+    const one = [Date.now(), null, what === "place" ? (shown(all[1]?.body) ? "place, shown" : "place, hidden") : "the keyboard"];
+    window.saidAll.push(one);
+    const wait = what === "place" ? window.placesWait : 0;
+    const sent = wait === 0 ? own(...all) : new Promise((go) => setTimeout(go, wait)).then(() => own(...all));
+    return sent.then((answer) => { one[1] = Date.now(); return answer; });
+  };
+  return 1;
+})()"""
+
+
+def goes_in(world, what, act, lost, leads=True):
+    """`act` leads to T3's view, in another place of keeper's where it `leads`: whether the keyboard is in T3 then, else it is
+    `lost`. Told with the order of what the shell was asked. (After `SAYS_LATE`.)"""
+    before = world.views()
+    began = world.own("(window.saidAll.length = window.heardThen.length = 0, Date.now())")
+    act()
+    if leads:
+        wait(what, lambda: world.views() != before, 6)
+    shown = "window.saidAll.some(([, till, one]) => one === 'place, shown' && till !== null)"
+    wait(f"the shell was told where T3 is: {what}", lambda: world.own(shown), 8)
+    until = time.monotonic() + 3
+    while not world.in_view() and time.monotonic() < until:
+        time.sleep(0.1)
+    went = world.in_view()
+    said, heard = ([[at - began, *one] for at, *one in world.own(all_)] for all_ in ("window.saidAll", "window.heardThen"))
+    said = [f"{one} {since}-{None if till is None else till - began}" for since, till, one in said]
+    print(f"  {what}: {'into T3' if went else 'NOT into T3'}; said, from when until answered: {'; '.join(said)}")
+    if not went:
+        print(f"     keeper's page heard {[' '.join(map(str, one)).strip() for one in heard]}")
+        lost.append(what)
+
+
+def from_the_map(world):
+    """The conversation's row on the map has the focus, and T3 is out of sight."""
+    world.place_on_map("Companion")
+    world.hidden_now("the map is shown")
+    x, y, width, height = world.box(world.map_row("Plan the picnic"))
+    world.press(x + 60, y + height / 2)
+
+
+def held_enter(world):
+    """Enter held on a conversation's row of the map and let go, again and again: T3 has the
+    keyboard once the key is up, and not before."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.own(SAYS_LATE)
+    lost = []
+
+    def hold():
+        world.run("xdotool", "keydown", "Return")
+        time.sleep(1.8)
+        early = world.in_view()
+        world.run("xdotool", "keyup", "Return")
+        same(early, False, "the keyboard waits until the key is up")
+
+    for turn in range(6):
+        from_the_map(world)
+        goes_in(world, f"{turn} Enter held", hold, lost, leads=False)
+    world.kept("all the while")
+    assert not lost, f"the keyboard did not go in {len(lost)} times of 6: {lost}"
+
+
+def late_places(world):
+    """The shell hears each place of the view 0.4 s late and the wish for the keyboard at once: a conversation
+    opened by Enter from the map, and the key in T3 for the whole window and back, have the keyboard in T3 all the same."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.own(SAYS_LATE)
+    lost = []
+    for turn in range(3):
+        world.own("window.placesWait = 0")
+        from_the_map(world)
+        world.own("window.placesWait = 400")
+        goes_in(world, f"{turn} Enter on the map", lambda: world.key("Return"), lost, leads=False)
+        for what in ("the whole window", "back on the stone"):
+            # It begins in T3, whatever became of the one before.
+            world.press_in(world.COMPOSER)
+            wait("the keyboard is in T3", world.in_view, 6)
+            goes_in(world, f"{turn} {what}", lambda: world.key("shift+F11"), lost)
+    world.own("window.placesWait = 0")
+    world.kept("all the while")
+    assert not lost, f"the keyboard did not go in {len(lost)} times of 9: {lost}"
+
+
+def late_shift(world):
+    """T3's page is 0.3 s late with its answer to Shift alone, as a busy one is, and WebKit gives the window what a
+    page did not take: the key for the whole window keeps the keyboard in T3, and so does Enter from the map after it."""
+    first, _ = world.begin(PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.own(SAYS_LATE)
+    world.view(
+        "(window.shiftWaits = 0, addEventListener('keydown', (e) => { const began = Date.now();"
+        " while (e.key === 'Shift' && Date.now() - began < window.shiftWaits); }, true), 1)"
+    )
+    lost = []
+    for turn in range(2):
+        world.view("window.shiftWaits = 0")
+        from_the_map(world)
+        goes_in(world, f"{turn} Enter on the map", lambda: world.key("Return"), lost, leads=False)
+        for what in ("the whole window", "back on the stone"):
+            world.press_in(world.COMPOSER)
+            wait("the keyboard is in T3", world.in_view, 6)
+            world.view("window.shiftWaits = 300")
+            goes_in(world, f"{turn} {what}, Shift answered late", lambda: world.key("shift+F11"), lost)
+    world.kept("all the while")
+    assert not lost, f"the keyboard did not go in {len(lost)} times of 6: {lost}"
+
+
+SCENARIOS += [
+    *[over_places, back_and_forth, writing_on, beside_the_menu, round_by_f6, notice_beside, dialog_left, cold_starts],
+    *[held_enter, late_places, late_shift],
 ]

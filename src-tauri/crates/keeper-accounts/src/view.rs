@@ -78,6 +78,11 @@ pub struct DomainVm {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub program_locators: bool,
+    /// Whether the domain's server knows the text of a saved panel for outside
+    /// content (D-125); one that does not say so gets none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub saved_panels_outside: bool,
     /// The people in it, from its own directory; `null` until that directory
     /// is on this device.
     pub members: Option<Vec<DomainMemberVm>>,
@@ -172,6 +177,7 @@ impl DomainVm {
             files_writes: entry.files_writes,
             graph_root: entry.graph_root.clone(),
             program_locators: entry.program_locators,
+            saved_panels_outside: entry.saved_panels_outside,
             members: None,
         }
     }
@@ -379,6 +385,7 @@ mod tests {
             store: None,
             delegated_keys: None,
             program_locators: false,
+            saved_panels_outside: false,
         }
     }
 
@@ -630,9 +637,9 @@ mod tests {
     }
 
     /// 114.5-AC9 over the contract's vectors: `replaced_repository`,
-    /// `files_writes`, `graph_root` and `program_locators` are carried when
-    /// discovery gives them and absent otherwise, the last one for every value
-    /// but `true`; an entry discovery skips is nowhere.
+    /// `files_writes`, `graph_root`, `program_locators` and `saved_panels_outside`
+    /// are carried when discovery gives them and absent otherwise, the last two for
+    /// every value but `true`; an entry discovery skips is nowhere.
     #[test]
     fn the_optional_entry_fields_are_carried_exactly_as_discovery_gives_them() {
         let corpus: Value = serde_json::from_str(CORPUS).expect("corpus");
@@ -655,6 +662,7 @@ mod tests {
                     ("filesWrites", "files_writes"),
                     ("graphRoot", "graph_root"),
                     ("programLocators", "program_locators"),
+                    ("savedPanelsOutside", "saved_panels_outside"),
                 ] {
                     assert_eq!(
                         domain.get(field),

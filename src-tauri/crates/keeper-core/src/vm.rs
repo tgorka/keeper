@@ -3902,6 +3902,12 @@ pub struct RecordingSettingsVm {
     /// Resolved from the id on every read rather than cached beside it, which is
     /// what makes a rename show up here immediately with the same resolved root.
     pub destination_profile_name: Option<String>,
+    /// The folder named here stands in for the drive that recordings belong to, which is
+    /// not known yet or takes none now: nobody chose it. A save that hands it back leaves
+    /// the choice as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub destination_stands_in: bool,
     /// Capture frame rate (Story 19.5): 10, 15, 30 (default), or 60,
     /// normalized on read/write; the sidecar's `fps`.
     pub fps: u32,

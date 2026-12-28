@@ -973,6 +973,7 @@ fn recovered(base: &Path) -> Vec<PathBuf> {
         locks: &Locks::within(base.join("locks")),
         records: &|_| false,
         outlives: false,
+        device: None,
     };
     recover_orphaned_sessions(base, asked).finished
 }

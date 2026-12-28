@@ -231,6 +231,27 @@ describe("AgentSlot (E03-REQ-07, E03-REQ-08)", () => {
     expect(screen.queryByText("Newer suggestion")).toBeNull();
   });
 
+  it("says who drew the surface shown, and changes with it (A2UI/AD-19)", async () => {
+    startA2uiSurfaces();
+    const draw = (id: string, agent?: string) =>
+      fake.agent.upsert(id, {
+        components: [{ id: "root", component: "Text", text: id }],
+        catalogId: A2UI_GRAPH_CATALOG_ID,
+        slot: JOURNEY_FINDER_AGENT_SLOT,
+        origin: agent === undefined ? undefined : { told_by: "agent", agent },
+      });
+    draw("first_help", "Sedge");
+    draw("second_help");
+    render(<AgentSlot slot={JOURNEY_FINDER_AGENT_SLOT} resolver={still} />);
+    expect(await screen.findByText("Not known who drew it")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(AGENT_SLOT_PICKER_LABEL), {
+      target: { value: "first_help" },
+    });
+    const line = await screen.findByText(/The agent says it is/);
+    expect(line.textContent).toBe("The agent says it is “Sedge”");
+    expect(screen.queryByText("Not known who drew it")).toBeNull();
+  });
+
   it("collapses its body, and Dismiss is the person's dismissal", async () => {
     startA2uiSurfaces();
     fake.agent.upsert("finder_help", {

@@ -107,6 +107,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "savedPanelsOutside": {
+                "description": "Whether its server knows a saved panel for outside content; absent for no,\nand then no panel is saved to its drive.",
+                "type": "boolean"
               }
             },
             "required": [

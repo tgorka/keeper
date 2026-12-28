@@ -17,6 +17,7 @@
 //! - the `a2ui_` refusal reasons ([`reason`]) and the operations' input and
 //!   output types ([`op`]);
 //! - the file of a saved state of a panel ([`saved`], D-125);
+//! - who drew a panel, as it was told ([`origin`], A2UI/AD-19);
 //! - behind the `catalogue` feature, the fifteen `a2ui.*` operations
 //!   (A2UI/AD-9, D-125).
 //!
@@ -29,6 +30,7 @@ pub mod catalog;
 #[cfg(feature = "catalogue")]
 pub mod catalogue;
 pub mod op;
+pub mod origin;
 pub mod ports;
 pub mod reason;
 pub mod saved;
@@ -41,6 +43,7 @@ pub use batch::{
     A2uiUpdateDataModel, A2uiVersion,
 };
 pub use catalog::{Catalog, CATALOG_JSON, GRAPH_CATALOG_JSON};
+pub use origin::{A2uiPanelOrigin, A2uiToldBy, PanelOrigins, SavedWord};
 pub use ports::{
     strip_header, ActionRecord, Arrival, Change, Floor, Floors, KeptContent, KeptRow, KeptState,
     KeptWhole, OwnerProvider, OwnerSnapshot, PeerId, PortError, Receipt, Remote, RemoteCallback,
@@ -135,7 +138,8 @@ pub struct Limits {
     pub kept_file_max_bytes: u64,
     /// `a2uiKeptFileMaxTags`: the most tags such a file has.
     pub kept_file_max_tags: u64,
-    /// `a2uiKeptMaxPanels`: the most panels a device keeps last states of.
+    /// `a2uiKeptMaxPanels`: the most panels a device keeps last states of; what the
+    /// person saved is counted for itself, here and in the next.
     pub kept_max_panels: u64,
     /// `a2uiKeptMaxStates`: the most states it keeps of one panel.
     pub kept_max_states: u64,
@@ -149,12 +153,18 @@ pub struct Limits {
     /// `a2uiTypedMaxBytes`: the most bytes of one panel's unsent typed text as
     /// JSON.
     pub typed_max_bytes: u64,
+    /// `a2uiOriginNameMaxBytes`: the most bytes of the name an agent says it
+    /// goes by ([`origin`]).
+    pub origin_name_max_bytes: u64,
+    /// `a2uiOriginIdMaxBytes`: the most bytes of the id of a T3 conversation or
+    /// environment a panel's origin names.
+    pub origin_id_max_bytes: u64,
 }
 
 impl Limits {
     /// Every bound with its `limits.json` key.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, u64); 22] {
+    pub fn entries(&self) -> [(&'static str, u64); 24] {
         [
             ("a2uiMaxSurfaces", self.max_surfaces),
             ("a2uiBatchMaxBytes", self.batch_max_bytes),
@@ -178,6 +188,8 @@ impl Limits {
             ("a2uiKeptTtlMs", self.kept_ttl_ms),
             ("a2uiKeptReplacedEveryMs", self.kept_replaced_every_ms),
             ("a2uiTypedMaxBytes", self.typed_max_bytes),
+            ("a2uiOriginNameMaxBytes", self.origin_name_max_bytes),
+            ("a2uiOriginIdMaxBytes", self.origin_id_max_bytes),
         ]
     }
 
@@ -215,6 +227,8 @@ pub const LIMITS: Limits = Limits {
     kept_ttl_ms: contract_number(LIMITS_JSON, b"\"a2uiKeptTtlMs\""),
     kept_replaced_every_ms: contract_number(LIMITS_JSON, b"\"a2uiKeptReplacedEveryMs\""),
     typed_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiTypedMaxBytes\""),
+    origin_name_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiOriginNameMaxBytes\""),
+    origin_id_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiOriginIdMaxBytes\""),
 };
 
 /// The whole number `key` (with its quotes) names in the JSON `text`.

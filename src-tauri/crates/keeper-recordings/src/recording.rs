@@ -6757,6 +6757,7 @@ mod tests {
             locks: &Locks::within(PathBuf::from("/nonexistent")),
             records,
             outlives: false,
+            device: None,
         })
     }
 

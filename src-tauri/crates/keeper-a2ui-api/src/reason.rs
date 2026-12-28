@@ -86,6 +86,10 @@ pub const SAVED_NEWER: &str = "a2ui_saved_newer";
 /// `INVALID_ARGUMENT`: an action on a surface restored from a saved state,
 /// which no agent listens to.
 pub const RESTORED: &str = "a2ui_restored";
+/// `INVALID_ARGUMENT`: an action on a surface that came from another device: no
+/// agent here holds a token of it, and the one there never hears of a click made
+/// here.
+pub const UNHEARD: &str = "a2ui_unheard";
 
 /// `INVALID_ARGUMENT`: a check, a restore or a removal that names nothing, or more
 /// than one: a file's text or a kept state's id; or one of the three a removal
@@ -123,6 +127,12 @@ pub const TYPED_BYTES: &str = "a2ui_typed_bytes";
 /// `INVALID_ARGUMENT`: an unsent typed map has a key outside `/draft/`, a null
 /// or non-lossless value, or an agent asked to include typed text in an export.
 pub const TYPED: &str = "a2ui_typed";
+
+/// `INVALID_ARGUMENT`: an `origin` whose name is over `a2uiOriginNameMaxBytes`,
+/// whose conversation or environment is no id of T3's, that names an environment
+/// and no conversation, or whose name holds the conversation's id (A2UI/AD-19); or an
+/// agent that chose whether a saved state's text names its conversation.
+pub const ORIGIN: &str = "a2ui_origin";
 
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
@@ -165,6 +175,7 @@ pub const ALL: &[(&str, &str)] = &[
     (SAVED_DAMAGED, INVALID_ARGUMENT),
     (SAVED_NEWER, INVALID_ARGUMENT),
     (RESTORED, INVALID_ARGUMENT),
+    (UNHEARD, INVALID_ARGUMENT),
     (SAVED_SOURCE, INVALID_ARGUMENT),
     (UNKNOWN_KEPT, NOT_FOUND),
     (OTHER_PANEL, INVALID_ARGUMENT),
@@ -176,6 +187,7 @@ pub const ALL: &[(&str, &str)] = &[
     (TYPED_OWNER_UNKNOWN, UNAVAILABLE),
     (TYPED_BYTES, RESOURCE_EXHAUSTED),
     (TYPED, INVALID_ARGUMENT),
+    (ORIGIN, INVALID_ARGUMENT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.

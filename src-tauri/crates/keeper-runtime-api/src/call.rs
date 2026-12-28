@@ -1,6 +1,8 @@
 //! Who calls, and the class witness a handler is given (DR-9 b; MA-G9,
 //! MA-G14).
 
+use std::sync::Arc;
+
 use crate::Effect;
 
 mod sealed {
@@ -92,12 +94,22 @@ impl Caller {
 pub struct CallContext<W: Witness> {
     caller: Caller,
     witness: W,
+    t3_thread: Option<Arc<str>>,
 }
 
 impl<W: Witness> CallContext<W> {
     #[must_use]
     pub fn caller(&self) -> &Caller {
         &self.caller
+    }
+
+    /// The T3 conversation the caller's process was started in, as its
+    /// environment told it (A2UI/AD-19); only a `present` call of the wire has
+    /// one. Not a part of [`Caller`], for it is no identity: any process may say
+    /// any, so it is told to a person and nothing is decided by it.
+    #[must_use]
+    pub fn t3_thread(&self) -> Option<&str> {
+        self.t3_thread.as_deref()
     }
 
     /// The class witness, for the module's facade.
@@ -110,6 +122,8 @@ impl<W: Witness> CallContext<W> {
 #[cfg(feature = "runtime")]
 pub(crate) mod mint {
     //! The only way to make a caller, a witness or a call context.
+    use std::sync::Arc;
+
     use super::{CallContext, Caller, Decide, Local, Present, Read, Secret, Witness, Write};
 
     #[must_use]
@@ -143,6 +157,24 @@ pub(crate) mod mint {
     }
     #[must_use]
     pub fn context<W: Witness>(caller: Caller, witness: W) -> CallContext<W> {
-        CallContext { caller, witness }
+        CallContext {
+            caller,
+            witness,
+            t3_thread: None,
+        }
+    }
+    /// The context of a `present` call whose process was started in the T3
+    /// conversation `t3_thread` ([`CallContext::t3_thread`]).
+    #[must_use]
+    pub fn presented(
+        caller: Caller,
+        witness: Present,
+        t3_thread: Option<Arc<str>>,
+    ) -> CallContext<Present> {
+        CallContext {
+            caller,
+            witness,
+            t3_thread,
+        }
     }
 }

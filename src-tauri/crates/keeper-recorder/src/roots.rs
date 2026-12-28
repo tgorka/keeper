@@ -529,6 +529,7 @@ mod tests {
             kind: RecordingDestinationKind::Profile,
             profile_id: Some(row.id.clone()),
             profile_name: Some(row.name.clone()),
+            missed: None,
         }
     }
 
@@ -563,6 +564,7 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
+            missed: None,
         };
         assert_eq!(
             recordings_roots(&folder, &table),
@@ -585,6 +587,7 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
+            missed: None,
         };
         let table = Ok(vec![paused, here]);
         assert_eq!(
@@ -606,6 +609,7 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
+            missed: None,
         };
         let table: DestinationProfileTable = Err("no usable git".to_owned());
         assert_eq!(
@@ -652,6 +656,7 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
+            missed: None,
         };
         let under = flagged_row("under", "under", "/Users/x/Movies/keeper");
         let table = Ok(vec![
@@ -678,6 +683,7 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
+            missed: None,
         };
         let table = Ok(vec![tgdrive]);
         assert_eq!(
