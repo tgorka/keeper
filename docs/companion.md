@@ -48,9 +48,13 @@ separate window opens as before. Going to a window of its own and back opens the
 pictures you had not sent; a dictation or a download that is going on ends.
 
 - **On the stone, or in the whole window** (D-122). Opened from the map a conversation stands on the river's large stone, where that has
-  the room: a map of about 1240 by 780 px. Opened from anywhere else, or from Companion in the menu, it has the whole window. Going from
-  one to the other loads nothing: draft, scroll and what runs stay.
-- **Ways in:** Companion in the menu, a conversation on the Companion stone, its flag, `/nixi` in the bar, the pinned conversation, and
+  the room: a map of about 1240 by 780 px. Opened from anywhere else, or by `Full screen` beside Companion in `Places`, it has the whole window.
+  Going from one to the other loads nothing: draft, scroll and what runs stay.
+- **In the whole window** its bar has, at the right, the one thing that needs you while there is one (a recording with `Stop`, a drive in
+  trouble, incognito), `Places`, `Shrink to map` and the separate window. `Places` opens keeper's list over the river, and so does `Alt+K` the
+  search: T3 Code gives way and stands again as it was when they close. No menu stands beside it unless you show the side menu (`Alt+Shift+B`),
+  or there is no River.
+- **Ways in:** Companion in `Places` or the side menu, a conversation on the Companion stone, its flag, `/nixi` in the bar, the pinned conversation, and
   the menu of a saved conversation's node. A row's, a node's and the pinned button's menu (right click) also offer the other places. What
   you named last is what a plain press does next.
 - **Around the stone** stands what the conversation connects to: the file it is saved in, files recorded in completed checkpoints on
@@ -90,15 +94,16 @@ pictures you had not sent; a dictation or a download that is going on ends.
   conversation is not known until you view it again, nor is one you never opened here. Disconnecting from T3 Code, or adding, removing
   or locking a drive, forgets what was found this way; saved copies stay. **Some conversations could not be checked** means that keeper
   looked at one and could not read all of it, or let an earlier find go to save memory.
-- **Shrink** (Shift+F11) goes back to exactly where you came from: to the stone, or to the view you were in. The map stands at the same stone, row, file or search; an ordinary visit closes an open Inspector, whereas **Ask about this…** or opening a conversation from a node's Inspector restores that same Inspector (drive, expansion, and focus) on return provided the node is still selected and eligible on that drive (with no duplicate domain); if it was removed or is no longer eligible, the Inspector stays closed. Another view opens as it does from the menu. The agents work on, and the conversation, its scroll and its draft
-  stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
+- **Shrink** (Shift+F11) goes back to exactly where you came from: to the stone, or to the view you were in. The map lay under the conversation all the while and stands as you left it: at the same stone, row, file or search, with the Inspector if that was open. From a conversation on its stone, **Ask about this…** or one opened from a node's Inspector brings that same Inspector back (drive, expansion, and focus) provided the node is still selected and eligible on that drive (with no duplicate domain). Another view opens as it does from anywhere. The agents work on, and the conversation, its scroll and its draft
+  stay: nothing is loaded again. Shift+F11, Companion in `Places` or its flag bring it back; the flag to where you saw it last, on its stone or in the
+  whole window. Where the River has gone meanwhile, Shrink leads to Chats, and its button says so.
 - **A dialog, the search or a menu of keeper's** that needs the room hides T3 Code for as long as it is open.
 - **A narrow window** (below 1316 px) shows the list in the conversation's place while you pick from it.
 - The list is this device's, and that of the machines you linked in T3 Code once you switch those on: see below.
 
 | Key | |
 | --- | --- |
-| F6, Shift+F6 | From the menu to the list, into T3 Code, and round again; back |
+| F6, Shift+F6 | From the list into T3 Code, and round again, by the side menu where that is shown; back |
 | Shift+F11 | Between the whole window and where you came from, both ways |
 | F6 on the stone | Out of T3 Code to keeper's bar, and in again; Escape on the bar leads to the map |
 | Alt+B | Show or fold the list |
@@ -176,7 +181,7 @@ title and whether it asks a question or for approval. It never says what is aske
 
 - **A press opens that conversation**, where your conversations opened last: in keeper's window or in the separate one. In keeper's window
   the keyboard stays with keeper until you press in the conversation or F6, so that nothing you type meanwhile answers an agent. On Linux
-  the desktop has to support pressing a notice; most do. On a Mac a press brings keeper forward, and Companion in the menu shows how many need you.
+  the desktop has to support pressing a notice; most do. On a Mac a press brings keeper forward, and Companion in `Places` shows how many need you.
 - **Once for each request**, after a restart too. More than three at once are one notice; its press opens the companion, where keeper's
   list shows who waits.
 - **You get none** of a conversation you have before you, in the window that has the focus: after two seconds, or once you press something in

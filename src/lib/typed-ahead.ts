@@ -274,6 +274,8 @@ export function onceSure(event: KeyboardEvent, does: () => void): void {
 export function awaitField(): () => void {
   const mine = begin();
   mine.promised = true;
+  // It is the next one that is promised, and not the one that has the focus now.
+  mine.field = null;
   mine.keys = mine.keys
     .filter((one) => !isTaken(one))
     .map(({ key, code }) => ({ key, code, does: null }));

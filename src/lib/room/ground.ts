@@ -2,15 +2,19 @@
  * What the River's map and the room over it say to each other through the shell (D-123). Types, and what the shell's own parts ask:
  * neither the map nor the room imports the other.
  */
+import { createContext, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type { MultiStoneSpec } from "@/lib/places/stone-room";
 import type { Rect } from "./room";
 
+/** What stands at the right of a bar that covers the map's: the line and `Places`. A view with a bar of its own puts it there; `null` without a map. */
+export const BarEnd = createContext<ReactNode>(null);
+
 /** The room's side of it, the same one for as long as the map stands. */
 export interface RoomDoor {
-  /** Out of the room once its view may be left, and then `go`; `stays` when it did not go. */
-  leave(go: () => void, stays?: () => void): void;
+  /** Out of the room once its view may be left, and then `go`, else the focus back on what opened it; `stays` when it did not go. */
+  leave(go?: () => void, stays?: () => void): void;
   /** Into another room `view` once the current view may be left; `stays` when it did not go. */
   open?(view: string, stays?: () => void): void;
   /** One step back inside the current view (`room.within`); `false` when there is none. */
@@ -72,6 +76,8 @@ export interface RoomGround {
   show(view: string): void;
   /** Latest id-only inner place reported by `view`, if any. */
   placeOf(view: string): unknown;
+  /** A dialog that was left standing on the covered map asks before anything there opens: leads out to it, and says whether there is one. */
+  asks?(): boolean;
   /** Connect the map's Back/Forward walk handlers so keys and mouse buttons inside a Room use them. */
   connect(handlers: RoomWalkHandlers | null): void;
   /** Report the map's current id-only place for D-118's in-memory `windowPlaceStore`. */
@@ -92,6 +98,8 @@ export interface RoomOnRiver {
   readonly stones?: MultiStoneSpec;
   /** It has full screen: nothing of the map is seen or heard. */
   readonly covered: boolean;
+  /** It is no step of Back and Forward: the conversation, which is only larger here than on its stone (D-122). */
+  readonly apart?: true;
   readonly door: RoomDoor;
 }
 

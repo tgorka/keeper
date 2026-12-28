@@ -6,6 +6,7 @@
  * A question is Cypher over the drive's own node ids, so it still asks about the same thing once
  * that is renamed. No title is ever written into a query: the plain sentence carries it.
  */
+import { dialogEscape } from "@/lib/dialog-keys";
 import "./relation.css";
 import { File, FolderOpen, MapPin, Search } from "lucide-react";
 import {
@@ -240,15 +241,9 @@ function RelationNoteBody({ relation, anchor, onAsk, onGo, onClose }: RelationNo
       closing.current();
       if (event.button === 0 && onScenery(target)) endPress();
     };
-    const onEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      // Escape answers this note only: the map's own ladder starts after it.
-      event.preventDefault();
-      event.stopPropagation();
-      closing.current();
-    };
     window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onEscape, true);
+    // Escape answers this note only: the map's own ladder starts after it.
+    const off = dialogEscape(note, () => void closing.current());
     const room = el?.offsetParent ?? null;
     const observer =
       room === null || typeof ResizeObserver === "undefined"
@@ -257,7 +252,7 @@ function RelationNoteBody({ relation, anchor, onAsk, onGo, onClose }: RelationNo
     if (room !== null) observer?.observe(room);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onEscape, true);
+      off();
       observer?.disconnect();
     };
   }, [anchor]);

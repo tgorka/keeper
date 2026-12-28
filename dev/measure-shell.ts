@@ -160,6 +160,8 @@ async function waitFor(session: Session, what: string, expression: string): Prom
  * exists.
  */
 const ON_NEW_DOCUMENT = `(() => {
+  // What is measured is beside the side menu, which is hidden until somebody asks for it.
+  document.cookie = 'keeper_side_menu=shown%3A1; path=/';
   const RealDate = Date;
   const pinned = ${PINNED_NOW};
   class PinnedDate extends RealDate {

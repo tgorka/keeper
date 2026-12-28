@@ -269,8 +269,11 @@ export interface SearchBarHandle {
   /** Unfold and put the cursor in the field, its text selected. */
   open(): void;
   focus(): void;
-  /** Folds, and the focus goes where it was when `open` took it, with the cursor there; `false` when it did not get there. */
-  back(): boolean;
+  /**
+   * Folds, and the focus goes where it was when `open` took it, with the cursor there; `false` when it did not get there. What `ends` with
+   * the fold is never drawn without it.
+   */
+  back(ends?: () => void): boolean;
 }
 
 export interface SearchBarProps {
@@ -508,10 +511,13 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   useImperativeHandle(
     ref,
     () => ({
-      back: () => {
+      back: (ends) => {
         const was = from.current;
         // What stands under an unfolded bar is out of reach until the fold is drawn.
-        flushSync(search.fold);
+        flushSync(() => {
+          search.fold();
+          ends?.();
+        });
         // With nobody to give it to, an open file takes it back itself: from nobody, and not from a folded field.
         fieldNow()?.blur();
         was?.focus({ preventScroll: true });

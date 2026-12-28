@@ -477,6 +477,11 @@ async function main(): Promise<number> {
   const session = await Session.open(page.webSocketDebuggerUrl);
   await session.send("Page.enable");
   await session.send("Network.enable");
+  // The scenes were taken beside the side menu, by which the River is opened here; it is hidden until somebody asks for it. Written
+  // into every new document, for the cookies are cleared twice on the way.
+  await session.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: "document.cookie = 'keeper_side_menu=shown%3A1; path=/';",
+  });
   // A headless window has no focus of its own; the person's window does.
   await session.send("Emulation.setFocusEmulationEnabled", { enabled: true });
   await session.send("Network.clearBrowserCookies");

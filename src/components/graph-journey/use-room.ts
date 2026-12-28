@@ -121,7 +121,8 @@ export function walkBehind(
     goBack: () => {
       if (room.door.within?.()) return;
       if (walk.back !== null) walk.goBack();
-      else room.door.back();
+      // "Back to river" is what it says, also from the search that is unfolded over the view.
+      else room.door.leave();
     },
   };
 }
