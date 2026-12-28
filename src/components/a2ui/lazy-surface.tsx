@@ -39,7 +39,8 @@ export function A2uiOriginLine({ surfaceId }: { surfaceId: string }) {
     ),
   );
   return (
-    <Suspense fallback={null}>
+    // Its place stands while it loads, so that the drawing below does not move.
+    <Suspense fallback={<div className="my-1 h-4 shrink-0" />}>
       <PanelOrigin surfaceId={surfaceId} />
     </Suspense>
   );
