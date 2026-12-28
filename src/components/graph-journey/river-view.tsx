@@ -2964,7 +2964,7 @@ export default function RiverView({
     openViewer(state.hit.node, state.hit.path, undefined, through);
   };
   /** To a feature: the folder it lives in when that is one stone here, else its own stone. Whether it went. */
-  const goPlace = async (
+  const toPlace = async (
     id: string,
     {
       onlyFresh = false,
@@ -3009,6 +3009,8 @@ export default function RiverView({
       });
     });
   };
+  /** Where a folder has to be looked for, or the feature's stone to be loaded, what was pressed says that it was heard. */
+  const goPlace = (...to: Parameters<typeof toPlace>) => underWay(toPlace(...to));
   useRequestedPlace(places.byId, goPlace, detached, frame && room === null ? walk.landing : null);
   useRequestedNode(goNodeLink, detached, frame && room === null ? walk.landing : null, walkedRef);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {

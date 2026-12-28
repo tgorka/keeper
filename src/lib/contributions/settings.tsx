@@ -20,6 +20,7 @@
 
 import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import { AlwaysAllowedSection } from "@/components/agents/always-allowed-section";
+import { Coming } from "@/components/coming";
 import { CompanionSection } from "@/components/companion/companion-section";
 import { CaptureSettingsSection } from "@/components/notes/capture-settings";
 import { SearchSettingsSection } from "@/components/notes/search-settings";
@@ -174,7 +175,7 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
   // What a drive follows outside keeper (D-88).
   connections: {
     render: ({ open }) => (
-      <Suspense fallback={null}>
+      <Suspense fallback={<Coming what="Connections" />}>
         <ConnectionsSection open={open} />
       </Suspense>
     ),

@@ -8,6 +8,7 @@
  */
 import { useEffect, useMemo, useRef } from "react";
 import { useStore } from "zustand";
+import { Coming } from "@/components/coming";
 import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
 import { DomainSync } from "@/components/sync/drives-sync-panel";
 import { leadTo } from "@/lib/places/leads";
@@ -48,7 +49,7 @@ export function SyncStoneBody({ bodyKey, onTarget }: PlaceBodyProps) {
     at.focus({ preventScroll: true });
   }, [shown, several]);
 
-  if (domain === undefined) return null;
+  if (domain === undefined) return <Coming what="this drive" />;
   return (
     <div ref={root} className="flex min-w-0 flex-col gap-3 text-sm">
       {read.failed !== null && (

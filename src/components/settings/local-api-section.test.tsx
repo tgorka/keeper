@@ -28,6 +28,7 @@ import {
   WIRE_SURFACES_SENTENCE,
   WIRE_SURFACES_SWITCH,
   WIRE_SWITCH,
+  WIRE_TITLE,
   WIRE_UNRESOLVED,
   WIRE_VAULTS_EMPTY,
   WIRE_VAULTS_TITLE,
@@ -1155,6 +1156,24 @@ describe("LocalApiSection", () => {
 
     expect(within(titleItem).queryByText("generated")).toBeNull();
   });
+});
+
+it("says that it is being read when that takes a moment, and asks again after a failure", async () => {
+  let answer = (_vm: WireSettingsVm) => {};
+  mockWireSettingsGet.mockRejectedValueOnce({ code: "io", message: "The socket did not answer." });
+  render(<LocalApiSection open />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("The socket did not answer.");
+  mockWireSettingsGet.mockReturnValueOnce(
+    new Promise((done) => {
+      answer = done;
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByText(`Reading ${WIRE_TITLE}…`)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => answer(makeSettings()));
+  expect(await screen.findByRole("switch", { name: WIRE_SWITCH })).toBeInTheDocument();
+  expect(screen.queryByText(`Reading ${WIRE_TITLE}…`)).toBeNull();
 });
 
 describe("a person who was led to what waits (all-in-river, Story 4.5)", () => {

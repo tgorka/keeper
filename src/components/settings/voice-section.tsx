@@ -24,9 +24,10 @@
  * pill or tray to say what its ear is doing.
  */
 import { useEffect, useState } from "react";
+import { Coming, NotRead } from "@/components/coming";
 import { VoiceMic, VoiceStatus } from "@/components/voice/voice-mic";
 import { VoiceWake } from "@/components/voice/voice-wake";
-import { useVoiceFacts } from "@/hooks/use-voice-facts";
+import { readVoiceFacts, useVoiceFacts } from "@/hooks/use-voice-facts";
 import { useVoiceStream } from "@/hooks/use-voice-stream";
 import { logFailure } from "@/lib/failure";
 import type { VoiceEventVm } from "@/lib/ipc/client";
@@ -165,11 +166,13 @@ export function VoiceSection({ open }: { open: boolean }) {
   // the section is showing (DW-4: no stream outlives its surface).
   useVoiceStream(open);
   const unavailable = useVoiceStore((s) => s.unavailable);
+  const unread = useVoiceStore((s) => s.unread);
   const reducedPlatform = useIsReducedCapabilityPlatform();
 
-  if (unavailable === undefined || unavailable?.kind === "unsupported") {
-    return null;
-  }
+  if (unavailable === undefined && unread)
+    return <NotRead what={VOICE_SECTION_TITLE} onAgain={() => readVoiceFacts(() => false)} />;
+  if (unavailable === undefined) return <Coming what={VOICE_SECTION_TITLE} />;
+  if (unavailable?.kind === "unsupported") return null;
 
   return (
     <div className="mt-2 flex flex-col gap-2 border-border border-t pt-3 text-sm">

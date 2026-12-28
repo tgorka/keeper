@@ -7,6 +7,7 @@
  */
 import { useEffect, useId, useState } from "react";
 import { useStore } from "zustand";
+import { Coming } from "@/components/coming";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
 import type {
@@ -452,6 +453,8 @@ export function LocalApiSection({ open }: { open: boolean }) {
   const [settings, setSettings] = useState<WireSettingsVm | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Goes on with every press of `Try again`. */
+  const [turn, setTurn] = useState(0);
   const [saving, setSaving] = useState(false);
   /** `null` until they were read: that is no "none waits". */
   const [proposals, setProposals] = useState<Array<WireProposalVm> | null>(null);
@@ -468,6 +471,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
     if (asked !== null) askedChangesStore.setState({ ids: null });
   }, [asked]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `turn` asks again.
   useEffect(() => {
     if (isReduced || !open) {
       return;
@@ -494,7 +498,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
     return () => {
       active = false;
     };
-  }, [isReduced, open]);
+  }, [isReduced, open, turn]);
 
   const enabled = settings?.enabled ?? false;
   // Not this keeper's lock: its proposals and switches are the holder's.
@@ -547,9 +551,8 @@ export function LocalApiSection({ open }: { open: boolean }) {
     setLedTo(first?.proposalId ?? "");
   }, [led, ledTo, proposals]);
 
-  if (isReduced || !open || unsupported || (settings === null && error === null)) {
-    return null;
-  }
+  if (isReduced || !open || unsupported) return null;
+  if (settings === null && error === null) return <Coming what={WIRE_TITLE} />;
 
   async function applySettings(change: {
     enabled?: boolean;
@@ -625,6 +628,11 @@ export function LocalApiSection({ open }: { open: boolean }) {
         <p role="alert" className="text-sm text-destructive">
           {error}
         </p>
+      ) : null}
+      {settings === null && error !== null ? (
+        <Button type="button" size="xs" variant="outline" onClick={() => setTurn(turn + 1)}>
+          Try again
+        </Button>
       ) : null}
       {settings !== null ? (
         <>

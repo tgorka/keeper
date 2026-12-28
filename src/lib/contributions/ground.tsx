@@ -21,6 +21,7 @@ import {
   useState,
 } from "react";
 import { flushSync } from "react-dom";
+import { Coming } from "@/components/coming";
 import type { RoomHandle, RoomProps } from "@/components/room/room";
 import { underDialog } from "@/lib/chord";
 import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
@@ -550,6 +551,15 @@ function Standing({
             accounts={accountsInOptions}
           />
         </div>
+      )}
+      {/* Until the room is drawn: its code comes with the first view, and the map says where its stone is a moment later. */}
+      {view !== null && size === null && (
+        <Coming
+          key={`${view.id} comes`}
+          does="Opening"
+          what={view.title}
+          className="-translate-x-1/2 -translate-y-1/2 pointer-events-none absolute top-1/2 left-1/2 rounded-md bg-background/85 px-3 py-1.5 text-foreground"
+        />
       )}
       {view !== null && (
         <RoomBoundary key={view.id} onFailed={onRoomFailed}>
