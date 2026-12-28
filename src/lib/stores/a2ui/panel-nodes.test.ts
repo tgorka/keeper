@@ -189,13 +189,45 @@ describe("what follows a saved panel (D-125)", () => {
     expect(page()).toContain("- [First sweep](");
   });
 
-  it("does not put back a mark its person took away", async () => {
-    const { graph, save } = begin();
-    await save("First sweep");
-    const [folder, page] = [graph.nodeAt(FOLDER), graph.nodeAt(PAGE)];
-    for (const one of [folder, page]) delete one?.properties["okf:integrity"];
+  it("does not put back a mark its person took away or overwrite a custom type on folder, page or state", async () => {
+    const { graph, save, follow } = begin();
+    const { state } = await save("First sweep");
+    graph.settle();
+    const folder = graph.nodeAt(FOLDER);
+    const page = graph.nodeAt(PAGE);
+    const saved = graph.nodeAt(state.path);
+    if (!folder || !page || !saved) throw new Error("expected all three nodes");
+    folder.properties["okf:type"] = "Project";
+    delete folder.properties["okf:integrity"];
+    page.properties["okf:type"] = "Reference";
+    delete page.properties["okf:integrity"];
+    saved.properties["okf:type"] = "Note";
+    delete saved.properties["okf:integrity"];
     await save("Second sweep");
-    for (const one of [folder, page]) expect(one?.properties).toEqual({ "okf:type": "Panel" });
+    await follow([state.id]);
+    expect(folder.properties).toEqual({ "okf:type": "Project" });
+    expect(page.properties).toEqual({ "okf:type": "Reference" });
+    expect(saved.properties).toEqual({ "okf:type": "Note" });
+  });
+
+  it("marks an existing untyped node (as from an interrupted add_entry) so no panel node is left unmarked", async () => {
+    const { drive, graph, follow } = begin();
+    const path = `${FOLDER}/2026-06-18-0605-First-sweep.panel.json`;
+    const entry = drive.write("harbor", path, text());
+    const folder = drive.idAt("harbor", FOLDER);
+    // Simulates an interrupted earlier add_entry on the folder: person's title present, no okf:type or okf:integrity.
+    graph.add({
+      id: "node-interrupted",
+      entry: folder,
+      kind: "Collection",
+      title: "Dawn bird count",
+    });
+    oweNode(entry, []);
+    expect(await follow([entry])).toEqual({ page: true, nodes: true });
+    expect(graph.nodeAt(FOLDER)?.properties).toEqual({
+      "okf:integrity": "untrusted",
+      "okf:type": "Panel",
+    });
   });
 
   it("does not bring back by itself a node its person archived", async () => {

@@ -122,18 +122,19 @@ async function nodeFor(
   const { id } = node;
   const told = await graph.told(id);
   if (told === null) return null;
-  // The type is set last. Where it stands and the mark does not, the person took the mark away: it stays so.
+  // Any okf:type already on the node (keeper's or a person's own) means the node was stamped or edited:
+  // never overwrite its type and never put back a removed okf:integrity mark, on folder, page, or state alike.
+  // When okf:type is absent (brand-new node, untouched import placeholder, or an untyped active node
+  // indistinguishable from an interrupted add_entry), set okf:integrity first and okf:type second.
   const signs =
-    told.has(TYPE) === says
+    told.has(TYPE) !== undefined
       ? []
       : ([
           [MARK, "untrusted"],
           [TYPE, says],
         ] as const);
   for (const [key, value] of signs) {
-    const held = told.has(key);
-    // A folder may be more to the person than a panel's: what they called it stays.
-    if (held === value || (entry.dir && held !== undefined)) continue;
+    if (told.has(key) === value) continue;
     const edit: GraphEditVm = {
       kind: "set_property",
       node_id: id,
