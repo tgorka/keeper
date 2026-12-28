@@ -73,7 +73,7 @@ const ACCOUNT_NEED = {
 } as const satisfies Record<string, AccountNeed>;
 
 const ACCOUNT_SHORT = {
-  needsSignIn: "Sign in again",
+  needsSignIn: "Sign in",
   blocked: "Account blocked",
   offline: "Account offline",
 } as const satisfies Record<keyof typeof ACCOUNT_NEED, string>;

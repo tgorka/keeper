@@ -176,7 +176,7 @@ function Item({
     <button
       type="button"
       {...aria}
-      aria-label={said ? `${label}, ${said}` : undefined}
+      aria-label={said ? `${label}, ${said}` : under === undefined ? undefined : label}
       className={`journey-context-item ${className ?? ""}`}
       onClick={(event: MouseEvent) => {
         event.stopPropagation();

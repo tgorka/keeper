@@ -120,7 +120,7 @@ describe("what needs the person", () => {
     expect(needOf({ ...all, account: grant })).toEqual({
       what: "sign-in",
       text: grant.sentence,
-      short: "Sign in again",
+      short: "Sign in",
     });
     expect(needOf({ ...all, account: blocked })).toMatchObject({
       what: "blocked",

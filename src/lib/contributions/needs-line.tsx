@@ -274,7 +274,7 @@ function Said({
             onClick={leadBeside}
           >
             <VenetianMask aria-hidden />
-            {beside.text}
+            <span className="needs-words">{beside.text}</span>
           </button>
         )}
       </span>

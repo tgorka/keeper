@@ -126,7 +126,7 @@
 }
 
 /* A bar of 40 px. */
-.room-end .needs-line > button {
+.room-end .needs-line button {
   height: 30px;
 }
 

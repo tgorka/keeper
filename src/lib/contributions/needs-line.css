@@ -146,6 +146,16 @@
   color: var(--needs-warn);
 }
 
+/* Beside a recording with its clock and `Stop` the mask stands by itself there, called by its name. */
+@container (max-width: 1400px) {
+  .journey-topline
+    > .needs-line:is([data-what="recording"], [data-what="stands"])
+    .needs-beside
+    .needs-words {
+    display: none;
+  }
+}
+
 @container (max-width: 1020px) {
   .journey-topline[data-search="open"] > .needs-line {
     display: none;
