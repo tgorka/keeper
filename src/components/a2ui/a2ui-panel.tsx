@@ -16,7 +16,7 @@
  */
 import { type ReactNode, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
-import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
+import { A2uiLazySurface, A2uiOriginLine } from "@/components/a2ui/lazy-surface";
 import { NodeRefContext } from "@/components/a2ui/node-ref-context";
 import { nodeRefResolver } from "@/components/a2ui/node-ref-resolver";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
@@ -131,6 +131,7 @@ function A2uiPanelBody({
         }
         frame={frame}
       />
+      <A2uiOriginLine surfaceId={surfaceId} />
       <div className="min-h-0 flex-1 overflow-auto p-3">
         {waiting !== null ? (
           <PanelReason reason={waiting} />

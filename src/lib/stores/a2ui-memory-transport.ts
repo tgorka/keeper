@@ -13,6 +13,7 @@ import {
 } from "@/lib/ipc/a2ui-call-error";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import { newActionId } from "@/lib/stores/a2ui-mirror";
 import { getAt, parsePointer, setAt } from "@/lib/stores/a2ui-pointer";
 import {
@@ -33,6 +34,8 @@ interface MemorySurface {
   title?: string;
   /** The declared slot it asks for, as Rust's definition records it (RJ/AD-7). */
   slot?: string;
+  /** Who drew it, as Rust tells the window (A2UI/AD-19). */
+  origin?: A2uiPanelOrigin;
   components: Record<string, unknown>[];
   state: unknown;
 }
@@ -58,6 +61,8 @@ export interface MemoryA2uiAgent {
       title?: string;
       /** The slot it asks for; absent: none. A definition says its slot whole, as Rust's does. */
       slot?: string;
+      /** Who drew it, as it was told; what was told before stays, as in Rust. */
+      origin?: A2uiPanelOrigin;
     },
   ): void;
   /** Writes each `{path, value}` under `/state`, in one batch. */
@@ -266,6 +271,7 @@ export function createMemoryA2uiTransport(
       revision: surface.revision,
       ...(surface.title === undefined ? {} : { title: surface.title }),
       ...(surface.slot === undefined ? {} : { slot: surface.slot }),
+      ...(surface.origin === undefined ? {} : { origin: surface.origin }),
       ...(turn === undefined ? {} : { turn }),
       messages: [
         { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
@@ -292,6 +298,7 @@ export function createMemoryA2uiTransport(
         catalogId: definition.catalogId ?? existing?.catalogId ?? A2UI_CATALOG_ID,
         title: definition.title ?? existing?.title,
         slot: definition.slot,
+        origin: existing?.origin ?? definition.origin,
         components: definition.components,
         state: definition.state ?? existing?.state ?? {},
       };
@@ -313,6 +320,7 @@ export function createMemoryA2uiTransport(
         revision: surface.revision,
         ...(definition.title === undefined ? {} : { title: definition.title }),
         ...(definition.slot === undefined ? {} : { slot: definition.slot }),
+        ...(surface.origin === undefined ? {} : { origin: surface.origin }),
         ...(turn === undefined ? {} : { turn }),
         messages,
       });

@@ -25,6 +25,7 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 import { reportFrontendError } from "@/lib/crash-report";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import {
   formatPointer,
   getAt,
@@ -94,6 +95,11 @@ export interface A2uiSurfaceEntry {
    * for none: such a surface opens in the Panel Strip.
    */
   slot: string | null;
+  /**
+   * Who drew it, as it was told (A2UI/AD-19), as its last definition batch said; `null`: not known.
+   * For a person to read: nothing is decided by it.
+   */
+  origin: A2uiPanelOrigin | null;
   /** How many definitions (`updateComponents`) have been applied. */
   definitionRev: number;
   components: readonly Record<string, unknown>[];
@@ -4602,6 +4608,7 @@ export function createA2uiMirror(
           catalogId: body.catalogId,
           catalogKnown,
           slot: entry?.slot ?? null,
+          origin: entry?.origin ?? null,
           definitionRev: entry?.definitionRev ?? 0,
           // Nothing of a surface this keeper cannot draw is kept to draw.
           components: catalogKnown ? (entry?.components ?? []) : [],
@@ -4679,11 +4686,11 @@ export function createA2uiMirror(
     if (entry !== null && typeof batch.title === "string") {
       entry = { ...entry, title: batch.title };
     }
-    // A batch that carries a definition says the surface's slot, by its absence too; one that
-    // carries only `/state` keeps the slot the surface had.
+    // A batch that carries a definition says the surface's slot and who drew it, by their absence
+    // too; one that carries only `/state` keeps what the surface had.
     if (entry !== null && definesSurface(batch)) {
       const slot = typeof batch.slot === "string" && batch.slot !== "" ? batch.slot : null;
-      entry = { ...entry, slot };
+      entry = { ...entry, slot, origin: batch.origin ?? null };
     }
     return { entry, applied, catalogUnknown };
   };

@@ -23,6 +23,17 @@ import { type A2uiMirror, useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 export const A2UI_CATALOG_UNKNOWN_SENTENCE = "keeper needs an update to show this surface.";
 
 const A2uiSurfaceView = lazy(() => import("./surface-view"));
+// A line that does not load says nothing, and takes no panel with it.
+const PanelOrigin = lazy(() => import("./panel-origin").catch(() => ({ default: () => null })));
+
+/** Who drew the surface, as it was told: keeper's line for a panel's chrome (A2UI/AD-19). */
+export function A2uiOriginLine({ surfaceId }: { surfaceId: string }) {
+  return (
+    <Suspense fallback={null}>
+      <PanelOrigin surfaceId={surfaceId} />
+    </Suspense>
+  );
+}
 
 export function A2uiLazySurface({ mirror, surfaceId }: { mirror: A2uiMirror; surfaceId: string }) {
   const entry = useA2uiSurfaceEntry(mirror, surfaceId);

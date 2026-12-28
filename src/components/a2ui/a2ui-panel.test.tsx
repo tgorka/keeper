@@ -144,6 +144,23 @@ describe("the a2ui panel kind (E03-REQ-06, E03-REQ-09)", () => {
     }
   });
 
+  it("says beneath its row who drew the surface, outside what the agent draws (A2UI/AD-19)", async () => {
+    fake.agent.upsert(ID, {
+      components: TRIAGE_COMPONENTS,
+      state: TRIAGE_STATE,
+      origin: { told_by: "agent", agent: "Sedge" },
+    });
+    await mount();
+    const section = panel(TRIAGE_TITLE);
+    const line = await within(section).findByText(/The agent says it is/);
+    expect(line.textContent).toBe("The agent says it is “Sedge”");
+    const field = await within(section).findByRole("textbox");
+    const content = field.closest(".min-h-0.flex-1.overflow-auto");
+    expect(content?.contains(line)).toBe(false);
+    // The name of the panel stays the surface's: the line is no part of it.
+    expect(within(section).getByRole("heading", { level: 2 }).textContent).toBe(TRIAGE_TITLE);
+  });
+
   it("puts fold and close in the row's frame group, Dismiss alone in its actions, and the title in an h2 (review (Neon) 3)", async () => {
     await mount();
     const section = panel(TRIAGE_TITLE);
