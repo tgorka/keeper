@@ -16,7 +16,11 @@ import {
 } from "@/lib/stores/a2ui/saves-on-their-way";
 
 const open = (name: string) => ({ name }) as OpenSave;
-const unknown = (name: string): SaveEnd => ({ kind: "unknown", open: open(name) });
+const unknown = (name: string): SaveEnd => ({
+  kind: "unknown",
+  open: open(name),
+  taken: false,
+});
 const waiting = { kind: "waiting" } as SaveEnd;
 const settled = () => new Promise((resolve) => setTimeout(resolve));
 

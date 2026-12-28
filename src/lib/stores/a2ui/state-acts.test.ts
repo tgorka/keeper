@@ -44,7 +44,7 @@ const paths = () => Object.keys(memory.files("harbor")).sort();
 async function shown(id: string): Promise<FileState> {
   const entry = (await drive.list(FOLDER))?.find((one) => one.id === id);
   if (entry === undefined) throw new Error("not in the list");
-  const { path, revision, contentId } = entry;
+  const { path, revision, contentId, size } = entry;
   return {
     from: "drive",
     id,
@@ -54,6 +54,7 @@ async function shown(id: string): Promise<FileState> {
     path,
     revision,
     contentId,
+    size,
   };
 }
 

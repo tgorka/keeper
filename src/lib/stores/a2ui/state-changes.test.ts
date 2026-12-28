@@ -24,8 +24,13 @@ const PLACE: DrivePlace = {
 };
 const FOLDER = "files/panels/Birds";
 const PANEL = "a".repeat(32);
-const saved = (state: object, more: object = {}) =>
-  JSON.stringify({ format: 1, panel_id: PANEL, catalog_id: "c", components: [], state, ...more });
+let clock = 0;
+/** Each of another moment, so no two files hold the same bytes. */
+function saved(state: object, more: object = {}): string {
+  clock += 1;
+  const file = { format: 1, panel_id: PANEL, saved_at_ms: clock, catalog_id: "c" };
+  return JSON.stringify({ ...file, components: [], state, ...more });
+}
 
 function begin() {
   const drive = createMemoryDrive([
@@ -114,6 +119,15 @@ describe("what the list says of each saved state (D-125)", () => {
     expect((await told(states))[0]).toEqual({ values: 1, drawing: false });
   });
 
+  it("reads the same bytes once, whatever file they lie in", async () => {
+    const { read, write, list, told } = begin();
+    const text = saved({ x: 1 });
+    for (const name of ["0600-a", "0700-b", "0800-c"]) write(name, text);
+    const none = { values: 0, drawing: false };
+    expect(await told(await list())).toEqual([none, none, "first"]);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it("stops where nobody looks any more", async () => {
     const { read, write, list, told } = begin();
     for (const hour of ["06", "07", "08", "09"]) write(`${hour}00-a`, saved({ hour }));
@@ -147,6 +161,7 @@ describe("the order of the list", () => {
       path: name,
       revision: "1",
       contentId: id,
+      size: 1,
     });
     const names = ["a", "b", "c", "d"];
     const of = (some: string[]) => [
