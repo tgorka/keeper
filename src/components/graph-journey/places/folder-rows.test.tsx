@@ -313,7 +313,7 @@ it("yields to a loading topic or an open notebook shelf on an empty folder", asy
       title: "Empty",
       link: BARE,
       tag: null,
-      priority: null,
+      priority: "normal" as const,
     },
     role: "current" as const,
     bank: null,
