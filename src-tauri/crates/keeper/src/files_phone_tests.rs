@@ -433,3 +433,74 @@ fn what_waits_on_a_phone_is_on_the_drives_card() {
     let card = crate::files_ipc::write_back_card(DOMAIN, DRIVE).expect("the drive's card");
     assert!(card.problems.is_empty(), "{:?}", card.problems);
 }
+
+/// Fault of 2026-12-28: a tablet started on a train had its files and showed no vault. The launch
+/// round gives what is on the device its folder, and the vault is there; nothing is sent.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_without_the_server_finds_the_notes_vault() {
+    use keeper_daemon::test_support::{holding_tgdrive_routed, seed_a_drive, Discovers};
+
+    let data_dir = TempDir::new().expect("data_dir");
+    let server = Discovers::open();
+    let hq = holding_tgdrive_routed(data_dir.path(), seed_a_drive, Arc::clone(&server) as _).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while hq.domain_link("tgdrive").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tgdrive was not linked"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut roles = DriveRoles::default();
+    roles.set(NOTES, "10-notes").expect("notes");
+    crate::files_readonly_ipc::open(&hq, "tgdrive", false)
+        .expect("opens")
+        .set_roles("tg", &roles)
+        .expect("roles");
+    server.fall_silent();
+    hq.start().await.expect("starts on a train");
+    assert!(hq.domain_link("tgdrive").is_none(), "nothing is linked");
+    assert!(crate::files_drives::known_of(&hq));
+
+    let platform = RecordingPlatform::new(data_dir.path().to_path_buf());
+    let mut vaults = Vec::new();
+    let sentences = rounds(&platform, data_dir.path(), &hq, "launch", || {
+        vaults = crate::files_drives::held_of(&hq)
+            .iter()
+            .filter_map(crate::notes_files::register_drive)
+            .collect();
+    });
+    assert_eq!(sentences, Vec::<String>::new());
+    assert_eq!(
+        vaults.len(),
+        1,
+        "the drive has its folder, and in it its vault"
+    );
+    assert!(vaults[0].root.ends_with("10-notes"));
+    hq.shutdown().await;
+}
+
+/// A round before the agents server has opened the domains runs over none, and the vaults are not
+/// known until then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_launch_round_waits_until_the_domains_are_open() {
+    let data_dir = TempDir::new().expect("data_dir");
+    let hq = Hq::new(
+        Arc::new(RecordingPlatform::new(data_dir.path().to_path_buf())),
+        Arc::new(keeper_testkit::FakeOpener::default()),
+        Arc::new(keeper_hq_client::routes::HttpRoutes::new()),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+        "keeper on test".to_owned(),
+        || keeper_hq_client::DeviceHosts::same("test"),
+    );
+    let early = tokio::time::timeout(Duration::from_millis(100), opened(&hq)).await;
+    assert!(early.is_err(), "nobody knows yet whose device this is");
+    assert!(!crate::files_drives::known_of(&hq));
+    hq.start().await.expect("starts");
+    tokio::time::timeout(Duration::from_secs(5), opened(&hq))
+        .await
+        .expect("nobody's: known");
+    assert!(crate::files_drives::known_of(&hq));
+    hq.shutdown().await;
+}

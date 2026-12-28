@@ -241,9 +241,41 @@ pub(crate) fn held() -> Vec<HeldDrive> {
     if crate::hq_ipc::in_daemon_mode() {
         return daemon::keeperds::drives();
     }
-    let Some(hq) = crate::hq_ipc::service() else {
-        return Vec::new();
-    };
+    crate::hq_ipc::service().map_or_else(Vec::new, |hq| held_of(&hq))
+}
+
+/// Whether [`held`] tells all there is. On a phone or a tablet it does not until the agents
+/// server has opened what this device holds, and that comes after the window. A computer's
+/// answer is taken as it always was.
+pub(crate) fn known() -> bool {
+    cfg!(desktop) || crate::hq_ipc::service().is_some_and(|hq| known_of(&hq))
+}
+
+/// [`known`] of `hq`. What the server said last stands while it is away: a removed device holds
+/// nothing to read, and a domain that was left is not among the domains.
+pub(crate) fn known_of(hq: &keeper_hq_client::Hq) -> bool {
+    use keeper_accounts::DomainsState;
+    use keeper_hq_client::vm::HqHolderVm;
+
+    match hq.status().borrow().holder {
+        None | Some(HqHolderVm::Failed) => return false,
+        Some(HqHolderVm::Nobody) => return true,
+        Some(HqHolderVm::Person { .. }) => {}
+    }
+    let view = hq.domains().borrow().clone();
+    match view.state {
+        DomainsState::NotConnected | DomainsState::Removed => true,
+        // Paired this moment: the server has not said yet which domains there are.
+        _ if view.read_at_ms.is_none() => false,
+        _ => view
+            .domains
+            .iter()
+            .all(|entry| crate::files_readonly_ipc::open_cached(hq, &entry.name).is_ok()),
+    }
+}
+
+/// [`held`] of `hq`'s domains.
+pub(crate) fn held_of(hq: &keeper_hq_client::Hq) -> Vec<HeldDrive> {
     let names: Vec<String> = hq
         .domains()
         .borrow()
@@ -253,7 +285,7 @@ pub(crate) fn held() -> Vec<HeldDrive> {
         .collect();
     let mut out = Vec::new();
     for domain in names {
-        let listed = crate::files_readonly_ipc::open_cached(&hq, &domain)
+        let listed = crate::files_readonly_ipc::open_cached(hq, &domain)
             .and_then(|files| held_in(&files, &domain).map_err(|error| error.to_string()));
         match listed {
             Ok(drives) => out.extend(drives),

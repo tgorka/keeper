@@ -65,7 +65,7 @@ use keeper_notes::vm::{
 use keeper_notes::{links, naming, recording_note, tags, templates, NotesError};
 use keeper_settings::left_out::{NoteRules, SearchLeaves};
 use keeper_settings_api::search::{Reach, SearchDoc};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, watch};
 
 /// keeper's own per-vault cache directory. Tier-0 excluded by `keeper-sync`, so
@@ -247,6 +247,40 @@ static REGISTRY: LazyLock<Mutex<HashMap<String, Slot>>> =
 /// run without an `AppHandle` (such as [`write_conflict_copy`]).
 static DATA_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 
+/// Whether the registry was built from all that this device holds ([`crate::files_drives::known`]):
+/// until then "no vault" is not known to be true.
+static KNOWN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+/// How long a window that asks for the vaults waits for that: a phone's or a tablet's first page
+/// is there before its drives are.
+const KNOWN_WITHIN: Duration = Duration::from_secs(5);
+
+/// The vaults, or whether there are any, changed. A window that asked before reads them again.
+pub const NOTES_VAULTS_CHANGED_EVENT: &str = "keeper://notes-vaults-changed";
+
+/// Whether an empty registry means that there is no vault, waiting a moment for the first answer.
+pub async fn known() -> bool {
+    if cfg!(desktop) {
+        return true;
+    }
+    let mut known = KNOWN.subscribe();
+    let answer = tokio::time::timeout(KNOWN_WITHIN, known.wait_for(|known| *known)).await;
+    matches!(answer, Ok(Ok(_)))
+}
+
+/// What a window shows of the registered vaults.
+fn shown(slots: &HashMap<String, Slot>) -> std::collections::BTreeMap<String, (String, PathBuf)> {
+    slots
+        .iter()
+        .map(|(id, slot)| {
+            (
+                id.clone(),
+                (slot.vault.name.clone(), slot.vault.root.clone()),
+            )
+        })
+        .collect()
+}
+
 /// Lock the registry, recovering a poisoned lock — the map holds plain handles
 /// with no invariant a mid-write panic could break, and notes must never be the
 /// reason the app stops answering.
@@ -282,6 +316,33 @@ pub fn start(app: &AppHandle) {
 /// vault list *is* a filter over the profile list" (AD-54): flagging a folder
 /// adds a vault, unflagging removes one and deletes nothing.
 pub fn refresh(app: &AppHandle) {
+    let registered = register(app);
+    let data_dir = stored_data_dir();
+    for vault in registered {
+        let data_dir = data_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if crate::notes_files::seedable(&vault) {
+                crate::notes_ipc::seed_default_spaces(&vault);
+                crate::notes_ipc::seed_default_templates(&vault);
+            } else {
+                tracing::info!(
+                    vault = %vault.id,
+                    "notes: this drive has no history yet; the default spaces and templates \
+                     wait for its first sync"
+                );
+            }
+            if let Some(dir) = &data_dir {
+                crate::notes_ipc::sweep_pristine(dir, &vault);
+            }
+        });
+    }
+}
+
+/// The registry half of [`refresh`]: the vaults that are there, told to the windows, and no file
+/// written. A phone's round calls it before it fetches: the default spaces and templates are weighed
+/// against what is on the disk, and the vault's own may still be on their way.
+pub(crate) fn register(app: &AppHandle) -> Vec<Vault> {
+    let known = crate::files_drives::known();
     let wanted: Vec<Vault> = crate::files_drives::held()
         .iter()
         .filter_map(crate::notes_files::register_drive)
@@ -294,9 +355,13 @@ pub fn refresh(app: &AppHandle) {
     let keep: HashSet<&str> = wanted.iter().map(|vault| vault.id.as_str()).collect();
 
     let mut guard = registry();
+    let before = shown(&guard);
     // Dropping a slot drops its work sender, which ends its reconciler task —
-    // the whole of "unflagging a vault costs nothing and deletes nothing".
-    guard.retain(|id, _| keep.contains(id.as_str()));
+    // the whole of "unflagging a vault costs nothing and deletes nothing". While
+    // the drives are being opened a vault that is not named may be there all the same.
+    if known {
+        guard.retain(|id, _| keep.contains(id.as_str()));
+    }
     for vault in wanted {
         match guard.get_mut(&vault.id) {
             // Same root: adopt the new configuration in place, so a settings
@@ -319,31 +384,19 @@ pub fn refresh(app: &AppHandle) {
         }
     }
     let registered: Vec<Vault> = guard.values().map(|slot| slot.vault.clone()).collect();
+    let changed = shown(&guard) != before;
     drop(guard);
-    let data_dir = app.state::<crate::ipc::AppState>().platform.data_dir().ok();
-    if let Some(dir) = &data_dir {
+    if KNOWN.send_replace(known) != known || changed {
+        if let Err(error) = app.emit(NOTES_VAULTS_CHANGED_EVENT, ()) {
+            tracing::warn!(%error, "notes: the windows were not told of the vaults");
+        }
+    }
+    if let Ok(dir) = app.state::<crate::ipc::AppState>().platform.data_dir() {
         *DATA_DIR
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
     }
-    for vault in registered {
-        let data_dir = data_dir.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            if crate::notes_files::seedable(&vault) {
-                crate::notes_ipc::seed_default_spaces(&vault);
-                crate::notes_ipc::seed_default_templates(&vault);
-            } else {
-                tracing::info!(
-                    vault = %vault.id,
-                    "notes: this drive has no history yet; the default spaces and templates \
-                     wait for its first sync"
-                );
-            }
-            if let Some(dir) = &data_dir {
-                crate::notes_ipc::sweep_pristine(dir, &vault);
-            }
-        });
-    }
+    registered
 }
 
 /// Every registered vault, ordered by name so every surface lists them the same

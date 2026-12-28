@@ -160,9 +160,31 @@ where
     T: Send + 'static,
     F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
 {
+    with_files_of(domain, true, call).await
+}
+
+/// [`with_files`] for a drive's roles, which stand on this device alone: they are read and chosen
+/// before its server was reached, too.
+async fn with_files_here<T, F>(domain: String, call: F) -> Result<T, IpcError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
+{
+    with_files_of(domain, false, call).await
+}
+
+async fn with_files_of<T, F>(domain: String, transfer: bool, call: F) -> Result<T, IpcError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
+{
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let files = crate::files_readonly_ipc::open(&hq, &domain, true)?;
+        let files = if transfer {
+            crate::files_readonly_ipc::open(&hq, &domain, true)?
+        } else {
+            crate::files_readonly_ipc::read_here(&hq, &domain)?
+        };
         call(&files).map_err(|error| error.to_string())
     })
     .await
@@ -209,7 +231,7 @@ pub async fn files_roles(
         "files_roles",
         serde_json::json!({"domain": domain, "drive": drive})
     );
-    with_files(domain, move |files| {
+    with_files_here(domain, move |files| {
         files.roles(&drive).map(|roles| roles.0)
     })
     .await
@@ -240,7 +262,7 @@ pub async fn files_set_roles(
         roles_changed(&app);
         return Ok(());
     }
-    with_files(domain, move |files| {
+    with_files_here(domain, move |files| {
         let mut set = DriveRoles::default();
         for (role, folder) in &roles {
             set.set(role, folder)

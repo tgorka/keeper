@@ -214,10 +214,13 @@ fn open_unlinked(service: &Hq, domain: &str, transfer: bool) -> Option<Files> {
 }
 
 /// `domain` as a reader of what this device holds: the replica as it is and
-/// the cache, with no transfer and no subscription. It hands out no body
+/// the cache, with no transfer and no subscription, before its server was reached
+/// too (as [`open_to_read`]). It hands out no body
 /// (`Files::cached_file` refuses without a transfer to ask the server).
 pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
-    build(hq, domain, false).map(|(_, files)| files)
+    build(hq, domain, false)
+        .map(|(_, files)| files)
+        .or_else(|error| open_unlinked(hq, domain, false).ok_or(error))
 }
 
 /// `domain` as this device holds it, linked or not: no transfer, no
@@ -1289,6 +1292,10 @@ mod tests {
             hq.start().await.expect("starts on a train");
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(hq.domain_link("tgdrive").is_none(), "nothing is linked");
+            // Notes finds its vaults through this one, and knows that it has seen all.
+            let cached = open_cached(&hq, "tgdrive").is_ok();
+            assert_eq!(cached, last_word == "listed", "{last_word}");
+            assert!(crate::files_drives::known_of(&hq), "{last_word}");
             type Way = fn(&Hq, &str) -> Result<Files, String>;
             let ways: [Way; 3] = [read_here, open_to_fetch, open_served];
             if last_word == "listed" {

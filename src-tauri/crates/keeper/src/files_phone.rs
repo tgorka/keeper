@@ -1,16 +1,18 @@
 //! `keeper-files` on iPhone and Android (story 119.5): app-container drive
 //! folders, default pins, and asked-for foreground rounds (launch, resume,
-//! pull-to-refresh, and after keeper's own note save).
+//! pull-to-refresh, and after keeper's own note save). The launch round waits
+//! until the agents server has opened what this device holds; without its
+//! server a round sends nothing, and gives the drives that are here their folders.
 //!
 //! Decisions live in ungated functions taking `&dyn Platform`, paths, `&Files`,
 //! and `&mut WriteBack` so macOS tests exercise them directly; the Tauri
 //! lifecycle entry points are gated `#[cfg(not(desktop))]`.
 
-#[cfg(not(desktop))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(not(desktop))]
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use keeper_core::platform::Platform;
 use keeper_core::vm::IpcError;
@@ -19,6 +21,8 @@ use keeper_core::vm::IpcErrorCode;
 use keeper_files::writeback::WriteBack;
 use keeper_files::Files;
 use keeper_files_api::roles::DeviceUse;
+use keeper_hq_client::vm::HqHolderVm;
+use keeper_hq_client::Hq;
 
 /// Subfolder of the app data directory where a phone's keeper-files drive
 /// folders live (distinct from `sync` and `hq`).
@@ -33,7 +37,7 @@ static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
 /// One watcher-less [`WriteBack`] per held domain, kept across phone rounds
 /// so settling paths carry from one pass to the next.
-#[cfg(not(desktop))]
+#[cfg_attr(desktop, allow(dead_code))]
 static PHONE_WRITE_BACKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<WriteBack>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -139,7 +143,7 @@ pub(crate) fn phone_write_back(domain: &str) -> WriteBack {
 
 /// What a phone keeps of a domain it holds no longer goes, its cards with it: both or neither, for
 /// a card belongs to the passes that fill it.
-#[cfg(not(desktop))]
+#[cfg_attr(desktop, allow(dead_code))]
 fn forget_all_but(names: &[String]) {
     let mut map = PHONE_WRITE_BACKS
         .lock()
@@ -148,7 +152,7 @@ fn forget_all_but(names: &[String]) {
     crate::files_ipc::keep_cards_of(names);
 }
 
-#[cfg(not(desktop))]
+#[cfg_attr(desktop, allow(dead_code))]
 fn domain_write_back(domain: &str) -> Arc<Mutex<WriteBack>> {
     let mut map = PHONE_WRITE_BACKS
         .lock()
@@ -157,6 +161,88 @@ fn domain_write_back(domain: &str) -> Arc<Mutex<WriteBack>> {
         map.entry(domain.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(phone_write_back(domain)))),
     )
+}
+
+/// Once the agents server has opened what this device holds, its domains can be asked for.
+#[cfg_attr(desktop, allow(dead_code))]
+async fn opened(hq: &Hq) {
+    let mut status = hq.status();
+    let _ = status
+        .wait_for(|status| {
+            matches!(
+                status.holder,
+                Some(HqHolderVm::Person { .. } | HqHolderVm::Nobody)
+            )
+        })
+        .await;
+}
+
+/// One round over `hq`'s domains: every drive gets its folder and `placed` is called, and only then
+/// is anything fetched or sent, which may take its time. A domain whose server was not reached since
+/// the start gets the folders alone: its notes are read, and nothing of it is sent.
+#[cfg_attr(desktop, allow(dead_code))]
+fn rounds(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    hq: &Hq,
+    when: &'static str,
+    placed: impl FnOnce(),
+) -> Vec<String> {
+    let names: Vec<String> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    forget_all_but(&names);
+    let mut sentences = Vec::new();
+    let mut linked = Vec::new();
+    for domain in &names {
+        if let Some(link) = hq.domain_link(domain) {
+            link.source.replica.sync_now();
+        }
+        let (files, is_linked) = match crate::files_readonly_ipc::open(hq, domain, true) {
+            Ok(files) => (files, true),
+            Err(error) => match crate::files_readonly_ipc::open_cached(hq, domain) {
+                Ok(files) => (files, false),
+                Err(_) => {
+                    tracing::debug!(%domain, %error, when, "files: phone round could not open domain");
+                    continue;
+                }
+            },
+        };
+        let drives = match files.person_drives() {
+            Ok(drives) => drives,
+            Err(error) => {
+                tracing::debug!(%domain, %error, when, "files: phone round could not list drives");
+                continue;
+            }
+        };
+        for drive in &drives {
+            let drive_id = files.reference(&drive.name).drive_id();
+            if let Err(error) =
+                assign_phone_folder(platform, data_dir, &files, &drive.name, &drive_id)
+            {
+                tracing::warn!(%domain, drive = %drive.name, %error, when, "files: phone folder assign failed");
+                sentences.push(error);
+            }
+        }
+        if is_linked {
+            linked.push((domain, files));
+        }
+    }
+    placed();
+    for (domain, files) in linked {
+        let wb = domain_write_back(domain);
+        let mut wb = wb.lock().unwrap_or_else(PoisonError::into_inner);
+        let domain_sentences = phone_round(&files, &mut wb);
+        for sentence in &domain_sentences {
+            tracing::info!(%domain, when, %sentence, "files: phone round");
+        }
+        sentences.extend(domain_sentences);
+    }
+    sentences
 }
 
 #[cfg(not(desktop))]
@@ -176,55 +262,29 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
             return vec![sentence];
         }
     };
-    let names: Vec<String> = hq
-        .domains()
-        .borrow()
-        .domains
-        .iter()
-        .map(|entry| entry.name.clone())
-        .collect();
-    forget_all_but(&names);
-    let mut sentences = Vec::new();
-    for domain in &names {
-        if let Some(link) = hq.domain_link(domain) {
-            link.source.replica.sync_now();
-        }
-        let files = match crate::files_readonly_ipc::open(&hq, domain, true) {
-            Ok(files) => files,
-            Err(error) => {
-                tracing::debug!(%domain, %error, when, "files: phone round could not open domain");
-                continue;
-            }
-        };
-        let drives = match files.person_drives() {
-            Ok(drives) => drives,
-            Err(error) => {
-                tracing::debug!(%domain, %error, when, "files: phone round could not list drives");
-                continue;
-            }
-        };
-        for drive in &drives {
-            let drive_id = files.reference(&drive.name).drive_id();
-            if let Err(error) =
-                assign_phone_folder(platform.as_ref(), &data_dir, &files, &drive.name, &drive_id)
-            {
-                tracing::warn!(%domain, drive = %drive.name, %error, when, "files: phone folder assign failed");
-                sentences.push(error);
-            }
-        }
-        let wb = domain_write_back(domain);
-        let mut wb = wb.lock().unwrap_or_else(PoisonError::into_inner);
-        let domain_sentences = phone_round(&files, &mut wb);
-        for sentence in &domain_sentences {
-            tracing::info!(%domain, when, %sentence, "files: phone round");
-        }
-        sentences.extend(domain_sentences);
-    }
+    let sentences = rounds(platform.as_ref(), &data_dir, &hq, when, || {
+        crate::notes_vault::register(app);
+    });
+    // A role may have followed its folder in the round, and the vaults' own files have come.
     crate::notes_vault::refresh(app);
     crate::sessions_root::refresh(app);
     // What an earlier run waited to send may have gone now.
     crate::picked_ipc::settle();
     sentences
+}
+
+/// From the start on: the launch round, as soon as there are domains to run it over.
+#[cfg(not(desktop))]
+pub(crate) fn begin(app: &tauri::AppHandle) {
+    let _ = APP.set(app.clone());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(hq) = crate::hq_ipc::wait_service().await else {
+            return;
+        };
+        opened(&hq).await;
+        phone_files_all(&app, "launch");
+    });
 }
 
 /// Run a keeper-files round across every held domain on a blocking thread

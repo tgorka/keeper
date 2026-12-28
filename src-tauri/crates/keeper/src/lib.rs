@@ -1574,7 +1574,7 @@ pub fn run_with(mode: Mode) {
                 picked_ipc::begin(&data_dir);
             }
             #[cfg(not(desktop))]
-            files_phone::phone_files_all(app.handle(), "launch");
+            files_phone::begin(app.handle());
 
             // Build the vault registry over the drives that hold a `notes`
             // role (119.4), and tap their folders' watcher.
