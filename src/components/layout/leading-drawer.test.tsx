@@ -18,9 +18,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
   };
 });
 
-import { ADD_MATRIX_ACCOUNT_LABEL } from "@/components/layout/account-footer";
 import { LeadingDrawer } from "@/components/layout/leading-drawer";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ADD_MATRIX_ACCOUNT_LABEL } from "@/lib/account-acts";
 import { accountsStore } from "@/lib/stores/accounts";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { bridgeHealthStore } from "@/lib/stores/bridge-health";

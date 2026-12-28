@@ -56,6 +56,11 @@ export function useAccountStatus(accountId: string): ConnectionStatus | undefine
   return useStore(accountStatusStore, (s) => s.statuses[accountId]);
 }
 
+/** Exact offline-pill copy (UX-DR18) — kept verbatim, wherever the chats are said to be offline: the foot of the menu, the line at the
+ * right of the River's bar, and the phone, whose pull-to-refresh (Story 13.6) resolves its spinner into it. */
+export const OFFLINE_PILL_TEXT =
+  "Offline — showing your local archive. Messages queue until you're back.";
+
 /**
  * Whether the shell offline pill should show: `true` iff there is at least one
  * signed-in account AND every signed-in account's status is exactly `"offline"`.
