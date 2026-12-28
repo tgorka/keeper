@@ -44,8 +44,10 @@
 //! trigger, and a reason nobody read is a reason nobody can act on.
 
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use keeper_core::vm::VoiceStateVm;
+use keeper_recordings::voice::away::Screen;
 use keeper_recordings::voice::banner::{first_word, sentence, should_post, waiting, Banner};
 use keeper_recordings::voice::events::VoiceEventKind;
 use keeper_recordings::voice::island::{word, Word};
@@ -184,6 +186,23 @@ fn on_main(job: impl FnOnce(MainThreadMarker) + Send + 'static) {
     if let Err(error) = result {
         tracing::warn!(%error, "voice banner: could not reach the main thread");
     }
+}
+
+/// Where keeper is, by the system's word; `None` when the main thread does not answer.
+pub async fn screen() -> Option<Screen> {
+    let (say, said) = tokio::sync::oneshot::channel();
+    on_main(move |main| {
+        let state = UIApplication::sharedApplication(main).applicationState();
+        let _ = say.send(if state == UIApplicationState::Active {
+            Screen::Front
+        } else if state == UIApplicationState::Background {
+            Screen::Away
+        } else {
+            Screen::Between
+        });
+    });
+    let said = tokio::time::timeout(Duration::from_secs(5), said).await;
+    said.ok()?.ok()
 }
 
 /// Whether keeper is the app in front. `Inactive` — the lock screen coming

@@ -206,6 +206,10 @@ mod ink_android;
 mod tls_android;
 #[cfg(target_os = "android")]
 mod voice_android;
+// How long the phrase is listened for without keeper on the screen; the rule is
+// `keeper_recordings::voice::away`.
+#[cfg(target_os = "ios")]
+mod voice_away;
 #[cfg(target_os = "ios")]
 mod voice_ios;
 mod wet_ink_ipc;

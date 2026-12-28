@@ -129,6 +129,9 @@ pub async fn app_lifecycle_changed(
             // live pages have not delivered is on the disk before anything else is waited for.
             #[cfg(not(desktop))]
             crate::phone_core::suspended().await;
+            // The phrase is listened for only so long from here; `voice_away` asks the system too.
+            #[cfg(target_os = "ios")]
+            crate::voice_ipc::seen(keeper_recordings::voice::away::Screen::Away);
             // Earliest-wins (Story 14.4): lifecycle reports are not guaranteed
             // strictly alternating, so a duplicate/late `Background` must never
             // overwrite (and thereby shrink) an already-recorded suspension start.

@@ -700,6 +700,48 @@ fn voice_turn_matches_the_stop_phrase_only_while_speaking() {
 
 /// With no stop phrase set, a barge-in that is not a backchannel asks a
 /// question — "stop" included, once the pause's window decides it.
+/// keeper was off the screen for too long: what is being read is read, and nothing more is asked.
+#[test]
+fn voice_shut_turn_hears_no_phrase_and_sends_no_question() {
+    let port = FakePort::default();
+    let mut turn = Turn::new(VoicePlatform::IOS);
+    turn.shut(Some("too long"));
+    let armed = turn.set_wake(Some(phrase("hey nixie")));
+    perform(&armed, &port, turn.wake(), &mut None).expect("armed");
+    turn.drive(TurnEvent::PartialHeard("hey nixie".to_owned()), &port);
+    assert_eq!(turn.state(), &TurnState::Idle);
+
+    // A question begun before, and one over the answer.
+    let answering = [
+        TurnEvent::WakeMatched,
+        TurnEvent::FinalHeard("what time is it".to_owned()),
+        TurnEvent::AnswerDone("noon".to_owned()),
+        TurnEvent::SpeechDetected("and tomorrow".to_owned()),
+    ];
+    for before in [&answering[..1], &answering[..]] {
+        turn.shut(None);
+        drive_all(&mut turn, &port, before);
+        turn.shut(Some("too long"));
+        let effects = turn.drive(TurnEvent::FinalHeard("and tomorrow".to_owned()), &port);
+        assert_eq!(turn.state(), &failed("too long"));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::SendText(_))));
+        assert_eq!(effects.last(), Some(&Effect::ReleaseMicrophone));
+        assert!(!turn.microphone_open() && !turn.armed());
+        assert_eq!(turn.question(), None);
+        assert_eq!(port.calls().last(), Some(&Call::Stop));
+    }
+
+    // The answer itself goes on, and the stop word still ends it.
+    turn.shut(None);
+    drive_all(&mut turn, &port, &answering[..2]);
+    turn.shut(Some("too long"));
+    turn.drive(TurnEvent::AnswerDone("noon".to_owned()), &port);
+    assert_eq!(turn.state(), &TurnState::Speaking);
+    turn.set_stop(Some(stop_phrase("stop")));
+    turn.drive(TurnEvent::SpeechDetected("stop".to_owned()), &port);
+    assert_eq!(turn.state(), &TurnState::Idle);
+}
+
 #[test]
 fn voice_turn_without_a_stop_phrase_treats_stop_as_a_question() {
     let mut turn = Turn::new(VoicePlatform::IOS);

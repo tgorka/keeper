@@ -748,8 +748,8 @@ to finish with the screen locked; the second through fourth by Story 119.5 for
 - Notes live in that drive folder too: list, search, read and edit them here, and saves sync while keeper is in front.
 - The sessions board is here too: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac, with tasks, the self-hosted bridge runner, screen recording and the global summon hotkey.
 - Updates arrive by reinstalling keeper from your Mac — Check for updates in About says when a new version is out — and its signature renews every 7 days.
-- Listening for the wake phrase starts in keeper, and then keeps working with another app in front and with the screen locked; the answer is spoken there too, and saying "stop" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.
-- Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.
+- Listening for the wake phrase starts in keeper, and then keeps working for 15 minutes with another app in front or the screen locked; the answer is spoken there too, and saying "stop" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.
+- Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked, for 15 minutes; then it stops until you open keeper again. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.
 
 > This list is mirrored from `keeper_core::disclosure::IPHONE_LINES`, which is the
 > single source of truth — Rust sends it to the in-app "On this iPhone" disclosure
@@ -839,8 +839,14 @@ listening is switched on while keeper is in front; what iOS supports is a sessio
 keeps running afterwards — with Maps in front, or the screen locked — under
 `UIBackgroundModes: audio`, which the generated project declares. keeper cannot arm
 itself: after a force-quit or a restart, listening is off until you open keeper and
-switch it on again. The orange microphone indicator is the system's and stays lit for
-the whole of an armed session. Recognition is on-device only — a locale whose model is
+switch it on again. An armed phrase also ends by itself 15 minutes after keeper left the
+screen, so that a locked phone does not answer for as long as its battery lasts: the
+microphone is let go, an answer that is being read is read to its end, and a question that
+comes later is not sent. Opening keeper arms it again; the switch is not touched. The rule
+is `keeper_recordings::voice::away`. The system is asked every 15 seconds where keeper is
+(`crates/keeper/src/voice_away.rs`), the time runs from the first moment it was away, and
+of the wall clock and the one that goes on in sleep the longer counts. The orange
+microphone indicator is the system's and stays lit for the whole of an armed session. Recognition is on-device only — a locale whose model is
 not on the phone gets a sentence naming the language to download, never a server round
 trip — because `egress.md` names every destination keeper contacts and Apple's speech
 servers are not on it. The full reasoning, including why this is possible on the phone

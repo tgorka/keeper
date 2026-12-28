@@ -39,6 +39,7 @@
 
 pub mod android;
 pub mod authorization;
+pub mod away;
 pub mod backchannel;
 pub mod banner;
 pub mod end_of_turn;
@@ -479,6 +480,8 @@ pub struct Turn {
     /// Bumped by every move that starts the silence budget afresh
     /// ([`restarts_budget`]): a timer stamped with an older one is spent.
     budget: u64,
+    /// Why no question is taken now ([`Turn::shut`]).
+    shut: Option<&'static str>,
 }
 
 /// What the driver knows about the answer's stream that the table does not.
@@ -524,6 +527,7 @@ impl Turn {
             budget: 0,
             language: String::new(),
             table_event: None,
+            shut: None,
         }
     }
 
@@ -693,6 +697,13 @@ impl Turn {
         effects
     }
 
+    /// Take no phrase and no question from now on, for `reason`, or take them again (`None`). The answer
+    /// being read is read to its end; a question heard over it, or begun before, ends the turn on
+    /// `reason` and is not sent. The device is the caller's to release, with [`Turn::set_wake`].
+    pub fn shut(&mut self, reason: Option<&'static str>) {
+        self.shut = reason;
+    }
+
     /// Apply `event` and return what the shell must do, in order.
     ///
     /// A [`TurnEvent::Level`] never reaches the table: it is recorded for
@@ -715,7 +726,7 @@ impl Turn {
                 Some(wake),
                 _,
                 TurnEvent::PartialHeard(t) | TurnEvent::FinalHeard(t),
-            ) if wake.matches(t) => TurnEvent::WakeMatched,
+            ) if self.shut.is_none() && wake.matches(t) => TurnEvent::WakeMatched,
             (
                 TurnState::Speaking | TurnState::Paused { .. },
                 _,
@@ -769,7 +780,15 @@ impl Turn {
         self.table_event = Some(event.clone());
         let before = std::mem::take(&mut self.state);
         let restart_from = before.clone();
-        let (next, mut effects) = advance(before, event);
+        let (mut next, mut effects) = advance(before, event);
+        let sends = |effect: &Effect| matches!(effect, Effect::SendText(_));
+        if let Some(reason) = self.shut.filter(|_| effects.iter().any(sends)) {
+            effects.retain(|effect| !sends(effect));
+            effects.push(Effect::ReleaseMicrophone);
+            next = TurnState::Failed {
+                reason: reason.to_owned(),
+            };
+        }
         if restarts_budget(&restart_from, &next) {
             self.budget = self.budget.wrapping_add(1);
         }
