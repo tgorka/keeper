@@ -27,6 +27,12 @@
   visibility: hidden;
 }
 
+/* Whole and at once: a control that animates all of itself animates the `visibility` it inherits too, and on a busy machine it stood
+ * there for seconds after the words around it had gone. */
+.room[data-hidden] * {
+  transition: none;
+}
+
 /* ── The river's colours, for the bar and the view on the stone ─────────────────────────────── */
 
 .room-river {

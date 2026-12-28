@@ -5,5 +5,8 @@
 export const SYNC_CONFLICT_TITLE = "Conflict copies";
 export const SYNC_CONFLICT_SENTENCE =
   "This folder and the remote changed the same file. The remote version kept the original name, and your version was saved beside it under the name below. Nothing was overwritten.";
+/** Over the files in two versions on the stone of Sync, where a press on one opens it. */
+export const SYNC_CONFLICT_LEAD =
+  "Two devices changed the same file, and both versions are kept. Press a file to open it.";
 export const SYNC_CONFLICT_NOTE =
   "Delete a copy once you have taken what you need from it — it leaves this list on its own.";

@@ -7,10 +7,15 @@ import { describe, expect, it, vi } from "vitest";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, journeyHoldClose } from "@/lib/ipc/client";
 import { createPageModel } from "@/lib/keeperbook/page-model";
-import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import {
+  landOnRiverNodeNow,
+  requestRiverPlace,
+  resetRequestedPlaceForTest,
+} from "@/lib/places/requested-place";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { refuseInertFocus } from "@/test/inert-focus";
 import { back, forward, settle } from "@/test/river-map-rig";
 import { LeafViewer } from "../leaf-viewer";
 import {
@@ -185,6 +190,50 @@ describe("a page on the writing stone", () => {
     drive.back();
     await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 12_000 });
   }, 25_000);
+});
+
+describe("the question of a page", () => {
+  it.each([
+    "on the stone",
+    "in full screen",
+    "under an answer",
+  ])("has the keyboard, and whoever stays is where they were: %s", async (where) => {
+    const allowInertFocus = refuseInertFocus();
+    try {
+      await atBook();
+      await openPage();
+      lose();
+      draw(1);
+      await settle(100);
+      const found = () =>
+        document.querySelector<HTMLElement>("[data-search-answer] [data-row]") as HTMLElement;
+      let on = () => inBar("More");
+      if (where === "in full screen") {
+        fireEvent.click(inBar("Full screen"));
+        await waitFor(() => expect(room()).toBe("full"));
+      } else if (where === "under an answer") {
+        await hide();
+        await waitFor(() => expect(found()).not.toBeNull());
+        on = found;
+      }
+      act(() => on().focus());
+      expect(on()).toHaveFocus();
+      act(() => requestRiverPlace("recordings"));
+      const asked = await screen.findByRole("alertdialog", {}, { timeout: 5_000 });
+      await waitFor(() =>
+        expect(within(asked).getByRole("button", { name: "Stay" })).toHaveFocus(),
+      );
+      expect(asked.closest("[inert]")).toBeNull();
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      await waitFor(() => expect(on()).toHaveFocus());
+      await settle(120);
+      expect(on()).toHaveFocus();
+    } finally {
+      allowInertFocus();
+      find();
+    }
+  }, 30_000);
 });
 
 describe("a page beside what else there is", () => {

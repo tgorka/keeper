@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use keeper_core_adapter::notes::NotesVaults;
 use keeper_daemon_api::HostState;
@@ -112,6 +112,85 @@ impl StateSlot {
     }
 }
 
+/// The authoritative [`keeper_a2ui::OwnerSnapshot`] for `hq`: who is signed in
+/// plus the monotonic transition epoch of `Hq::paired_owner_snapshot`. With no
+/// `hq` it is nobody once its start is over (`ready`), and not known before.
+#[must_use]
+pub fn typed_owner_snapshot_of(hq: Option<&Hq>, ready: bool) -> keeper_a2ui::OwnerSnapshot {
+    use keeper_a2ui::{OwnerSnapshot, TypedOwner};
+    use keeper_hq_client::PairedOwner;
+    let Some(hq) = hq else {
+        let owner = if ready {
+            TypedOwner::local_unpaired()
+        } else {
+            TypedOwner::unknown()
+        };
+        return OwnerSnapshot::new(owner, 0);
+    };
+    let (paired, epoch) = hq.paired_owner_snapshot();
+    let owner = match paired {
+        PairedOwner::Unknown => TypedOwner::unknown(),
+        PairedOwner::Nobody => TypedOwner::local_unpaired(),
+        PairedOwner::Person { server, actor_id } => TypedOwner::paired(server, actor_id),
+    };
+    OwnerSnapshot::new(owner, epoch)
+}
+
+/// An authoritative [`keeper_a2ui::OwnerProvider`] reading the live `Hq` from
+/// `read_hq` on every call, advancing its snapshot epoch whenever either
+/// `Hq::paired_owner_snapshot`'s epoch moves or the `Hq` instance itself is
+/// replaced. `ready` says whether the start that makes the `Hq` is over.
+#[must_use]
+pub fn typed_owner_provider(
+    read_hq: impl Fn() -> Option<Arc<Hq>> + Send + Sync + 'static,
+    ready: impl Fn() -> bool + Send + Sync + 'static,
+) -> keeper_a2ui::OwnerProvider {
+    struct ObservedOwner {
+        hq_ptr: Option<usize>,
+        hq_epoch: u64,
+        owner: keeper_a2ui::TypedOwner,
+        epoch: u64,
+    }
+    let state: Mutex<Option<ObservedOwner>> = Mutex::new(None);
+    Arc::new(move || {
+        // Asked in this order, so that an `Hq` that comes between the two is no nobody.
+        let ready = ready();
+        let hq = read_hq();
+        let ptr = hq.as_ref().map(|arc| Arc::as_ptr(arc) as usize);
+        let snap = typed_owner_snapshot_of(hq.as_deref(), ready);
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let effective_epoch = match *guard {
+            Some(ref last)
+                if last.hq_ptr == ptr
+                    && last.hq_epoch == snap.epoch
+                    && last.owner == snap.owner =>
+            {
+                last.epoch
+            }
+            Some(ref last) => {
+                let next = last.epoch.saturating_add(1);
+                *guard = Some(ObservedOwner {
+                    hq_ptr: ptr,
+                    hq_epoch: snap.epoch,
+                    owner: snap.owner.clone(),
+                    epoch: next,
+                });
+                next
+            }
+            None => {
+                *guard = Some(ObservedOwner {
+                    hq_ptr: ptr,
+                    hq_epoch: snap.epoch,
+                    owner: snap.owner.clone(),
+                    epoch: snap.epoch,
+                });
+                snap.epoch
+            }
+        };
+        keeper_a2ui::OwnerSnapshot::new(snap.owner, effective_epoch)
+    })
+}
+
 /// Internal handle to `wire/state.db`: either a static lazy slot (embedded app)
 /// or an owned `Arc<StateStore>` (`keeperd`'s stoppable `Headless` instance,
 /// which must drop its SQLite handle cleanly on relock without `Box::leak`).
@@ -149,8 +228,16 @@ impl StateHandle {
 
 /// The `a2ui` module over `slot`: `UNAVAILABLE` until the store is open,
 /// not retryable once its opening has failed.
-pub(crate) fn a2ui_module(slot: A2uiSlot) -> Arc<dyn Module> {
-    Arc::new(keeper_a2ui::A2uiModule::opening(slot.store).with_failure(slot.failed))
+pub(crate) fn a2ui_module(
+    slot: A2uiSlot,
+    owner: Option<keeper_a2ui::OwnerProvider>,
+) -> Arc<dyn Module> {
+    let module = keeper_a2ui::A2uiModule::opening(slot.store).with_failure(slot.failed);
+    let module = match owner {
+        Some(owner) => module.with_owner(owner),
+        None => module,
+    };
+    Arc::new(module)
 }
 
 /// The `a2ui` module over `a2ui`, the companion module over `companion`'s one
@@ -158,13 +245,14 @@ pub(crate) fn a2ui_module(slot: A2uiSlot) -> Arc<dyn Module> {
 /// composition's dispatcher is handed.
 pub(crate) fn extra_modules(
     a2ui: Option<A2uiSlot>,
+    a2ui_owner: Option<keeper_a2ui::OwnerProvider>,
     state: Option<&StateHandle>,
     companion: &CompanionHost,
     messages: &MessagesHost,
     show: &Arc<crate::window::ShowHost>,
 ) -> (Vec<Arc<dyn Module>>, Wired) {
     let mut extra: Vec<Arc<dyn Module>> = Vec::new();
-    extra.extend(a2ui.map(a2ui_module));
+    extra.extend(a2ui.map(|slot| a2ui_module(slot, a2ui_owner)));
     extra.push(companion.module());
     extra.push(messages.module());
     let Some(state) = state else {
@@ -768,8 +856,19 @@ impl Core {
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
         let graph_edits = domains.graph.sender();
+        let a2ui_owner = Some(typed_owner_provider(
+            {
+                let shell = Arc::clone(shell);
+                move || shell.hq()
+            },
+            {
+                let shell = Arc::clone(shell);
+                move || shell.hq_ready()
+            },
+        ));
         let (extra, wired) = extra_modules(
             self.a2ui,
+            a2ui_owner,
             self.state.as_ref(),
             &self.companion,
             &self.messages,
@@ -1010,5 +1109,26 @@ impl Dispatch for LiveDispatch {
 
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
         Dispatch::describe(&self.0.call_dispatcher(), door, detail)
+    }
+}
+
+#[cfg(test)]
+mod typed_owner_tests {
+    use super::*;
+
+    #[test]
+    fn with_no_client_it_is_nobody_once_the_start_is_over_and_unknown_before() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = typed_owner_provider(|| None, {
+            let started = Arc::clone(&started);
+            move || started.load(std::sync::atomic::Ordering::Acquire)
+        });
+        let before = provider();
+        assert!(!before.owner.is_known());
+        assert_eq!(provider(), before, "asking again changes nothing");
+        started.store(true, std::sync::atomic::Ordering::Release);
+        let after = provider();
+        assert_eq!(after.owner, keeper_a2ui::TypedOwner::local_unpaired());
+        assert!(after.epoch > before.epoch);
     }
 }

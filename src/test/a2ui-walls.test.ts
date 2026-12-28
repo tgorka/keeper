@@ -363,6 +363,17 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     expect(violations[0]).toContain(`${file}:1 ${what}`);
   });
 
+  it("lets a panel's typed text be asked for as keeper closes, by a module that reaches nothing", () => {
+    const files = tree();
+    const asked = "src/lib/work-at-close.ts";
+    const app = "src/lib/stores/a2ui-app.ts";
+    const edges = (file: string) =>
+      scan(file, files.get(file) ?? "").flatMap((found) => found.specifier ?? []);
+    expect(edges(app)).toContain("@/lib/work-at-close");
+    expect(files.has(asked)).toBe(true);
+    expect(edges(asked)).toEqual([]);
+  });
+
   it("guards the a2ui hooks and ipc helpers too (review (Neon) minor 4)", () => {
     const seen = [...tree().keys()].filter(walled);
     expect(seen).toContain("src/hooks/use-a2ui-surfaces.ts");

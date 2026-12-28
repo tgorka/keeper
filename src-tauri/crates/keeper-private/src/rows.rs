@@ -80,6 +80,8 @@ pub(crate) struct Text {
 pub(crate) struct RowsMeta {
     /// Every node and entry id present in the snapshot.
     pub(crate) known: HashSet<String>,
+    /// Every tag id present in `kg_tags` in the snapshot.
+    pub(crate) known_tags: HashSet<String>,
     /// File entry ids whose names can hold a tag.
     pub(crate) readable: HashSet<String>,
     /// Current name, kind, content and size of every known entry.
@@ -172,7 +174,7 @@ impl Rows {
         read.tagged = two(&row, "tagged")?;
         read.bound = two(&row, "bound")?;
         read.rooms = two(&row, "rooms")?;
-        read.meta = Arc::new(build_meta(columns, &read.entries, &read.nodes));
+        read.meta = Arc::new(build_meta(columns, &read.entries, &read.nodes, &read.tags));
         Ok((read, revision))
     }
 
@@ -202,10 +204,15 @@ fn build_meta(
     columns: HashMap<String, Vec<String>>,
     entries: &[Entry],
     nodes: &[Node],
+    tags: &[(String, String)],
 ) -> RowsMeta {
     let mut known = HashSet::with_capacity(nodes.len() + entries.len());
     for node in nodes {
         known.insert(node.id.clone());
+    }
+    let mut known_tags = HashSet::with_capacity(tags.len());
+    for (id, _) in tags {
+        known_tags.insert(id.clone());
     }
     let mut readable = HashSet::new();
     let mut entry_meta = HashMap::with_capacity(entries.len());
@@ -226,6 +233,7 @@ fn build_meta(
     }
     RowsMeta {
         known,
+        known_tags,
         readable,
         entry_meta,
         columns,

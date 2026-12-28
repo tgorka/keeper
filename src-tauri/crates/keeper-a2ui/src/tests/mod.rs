@@ -10,6 +10,7 @@ mod module;
 mod saved;
 mod store;
 mod sync;
+mod typed;
 mod vectors;
 
 use std::path::Path;

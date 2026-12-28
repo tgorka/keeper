@@ -472,10 +472,16 @@ fn without_the_graph_nobodys_answer_is_no_leave() {
     dev.replica.hold_name(DOMAIN, "keeper:written");
     let before = world.store.store_bytes_received();
     let file = dev.source(THEIRS);
+    // The store is reached, and the server that knows of the mark is not.
+    dev.replica.set_online(false);
     let put = files.put(&file, &note(), &mut |_| {}).expect("a put");
     assert_eq!((put.outcome, put.held), (PutOutcome::Queued, true));
     assert_eq!(world.store.store_bytes_received(), before);
     assert_eq!(world.holds(), cid(MINE));
+    // It is, and there is no node of the file: that is an answer.
+    dev.replica.set_online(true);
+    files.flush().expect("a flush");
+    assert_eq!(world.holds(), cid(THEIRS));
 }
 
 /// Refused only when it was asked again: the person's bytes stay in the queue,

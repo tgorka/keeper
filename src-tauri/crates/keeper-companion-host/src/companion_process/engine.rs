@@ -44,8 +44,11 @@ fn children(name: &str) -> Vec<i32> {
     .collect()
 }
 
-/// Whether process `id` has something in `dir` open.
+/// Whether process `id` has something in `dir` open. The system names what is
+/// open by its real place, so `dir` is looked up first: it may lie behind a link.
 fn holds(id: i32, dir: &Path) -> bool {
+    let real = std::fs::canonicalize(dir);
+    let dir = real.as_deref().unwrap_or(dir);
     let open = std::fs::read_dir(format!("/proc/{id}/fd"));
     open.into_iter()
         .flatten()
@@ -137,6 +140,11 @@ mod tests {
         let own = i32::try_from(std::process::id()).expect("an id");
         assert!(holds(own, dir.path()));
         assert!(keeping(dir.path()).is_empty(), "no process of the engine's");
+        let other = tempfile::tempdir().expect("dir");
+        let link = other.path().join("data");
+        std::os::unix::fs::symlink(dir.path(), &link).expect("a link");
+        assert!(holds(own, &link), "a folder behind a link is the same one");
+        assert!(!holds(own, other.path()));
         drop(kept);
         assert!(!holds(own, dir.path()));
 
