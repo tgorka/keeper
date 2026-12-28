@@ -40,12 +40,13 @@ export const keeper = {
   /** The writes that wait for the disk, while it takes its time. */
   waits: null as (() => void)[] | null,
   pages: new Map<number, (said: EditsWordVm) => void>(),
+  next: 7,
   say: (_: EditsWordVm) => {},
 };
 const onDisk = () => [...keeper.disk.values()].filter(({ turn }) => turn === keeper.turn);
 
 type Report = Parameters<typeof ipc.windowReportEdits>[0];
-function takes(page: number, { turn, texts, ended, refused, loose }: Report) {
+function takes({ page, turn, texts, ended, refused, loose }: Report) {
   if (keeper.isFull) {
     const failed = texts.map(({ id, name }) => ({ id, name, reason: "the disk is full" }));
     return { confirmedIds: [], failed, removalError: null };
@@ -61,8 +62,8 @@ function takes(page: number, { turn, texts, ended, refused, loose }: Report) {
     if ((disk.get(id)?.text.version ?? 0) <= version) disk.delete(id);
   }
   for (const id of loose) delete disk.get(id)?.heldBy;
-  // What is in no editor any more is offered from now on: keeper says so to its pages.
-  if (loose.length > 0) {
+  // What is in no editor any more is offered from now on, and what one page refused no more: keeper says so to its pages.
+  if (loose.length + refused.length > 0) {
     setTimeout(() => {
       for (const say of keeper.pages.values()) say({ kind: "look", turn: keeper.turn });
     });
@@ -70,36 +71,38 @@ function takes(page: number, { turn, texts, ended, refused, loose }: Report) {
   return { confirmedIds: texts.map(({ id }) => id), failed: [], removalError: null };
 }
 
-/** keeper is there for the window whose calls `of` are, as page `page`. */
-export function serves(of: typeof ipc, page: number) {
-  const opened = () => ({
-    page,
-    turn: keeper.turn,
-    texts: onDisk()
-      .filter(({ heldBy }) => heldBy === undefined || heldBy === page || !keeper.pages.has(heldBy))
-      .map(({ text }) => text),
-    ofNobody: false,
-    strangers: false,
-    unread: null,
-  });
-  vi.mocked(of.windowEditsOpen).mockImplementation(async (hears) => {
+const PAGE = 7;
+/** What `page` is offered: also what a page has that is gone by now. */
+const opened = (page: number) => ({
+  page,
+  turn: keeper.turn,
+  texts: onDisk()
+    .filter(({ heldBy }) => heldBy === undefined || heldBy === page || !keeper.pages.has(heldBy))
+    .map(({ text }) => text),
+  ofNobody: false,
+  strangers: false,
+  unread: null,
+});
+/** keeper answers its pages: there is one, and `next` says the number of another that opens. */
+function serves() {
+  vi.mocked(ipc.windowEditsOpen).mockImplementation(async (hears) => {
+    const page = keeper.next;
     // The page that had this number is gone, and holds nothing.
     for (const one of keeper.disk.values()) if (one.heldBy === page) delete one.heldBy;
     keeper.pages.set(page, hears);
     if (page === PAGE) keeper.say = hears;
-    return opened();
+    return opened(page);
   });
-  vi.mocked(of.windowEditsLook).mockImplementation(async () => opened());
-  vi.mocked(of.windowReportEdits).mockImplementation(
+  vi.mocked(ipc.windowEditsLook).mockImplementation(async (page) => opened(page));
+  vi.mocked(ipc.windowReportEdits).mockImplementation(
     async (report) =>
       await new Promise((done) => {
-        const take = () => done(takes(page, report));
+        const take = () => done(takes(report));
         if (keeper.waits === null) take();
         else keeper.waits.push(take);
       }),
   );
 }
-const PAGE = 7;
 
 /** A window of keeper's: what a person writes in goes down with their turn. */
 export function Page({ children }: { children?: ReactNode }) {
@@ -116,9 +119,9 @@ export const type = (field: HTMLElement, value: string) =>
 export const settled = () => act(async () => void (await new Promise((done) => setTimeout(done))));
 
 /** Ask the page as keeper quits: whether it says that all is kept. */
-export async function asked(kind: "quitting" | "locking") {
+export async function asked(kind: "quitting" | "locking", page = PAGE) {
   vi.mocked(ipc.windowEditsTold).mockClear();
-  await act(async () => keeper.say({ kind, page: PAGE, token: 1 }));
+  await act(async () => keeper.pages.get(page)?.({ kind, page, token: 1 }));
   await waitFor(() => expect(ipc.windowEditsTold).toHaveBeenCalled());
   return vi.mocked(ipc.windowEditsTold).mock.lastCall?.[2];
 }
@@ -134,11 +137,15 @@ export const MOMENTS = [
   "while its write is under way",
   "just as it was typed",
 ] as const;
-/** Come to `moment` with what was typed, `then` do something, and wait until all is over: what was offered to the person since. */
-export async function at(moment: (typeof MOMENTS)[number], then: () => unknown): Promise<string[]> {
+/** Come to `moment` with what was typed in `page`, `then` do something, and wait until all is over: what was offered here since. */
+export async function at(
+  moment: (typeof MOMENTS)[number],
+  then: () => unknown,
+  page = PAGE,
+): Promise<string[]> {
   if (moment === "after keeper asked for it") {
     // keeper was about to quit, and the person stayed.
-    expect(await asked("quitting")).toBe(true);
+    expect(await asked("quitting", page)).toBe(true);
     expect(kept()).toHaveLength(1);
   } else if (moment === "once it is written") {
     await pauses();
@@ -208,9 +215,9 @@ export function begins() {
   resetDraftWritesForTest();
   resetKeptTextsForTest();
   resetCoreClientForTest(core({}));
-  Object.assign(keeper, { turn: ANA, isFull: false, waits: null });
+  Object.assign(keeper, { turn: ANA, isFull: false, waits: null, next: PAGE });
   for (const all of [keeper.disk, keeper.over, keeper.pages]) all.clear();
-  serves(ipc, PAGE);
+  serves();
 }
 
 /** After each test. */

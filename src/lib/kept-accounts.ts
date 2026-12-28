@@ -43,6 +43,18 @@ export function isOffered(nodeId: string, accounts: readonly AccountVm[]): boole
 // ── The accounts whose texts are over ────────────────────────────────────────────────────────
 
 const NOTED = "keeper:kept-texts:ended-accounts";
+/** A name as it is noted (cyrb53): it stays here after its account is gone, and need not be read there. */
+function fingerprint(name: string): string {
+  let [one, two] = [0xdeadbeef, 0x41c6ce57];
+  for (let at = 0; at < name.length; at += 1) {
+    const unit = name.charCodeAt(at);
+    one = Math.imul(one ^ unit, 2654435761);
+    two = Math.imul(two ^ unit, 1597334677);
+  }
+  one = Math.imul(one ^ (one >>> 16), 2246822507) ^ Math.imul(two ^ (two >>> 13), 3266489909);
+  two = Math.imul(two ^ (two >>> 16), 2246822507) ^ Math.imul(one ^ (one >>> 13), 3266489909);
+  return (4294967296 * (2097151 & two) + (one >>> 0)).toString(36);
+}
 /** `asked` until the sign-out went through: then they are `over`. */
 type End = "asked" | "over";
 
@@ -82,7 +94,7 @@ export const followEnds = (follower: () => void) => void followers.add(follower)
 export function isEnded(nodeId: string): boolean {
   if (ends.size === 0) return false;
   const owners = ownersOf(nodeId);
-  return owners.length > 0 && owners.every((owner) => ends.get(owner) === "over");
+  return owners.length > 0 && owners.every((owner) => ends.get(fingerprint(owner)) === "over");
 }
 
 /** Another window may have noted something: read it again. */
@@ -97,7 +109,9 @@ export function endsAccount(accountId: string): (isOver: boolean) => void {
   const userId = names.get(accountId);
   // Signed in here twice, the other one still is.
   const isTwice = accounts.some((one) => one.userId === userId && one.accountId !== accountId);
-  const owners = userId === undefined || isTwice ? [accountId] : [accountId, userId];
+  const owners = (userId === undefined || isTwice ? [accountId] : [accountId, userId]).map(
+    fingerprint,
+  );
   note((all) => {
     for (const owner of owners) all.set(owner, "asked");
   });
@@ -119,7 +133,11 @@ export function accountsRestored(accounts: readonly AccountVm[]): void {
   note((all) => {
     for (const [owner, end] of all) {
       if (end !== "asked") continue;
-      if (accounts.some((one) => one.userId === owner || one.accountId === owner))
+      if (
+        accounts.some(
+          (one) => fingerprint(one.userId) === owner || fingerprint(one.accountId) === owner,
+        )
+      )
         all.delete(owner);
       else all.set(owner, "over");
     }
@@ -133,9 +151,12 @@ accountsStore.subscribe(({ accounts }, before) => {
   );
   for (const { accountId, userId } of come) names.set(accountId, userId);
   // They are here again: what they type from now on is theirs to keep.
-  if (come.some(({ userId }) => ends.get(userId) === "over")) {
+  const back = come
+    .map(({ userId }) => fingerprint(userId))
+    .filter((one) => ends.get(one) === "over");
+  if (back.length > 0) {
     note((all) => {
-      for (const { userId } of come) if (all.get(userId) === "over") all.delete(userId);
+      for (const one of back) all.delete(one);
     });
   }
 });

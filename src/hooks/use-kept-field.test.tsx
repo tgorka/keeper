@@ -229,7 +229,7 @@ describe("an editor that comes back", () => {
     act(() => leaveKeepingDrafts(() => rerender(elsewhere)));
     // Its copy stays while nobody shows it, offered to nobody, and what is newer is asked for as well.
     expect(told()).toEqual([[ANA, ["typed"], 0]]);
-    await writeAllNow("lock");
+    await writeAllNow("quit");
     expect(untold()[0].texts).toMatchObject([{ id, text: "typed on" }]);
     expect(offers()).toEqual([]);
     rerender(drawn(""));
@@ -244,7 +244,7 @@ describe("an editor that comes back", () => {
   it("is over where it was sent after the editor had gone", async () => {
     const { rerender } = render(drawn("typed"));
     rerender(elsewhere);
-    await writeAllNow("lock");
+    await writeAllNow("quit");
     expect(told()).toEqual([[ANA, ["typed"], 0]]);
     act(() => wasSent("form"));
     expect(told()).toEqual([[ANA, [], 1]]);

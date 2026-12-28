@@ -247,7 +247,7 @@ export function ApprovalPane() {
       if (nextBody === draft.body) {
         return;
       }
-      // One that is refused waits there, and is asked for again when keeper quits or locks.
+      // One that is refused waits there, and is asked for again when keeper quits.
       saveDraft(draft.accountId, draft.roomId, nextBody, `Draft for ${draft.displayName}`).catch(
         sayFailure("approval.saveEdit", "keeper couldn't save the draft."),
       );

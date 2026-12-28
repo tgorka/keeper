@@ -278,8 +278,9 @@ function SignOutDialog({
             ) : (
               <>
                 You'll be signed out of {userId} on this device. Your local archive stays on this
-                Mac and your other accounts keep syncing. Content that was never synced and
-                decrypted before you sign out is not recoverable.
+                Mac and your other accounts keep syncing. What you typed and have not sent stays on
+                this device too, and only this account sees it when you sign in again. Content that
+                was never synced and decrypted before you sign out is not recoverable.
               </>
             )}
           </AlertDialogDescription>

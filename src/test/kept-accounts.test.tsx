@@ -14,12 +14,32 @@ import { useSignOut } from "@/hooks/use-sign-out";
 import * as ipc from "@/lib/ipc/client";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
 import { conversationRoom } from "@/lib/ipc/messenger/window";
-import { accountsRestored, isEnded, ofAccounts, readEndsAgain } from "@/lib/kept-accounts";
+import {
+  accountsRestored,
+  endsAccount,
+  isEnded,
+  nameAccount,
+  ofAccounts,
+  readEndsAgain,
+  resetKeptAccountsForTest,
+} from "@/lib/kept-accounts";
 import { resetKeptBetweenForTest } from "@/lib/kept-between";
 import { resetKeptTextsForTest, untold } from "@/lib/kept-texts";
 import { accountsStore } from "@/lib/stores/accounts";
 import { accountEnded, followRoom } from "@/lib/stores/one-room";
-import { account, asked, begins, ends, keeper, kept, Page, settled, type } from "./answer-rig";
+import {
+  account,
+  asked,
+  at,
+  begins,
+  ends,
+  keeper,
+  kept,
+  MOMENTS,
+  Page,
+  settled,
+  type,
+} from "./answer-rig";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof ipc>()),
@@ -55,6 +75,15 @@ const signOut = async (deleteArchive: boolean) => {
   await act(async () => await result.current("a", { deleteArchive }));
   await settled();
 };
+/** Another window's note that Ana's account signed out with its archive, as it stands on the device. */
+function noted() {
+  const all = vi.spyOn(localStorage, "setItem");
+  endsAccount("a")(true);
+  const [key, value] = all.mock.lastCall as [string, string];
+  resetKeptAccountsForTest();
+  nameAccount("a", "@ana:h");
+  localStorage.setItem(key, value);
+}
 /** keeper starts again: only its disk, and what the page noted on it, is as before. */
 async function restarts(accounts: readonly ipc.AccountVm[], isRestored = true) {
   cleanup();
@@ -134,30 +163,27 @@ const PLACES: [string, () => ReactNode, () => HTMLElement | Promise<HTMLElement>
 ];
 
 describe.each(PLACES)("%s", (_, draw, field) => {
-  const written = async () => {
+  it.each(
+    MOMENTS,
+  )("goes with the archive of its account, from the disk and from every list, %s", async (moment) => {
     render(<Page>{draw()}</Page>);
     await settled();
     type(await field(), WORDS);
-    await settled();
-    expect(await asked("quitting")).toBe(true);
-    expect(kept()).toHaveLength(1);
-  };
-
-  it("goes with the archive of its account, from the disk and from every list", async () => {
-    await written();
-    await signOut(true);
+    await at(moment, () => signOut(true));
     expect(kept()).toEqual([]);
     // What the editor still has of it is not kept again.
-    await asked("locking");
+    await asked("quitting");
     expect(kept()).toEqual([]);
     act(() => accountsStore.getState().addAccount(account("b", "@bo:h")));
     await restarts([account("b", "@bo:h")]);
     expect(list()).toBeNull();
   });
 
-  it("stays after a plain sign-out, for that account alone", async () => {
-    await written();
-    await signOut(false);
+  it.each(MOMENTS)("stays after a plain sign-out, for that account alone, %s", async (moment) => {
+    render(<Page>{draw()}</Page>);
+    await settled();
+    type(await field(), WORDS);
+    await at(moment, () => signOut(false));
     await restarts([account("b", "@bo:h")]);
     expect(kept()).toHaveLength(1);
     expect(list()).toBeNull();
@@ -232,11 +258,11 @@ it("ends what the messages window itself holds, as it hears that the account is 
   await asked("quitting");
   expect(kept()).toHaveLength(1);
   // Noted by the main window; this one hears of the sign-out from Rust.
-  localStorage.setItem("keeper:kept-texts:ended-accounts", '[["@ana:h","over"]]');
+  noted();
   act(() => accountEnded("a"));
   await settled();
   expect(kept()).toEqual([]);
-  expect(await asked("locking")).toBe(true);
+  expect(await asked("quitting")).toBe(true);
   expect(kept()).toEqual([]);
 });
 
@@ -267,7 +293,7 @@ it("keeps what the account types once it is signed in again", async () => {
 
 it("leaves a text of no account, and one whose other account is still here, as they are", () => {
   act(() => accountsRestored([]));
-  localStorage.setItem("keeper:kept-texts:ended-accounts", '[["@ana:h","over"]]');
+  noted();
   readEndsAgain();
   expect(isEnded("matrix:@ana:h")).toBe(true);
   expect(isEnded("matrix:@ana:h @ana:work")).toBe(false);

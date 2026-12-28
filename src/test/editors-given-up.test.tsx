@@ -434,7 +434,7 @@ describe("a program's draft that the person changed", () => {
 
   it("keeps their words where another window is done with the draft, or it is too old", async () => {
     const fake = await changed();
-    await asked("locking");
+    await asked("quitting");
     expect(kept()).toHaveLength(1);
     await settledElsewhere(fake);
     expect(kept()).toHaveLength(1);
@@ -450,7 +450,7 @@ describe("a program's draft that the person changed", () => {
 
   it("is over with the draft where this window discards it", async () => {
     await changed();
-    await asked("locking");
+    await asked("quitting");
     restForTest();
     await act(async () => press("Discard"));
     await waitFor(() => expect(kept()).toEqual([]));

@@ -276,7 +276,7 @@ export interface PlaceField {
   value: string;
   placeholder?: string;
   change(value: string): void;
-  /** Who answers for what is typed here when keeper quits or locks. Without it keeper does not say that all is kept. */
+  /** Who answers for what is typed here when keeper quits. Without it keeper does not say that all is kept. */
   typed?: FieldMark;
 }
 

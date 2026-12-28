@@ -1,7 +1,10 @@
 /**
- * Every field a person can type in, by who answers for its words when keeper quits or locks (`src/lib/field-marks.ts`, `src/lib/typed-fields.ts`). Whoever
+ * Every field a person can type in, by who answers for its words when keeper quits (`src/lib/field-marks.ts`, `src/lib/typed-fields.ts`). Whoever
  * adds one decides that here: it keeps its words (`use-kept-field.ts`, and nothing to write here), or it stands on one of these
  * short lists with the reason.
+ *
+ * It reads the source and knows a field by its name: one that is drawn under another name (`const Field = Input`) goes unseen. What is
+ * typed there is not lost sight of in the page: `typed-fields.ts` looks at every field, and says of one without a mark that it is not kept.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -20,30 +23,53 @@ function sources(dir = src): string[] {
 
 type Counts = Record<string, number>;
 
-/** Marked `KEPT` by hand: where its words are kept. Each names what registers it. */
-const KEPT_BY: Record<string, string> = {
-  "components/approval/drafted-section.tsx": "lib/stores/proposed-drafts.ts: keepsTextsOf(",
-  "components/chat/composer.tsx": "components/chat/composer.tsx: writesWhenAsked(",
-  "components/companion-chat/companion-chat.tsx":
+/** Marked `KEPT` by hand, and how often: where its words are kept. Each names what registers it. */
+const KEPT_BY: Record<string, [number, string]> = {
+  "components/approval/drafted-section.tsx": [1, "lib/stores/proposed-drafts.ts: keepsTextsOf("],
+  "components/chat/composer.tsx": [1, "components/chat/composer.tsx: writesWhenAsked("],
+  "components/companion-chat/companion-chat.tsx": [
+    1,
     "components/companion-chat/companion-chat.tsx: writesWhenAsked(",
-  "components/graph-journey/rules-dialog.tsx":
+  ],
+  "components/graph-journey/rules-dialog.tsx": [
+    1,
     "components/graph-journey/rules-dialog.tsx: <KeepsText",
-  "components/graph/node-panel.tsx": "components/graph/node-panel.tsx: useKeptDraft(",
-  "components/keeperbook/page/text-editor.tsx":
+  ],
+  "components/graph/node-panel.tsx": [2, "components/graph/node-panel.tsx: useKeptDraft("],
+  "components/keeperbook/page/text-editor.tsx": [
+    1,
     "lib/keeperbook/session/open-page.ts: writesWhenAsked(keepAll)",
-  "components/notes/note-editor.tsx": "hooks/use-notes-body.ts: writesWhenAsked(",
-  "components/recording/recording-meta-card.tsx": "lib/stores/recording-meta.ts: keepsTextsOf(",
-  "components/recording/recording-note-stub.tsx":
+  ],
+  "components/notes/note-editor.tsx": [1, "hooks/use-notes-body.ts: writesWhenAsked("],
+  // On the form, for the fields in it.
+  "components/recording/recording-meta-card.tsx": [
+    0,
+    "lib/stores/recording-meta.ts: keepsTextsOf(",
+  ],
+  "components/recording/recording-note-stub.tsx": [
+    1,
     "components/recording/recording-note-stub.tsx: writesWhenAsked(",
-  "components/rooms/room-view.tsx": "components/rooms/room-view.tsx: writesWhenAsked(",
-  "components/viewers/comments/comments-panel.tsx":
+  ],
+  "components/rooms/room-view.tsx": [1, "components/rooms/room-view.tsx: writesWhenAsked("],
+  "components/viewers/comments/comments-panel.tsx": [
+    1,
     "components/viewers/comments/comments-panel.tsx: .rescue(",
+  ],
   // An editor of files: whoever draws it has the text.
-  "components/viewers/markdown-preview.ts": "components/viewers/use-text-file.ts: useKeptDraft(",
-  "components/viewers/raw-rendered-view.tsx": "components/viewers/use-text-file.ts: useKeptDraft(",
-  "components/viewers/text-editor-host.ts": "components/viewers/use-text-file.ts: useKeptDraft(",
-  "lib/places/workflows-form.ts": "lib/places/workflows-form.ts: writesWhenAsked(",
-  "lib/places/workflows-model.ts": "lib/places/workflows-form.ts: writesWhenAsked(",
+  "components/viewers/markdown-preview.ts": [
+    1,
+    "components/viewers/use-text-file.ts: useKeptDraft(",
+  ],
+  "components/viewers/raw-rendered-view.tsx": [
+    1,
+    "components/viewers/use-text-file.ts: useKeptDraft(",
+  ],
+  "components/viewers/text-editor-host.ts": [
+    1,
+    "components/viewers/use-text-file.ts: useKeptDraft(",
+  ],
+  "lib/places/workflows-form.ts": [1, "lib/places/workflows-form.ts: writesWhenAsked("],
+  "lib/places/workflows-model.ts": [5, "lib/places/workflows-form.ts: writesWhenAsked("],
 };
 
 /** The fields of these stand in a form that has the mark. */
@@ -166,6 +192,8 @@ const SAID_NOT_TO_BE_KEPT: Record<string, [number, string]> = {
 
 const FIELD =
   /<(?:textarea|Textarea|input|Input|InputGroupInput|InputGroupTextarea|CommandInput)(?=[\s/>])/g;
+/** A text that is no field and is typed in all the same. */
+const EDITED = /\scontentEditable(?=[\s=/>])(?!=\{false\}|="false")|HTML_PANE_/;
 /** Not typed in. */
 const NO_TEXT = /\stype="(?:checkbox|radio|file|range|color|hidden)"|\sreadOnly(?=\s|\/|>)/;
 /** Says by itself that it asks for something. */
@@ -208,14 +236,15 @@ function placeFieldsOf(text: string): Says[] {
 }
 
 /** The fields of a file: those drawn by React, those of a code editor or made by hand, and a place's own. */
-function fieldsOf(file: string): Says[] {
-  const text = read(file).replace(/(?<=^|[\s{])\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
-  if (file.startsWith("lib/places/")) return placeFieldsOf(text);
+const fieldsOf = (file: string): Says[] => fieldsIn(file, read(file));
+function fieldsIn(file: string, source: string): Says[] {
+  const text = source.replace(/(?<=^|[\s{])\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+  const ofPlaces = file.startsWith("lib/places/") ? placeFieldsOf(text) : [];
   const tagsOf = (tag: RegExp) => [...text.matchAll(tag)].map(({ index }) => tagAt(text, index));
   const drawn = file.endsWith(".tsx")
     ? [
         ...tagsOf(FIELD).filter((tag) => !NO_TEXT.test(tag)),
-        ...tagsOf(/<div(?=\s)/g).filter((tag) => /\scontentEditable(?=\s)|HTML_PANE_/.test(tag)),
+        ...tagsOf(/<[a-z]\w*(?=\s)/g).filter((tag) => EDITED.test(tag)),
       ]
     : [];
   // A code editor, or a field made without React, takes from here what a text field turns off.
@@ -224,10 +253,11 @@ function fieldsOf(file: string): Says[] {
       /\.\.\.NO_TEXT_SUBSTITUTION_ATTRIBUTES,\s*(?:\.\.\.(\w+))?|\(NO_TEXT_SUBSTITUTION_ATTRIBUTES\),/g,
     ),
   ].map(([, mark = "none"]) => mark as Says);
-  const made = [...text.matchAll(/withoutTextSubstitution\(input\);\n(.*)\n/g)].map(
-    ([, next]): Says => (next.includes("SAVED_ON_LEAVING") ? "saves" : "none"),
-  );
-  return [...drawn.map(saysOf), ...editors, ...made];
+  // What stands in the ten lines after it says what it is.
+  const made = [...text.matchAll(/createElement\("(?:input|textarea)"\);\n((?:.*\n){0,10})/g)]
+    .filter(([, then]) => !/\.type = "(?:checkbox|radio|file|range|color)"/.test(then))
+    .map(([, then]): Says => (then.includes("SAVED_ON_LEAVING") ? "saves" : "none"));
+  return [...ofPlaces, ...drawn.map(saysOf), ...editors, ...made];
 }
 
 const FIELDS = new Map(sources().map((file) => [file, fieldsOf(file)]));
@@ -273,18 +303,27 @@ it("knows every secret by name", () => {
 });
 
 it("has somebody who registered behind every field that is called kept", () => {
-  expect(Object.keys(count("KEPT")).sort()).toEqual(
-    Object.keys(KEPT_BY)
-      .filter((file) => file !== "components/recording/recording-meta-card.tsx")
-      .sort(),
-  );
-  for (const [file, by] of Object.entries(KEPT_BY)) {
+  const { "components/recording/recording-meta-card.tsx": _, ...marked } = numbers(KEPT_BY);
+  expect(count("KEPT")).toEqual(marked);
+  for (const [file, [, by]] of Object.entries(KEPT_BY)) {
     const [where, what] = by.split(": ");
     expect(read(where), `${file} is kept by ${by}`).toContain(what);
   }
   for (const [file, says] of FIELDS) {
     if (says.includes("editor")) expect(read(file), file).toMatch(/\buseKeptField\(/);
   }
+});
+
+it("sees a field however it is made", () => {
+  const says = (file: string, text: string) => fieldsIn(file, text);
+  expect(says("a.tsx", "<p contentEditable={true} />")).toEqual(["none"]);
+  expect(says("a.tsx", '<p contentEditable="plaintext-only" {...KEPT} />')).toEqual(["KEPT"]);
+  expect(says("a.tsx", "<p contentEditable={false} />")).toEqual([]);
+  expect(says("lib/places/a.tsx", "<Input value={a} />")).toEqual(["none"]);
+  expect(
+    says("a.ts", 'const it = document.createElement("textarea");\nroot.append(it);\n'),
+  ).toEqual(["none"]);
+  expect(says("a.ts", 'const box = createElement("input");\nbox.type = "checkbox";\n')).toEqual([]);
 });
 
 it("fails for a field that nobody decided on", () => {
