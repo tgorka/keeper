@@ -620,6 +620,28 @@ describe("an act that ends after what it was done in is gone", () => {
   });
 });
 
+describe("a restore that is refused after its state was closed", () => {
+  it("is said over the window, by the state's name", async () => {
+    await begin();
+    await act(async () => fireEvent.click(row("First sweep")));
+    const { call } = store.transport;
+    let refuse = () => {};
+    store.transport.call = (async (operation: string, input: unknown) => {
+      if (operation === "a2ui.surface_restore") {
+        await new Promise<void>((resolve) => {
+          refuse = resolve;
+        });
+        throw { code: "CONFLICT", reason: "a2ui_surface_limit", message: "", retryable: false };
+      }
+      return (call as (operation: string, input: unknown) => Promise<unknown>)(operation, input);
+    }) as never;
+    await press("Restore beside");
+    await press("Saved states", document.querySelector("[data-saved-state]") as HTMLElement);
+    await act(async () => refuse());
+    await over("“First sweep” was not restored. As many agent surfaces are open as keeper holds.");
+  });
+});
+
 describe("a list that is slow to be read again", () => {
   it("holds up neither the sentence nor Undo nor the next act", async () => {
     await begin();
