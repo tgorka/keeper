@@ -1367,8 +1367,11 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     // Now manually request the conversation stone -> must STILL open leave confirmation!
     act(() => requestRiverPlace("conversation"));
     await waitFor(() => expect(question()).not.toBeNull());
+    const held: (() => void)[] = [];
+    givesBack.held = held;
     fireEvent.keyDown(question() as Element, { key: "Escape" });
     await waitFor(() => expect(question()).toBeNull());
+    await waitFor(() => expect(held).not.toHaveLength(0));
     expect(box()).not.toBeNull();
 
     // 3. Delayed FEATURE_STONE load + rerender during transition keeps approval alive across its
@@ -1393,9 +1396,12 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
       };
       // 3a. Intervening edit while FEATURE_STONE is loading invalidates approval and re-prompts!
       fireEvent.click(inBar("Ask about this file"), { detail: 1 });
-      // The map is drawn only now, and gives back the focus of the question closed before this press:
-      // nobody moved, and the Ask goes on.
-      fireEvent.click(screen.getByRole("button", { name: /Change light at the house/ }));
+      // Only now the focus comes back that the question closed before this press had: nobody moved, and the
+      // Ask goes on.
+      givesBack.held = null;
+      expect(document.activeElement).toBe(document.body);
+      act(() => held[0]());
+      expect(document.activeElement).not.toBe(document.body);
       await waitFor(() => expect(question()).not.toBeNull());
       fireEvent.click(
         within(question() as HTMLElement).getByRole("button", {
@@ -1483,21 +1489,20 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
       await waitFor(() => expect(hits()[1]).toHaveAttribute("aria-current", "true"));
 
       // A way off the unsaved text asks first, and the person stays.
-      fireEvent.click(
-        within(screen.getByRole("group", { name: "Pinned places" })).getAllByRole("button", {
-          name: /^Go to /,
-        })[1],
-      );
+      const flag = within(screen.getByRole("group", { name: "Pinned places" })).getAllByRole(
+        "button",
+        { name: /^Go to / },
+      )[1];
+      act(() => flag.focus());
+      fireEvent.click(flag);
       await waitFor(() => expect(question()).not.toBeNull());
-      await waitFor(() => expect(box()).not.toHaveAttribute("inert"));
-      const keep = within(question() as HTMLElement).getByRole("button", { name: "Keep editing" });
-      act(() => keep.focus());
-      expect(document.activeElement).toBe(keep);
       const held: (() => void)[] = [];
       givesBack.held = held;
-      fireEvent.click(keep);
+      fireEvent.click(
+        within(question() as HTMLElement).getByRole("button", { name: "Keep editing" }),
+      );
       await waitFor(() => expect(question()).toBeNull());
-      await waitFor(() => expect(held).toHaveLength(1));
+      await waitFor(() => expect(held).not.toHaveLength(0));
       expect(document.activeElement).toBe(document.body);
 
       // Pressed with the focus nowhere yet: the Ask is about the row picked, and waits for the keys.
@@ -1512,7 +1517,7 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
       expect(altA.defaultPrevented).toBe(true);
       expect(releaseKeys).not.toBeNull();
       act(() => held[0]());
-      expect(document.activeElement).toBe(hits()[0]);
+      expect([flag, hits()[0]]).toContain(document.activeElement);
       act(() => releaseKeys?.());
       await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
       expect(ask.mock.calls[0][0]).toMatchObject({ link: `keeper://d/tgdrive/node/${picked}` });

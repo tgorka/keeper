@@ -1561,11 +1561,27 @@ export function LeafViewer({
     else leaving.answer(true);
   }, [leaving, saving, dirty, liveActive, setPendingNav]);
 
+  /** What had the focus before the question took it. */
+  const askedFrom = useRef<Element | null>(null);
   useEffect(() => {
-    if (pendingNav !== null) {
-      discardBarRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
-    }
+    if (pendingNav !== null) askedFrom.current = document.activeElement;
   }, [pendingNav]);
+  const asks = stand?.asks ?? 1;
+  useEffect(() => {
+    if (pendingNav !== null && asks > 0)
+      discardBarRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [pendingNav, asks]);
+  /** The person stays: the question goes, and the focus is where they were. */
+  const stay = () => {
+    const from = askedFrom.current;
+    // The frame hears it first: once the question is gone, what covered the file may cover it again.
+    frame?.stays?.(from);
+    flushSync(() => setPendingNav(null));
+    if (frame !== undefined) return;
+    const own = embedded ? embeddedRef.current : containerRef.current;
+    const there = from instanceof HTMLElement && from !== document.body && from.isConnected;
+    (there ? from : own)?.focus({ preventScroll: true });
+  };
 
   const baseName =
     shown.kind === "text" ||
@@ -1853,7 +1869,7 @@ export function LeafViewer({
     if (pendingNav !== null) {
       event.preventDefault();
       event.stopPropagation();
-      if (!saving) setPendingNav(null);
+      if (!saving) stay();
       return;
     }
     if (bothOpen) {
@@ -2398,12 +2414,7 @@ export function LeafViewer({
           >
             Discard
           </button>
-          <button
-            type="button"
-            className="journey-viewer-button"
-            disabled={saving}
-            onClick={() => setPendingNav(null)}
-          >
+          <button type="button" className="journey-viewer-button" disabled={saving} onClick={stay}>
             Keep editing
           </button>
         </div>
