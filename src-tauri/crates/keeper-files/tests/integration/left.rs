@@ -177,6 +177,8 @@ impl Device {
     fn new() -> Self {
         let store = Arc::new(StandIn::start(DOMAIN));
         let server = FilesServer::new(DOMAIN);
+        let store_check = Arc::clone(&store);
+        server.set_objects(move |cid| store_check.prepare_naming(cid));
         let content = store.seed(BODY);
         let root = server.create_drive("owner", DRIVE);
         let size = u64::try_from(BODY.len()).expect("a size");

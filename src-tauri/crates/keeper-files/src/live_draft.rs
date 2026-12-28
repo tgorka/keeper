@@ -1393,8 +1393,12 @@ impl LiveDrafts {
         if let Some(membership) = &known {
             if matches!(membership.is_held(), Ok(false)) {
                 // Whoever laid the domain's drafts by may have been here before this one was written.
-                if let Err(error) = self.lay_by(owned.path()) {
-                    tracing::warn!(%error, "files: a draft of a left domain was not laid by");
+                if draft.holds_unsent() {
+                    if let Err(error) = self.lay_by(owned.path()) {
+                        tracing::warn!(%error, "files: a draft of a left domain was not laid by");
+                    }
+                } else {
+                    owned.remove_file_only();
                 }
                 self.mark_departed();
                 return Err(FilesError::Storage(
@@ -2445,38 +2449,143 @@ mod tests {
     }
 
     /// The domain is left: nothing of it is written any more by the departed handle, not even once
-    /// its mark is off or `held_again()` is called on that handle; only a fresh handle opened
-    /// after rejoin writes into the new generation.
+    /// its mark is off or `held_again()` is called on that handle; what was already unsent before
+    /// leaving is laid by while left and returned under a new generation-1 filename on rejoin,
+    /// while a synced draft goes for good.
     #[test]
     fn nothing_is_written_of_a_domain_that_was_left() {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(&dir.path().join("state"));
         let mut drafts = drafts_of(&layout);
         let mut place = drafts.claim_new_place("e").expect("claim");
+        let old_path = place.path().to_path_buf();
         assert_eq!(
             drafts.save(&mut place, &draft("e")).expect("saved"),
             SavedDraft::Verified
         );
+        // Also a synced draft with no unsent changes: it must NOT be laid by.
+        let mut synced = draft("synced");
+        synced.text = synced.synced_text.clone();
+        let mut synced_place = drafts.claim_new_place("synced").expect("claim synced");
+        assert_eq!(
+            drafts
+                .save(&mut synced_place, &synced)
+                .expect("saved synced"),
+            SavedDraft::Verified
+        );
+        drop(synced_place);
+
         crate::local::leave(&layout, "https://hq.example/", "alpha").expect("left");
         assert!(drafts.save(&mut place, &draft("e")).is_err());
+        assert!(
+            !any_kept(&layout),
+            "nothing stays in live-drafts while the domain is left"
+        );
+        assert_eq!(
+            crate::local::waiting_of_left(&layout, "https://hq.example/", "alpha"),
+            1,
+            "only the unsent draft is laid by"
+        );
+
         crate::local::clear_left(&layout, "https://hq.example/", "alpha").expect("cleared");
+        assert!(!old_path.exists(), "returned under a new generation-1 name");
+        let after_rejoin: Vec<_> = drafts_of(&layout).all();
+        assert_eq!(after_rejoin.len(), 1);
+        assert_eq!(after_rejoin[0].entry_id, "e");
+        assert_eq!(after_rejoin[0].membership, Some(1));
         assert!(drafts.save(&mut place, &draft("e")).is_err());
-        assert!(!any_kept(&layout));
-        // Rebinding a departed handle must never resurrect it into generation 1.
+        // Rebinding a departed handle must never resurrect it into generation 1 or add a draft.
         drafts.held_again();
         assert!(drafts.left());
         assert!(drafts.save(&mut place, &draft("e")).is_err());
-        assert!(!any_kept(&layout));
+        assert_eq!(drafts_of(&layout).all().len(), 1);
         // A fresh handle opened after rejoin owns generation 1 and writes cleanly.
         let fresh = drafts_of(&layout);
-        let mut fresh_place = fresh.claim_new_place("e").expect("claim fresh");
+        let mut fresh_place = fresh.claim_new_place("e2").expect("claim fresh");
         assert_eq!(
             fresh
-                .save(&mut fresh_place, &draft("e"))
+                .save(&mut fresh_place, &draft("e2"))
                 .expect("saved gen 1"),
             SavedDraft::Verified
         );
-        assert!(any_kept(&layout));
+        assert_eq!(fresh.all().len(), 2);
+    }
+
+    /// Unsent live drafts and conflict copies (`.copy` + `.words`) survive `leave` + `clear_left`
+    /// while synced drafts go, and repeated leave/rejoin cycles keep the filename bounded.
+    #[test]
+    fn unsent_draft_and_conflict_copy_survive_leave_and_rejoin_while_synced_draft_goes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let at = "https://hq.example/";
+        let drafts = drafts_of(&layout);
+
+        // 1. Unsent `.json` draft
+        let mut unsent_place = drafts.claim_new_place("unsent").expect("claim unsent");
+        drafts
+            .save(&mut unsent_place, &draft("unsent"))
+            .expect("save unsent");
+        drop(unsent_place);
+
+        // 2. Synced `.json` draft (must be removed, not laid by)
+        let mut synced = draft("clean");
+        synced.text = synced.synced_text.clone();
+        let mut synced_place = drafts.claim_new_place("clean").expect("claim clean");
+        drafts.save(&mut synced_place, &synced).expect("save clean");
+        drop(synced_place);
+
+        // 3. Conflict copy (`.copy` + `.words`)
+        let copy_path = layout.live_drafts_dir().join("aside-01.copy");
+        let words_path = copy_path.with_extension(WORDS);
+        let mut copy_draft = draft("conflict-entry");
+        copy_draft.domain = Some("alpha".to_owned());
+        copy_draft.membership = Some(0);
+        std::fs::write(
+            &copy_path,
+            serde_json::to_vec(&copy_draft).expect("copy json"),
+        )
+        .expect("write copy");
+        std::fs::write(&words_path, b"conflict words").expect("write words");
+
+        // Leave: live-drafts is emptied, unsent draft + conflict copy are laid by (count == 2).
+        crate::local::leave(&layout, at, "alpha").expect("leave");
+        assert!(!any_kept(&layout));
+        assert!(!copy_path.exists() && !words_path.exists());
+        assert_eq!(crate::local::waiting_of_left(&layout, at, "alpha"), 2);
+
+        // Rejoin: both unsent draft and conflict copy (+ `.words`) come back; synced draft stays gone.
+        crate::local::clear_left(&layout, at, "alpha").expect("rejoin");
+        assert_eq!(crate::local::waiting_of_left(&layout, at, "alpha"), 0);
+        let back = drafts_of(&layout).all();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].entry_id, "unsent");
+        assert_eq!(back[0].membership, Some(1));
+        assert!(copy_path.is_file(), "conflict copy returned");
+        assert_eq!(
+            std::fs::read(&words_path).expect("words returned"),
+            b"conflict words"
+        );
+        let returned_copy = read(&copy_path).expect("read returned copy");
+        assert_eq!(returned_copy.membership, Some(1));
+
+        // 10 repeated leave/rejoin cycles keep filename length bounded and exactly 1 json draft.
+        let mut max_name_len = 0usize;
+        for _ in 0..10 {
+            crate::local::leave(&layout, at, "alpha").expect("repeat leave");
+            assert_eq!(crate::local::waiting_of_left(&layout, at, "alpha"), 2);
+            crate::local::clear_left(&layout, at, "alpha").expect("repeat rejoin");
+            let jsons: Vec<_> = std::fs::read_dir(layout.live_drafts_dir())
+                .expect("dir")
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            assert_eq!(jsons.len(), 1);
+            max_name_len = max_name_len.max(jsons[0].file_name().len());
+        }
+        assert!(
+            max_name_len < 120,
+            "draft filename grew across repeated leave/rejoin: {max_name_len}"
+        );
     }
 
     /// Continuity rules for `Unknown`, `Known(g)`, and `Departed` across `resolve_membership` and
@@ -2769,15 +2878,18 @@ mod tests {
         assert!(cached_body.is_file(), "beta shared cache body was wiped");
         assert!(shared_plan.is_file(), "beta shared plan was wiped");
 
-        // Queue: alpha's legacy entry is gone; BOTH of beta's entries survive!
+        // Queue: alpha's legacy entry is restamped for alpha's rejoined gen 1 (not lost);
+        // BOTH of beta's entries survive untouched!
         let remaining_q = crate::queue::Queue::new(layout.queue_file.clone())
             .load_raw()
             .expect("raw queue");
         let req_ids: Vec<&str> = remaining_q.iter().map(|p| p.request_id.as_str()).collect();
-        assert!(
-            !req_ids.contains(&"req-alpha-legacy"),
-            "alpha legacy queue not purged"
-        );
+        let alpha_back = remaining_q
+            .iter()
+            .find(|p| p.request_id == "req-alpha-legacy")
+            .expect("alpha's unsent legacy put survives rejoin");
+        assert_eq!(alpha_back.domain.as_deref(), Some("alpha"));
+        assert_eq!(alpha_back.membership, Some(1));
         assert!(
             req_ids.contains(&"req-beta-stamped"),
             "beta stamped queue lost: {req_ids:?}"
@@ -2787,8 +2899,15 @@ mod tests {
             "beta legacy queue lost: {req_ids:?}"
         );
 
-        // Drafts: alpha's legacy draft is gone; BOTH of beta's drafts survive!
-        assert!(!alpha_draft_path.exists(), "alpha legacy draft not purged");
+        // Drafts: alpha's legacy draft moved to a new gen-1 name; BOTH of beta's drafts survive!
+        assert!(
+            !alpha_draft_path.exists(),
+            "alpha legacy draft moved off old path"
+        );
+        let alpha_after_drafts = drafts_of(&layout).all();
+        assert_eq!(alpha_after_drafts.len(), 1);
+        assert_eq!(alpha_after_drafts[0].entry_id, "alpha-draft-entry");
+        assert_eq!(alpha_after_drafts[0].membership, Some(1));
         assert!(beta_stamped_path.exists(), "beta stamped draft was deleted");
         assert!(beta_legacy_path.exists(), "beta legacy draft was deleted");
     }
@@ -3245,20 +3364,24 @@ mod tests {
         .expect("write alpha draft");
 
         // `alpha` rejoins from legacy `left`: `departures` bumps to 1, `alpha`'s own stamped draft
-        // is purged, and the sibling's ambiguous unstamped draft stays untouched on disk and is
-        // never recovered by `alpha`.
+        // returns under a gen-1 filename, and the sibling's ambiguous unstamped draft stays
+        // untouched on disk and is never recovered by `alpha`.
         crate::local::clear_left(&layout, at, "alpha").expect("alpha legacy rejoin");
         assert!(
             !alpha_draft_path.exists(),
-            "alpha's own departed draft must be purged"
+            "alpha's own departed draft moved off old path"
         );
         assert!(
             sibling_draft_path.exists(),
             "alpha's legacy rejoin must NOT delete a sibling's unstamped draft with no ownership row"
         );
         let alpha_drafts = drafts_of(&layout);
+        let loaded = alpha_drafts.all();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].entry_id, "e-alpha-stamped");
+        assert_eq!(loaded[0].membership, Some(1));
         assert!(
-            alpha_drafts.all().is_empty(),
+            loaded.iter().all(|d| d.entry_id != "e-sibling-no-row"),
             "alpha must not adopt an ambiguous unstamped draft"
         );
         assert!(
@@ -3405,10 +3528,14 @@ mod tests {
         assert_eq!(beta_loaded[0].request_id, beta_entry.request_id);
         let alpha_m1 = Membership::now(&alpha_store0).expect("alpha m1");
         let alpha_q1 = crate::queue::Queue::new(layout.queue_file.clone()).of(alpha_m1);
-        assert!(
-            alpha_q1.load().expect("alpha queue").is_empty(),
-            "alpha's departed queue entry must be purged"
+        let alpha_loaded = alpha_q1.load().expect("alpha queue");
+        assert_eq!(
+            alpha_loaded.len(),
+            1,
+            "alpha's unsent pre-departure queue entry returns stamped for gen 1"
         );
+        assert_eq!(alpha_loaded[0].request_id, alpha_entry.request_id);
+        assert_eq!(alpha_loaded[0].membership, Some(1));
     }
 
     /// Soon #2: `Waiting` (`LiveDrafts::draft_names_in` / `has_entry_in`) recognizes legacy

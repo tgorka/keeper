@@ -757,7 +757,9 @@ impl Queue {
     ) -> Result<(), FilesError> {
         let mut waiting = self.load_raw()?;
         waiting.retain(|put| {
-            !put.ambiguous_owner && crate::membership_is_stale(put.membership, generation)
+            !put.ambiguous_owner
+                && put.domain.as_deref().is_none_or(|d| d == store.domain())
+                && crate::membership_is_stale(put.membership, generation)
         });
         LaidBy::of_store(&self.layout_for_check(), store).take_puts(&waiting, false)
     }
@@ -1585,10 +1587,31 @@ mod tests {
         );
         let m1 = crate::Membership::now(&store1).expect("m1");
         assert!(m1.departures() >= 1);
-        let q1 = Queue::new(layout.queue_file.clone()).of(m1);
+        let q1 = Queue::new(layout.queue_file.clone()).of(m1.clone());
+        let loaded = q1.load().expect("load gen 1");
+        // Story 1.7: puts accepted before `leave()` survive into the rejoined generation, restamped
+        // and without duplicates; a departed handle (`q0`) still cannot write after rejoin.
         assert!(
-            q1.load().expect("load gen 1").is_empty(),
-            "gen 0 entries leaked into gen 1"
+            loaded.iter().any(|p| p.request_id == "gen0-seed"),
+            "pre-departure waiting put must survive rejoin: {loaded:?}"
+        );
+        let ids: std::collections::HashSet<&str> =
+            loaded.iter().map(|p| p.request_id.as_str()).collect();
+        assert_eq!(ids.len(), loaded.len(), "duplicate entries after rejoin");
+        assert!(
+            loaded
+                .iter()
+                .all(|p| p.membership == Some(m1.departures())
+                    && p.domain.as_deref() == Some("alpha")),
+            "returned entries must be stamped for the new generation: {loaded:?}"
+        );
+        assert!(
+            q0.mutate(|all| {
+                all.push(pending("after-rejoin-departed", "late.txt"));
+                Ok((true, ()))
+            })
+            .is_err(),
+            "departed gen-0 queue handle must still refuse writes after rejoin"
         );
         // No leftover `.json.tmp` staging files after concurrent mutations.
         let leftover_tmp: Vec<_> = std::fs::read_dir(layout.queue_file.parent().expect("dir"))

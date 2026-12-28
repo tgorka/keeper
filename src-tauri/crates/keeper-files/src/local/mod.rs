@@ -1564,7 +1564,23 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
     // The domain is the person's again, and what they wrote before goes out like any other work of
     // theirs. A failure keeps nobody out of the domain: it stays laid by until the next time.
     let given_back = (|| {
-        if !is_shared_layout(layout, store) {
+        if is_shared_layout(layout, store) {
+            let queue = crate::queue::Queue::new(layout.queue_file.clone());
+            let drafts = layout.live_drafts_dir();
+            queue.purge_domain_entries_locked(
+                store,
+                true,
+                Some(generation),
+                false,
+                false,
+                &drafts,
+            )?;
+            if let Err(error) =
+                purge_domain_drafts(layout, store, true, Some(generation), false, false)
+            {
+                tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+            }
+        } else {
             lay_by_late(layout, store)?;
         }
         laid_by.give_back(store.domain(), generation)

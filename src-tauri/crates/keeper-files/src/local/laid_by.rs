@@ -133,14 +133,18 @@ impl<'l> LaidBy<'l> {
         std::fs::rename(&staging, &to).map_err(failed)
     }
 
-    /// Where `path` lies below the folder of `layout`, if it does.
+    /// Where `path` lies below keeper's own places inside `layout` (`cache/`, `live-drafts/`, or
+    /// a queue `*.handoff` sidecar), if it does. Another file — such as one a person chose to
+    /// upload, even if a test placed it beside the state folder — stays where it is.
     fn below<'p>(&self, layout: &Layout, path: &'p Path) -> Option<&'p Path> {
         let below = path.strip_prefix(layout.queue_file.parent()?).ok()?;
-        // Never a step up, and nothing that is laid by already.
         let plain = below
             .components()
             .all(|part| matches!(part, std::path::Component::Normal(_)));
-        (plain && !below.starts_with(LAID_BY) && !below.as_os_str().is_empty()).then_some(below)
+        let owned = below.starts_with("cache")
+            || below.starts_with("live-drafts")
+            || (below.components().count() == 1 && has_ending(below, "handoff"));
+        (plain && owned && !below.starts_with(LAID_BY)).then_some(below)
     }
 
     /// Whether anything is laid by.
@@ -179,25 +183,33 @@ impl<'l> LaidBy<'l> {
         for file in files_in(&self.to.cache_dir.join("sha256"))? {
             self.back(&file, None)?;
         }
-        let words_and_copies = |file: &PathBuf| !has_ending(file, "json");
-        let (others, drafts): (Vec<_>, Vec<_>) = files_in(&self.to.live_drafts_dir())?
-            .into_iter()
-            .partition(words_and_copies);
-        for file in others {
-            if has_ending(&file, "copy") {
-                self.stamped_back(&file, None, domain, departures)?;
-            } else if has_ending(&file, "tmp") {
+        let (mut words_or_tmp, mut copies, mut drafts) = (Vec::new(), Vec::new(), Vec::new());
+        for file in files_in(&self.to.live_drafts_dir())? {
+            if has_ending(&file, "json") {
+                drafts.push(file);
+            } else if has_ending(&file, "copy") {
+                copies.push(file);
+            } else {
+                words_or_tmp.push(file);
+            }
+        }
+        // Move `.words` back before `.copy` so a conflict copy never stands without its bytes.
+        for file in words_or_tmp {
+            if has_ending(&file, "tmp") {
                 // Half of a draft that is still whole beside it.
                 remove_file(&file)?;
             } else {
                 self.back(&file, None)?;
             }
         }
+        for file in copies {
+            self.stamped_back(&file, None, domain, departures)?;
+        }
         for file in drafts {
             // Under another name: the session that wrote it may still hold the old one, and takes
-            // it away when it ends. The same name each time, so that a crash makes no second one.
-            let name = file.file_stem().unwrap_or_default().to_string_lossy();
-            let name = format!("{name}-{departures}.json");
+            // it away when it ends. Bounded across repeated leave/rejoin cycles and deterministic
+            // for `departures`, so a crash makes no second copy.
+            let name = rejoined_draft_name(&file, departures);
             self.stamped_back(&file, Some(&name), domain, departures)?;
         }
         for file in files_in(&self.dir)? {
@@ -214,6 +226,9 @@ impl<'l> LaidBy<'l> {
             self.dir.clone(),
         ] {
             let _ = std::fs::remove_dir(dir);
+        }
+        if let Some(parent) = self.dir.parent() {
+            let _ = std::fs::remove_dir(parent);
         }
         Ok(())
     }
@@ -277,7 +292,7 @@ impl<'l> LaidBy<'l> {
     /// How many changes are laid by. What does not read counts as one: something is there.
     pub(crate) fn count(&self) -> u32 {
         let puts = Queue::new(self.to.queue_file.clone()).load_raw();
-        let drafts = files_in(&self.to.live_drafts_dir()).unwrap_or_default();
+        let drafts = files_in(&self.to.live_drafts_dir());
         let sent_as_put: HashSet<Option<&OsStr>> = puts
             .iter()
             .flatten()
@@ -290,7 +305,10 @@ impl<'l> LaidBy<'l> {
             has_ending(file, "json")
                 || has_ending(file, "copy") && !sent_as_put.contains(&file.file_stem())
         };
-        let waiting = puts.as_ref().map_or(1, Vec::len) + drafts.iter().filter(alone).count();
+        let draft_count = drafts
+            .as_ref()
+            .map_or(1, |files| files.iter().filter(alone).count());
+        let waiting = puts.as_ref().map_or(1, Vec::len) + draft_count;
         u32::try_from(waiting).unwrap_or(u32::MAX)
     }
 }
@@ -309,6 +327,17 @@ pub(crate) fn queues_under(state: &Path) -> Result<Vec<PathBuf>, FilesError> {
 
 fn has_ending(file: &Path, ending: &str) -> bool {
     file.extension().is_some_and(|found| found == ending)
+}
+
+/// Deterministic gen-stamped draft filename that replaces any earlier `-r<digits>` rejoin suffix so
+/// repeated leave/rejoin cycles stay bounded while still differing from the departed session's path.
+fn rejoined_draft_name(file: &Path, departures: i64) -> String {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let base = stem
+        .rsplit_once("-r")
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(stem.as_ref(), |(base, _)| base);
+    format!("{base}-r{departures}.json")
 }
 
 /// The files that lie in `dir` itself; none where there is no such folder.
