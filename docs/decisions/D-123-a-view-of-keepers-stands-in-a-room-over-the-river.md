@@ -146,6 +146,13 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   before the view changes, where the question can be seen, and the way back stays until the file lets them go. Files has the entry as before without a healthy
   desktop River, for an entry with no active node, where the map does not know the node yet (`onMissing`), for whoever is in Files
   already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
+- **Sync and Recordings lack nothing on their stones (all-in-river Epic 3, Story 3.3: E03-REQ-05, E03-REQ-06, E03-REQ-07).** What their views
+  do is drawn on the stone by the views' own components, as bodies (`PlaceFace.body`): a drive of Sync is `DomainSync`, over the one overview
+  the feeds read, and `Find` is `RecordingsBrowser`, with its questions before a removal and before a transcript is replaced. The filters
+  of recordings live in one store in memory for the view and the stone, and `goes-with-the-lock.ts` empties it as the window locks.
+  `New Recording` (`src/lib/open-recording.ts`) lands on the Recordings stone and starts exactly what it would have started in the
+  view, by the choices of the moment it was pressed. It starts nothing where the person stays or does not arrive, and goes to the Recording view
+  where that place does not stand, so none runs out of sight. Screens, apps and cameras are chosen in the Recording room alone.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

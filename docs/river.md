@@ -110,7 +110,7 @@ together on the right bank.
 
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
-| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; its settings, each with whose value it is |
+| Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; `Find`, the whole archive with its search; its settings, each with whose value it is |
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; a day opens with its journal, an event with what is tied to it. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress, `File` puts it into its place, and `Undo` takes that back. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
@@ -119,7 +119,7 @@ together on the right bank.
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections, Home's channel and features, and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
-| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
+| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive, which opens there with all that waits, was refused or is going up; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
 | Tokens | the module `tokens` of your own drive, else a stone of its own | how many tokens your agents used today | what their answers recorded, by agent and model, for today and for seven days, and what is not in it |
 | Logs | the module `logs` of your own drive, else a stone of its own | how many logs were sent, and how old the newest is | your devices, this one first: when it wrote its last line, and when each other one sent its log; each opens as its newest 500 lines; whether this device sends its own daily, and `Send log now` |
@@ -332,6 +332,17 @@ can read it, and no log names what is in it. Turning it off empties it
 files and kept searches; features have theirs in keeper's main window. The web page has no flags and no history; Back,
 Forward, their lists and relationships work there.
 
+**A drive opens on the Sync stone.** Its row, a file that was not sent, and `more files` put `Sync › <drive>` there: the same as the Sync
+view says of it, with its folder and `Sync now` for that drive alone. `All drives` or `Escape` leads back to the row.
+
+**`Find` on the Recordings stone is the whole archive**, with the search, the filters and all that the Recordings view does with a recording:
+transcribe it, again too, or remove it, each asked about as there. A press on a recording's name opens it over the map. What you filtered
+stays while keeper is open, there and in the view, and is gone once the window locks.
+
+**`New Recording`** from the menu, the palette or the tray starts what you last chose to record and shows it on the Recordings stone; if you
+stay in something you have not saved, nothing starts. A screen, an app or a camera is chosen in the Recording view, which
+`Screen, app or camera` on that stone and `Open Recording` open.
+
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
 recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in
 Settings, and counts from the next recording. Beside each stands whose value it is: `all your devices` while
@@ -518,6 +529,16 @@ What data cannot say, a place draws: `PlaceFace.draw` loads a component, and the
 - It has no pin and no line in the kept history, and the map's own conversation gives way to it.
 - Its face is named in `PRESSED_PLACES` of the chunk check, and imports nothing of the map's own: what both use would leave the map's first
   chunk for one of its own. The stone hands it `Glyph` for that reason.
+
+### What opens on the stone in place of the list
+
+`PlaceFace.body` loads a component into the ordinary stone, under `crumb`, with `cancel` as the way back. A category of Settings, a drive of
+Sync (`src/components/sync/sync-stone-body.tsx`) and `Find` of Recordings are such bodies.
+
+- Draw what the feature's view draws, by the same component. A body leads on by the `onTarget` it is given, as a row does.
+- `drillOf` (`src/lib/places/drill.ts`) holds what is open and where the person comes back to, in memory, until the stone goes.
+- It reads what its feed reads and asks nothing beside it: `lookUpAll` and `syncAnswers` in `signals.ts` are what Sync's needs more.
+- The press loads it, so it is named in `ELSEWHERE` of the chunk check.
 
 ### A view over the map
 
