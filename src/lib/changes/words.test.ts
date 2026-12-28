@@ -291,7 +291,7 @@ describe("the sentences", () => {
     });
     expect(line.next).toMatchObject({
       is: "text",
-      text: expect.stringMatching(/^4\.\d+ KB.*2:06/),
+      text: expect.stringMatching(/^4\.\d+ kB.*2:06/),
     });
   });
 
