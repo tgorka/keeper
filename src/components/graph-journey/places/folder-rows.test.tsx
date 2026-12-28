@@ -2,6 +2,9 @@
  * A feature's rows on the stone of its own folder, where that holds nothing (all-in-river, Story 4.5): on the real map its flag leads to
  * what it counts, and "Nothing here yet." stands beside no number.
  */
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
@@ -98,12 +101,15 @@ it("says in the feature's own words that there is nothing, and its lines are sai
   resetCoreClientForTest();
   rig();
   const part = { id: "sum", title: "Today", detail: "12 thousand", part: "sum" };
-  await opened({ places: inBare("notifications", { rows: [part], empty: "" }) });
+  await opened({
+    places: inBare("notifications", { rows: [part], empty: "No log is known." }),
+  });
   await settle(100);
   goTo("Notifications");
   await there();
   expect(within(river()).getByRole("button", { name: /Today/ })).toBeInTheDocument();
   expect(rows()).toEqual([]);
+  expect(river()).not.toHaveTextContent("No log is known.");
   expect(river()).not.toHaveTextContent(NOTHING);
 });
 
@@ -140,12 +146,49 @@ it("speaks of this drive alone, in the count and in the rows, and says that ther
 
   resetCoreClientForTest();
   rig();
-  await opened({ places: here(place.face.rows, "2 new") });
+  const { view: allHere } = await opened({ places: here(place.face.rows, "2 new") });
   await settle(100);
   goTo("Notifications");
   await there();
   expect(rows()).toHaveLength(3);
   expect(within(river()).queryByText(line)).toBeNull();
+  allHere.unmount();
+
+  resetCoreClientForTest();
+  rig();
+  const driveRow = { id: "versions:tgdrive", title: "tgdrive", detail: "None due" };
+  const otherDrive = { id: "versions:neuradrive", title: "neuradrive", detail: "None due" };
+  const versions = (allRows: PlaceFace["rows"]) =>
+    inBare("notifications", { rows: allRows, empty: "No drive is on this device." }).map((one) =>
+      one.id !== "notifications"
+        ? one
+        : {
+            ...one,
+            within: () => ({
+              reading: one.reading,
+              face: {
+                ...one.face,
+                rows: [{ ...driveRow, part: driveRow.id }],
+              },
+            }),
+          },
+    );
+  const { view: onlyOne } = await opened({ places: versions([driveRow]) });
+  await settle(100);
+  goTo("Notifications");
+  await there();
+  expect(river()).not.toHaveTextContent("No drive is on this device.");
+  expect(within(river()).queryByText(line)).toBeNull();
+  onlyOne.unmount();
+
+  resetCoreClientForTest();
+  rig();
+  await opened({ places: versions([driveRow, otherDrive]) });
+  await settle(100);
+  goTo("Notifications");
+  await there();
+  expect(river()).not.toHaveTextContent("No drive is on this device.");
+  expect(within(river()).getByText(line)).toBeInTheDocument();
 });
 
 it.each([
@@ -198,4 +241,29 @@ it("leaves a folder its own list and its filter", async () => {
   await screen.findByRole("list", { name: "Notes entries" });
   expect(rows()).toEqual([]);
   expect(within(river()).getByRole("button", { name: "All of Notifications" })).toBeInTheDocument();
+});
+
+it("gives the strip its height when a feature has choices, and scrolls the rows in what is left", async () => {
+  rig();
+  const choices: PlaceFace["choices"] = [
+    {
+      id: "span",
+      label: "Show",
+      value: "week",
+      options: [
+        { id: "day", label: "Day" },
+        { id: "week", label: "Week" },
+      ],
+      choose: () => {},
+    },
+  ];
+  await opened({ places: inBare("notifications", { choices }) });
+  await settle(100);
+  goTo("Notifications");
+  await there();
+  expect(river().querySelector(".place-strip[data-asks]")).not.toBeNull();
+  const list = river().querySelector<HTMLElement>(".place-bare .place-rows");
+  expect(list?.style.minHeight).toBe("0px");
+  const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "places.css"), "utf8");
+  expect(css).toMatch(/\.place-bare\s*\{[^}]*flex:\s*1\s+1\s+0%/);
 });

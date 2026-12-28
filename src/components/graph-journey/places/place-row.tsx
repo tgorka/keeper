@@ -484,7 +484,10 @@ export function PlaceRows({
       className={cn("journey-face-list place-rows", fades(view))}
       data-lines={lines}
       data-narrow={width < NARROW ? "" : undefined}
-      style={{ flexBasis: whole, minHeight: Math.min(whole, 2 * ideal + INSETS) }}
+      style={{
+        flexBasis: whole,
+        minHeight: row.of === undefined ? Math.min(whole, 2 * ideal + INSETS) : 0,
+      }}
     >
       <VirtualList
         items={rows}

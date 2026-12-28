@@ -52,7 +52,8 @@ export function FolderRows({
   const through = useRef<string | null>(null);
   const rows = own(place);
   const here = new Set(rows.map(({ id }) => id));
-  const more = own(whole).some(({ id }) => !here.has(id));
+  const shown = new Set(place.face.rows.map(({ id }) => id));
+  const more = whole?.face.rows.some(({ id }) => !shown.has(id)) ?? false;
 
   const list = useRef<HTMLDivElement>(null);
   const sought = reveal !== null && here.has(reveal) ? reveal : null;
@@ -84,7 +85,7 @@ export function FolderRows({
     say({ focus: currentTarget.contains(relatedTarget) });
 
   // Its lines above are what there is.
-  const empty = place.face.empty || (place.face.rows.length === 0 ? "Nothing here yet." : "");
+  const empty = place.face.rows.length > 0 ? "" : place.face.empty || "Nothing here yet.";
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: it only hears whether somebody is on the rows, which are controls.
     <div

@@ -2039,7 +2039,7 @@
 /* A feature's rows on its own folder, where that holds nothing: they take what the strip leaves. */
 .place-bare {
   display: flex;
-  flex: 0 1 auto;
+  flex: 1 1 0%;
   flex-direction: column;
   min-height: 0;
 }
