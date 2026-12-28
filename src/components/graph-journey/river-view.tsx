@@ -2185,10 +2185,8 @@ export default function RiverView({
       }
       // Back to what had the keyboard as the bar was unfolded, which may stand beside the view, as the side menu does. What is in the
       // view is not in reach yet, and the view gives it back itself.
-      const there = searchRef.current?.back() ?? search.fold();
-      // What they asked over it was a look.
-      if (anew) search.end();
-      if (there !== true) room.door.focus();
+      // What they asked over it was a look, and ends with the fold: folded alone it would lead off the view.
+      if (searchRef.current?.back(anew ? search.end : undefined) !== true) room.door.focus();
       return;
     }
     if (to === "answer") {
