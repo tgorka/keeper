@@ -42,7 +42,7 @@ function foldersToFollow(
   const now = performance.now();
   const found = new Map<string, readonly [DrivePlace, string]>();
   for (const { place, states } of drives) {
-    if (!place.writable) continue;
+    if (!place.writable || !place.hasGraph) continue;
     for (const state of states) {
       if (!state.nodeFollows && !(place.own && isUntold(state))) continue;
       const folder = state.path.slice(0, state.path.lastIndexOf("/"));

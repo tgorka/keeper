@@ -16,9 +16,9 @@ const node = (n: number) => `01JQ0KF00000000000000${String(n).padStart(5, "0")}`
 const text = (more: object = {}, n = 1) =>
   `${JSON.stringify({ format: 1, panel_id: PANEL, title: "Agent’s words", state: { n }, ...more })}\n`;
 
-function begin(own = true) {
+function begin(own = true, hasGraph = true) {
   const drive = createMemoryDrive([
-    { name: "harbor", displayName: "Harbor", kind: "personal", readers: ["Wren"] },
+    { name: "harbor", displayName: "Harbor", kind: "personal", readers: ["Wren"], hasGraph },
   ]);
   const graph = createMemoryGraph(drive, "harbor");
   const { filesReadonlyGet: get, filesReadonlyText: read } = drive.shell;
@@ -26,7 +26,7 @@ function begin(own = true) {
   const files = pageFiles(graph.client, { server: MEMORY_SERVER, domain: "harbor" }, reads);
   const place: DrivePlace = {
     ...{ server: MEMORY_SERVER, domain: "harbor", drive: "harbor", label: "Harbor" },
-    ...{ own, readers: [], writable: true },
+    ...{ own, readers: [], writable: true, hasGraph },
   };
   let minute = 0;
   /** One press of `Save state`: the file, what is owed for it, and what follows. */
@@ -470,5 +470,27 @@ describe("what follows a saved panel (D-125)", () => {
     expect(await follow()).toEqual({ page: true, nodes: true });
     expect(graph.links).toContainEqual([graph.nodeAt(state2Path)?.id, target]);
     expect(owedOf(entry2)).toBeUndefined();
+  });
+
+  it("writes the page and makes no graph calls on a drive without a graph", async () => {
+    const { drive, graph, place, files, follow, page } = begin(true, false);
+    const entry = drive.write("harbor", `${FOLDER}/2026-06-18-0611-Graphless.panel.json`, text());
+    const graphCalls: string[] = [];
+    const orig = graph.client.call.bind(graph.client);
+    const spy = {
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op.startsWith("graph.")) graphCalls.push(op);
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client;
+    expect(await panelFollows(spy, place, FOLDER, [entry], files)).toEqual({
+      page: true,
+      nodes: true,
+    });
+    expect(page()).toContain("- [Graphless](2026-06-18-0611-Graphless.panel.json)");
+    expect(graphCalls).toEqual([]);
+    expect(cookie()).toBe("");
+    expect(await follow()).toEqual({ page: true, nodes: true });
   });
 });

@@ -28,8 +28,8 @@ export function useNamedNodes(surfaceId: string, place: DrivePlace | null): read
   const [components] = useState(
     () => a2uiApp().store.getState().surfaces[surfaceId]?.components ?? null,
   );
-  const ids = place === null ? [] : nodesNamed(components, place.domain);
-  const asked = place === null ? "" : `${placeKey(place)} ${ids.join(" ")}`;
+  const ids = place === null || !place.hasGraph ? [] : nodesNamed(components, place.domain);
+  const asked = place === null || !place.hasGraph ? "" : `${placeKey(place)} ${ids.join(" ")}`;
   const [found, setFound] = useState<{ asked: string; nodes: readonly NamedNode[] }>({
     asked: "",
     nodes: NONE,
@@ -58,9 +58,14 @@ export function useNamedNodes(surfaceId: string, place: DrivePlace | null): read
   return found.asked === asked ? found.nodes : NONE;
 }
 
-/** What a save leaves beside the file and in the graph, and who sees that. */
-export function graphSentence({ label, own }: Pick<DrivePlace, "label" | "own">): string {
+/** What a save leaves beside the file and, where the drive has one, in its graph, and who sees that. */
+export function graphSentence({
+  label,
+  own,
+  hasGraph,
+}: Pick<DrivePlace, "label" | "own" | "hasGraph">): string {
   const page = "Beside it keeper writes a page of this panel";
+  if (!hasGraph) return `${page}.`;
   return own
     ? `${page}, and adds both to the graph of ${label}.`
     : `${page}. Everybody with access to ${label} sees both in its graph too.`;

@@ -84,7 +84,7 @@ const shown = (place: DrivePlace, entry: FileEntry): FileState => {
   const { id, name, path, changedMs, revision, contentId, size, node } = entry;
   const told = readFileName(name);
   const at = told.at ?? (changedMs > 0 ? new Date(changedMs) : null);
-  const nodeFollows = owedOf(id) !== undefined;
+  const nodeFollows = place.hasGraph && owedOf(id) !== undefined;
   const file = { id, path, revision, contentId, size, node, nodeFollows };
   return { from: "drive", place, name: told.name, at, ...file };
 };
@@ -264,7 +264,7 @@ export type SaveEnd =
   | { readonly kind: "unknown"; readonly open: OpenSave; readonly taken: boolean };
 
 /** The list reads these of a file that was just sent. */
-const UNREAD = { revision: "", contentId: null, size: null, node: null, nodeFollows: true };
+const UNREAD = { revision: "", contentId: null, size: null, node: null };
 
 const fold = (name: string) => name.normalize("NFC").toLowerCase();
 
@@ -336,7 +336,16 @@ async function attempt(
     kind: "saved",
     place,
     about,
-    state: { from: "drive", id, place, name, at, path: where, ...UNREAD },
+    state: {
+      from: "drive",
+      id,
+      place,
+      name,
+      at,
+      path: where,
+      ...UNREAD,
+      nodeFollows: place.hasGraph,
+    },
   });
   const waiting = (how: {
     entryId?: string;

@@ -38,6 +38,8 @@ export interface DrivePlace {
   readonly readers: readonly Reader[] | null;
   /** The person may change what is on it. */
   readonly writable: boolean;
+  /** The domain has a graph (`graphRoot` present). */
+  readonly hasGraph: boolean;
 }
 
 /** Why no drive takes a panel now. */
@@ -103,6 +105,7 @@ async function drivesHere(client: Pick<CoreClient, "call">) {
       own: isOwn(known),
       readers: readers ?? null,
       writable: write.writable,
+      hasGraph: Boolean(known.graphRoot),
     };
     return [{ place, known }];
   });

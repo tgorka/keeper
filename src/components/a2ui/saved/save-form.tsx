@@ -226,11 +226,12 @@ export function SaveForm({
   /** The panel's page and its nodes, once the file is sent: nobody waits for them, and the row says that they follow. */
   const follows = (end: Exclude<SaveEnd, { kind: "unknown" }>) => {
     const entry = end.kind === "saved" ? end.state.id : end.entry;
-    if (entry !== null) oweNode(entry, end.about);
+    if (entry !== null && end.place.hasGraph) oweNode(entry, end.about);
     if (end.kind !== "saved") return;
     const { path } = end.state;
     const folder = path.slice(0, path.lastIndexOf("/"));
-    void panelFollows(coreClient(), end.place, folder, [end.state.id]).then(() => reload());
+    const asked = end.place.hasGraph ? [end.state.id] : [];
+    void panelFollows(coreClient(), end.place, folder, asked).then(() => reload());
   };
 
   /** Says what became of a file that was sent. */

@@ -34,7 +34,15 @@ async function begin(actor = "ann") {
   const core = await RealCore.open(actor);
   const { client, target } = core;
   const place: DrivePlace = {
-    ...{ ...target, drive: "main", label: "Main", own: true, readers: [], writable: true },
+    ...{
+      ...target,
+      drive: "main",
+      label: "Main",
+      own: true,
+      readers: [],
+      writable: true,
+      hasGraph: true,
+    },
   };
   const files = pageFiles(client, target, core.reads);
   const drive = stateDrive(client, place);

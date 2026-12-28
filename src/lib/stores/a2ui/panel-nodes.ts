@@ -293,9 +293,9 @@ async function writePage(
       states.push({ file: entry.name, name, at, read: await readOf(files, place, entry) });
     }
     const thread = states.find(({ read }) => read?.thread)?.read?.thread ?? null;
-    // Only a file on the person's own drive names its conversation, and only there it is looked for.
+    // Only a file on the person's own drive names its conversation, and only where that drive has a graph.
     const conversation =
-      thread === null || !place.own
+      thread === null || !place.own || !place.hasGraph
         ? null
         : await graph.conversation(thread).catch((error: unknown) => {
             logSaved("a2ui.page_conversation", error);
@@ -342,6 +342,7 @@ async function followOnce(
       return false;
     },
   );
+  if (!place.hasGraph) return { page, nodes: true };
   let nodes = true;
   try {
     const listed = (await files.list({ drive, path: folder })) ?? [];
@@ -426,13 +427,20 @@ export async function nodeChanged(
   node: string,
   to: { readonly title: string } | "gone",
 ): Promise<boolean> {
-  if (!place.writable) return false;
+  if (!place.writable || !place.hasGraph) return false;
   try {
+    const graph = graphOf(core, place);
     const edit: GraphEditVm =
       to === "gone"
         ? { kind: "archive_node", node_id: node }
         : { kind: "set_title", node_id: node, title: to.title };
-    return (await graphOf(core, place).edit(edit)) !== null;
+    if ((await graph.edit(edit)) !== null) return true;
+    // Real Rust refuses set_title when the node already holds that title: not a failure.
+    if (to !== "gone") {
+      const seen = await graph.told(node);
+      if (seen !== null && seen.title === to.title.trim()) return true;
+    }
+    return false;
   } catch (error: unknown) {
     logSaved("a2ui.node_changed", error);
     return false;

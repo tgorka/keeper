@@ -82,6 +82,15 @@ describe("the drives a panel may be saved to (D-125)", () => {
     expect((await savePlaces(client)).places[0]?.own).toBe(false);
   });
 
+  it("reads hasGraph from graphRoot", async () => {
+    const { client } = over(OWN, { ...GROUP, hasGraph: false });
+    const { places } = await savePlaces(client);
+    expect(places.map(({ domain, hasGraph }) => [domain, hasGraph])).toEqual([
+      ["harbor", true],
+      ["marshwatch", false],
+    ]);
+  });
+
   it("says who reads it", async () => {
     const [own, group] = (await savePlaces(over(OWN, GROUP).client)).places;
     if (!own || !group) throw new Error("two drives");

@@ -21,6 +21,7 @@ const PLACE: DrivePlace = {
   own: true,
   readers: [],
   writable: true,
+  hasGraph: true,
 };
 const FOLDER = "files/panels/Birds";
 const PANEL = "a".repeat(32);

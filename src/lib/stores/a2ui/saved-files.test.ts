@@ -20,6 +20,7 @@ const PLACE: DrivePlace = {
   own: true,
   readers: [],
   writable: true,
+  hasGraph: true,
 };
 const PANEL = "a".repeat(32);
 const OTHER = "b".repeat(32);

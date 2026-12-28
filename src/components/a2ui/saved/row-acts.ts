@@ -57,6 +57,10 @@ async function nodeRefused(
   row: FileState,
   to: Parameters<typeof nodeChanged>[3],
 ): Promise<boolean> {
+  if (!row.place.hasGraph) return false;
+  if (to !== "gone" && row.node?.lifecycle === "active" && row.node.title === to.title.trim()) {
+    return false;
+  }
   const id =
     row.node?.lifecycle === "active"
       ? row.node.id
@@ -147,9 +151,9 @@ export function rowActs({
     // Where nobody can say whether it is back, the list shows what is read.
     if (outcome.kind !== "not") hide(rowKey(row), false);
     if (outcome.kind === "done") {
-      oweNode(row.id, []);
+      if (row.place.hasGraph) oweNode(row.id, []);
       follow(rowKey(row));
-      pageToo(row, [row.id]);
+      pageToo(row, row.place.hasGraph ? [row.id] : []);
       say({ text: `${quoted(row.name)} is back on ${row.place.label}.` });
       return;
     }

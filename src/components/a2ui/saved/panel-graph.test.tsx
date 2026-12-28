@@ -386,4 +386,51 @@ describe("a saved panel in the graph, through the window", () => {
       graph.nodeAt("files/panels/Dawn-bird-count/2026-06-18-0712-Dawn.panel.json"),
     ).toBeUndefined();
   });
+
+  it("does not say the graph still has its old name when the node already holds the new title", async () => {
+    await strip();
+    await save("Dawn");
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    const node = nodeOf("Dawn");
+    if (!node) throw new Error("missing node");
+    // Person already renamed the node on the map to "Dusk" before renaming the file (both before and after list refresh).
+    node.title = "Dusk";
+    await more("Dawn");
+    await press("Rename…");
+    fireEvent.change(screen.getByLabelText(/new name/i), { target: { value: "Dusk" } });
+    await press("Rename");
+    const notice = await screen.findByText(/“Dawn” is now called “Dusk”\./);
+    expect(notice).not.toHaveTextContent("The graph still has its old name.");
+  });
+
+  it("omits graph promises, owed entries and row note on a drive without a graph while still writing the page", async () => {
+    world({ ...HARBOR, hasGraph: false });
+    const graphCalls: string[] = [];
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op.startsWith("graph.")) graphCalls.push(op);
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await strip();
+    graphCalls.length = 0;
+    await press("Save state");
+    const asked = await form();
+    expect(asked).toHaveTextContent("Beside it keeper writes a page of this panel.");
+    expect(asked).not.toHaveTextContent(/graph/i);
+    expect(within(asked).queryByText("Reed beds")).toBeNull();
+    fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: "Dawn" } });
+    await press("Save state", asked);
+    const savedRow = await row("Dawn");
+    expect(savedRow).not.toHaveTextContent(FOLLOWS);
+    await waitFor(() =>
+      expect(Object.keys(drive.files("harbor")).some((path) => path.endsWith(".panel.md"))).toBe(
+        true,
+      ),
+    );
+    expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
+    expect(graphCalls).toEqual([]);
+  });
 });
