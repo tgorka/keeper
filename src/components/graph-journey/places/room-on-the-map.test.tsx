@@ -326,7 +326,9 @@ describe("what leads somewhere asks the room first", () => {
     await screen.findByRole("list", { name: "All drives entries" });
     expect(back()).toHaveAccessibleName("Back to river");
     fireEvent.click(back());
-    expect(held.back).toHaveBeenCalledOnce();
+    // It leads to the river, as it says, and is no step inside the view.
+    expect(held.leave).toHaveBeenCalledOnce();
+    expect(held.back).not.toHaveBeenCalled();
   });
 });
 
