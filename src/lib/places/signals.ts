@@ -43,6 +43,7 @@ import { useAgentSessionsStore, useAgentSessionsSubscription } from "@/lib/store
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { platformStore } from "@/lib/stores/platform";
 import { useDrafted } from "@/lib/stores/proposed-drafts";
+import { proposedTextsStoneStore, registerTextsRefresher } from "@/lib/stores/proposed-texts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type PLACE_ORDER, showingStore } from "./published";
 import { titleOf } from "./recording-title";
@@ -452,30 +453,53 @@ export const proposalsSignal = streamed<WireProposalsVm>(
 export const TEXTS_EVERY_MS = 60_000;
 const NO_TEXTS: ProposedFoldersVm = { folders: [], elsewhere: 0, unread: [] };
 
-/** The folders with texts a model proposed, while a map is open (D-85). */
-export const textsSignal = shared<Heard<ProposedFoldersVm>>({ value: null, failed: null }, (say) =>
-  polled(
-    null,
-    TEXTS_EVERY_MS,
-    async () => {
+/** The folders with texts a model proposed, while a map is open (D-85; all-in-river E02-REQ-06). */
+export const textsSignal = shared<Heard<ProposedFoldersVm>>(
+  { value: null, failed: null },
+  (say) => {
+    let active = true;
+    let asked = 0;
+    let answered = 0;
+    const ask = async () => {
+      if (!active) return;
+      asked += 1;
+      const mine = asked;
       // A phone has none of the commands that read and decide them.
       if (platformStore.getState().disclosure !== null) {
+        if (!active || mine < answered) return;
+        answered = mine;
+        proposedTextsStoneStore.getState().setFolders([]);
         say({ value: NO_TEXTS, failed: null });
         return;
       }
       try {
-        say({ value: await proposedTextFolders(), failed: null });
+        const next = await proposedTextFolders();
+        if (!active || mine < answered) return;
+        answered = mine;
+        proposedTextsStoneStore.getState().setFolders(next.folders);
+        say({ value: next, failed: null });
       } catch (raw: unknown) {
+        if (!active || mine < answered) return;
         if (isIpcError(raw) && raw.code === "unsupported") {
+          answered = mine;
+          proposedTextsStoneStore.getState().setFolders([]);
           say({ value: NO_TEXTS, failed: null });
           return;
         }
         logFailure("places.texts")(raw);
+        answered = mine;
         say({ value: null, failed: syncErrorMessage(raw, "The proposed texts were not read.") });
       }
-    },
-    () => {},
-  ),
+    };
+    registerTextsRefresher(ask);
+    const stop = polled(null, TEXTS_EVERY_MS, ask, () => {});
+    return () => {
+      active = false;
+      stop();
+      registerTextsRefresher(null);
+      proposedTextsStoneStore.getState().setFolders([]);
+    };
+  },
 );
 
 /** The messages programs on this computer drafted, over the one list this window follows. */
