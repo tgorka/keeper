@@ -965,7 +965,6 @@ export const askForNeeds = (): void =>
 /** The keyboard is meant for keeper after all, or it is on its way in. */
 export const entered = (): void => {
   wantsIn = null;
-  released = null;
   if (getState().enters) setState({ enters: false });
 };
 
