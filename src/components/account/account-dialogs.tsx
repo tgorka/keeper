@@ -4,7 +4,7 @@
  * they open whoever asked, the menu or Options of the map, and stay when that goes. Which one stands and about whom is
  * `account-dialogs.ts`; only a person answers.
  */
-import { useEffect, useState } from "react";
+import { type MouseEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AccountShareSheet } from "@/components/account/account-share-sheet";
 import { BeeperCoverageDisclosure } from "@/components/auth/beeper-coverage-disclosure";
 import { SettingsDialog } from "@/components/settings/settings-dialog";
@@ -34,6 +34,7 @@ import { useSignOut } from "@/hooks/use-sign-out";
 import { isBeeperAccount } from "@/lib/beeper";
 import { logFailure } from "@/lib/failure";
 import type { AccountVm } from "@/lib/ipc/client";
+import { followPresses, meantForAnother } from "@/lib/presses";
 import {
   type AccountQuestion,
   accountDialogsStore,
@@ -110,6 +111,13 @@ function SignOutDialog({
   // hook's toast — the account row unmounts before the purge resolves, so a
   // dialog-local error would never be seen.
   const [error, setError] = useState<string | null>(null);
+  // When the question came, and when its red button became the other one. Either stands where the menu that asked, or a button of the
+  // dialog's own, had been a moment ago: the second click of two answers nothing here.
+  const cameAt = useRef(0);
+  useLayoutEffect(() => {
+    if (open || armed) cameAt.current = Date.now();
+  }, [open, armed]);
+  const isForAnother = ({ detail }: MouseEvent) => detail > 0 && meantForAnother(cameAt.current);
   const userId = account.userId;
   // Guard against a degenerate empty `userId`: an empty confirm field must never
   // enable the destructive action.
@@ -210,7 +218,7 @@ function SignOutDialog({
                 disabled={signingOut || !identityMatches}
                 onClick={(event) => {
                   event.preventDefault();
-                  void handleDeleteArchiveConfirm();
+                  if (!isForAnother(event)) void handleDeleteArchiveConfirm();
                 }}
               >
                 {signingOut ? "Deleting…" : "Sign out and delete archive"}
@@ -240,7 +248,7 @@ function SignOutDialog({
                 onClick={(event) => {
                   // Keep the dialog mounted while the async sign-out runs.
                   event.preventDefault();
-                  void handleKeepArchiveConfirm();
+                  if (!isForAnother(event)) void handleKeepArchiveConfirm();
                 }}
               >
                 {signingOut ? "Signing out…" : "Sign out, keep local archive"}
@@ -282,6 +290,7 @@ export function AccountDialogs() {
   const question = useAccountQuestion();
   const settingsOpen = useSettingsOpen();
   useEffect(followAccounts, []);
+  useEffect(followPresses, []);
   return (
     <>
       <SettingsDialog

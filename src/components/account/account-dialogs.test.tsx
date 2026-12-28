@@ -106,6 +106,41 @@ describe("a question about an account", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
   });
 
+  it("hears no second click of two, neither as it opens nor when its red button becomes the other one", async () => {
+    render(<AccountDialogs />);
+    const red = (name: string) => screen.getByRole("button", { name });
+    const keep = "Sign out, keep local archive";
+    const ripe = () => act(() => new Promise((done) => setTimeout(done, 520)));
+    ask(alice);
+    await screen.findByRole("alertdialog");
+    // By a pointer: a click counts from one, a key's has none.
+    fireEvent.click(red(keep), { detail: 2 });
+    expect(question()).toBeInTheDocument();
+
+    await ripe();
+    fireEvent.click(red("…and delete this Account's archive"), { detail: 1 });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: alice.userId } });
+    fireEvent.click(red("Sign out and delete archive"), { detail: 2 });
+    await ripe();
+    fireEvent.click(red("Keep archive instead"), { detail: 1 });
+    fireEvent.click(red(keep), { detail: 2 });
+    expect(signOut).not.toHaveBeenCalled();
+
+    // One held down since before the question is no answer to it either, however long it takes.
+    fireEvent.click(red("Cancel"));
+    await waitFor(() => expect(question()).toBeNull());
+    fireEvent.pointerDown(document.body, { pointerId: 7 });
+    ask(alice);
+    await screen.findByRole("alertdialog");
+    await ripe();
+    fireEvent.click(red(keep), { detail: 1 });
+    expect(signOut).not.toHaveBeenCalled();
+    fireEvent.pointerUp(document.body, { pointerId: 7 });
+    await ripe();
+    fireEvent.click(red(keep), { detail: 1 });
+    await waitFor(() => expect(signOut).toHaveBeenCalledExactlyOnceWith(alice.accountId));
+  });
+
   it("is gone with the shell, and waits for nobody", async () => {
     const shell = render(<AccountDialogs />);
     ask(alice);
