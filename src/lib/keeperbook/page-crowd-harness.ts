@@ -781,11 +781,15 @@ export function play(
     judges[index] = judge;
     model.subscribe((change) => judge.hear(change, model));
     let told = model.doc;
-    model.subscribe(({ doc, origin, touched, moved }) => {
+    model.subscribe(({ doc, origin, touched, moved, taken }) => {
       if (origin !== "remote") {
         note(index, told, doc);
         if (crowd === "killed") {
-          person.journal.push({ act: actBetween(told, doc, touched, moved), by: person.window });
+          const movedFrom = taken === undefined ? undefined : [...taken.keys()];
+          person.journal.push({
+            act: actBetween(told, doc, touched, moved, movedFrom),
+            by: person.window,
+          });
           person.steps.push({ before: told, after: doc });
         }
       }

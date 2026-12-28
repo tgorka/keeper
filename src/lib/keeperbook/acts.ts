@@ -48,6 +48,8 @@ export interface PageAct {
   readonly meta?: { readonly before: PageMeta; readonly after: PageMeta };
   /** Letters that lay loose in the text and went from there into the box this act adds. */
   readonly moved?: readonly string[];
+  /** Boxes that went while this window typed in them, whose unseen letters this act moved. */
+  readonly movedFrom?: readonly string[];
 }
 
 /** How the elements of a page stand; it counts its rows only when it is asked for one. */
@@ -67,6 +69,7 @@ export function actBetween(
   after: PageDoc,
   touched: Iterable<string> | null,
   moved?: readonly string[],
+  movedFrom?: readonly string[],
 ): PageAct {
   const elements = [];
   const [stoodBefore, standsAfter] = [standing(before), standing(after)];
@@ -85,6 +88,7 @@ export function actBetween(
   }
   if (before.meta !== after.meta) act.meta = { before: before.meta, after: after.meta };
   if (moved !== undefined) act.moved = moved;
+  if (movedFrom !== undefined && movedFrom.length > 0) act.movedFrom = movedFrom;
   return act;
 }
 
@@ -524,11 +528,33 @@ function ofOneWriter(acts: readonly PageAct[], how: Replay): (id: string) => boo
 /** The page without the loose letters that the acts to be done again put into a box. */
 function withoutMoved(text: string, acts: readonly PageAct[], how: Replay): string {
   return acts.reduce((now, { moved, elements }, index) => {
-    if (moved === undefined || how.isThere?.(index) === true) return now;
+    if (moved === undefined || elements.length === 0 || how.isThere?.(index) === true) return now;
     // The box is there: its letters went from where they lay in the same change.
     if (elements.some(({ id }) => now.includes(`id="${id}`))) return now;
     return moved.reduce(withoutLoose, now);
   }, text);
+}
+
+/**
+ * Drops earlier edits of the same writer on a box whose unseen letters a later act already moved
+ * into a box of its own (`movedFrom`). Keeps array indices intact for `how`.
+ */
+function withoutSuperseded(acts: readonly PageAct[], how: Replay): readonly PageAct[] {
+  const takenAt = new Map<string, number>();
+  acts.forEach((act, index) => {
+    if (act.movedFrom === undefined) return;
+    const by = how.writer?.(index) ?? "";
+    for (const id of act.movedFrom) takenAt.set(`${by}\0${id}`, index);
+  });
+  if (takenAt.size === 0) return acts;
+  return acts.map((act, index) => {
+    const by = how.writer?.(index) ?? "";
+    const drop = ({ id }: PageAct["elements"][number]) =>
+      index < (takenAt.get(`${by}\0${id}`) ?? -1);
+    return act.elements.some(drop)
+      ? { ...act, elements: act.elements.filter((one) => !drop(one)) }
+      : act;
+  });
 }
 
 function withoutLoose(text: string, letters: string): string {
@@ -546,8 +572,9 @@ function withoutLoose(text: string, letters: string): string {
 }
 
 /** Does `acts` again on the page `text`, one after another. */
-export function replay(given: string, acts: readonly PageAct[], how: Replay = {}): string {
-  if (acts.length === 0) return given;
+export function replay(given: string, rawActs: readonly PageAct[], how: Replay = {}): string {
+  if (rawActs.length === 0) return given;
+  const acts = withoutSuperseded(rawActs, how);
   const text = withoutMoved(given, acts, how);
   const lines = readLines(text);
   const start: PageState = { text, lines, doc: assemble(lines, null) };

@@ -602,6 +602,7 @@ function typedAfter(act: PageAct, next: PageAct): boolean {
     one.rows === undefined &&
     one.meta === undefined &&
     one.moved === undefined &&
+    one.movedFrom === undefined &&
     one.elements.length === 1;
   if (!plain(act) || !plain(next)) return false;
   const [[was], [now]] = [act.elements, next.elements];

@@ -778,7 +778,7 @@ class Model implements PageModel {
     // With other bands an element can stand in another one although its line is the same; so with another width.
     const local = !bandsChanged && doc.meta.width === next.doc.meta.width;
     const changed = changedIds(doc, next.doc, local ? touched : null);
-    this.noteTyping(doc, next.doc, changed, record !== null);
+    this.noteTyping(doc, next.doc, changed, origin === "local");
     if (record === null) this.noteOthers(doc, next.doc, changed);
     else {
       for (const [id, marks] of this.others.letters) {

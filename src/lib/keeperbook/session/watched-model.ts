@@ -30,8 +30,9 @@ export function watchedModel(
     last = null;
     const splices = what();
     if (splices.length > 0) {
-      const { touched = null, moved } = (last as PageChange | null) ?? {};
-      onLocal(text, splices, actBetween(doc, inner.doc, touched, moved), kept);
+      const { touched = null, moved, taken } = (last as PageChange | null) ?? {};
+      const movedFrom = taken === undefined ? undefined : [...taken.keys()];
+      onLocal(text, splices, actBetween(doc, inner.doc, touched, moved, movedFrom), kept);
     }
     return splices;
   };
