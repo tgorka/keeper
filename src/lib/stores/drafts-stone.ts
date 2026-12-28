@@ -9,6 +9,8 @@ import { createStore } from "zustand/vanilla";
 export const programRow = (id: string): string => `draft:${id}`;
 /** The row of the person's own draft for a room: there is one for each room of an account. */
 export const ownRow = (accountId: string, roomId: string): string => `own:${accountId} ${roomId}`;
+/** What stands for the name of a room this device does not know yet: never its id. */
+export const NO_NAME_YET = "For a room keeper does not know yet";
 export const isOwnRow = (row: string): boolean => row.startsWith("own:");
 
 export interface DraftsStoneState {

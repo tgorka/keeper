@@ -11811,9 +11811,10 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     channel.onmessage?.(failureState);
     return id;
   },
-  // The person's own drafts: none, or three with `?drafts=some`. Never `undefined`: the
+  // The person's own drafts: none, or four with `?drafts=some`. Never `undefined`: the
   // Approvals view reads a list.
   list_pending_drafts: () => ownDrafts.list(),
+  get_draft: (payload) => ownDrafts.get(payload as Parameters<typeof ownDrafts.get>[0]),
   // `?failure=draft`: saving a composer draft fails, deleting one works (R410).
   set_draft: (payload) => {
     if (failureParam.includes("draft")) {

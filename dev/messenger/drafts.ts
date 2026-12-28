@@ -3,7 +3,7 @@
  * a list held in memory, for the rig and the tests. The rules are Rust's (`keeper-messages`).
  *
  * The mock shell reads `?drafts=some`: two for the rig's one room and one for a room nobody is in, and
- * three the person wrote and did not send. Without it none waits.
+ * four the person wrote and did not send. Without it none waits.
  */
 import type { ApprovalDraftVm } from "@/lib/ipc/client";
 import type { CoreError } from "@/lib/ipc/gen/CoreError";
@@ -151,8 +151,10 @@ export function ownDraftsFake(list: ApprovalDraftVm[]) {
       one.accountId === accountId && one.roomId === roomId;
   return {
     list: () => drafts,
-    set: ({ body, ...room }: Room & { body: string }) => {
+    get: (room: Room) => drafts.find(isOf(room))?.body ?? null,
+    set: ({ body, whereNone, ...room }: Room & { body: string; whereNone?: boolean }) => {
       const known = drafts.find(isOf(room));
+      if (known !== undefined && whereNone === true) return null;
       const named = known ?? rooms.find(isOf(room)) ?? { ...ownDraft(room.roomId, ""), ...room };
       drafts = [
         ...drafts.filter((one) => one !== known),
@@ -160,8 +162,11 @@ export function ownDraftsFake(list: ApprovalDraftVm[]) {
       ];
       return null;
     },
-    remove: (room: Room) => {
-      drafts = drafts.filter((one) => !isOf(room)(one));
+    /** Whether one stays: with `own` only a draft that reads as one of them goes. */
+    remove: ({ own, ...room }: Room & { own?: readonly string[] }) => {
+      const known = drafts.find(isOf(room));
+      if (known !== undefined && own?.includes(known.body) === false) return true;
+      drafts = drafts.filter((one) => one !== known);
       return false;
     },
   };
@@ -200,6 +205,8 @@ export const ownDrafts = ownDraftsFake(
           displayName: "Reading group",
           updatedTs: Date.now() - 30 * HOUR,
         }),
+        // Its account is not up yet, so nobody knows what it is called.
+        ownDraft("!unknown:example.org", "Are you there?", { updatedTs: Date.now() - 50 * HOUR }),
       ]
     : [],
 );

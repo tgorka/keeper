@@ -190,7 +190,7 @@ export function ApprovalPane() {
                         onCancelEdit={() => setEditingKey(null)}
                         onSaveEdit={(next) => {
                           setEditingKey(null);
-                          void onSaveEdit(draft, next);
+                          onSaveEdit(draft, next);
                         }}
                         onApprove={() => {
                           void onApprove(draft);

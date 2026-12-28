@@ -15,8 +15,11 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   invoke: vi.fn(),
   approveDraft: vi.fn(),
   listPendingDrafts: vi.fn(),
+  loadDraft: vi.fn(),
   saveDraft: vi.fn(),
+  keepDraft: vi.fn(async () => undefined),
   clearDraft: vi.fn(),
+  loadRemoteDraft: vi.fn(async () => null),
   mirrorDraft: vi.fn(async () => undefined),
   clearDraftMirror: vi.fn(async () => undefined),
   frontendErrorReport: vi.fn(async () => undefined),
@@ -24,36 +27,50 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 
 import { ApprovalPane } from "@/components/approval/approval-pane";
 import { MAYBE_SENT, ROOM_CHANGED } from "@/components/approval/drafted-section";
-import { CHANGED_ELSEWHERE, GONE_ELSEWHERE } from "@/components/approval/drafts-stone-body";
-import { ownDraftsStore } from "@/components/approval/own-drafts";
+import {
+  CHANGED_ELSEWHERE,
+  GONE_ELSEWHERE,
+  ROOM_NOT_KNOWN,
+} from "@/components/approval/drafts-stone-body";
+import { NOT_SENT_CHANGED, ownDraftsStore } from "@/components/approval/own-drafts";
+import { Composer } from "@/components/chat/composer";
 import { PlaceStone } from "@/components/graph-journey/places/place-stone";
+import { editCounts } from "@/lib/close-edits";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
-import { writeAllNow } from "@/lib/draft-writes";
+import { resetDraftWritesForTest, writeAllNow } from "@/lib/draft-writes";
 import {
   type ApprovalDraftVm,
   approveDraft,
   clearDraft,
   invoke,
   listPendingDrafts,
+  loadDraft,
   saveDraft,
 } from "@/lib/ipc/client";
 import type { AddressedRoomVm } from "@/lib/ipc/gen/AddressedRoomVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
-import { hasKeptDrafts } from "@/lib/kept-drafts";
-import { resetKeptTextsForTest, untold } from "@/lib/kept-texts";
+import { hasKeptDrafts, purgeDrafts } from "@/lib/kept-drafts";
+import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import { accountsStore } from "@/lib/stores/accounts";
+import {
+  ConversationStoresProvider,
+  createConversationStores,
+} from "@/lib/stores/conversation-stores";
 import { draftsStore } from "@/lib/stores/drafts";
 import { draftsStoneStore, ownRow, programRow } from "@/lib/stores/drafts-stone";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { resetDraftedForTest, restForTest } from "@/lib/stores/proposed-drafts";
+import { roomsStore } from "@/lib/stores/rooms";
 import { homeVm } from "@/test/home-vm";
 import { draftFixture, draftsFake } from "../../../dev/messenger/drafts";
-import { DraftsPlace, type DraftsState, draftsVm, SETTLED_MS } from "./drafts";
+import { DraftsPlace, type DraftsState, draftsVm } from "./drafts";
 import { publishedStore } from "./published";
 import { requestedPlaceStore, resetRequestedPlaceForTest } from "./requested-place";
 
 const TEAM = "matrix:roomid/team:h";
+/** So long after this window came to the front, what others wrote is read (`SETTLED_MS`), and to spare. */
+const READ_MS = 1_600;
 const NOW = Date.now();
 const MINUTE = 60_000;
 const team = (over: Partial<AddressedRoomVm> = {}): AddressedRoomVm => ({
@@ -75,6 +92,9 @@ const own = (name: string, over: Partial<ApprovalDraftVm> = {}): ApprovalDraftVm
   updatedTs: NOW - MINUTE,
   ...over,
 });
+
+/** What a room is called here: `!ana:h` is Ana. */
+const nameOf = (roomId: string) => `${roomId[1].toUpperCase()}${roomId.slice(2, -2)}`;
 
 /** The person's drafts as Rust has them. */
 let kept: ApprovalDraftVm[];
@@ -163,6 +183,9 @@ beforeEach(() => {
   resetDraftedForTest();
   resetRequestedPlaceForTest();
   resetKeptTextsForTest();
+  resetDraftWritesForTest();
+  // A send that another test left on its way.
+  ownDraftsStore.setState({ sending: [] });
   draftsStoneStore.getState().leave();
   said.mockReset();
   primaryViewStore.setState({ view: RIVER_VIEW });
@@ -173,18 +196,25 @@ beforeEach(() => {
   vi.mocked(listPendingDrafts)
     .mockReset()
     .mockImplementation(async () => [...kept]);
+  vi.mocked(loadDraft)
+    .mockReset()
+    .mockImplementation(
+      async (accountId, roomId) => kept.find(at(accountId, roomId))?.body ?? null,
+    );
   vi.mocked(saveDraft)
     .mockReset()
     .mockImplementation(async (accountId, roomId, body) => {
       const known = kept.find(at(accountId, roomId));
-      if (known === undefined)
-        kept = [...kept, own(roomId.slice(1, -2), { accountId, roomId, body })];
+      if (known === undefined) kept = [...kept, own(nameOf(roomId), { accountId, roomId, body })];
       else kept = kept.map((one) => (one === known ? { ...one, body } : one));
     });
   vi.mocked(clearDraft)
     .mockReset()
-    .mockImplementation(async (accountId, roomId) => {
-      kept = kept.filter((one) => !at(accountId, roomId)(one));
+    // As Rust: with `own` only what reads as one of them goes, and it says whether one stays.
+    .mockImplementation(async (accountId, roomId, own) => {
+      const known = kept.find(at(accountId, roomId));
+      if (known !== undefined && own?.includes(known.body) === false) return true;
+      kept = kept.filter((one) => one !== known);
       return false;
     });
   vi.mocked(invoke)
@@ -197,8 +227,11 @@ beforeEach(() => {
       })),
     );
 });
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  // What a card hands over as it goes is of its own test alone.
+  await new Promise((resolve) => setTimeout(resolve));
+  purgeDrafts();
   resetDraftedForTest();
   resetCoreClientForTest();
   draftsStore.getState().clear();
@@ -414,19 +447,49 @@ describe("one draft, whole on the stone", () => {
     expect(kept).toHaveLength(1);
   });
 
-  it("puts the words into the draft where the send failed after the person had left", async () => {
+  it("has the changed words in the draft before they go, and there they stay when it fails", async () => {
     let fail = (_: Error) => {};
-    vi.mocked(approveDraft).mockReturnValue(new Promise((_, reject) => (fail = reject)));
+    let atSend: string | undefined;
+    vi.mocked(approveDraft).mockImplementation(() => {
+      atSend = kept[0].body;
+      return new Promise((_, reject) => {
+        fail = reject;
+      });
+    });
     const { rerender } = await show([], [own("Ana")]);
     await open(ownRow("a", "!ana:h"));
     press("Edit");
     write("mine");
     calmly("Send");
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(atSend).toBe("mine");
+    // The person leaves while it is on its way.
     rerender(<River stands={false} />);
-    await settle();
-    expect(saveDraft).not.toHaveBeenCalled();
     await act(async () => fail(new Error("offline")));
-    await waitFor(() => expect(kept[0].body).toBe("mine"));
+    await settle();
+    expect(kept[0].body).toBe("mine");
+    expect(saveDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends nothing a second time that the messages window sent, before this one knows of it", async () => {
+    await show([], [own("Ana"), own("Ben")]);
+    await open(ownRow("a", "!ana:h"));
+    kept = kept.filter(({ displayName }) => displayName !== "Ana");
+    calmly("Send");
+    await waitFor(() => expect(said).toHaveBeenCalledWith(NOT_SENT_CHANGED));
+    await waitFor(() => expect(place()?.face.rows).toHaveLength(1));
+    expect(sent()).toEqual([]);
+  });
+
+  it("sends no text that is another one in the chat by now, and shows that one", async () => {
+    await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    kept = [own("Ana", { body: "written on there" })];
+    calmly("Send");
+    await waitFor(() => expect(screen.getByText(CHANGED_ELSEWHERE)).toBeInTheDocument());
+    expect(text()).toBe("written on there");
+    expect(sent()).toEqual([]);
+    expect(kept[0].body).toBe("written on there");
   });
 
   it("takes the focus from nobody who is elsewhere when the draft is gone", async () => {
@@ -512,7 +575,8 @@ describe("words that are not finished", () => {
     });
     await settle();
     expect(sent()).toHaveLength(how === "Send" ? 1 : 0);
-    expect(saveDraft).not.toHaveBeenCalled();
+    // Before it went, and not again.
+    expect(saveDraft).toHaveBeenCalledTimes(how === "Send" ? 1 : 0);
     expect(kept.map(({ body }) => body)).toEqual(how === "Send" ? [] : ["half a word to Ana"]);
     expect(hasKeptDrafts()).toBe(false);
   });
@@ -555,7 +619,7 @@ describe("words that are not finished", () => {
     kept = [own("Ana", { body: "from the messages window" })];
     fireEvent.focus(window);
     await waitFor(() => expect(screen.getByText(CHANGED_ELSEWHERE)).toBeInTheDocument(), {
-      timeout: SETTLED_MS * 4,
+      timeout: READ_MS,
     });
     expect(screen.getByRole("textbox", { name: "Edit draft for Ana" })).toHaveValue("mine");
     expect(text()).toBe("from the messages window");
@@ -594,7 +658,7 @@ describe("words that are not finished", () => {
     await act(async () => done());
     await waitFor(() => expect(kept).toEqual([]));
     expect(sent()).toHaveLength(1);
-    expect(saveDraft).not.toHaveBeenCalled();
+    expect(saveDraft).toHaveBeenCalledTimes(1);
     expect(hasKeptDrafts()).toBe(false);
   });
 
@@ -606,13 +670,16 @@ describe("words that are not finished", () => {
     kept = kept.filter(({ displayName }) => displayName !== "Ana");
     fireEvent.focus(window);
     await waitFor(() => expect(screen.getByText(GONE_ELSEWHERE)).toBeInTheDocument(), {
-      timeout: SETTLED_MS * 4,
+      timeout: READ_MS,
     });
     expect(button("Send")).toBeDisabled();
     calmly("Keep it as a draft");
     await waitFor(() => expect(kept).toHaveLength(2));
     expect(kept.find(at("a", "!ana:h"))?.body).toBe("mine");
-    await waitFor(() => expect(rowOf(ownRow("a", "!ana:h"))).not.toBeNull());
+    // The card stays, on a draft that waits again.
+    await waitFor(() => expect(screen.queryByText(GONE_ELSEWHERE)).toBeNull());
+    await waitFor(() => expect(button("Send")).toBeEnabled());
+    expect(text()).toBe("mine");
     expect(sent()).toEqual([]);
   });
 
@@ -663,7 +730,7 @@ describe("the text that is read", () => {
     expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
     kept = [own("Ana", { body: "and on" })];
     fireEvent.focus(window);
-    await waitFor(() => expect(text()).toBe("and on"), { timeout: SETTLED_MS * 4 });
+    await waitFor(() => expect(text()).toBe("and on"), { timeout: READ_MS });
     restForTest();
     expect(button("Send")).toBeDisabled();
     press("I have looked");
@@ -758,20 +825,224 @@ describe("where Drafts stands", () => {
     vi.mocked(listPendingDrafts).mockRejectedValue(new Error("locked"));
     fireEvent.focus(window);
     await waitFor(() => expect(place()?.face.note).toContain("may be out of date"), {
-      timeout: SETTLED_MS * 4,
+      timeout: READ_MS,
     });
     expect(place()?.face.rows).toHaveLength(2);
     vi.mocked(listPendingDrafts).mockImplementation(async () => [...kept]);
     press("Try again");
     await waitFor(() => expect(place()?.face.note).toBeNull());
   });
+});
 
-  it("draws its body on the stone's own surface, with no surface of an agent's on it", async () => {
+/** The chat of that room, with its real composer. */
+function Chat({ stores, room = "!ana:h" }: { stores: Stores; room?: string }) {
+  return (
+    <ConversationStoresProvider value={stores}>
+      <Composer accountId="a" roomId={room} onSend={async () => {}} />
+    </ConversationStoresProvider>
+  );
+}
+type Stores = ReturnType<typeof createConversationStores>;
+const message = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+const type = (value: string) => fireEvent.change(message(), { target: { value } });
+
+describe("when the list is true", () => {
+  it("has a draft once the chat has written it, and has it no more once the chat emptied it", async () => {
+    kept = [];
+    programs = draftsFake([]);
+    resetCoreClientForTest({
+      call: (operation: string, input: unknown) => programs.operations[operation](input),
+    } as unknown as CoreClient);
+    const stores = createConversationStores();
+    render(
+      <>
+        <River stands={false} />
+        <Chat stores={stores} />
+      </>,
+    );
+    await settle();
+    expect(place()).toBeUndefined();
+    type("S");
+    type("See you on Friday");
+    await waitFor(() => expect(place()?.reading.text).toBe("1 not sent"));
+    expect(kept[0].body).toBe("See you on Friday");
+    type("");
+    await waitFor(() => expect(place()).toBeUndefined());
+  });
+
+  it("is read again as the person comes back to the map", async () => {
+    await show([], [own("Ana")]);
+    act(() => primaryViewStore.setState({ view: "inbox" }));
+    kept = [own("Ana"), own("Ben")];
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await waitFor(() => expect(place()?.face.rows).toHaveLength(2));
+  });
+
+  it.each([
+    ["sent", "Enter"],
+    ["thrown away", "Backspace"],
+  ])("brings back no draft that was %s in Approvals while the list was on its way", async (_, key) => {
+    const { rerender } = await show([], [own("Ana"), own("Ben")]);
+    act(() => primaryViewStore.setState({ view: "approval" }));
+    rerender(<River approvals />);
+    const row = await screen.findByRole("button", { name: /Draft in Ana/ });
+    await settle();
+    // Asked before, answered after.
+    let answer = (_: ApprovalDraftVm[]) => {};
+    vi.mocked(listPendingDrafts).mockImplementationOnce(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    const old = [...kept];
+    act(() =>
+      accountsStore.setState({
+        accounts: [
+          { accountId: "a", userId: "@me:h" },
+          { accountId: "b", userId: "@me:work" },
+        ] as never,
+      }),
+    );
+    restForTest();
+    fireEvent.keyDown(row, { key, metaKey: true });
+    await waitFor(() => expect(kept.map(({ displayName }) => displayName)).toEqual(["Ben"]));
+    await act(async () => answer(old));
+    await settle();
+    expect(screen.queryByRole("button", { name: /Draft in Ana/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /Draft in Ben/ })).toBeInTheDocument();
+  });
+
+  it("says in words that a room is not known yet, sends nothing there, and reads its name when it comes", async () => {
+    const nameless = own("Ana", { displayName: "!ana:h" });
+    await show([], [nameless]);
+    expect(place()?.face.rows[0].title).toBe("For a room keeper does not know yet");
+    await open(ownRow("a", "!ana:h"));
+    expect(document.body).not.toHaveTextContent("!ana:h");
+    expect(screen.getByText(ROOM_NOT_KNOWN)).toBeInTheDocument();
+    // Nor is it said to be on a network.
+    expect(screen.getByRole("article")).not.toHaveTextContent("Matrix");
+    expect(button("Send")).toBeDisabled();
+    kept = [own("Ana")];
+    act(() =>
+      roomsStore.setState({
+        rooms: [{ accountId: "a", roomId: "!ana:h", displayName: "Ana", network: null }] as never,
+      }),
+    );
+    await waitFor(() => expect(screen.getByText("Drafts › Ana")).toBeInTheDocument(), {
+      timeout: READ_MS,
+    });
+    // It is the same draft, only its name came.
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    calmly("Send");
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    act(() => roomsStore.setState({ rooms: [] }));
+  });
+});
+
+describe("who may write over what", () => {
+  it("hands the words to the chat that opens in the place of the card", async () => {
+    const stores = createConversationStores();
+    const { rerender } = await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    press("Edit");
+    write("mine");
+    rerender(<Chat stores={stores} />);
+    await waitFor(() => expect(message().value).not.toBe(""));
+    expect(message()).toHaveValue("mine");
+    // And the next letter goes on from there.
+    type(`${message().value}!`);
+    await waitFor(() => expect(kept[0].body).toBe("mine!"));
+  });
+
+  it.each([
+    ["the person leaves", "leave"],
+    ["keeper quits", "quit"],
+  ])("leaves the newer words of the messages window where they are when %s", async (_, how) => {
+    const { rerender } = await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    press("Edit");
+    write("mine");
+    // Written there, and nothing told this window.
+    kept = [own("Ana", { body: "newer, from the messages window" })];
+    if (how === "leave") rerender(<River stands={false} />);
+    else {
+      await act(async () => {
+        await writeAllNow("quit");
+      });
+    }
+    await settle();
+    expect(kept[0].body).toBe("newer, from the messages window");
+    // The person's own are not lost for it.
+    expect(hasKeptDrafts()).toBe(true);
+  });
+
+  it("puts a draft back over no newer one", async () => {
+    await show([], [own("Ana")]);
+    await open(ownRow("a", "!ana:h"));
+    calmly("Discard");
+    await waitFor(() => expect(kept).toEqual([]));
+    kept = [own("Ana", { body: "begun anew" })];
+    fireEvent.focus(window);
+    await waitFor(() => expect(place()?.face.rows).toHaveLength(1), { timeout: READ_MS });
+    act(() => said.mock.calls[0][1].action.onClick());
+    await settle();
+    expect(kept[0].body).toBe("begun anew");
+    expect(hasKeptDrafts()).toBe(true);
+  });
+});
+
+describe("a program's draft that was changed", () => {
+  const texts = () => untold().flatMap(({ texts }) => texts);
+  const edit = () => {
+    press("Edit");
+    write("mine for the team");
+  };
+
+  it("keeps the person's words through a quit, asks about them, and has them again", async () => {
+    const draft = draftFixture("d1", { room: TEAM, text: "a program's" });
+    await show([draft], []);
+    await open(programRow("d1"));
+    edit();
+    expect(editCounts().kinds).toEqual(["message"]);
+    const [text] = texts();
+    expect(text).toMatchObject({ text: "mine for the team", baseText: "a program's" });
+    expect(text.name).toBe("Message for Team, from a program");
+
+    // keeper is started again, and Rust offers what it kept.
+    cleanup();
+    resetDraftedForTest();
+    resetKeptTextsForTest();
+    act(() => setOffers({ turn: 7, texts: [text] }));
+    await show([draft], []);
+    await open(programRow("d1"));
+    await waitFor(() => expect(document.body).toHaveTextContent("mine for the team"));
+    expect(keptTextsStore.getState().offers).toEqual([]);
+    calmly("Send");
+    await waitFor(() => expect(sent()).toEqual([["a", "!team:h", "mine for the team", TEAM]]));
+    await waitFor(() => expect(place()?.face.rows).toEqual([]));
+    // Sent, they wait nowhere any more.
+    expect(texts()).toEqual([]);
+  });
+
+  it("has the same in Approvals, whose card it is", async () => {
+    const { rerender } = await show([draftFixture("d1", { room: TEAM })], []);
+    act(() => primaryViewStore.setState({ view: "approval" }));
+    rerender(<River stands={false} approvals />);
+    await screen.findByRole("article");
+    edit();
+    expect(texts()).toMatchObject([{ text: "mine for the team" }]);
+    calmly("Undo my changes");
+    expect(texts()).toEqual([]);
+  });
+
+  it("leaves the words with the unsaved texts when the draft goes by itself", async () => {
+    act(() => setOffers({ turn: 7, texts: [] }));
     await show([draftFixture("d1", { room: TEAM })], []);
     await open(programRow("d1"));
-    const body = document.querySelector("[data-drafts-stone-body]");
-    expect(body?.closest(".place-stone-surface")).not.toBeNull();
-    expect(body?.closest("[data-agent-surface]")).toBeNull();
-    expect(body?.querySelector("[data-agent-surface]")).toBeNull();
+    edit();
+    // Another page of keeper's threw it away.
+    await act(async () => {
+      await programs.operations["messages.settle"]({ draft: "d1", step: "discarded" });
+    });
+    await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
+    expect(keptTextsStore.getState().offers).toMatchObject([{ text: "mine for the team" }]);
   });
 });
