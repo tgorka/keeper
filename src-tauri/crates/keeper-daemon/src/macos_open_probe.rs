@@ -378,13 +378,13 @@ fn walk_open_vnodes(mut on_vnode: impl FnMut(u32, u64) -> VisitAction) -> Result
     Ok(false)
 }
 
-/// Whether macOS tells this process of the file at `path` when somebody has it open, tried on a
-/// handle of its own.
+/// Whether this process can open `path` itself without following a symlink and macOS
+/// reports the matching `(dev, ino)` for that own handle via `PROC_PIDFDVNODEINFO`.
 ///
-/// [`walk_open_vnodes`] passes over a descriptor that refuses to say what it is (D-42): some always
-/// do, on files that only the system's own programs may see. How much refuses depends on who asks,
-/// and a service that launchd started may be told less than an app. So nobody is said to have the
-/// file open before macOS has told this process of that very file.
+/// [`walk_open_vnodes`] passes over another process's descriptor that refuses with `EPERM`
+/// (D-42); cross-process `EPERM` on `pid != own_pid` remains a D-42 blind spot that this
+/// self-handle check cannot detect. A file is said to be closed only after this self-handle
+/// check succeeds; otherwise the probe returns [`OpenFileState::Unknown`] and the file stays.
 fn is_told_of(path: &Path, target_dev: u64, target_ino: u64) -> bool {
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let mut options = std::fs::OpenOptions::new();
@@ -398,8 +398,13 @@ fn is_told_of(path: &Path, target_dev: u64, target_ino: u64) -> bool {
     got > 0 && got == expected && dev_ino_matches_u32(target_dev, target_ino, vst_dev, vst_ino)
 }
 
-/// `Closed` only where macOS would have told of the file ([`is_told_of`]).
+/// `Closed` only for a regular file that passes [`is_told_of`]; directories, FIFOs,
+/// symlinks, devices, and unreadable files stay [`OpenFileState::Unknown`] without opening
+/// non-regular paths.
 fn closed_if_told(path: &Path, meta: &std::fs::Metadata) -> OpenFileState {
+    if !meta.file_type().is_file() {
+        return OpenFileState::Unknown;
+    }
     if is_told_of(path, meta.dev(), meta.ino()) {
         OpenFileState::Closed
     } else {
@@ -530,10 +535,12 @@ mod macos_tests {
         assert_eq!(snap_after(&link), OpenFileState::Closed);
     }
 
-    /// Nobody has it open, and macOS would not tell this process if somebody had, as far as it knows:
-    /// a file it may not open itself is not said to be closed.
+    /// A file this process cannot open itself is not said to be closed.
     #[test]
     fn a_file_this_process_is_not_told_of_is_not_said_to_be_closed() {
+        if super::current_euid() == 0 {
+            return;
+        }
         let dir = TempDir::new("not-told");
         let target = dir.path().join("shut.bin");
         fs::write(&target, b"shut").expect("write target");
@@ -547,6 +554,41 @@ mod macos_tests {
 
         mode(0o600).expect("open it again");
         assert_eq!(snap(&target), OpenFileState::Closed);
+    }
+
+    /// Non-regular paths (directories, FIFOs, symlinks) stay `Unknown` without opening them.
+    #[test]
+    fn non_regular_paths_are_not_said_to_be_closed() {
+        let dir = TempDir::new("non-regular");
+        let regular = dir.path().join("regular.bin");
+        fs::write(&regular, b"regular").expect("write regular");
+
+        let subdir = dir.path().join("folder");
+        fs::create_dir(&subdir).expect("create subdir");
+
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+
+        let fifo = dir.path().join("pipe.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let snap = snapshot_open_probe();
+        for non_regular in [&subdir, &link, &fifo] {
+            assert_eq!(
+                probe_open_file_state(non_regular),
+                OpenFileState::Unknown,
+                "single-file probe must not say Closed for {non_regular:?}"
+            );
+            assert_eq!(
+                snap(non_regular),
+                OpenFileState::Unknown,
+                "snapshot probe must not say Closed for {non_regular:?}"
+            );
+        }
     }
 
     #[test]

@@ -1537,6 +1537,9 @@ fn only_eight_helpers_of_one_file_may_be_unsafe() {
         for entry in std::fs::read_dir(&dir).expect("the crate's folder") {
             let path = entry.expect("an entry").path();
             if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
                 left.push(path);
                 continue;
             }
@@ -1545,11 +1548,17 @@ fn only_eight_helpers_of_one_file_may_be_unsafe() {
             let Some(text) = is_code.then(|| std::fs::read_to_string(&path).unwrap()) else {
                 continue;
             };
-            let is_said = |line: &&str| !line.starts_with("//") && !line.starts_with('#');
+            let is_comment = |line: &str| {
+                if name == "Cargo.toml" {
+                    line.starts_with('#')
+                } else {
+                    line.starts_with("//")
+                }
+            };
             let mut lines = text.lines().map(str::trim).peekable();
             while let Some(line) = lines.next() {
                 let attribute = line.starts_with("#[") || line.starts_with("#![");
-                if line.contains(LINT) && (attribute || is_said(&line)) {
+                if line.contains(LINT) && (attribute || !is_comment(line)) {
                     let next = lines.peek().copied().unwrap_or_default();
                     let function = next.strip_prefix("fn ").and_then(|f| f.split('(').next());
                     let is_plain = line == format!("#[allow({LINT})]");
