@@ -288,7 +288,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(58);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(59);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {
