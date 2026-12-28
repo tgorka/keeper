@@ -1444,11 +1444,16 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
 export const MOCK_SHELL_REGISTRY = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
 
 /**
- * `?joins=600`: the River joins that many milliseconds after the page came up, as on a real start, where the first answer comes before
- * this device's drives are bound. Without it the committed registry is there from the first answer on and never moves.
+ * `?joins=600`: the River joins that many milliseconds after the page first asked for the registry, as on a real start, where that
+ * answer comes before this device's drives are bound. Without it the committed registry is there from the first answer on and never moves.
  */
 const riverJoinsMs = Number(new URLSearchParams(window.location.search).get("joins") ?? 0);
-const riverJoined = () => performance.now() >= riverJoinsMs;
+let registryAskedAt: number | null = null;
+/** How long the River is still to come; from the first question on, however slow the page was until then. */
+const riverComesIn = (): number => {
+  registryAskedAt ??= performance.now();
+  return registryAskedAt + riverJoinsMs - performance.now();
+};
 
 const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
@@ -13483,7 +13488,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   }),
   // The optional account (Epic 82) — see the fixtures above HANDLERS.
   shell_registry: () =>
-    riverJoined()
+    riverComesIn() <= 0
       ? MOCK_SHELL_REGISTRY
       : {
           ...MOCK_SHELL_REGISTRY,
@@ -13491,9 +13496,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         },
   shell_registry_follow: (payload) => {
     const follower = payload.onChange as MockChannel<number>;
-    if (!riverJoined()) {
-      setTimeout(() => follower.onmessage?.(1), riverJoinsMs - performance.now() + 20);
-    }
+    const later = riverComesIn();
+    if (later > 0) setTimeout(() => follower.onmessage?.(1), later + 20);
     return null;
   },
   account_state: () => accountVm,
