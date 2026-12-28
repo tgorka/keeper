@@ -185,12 +185,12 @@ describe("what each cause says, and where it leads", () => {
       lead: { to: "section", section: "local-api" },
     });
   });
-  it("proposals wait together, where they are decided; a decided one does not", () => {
+  it("proposals wait together, and lead to the first of them; a decided one does not wait", () => {
     const entries = [proposal("p1"), proposal("p2"), proposal("p3", { status: "approved" })];
     const [notice] = of({ proposals: { value: { entries }, failed: null } });
     expect(notice).toMatchObject({
       title: "2 changes wait for you",
-      lead: { to: "section", section: "local-api" },
+      lead: { to: "changes", ids: ["p1", "p2"] },
     });
     const one = of({ proposals: { value: { entries: [proposal("p1")] }, failed: null } });
     expect(said(one)).toEqual(["1 change waits for you"]);

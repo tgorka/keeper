@@ -154,7 +154,7 @@ function proposalNotices({ proposals }: NoticeSignals): Notice[] {
       tone: "warn",
       atMs: Math.max(...open.map(({ madeAtMs }) => madeAtMs)),
       domain: domains.length === 1 ? domains[0] : null,
-      lead: { to: "section", section: "local-api" },
+      lead: { to: "changes", ids: open.map(({ proposalId }) => proposalId) },
       from: null,
     },
   ];
