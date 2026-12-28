@@ -6,6 +6,7 @@ vi.mock("@/lib/ipc/client", () => ({
   recordingStop: vi.fn(),
   recordingStatus: vi.fn(),
   recordingAcknowledge: vi.fn(),
+  recordingQuietAlarm: vi.fn(),
   frontendErrorReport: vi.fn(() => Promise.resolve()),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
@@ -15,6 +16,7 @@ import { IDLE_RECORDING_STATUS, useRecordingSession } from "@/hooks/use-recordin
 import type { RecordingStartedVm, RecordingStatusVm } from "@/lib/ipc/client";
 import {
   recordingAcknowledge,
+  recordingQuietAlarm,
   recordingStart,
   recordingStatus,
   recordingStop,
@@ -72,6 +74,18 @@ describe("useRecordingSession (Story 18.4 acknowledge)", () => {
     });
     expect(mockAcknowledge).toHaveBeenCalledTimes(1);
     expect(result.current.status).toEqual(IDLE_RECORDING_STATUS);
+  });
+
+  it("quietAlarm() adopts what Rust answers", async () => {
+    const alarm = { kind: "micSilent" as const, message: "m", sinceEpochMs: 1, quiet: true };
+    mockStatus.mockResolvedValue(RECORDING);
+    vi.mocked(recordingQuietAlarm).mockResolvedValue({ ...RECORDING, alarm });
+    const { result } = renderHook(() => useRecordingSession());
+    await waitFor(() => expect(result.current.status.state).toBe("recording"));
+    await act(async () => {
+      await result.current.quietAlarm();
+    });
+    expect(result.current.status.alarm).toEqual(alarm);
   });
 
   it("a failed acknowledge() keeps the honest failed snapshot and says why", async () => {

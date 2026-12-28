@@ -58,6 +58,23 @@ trace to read back) is a defect, and the guards below fail on the common shapes.
     `account` (push is per account; `-` for the operation as a whole) and the
     sentence shown; `a background failure recovered` when that operation
     itself next succeeds.
+  - `keeper::graph` (`INFO`) — `a slow query`: a query of the graph that took half a second
+    or more, with its `domain` and where the time went: `waited_ms` for its turn, `graph_ms`
+    until the graph was in memory, `ran_ms` for the query itself. `a graph slowly read into
+    memory` has the time of that reading alone (`took_ms`; `read=false` where it failed):
+    graphs are read one after another, so `graph_ms` also counts another domain's graph read
+    first. `a query got no turn` is one turned away because others still ran. `check=true` is
+    a query only looked over, as while it is typed, and has no `query`. That is the first
+    eight digits of the SHA-256 of a query's text, the same as `sha256sum` gives for a file
+    with exactly that text and no newline at its end. The text is not in the log, but a guess
+    at it can be checked against those digits.
+  - `a slow window command` (`INFO`, `keeper::daemon`) — a command of the window `keeperd`
+    took half a second or more to answer: its name, `took_ms`, and whether it was `refused`.
+    Never what it was given.
+
+    `keeperd` writes both to its own log: the journal on Linux (`journalctl --user -u
+    keeperd`), `~/Library/Logs/keeper/keeperd.log` on macOS. Only a keeper that runs without
+    `keeperd` has the graph's lines in `keeper.log`, with Debug mode on.
   - `keeper::recording` — a screen recording. `recording warning: …` (with its
     `code`: `micLost` a microphone removed, `micStalled` one that stopped
     sending sound, `micSilent` one recording digital silence) and

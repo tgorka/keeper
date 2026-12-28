@@ -20,6 +20,14 @@ import type { OutsideRecordingVm } from "@/lib/ipc/gen/OutsideRecordingVm";
 /** One decimal megabyte, in bytes (the `segmentMB` convention: `10^6`). */
 const BYTES_PER_MB = 1_000_000;
 
+/** "1 minute", "115 minutes", "33 seconds": how long something of a recording lasted. */
+export function lasted(seconds: number): string {
+  const minutes = Math.round(seconds / 60);
+  if (seconds < 60)
+    return `${Math.round(seconds)} ${Math.round(seconds) === 1 ? "second" : "seconds"}`;
+  return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+}
+
 /**
  * Format a byte count in whole decimal MB, rolling to one-decimal GB at
  * ≥ 1000 MB — the exact mirror of the Rust `format_size`: `412_800_000` →

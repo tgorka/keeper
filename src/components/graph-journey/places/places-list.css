@@ -1,9 +1,5 @@
-/* The list of all places (`places-list.tsx`; pictures 3 and 4). It stands on the rock of whatever is in the river: that stone stays
- * mounted under it, as it was left, with nothing of it seen or reached but the rock itself. */
-.journey-plane[data-listing] [data-place="river"]
-  > :not(.journey-expanded-boulder, .journey-expanded-flag, .place-stone-cloth) {
-  visibility: hidden;
-}
+/* The list of all places (`places-list.tsx`; pictures 3 and 4). It stands on the rock of whatever is in the river; how that stone
+ * makes way for it is `river-controls.css`'s, for it does so before the list is loaded. */
 
 /* keeper's own colours, where it stands for a map that did not come. */
 .places-list {

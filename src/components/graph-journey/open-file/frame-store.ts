@@ -34,6 +34,11 @@ export interface HostStand extends FileStand {
   readonly bar: boolean;
   /** Where the views of a text go in the bar: Preview, Source and Note. */
   readonly views: HTMLElement | null;
+  /**
+   * Another number each time a question of the host's is to take the focus: the person was asked once more, or the file has come out
+   * from under what covered it. `0` while an answer, the list of places or a view does: a browser gives it to nothing under them.
+   */
+  readonly asks: number;
 }
 
 /** What the file's host is given (`LeafViewerProps.frame`). */
@@ -49,6 +54,8 @@ export interface HostFrame {
    * leads. Of all the ways that were pressed meanwhile, here and in the frame, the last one is taken.
    */
   ask(go: () => void): void;
+  /** The person was asked and stays with the file: once the question is gone the focus goes back to where they were, `from`. */
+  stays?(from: Element | null): void;
   /** Closes the window whose map this is, where that is the page's to do. */
   readonly closeWindow?: () => void;
   /** Signals that the viewer's editable content changed (advances the frame's edit version). */
@@ -71,12 +78,20 @@ export interface FrameStore {
   mayLeave(): Promise<boolean>;
 }
 
-const NOWHERE: HostStand = { room: "full", rooms: ["full"], tools: null, bar: false, views: null };
+const NOWHERE: HostStand = {
+  room: "full",
+  rooms: ["full"],
+  tools: null,
+  bar: false,
+  views: null,
+  asks: 1,
+};
 
 export function createFrameStore(on: {
   requestRoom(room: FileRoom): void;
   openFile(at: FilePlace): void;
   ask(go: () => void): void;
+  stays?(from: Element | null): void;
   closeWindow?(): void;
   markEdited?(): void;
 }): FrameStore {
@@ -125,6 +140,7 @@ export function createFrameStore(on: {
       },
       viewer,
       ask: on.ask,
+      stays: on.stays,
       closeWindow: on.closeWindow,
       markEdited: on.markEdited,
     },

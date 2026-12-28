@@ -16,6 +16,7 @@ import { requestedPlaceStore, requestRiverPlace } from "@/lib/places/requested-p
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
 import type { FileFrame, FileSaid } from "@/lib/viewers/file-frame";
+import { refuseInertFocus } from "@/test/inert-focus";
 import { back, crumbs, forward, gate, rig, settle, shellWith } from "@/test/river-map-rig";
 import { RIVER_DOMAIN, RIVER_IDS, riverLeafText } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
@@ -38,6 +39,19 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   filesReadonlyText: vi.fn(),
   settingsPublication: vi.fn(async () => null),
 }));
+
+/** Holds the focus the map gives back, as a machine does that is slow to draw it, while `held` is a list. */
+const givesBack = vi.hoisted(() => ({ held: null as (() => void)[] | null }));
+vi.mock("@/lib/places/question-focus", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/places/question-focus")>();
+  return {
+    ...real,
+    giveFocusBack: (give: () => void) => {
+      if (givesBack.held === null) real.giveFocusBack(give);
+      else givesBack.held.push(() => real.giveFocusBack(give));
+    },
+  };
+});
 
 const COMPANION: PlaceVm = {
   id: "companion",
@@ -72,6 +86,7 @@ beforeEach(() => {
     }));
 });
 afterEach(() => {
+  givesBack.held = null;
   platformStore.setState({ desktop: linux });
   resetAskAboutForTest();
   resetAskHandoffForTest();
@@ -1352,8 +1367,11 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     // Now manually request the conversation stone -> must STILL open leave confirmation!
     act(() => requestRiverPlace("conversation"));
     await waitFor(() => expect(question()).not.toBeNull());
+    const held: (() => void)[] = [];
+    givesBack.held = held;
     fireEvent.keyDown(question() as Element, { key: "Escape" });
     await waitFor(() => expect(question()).toBeNull());
+    await waitFor(() => expect(held).not.toHaveLength(0));
     expect(box()).not.toBeNull();
 
     // 3. Delayed FEATURE_STONE load + rerender during transition keeps approval alive across its
@@ -1378,6 +1396,12 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
       };
       // 3a. Intervening edit while FEATURE_STONE is loading invalidates approval and re-prompts!
       fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      // Only now the focus comes back that the question closed before this press had: nobody moved, and the
+      // Ask goes on.
+      givesBack.held = null;
+      expect(document.activeElement).toBe(document.body);
+      act(() => held[0]());
+      expect(document.activeElement).not.toBe(document.body);
       await waitFor(() => expect(question()).not.toBeNull());
       fireEvent.click(
         within(question() as HTMLElement).getByRole("button", {
@@ -1417,6 +1441,93 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     } finally {
       getSpy.mockRestore();
       loadSpy.mockRestore();
+    }
+  });
+
+  it("goes on with an Ask pressed before the map gave back the focus of a question just closed, and not once the person has gone on", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    // The stones are live here, as the file lies under an answer: a browser gives them the focus.
+    const allowInertFocus = refuseInertFocus();
+    try {
+      let releaseKeys: (() => void) | null = null;
+      let current: (() => boolean) | undefined;
+      const ask = vi.fn(
+        (_subject: unknown, options?: { isCurrent?: () => boolean }) =>
+          new Promise<boolean>(() => {
+            current = options?.isCurrent;
+          }),
+      );
+      await atYear({
+        conversation: {
+          localEnvironment: () => "env-local",
+          canChat: () => true,
+          linuxShortcuts: () => true,
+          afterKeysReleased: (run) => {
+            releaseKeys = run;
+            return () => {
+              if (releaseKeys === run) releaseKeys = null;
+            };
+          },
+          openInT3: vi.fn(async () => true),
+          ask,
+        },
+      });
+      await open();
+      write("Mine.");
+      const bar = screen.getByRole("searchbox");
+      act(() => bar.focus());
+      fireEvent.change(bar, { target: { value: "Winter" } });
+      const hits = () => [
+        ...document.querySelectorAll<HTMLElement>("[data-search-answer] [data-row]"),
+      ];
+      await waitFor(() => expect(hits().length).toBeGreaterThan(1));
+      fireEvent.keyDown(bar, { key: "ArrowDown" });
+      const picked = hits()[1].dataset.row as string;
+      act(() => hits()[1].focus());
+      fireEvent.click(hits()[1]);
+      await waitFor(() => expect(hits()[1]).toHaveAttribute("aria-current", "true"));
+
+      // A way off the unsaved text asks first, and the person stays.
+      const flag = within(screen.getByRole("group", { name: "Pinned places" })).getAllByRole(
+        "button",
+        { name: /^Go to / },
+      )[1];
+      act(() => flag.focus());
+      fireEvent.click(flag);
+      await waitFor(() => expect(question()).not.toBeNull());
+      const held: (() => void)[] = [];
+      givesBack.held = held;
+      fireEvent.click(
+        within(question() as HTMLElement).getByRole("button", { name: "Keep editing" }),
+      );
+      await waitFor(() => expect(question()).toBeNull());
+      await waitFor(() => expect(held).not.toHaveLength(0));
+      expect(document.activeElement).toBe(document.body);
+
+      // Pressed with the focus nowhere yet: the Ask is about the row picked, and waits for the keys.
+      const altA = new KeyboardEvent("keydown", {
+        key: "a",
+        code: "KeyA",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.body.dispatchEvent(altA);
+      expect(altA.defaultPrevented).toBe(true);
+      expect(releaseKeys).not.toBeNull();
+      act(() => held[0]());
+      expect([flag, hits()[0]]).toContain(document.activeElement);
+      act(() => releaseKeys?.());
+      await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+      expect(ask.mock.calls[0][0]).toMatchObject({ link: `keeper://d/tgdrive/node/${picked}` });
+      expect(current?.()).toBe(true);
+
+      // A step of the person's own still takes it back.
+      act(() => hits()[1].focus());
+      expect(current?.()).toBe(false);
+    } finally {
+      allowInertFocus();
     }
   });
 

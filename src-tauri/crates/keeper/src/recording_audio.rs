@@ -20,7 +20,7 @@ use keeper_core::vm::{
     IpcError, RecordingAudioDestinationVm, RecordingAudioSetupVm, RecordingAudioSourceVm,
     RecordingAudioStartVm, RecordingClockVm, RecordingStatusVm, RecordingTargetVm, TccPermission,
 };
-use keeper_recorder::PauseControl;
+use keeper_recorder::{PauseControl, QuietAlarm};
 use keeper_recordings::recording::{RecordingClock, RecordingEvent};
 use keeper_telemetry::Telemetry;
 use tauri::State;
@@ -183,6 +183,7 @@ pub async fn recording_audio_start(
         destination: Some(destination),
         audio_extension: "m4a",
         pause: None,
+        quiet: QuietAlarm::default(),
         writers: None,
         warning: None,
     };
@@ -250,6 +251,7 @@ async fn hearable(_state: &AppState) -> Result<Hearable, String> {
                 id: one.id,
                 name: one.name,
                 is_default: one.is_default,
+                is_off: None,
             })
             .collect(),
     })
@@ -281,8 +283,8 @@ async fn sidecar_hearable(state: &AppState) -> Result<Hearable, String> {
             .map(|one| RecordingAudioSourceVm {
                 id: one.id,
                 name: one.name,
-                // The sidecar does not say which one the system would take.
-                is_default: false,
+                is_default: one.is_default == Some(true),
+                is_off: one.is_off,
             })
             .collect(),
     })
@@ -342,7 +344,8 @@ async fn linux_recorder(
         .map_err(sentence)?;
     let (pause, requests) = PauseControl::new();
     session.audio_extension = format.extension();
-    let recorder = LinuxAudioRecorder::new(server, format, requests, pause.loudness());
+    let recorder = LinuxAudioRecorder::new(server, format, requests, pause.loudness())
+        .hushed_by(session.quiet.clone());
     session.writers = Some(recorder.writers());
     session.pause = Some(pause);
     Ok(recorder)
@@ -415,7 +418,8 @@ async fn sidecar_begin(
         return Err(refused(why));
     }
     let recorder = Arc::clone(&state.recorder);
-    let recorder = move |lock| Arc::new(recorder.for_session(lock));
+    let quiet = session.quiet.clone();
+    let recorder = move |lock| Arc::new(recorder.for_session(lock, quiet));
     started(app, state, telemetry, session, recorder).await
 }
 
@@ -695,6 +699,7 @@ mod tests {
             destination: None,
             audio_extension: "m4a",
             pause: None,
+            quiet: QuietAlarm::default(),
             writers: None,
             warning: None,
         }

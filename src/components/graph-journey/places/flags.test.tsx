@@ -445,6 +445,13 @@ describe("what is said aloud", () => {
 });
 
 describe("the narrowest flag", () => {
+  it("says what a recording that runs is losing, and not for how long it has run", () => {
+    const clock = { baseMs: 0, sinceMs: NOW - 5_000 };
+    up(fixture({ 0: { reading: { tone: "warn", text: "Microphone silent", clock } } }));
+    expect(screen.getByText("Microphone silent")).toBeVisible();
+    expect(screen.queryByRole("timer")).toBeNull();
+  });
+
   it("keeps the word Paused, and lets the warning's sign go", () => {
     const paused = fixture({
       0: {

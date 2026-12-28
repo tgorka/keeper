@@ -6,7 +6,7 @@
  */
 import { act, cleanup, render } from "@testing-library/react";
 import { createElement } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
@@ -245,6 +245,29 @@ describe("a recording that cannot be started (E03-REQ-12)", () => {
   });
 });
 
+describe("a laptop's own microphone under a closed lid", () => {
+  const OWN = { id: "own", name: "MacBook Air Microphone", isDefault: true, isOff: true };
+  const setup = {
+    ...SETUP,
+    sources: [{ ...OWN, id: "usb", name: "Desk", isOff: false, isDefault: false }, OWN],
+  };
+  const start = (parts: Partial<NewRecordingState>) => {
+    const { asks } = create({ ask: ASK, setup, ...parts });
+    return [asks?.lead, asks?.acts[0].label, asks?.acts[0].off];
+  };
+
+  it("is said before Start, and refuses nobody", () => {
+    expect(start({})).toEqual([
+      "The lid is closed. It switches “MacBook Air Microphone” off. Open the lid or choose another microphone.",
+      "Start anyway",
+      null,
+    ]);
+    const plain = ["It goes into alpha › media › recordings.", "Start", null];
+    expect(start({ ask: { ...ASK, sourceId: "usb" } })).toEqual(plain);
+    expect(start({ setup: { ...setup, sources: [{ ...OWN, isOff: false }] } })).toEqual(plain);
+  });
+});
+
 describe("the fill recordings.create", () => {
   const said = () => {
     const create = createsStore.getState().recordings;
@@ -312,6 +335,25 @@ describe("the fill recordings.create", () => {
       profileId: "files-beta",
       title: "Harbor call",
     });
+  });
+
+  it("speaks of a closed lid no longer than it is closed", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    const lid = (isOff: boolean) => ({
+      ...SETUP,
+      sources: [{ id: "own", name: "Own", isDefault: true, isOff }],
+    });
+    device.recordingAudioSetup.mockResolvedValue(lid(true));
+    await mount();
+    await press("new");
+    expect(said().asks?.lead).toContain("The lid is closed.");
+    device.recordingAudioSetup.mockResolvedValue(lid(false));
+    await act(async () => vi.advanceTimersByTimeAsync(3_000));
+    expect(said().asks?.lead).toBe("It goes into alpha › media › recordings.");
+    const asked = device.recordingAudioSetup.mock.calls.length;
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(device.recordingAudioSetup).toHaveBeenCalledTimes(asked);
   });
 
   it("starts nothing when the chosen drive went away meanwhile, and says so", async () => {

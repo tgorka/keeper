@@ -340,8 +340,9 @@ pub struct AtAnswer {
 
 /// An answer: its own fields beside what every files answer carries — the
 /// domain, the queued puts the call sent first (`flushed`, each as `put`
-/// answers it), why the queue could not be sent (`flush_error`), and the
-/// round it ran (`round`, or why not, `round_error`).
+/// answers it), why the queue could not be sent (`flush_error`), and why the
+/// round it ran failed (`round_error`). `round` is what an older keeper said
+/// that round did; none says it any more, for it tells of files nobody asked for.
 macro_rules! answer {
     ($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident: $ty:ty),* $(,)? }) => {
         $(#[$meta])*

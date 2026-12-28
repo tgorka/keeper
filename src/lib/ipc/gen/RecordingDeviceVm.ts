@@ -15,4 +15,14 @@ id: string,
 /**
  * The human-readable device name.
  */
-name: string, };
+name: string, 
+/**
+ * Whether it is the one the system takes where none is picked. A microphone's alone,
+ * and absent where the recorder does not say.
+ */
+isDefault?: boolean, 
+/**
+ * Whether it hears nothing now: a laptop's own microphone while the lid is closed. The
+ * system offers it all the same.
+ */
+isOff?: boolean, };
