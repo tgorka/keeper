@@ -621,11 +621,16 @@ impl Watched {
 
 impl Opener for Watched {
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, keeper_ports::ReplicaError> {
-        lock(&self.opened).push(spec.database.clone());
-        if spec.link.is_some() && self.is_link_broken.load(Ordering::SeqCst) {
-            return Err(keeper_ports::ReplicaError::Client("no link".to_owned()));
-        }
-        self.files.open(spec)
+        let name = spec.database.clone();
+        let is_broken = spec.link.is_some() && self.is_link_broken.load(Ordering::SeqCst);
+        let opened = if is_broken {
+            Err(keeper_ports::ReplicaError::Client("no link".to_owned()))
+        } else {
+            self.files.open(spec)
+        };
+        // Counted once it has ended: a test may change the file then.
+        lock(&self.opened).push(name);
+        opened
     }
     fn remove(&self, replica: &std::path::Path) -> std::io::Result<()> {
         self.files.remove(replica)
