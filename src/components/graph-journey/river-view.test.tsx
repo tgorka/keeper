@@ -1320,7 +1320,8 @@ describe("axe (E02-REQ-44, OKR-7)", () => {
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Inspector/ }));
     await waitFor(() => expect(document.querySelector("[data-edit]")).not.toBeNull());
     expect(await axeSerious(view)).toEqual([]);
-  });
+    // The whole page is looked through several times: a loaded machine needs longer than for one wait.
+  }, 30_000);
 });
 
 const JOURNAL_LINK = `keeper://d/tgdrive/node/${RIVER_IDS.journal}`;

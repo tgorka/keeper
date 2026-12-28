@@ -3259,5 +3259,6 @@ describe("axe (OKR-7)", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
     await screen.findByRole("textbox", { name: "Cypher query" });
     expect(await axeSerious(document.body)).toEqual([]);
-  });
+    // The whole page is looked through several times: a loaded machine needs longer than for one wait.
+  }, 30_000);
 });
