@@ -1,7 +1,7 @@
 /** Words that landed in what a box left behind, and no such box any more: they show as one (docs/keeperbook.md). */
 import { describe, expect, it } from "vitest";
 import { actBetween, replay } from "./acts";
-import { parsePage, unreadLines } from "./format";
+import { hasTraces, parsePage, unreadLines } from "./format";
 import { createPageModel } from "./page-model";
 import { band, page, pid, stroke, words } from "./session/page-fixture";
 import type { PageModel, TextElement } from "./types";
@@ -42,11 +42,43 @@ describe("a husk with letters and no box", () => {
     expect(boxOf(text)).toMatchObject({ band: pid("b2"), x: 60, y: 0, w: 480, html: "fresh" });
   });
 
-  it("is nothing while it is empty, and no second box beside its own", () => {
-    expect(boxOf(page([band("b1", husk(""))]))).toBeUndefined();
+  it("is nothing while no letter is in it, and no second box beside its own", () => {
+    for (const html of ["", " ", "<b></b>", "<br>&nbsp;"]) {
+      expect(boxOf(page([band("b1", husk(html))])), html).toBeUndefined();
+    }
     const text = page([band("b1", husk("fresh")), band("b2", words("t", "Buy milk "))]);
     expect(boxOf(text)).toMatchObject({ band: pid("b2"), html: "Buy milk fresh" });
     expect(parsePage(text).elements.size).toBe(1);
+  });
+
+  it("is no piece of a torn box where a removal left it empty; whatever else has the id is", () => {
+    const traces = (line: string) => hasTraces(page([band("b1", line)]), id);
+    const removed = husk("").replace('"u"', '"u" data-r="2"');
+    expect([traces(removed), traces(stroke("s1"))]).toEqual([false, false]);
+    expect([traces(`${removed}${stroke("s1")}`), traces(`${removed}\n${removed}`)]).toEqual([
+      false,
+      false,
+    ]);
+    const also = (attributes: string) => traces(removed.replace("></div>", `${attributes}></div>`));
+    // Two removed it at once, or the other gave it a look or made a hidden copy of the line.
+    const look = 'data-r="2" style="left:9px;top:9px;width:9px"';
+    expect([` class="u" ${look}`, ` class="t" ${look}`, ' class="v"'].map(also)).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    // The other moved it.
+    expect(also(' class="u"')).toBe(true);
+    // A box that moved left it, and is not found where it went.
+    expect([traces(bare("")), traces(`${removed}\n${bare("")}`)]).toEqual([true, true]);
+    for (const line of [
+      husk("fresh"),
+      words("t", ""),
+      `<div id="${id}" cla`,
+      `${removed} id="${id}"`,
+    ]) {
+      expect(traces(line), line).toBe(true);
+    }
   });
 
   it("holds the letters of all lines of its id, each once, where the first of them lies", () => {
