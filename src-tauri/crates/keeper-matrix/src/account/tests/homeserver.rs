@@ -85,6 +85,21 @@ pub(crate) fn message(sender: &str, content: Value, n: u64) -> Value {
     })
 }
 
+/// The event the server made of the message sent with `seen`, as it brings it back
+/// to whoever said it.
+pub(crate) fn sent_back(seen: &Seen, n: u64) -> Value {
+    let transaction = seen.path.rsplit('/').next().unwrap_or_default();
+    let mut event = message(ME, seen.json(), n);
+    event["event_id"] = json!(sent_id(transaction));
+    event["unsigned"] = json!({ "transaction_id": transaction });
+    event
+}
+
+/// The id the server gives to what was sent as `transaction`.
+fn sent_id(transaction: &str) -> String {
+    format!("$sent-{transaction}:h")
+}
+
 /// The plain text `body`.
 pub(crate) fn text(body: &str) -> Value {
     json!({ "msgtype": "m.text", "body": body })
@@ -650,7 +665,7 @@ fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
             }
             ok(&said)
         }
-        ("PUT", ["send", _, txn]) => ok(&json!({ "event_id": format!("$sent-{txn}:h") })),
+        ("PUT", ["send", _, txn]) => ok(&json!({ "event_id": sent_id(txn) })),
         ("PUT", ["redact", ..]) => ok(&json!({ "event_id": "$redaction:h" })),
         ("PUT", ["state", ..]) => ok(&json!({ "event_id": "$state:h" })),
         ("PUT", ["account_data", kind]) => {
@@ -735,26 +750,28 @@ pub(crate) async fn bring(server: &Homeserver, client: &Client, body: Value) {
     server.queue_sync(body);
     sync_once(client).await;
     for (room, ids) in carried.into_iter().filter(|(_, ids)| !ids.is_empty()) {
-        let room = client.get_room(&room).expect("the synced room");
-        let (cache, _handles) = crate::timeline::room_cache(&room)
-            .await
-            .expect("room cache");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let held = cache.events().await.expect("cached events");
-            let held: HashSet<String> = held
-                .iter()
-                .filter_map(|event| Some(event.event_id()?.to_string()))
-                .collect();
-            if ids.iter().all(|id| held.contains(id)) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the cache never took the sync in"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        cached(client, &room, &ids).await;
+    }
+}
+
+/// Wait until `client`'s event cache holds the events `ids` of `room`.
+pub(crate) async fn cached(client: &Client, room: &RoomId, ids: &[String]) {
+    let room = client.get_room(room).expect("the synced room");
+    let (cache, _handles) = crate::timeline::room_cache(&room)
+        .await
+        .expect("room cache");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let held = cache.events().await.expect("cached events");
+        let held: HashSet<String> = held
+            .iter()
+            .filter_map(|event| Some(event.event_id()?.to_string()))
+            .collect();
+        if ids.iter().all(|id| held.contains(id)) {
+            break;
         }
+        assert!(Instant::now() < deadline, "the cache never took {ids:?} in");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
