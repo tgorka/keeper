@@ -11078,6 +11078,12 @@ const mockGraphHandlers: typeof graphHandlers = {
     const node = keeperbookNode(String(payload.entryId ?? ""));
     return node === null ? graphHandlers.graph_node_of_entry(payload) : { node: { id: node } };
   },
+  files_node_of_entry: (payload: Record<string, unknown>) => {
+    const node = keeperbookNode(String(payload.entryId ?? ""));
+    return node === null
+      ? null
+      : { id: node, kind: "Resource", title: "", lifecycle: "active", titleGenerated: false };
+  },
 } as typeof graphHandlers;
 const a2uiFake = createMemoryA2uiTransport();
 const coreWatches = new Map<number, () => void>();
@@ -12223,7 +12229,13 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         };
       }),
     ].filter((row) => !removedRecordings.has(row.sessionId));
-    return { rows, total: rows.length } satisfies RecordingSearchVm;
+    // By where they lie, as the archive does: only the drives' talk is in a drive.
+    const { folders } = (payload.filter ?? {}) as { folders?: { stay: boolean; of: string[] } };
+    const kept = rows.filter((row) => {
+      const drive = talk.includes(row) ? RECORDING_MOCK_PROFILES[1].id : "";
+      return !folders || folders.of.includes(`${drive}/${row.relativePath}`) === folders.stay;
+    });
+    return { rows: kept, total: kept.length } satisfies RecordingSearchVm;
   },
   // Removing a recording: the plan the confirmation words, then the removal,
   // which the pane's next search reflects.
@@ -13222,7 +13234,22 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_set_release_mode: (): null => null,
   files_phone_round: (): string[] => [],
   picked_take: (payload) => payload.paths,
-  picked_left: () => ({ sentence: null, files: [] }),
+  picked_left: () => ({
+    sentence: null,
+    files: [],
+    more: null,
+    all: null,
+    said: null,
+    looking: false,
+  }),
+  picked_delete: () => ({
+    sentence: null,
+    files: [],
+    more: null,
+    all: null,
+    said: null,
+    looking: false,
+  }),
   // The Sync pane's drives; see `mockDrivesSync`.
   files_sync_overview: (): DrivesSyncVm => mockDrivesSync(),
   files_sync_now: (payload): SyncNowVm => mockSyncNow(String(payload.domain ?? "")),

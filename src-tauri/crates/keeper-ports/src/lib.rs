@@ -544,6 +544,12 @@ pub trait Replica: Send + Sync {
     /// Hold `unit` (registering it again changes nothing; a revoked unit is
     /// asked for afresh).
     fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError>;
+    /// Release an explicit subscription on `unit`. When no window base holds
+    /// the unit, it leaves the replica's registration list and stops pulling on
+    /// subsequent rounds (rows already pulled stay).
+    fn unsubscribe(&self, _unit: Unit) -> Result<(), ReplicaError> {
+        Ok(())
+    }
     /// Set a window's units: units added are subscribed, units removed are
     /// evicted (rows the outbox still holds stay). Persisted with the replica.
     fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError>;
@@ -628,6 +634,14 @@ pub trait Replica: Send + Sync {
     /// granted (revoked), or not pulled yet, is absent. Answers from the
     /// file.
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError>;
+    /// Whether `unit` was asked for here and its first pull has not come: whatever
+    /// [`Replica::granted`] does not name yet may still be granted. `false` for one that
+    /// was never asked for, one the server revoked, and by a replica that does not know.
+    /// Answers from the file.
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        let _ = unit;
+        Ok(false)
+    }
     /// The values of `base`'s window whose unit the server revoked.
     /// syncular-client never asks the server for such a unit again while it
     /// stays in the window; taking it out and putting it back
@@ -727,4 +741,120 @@ pub struct Source {
     pub actor: String,
     /// This device's client id.
     pub client: String,
+}
+
+/// Reads a single regular file `name` directly inside `dir` without following
+/// symbolic links on `name`, refusing directories/FIFOs/devices and bounding
+/// the read to `max_bytes`.
+///
+/// On Unix this opens `dir` as a directory descriptor and calls
+/// `openat(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` followed by
+/// `fstat` on the opened descriptor, eliminating check/use races.
+///
+/// Returns `Ok(None)` when `dir` or `name` does not exist.
+///
+/// # Errors
+///
+/// Returns `Err` if `name` is a symbolic link (live or dangling), is not a
+/// regular file, exceeds `max_bytes`, or cannot be opened/read.
+pub fn read_regular_file_nofollow(
+    dir: &std::path::Path,
+    name: &str,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{self, ErrorKind, Read as _};
+
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "file name must be a single path component",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{self, FileType, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let Some(folder) = crate::sealed::open_folder(dir, crate::sealed::LinkedFolder::Followed)?
+        else {
+            return Ok(None);
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = match fs::openat(&folder, name, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                if fs::fstat(&folder)?.st_nlink == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::NotFound,
+                        "directory was removed while reading",
+                    ));
+                }
+                return Ok(None);
+            }
+            Err(Errno::LOOP) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "refusing symbolic link",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let st = fs::fstat(&fd)?;
+        if !matches!(FileType::from_raw_mode(st.st_mode), FileType::RegularFile) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "expected a regular file",
+            ));
+        }
+        let mut file = std::fs::File::from(fd);
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut buf = Vec::new();
+        file.by_ref().take(limit).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("file exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        Ok(Some(buf))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let path = dir.join(name);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "refusing symbolic link or non-regular file",
+            ));
+        }
+        let mut file = std::fs::File::open(&path)?;
+        let opened_meta = file.metadata()?;
+        if !opened_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "expected a regular file",
+            ));
+        }
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut buf = Vec::new();
+        file.by_ref().take(limit).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("file exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        Ok(Some(buf))
+    }
 }

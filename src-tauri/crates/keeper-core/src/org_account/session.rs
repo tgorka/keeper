@@ -174,6 +174,49 @@ struct ForgeBindingOnly {
     binding: Binding,
 }
 
+/// Non-secret 64-hex SHA-256 hash identifying an OIDC principal `(iss, sub)`.
+/// Shared across `keeper-hq-client`, `keeper-daemon`, and `keeper` so consent,
+/// pairing ownership, and cross-mode verification agree byte-for-byte.
+#[must_use]
+pub fn preview_subject_hash(iss: &str, sub: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"keeper-settings-preview-subject-v1\0");
+    hasher.update(iss.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(sub.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Non-secret 64-hex SHA-256 hash binding accountless Story S2 preview consent
+/// to one specific manually paired `(server, actor_id)` so replacing the
+/// server or actor via QR pairing immediately disqualifies old consent while
+/// staying cryptographically domain-separated from OIDC `(iss, sub)` hashes.
+#[must_use]
+pub fn preview_manual_subject_hash(server: &str, actor_id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"keeper-settings-preview-manual-v1\0");
+    hasher.update(server.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(actor_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 /// What every keychain item of an account begins with.
 const ITEMS: &str = "account/";
 
@@ -210,11 +253,37 @@ fn read_item<T: for<'de> Deserialize<'de>>(
     })
 }
 
+fn read_item_readonly<T: for<'de> Deserialize<'de>>(
+    platform: &dyn Platform,
+    key: &str,
+) -> Result<Option<T>, AccountError> {
+    let Some(raw) = platform
+        .keychain_get_readonly(key)
+        .map_err(keychain_error)?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_str(&raw).map(Some).map_err(|_| {
+        AccountError::NeedsSignIn("Sign in again to keep your settings in sync.".to_owned())
+    })
+}
+
 pub fn load_session(
     platform: &dyn Platform,
     account_id: &str,
 ) -> Result<Option<StoredSession>, AccountError> {
     read_item(platform, &session_key(account_id))
+}
+
+/// Strictly non-mutating equivalent of [`load_session`] for read-only previews
+/// and consent policies (Story S2): routes through
+/// [`Platform::keychain_get_readonly`] so Linux Secret Service migration never
+/// writes primary entries or deletes legacy copies during a read-only check.
+pub fn load_session_readonly(
+    platform: &dyn Platform,
+    account_id: &str,
+) -> Result<Option<StoredSession>, AccountError> {
+    read_item_readonly(platform, &session_key(account_id))
 }
 
 /// Whether a stored item may be used with `expected`; a mismatched item is

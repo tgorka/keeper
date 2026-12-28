@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { createPortal } from "react-dom";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { RIVER_DRIVES } from "../../../../dev/river-fixture";
@@ -124,6 +125,23 @@ describe("what a feature's stone says", () => {
     expect(screen.getByText("Read 4 seconds ago.")).not.toHaveAttribute("role");
   });
 
+  it("reads out what changes in the lead, on the stone and on the folder's strip", () => {
+    const face = (heard: string | null) => place("sync", { lead: "Sending.", heard });
+    const hears = (redraw: (next: PlaceVm) => void) => {
+      const regions = screen.getAllByRole("status");
+      redraw(face("The stop did not arrive."));
+      expect(regions.map((region) => region.textContent)).toContain("The stop did not arrive.");
+    };
+    const { redraw, unmount } = stone(face(null));
+    hears(redraw);
+    unmount();
+    const strip = (next: PlaceVm) => (
+      <PlaceStrip place={next} pin={null} onTarget={() => {}} driveOf={driveOf} />
+    );
+    const { rerender } = render(strip(face(null)));
+    hears((next) => rerender(strip(next)));
+  });
+
   it("marks what a row is in, and when, with the whole time", () => {
     vi.setSystemTime(new Date("2026-12-22T13:00:00"));
     stone(place("notifications", { rows: placesFixture()[3].face.rows }));
@@ -173,6 +191,38 @@ describe("what a feature's stone says", () => {
       "1:02:09",
       "0:00",
     ]);
+  });
+});
+
+describe("a choice that narrows the rows", () => {
+  it("stands with them, and not on the folder's strip, where they are not", () => {
+    const kinds = {
+      id: "kind",
+      label: "Kinds",
+      value: "all",
+      options: [
+        { id: "all", label: "All" },
+        { id: "talk", label: "Conversations" },
+      ],
+      choose: vi.fn(),
+    };
+    const face = (narrows: boolean) => ({
+      ...place("messages"),
+      face: { ...place("messages").face, choices: [{ ...kinds, narrows }] },
+    });
+    const strip = (narrows: boolean) => {
+      const { unmount } = render(
+        <PlaceStrip place={face(narrows)} pin={null} onTarget={() => {}} driveOf={driveOf} />,
+      );
+      const found = screen.queryByRole("radiogroup", { name: "Kinds" });
+      unmount();
+      return found;
+    };
+    expect(strip(false)).not.toBeNull();
+    expect(strip(true)).toBeNull();
+    stone(face(true));
+    fireEvent.click(screen.getByRole("radio", { name: "Conversations" }));
+    expect(kinds.choose).toHaveBeenCalledWith("talk");
   });
 });
 
@@ -497,6 +547,20 @@ describe("an act", () => {
     fireEvent.click(button);
     await waitFor(() => expect(screen.getByRole("alert")).not.toBe(said));
     expect(start).toHaveBeenCalledTimes(2);
+  });
+
+  it("that answers once the stone was left is heard all the same", async () => {
+    let come: (said: string) => void = () => {};
+    const slow = new Promise<string>((done) => {
+      come = done;
+    });
+    const told = vi.spyOn(toast, "message").mockReturnValue(1);
+    const { unmount } = stone(withActs({ id: "file", label: "File", run: () => slow }));
+    fireEvent.click(screen.getByRole("button", { name: "File" }));
+    unmount();
+    await act(async () => come("It had already gone when you cancelled."));
+    expect(told).toHaveBeenCalledWith("It had already gone when you cancelled.");
+    told.mockRestore();
   });
 
   it("that succeeds takes the last refusal away", async () => {

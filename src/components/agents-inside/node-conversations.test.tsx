@@ -47,6 +47,7 @@ import {
   ABOUT_OFF_NOTE,
   ABOUT_OPEN_REFUSAL,
   ABOUT_PARTIAL_NOTE,
+  ABOUT_PRESS_BUSY_TRIES,
   ABOUT_STALE_REFUSAL,
   ABOUT_VERIFY_REFUSAL,
   NodeConversations,
@@ -712,37 +713,78 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     );
   });
 
-  it("never auto-retries an open when revalidation returns busy, and refuses without navigating", async () => {
-    vi.useFakeTimers();
+  describe("a row pressed while keeper is busy", () => {
+    const busy = {
+      code: "REFUSED",
+      reason: "neighbours_busy",
+      message: "Busy",
+      retryable: true,
+    };
     const openAboutRow = vi.fn(async () => true);
     const onRefuse = vi.fn();
-    aboutCall
-      .mockResolvedValueOnce(aboutVm([aboutRow("t-1", { title: "One" })]))
-      .mockRejectedValueOnce({
-        code: "REFUSED",
-        reason: "neighbours_busy",
-        message: "Busy",
-        retryable: true,
+    const pressed = async () => {
+      vi.useFakeTimers();
+      openAboutRow.mockClear();
+      onRefuse.mockClear();
+      render(
+        <div>
+          <button type="button">Elsewhere</button>
+          <NodeConversations
+            target={TARGET_A}
+            onOpenSavedNode={vi.fn()}
+            onRefuse={onRefuse}
+            openAboutRow={openAboutRow}
+          />
+        </div>,
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
       });
+      const row = screen.getByRole("button", { name: /^Live tide review/ });
+      row.focus();
+      fireEvent.click(row, { detail: 1 });
+    };
+    const pass = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    const listed = () => aboutVm([aboutRow("t-local", { title: "Live tide review" })]);
 
-    render(
-      <NodeConversations
-        target={TARGET_A}
-        onOpenSavedNode={vi.fn()}
-        onRefuse={onRefuse}
-        openAboutRow={openAboutRow}
-      />,
-    );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    it("is verified again and opens once", async () => {
+      aboutCall
+        .mockResolvedValueOnce(listed())
+        .mockRejectedValueOnce(busy)
+        .mockRejectedValueOnce(busy)
+        .mockResolvedValue(listed());
+      await pressed();
+      await pass(ABOUT_BUSY_RETRY_MS * 4);
+      expect(aboutCall).toHaveBeenCalledTimes(4);
+      expect(openAboutRow).toHaveBeenCalledTimes(1);
+      expect(onRefuse).not.toHaveBeenCalled();
     });
-    fireEvent.click(screen.getByRole("button", { name: /One/ }));
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(ABOUT_BUSY_RETRY_MS * 3);
+
+    it("is refused, and opens nothing, when keeper stays busy", async () => {
+      aboutCall.mockResolvedValueOnce(listed()).mockRejectedValue(busy);
+      await pressed();
+      await pass(ABOUT_BUSY_RETRY_MS * (ABOUT_PRESS_BUSY_TRIES + 3));
+      expect(aboutCall).toHaveBeenCalledTimes(2 + ABOUT_PRESS_BUSY_TRIES);
+      expect(openAboutRow).not.toHaveBeenCalled();
+      expect(onRefuse).toHaveBeenCalledTimes(1);
+      expect(onRefuse).toHaveBeenCalledWith(ABOUT_VERIFY_REFUSAL);
     });
-    expect(aboutCall).toHaveBeenCalledTimes(2);
-    expect(openAboutRow).not.toHaveBeenCalled();
-    expect(onRefuse).toHaveBeenCalledWith(ABOUT_VERIFY_REFUSAL);
+
+    it("opens nothing once the person has gone on meanwhile", async () => {
+      aboutCall
+        .mockResolvedValueOnce(listed())
+        .mockRejectedValueOnce(busy)
+        .mockResolvedValue(listed());
+      await pressed();
+      await pass(ABOUT_COOLDOWN_MS);
+      act(() => screen.getByRole("button", { name: "Elsewhere" }).focus());
+      await pass(ABOUT_BUSY_RETRY_MS * 4);
+      expect(openAboutRow).not.toHaveBeenCalled();
+      expect(onRefuse).not.toHaveBeenCalled();
+    });
   });
 
   it("supports Arrow/Home/End navigation without leaking to map, isolates bidi text, preserves focus on reorder, and focuses heading if removed", async () => {

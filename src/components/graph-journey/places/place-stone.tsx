@@ -19,6 +19,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -381,6 +382,16 @@ function Setting({ setting, driveOf }: { setting: PlaceSetting } & Pick<FromPlac
 
 const asksFor = ({ choices, fields, settings }: PlaceFace) =>
   (choices?.length ?? 0) + (fields?.length ?? 0) + (settings?.length ?? 0) > 0;
+
+/** What a place says to who does not see its lead change. */
+function Heard({ face }: { face: PlaceFace }) {
+  if (face.heard === undefined) return null;
+  return (
+    <p role="status" className="sr-only">
+      {face.heard}
+    </p>
+  );
+}
 
 /** What a stone asks in place: its choices, then what may be written, or its settings. */
 function Asked({
@@ -1404,6 +1415,7 @@ function Stone({
               {announcement}
             </p>
           )}
+          <Heard face={face} />
         </div>
       </div>
     </li>
@@ -1426,7 +1438,11 @@ export function PlaceStrip({
   onAll,
 }: FromPlace & { place: PlaceVm; pin: ReactNode; onAll?: () => void }) {
   const acts = useActs();
-  const { face, reading } = place;
+  const { reading } = place;
+  const face = useMemo(() => {
+    const choices = place.face.choices?.filter(({ narrows }) => narrows !== true);
+    return { ...place.face, choices };
+  }, [place.face]);
   const strip = useRef<HTMLDivElement>(null);
   const takeBack = useQuestion(strip, face.crumb === undefined ? face.cancel : undefined, acts);
   const focus = useKeptFocus(strip, NO_ROWS);
@@ -1462,6 +1478,7 @@ export function PlaceStrip({
         </div>
         <div className="place-stone-pin">{pin}</div>
       </div>
+      <Heard face={face} />
       {/* Elsewhere the note is the whole stone's; of settings it says what could not be read. */}
       {face.settings !== undefined && face.note && (
         <p className="place-setting-note" role="status">

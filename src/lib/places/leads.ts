@@ -1,51 +1,53 @@
 /**
- * Where a row of keeper's own places leads, as data (epic-journey-places, story 7): so what a notice
- * or a conflict says can be derived by a pure function and only the feed opens anything.
+ * Where a row of keeper's own places leads, as data (epic-journey-places, story 7; all-in-river
+ * Epic 2, Story 2.2): so what a notice or a conflict says can be derived by a pure function and
+ * only the feed opens anything.
  */
 import type { PlaceTarget } from "@/components/graph-journey/places/contract";
-import { goToView, viewIsThere } from "@/lib/go-to-view";
+import { goToView } from "@/lib/go-to-view";
+import { openEntry } from "@/lib/open-entry";
+import { openProposedTexts, openSetting } from "@/lib/open-setting";
 import type { SettingsSectionId } from "@/lib/settings-categories";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
-import { showEntryInFiles } from "@/lib/stores/files-target";
 import type { PrimaryView } from "@/lib/stores/primary-view";
-import { askForTexts } from "@/lib/stores/proposed-texts";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 export type Lead =
   | { to: "node"; link: string }
+  /** The file itself, over the stone it is pressed on. */
+  | { to: "file"; link: string }
   | { to: "place"; id: string }
   | { to: "session"; database: string; sessionId: string }
   | { to: "section"; section: SettingsSectionId }
-  /** Where the texts a model proposed for a folder are read and decided, by its node's id. */
-  | { to: "texts"; folder: string }
+  /** Where the texts a model proposed for a folder are read and decided (E02-REQ-06, D-85). */
+  | {
+      to: "texts";
+      folder: string;
+      domain?: string;
+      server?: string;
+      link?: string;
+      title?: string;
+    }
   | { to: "files"; domain: string; drive: string; folder: string; entryId: string }
   | { to: "view"; view: PrimaryView };
 
 /** Open what the map does not draw. A view this device hides is said, and the person stays. */
-function open(lead: Exclude<Lead, { to: "node" } | { to: "place" }>): void {
+function open(lead: Exclude<Lead, { to: "node" | "file" | "place" }>): void {
   switch (lead.to) {
     case "session":
-      if (goToView("agents")) {
+      goToView("agents", () => {
         const { database, sessionId } = lead;
         agentSessionsStore.getState().select({ database, sessionId });
-      }
+      });
       return;
     case "section":
-      // The section is named first: the Settings surface reads it as it comes up.
-      if (viewIsThere("settings")) {
-        settingsUiStore.getState().revealSection(lead.section);
-        goToView("settings");
-      }
+      openSetting(lead.section);
       return;
     case "texts":
-      if (viewIsThere("settings")) {
-        askForTexts(lead.folder);
-        goToView("settings");
-      }
+      openProposedTexts(lead);
       return;
     case "files": {
       const { domain, drive, folder, entryId } = lead;
-      showEntryInFiles({ domain, drive, folder, entryId });
+      void openEntry({ domain, drive, folder, entryId });
       return;
     }
     case "view":
@@ -54,7 +56,7 @@ function open(lead: Exclude<Lead, { to: "node" } | { to: "place" }>): void {
 }
 
 export function leadTo(lead: Lead): PlaceTarget {
-  if (lead.to === "node") return { to: "node", link: lead.link };
+  if (lead.to === "node" || lead.to === "file") return { to: lead.to, link: lead.link };
   if (lead.to === "place") return { to: "place", id: lead.id };
   return { to: "elsewhere", run: () => open(lead) };
 }

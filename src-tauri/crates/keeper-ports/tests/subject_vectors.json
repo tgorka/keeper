@@ -1,5 +1,5 @@
 {
-  "about": "Shared cross-language subject-line grammar and Unicode test vectors for story 3.4.",
+  "about": "Shared cross-language subject-line grammar and Unicode test vectors for story 3.4. The subject ends at the first `):`; `body` is what follows it without the spaces and tabs right behind the colon and then without at most two line breaks (LF, CR LF or CR).",
   "valid": [
     {
       "name": "lf blank separator",
@@ -104,6 +104,150 @@
       "domain": "harbor",
       "nodeId": "01JH0000000000000000000021",
       "body": "Body"
+    },
+    {
+      "name": "mixed crlf and lf separator",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\r\n\nBody",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "mixed lf and crlf separator",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\r\nBody",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "single trailing lf",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": ""
+    },
+    {
+      "name": "lone cr",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\r",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": ""
+    },
+    {
+      "name": "trailing suffix on line one",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021): extra\n\nBody",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "extra\n\nBody"
+    },
+    {
+      "name": "single trailing crlf",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\r\n",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": ""
+    },
+    {
+      "name": "text glued to the colon",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):Is the tide right?",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Is the tide right?"
+    },
+    {
+      "name": "text glued to the colon with later lines",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):Is it?\n\nAnd paragraph two.",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Is it?\n\nAnd paragraph two."
+    },
+    {
+      "name": "single lf before the text",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\nIs it?",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Is it?"
+    },
+    {
+      "name": "single crlf before the text",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\r\nIs it?",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Is it?"
+    },
+    {
+      "name": "lone cr before the text",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\rIs it?",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Is it?"
+    },
+    {
+      "name": "spaces behind the colon before a blank line",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021): \t\n\nBody",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "third line break belongs to the text",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\n\nBody",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "\nBody"
+    },
+    {
+      "name": "indent below a single lf belongs to the text",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n    code",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "    code"
+    },
+    {
+      "name": "text with a closing bracket and colon",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):see (a):b (c):",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "see (a):b (c):"
+    },
+    {
+      "name": "second link in the text behind it",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):or rather (keeper://d/harbor/node/01JH0000000000000000000022): this?",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "or rather (keeper://d/harbor/node/01JH0000000000000000000022): this?"
+    },
+    {
+      "name": "second subject line glued behind it",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):About \"Other\" (keeper://d/harbor/node/01JH0000000000000000000022):\n\nBody",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "About \"Other\" (keeper://d/harbor/node/01JH0000000000000000000022):\n\nBody"
+    },
+    {
+      "name": "second subject line below it",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\nAbout \"Other\" (keeper://d/harbor/node/01JH0000000000000000000022):\n\nBody",
+      "title": "Tide",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "About \"Other\" (keeper://d/harbor/node/01JH0000000000000000000022):\n\nBody"
     }
   ],
   "invalid": [
@@ -196,26 +340,6 @@
       "text": "About \"   \" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
     },
     {
-      "name": "mixed crlf and lf separator",
-      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\r\n\nBody"
-    },
-    {
-      "name": "mixed lf and crlf separator",
-      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\r\nBody"
-    },
-    {
-      "name": "single trailing lf",
-      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n"
-    },
-    {
-      "name": "lone cr",
-      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\r"
-    },
-    {
-      "name": "trailing suffix on line one",
-      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021): extra\n\nBody"
-    },
-    {
       "name": "nested keeper uri in title",
       "text": "About \"See keeper://d/harbor/node/01JH0000000000000000000022\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
     },
@@ -226,6 +350,42 @@
     {
       "name": "second line match",
       "text": "Intro\nAbout \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "no colon before the text",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021) Is it?"
+    },
+    {
+      "name": "no colon before a blank line",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021)\n\nBody"
+    },
+    {
+      "name": "no colon at the end of the text",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021)"
+    },
+    {
+      "name": "space before the colon",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021) :Body"
+    },
+    {
+      "name": "line break before the colon",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021)\n:Body"
+    },
+    {
+      "name": "line break in the title",
+      "text": "About \"Ti\nde\" (keeper://d/harbor/node/01JH0000000000000000000021):Body"
+    },
+    {
+      "name": "line break in the link",
+      "text": "About \"Tide\" (keeper://d/harbor/\nnode/01JH0000000000000000000021):Body"
+    },
+    {
+      "name": "link closed only below",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021\n):Body"
+    },
+    {
+      "name": "colon only behind a second link",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021) or (keeper://d/harbor/node/01JH0000000000000000000022):Body"
     }
   ]
 }

@@ -23,9 +23,12 @@ import {
   notifySetPreviewEnabled,
 } from "@/lib/ipc/client";
 import { configLayersStore } from "@/lib/stores/config-layers";
+import { platformStore } from "@/lib/stores/platform";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { type NodeSettings, offerSettings, settingsStore } from "./module-settings";
 import { NotificationsSettings, notificationSettings } from "./notifications-settings";
+import { requestedPlaceStore, resetRequestedPlaceForTest } from "./requested-place";
 
 const FILE = "your settings file, for every machine and folder";
 const layers = (...keys: string[]): ConfigLayersVm => ({
@@ -110,6 +113,8 @@ describe("the settings of notifications", () => {
   });
 
   it("have the badge on a phone, and lead to the rest in Settings", () => {
+    resetRequestedPlaceForTest();
+    settingsUiStore.getState().clearReveal();
     const put = { previews: vi.fn(), badge: vi.fn(async () => null) };
     const files = { ...configLayersStore.getState(), layers: layers() };
     const { settings, links } = notificationSettings({
@@ -129,7 +134,26 @@ describe("the settings of notifications", () => {
     expect(put.badge).toHaveBeenCalledWith("off");
     const { target } = links[0];
     if (target.to !== "elsewhere") throw new Error("Settings is not on the map");
+
+    // On desktop River, Notifications opens on the Settings stone.
     act(() => target.run());
-    expect(settingsUiStore.getState().reveal?.section).toBe("notifications");
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedPlaceStore.getState().placeId).toBe("settings");
+    expect(settingsUiStore.getState().reveal).toBeNull();
+
+    // On a phone, it falls back cleanly to the Settings pane.
+    const previousPlatform = platformStore.getState();
+    try {
+      platformStore.setState({
+        disclosure: { heading: "On this iPhone", lines: [], docsUrl: "", docsLabel: "" },
+      });
+      primaryViewStore.setState({ view: "inbox" });
+      act(() => target.run());
+      expect(primaryViewStore.getState().view).toBe("settings");
+      expect(settingsUiStore.getState().reveal?.section).toBe("notifications");
+    } finally {
+      platformStore.setState(previousPlatform);
+      resetRequestedPlaceForTest();
+    }
   });
 });

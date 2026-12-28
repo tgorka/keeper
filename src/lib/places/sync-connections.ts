@@ -115,7 +115,7 @@ function findRows(
                     folder: file.folder,
                     entryId: file.entryId,
                   }
-                : { to: "node", link: nodeLink(domain, file.node) },
+                : { to: "file", link: nodeLink(domain, file.node) },
             )),
     };
   });

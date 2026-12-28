@@ -78,10 +78,24 @@ on the ordinary Settings stone (same width, `Pin`, `Ask` beside and visit histor
 device notes inline and listing `"Open …"` rows for that category's wider or sensitive sections; `Sync & drives` lists
 `"Open Drives"`, `"Open Connections"` and `"Open Jobs"` on the stone, while single-section room-only categories
 (`Shortcuts`, `Advanced`) open the Settings room directly on that section and return focus to the category row on
-close. **All settings** (or **Escape** outside a text field — inside a text field, the first **Escape** leaves the
+close. On a device in an organisation a last category, `Channel & features`, holds what Home lets you choose: the
+channel, which features are shown on all your devices or on this one, and the settings that could not be used. Home has
+the same choices, and a change in either shows in both; an unapplied-setting warning whose folder is not on the map
+leads there. **All settings** (or **Escape** outside a text field — inside a text field, the first **Escape** leaves the
 field first) returns to the category list at the exact scroll position and category button. Wide or sensitive sections
 open in the Settings room over the River (`drill` on narrow stones under 768 px, `rail` when wide or full screen,
 keeping one mounted form across resizes), and when the River is absent or failed Settings still opens directly.
+Every notice, banner, menu item, and refusal link that points to a setting routes through the same rule: short sections
+land straight on the Settings stone drilled into their category with the targeted section or field in focus (even when
+the organisation's drive has a `settings/` folder), wide or sensitive sections open the Settings room on that section,
+and cancelling an unsaved edit in a room or open file leaves nothing waiting behind.
+
+**A file opens where it is pressed.** A conflict, something a connection found, an item of the inbox or a page of the calendar opens
+over the stone its row is on, and Back closes it to that row. A link in a note or a chat, and a file an agent shows you, open over the
+folder they lie in: the map goes there, and Back leads out by the folder to where you were. A folder is simply gone to. If you go on or
+begin to write while keeper is still looking, you are left alone; what an agent wanted to show waits with its sign. A file the map does
+not know yet opens in Files, and what you press inside Files stays there; pressing a file in Files that is open on the stone leads back
+to it, so that it is never open twice.
 
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
@@ -103,7 +117,7 @@ together on the right bank.
 | Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar, with its saved file, changed files, pull requests, named notes, people and sessions beside it ([companion.md](companion.md)) |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
-| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
+| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections, Home's channel and features, and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
@@ -153,10 +167,14 @@ together on the right bank.
   few lines under its name; the arrow at their end shows all of it, of each drive the stone is in. A file shows itself in
   the viewer. A small spark before a text says that a model wrote it, and `Out of date` that what it was made from has
   changed since; point at the spark for more. What nobody described says nothing.
-- **What a model wants to say of a folder waits for you.** The folder's stone says `20 texts wait for you`, and Notifications
-  has a row for it. Both lead to Settings › Local socket, where every text of the folder and of what is in it stands
-  beside the words it would replace. One press approves those that are ticked, another refuses them; what cannot be
-  approved any more stays open with the reason, and each approved one can be undone by itself until keeper's window closes.
+- **What a model wants to say of a folder waits on that folder's stone.** The folder's stone says `20 texts wait for you`
+  (beside any module strip on that folder, matched strictly to that folder's drive and server), and Notifications has a row
+  for it. Pressing either opens and decides the folder's proposed texts right on that folder's stone without leaving for
+  Settings: every text of the folder and of what is in it stands beside the words it would replace. One press approves
+  those that are ticked, another refuses them; what cannot be approved any more stays open with the reason, each approved
+  one can be undone by itself until keeper's window closes, and any decision refreshes the folder and Notifications right
+  away. **Back to folder** or **Escape** returns to the folder's file list. When the River is not active, the lead falls
+  back to Settings › Local socket.
 - **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
   stone lists every folder and file of its drive tagged so, or with a tag below it, once each. `product` lists what is
   tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page
