@@ -9,6 +9,13 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { StoneFace } from "@/components/agents-inside/stone-face";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { resetCoreClientForTest } from "@/lib/core";
 import {
   requestPullConfirm,
@@ -173,6 +180,33 @@ const box = (selector: string) => {
   const { left, width } = (document.querySelector(selector) as HTMLElement).style;
   return { left: Number.parseFloat(left), width: Number.parseFloat(width) };
 };
+
+describe("a question open over what stands on a stone", () => {
+  const Asks = () => (
+    <AlertDialog defaultOpen>
+      <AlertDialogContent>
+        <AlertDialogTitle>Remove this recording?</AlertDialogTitle>
+        <AlertDialogDescription>It is the only copy.</AlertDialogDescription>
+        <AlertDialogCancel>Cancel</AlertDialogCancel>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+
+  it("keeps its keys to itself: an arrow does not leave the stone, nor take the question away", async () => {
+    const place = conversation();
+    const face = { crumb: "Find", cancel: () => {}, body: async () => Asks };
+    await map({ ...place, face: { ...face, acts: [], rows: [], links: [], empty: "" } });
+    act(() => requestRiverPlace("conversation"));
+    const question = await screen.findByRole("alertdialog", { name: "Remove this recording?" });
+    for (const key of ["ArrowLeft", "ArrowRight", "l", "m"]) fireEvent.keyDown(question, { key });
+    await settle();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    expect(document.querySelector('[data-place-stone="conversation"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(crumbs()).toEqual(["All drives", "Restore map position"]);
+  });
+});
 
 describe("a stone with a drawn face", () => {
   it("is wider, has its neighbours beside it, no column of the map's and no pin", async () => {

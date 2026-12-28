@@ -85,6 +85,8 @@ const deed = async () => null;
 const onTarget = vi.fn<(target: PlaceTarget) => void>();
 const onRow = vi.fn<(id: string | null) => void>();
 const back = vi.fn();
+/** The keys that came as far as the map around the stone. */
+const onMapKey = vi.fn<(key: string) => void>();
 function Stone() {
   const place = recordingsVm({
     status: IDLE_RECORDING_STATUS,
@@ -116,7 +118,7 @@ function Stone() {
     },
   }) as PlaceVm;
   return (
-    <ul>
+    <ul onKeyDown={(event) => onMapKey(event.key)}>
       <PlaceStone
         place={place}
         bounds={{ left: 400, top: 160, width: 615, height: 540 }}
@@ -180,6 +182,8 @@ beforeEach(() => {
   });
   recordingsHere.setState({ profiles: [PROFILE] });
   onTarget.mockReset();
+  onMapKey.mockReset();
+  back.mockReset();
 });
 afterEach(() => {
   cleanup();
@@ -385,6 +389,64 @@ describe("Find on the stone alone", () => {
     fireEvent.click(screen.getByRole("button", { name: nameOf("On the server") }));
     expect(recordingsHere.getState().found).toBe(known);
     expect(screen.queryByRole("button", { name: nameOf("Nowhere") })).toBeNull();
+  });
+
+  describe("the keys of what stands open over it are not the map's", () => {
+    // What moves on the map, and what changes its light, its motion and its Inspector.
+    const press = (on: Element) => {
+      for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "l", "m", "i"]) {
+        fireEvent.keyDown(on, { key });
+      }
+    };
+
+    it("in the question before a removal, whose refusal is heard", async () => {
+      device.recordingRemovePreview.mockResolvedValue({
+        folder: "recordings/2026/Walk",
+        drive: "tgdrive",
+        bytes: 40_000_000,
+        files: 3,
+        durability: "local",
+        notes: [],
+      });
+      let refuse = (_raw: unknown) => {};
+      device.recordingRemove.mockReturnValue(
+        new Promise((_, no) => {
+          refuse = no;
+        }),
+      );
+      render(<Stone />);
+      await choose(`${RECORDINGS_ROW_ACTIONS_LABEL}: Walk`, REMOVE_RECORDING_LABEL);
+      const remove = await screen.findByRole("button", { name: REMOVE_RECORDING_CONFIRM });
+      press(remove);
+      fireEvent.click(remove);
+      press(screen.getByRole("alertdialog"));
+      expect(onMapKey).not.toHaveBeenCalled();
+      await act(async () => refuse({ code: "internal", message: "The drive can only be read." }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("The drive can only be read.");
+    });
+
+    it("in the menu of tags", async () => {
+      render(<Stone />);
+      fireEvent.pointerDown(await screen.findByRole("button", { name: "Tag" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      press(await screen.findByRole("menuitem", { name: "harbor" }));
+      expect(onMapKey).not.toHaveBeenCalled();
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+    });
+
+    it("in the transcript, which Escape closes and nothing else with it", async () => {
+      render(<Stone />);
+      fireEvent.click(await screen.findByRole("button", { name: "Show transcript: Harbor call" }));
+      const transcript = await screen.findByRole("dialog", { name: "Transcript" });
+      press(transcript);
+      expect(onMapKey).not.toHaveBeenCalled();
+      fireEvent.keyDown(transcript, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(back).not.toHaveBeenCalled();
+      expect(screen.getByText("Recordings › Find")).toBeInTheDocument();
+    });
   });
 
   it("has the view open no recording by its name: there it is as it was", async () => {

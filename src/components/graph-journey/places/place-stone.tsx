@@ -729,9 +729,9 @@ function StoneBody({
       // biome-ignore lint/a11y/noStaticElementInteractions: suppresses single-key map shortcuts bubbling from inline form controls
       <div
         className="dark room-river place-stone-surface"
+        // Also of a menu or a question the body opened: they stand elsewhere on the page, and React brings
+        // their keys here all the same. An arrow would leave the stone, and the question with it.
         onKeyDown={(event) => {
-          if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target))
-            return;
           if (event.key === "Escape" || event.key === "Tab") return;
           if (event.ctrlKey || event.metaKey || event.altKey) return;
           event.stopPropagation();
