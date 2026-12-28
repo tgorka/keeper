@@ -3338,7 +3338,7 @@ fn exdev_remote_delete_crash_and_failed_put_back_recover() {
 
 #[cfg(unix)]
 #[test]
-fn put_refuses_absent_source_before_unmark_and_checks_queued_source_identity() {
+fn put_refuses_absent_source_before_unmark_and_sends_the_queued_text_alone() {
     use keeper_ports::written::{MarkStays, WrittenMarks};
 
     let half = &WHOLE[..WHOLE.len() / 2];
@@ -3387,29 +3387,31 @@ fn put_refuses_absent_source_before_unmark_and_checks_queued_source_identity() {
         "absent source appearing during unmark must never upload held bytes"
     );
 
-    // (b) A queued offline PendingBody::Source replaced by a different inode with identical
-    // bytes before flush must be dropped as SourceChanged rather than uploaded.
-    let queued_src = outside.path().join("queued.md");
-    let body = b"queued identical bytes";
-    fs::write(&queued_src, body).unwrap();
-    h.offline(true);
-    let queued = h
-        .dev
-        .files
-        .put(&queued_src, &at("queued_out.md"), &mut |_| {})
-        .unwrap();
-    assert_eq!(queued.outcome, crate::PutOutcome::Queued);
-    assert_eq!(h.dev.files.pending().unwrap().len(), 1);
-    save_by_rename(&queued_src, body);
-    h.offline(false);
-    let flushed = h.dev.files.flush().unwrap();
-    assert_eq!(flushed.len(), 1);
-    assert_eq!(
-        flushed[0].outcome,
-        crate::PutOutcome::Dropped(crate::Dropped::SourceChanged),
-        "queued source swapped to a different inode must be dropped: {flushed:?}"
-    );
-    assert_eq!(live_with(&h.world, body), 0);
+    // (b) What was queued is a text: another file of that text at the place sends it, as one
+    // whose disk or inode has another number since a start does; another text is not sent.
+    let body = b"queued bytes";
+    for (name, then, sent) in [
+        ("same", &body[..], crate::PutOutcome::Accepted),
+        (
+            "other",
+            &b"another text"[..],
+            crate::PutOutcome::Dropped(crate::Dropped::SourceChanged),
+        ),
+    ] {
+        let queued_src = outside.path().join(name);
+        fs::write(&queued_src, body).unwrap();
+        h.offline(true);
+        let to = at(&format!("{name}.md"));
+        let queued = h.dev.files.put(&queued_src, &to, &mut |_| {}).unwrap();
+        assert_eq!(queued.outcome, crate::PutOutcome::Queued);
+        assert_eq!(h.dev.files.pending().unwrap().len(), 1);
+        save_by_rename(&queued_src, then);
+        h.offline(false);
+        let flushed = h.dev.files.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].outcome, sent, "{name}: {flushed:?}");
+        assert_eq!(live_with(&h.world, body), 1, "{name}");
+    }
 }
 
 #[cfg(unix)]
@@ -3880,7 +3882,7 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
         .put(&src, &crate::Target::Entry(target_id), &mut |_| {})
         .unwrap();
     assert_eq!(queued.outcome, crate::PutOutcome::Queued);
-    save_by_rename(&src, body);
+    save_by_rename(&src, b"another text");
     h.offline(false);
     let unmark_called = Arc::new(AtomicBool::new(false));
     let with_marks = h.opened().with_marks(Arc::new(CountMarks {
@@ -3976,7 +3978,7 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
     assert_eq!(third_flush[0].outcome, crate::PutOutcome::Accepted);
     assert_eq!(live_with(&h.world, q_body), 1);
 
-    // Now test surviving handoff when source inode was swapped before replay.
+    // A surviving handoff goes on, though another file of that text lies at the place by now.
     let swapped_dir2 = outside.path().join("swapped_handoff2");
     fs::create_dir(&swapped_dir2).unwrap();
     let swapped_src2 = swapped_dir2.join("s2.md");
@@ -4016,15 +4018,11 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
         .expect("stage_put wrote s2 handoff receipt");
     fs::write(&s2_handoff_path, &s2_handoff_bytes).unwrap();
     save_by_rename(&swapped_src2, s2_body);
-    let dropped_s2 = files_s2.flush().expect("flush swapped surviving handoff");
-    assert_eq!(dropped_s2.len(), 1);
-    assert_eq!(
-        dropped_s2[0].outcome,
-        crate::PutOutcome::Dropped(crate::Dropped::SourceChanged),
-        "surviving handoff with swapped source inode must drop as SourceChanged: {dropped_s2:?}"
-    );
+    let sent_s2 = files_s2.flush().expect("flush swapped surviving handoff");
+    assert_eq!(sent_s2.len(), 1);
+    assert_eq!(sent_s2[0].outcome, crate::PutOutcome::Accepted);
     assert!(!s2_handoff_path.exists());
-    assert_eq!(live_with(&h.world, s2_body), 0);
+    assert_eq!(live_with(&h.world, s2_body), 1);
 
     // (c) Post-upload_proposal symlink_metadata PermissionDenied in review.rs::operation must fail
     // closed rather than returning WireOp.

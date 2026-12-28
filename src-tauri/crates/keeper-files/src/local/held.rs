@@ -72,7 +72,8 @@ thread_local! {
 
 #[cfg(all(test, unix))]
 pub(crate) fn effective_dev(path: &Path, raw: u64) -> u64 {
-    DEV_OVERRIDE.with(|ov| ov.borrow().as_ref().and_then(|f| f(path)).unwrap_or(raw))
+    let said = DEV_OVERRIDE.with(|ov| ov.borrow().as_ref().and_then(|f| f(path)));
+    said.unwrap_or_else(|| raw + super::boot::seam::RENUMBERED.with(std::cell::Cell::get))
 }
 
 /// Volume device identifier of `path` (`st_dev` on Unix, `0` where unavailable).
@@ -128,6 +129,29 @@ impl HeldIdentity {
     pub(crate) fn matches_dev(&self, dev: u64) -> bool {
         self.dev == 0 || dev == 0 || self.dev == dev
     }
+}
+
+/// What is remembered of held files is of whatever disk from now on: in another run of the
+/// system one may have another number, and btrfs gives them out anew with every mount.
+fn forget_the_disks(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let keys = conn
+        .prepare("SELECT key FROM meta WHERE key >= 'held_id:' AND key < 'held_id;'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for key in keys {
+        // From its end, as [`LocalStore::held_id_key`] writes it: a server's address has colons too.
+        let parts: Vec<&str> = key.rsplitn(5, ':').collect();
+        let [size, mtime, inode, dev, of] = parts[..] else {
+            continue;
+        };
+        if dev.parse().is_ok_and(|dev: u64| dev != 0) {
+            conn.execute(
+                "UPDATE OR REPLACE meta SET key = ?2 WHERE key = ?1",
+                [key.as_str(), &format!("{of}:0:{inode}:{mtime}:{size}")],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_held_id_suffix(rest: &str) -> Option<(u64, u64, i128, u64)> {
@@ -221,6 +245,9 @@ impl LocalStore {
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                     params![KNOWN, known.map(|ns| ns.to_string()).unwrap_or_default()],
                 )?;
+            }
+            if !value(RUN)?.as_deref().is_some_and(is) {
+                forget_the_disks(&tx)?;
             }
             tx.execute("DELETE FROM meta WHERE key = ?1", [ENDED])?;
             tx.execute(

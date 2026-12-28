@@ -777,7 +777,6 @@ impl Files {
                 name,
                 &put.content_id,
                 max_bytes,
-                put.source_id,
             ),
             Some(queue::PendingBody::Placement { .. }) | None => {
                 if self
@@ -790,14 +789,7 @@ impl Files {
                 let Ok(cached) = self.cache.path(&put.content_id) else {
                     return false;
                 };
-                self.source_bytes_are_open(
-                    &put.drive,
-                    &cached,
-                    name,
-                    &put.content_id,
-                    max_bytes,
-                    None,
-                )
+                self.source_bytes_are_open(&put.drive, &cached, name, &put.content_id, max_bytes)
             }
         }
     }
@@ -809,7 +801,6 @@ impl Files {
         name: &str,
         content_id: &str,
         max_bytes: u64,
-        expected_source: Option<queue::SourceIdentity>,
     ) -> bool {
         use sha2::{Digest as _, Sha256};
 
@@ -825,9 +816,9 @@ impl Files {
                     .and_then(Path::to_str)
                     .map(str::to_owned)
             }) {
-            self.local_disk_bytes_in_drive(drive, &rel, max_bytes, expected_source)
+            self.local_disk_bytes_in_drive(drive, &rel, max_bytes)
         } else {
-            read_regular_no_follow(source_path, max_bytes, expected_source)
+            read_regular_no_follow(source_path, max_bytes)
         };
         let Some(bytes) = bytes else {
             return false;
@@ -903,21 +894,9 @@ impl Files {
 }
 
 /// Open a regular file at `path` once without following a final symbolic link
-/// or reparse point, verify optional `(dev, inode)` on that exact handle, and
-/// read at most `limit` bytes from the same handle.
-fn read_regular_no_follow(
-    path: &Path,
-    limit: u64,
-    expected_source: Option<queue::SourceIdentity>,
-) -> Option<Vec<u8>> {
-    let (file, dev, sample) = crate::folder::open_path_no_follow(path).ok()?;
-    if let Some(exp) = expected_source {
-        if (exp.dev != 0 && dev != 0 && dev != exp.dev)
-            || (exp.inode != 0 && sample.inode != exp.inode)
-        {
-            return None;
-        }
-    }
+/// or reparse point, and read at most `limit` bytes from the same handle.
+fn read_regular_no_follow(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let (file, _, sample) = crate::folder::open_path_no_follow(path).ok()?;
     if sample.size > limit {
         return None;
     }

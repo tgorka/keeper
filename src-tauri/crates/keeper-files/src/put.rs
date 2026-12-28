@@ -40,7 +40,7 @@ use crate::command::{
     is_for_good, refusal, unreachable, word_of, Delivered, ReceiptRow, UNANSWERED,
 };
 use crate::editor::Unmarked;
-use crate::queue::{Again, Pending, PendingBody, PendingOp, SourceIdentity};
+use crate::queue::{Again, Pending, PendingBody, PendingOp};
 use crate::writeback::{
     in_temp, ChangeSent, WriteBackProblem, FAILED_SENTENCE, KEPT_BESIDE_SENTENCE, TEMP_SENTENCE,
     UNHEARD_SENTENCE,
@@ -978,12 +978,6 @@ impl Files {
             (report.bytes_sent, report.parts_sent, report.parts_skipped) = sent;
             return Ok(report);
         }
-        let source_id = matches!(body, Some(PendingBody::Source(_)))
-            .then_some(SourceIdentity {
-                dev: checked_dev,
-                inode: checked_sample.inode,
-            })
-            .filter(|id| id.inode != 0);
         let mut pending = Pending {
             request_id: ulid::Ulid::new().to_string(),
             drive,
@@ -992,7 +986,6 @@ impl Files {
             size,
             mtime_ms: modified,
             body,
-            source_id,
             conflict_of,
             recreates: false,
             refused: None,
@@ -1258,7 +1251,13 @@ impl Files {
     fn record_flushed(&self, put: &Pending, report: &PutReport) -> Result<(), FilesError> {
         match &report.outcome {
             PutOutcome::Accepted => self.record_accepted(report),
-            PutOutcome::Dropped(Dropped::SourceGone | Dropped::SourceChanged) => self.let_go(put),
+            PutOutcome::Dropped(why @ (Dropped::SourceGone | Dropped::SourceChanged)) => {
+                tracing::info!(
+                    why = why.word(),
+                    "files: a waiting put is over: its file is gone or was written since"
+                );
+                self.let_go(put)
+            }
             PutOutcome::ConflictCopy { .. }
             | PutOutcome::Recreated { .. }
             | PutOutcome::Dropped(Dropped::StaysHere) => self.local.delete_pending(&put.request_id),
@@ -1597,23 +1596,13 @@ impl Files {
             .map_err(|error| FilesError::storage("recover staged handoff", &error))?;
         // Before promoting a surviving handoff receipt, check the source path without
         // following symlinks: `NotFound` preserves crash recovery when the source was
-        // removed after staging, I/O errors fail closed, and symlinks or mismatched
-        // `(dev, inode)` drop as `SourceChanged` instead of promoting.
+        // removed after staging, I/O errors fail closed, and symlinks drop as
+        // `SourceChanged` instead of promoting.
         if has_handoff {
             if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
                 match std::fs::symlink_metadata(body) {
                     Ok(meta) => {
-                        let bad = meta.file_type().is_symlink()
-                            || !meta.is_file()
-                            || pending.source_id.is_some_and(|exp| {
-                                let now_dev = crate::local::held::dev_of_metadata(body, &meta);
-                                let now_ino =
-                                    keeper_folder::stability::FileSample::from_metadata(&meta)
-                                        .inode;
-                                (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
-                                    || (exp.inode != 0 && now_ino != exp.inode)
-                            });
-                        if bad {
+                        if meta.file_type().is_symlink() || !meta.is_file() {
                             match self.queue.settle(pending, None) {
                                 Ok(true) => {
                                     crate::queue::Queue::release_handoff(&handoff)?;
@@ -1644,7 +1633,6 @@ impl Files {
                 // Historic send counters belong to the handoff, not to this replay call.
                 let before = pending.clone();
                 pending.body = PendingBody::after_stage(staged).2;
-                pending.source_id = None;
                 match self.queue.settle(&before, Some(pending)) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1978,7 +1966,7 @@ impl Files {
                     return Ok(report);
                 }
                 read_as = FileSample::of(&body).ok().flatten();
-                match verify_queued_source(&body, pending.source_id, &pending.content_id) {
+                match verify_queued_source(&body, &pending.content_id) {
                     Ok(QueuedSource::Ready) => {}
                     Ok(QueuedSource::Changed) => {
                         match self.queue.settle(&pending, None) {
@@ -2054,7 +2042,7 @@ impl Files {
                     read_as.is_some() && FileSample::of(&body).ok().flatten() == read_as;
                 let verified = match is_as_read {
                     true => Ok(QueuedSource::Ready),
-                    false => verify_queued_source(&body, pending.source_id, &pending.content_id),
+                    false => verify_queued_source(&body, &pending.content_id),
                 };
                 match verified {
                     Ok(QueuedSource::Ready) => {}
@@ -2124,21 +2112,7 @@ impl Files {
                     Ok(stage) => {
                         let post_meta = std::fs::symlink_metadata(&body);
                         let swapped = match &post_meta {
-                            Ok(meta) => {
-                                meta.file_type().is_symlink()
-                                    || !meta.is_file()
-                                    || pending.source_id.is_some_and(|exp| {
-                                        let now_dev =
-                                            crate::local::held::dev_of_metadata(&body, meta);
-                                        let now_ino =
-                                            keeper_folder::stability::FileSample::from_metadata(
-                                                meta,
-                                            )
-                                            .inode;
-                                        (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
-                                            || (exp.inode != 0 && now_ino != exp.inode)
-                                    })
-                            }
+                            Ok(meta) => meta.file_type().is_symlink() || !meta.is_file(),
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                             Err(_) => false,
                         };
@@ -2173,7 +2147,6 @@ impl Files {
                         report.parts_skipped += stage.upload.parts_skipped;
                         let before = pending.clone();
                         pending.body = PendingBody::after_stage(stage).2;
-                        pending.source_id = None;
                         match self.queue.settle(&before, Some(&pending)) {
                             Ok(true) => {}
                             Ok(false) => {
@@ -2635,7 +2608,6 @@ impl Files {
             size: pending.size,
             mtime_ms: pending.mtime_ms,
             body: None,
-            source_id: pending.source_id,
             conflict_of: Some(original_id),
             recreates,
             refused: None,
@@ -2777,7 +2749,7 @@ impl Files {
             // edit the person then threw away (with its folder) revives
             // nothing (as the upload below would drop it, but after).
             if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
-                match verify_queued_source(body, pending.source_id, &pending.content_id)? {
+                match verify_queued_source(body, &pending.content_id)? {
                     QueuedSource::Ready => {}
                     QueuedSource::Changed => return Ok(Parent::Dropped(Dropped::SourceChanged)),
                     QueuedSource::Gone => return Ok(Parent::Dropped(Dropped::SourceGone)),
@@ -3322,13 +3294,10 @@ enum QueuedSource {
     Gone,
 }
 
-/// Verify that `body` is still a non-symlink regular file matching `expected` `(dev, inode)` (when
-/// recorded) and hashing to `content_id`.
-fn verify_queued_source(
-    body: &Path,
-    expected: Option<SourceIdentity>,
-    content_id: &str,
-) -> Result<QueuedSource, FilesError> {
+/// Verify that `body` is still a non-symlink regular file hashing to `content_id`. Which file it is
+/// is not asked: what was queued is a text, and a disk that is mounted anew has another number, and
+/// one of FAT gives its files others.
+fn verify_queued_source(body: &Path, content_id: &str) -> Result<QueuedSource, FilesError> {
     let meta = match std::fs::symlink_metadata(body) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3344,15 +3313,6 @@ fn verify_queued_source(
             "put",
             &std::io::Error::other("queued source is not a regular file"),
         ));
-    }
-    if let Some(exp) = expected {
-        let now_dev = crate::local::held::dev_of_metadata(body, &meta);
-        let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
-        if (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
-            || (exp.inode != 0 && now_ino != exp.inode)
-        {
-            return Ok(QueuedSource::Changed);
-        }
     }
     match crate::cache::digest_file(body) {
         Ok((hex, _)) if format!("sha256:{hex}") == content_id => Ok(QueuedSource::Ready),

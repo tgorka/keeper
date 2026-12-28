@@ -1301,6 +1301,52 @@ fn a_renamed_held_file_is_not_sent_by_hand() {
     );
 }
 
+/// Nor in a later run of the system, in which the disk has another number, however the one
+/// before ended: neither by hand nor by a pass, in its own drive or in another.
+#[test]
+fn a_held_file_is_known_in_a_later_run_wherever_it_was_moved() {
+    for (in_order, to_other) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut here = Here::pinned(false);
+        here.file("a.md", WHOLE);
+        here.world.server.create_drive("owner", "other");
+        here.dev._replica.pull();
+        here.dev.files.subscribe_drives().unwrap();
+        here.dev._replica.pull();
+        let second = TempDir::new().unwrap();
+        here.dev.files.set_folder("other", second.path()).unwrap();
+        here.passes(2);
+        here.cut("a.md", Left::Half);
+        here.passes(3);
+        assert_eq!(here.to_check(), ["a.md"]);
+        if in_order {
+            here.dev.files.end_whole(Duration::from_secs(30));
+        }
+        here.stop();
+        here.passes(3);
+        let moved = match to_other {
+            true => second.path().join("b.md"),
+            false => here.path("b.md"),
+        };
+        fs::rename(here.path("a.md"), &moved).unwrap();
+        let to = match to_other {
+            true => Target::Path {
+                drive: "other".to_owned(),
+                path: "b.md".to_owned(),
+            },
+            false => at("b.md"),
+        };
+        let put = here.dev.files.put(&moved, &to, &mut |_| {});
+        let what = format!("in order {in_order}, to the other drive {to_other}: {put:?}");
+        assert!(matches!(put, Err(FilesError::Local(_))), "{what}");
+        here.passes(4);
+        assert_eq!(
+            live_with(&here.world, &WHOLE[..WHOLE.len() / 2]),
+            0,
+            "{what}"
+        );
+    }
+}
+
 /// The window sends files a person drags in by a way of its own: none that is to check, by
 /// whatever path or name, and nothing of its bytes either.
 #[cfg(unix)]

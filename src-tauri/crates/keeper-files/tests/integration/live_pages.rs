@@ -5994,11 +5994,9 @@ fn two_concurrent_flushers_produce_only_one_conflict_copy() {
     drive.replica.pull();
 
     let orig = drive.files.pending().expect("pending").remove(0);
-    // By the time Flusher 1 hits `Outcome::Conflict` -> `conflict_copy`, `orig.body` and
-    // `orig.source_id` are cleared.
+    // By the time Flusher 1 hits `Outcome::Conflict` -> `conflict_copy`, `orig.body` is cleared.
     let mut expected_at_conflict = orig.clone();
     expected_at_conflict.body = None;
-    expected_at_conflict.source_id = None;
     let mut winner = orig.clone();
     winner.request_id = ulid::Ulid::new().to_string();
     winner.conflict_of = Some(drive.page.clone());
@@ -6013,7 +6011,6 @@ fn two_concurrent_flushers_produce_only_one_conflict_copy() {
         name: "day.page (winner copy).html".to_owned(),
     };
     winner.body = None;
-    winner.source_id = None;
 
     // Hook `probes.clock` (called inside `conflict_copy` after Flusher 1 receives
     // `Outcome::Conflict` and right before Flusher 1 calls `queue.settle(&pending, Some(&copy))`)
@@ -6667,7 +6664,6 @@ fn ambiguous_legacy_put_and_draft_stay_unadopted_after_sibling_fence_left() {
         size: TEXT.len() as u64,
         mtime_ms: None,
         body: None,
-        source_id: None,
         conflict_of: None,
         recreates: false,
         refused: None,
@@ -7095,7 +7091,6 @@ fn full_leave_on_shared_layout_marks_ambiguous_put_and_draft_before_dropping_row
         size: TEXT.len() as u64,
         mtime_ms: None,
         body: None,
-        source_id: None,
         conflict_of: None,
         recreates: false,
         refused: None,

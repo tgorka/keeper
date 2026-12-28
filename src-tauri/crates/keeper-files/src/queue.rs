@@ -70,13 +70,6 @@ impl PendingBody {
     }
 }
 
-/// Verified `(dev, inode)` identity of a queued `PendingBody::Source` file at enqueue time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceIdentity {
-    pub dev: u64,
-    pub inode: u64,
-}
-
 /// One put waiting for its commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
@@ -88,10 +81,6 @@ pub struct Pending {
     pub mtime_ms: Option<i64>,
     /// `None` only once ready for command submission.
     pub body: Option<PendingBody>,
-    /// Verified `(dev, inode)` of `PendingBody::Source` when queued; omitted for
-    /// older queue entries and cleared once bytes leave the source path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_id: Option<SourceIdentity>,
     /// The entry this put is a conflict copy of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_of: Option<String>,
@@ -171,7 +160,6 @@ impl Pending {
             && self.size == other.size
             && self.mtime_ms == other.mtime_ms
             && self.body == other.body
-            && self.source_id == other.source_id
             && self.conflict_of == other.conflict_of
             && self.recreates == other.recreates
             && self.refused == other.refused
@@ -1135,7 +1123,6 @@ mod tests {
             size: 4,
             mtime_ms: None,
             body: None,
-            source_id: None,
             conflict_of: None,
             recreates: false,
             refused: None,
@@ -1579,7 +1566,6 @@ mod tests {
                 size: 4,
                 mtime_ms: None,
                 body: None,
-                source_id: None,
                 conflict_of: None,
                 recreates: false,
                 refused: None,
@@ -1755,7 +1741,6 @@ mod tests {
                 size: 4,
                 mtime_ms: None,
                 body: None,
-                source_id: None,
                 conflict_of: None,
                 recreates: false,
                 refused: None,
@@ -1889,7 +1874,6 @@ mod tests {
                 size: 4,
                 mtime_ms: None,
                 body: None,
-                source_id: None,
                 conflict_of: None,
                 recreates: false,
                 refused: None,
@@ -2005,7 +1989,6 @@ mod tests {
                 size: 4,
                 mtime_ms: None,
                 body: None,
-                source_id: None,
                 conflict_of: None,
                 recreates: false,
                 refused: None,
@@ -2136,7 +2119,6 @@ mod tests {
                 size: 4,
                 mtime_ms: None,
                 body: None,
-                source_id: None,
                 conflict_of: None,
                 recreates: false,
                 refused: None,

@@ -776,8 +776,6 @@ impl DirHandle {
         &self,
         name: &OsStr,
     ) -> io::Result<(std::fs::File, u64, FileSample)> {
-        use std::os::unix::fs::MetadataExt as _;
-
         use rustix::fs::{openat, Mode, OFlags};
         let fd = openat(
             &self.fd,
@@ -790,7 +788,8 @@ impl DirHandle {
         if !meta.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
         }
-        Ok((file, meta.dev(), FileSample::from_metadata(&meta)))
+        let dev = crate::local::held::dev_of_metadata(&self.path.join(name), &meta);
+        Ok((file, dev, FileSample::from_metadata(&meta)))
     }
 
     /// The regular file `name` here, at most `limit` bytes of it, never
@@ -1232,8 +1231,6 @@ fn changed_ns(meta: &std::fs::Metadata) -> i128 {
 /// inspected on that exact handle.
 #[cfg(unix)]
 pub(crate) fn open_path_no_follow(path: &Path) -> io::Result<(std::fs::File, u64, FileSample)> {
-    use std::os::unix::fs::MetadataExt as _;
-
     use rustix::fs::{open, Mode, OFlags};
 
     let fd = open(
@@ -1246,7 +1243,8 @@ pub(crate) fn open_path_no_follow(path: &Path) -> io::Result<(std::fs::File, u64
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
     }
-    Ok((file, meta.dev(), FileSample::from_metadata(&meta)))
+    let dev = crate::local::held::dev_of_metadata(path, &meta);
+    Ok((file, dev, FileSample::from_metadata(&meta)))
 }
 
 #[cfg(windows)]

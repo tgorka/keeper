@@ -2171,25 +2171,16 @@ impl Files {
     }
 
     /// Open a regular file at `rel` inside `drive`'s bound folder once without
-    /// following links, verify optional `(dev, inode)` on that exact opened
-    /// handle, and read at most `max_bytes` bytes from the same handle.
+    /// following links, and read at most `max_bytes` bytes from the same handle.
     pub(crate) fn local_disk_bytes_in_drive(
         &self,
         drive: &str,
         rel: &str,
         max_bytes: u64,
-        expected_source: Option<crate::queue::SourceIdentity>,
     ) -> Option<Vec<u8>> {
         let folder = self.local.folder_binding(drive).ok()?.folder?;
         let bound = self.bound_folder(drive, &folder).ok()?.ok()?;
-        let (file, dev, sample) = Self::open_at(&bound.dir, rel).ok()?;
-        if let Some(exp) = expected_source {
-            if (exp.dev != 0 && dev != 0 && dev != exp.dev)
-                || (exp.inode != 0 && sample.inode != exp.inode)
-            {
-                return None;
-            }
-        }
+        let (file, _, sample) = Self::open_at(&bound.dir, rel).ok()?;
         if sample.size > max_bytes {
             return None;
         }

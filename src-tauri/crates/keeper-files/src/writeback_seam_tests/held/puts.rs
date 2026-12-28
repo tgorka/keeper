@@ -886,9 +886,8 @@ fn a_store_of_the_keeper_before_is_taken_over_with_its_queue() {
             outcome: Some("sent".to_owned()),
         };
         here.dev.files.local.upsert_pending(&over).unwrap();
-        let mut queue = here.queue();
+        let queue = here.queue();
         assert_eq!(queue.len(), 5);
-        queue.iter_mut().for_each(|put| put.source_id = None);
         here.save_queue(&queue);
         as_the_keeper_before_had_it(&here);
         if changed {

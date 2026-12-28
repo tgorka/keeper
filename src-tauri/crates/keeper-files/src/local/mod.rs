@@ -493,7 +493,8 @@ fn file_len(path: &Path) -> Option<u64> {
 fn dir_id_at(path: &Path) -> Option<store::FolderId> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+    let dev = held::dev_of_metadata(path, &meta);
+    meta.is_dir().then(|| (dev, meta.ino()))
 }
 
 #[cfg(not(unix))]

@@ -156,6 +156,8 @@ pub(crate) mod seam {
         pub(crate) static RUN: RefCell<Option<String>> = const { RefCell::new(None) };
         /// From when on a file counts as written lately.
         pub(crate) static LATELY: Cell<Option<i128>> = const { Cell::new(None) };
+        /// How much higher the disks are numbered than at first: a start may give them others.
+        pub(crate) static RENUMBERED: Cell<u64> = const { Cell::new(0) };
         /// When it started, in nanoseconds.
         pub(crate) static STARTED: Cell<Option<i128>> = const { Cell::new(None) };
     }
@@ -164,6 +166,7 @@ pub(crate) mod seam {
     /// its next run.
     pub(crate) fn next_run() {
         RUN.with(|run| *run.borrow_mut() = Some(ulid::Ulid::new().to_string()));
+        RENUMBERED.with(|by| by.set(by.get() + 1_000));
         // By the clock files get their times from: what is written from now on has another.
         #[cfg(target_os = "linux")]
         let at = {
