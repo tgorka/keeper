@@ -217,14 +217,18 @@ function SignOutDialog({
 
   // Reset all destructive-path state whenever the dialog closes, so reopening it
   // always starts from the keep-archive default.
+  function close() {
+    setArmed(false);
+    setTypedIdentity("");
+    setError(null);
+    setSigningOut(false);
+    onOpenChange(false);
+  }
+
   function handleOpenChange(next: boolean) {
-    if (!next) {
-      setArmed(false);
-      setTypedIdentity("");
-      setError(null);
-      setSigningOut(false);
-    }
-    onOpenChange(next);
+    if (next) onOpenChange(true);
+    // Under way it cannot be taken back, so nothing here says that it can.
+    else if (!signingOut) close();
   }
 
   async function handleKeepArchiveConfirm() {
@@ -236,8 +240,7 @@ function SignOutDialog({
     } catch (raw) {
       logFailure("account.signOut")(raw);
       // A cleanup failure keeps the account signed in; close for a retry.
-      setSigningOut(false);
-      handleOpenChange(false);
+      close();
     }
   }
 
@@ -326,7 +329,7 @@ function SignOutDialog({
                 >
                   Keep archive instead
                 </Button>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogCancel disabled={signingOut}>Cancel</AlertDialogCancel>
               </div>
             </>
           ) : (
@@ -351,7 +354,7 @@ function SignOutDialog({
                 >
                   …and delete this Account's archive
                 </Button>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogCancel disabled={signingOut}>Cancel</AlertDialogCancel>
               </div>
             </>
           )}

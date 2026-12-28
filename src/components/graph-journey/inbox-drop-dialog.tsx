@@ -11,10 +11,12 @@
 import { Globe, Loader2, Upload, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { CoreClient } from "@/lib/core";
+import { logFailure } from "@/lib/failure";
 import type { Collide } from "@/lib/ipc/gen/Collide";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import { classifyAddress } from "@/lib/sources/classify-address";
+import type { CreatedItem } from "./drive-actions";
 import { actionErrorSentence } from "./drive-actions";
 import { DriveMark } from "./drive-marks";
 import {
@@ -43,7 +45,8 @@ type Phase =
   | { phase: "choose-drive" }
   | { phase: "planning" }
   | { phase: "collide"; destination: InboxDestination; plan: UploadPlanVm; collide: Collide }
-  | { phase: "running"; plan: UploadPlanVm; progress: UploadProgressVm | null; runId: string }
+  /** Under way: closing it would not take it back, so it is stopped, and says what went. */
+  | { phase: "running"; plan: UploadPlanVm | null; progress: UploadProgressVm | null }
   | { phase: "done"; summary: string; failed: { name: string; why: string }[] }
   | { phase: "address" }
   | { phase: "error"; message: string };
@@ -52,6 +55,21 @@ function makeRunId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
+}
+
+const STOP_LOST = "The stop did not arrive, so it goes on. Press it again.";
+
+/** What came of files sent as bytes: added, waiting for review, and not sent or refused. */
+function addedSummary(items: readonly CreatedItem[], refused: number): string {
+  if (items.length === 0) return "Nothing was added to the inbox.";
+  const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
+  const reviewed = items.filter(({ proposed }) => proposed === true).length;
+  const parts = [
+    ...(items.length > reviewed ? [`${files(items.length - reviewed)} added`] : []),
+    ...(reviewed > 0 ? [`${files(reviewed)} sent for review`] : []),
+    ...(refused > 0 ? [`${refused} not added`] : []),
+  ];
+  return `${parts.join(", ")}.`;
 }
 
 export function InboxDropDialog({
@@ -82,6 +100,8 @@ export function InboxDropDialog({
   );
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [stopLost, setStopLost] = useState(false);
+  const stopRef = useRef(false);
   const runIdRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
 
@@ -121,8 +141,7 @@ export function InboxDropDialog({
       }
       const runId = makeRunId();
       runIdRef.current = runId;
-      setStopping(false);
-      setState({ phase: "running", plan, progress: null, runId });
+      setState({ phase: "running", plan, progress: null });
       try {
         const run = await filesShell.uploadRun(
           place.drive.domain,
@@ -133,7 +152,7 @@ export function InboxDropDialog({
           runId,
           (progress) => {
             if (aliveRef.current && runIdRef.current === runId) {
-              setState({ phase: "running", plan, progress, runId });
+              setState({ phase: "running", plan, progress });
             }
           },
         );
@@ -149,7 +168,7 @@ export function InboxDropDialog({
           item.notice === undefined ? [] : [{ name: item.name, why: item.notice }],
         );
         const failed = [...refused, ...notices];
-        if (failed.length === 0 && !run.cancelled) {
+        if (failed.length === 0 && !run.cancelled && !stopRef.current) {
           onClose();
         } else {
           setState({ phase: "done", summary: run.summary, failed });
@@ -170,13 +189,14 @@ export function InboxDropDialog({
   const startForPlace = useCallback(
     async (place: InboxDropPlace) => {
       if (request.kind === "files") {
-        setState({ phase: "planning" });
+        setState({ phase: "running", plan: null, progress: null });
         try {
           const { items, refused } = await addDroppedFilesToInbox(
             client,
             place.drive,
             place.id,
             request.files,
+            () => stopRef.current,
           );
           if (!aliveRef.current) return;
           onDone();
@@ -184,15 +204,10 @@ export function InboxDropDialog({
             item.notice === undefined ? [] : [{ name: item.name, why: item.notice }],
           );
           const failed = [...refused, ...notices];
-          if (failed.length === 0) {
+          if (failed.length === 0 && !stopRef.current) {
             onClose();
           } else {
-            const sentCount = items.length;
-            const summary =
-              sentCount === 0
-                ? "Nothing was added to the inbox."
-                : `${sentCount} ${sentCount === 1 ? "file" : "files"} added, ${failed.length} not added.`;
-            setState({ phase: "done", summary, failed });
+            setState({ phase: "done", summary: addedSummary(items, refused.length), failed });
           }
         } catch (err: unknown) {
           if (!aliveRef.current) return;
@@ -272,7 +287,7 @@ export function InboxDropDialog({
       const added = await addAddressToInbox(client, chosen.drive, classified.address, pageTitle, {
         targetNodeId: chosen.id,
       });
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || added === null) return;
       onDone();
       if (added.notice !== undefined) {
         setState({
@@ -537,15 +552,23 @@ export function InboxDropDialog({
             {state.phase === "running" && (
               <>
                 <div className="journey-action-body">
-                  <p className="journey-action-hint">{state.plan.summary}</p>
+                  {state.plan !== null && (
+                    <p className="journey-action-hint">{state.plan.summary}</p>
+                  )}
                   <p className="journey-action-hint" role="status">
                     <Loader2 className="size-3.5 journey-spin" aria-hidden />
+                    {stopping && "Stopping after this file. "}
                     {state.progress === null
                       ? "Uploading…"
                       : pct === null
                         ? state.progress.sentence
                         : `${state.progress.sentence} (${pct}%)`}
                   </p>
+                  {stopLost && (
+                    <p className="journey-action-error" role="alert">
+                      {STOP_LOST}
+                    </p>
+                  )}
                 </div>
                 <footer className="journey-action-foot">
                   <button
@@ -553,9 +576,18 @@ export function InboxDropDialog({
                     className="journey-action-btn"
                     disabled={stopping}
                     onClick={() => {
+                      stopRef.current = true;
                       setStopping(true);
+                      setStopLost(false);
                       if (runIdRef.current !== null) {
-                        void filesShell?.uploadCancel?.(runIdRef.current);
+                        filesShell?.uploadCancel?.(runIdRef.current).catch((raw: unknown) => {
+                          logFailure("river.uploadCancel")(raw);
+                          // It goes on: it can be asked again.
+                          stopRef.current = false;
+                          if (!aliveRef.current) return;
+                          setStopping(false);
+                          setStopLost(true);
+                        });
                       }
                     }}
                   >

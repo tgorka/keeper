@@ -19,6 +19,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -1429,7 +1430,11 @@ export function PlaceStrip({
   onAll,
 }: FromPlace & { place: PlaceVm; pin: ReactNode; onAll?: () => void }) {
   const acts = useActs();
-  const { face, reading } = place;
+  const { reading } = place;
+  const face = useMemo(() => {
+    const choices = place.face.choices?.filter(({ narrows }) => narrows !== true);
+    return { ...place.face, choices };
+  }, [place.face]);
   const strip = useRef<HTMLDivElement>(null);
   const takeBack = useQuestion(strip, face.crumb === undefined ? face.cancel : undefined, acts);
   const focus = useKeptFocus(strip, NO_ROWS);

@@ -88,7 +88,8 @@ export function AdoptMediaBlocksDialog({
     <AlertDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) onClose();
+        // The notes are being rewritten: closing would not take that back.
+        if (!next && !busy) onClose();
       }}
     >
       <AlertDialogContent>
@@ -111,7 +112,9 @@ export function AdoptMediaBlocksDialog({
           </p>
         )}
         <AlertDialogFooter>
-          <AlertDialogCancel>{done === null ? "Cancel" : "Close"}</AlertDialogCancel>
+          <AlertDialogCancel disabled={busy}>
+            {done === null ? "Cancel" : "Close"}
+          </AlertDialogCancel>
           {done === null && plan !== null && plan.changed > 0 && (
             // A Button, not AlertDialogAction: the action closes the dialog, and
             // the result is said here before it closes.

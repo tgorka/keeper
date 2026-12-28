@@ -106,6 +106,9 @@ export const OPEN_MADE = pressedPart("this file", () =>
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
 );
+export const FOLDER_TEXTS_PANEL = pressedPart("the proposed texts", () =>
+  import("./folder-texts-panel").then((module) => module.FolderTextsPanel),
+);
 export const REPLACE_FLAG = pressedPart("the flags", () =>
   import("./places/replace-flag").then((module) => module.ReplaceFlag),
 );

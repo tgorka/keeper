@@ -16,10 +16,11 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_files::graph::NodeMark;
 use keeper_files::readonly::{
     CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes, DEFAULT_READ_ONLY_PAGE_LIMIT,
 };
-use keeper_files::recordings::{self, RecordingsInDriveVm};
+use keeper_files::recordings::{self, RecordingsInDriveVm, RecordingsOf, RecordingsSortedVm};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_hq_client::{DomainLink, Hq};
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -402,30 +403,81 @@ pub async fn files_readonly_list(
     .map_err(refusal)
 }
 
+/// The graph node bound to a file or folder entry, from the rows on this device, on
+/// every system; `None` while it has none, as a file that was made this moment.
+#[tauri::command]
+pub async fn files_node_of_entry(
+    domain: String,
+    entry_id: String,
+) -> Result<Relayed<Option<NodeMark>>, IpcError> {
+    relayed!(
+        "files_node_of_entry",
+        serde_json::json!({ "domain": domain, "entry_id": entry_id })
+    );
+    let hq = hq()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        read_here(&hq, &domain)?
+            .node_of_entry(&entry_id)
+            .map(Relayed::Here)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))?
+    .map_err(refusal)
+}
+
 /// The recordings of every drive this device holds, from the drives' rows
 /// (graph-modules E03 S2): one made elsewhere is there before its files are.
 /// Nothing is fetched; a `recording.json` that is here is read (D-66). Each domain is read by itself; one that cannot be is answered as unread,
-/// so the window names it and lists the others.
+/// so the window names it and lists the others. `only` those of a kind, the newest of them.
 #[tauri::command]
-pub async fn recordings_in_drives() -> Result<Relayed<Vec<RecordingsInDriveVm>>, IpcError> {
-    relayed!("recordings_in_drives", serde_json::json!({}));
+pub async fn recordings_in_drives(
+    only: Option<RecordingsOf>,
+) -> Result<Relayed<Vec<RecordingsInDriveVm>>, IpcError> {
+    // A keeper that serves the window and knows no kinds yet is asked for all, as before.
+    let asked = only.map_or_else(
+        || serde_json::json!({}),
+        |only| serde_json::json!({ "only": only }),
+    );
+    relayed!("recordings_in_drives", asked);
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
-        // A domain without `files_writes` has no manifest, so no drive to name.
-        let domains: Vec<String> = hq
-            .domains()
-            .borrow()
-            .domains
-            .iter()
-            .filter(|entry| entry.files_writes.is_some())
-            .map(|entry| entry.name.clone())
-            .collect();
-        Relayed::Here(recordings::in_domains(&domains, |domain| {
+        let domains = domains_with_drives(&hq);
+        Relayed::Here(recordings::in_domains(&domains, only, |domain| {
             read_here(&hq, domain)
         }))
     })
     .await
     .map_err(|error| refusal(error.to_string()))
+}
+
+/// What kinds the recordings of this device's drives are sorted into, and `only` which of them are of one:
+/// the archive on this disk is searched by folder, and only the drives' rows know kinds.
+#[tauri::command]
+pub async fn recordings_sorted(
+    only: Option<RecordingsOf>,
+) -> Result<Relayed<RecordingsSortedVm>, IpcError> {
+    relayed!("recordings_sorted", serde_json::json!({ "only": only }));
+    let hq = hq()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let domains = domains_with_drives(&hq);
+        Relayed::Here(recordings::sorted_in_domains(&domains, only, |domain| {
+            read_here(&hq, domain)
+        }))
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))
+}
+
+/// A domain without `files_writes` has no manifest, so no drive to name.
+fn domains_with_drives(hq: &Hq) -> Vec<String> {
+    let held = hq.domains();
+    let held = held.borrow();
+    let with = held
+        .domains
+        .iter()
+        .filter(|entry| entry.files_writes.is_some());
+    with.map(|entry| entry.name.clone()).collect()
 }
 
 /// Metadata returned by [`files_readonly_get`] once the file's bytes are in

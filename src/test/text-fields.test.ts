@@ -101,7 +101,7 @@ const NOTHING: Record<string, [number, string]> = {
   "components/chat/new-chat-dialog.tsx": [1, WHO],
   "components/graph-journey/cypher/cypher-panel.tsx": [1, SEARCH],
   "components/graph-journey/cypher/editor.ts": [1, SEARCH],
-  "components/graph-journey/finder.tsx": [1, SEARCH],
+  "components/graph-journey/chips.tsx": [1, SEARCH],
   "components/graph-journey/river-stone-face.tsx": [1, SEARCH],
   "components/graph-journey/search-bar.tsx": [1, SEARCH],
   "components/layout/account-footer.tsx": [1, "typed to confirm that an account is removed"],
