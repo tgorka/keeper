@@ -15,7 +15,7 @@ import {
   resetRequestedPlaceForTest,
 } from "@/lib/places/requested-place";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
-import { back, enter, gate, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
+import { back, gate, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
 import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { LeafViewerProps } from "../leaf-viewer";
@@ -134,9 +134,13 @@ it("stays over the stone they stand on, though they were on the way to another",
 
 it("opens after a step back that an agent's search stopped on its way", async () => {
   const slow = gate((op, { focus }) => op === "graph.river" && focus !== RIVER_IDS.notes);
-  slow.rig();
+  const transport = slow.rig();
   await atRoot();
-  await enter("Notes");
+  ask(RIVER_IDS.notes);
+  await screen.findByRole("list", { name: "Notes entries" });
+  // The drive changed: the stone behind is read anew.
+  act(() => transport.emit([], true));
+  await settle();
   slow.shut();
   fireEvent.click(back());
   await waitFor(() => expect(slow.held()).toBeGreaterThan(0));
