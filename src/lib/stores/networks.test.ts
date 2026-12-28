@@ -96,6 +96,28 @@ describe("which Networks are muted", () => {
     expect(muted()).toBe(false);
   });
 
+  it("ends on what is kept after two presses that were both refused", async () => {
+    ipc.get = async () => false;
+    const [first, second] = [later<void>(), later<void>()];
+    ipc.set = () => first.answer;
+    const one = toggleNetworkMute("Signal");
+    ipc.set = () => second.answer;
+    const two = toggleNetworkMute("Signal");
+    first.no();
+    await one;
+    second.no();
+    await two;
+    expect(muted()).toBe(false);
+  });
+
+  it("forgets what was refused where it cannot be read again either", async () => {
+    ipc.get = ipc.set = async () => {
+      throw new Error("no answer");
+    };
+    await toggleNetworkMute("Signal");
+    expect(muted()).toBeUndefined();
+  });
+
   it("knows nothing of one that could not be read", async () => {
     ipc.get = async () => {
       throw new Error("no answer");

@@ -23,6 +23,7 @@ import {
   networkMuteGet,
   networkMuteSet,
 } from "@/lib/ipc/client";
+import { type Keeping, keeping } from "@/lib/keeping";
 
 export interface NetworksState {
   /** The distinct-Networks list, exactly as Rust streamed it (name-sorted). */
@@ -53,36 +54,37 @@ export const networksStore = createStore<NetworksState>()((set) => ({
   clear: () => set({ networks: [], activeNetwork: null, muted: {} }),
 }));
 
-/** How often each Network's mute was turned: a slow read, or a slow write that failed, undoes no newer press. */
-const turned = new Map<string, number>();
-const turnsOf = (name: string): number => turned.get(name) ?? 0;
-const setMuted = (name: string, muted: boolean): void =>
-  networksStore.setState((state) => ({ muted: { ...state.muted, [name]: muted } }));
+/** `undefined`: nothing is known of it, and it passes for one that is not muted. */
+const setMuted = (name: string, muted: boolean | undefined): void =>
+  networksStore.setState(({ muted: { [name]: _, ...others } }) => ({
+    muted: muted === undefined ? others : { ...others, [name]: muted },
+  }));
+const mutes = new Map<string, Keeping<boolean>>();
+const muteOf = (name: string): Keeping<boolean> => {
+  const known = mutes.get(name);
+  if (known !== undefined) return known;
+  const mute = keeping<boolean>({
+    get: () => networkMuteGet(name),
+    set: (muted) => networkMuteSet(name, muted),
+    show: (muted) => setMuted(name, muted),
+    unread: (raw) => {
+      logFailure("networks.muteGet")(raw);
+      setMuted(name, undefined);
+    },
+  });
+  mutes.set(name, mute);
+  return mute;
+};
 
 /** Read whether `name` is muted. One state for every row of it: the menu's and the one in the filter of Chats. */
-export async function readNetworkMute(name: string): Promise<void> {
-  const asked = turnsOf(name);
-  try {
-    const muted = await networkMuteGet(name);
-    if (asked === turnsOf(name)) setMuted(name, muted);
-  } catch (raw) {
-    // Open to "not muted" where nothing is known of it.
-    logFailure("networks.muteGet")(raw);
-  }
-}
+export const readNetworkMute = (name: string): Promise<void> => muteOf(name).read();
 
-/** Mute `name`, or no longer: shown at once, and taken back where it was not kept. */
+/** Mute `name`, or no longer: shown at once, and read again where it was not kept. */
 export async function toggleNetworkMute(name: string): Promise<void> {
-  const before = networksStore.getState().muted[name] ?? false;
-  const mine = turnsOf(name) + 1;
-  turned.set(name, mine);
-  setMuted(name, !before);
-  try {
-    await networkMuteSet(name, !before);
-  } catch (raw) {
-    logFailure("networks.muteSet")(raw);
-    if (mine === turnsOf(name)) setMuted(name, before);
-  }
+  const muted = !(networksStore.getState().muted[name] ?? false);
+  const kept = muteOf(name).write(muted);
+  setMuted(name, muted);
+  await kept.catch(logFailure("networks.muteSet"));
 }
 
 /**

@@ -31,7 +31,7 @@ import { useStore } from "zustand";
 import { useAccountStatusShown } from "@/components/account/account-status-line";
 import { formatElapsed } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
-import { incognitoGetGlobal, syncNow } from "@/lib/ipc/client";
+import { syncNow } from "@/lib/ipc/client";
 import { openSetting } from "@/lib/open-setting";
 import { needing } from "@/lib/places/all-places";
 import { useAllPlaces } from "@/lib/places/all-places-here";
@@ -43,7 +43,7 @@ import { syncSignal, useSignal } from "@/lib/places/signals";
 import { followPresses, meantForAnother } from "@/lib/presses";
 import { OFFLINE_PILL_TEXT, useShellOffline } from "@/lib/stores/account-status";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
-import { incognitoStore, useGlobalIncognito } from "@/lib/stores/incognito";
+import { readIncognitoDefault, useGlobalIncognito } from "@/lib/stores/incognito";
 
 /** Below this much of map there is no room for the words beside Options. */
 export const LINE_NEEDS_PX = 1_150;
@@ -95,12 +95,7 @@ async function stop({ stop }: Need): Promise<void> {
 export default function NeedsLine() {
   useEffect(() => showAlso([THE_LINE]), []);
   // Settings and the open chat keep it from here on; until one of them has asked, nobody knows it.
-  useEffect(() => {
-    void incognitoGetGlobal().then(
-      (on) => incognitoStore.getState().applyGlobal(on),
-      logFailure("places.incognito"),
-    );
-  }, []);
+  useEffect(() => void readIncognitoDefault(), []);
   const places = useStore(publishedStore, (s) => s.places);
   const recordings = places.find(({ id }) => id === "recordings");
   const sync = useSignal(syncSignal);

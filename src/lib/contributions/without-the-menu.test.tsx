@@ -19,6 +19,8 @@ const kept = vi.hoisted(() => ({
   ofAccount: {} as Record<string, boolean | null>,
   dnd: false,
   refuses: false,
+  /** An account's own incognito cannot be read. */
+  unread: false,
   /** What the settings files decide. */
   layers: { tiers: [], faults: [], overrides: [] } as unknown,
 }));
@@ -35,7 +37,10 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   configLayers: async () => kept.layers,
   incognitoGetGlobal: async () => kept.incognito,
   incognitoSetGlobal: vi.fn((on: boolean) => write({ incognito: on })),
-  incognitoGetAccount: async (id: string) => kept.ofAccount[id] ?? null,
+  incognitoGetAccount: async (id: string) => {
+    if (kept.unread) throw { code: "x", message: "No answer.", retriable: false };
+    return kept.ofAccount[id] ?? null;
+  },
   incognitoSetAccount: vi.fn((id: string, on: boolean | null) =>
     write({ ofAccount: { ...kept.ofAccount, [id]: on } }),
   ),
@@ -98,6 +103,7 @@ beforeEach(() => {
     ofAccount: {},
     dnd: false,
     refuses: false,
+    unread: false,
     layers: { tiers: [], faults: [], overrides: [] },
   });
   vi.mocked(signOut).mockClear();
@@ -284,11 +290,13 @@ describe("each act of the menu's foot, from Options", () => {
     // Not incognito is what the default says too, and one without a setting of its own says nothing.
     expect(names().slice(0, 3)).toEqual([alice.userId, `${bob.userId}, incognito`, carol.userId]);
     fireEvent.click(group().getByRole("menuitemcheckbox", { name: "Incognito by default" }));
-    expect(names().slice(0, 3)).toEqual([
-      `${alice.userId}, not incognito`,
-      bob.userId,
-      carol.userId,
-    ]);
+    await waitFor(() =>
+      expect(names().slice(0, 3)).toEqual([
+        `${alice.userId}, not incognito`,
+        bob.userId,
+        carol.userId,
+      ]),
+    );
     // Chosen here, the row follows, beside how else the account stands.
     act(() => accountStatusStore.getState().setStatus(bob.accountId, "offline"));
     fireEvent.click(item(/^@bob/));
@@ -297,14 +305,43 @@ describe("each act of the menu's foot, from Options", () => {
     expect(item(/^@bob/)).toHaveAccessibleName(`${bob.userId}, offline, not incognito`);
   });
 
-  it("turns incognito on by default in place, and the line says it at once", async () => {
+  it("says that an account's own incognito could not be read, and marks none of its choices", async () => {
+    kept.incognito = true;
+    kept.unread = true;
+    kept.ofAccount[bob.accountId] = false;
+    await open();
+    await openOptions();
+    await waitFor(() => expect(names()[1]).toBe(`${bob.userId}, incognito not read`));
+    fireEvent.click(item(/^@bob/));
+    const acts = under(bob.userId);
+    fireEvent.click(acts.getByRole("menuitem", { name: "Incognito, not read" }));
+    for (const one of acts.getAllByRole("menuitemradio")) expect(one).not.toBeChecked();
+    // Chosen anew it is known again.
+    fireEvent.click(acts.getByRole("menuitemradio", { name: "As by default" }));
+    expect(incognitoSetAccount).toHaveBeenLastCalledWith(bob.accountId, null);
+    await waitFor(() => expect(names()[1]).toBe(bob.userId));
+  });
+
+  it("marks incognito by default as it stands, wherever it was turned", async () => {
+    kept.incognito = true;
+    await open();
+    await openOptions();
+    const mark = () => group().getByRole("menuitemcheckbox", { name: "Incognito by default" });
+    await waitFor(() => expect(mark()).toBeChecked());
+    kept.incognito = false;
+    act(() => incognitoStore.getState().applyGlobal(false));
+    expect(mark()).not.toBeChecked();
+  });
+
+  it("turns incognito on by default in place, and the line says it as soon as it is kept", async () => {
     await open();
     await openOptions();
     const everyone = () => group().getByRole("menuitemcheckbox", { name: "Incognito by default" });
     expect(everyone()).not.toBeChecked();
     fireEvent.click(everyone());
-    expect(everyone()).toBeChecked();
+    expect(everyone()).not.toBeChecked();
     expect(incognitoSetGlobal).toHaveBeenLastCalledWith(true);
+    await waitFor(() => expect(everyone()).toBeChecked());
     const line = document.querySelector(".journey-topline > .needs-line") as HTMLElement;
     const told = line.querySelector("[aria-live]");
     expect(told).toHaveTextContent("Incognito");

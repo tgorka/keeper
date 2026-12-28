@@ -17,7 +17,13 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
-import { type IncognitoVm, incognitoGet } from "@/lib/ipc/client";
+import {
+  type IncognitoVm,
+  incognitoGet,
+  incognitoGetGlobal,
+  incognitoSetGlobal,
+} from "@/lib/ipc/client";
+import { keeping } from "@/lib/keeping";
 
 /** The composite key for a chat: `` `${accountId} ${roomId}` ``. */
 function chatKey(accountId: string, roomId: string): string {
@@ -102,6 +108,39 @@ export async function refreshIncognito(
   } catch (error) {
     // Best-effort mirror refresh — never surface a UI error for a receipt-policy read.
     logFailure("incognito.read")(error);
+  }
+}
+
+/** What was kept last from here, for as long as Rust has not said it itself. */
+let kept: boolean | null = null;
+/**
+ * The default for every chat. Somebody may rely on it, so it is said to be on or off only once Rust says that, and never before: it is
+ * read again after every change, for a settings file may go on deciding it. Where it cannot be read it stays as it was last known.
+ */
+const byDefault = keeping<boolean>({
+  get: () =>
+    incognitoGetGlobal().catch((raw: unknown) => {
+      logFailure("incognito.getGlobal")(raw);
+      return kept ?? incognitoStore.getState().global;
+    }),
+  set: async (on) => {
+    await incognitoSetGlobal(on);
+    kept = on;
+  },
+  show: (on) => {
+    kept = null;
+    incognitoStore.getState().applyGlobal(on);
+  },
+  unread: logFailure("incognito.getGlobal"),
+  again: true,
+});
+export const readIncognitoDefault = byDefault.read;
+/** Rejects where it was not kept. Whatever shows it, and the open chat, follow what is kept then. */
+export async function turnIncognitoDefault(on: boolean): Promise<void> {
+  try {
+    await byDefault.write(on);
+  } finally {
+    incognitoStore.getState().bumpPolicyVersion();
   }
 }
 
