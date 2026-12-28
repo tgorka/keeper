@@ -1408,11 +1408,15 @@ fn budget_protects_guidance_create_content_old_and_clears_hand_in_on_left_out() 
     assert!(weighs(&kept) < 5_000, "{}", weighs(&kept));
 
     // 5) Stripping a Guidance entry in the priority pass after loop 1 saturated list_left must not overshoot list_left.
-    let mut mixed = vec![guidance_create(200)];
-    for _ in 0..6 {
+    let mut big_rule = guidance_create(200);
+    big_rule.operations[0].values[0].new = format!("{{\"inline_text\":\"{}\"}}", "n".repeat(1_000));
+    let mut mixed = vec![big_rule];
+    for _ in 0..9 {
         mixed.push(heavy("open", 0, 5_000));
     }
     mixed.push(heavy("approved", 0, 10));
-    let kept = within_budget(mixed, 50, 1_500);
-    assert!(kept.iter().all(|e| e.status == "open"));
+    let kept = within_budget(mixed, 50, 2_000);
+    assert!(kept
+        .iter()
+        .all(|e| e.status == keeper_graph_api::WireProposalStatus::Open));
 }
