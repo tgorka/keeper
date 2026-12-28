@@ -64,7 +64,8 @@ describe("a press that fails", () => {
     store.agent.remove("birds");
     store.agent.upsert("birds", { components: COMPONENTS });
     await failed();
-    expect(mirror.store.getState().errors.at(-1)?.code).toBe("ACTION_FAILED");
+    const { errors } = mirror.store.getState();
+    expect(errors[errors.length - 1]?.code).toBe("ACTION_FAILED");
     expect(said()).toEqual([]);
   });
 
