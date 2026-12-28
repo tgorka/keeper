@@ -125,6 +125,8 @@ export interface SavedRecordings {
   all?: number;
   /** The folders left out of `rows` by that, as the drives name them. */
   leftOut?: readonly { domain: string; folder: string }[];
+  /** How many keeper's index on this device holds, whatever is listed of them. */
+  indexed?: number;
   /** Something has said of a recording here what kind it is. */
   sorted?: boolean;
   /** Whose could not be read, as one sentence; nothing when all were. */
@@ -180,7 +182,7 @@ export interface RecordingsState {
   create: NodeCreate | null;
   /** The settings of recordings, which an act opens here; none while no fill has them. */
   settings?: SettingsHere | null;
-  /** keeper has its Recordings view on this device: the whole archive, with its search. */
+  /** keeper's index on this device holds some: what `Find` searches, on every desktop. */
   archive: boolean;
   /** That archive stands on the stone; and where the list goes on after it. */
   finds?: boolean;
@@ -519,7 +521,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     },
     ties: [],
   });
-  const finds = state.finds === true && state.archive;
+  const finds = state.finds === true;
 
   if (live) {
     const { reading, ...says } = session(state, into);
@@ -1011,9 +1013,9 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     };
   }, [settle, pausing]);
 
-  const views = useViewsHere();
-  const archive = views.has("recordings");
-  const films = views.has("recording");
+  // Not where only the drives' rows know of recordings, as a drive without a folder on this device: the index has none of them.
+  const archive = saved !== null && saved !== "failed" && (saved.indexed ?? 0) > 0;
+  const films = useViewsHere().has("recording");
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   // What time alone changes: the spoken length of one that runs, and what is no longer just saved.
   const running = live && status.clock?.runningSinceEpochMs !== null;

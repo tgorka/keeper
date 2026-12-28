@@ -32,11 +32,11 @@
  * screen above the second one so the one chip that went too far is still there
  * to remove.
  *
- * **Capability gating is absence.** This is rendered only where the
+ * **Capability gating is absence.** The view is rendered only where the
  * `recording` capability is on — gated upstream at the nav entry
  * (`sidebar-pane.tsx`) and at the render chain (`app-shell.tsx`), the same
- * three layers `RecordingPane` is gated at, and on the stone by the act that
- * opens it. A browser for recordings you cannot
+ * three layers `RecordingPane` is gated at. The stone has `Find` on every
+ * desktop whose index holds something, Linux too. A browser for recordings you cannot
  * make is not a surface, it is a puzzle. Nothing here sniffs the platform; the
  * flag is Rust's answer, mirrored in the capabilities store.
  *
@@ -181,6 +181,8 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
   // the row renders the path as inert text instead (Story 42.3 matrix).
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   const canTranscribe = useCapabilitiesStore((s) => s.capabilities.transcription);
+  // On the stone this list stands on devices that have no Recording view to send anybody to.
+  const hasRecording = useCapabilitiesStore((s) => s.capabilities.recording);
   const transcriptionJobs = useTranscriptionStore((s) => s.jobs);
   const [transcriptPath, setTranscriptPath] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -624,7 +626,13 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
           ) : emptyKind !== null ? (
             <RecordingsEmptyState
               kind={emptyKind}
-              onAction={emptyKind === "no-recordings" ? () => openRecording("room") : clearFilters}
+              onAction={
+                emptyKind === "no-matches"
+                  ? clearFilters
+                  : hasRecording
+                    ? () => openRecording("room")
+                    : undefined
+              }
             />
           ) : (
             <ul

@@ -337,7 +337,8 @@ view says of it, with its folder and `Sync now` for that drive alone. `All drive
 
 **`Find` on the Recordings stone is the whole archive**, with the search, the filters and all that the Recordings view does with a recording:
 transcribe it, again too, or remove it, each asked about as there. A press on a recording's name opens it over the map. What you filtered
-stays while keeper is open, there and in the view, and is written nowhere.
+stays while keeper is open, there and in the view, and is written nowhere. It is there on Linux too, wherever keeper's index on this
+device holds something; a recording that only a drive's server has is in the list of the stone alone.
 
 **`New Recording`** from the menu, the palette or the tray starts what you last chose to record and shows it on the Recordings stone; if you
 stay in something you have not saved, nothing starts, and if keeper refuses it, the stone says why. A screen, an app or a camera is chosen in the Recording view, which

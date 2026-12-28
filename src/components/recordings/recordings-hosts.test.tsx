@@ -518,6 +518,14 @@ describe("Find on the stone alone", () => {
     });
   });
 
+  it("sends nobody to a view this device does not have", async () => {
+    capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
+    device.searchRecordings.mockResolvedValue({ rows: [], total: 0 });
+    render(<Stone />);
+    expect(await screen.findByText(/^Nothing recorded yet/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Go to Recording" })).toBeNull();
+  });
+
   it("has the view open no recording by its name: there it is as it was", async () => {
     render(<RecordingsPane />);
     await screen.findByRole("button", { name: `${RECORDINGS_COPY_ID_LABEL}: Walk` });

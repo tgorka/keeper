@@ -423,10 +423,11 @@ describe("what Recordings says", () => {
     expect(live.face.crumb).toBe("Find");
     expect(acts(live)).toEqual(["pause", "finish*"]);
     expect(live.face.note).toBe("A recording runs.");
-    // What a new one asks has the stone, and where keeper has no archive there is nothing to find in.
+    // What a new one asks has the stone.
     const ask = { title: "", profileId: null, sourceId: null, systemAudio: false };
     expect(here({ saved, archive: true, finds: true, ask }).face.crumb).toBeUndefined();
-    expect(here({ saved, finds: true }).face.crumb).toBeUndefined();
+    // It stays when the last one there was is removed: the person closes it.
+    expect(here({ saved, finds: true }).face.crumb).toBe("Find");
   });
 
   it("says no drive's name before it is known which it is", () => {
@@ -1204,11 +1205,51 @@ describe("the Recordings feed", () => {
   describe("the archive with its search (E03-REQ-06)", () => {
     beforeEach(() => {
       archive = [hit("walk")];
+      // As on Linux: there is no Recordings view here, and the index is filled all the same.
       capabilitiesStore.setState({
-        capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, recording: true },
+        capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true },
         hydrated: true,
       });
     });
+    const offered = () => place()?.face.acts.map(({ id }) => id);
+
+    it("is offered where the index of this device holds something, whatever views it has", async () => {
+      render(<Fills />);
+      await pass(0);
+      expect(offered()).toContain("find");
+      // A screen, an app and a camera are chosen in the Recording view, which is not here.
+      expect(offered()).not.toContain("room");
+    });
+
+    it("is not offered where only a drive's rows know of recordings: nothing is there to search", async () => {
+      archive = [];
+      device.recordingsInDrives.mockResolvedValue([
+        {
+          domain: "tgdrive",
+          drive: "main",
+          profileId: "files-tg",
+          unread: false,
+          total: 1,
+          recordings: [
+            {
+              folder: "40-media/recordings/2026/walk",
+              folderId: "f1",
+              mediaIds: ["e1"],
+              title: "Walk",
+              recordedAt: null,
+              changedMs: NOW,
+              sizeBytes: 1,
+              here: false,
+            },
+          ],
+        },
+      ]);
+      render(<Fills />);
+      await pass(0);
+      expect(place()?.face.rows.map(({ title }) => title)).toEqual(["Walk"]);
+      expect(offered()).not.toContain("find");
+    });
+
     it("says there why a recording asked for elsewhere did not begin, until the person goes or asks again", async () => {
       render(<Fills />);
       await pass(0);
