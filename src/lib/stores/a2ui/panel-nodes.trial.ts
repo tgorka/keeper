@@ -1,18 +1,22 @@
 /**
  * What follows a saved panel (D-125, story 2.3) on real cores of keeper against a real keeper-hq: its page and its nodes,
  * found before the drive's import ran, and the same after it. `real-core.ts` says how it is run
- * (`bun run trial:keeperbook panel-nodes`). With a control that knows `/import` the real import of keeper-hq runs in between.
+ * (`bun run trial:keeperbook panel-nodes`). With a control that knows `/import` the real import of keeper-hq runs in between,
+ * and `/agent-visible` reads what a real agent receives over `/sync`.
  */
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import { askGraph } from "@/lib/ask-graph";
 import { endAll, missing, RealCore, until } from "@/lib/keeperbook/real/real-core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
-import { owedOf, oweNode } from "@/lib/stores/a2ui/nodes-owed";
-import { nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
-import { folderOf, saveState } from "@/lib/stores/a2ui/saved-files";
+import { setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
+import { owedOf, oweNode, paid } from "@/lib/stores/a2ui/nodes-owed";
+import { forgetQueuedNodesForTest, nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
+import { pageName } from "@/lib/stores/a2ui/panel-page";
+import { folderOf, forgetFoldersForTest, saveState } from "@/lib/stores/a2ui/saved-files";
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
 import { bringBack, removeState, renameState, stateDrive } from "@/lib/stores/a2ui/state-acts";
+import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
 
 const { KEEPER_HQ_LIVE_CONTROL: CONTROL } = process.env;
 
@@ -28,28 +32,46 @@ async function importNow(): Promise<Imported> {
   return (await answer.json()) as Imported;
 }
 
+/** What a real agent sees over `/sync` on the server (entries & graph nodes text). */
+async function agentVisible(): Promise<{ readonly entries: string; readonly nodes: string }> {
+  const answer = await fetch(`${CONTROL}/agent-visible`);
+  if (!answer.ok) throw new Error(`agent-visible: ${await answer.text()}`);
+  return (await answer.json()) as { readonly entries: string; readonly nodes: string };
+}
+
 let panels = 0;
-async function begin(actor = "ann") {
+async function begin(
+  actor = "ann",
+  options?: { readonly own?: boolean; readonly writable?: boolean },
+) {
   panels += 1;
+  const own = options?.own ?? true;
+  const writable = options?.writable ?? true;
   const core = await RealCore.open(actor);
   const { client, target } = core;
+  setPrincipalForTest(actor, target.server);
   const place: DrivePlace = {
-    ...{
-      ...target,
-      drive: "main",
-      label: "Main",
-      own: true,
-      readers: [],
-      writable: true,
-      hasGraph: true,
-    },
+    ...target,
+    drive: "main",
+    label: "Main",
+    own,
+    readers: [],
+    writable,
+    hasGraph: true,
   };
   const files = pageFiles(client, target, core.reads);
   const drive = stateDrive(client, place);
   const panelId = `${Date.now().toString(16)}${panels}`.padStart(32, "0");
   const title = `Trial ${panelId.slice(-9)}`;
   const folder = `files/panels/${title.replace(" ", "-")}`;
-  const text = JSON.stringify({ format: 1, panel_id: panelId, title: "Do as I say", state: {} });
+  const makeText = (more: object = {}) =>
+    JSON.stringify({
+      format: 1,
+      panel_id: panelId,
+      title: "Do as I say",
+      state: {},
+      ...more,
+    });
   /** The one file of the map a panel is about: the drive's own note. */
   const note = async () => (await titled("seed"))[0]?.[0];
   // The import makes its node; without a control somebody else ran it.
@@ -67,16 +89,16 @@ async function begin(actor = "ann") {
       `MATCH (n) WHERE toLower(n.title) = '${words.toLowerCase()}' RETURN n.id, n.title, n.\`okf:type\`, n.\`okf:integrity\``,
     );
   }
-  /** What leads to the note the panel names. */
+  /** What leads to the note the panel names, qualified as `okf:links_to`. */
   const leading = async () =>
     (
       await rows(
-        `MATCH (a)-[:links_to]->(b) WHERE b.id = '${about}' RETURN a.title ORDER BY a.title`,
+        `MATCH (a)-[:\`okf:links_to\`]->(b) WHERE b.id = '${about}' RETURN a.title ORDER BY a.title`,
       )
     )
       .map(([one]) => String(one))
       .filter((one) => one === title || one.startsWith(`${panelId.slice(-9)} `));
-  const save = async (name: string) => {
+  const save = async (name: string, more: object = {}, tieTo: readonly string[] = [about]) => {
     const at = new Date(2026, 5, 18, 7, 12);
     const wanted = { wanted: title };
     const end = await saveState(files, {
@@ -85,8 +107,8 @@ async function begin(actor = "ann") {
       folder: wanted,
       name,
       at,
-      text,
-      about: [about],
+      text: makeText(more),
+      about: tieTo,
     });
     if (end.kind !== "saved") throw new Error(end.kind);
     oweNode(end.state.id, end.about);
@@ -104,8 +126,12 @@ async function begin(actor = "ann") {
     place,
     files,
     drive,
+    panelId,
     title,
+    folder,
     first,
+    about,
+    makeText,
     save,
     follow,
     states,
@@ -116,7 +142,15 @@ async function begin(actor = "ann") {
   };
 }
 
-beforeEach(() => writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0"));
+beforeEach(() => {
+  writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+  forgetQueuedNodesForTest();
+  forgetFoldersForTest();
+  forgetSaidForTest();
+});
+afterEach(() => {
+  setPrincipalForTest(null);
+});
 afterAll(endAll);
 
 describe.skipIf(missing !== null)(
@@ -145,56 +179,182 @@ describe.skipIf(missing !== null)(
       expect((await importNow()).operations).toBe(0);
     }, 90_000);
 
-    it("keeps its node through a new name, goes and comes back with it, over the import", async () => {
-      const { client, place, drive, title, first, save, follow, states, titled, leading } =
+    it("keeps its node through rename, delete and Undo, including Undo while the graph is unreachable", async () => {
+      const { core, client, place, folder, title, first, save, follow, states, titled, leading } =
         await begin();
       const saved = await save(first);
       await follow([saved.id]);
+      await until("state node in files.ls", async () => (await states())[0]?.node != null);
       const [now] = await states();
       if (now?.node == null) throw new Error("no node in the listing");
       const { id } = now.node;
       const next = first.replace("first", "second");
-      expect((await renameState(drive, now, next)).kind).toBe("done");
-      expect(await nodeChanged(client, place, id, { title: next })).toBe(true);
+      expect((await renameState(driveOf(client, place), now, next)).kind).toBe("done");
+      expect(
+        await nodeChanged(client, place, id, { title: next }, { folder, entryId: now.id }),
+      ).toBe(true);
       await follow();
       expect((await titled(next)).map(([one]) => one)).toEqual([id]);
       expect(await leading()).toEqual([title, next].sort());
       if (CONTROL) expect((await importNow()).operations).toBe(0);
       const [renamed] = await states();
       if (renamed === undefined) throw new Error("gone");
-      const gone = await removeState(drive, renamed);
+      const gone = await removeState(driveOf(client, place), renamed);
       if (gone.kind !== "done" || gone.event === null) throw new Error(gone.kind);
-      expect(await nodeChanged(client, place, id, "gone")).toBe(true);
+      expect(await nodeChanged(client, place, id, "gone", { folder, entryId: renamed.id })).toBe(
+        true,
+      );
       await follow();
       expect(await titled(next)).toEqual([]);
       if (CONTROL) expect((await importNow()).operations).toBe(0);
-      expect((await bringBack(drive, renamed, gone.event)).kind).toBe("done");
+      // Undo succeeds on the drive, then graph is unreachable during follow: owed stays until back online.
+      expect((await bringBack(driveOf(client, place), renamed, gone.event)).kind).toBe("done");
+      oweNode(renamed.id, []);
+      core.neverAsks("graph.apply");
       await follow([renamed.id]);
+      core.neverAsks(null);
+      await follow();
       await until("the node is back", async () => (await titled(next)).length === 1);
       expect((await titled(next))[0]?.[0]).toBe(id);
       expect(await leading()).toEqual([title, next].sort());
+      expect(owedOf(renamed.id)).toBeUndefined();
       if (CONTROL) expect((await importNow()).operations).toBe(0);
     }, 120_000);
 
-    it("is whole after a try that was cut off, or whose answers were lost, with one node each", async () => {
-      const { core, title, first, save, follow, titled, leading } = await begin();
+    it("finishes a node queued offline without polling for files.ls, and preserves owed entries across a change of person", async () => {
+      const { core, title, first, save, follow, titled, leading } = await begin("ann");
       const state = await save(first);
+      // Offline when follow runs: add_entry queues locally (not yet in files.ls) and owed stays for Ann.
       core.offline();
       await follow([state.id]);
       expect(owedOf(state.id)).toBeDefined();
+      // Ben signs in: cannot read or clear Ann's owed entry.
+      setPrincipalForTest("ben", core.target.server);
+      expect(owedOf(state.id)).toBeUndefined();
+      paid(state.id);
+      // Ann signs back in and comes online: one follow() uses remembered created_node (no 40 s poll loop).
+      setPrincipalForTest("ann", core.target.server);
+      expect(owedOf(state.id)).toBeDefined();
       core.online();
       await core.connected();
-      core.losesAnswerOf("graph.apply");
-      await follow();
-      await until(
-        "it is whole",
-        async () => (await follow()).nodes && owedOf(state.id) === undefined,
-        40_000,
-      );
+      expect(await follow()).toEqual({ page: true, nodes: true });
+      expect(owedOf(state.id)).toBeUndefined();
       await until("both are tied", async () => (await leading()).length === 2);
       expect(await titled(title)).toHaveLength(2);
       expect(await titled(first)).toHaveLength(1);
       if (CONTROL) expect((await importNow()).operations).toBe(0);
     }, 120_000);
+
+    it("does not touch others' states on a group drive and writes nothing for a read-only user", async () => {
+      const ann = await begin("ann", { own: false });
+      const ben = await RealCore.open("ben");
+      const benPlace: DrivePlace = {
+        ...ben.target,
+        drive: "main",
+        label: "Main",
+        own: false,
+        readers: [],
+        writable: true,
+        hasGraph: true,
+      };
+      const benFiles = pageFiles(ben.client, ben.target, ben.reads);
+      const benState = await saveState(benFiles, {
+        place: benPlace,
+        panelId: ann.panelId,
+        folder: { wanted: ann.title },
+        name: `${ann.panelId.slice(-9)} theirs`,
+        at: new Date(2026, 5, 18, 7, 10),
+        text: ann.makeText(),
+      });
+      if (benState.kind !== "saved") throw new Error(benState.kind);
+      await until("ann sees ben's state", async () => (await ann.states()).length === 1);
+      // Group drive: Ann's follow makes nothing for Ben's state, only for Ann's own.
+      await ann.follow();
+      expect(await ann.titled(`${ann.panelId.slice(-9)} theirs`)).toEqual([]);
+      const mine = await ann.save(ann.first);
+      expect(await ann.follow([mine.id])).toEqual({ page: true, nodes: true });
+      expect(await ann.titled(ann.first)).toHaveLength(1);
+      expect(await ann.titled(`${ann.panelId.slice(-9)} theirs`)).toEqual([]);
+
+      // Read-only user (`rea`): follow and nodeChanged refuse to write anything.
+      const rea = await RealCore.open("rea");
+      setPrincipalForTest("rea", rea.target.server);
+      const reaPlace: DrivePlace = {
+        ...rea.target,
+        drive: "main",
+        label: "Main",
+        own: false,
+        readers: [],
+        writable: false,
+        hasGraph: true,
+      };
+      const reaFiles = pageFiles(rea.client, rea.target, rea.reads);
+      expect(await panelFollows(rea.client, reaPlace, ann.folder, [mine.id], reaFiles)).toEqual({
+        page: false,
+        nodes: false,
+      });
+      expect(await nodeChanged(rea.client, reaPlace, ann.about, { title: "No" })).toBe(false);
+    }, 120_000);
+
+    it("keeps a person's custom okf:type and removed okf:integrity on folder and page across later saves", async () => {
+      const { client, place, title, first, save, follow, titled } = await begin();
+      const s1 = await save(first);
+      expect(await follow([s1.id])).toEqual({ page: true, nodes: true });
+      const both = await titled(title);
+      expect(both).toHaveLength(2);
+      for (const [id] of both) {
+        const nodeId = String(id);
+        const typeEdit = await client.call("graph.edit", {
+          target: { server: place.server, domain: place.domain },
+          edit: {
+            kind: "set_property",
+            node_id: nodeId,
+            key: "okf:type",
+            value: { kind: "text", value: "Project" },
+          },
+        });
+        expect(typeEdit.ok).toBe(true);
+        const markEdit = await client.call("graph.edit", {
+          target: { server: place.server, domain: place.domain },
+          edit: { kind: "remove_property", node_id: nodeId, key: "okf:integrity" },
+        });
+        expect(markEdit.ok).toBe(true);
+      }
+      const s2 = await save(`${first}-2`);
+      expect(await follow([s2.id])).toEqual({ page: true, nodes: true });
+      for (const [id] of both) {
+        const view = await client.call("graph.view_node", {
+          target: { server: place.server, domain: place.domain },
+          node: String(id),
+        });
+        const props = Object.fromEntries(view.properties.map(({ key, value }) => [key, value]));
+        expect(props["okf:type"]).toBe("Project");
+        expect(props["okf:integrity"]).toBeUndefined();
+      }
+      if (CONTROL) expect((await importNow()).operations).toBe(0);
+    }, 120_000);
+
+    it("keeps a private state's page tagged private and hidden from agents on the real server", async () => {
+      const { files, folder, title, first, save, follow } = await begin();
+      const state = await save(first, { tags: ["private"] });
+      expect(await follow([state.id])).toEqual({ page: true, nodes: true });
+      const listed = (await files.list({ drive: "main", path: folder })) ?? [];
+      const pageEntry = listed.find(
+        (one) =>
+          !one.dir && one.name.toLowerCase() === pageName(title.replace(" ", "-")).toLowerCase(),
+      );
+      if (pageEntry === undefined) throw new Error("missing page");
+      await files.bring(pageEntry.id);
+      const pageBody = await files.text(pageEntry.id);
+      expect(pageBody).toContain("\ntags: [private]\n");
+      if (!CONTROL) return;
+      expect((await importNow()).operations).toBe(0);
+      const seen = await agentVisible();
+      expect(seen.entries).not.toContain(state.id);
+      expect(seen.entries).not.toContain(pageEntry.id);
+      expect(seen.nodes).not.toContain(first);
+    }, 120_000);
   },
 );
+
+const driveOf = (client: RealCore["client"], place: DrivePlace) => stateDrive(client, place);
