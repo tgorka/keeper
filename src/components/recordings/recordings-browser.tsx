@@ -193,14 +193,18 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
   // the drives name; and where nothing is sorted there is nothing to offer.
   // A kind that somebody asked for says that something is, before a slow drive does.
   const [sorted, setSorted] = useState(() => wantedKind() !== undefined);
+  const asked = useRef(0);
   const askKind = useCallback(async (only: RecordingsOf | undefined) => {
+    asked.current += 1;
+    const mine = asked.current;
     const answer = askForKind(only);
     try {
       const [said, profiles] = await Promise.all([
         recordingsSorted(only),
         only === undefined ? [] : recordingDestinationProfiles(),
       ]);
-      setSorted(said.sorted);
+      // Of this list's own questions the latest one says it, whatever another list asked since.
+      if (asked.current === mine) setSorted(said.sorted);
       answer(
         // Every one: nobody had to be asked, least of all a drive that does not answer.
         only === undefined

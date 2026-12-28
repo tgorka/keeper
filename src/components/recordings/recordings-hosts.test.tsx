@@ -499,17 +499,37 @@ describe("Find on the stone alone", () => {
       expect(await button(again.container, "All")).toHaveAttribute("aria-pressed", "true");
     });
 
-    it("goes on for who left and returned without another press", async () => {
+    it("goes on for who left and returned: the list that is here asks for it, whatever becomes of the first", async () => {
       const first = render(<Stone />);
       fireEvent.click(await button(first.container, "Conversations"));
       first.unmount();
       const again = render(<Stone />);
       await button(again.container, "Conversations");
+      // The first one is never answered.
+      expect(slow).toHaveLength(2);
+      const [left, here] = slow;
+      slow = [here];
       await answer();
       expect(await button(again.container, "Conversations")).toHaveAttribute(
         "aria-pressed",
         "true",
       );
+      const { folders } = recordingsFilterStore.getState();
+      // Or long after the list that asked it is gone.
+      await act(async () => left({ sorted: true, stay: false, unread: true, drives: [] }));
+      expect(recordingsFilterStore.getState()).toMatchObject({ folders, kindNote: null });
+    });
+
+    it("hides no kinds that a later answer of the same list offered", async () => {
+      recordingsFilterStore.setState({
+        kind: "conversation",
+        folders: { stay: true, of: [], sessions: [] },
+      });
+      const { container } = render(<Stone />);
+      fireEvent.click(await button(container, "All"));
+      expect(await button(container, "Monologues")).toBeInTheDocument();
+      await act(async () => slow[0]({ sorted: false, stay: true, unread: true, drives: [] }));
+      expect(within(container).queryByRole("button", { name: "Monologues" })).not.toBeNull();
     });
 
     it("undoes no press made meanwhile in the other host, nor the clearing of the filters", async () => {
