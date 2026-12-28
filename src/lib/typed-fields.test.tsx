@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chatDraftRevision, resetDraftWritesForTest, writeAllNow } from "@/lib/draft-writes";
 import { KEPT, NOTHING_TO_KEEP, SAVED_ON_LEAVING, SECRET, savedWhen } from "@/lib/field-marks";
-import { followTypedFields } from "@/lib/typed-fields";
+import { followTypedFields, unansweredFields } from "@/lib/typed-fields";
 
 let stop: () => void;
 beforeEach(() => {
@@ -102,6 +102,48 @@ it("goes by its form where the field shows on what was saved", async () => {
   expect(await writeAllNow("lock")).toBe(false);
   rerender(drawn(true));
   expect(await writeAllNow("lock")).toBe(true);
+});
+
+it("does not forget a field whose save fails only after keeper asked", async () => {
+  const drawn = (isSaved: boolean) => <input data-testid="field" {...savedWhen(isSaved)} />;
+  const { rerender } = render(drawn(true));
+  type("typed");
+  expect(await writeAllNow("quit")).toBe(true);
+  // It was shown as saved, and is not.
+  rerender(drawn(false));
+  expect(await writeAllNow("quit")).toBe(false);
+  rerender(drawn(true));
+  expect(await writeAllNow("quit")).toBe(true);
+  // What is typed there after an answer makes that answer an old one.
+  const before = chatDraftRevision();
+  type("typed on");
+  expect(chatDraftRevision()).toBe(before + 1);
+});
+
+it("counts the fields nobody answers for, as often as it is asked, and forgets none by it", async () => {
+  const drawn = (isSaved: boolean) => (
+    <>
+      <input data-testid="field" />
+      <input data-testid="form" {...savedWhen(isSaved)} />
+      <input data-testid="kept" {...KEPT} />
+    </>
+  );
+  const { rerender } = render(drawn(true));
+  expect(unansweredFields()).toBe(0);
+  const revision = chatDraftRevision();
+  for (const id of ["field", "form", "kept"]) type("typed", screen.getByTestId(id));
+  expect(unansweredFields()).toBe(1);
+  rerender(drawn(false));
+  expect([unansweredFields(), unansweredFields()]).toEqual([2, 2]);
+  type("");
+  expect(unansweredFields()).toBe(1);
+  type("typed again");
+  expect(unansweredFields()).toBe(2);
+  // Whoever counts asked nobody for anything: the next key is no news.
+  expect(chatDraftRevision()).toBe(revision + 2);
+  expect(await writeAllNow("quit")).toBe(false);
+  cleanup();
+  expect(unansweredFields()).toBe(0);
 });
 
 it("counts what is saved on leaving only until the person leaves", async () => {
