@@ -560,7 +560,9 @@ fn begins_after(before: &str, drive: &str) -> bool {
                         .trim_start_matches(|c| !begins(c))
                         .starts_with(['/', '~'])
                     || word
-                        .split(['=', ':', '(', '[', '"', '\'', '`'])
+                        .split([
+                            '=', ':', '(', '[', '{', '<', '>', ',', ';', '|', '"', '\'', '`',
+                        ])
                         .skip(1)
                         .any(|part| part.starts_with(['/', '~']))
             };
@@ -569,7 +571,7 @@ fn begins_after(before: &str, drive: &str) -> bool {
                     .strip_suffix(drive)
                     .is_some_and(set_apart)
         }
-        Some('-' | '.') => !back.next().is_some_and(joins),
+        Some('-' | '.') => set_apart(&before[..before.len() - 1]),
         Some('_') => set_apart(before),
         Some(letter) => !joins(letter),
         None => true,
@@ -580,7 +582,7 @@ fn begins_after(before: &str, drive: &str) -> bool {
 fn ends_before(after: &str) -> bool {
     let mut on = after.chars();
     match on.next() {
-        Some('.') => !on.next().is_some_and(joins),
+        Some('.') => !on.as_str().trim_start_matches('_').starts_with(joins),
         Some('_') => !after.trim_start_matches('_').starts_with(joins),
         Some(letter) => !joins(letter),
         None => true,

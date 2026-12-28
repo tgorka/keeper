@@ -43,7 +43,7 @@ const PATHS: [&str; 9] = [
     "removed",
 ];
 
-/// Those of them that tell of files the drive beside them holds. The others may tell of one that has
+/// Those of them that a walk through the drive beside them fills. The others may tell of a file that has
 /// left it since, for another drive, so they are judged in every drive.
 const STANDING: [&str; 3] = ["arrived", "failed", "left_out"];
 

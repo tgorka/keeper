@@ -5302,6 +5302,12 @@ fn a_sentence_names_a_private_file_by_its_whole_path_alone() {
         "Read _a.md_ and wrote it anew",
         "__a.md__",
         "_notes/a.md_",
+        "_I rewrote a.md._",
+        "__Done: a.md.__",
+        "I rewrote a.md...and more",
+        "_-a.md_",
+        "[x,/home/ada/Drive/a.md]",
+        "<b>/home/ada/Drive/a.md</b>",
         "path=/home/ada/Drive/a.md",
         "open(\"/home/ada/Drive/a.md\")",
     ] {
@@ -5356,6 +5362,7 @@ fn a_list_of_paths_is_of_the_drive_it_stands_beside() {
         "kept_aside",
         "local_edits",
         "rehashed",
+        "conflict_copies",
     ] {
         let gone = json!({"drive": "another", key: ["diary.md", "open.md"]});
         let told = json!({"drive": "another", key: ["open.md"]});
