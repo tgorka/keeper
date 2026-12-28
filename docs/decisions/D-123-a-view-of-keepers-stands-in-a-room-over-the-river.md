@@ -212,8 +212,10 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   `account-dialogs.ts` says which question stands and about which account, by its id. One question at a time: accounts that come and go change
   neither it nor whose it is, and it goes with its account. What can be done is data (`account-acts.ts`), which the menu's rows and
   the group `Accounts` of Options draw. **No act signs out, forgets or deletes: it asks, and a person answers.** No surface of an agent's reaches
-  the acts, the questions or their commands (`a2ui-walls.test.ts`). The group is the shell's (`JourneyShell.Accounts`), drawn
-  among the map's items by the entry `part` of its menu. Its rows are the accounts there were at the press, so that none takes another's place
+  the acts, the questions or their commands (`a2ui-walls.test.ts`). The group is the shell's (`JourneyShell.accounts`), drawn
+  among the map's items by the entry `part` of its menu. It is no part of what the app loads first: it is loaded once the map has drawn, or by
+  the press, and the menu does not stand before it is here (`awaited`), so that nothing comes in under the pointer. One that did not load says so
+  in its place, and the next menu asks again. Its rows are the accounts there were at the press, so that none takes another's place
   under the pointer, and it hears no second press of two.
   The filter of Chats stands at the head of the list, by the menu's own groups over the same stores; a filter by account has a chip like the
   others, for only the menu's row said it was on. The line learned the keeper account and Chats, in the words of the menu's foot; the map's bar has 212 px for them in a window of

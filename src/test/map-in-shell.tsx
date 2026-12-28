@@ -17,7 +17,7 @@ export const giveShell = (next: JourneyShell): void => {
 export function MapInShell({
   accounts,
   ...props
-}: Omit<RiverViewProps, "shell"> & { accounts?: JourneyShell["Accounts"] }) {
-  if (shell !== undefined) withAccounts ??= { ...shell, Accounts: accounts };
+}: Omit<RiverViewProps, "shell"> & { accounts?: JourneyShell["accounts"] }) {
+  if (shell !== undefined) withAccounts ??= { ...shell, accounts };
   return <RiverView {...props} shell={withAccounts} />;
 }

@@ -298,10 +298,10 @@ export interface JourneyShell {
    */
   placesList?(): Promise<ComponentType<PlacesListProps>>;
   /**
-   * The person's accounts and their acts, a group of Options (E04-REQ-03). The app window alone brings it (`ground.tsx`), for its
-   * dialogs ask: the web and a node's own window load nothing of it, and a phone's and a tablet's drawer has them.
+   * The person's accounts and their acts, a group of Options, which waits for it (E04-REQ-03). The app window alone brings it
+   * (`ground.tsx`), for its dialogs ask: the web and a node's own window load nothing of it, and a phone's and a tablet's drawer has them.
    */
-  Accounts?: ComponentType<MenuPartProps>;
+  accounts?(): Promise<ComponentType<MenuPartProps>>;
   /** The one thing that needs the person, right before Options, once the map has drawn (E04-REQ-02). Absent where `placesList` is. */
   Line?: ComponentType;
   /**

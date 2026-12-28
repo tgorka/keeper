@@ -53,7 +53,14 @@ import { type FileOpenMode, fileOpenMenuItems } from "./open-file-mode";
 import type { Flag } from "./places/flags";
 import { PlaceGlyph } from "./places/icons";
 import type { Pinning, Places, usePinning } from "./places/use-places";
-import { NODE_COMPANION_ENTRIES, TOPIC_ENTRIES, VARIANT_ENTRIES } from "./pressed";
+import {
+  NODE_COMPANION_ENTRIES,
+  type PressedPart,
+  pressedPart,
+  TOPIC_ENTRIES,
+  usePressed,
+  VARIANT_ENTRIES,
+} from "./pressed";
 import { RiverContextMenu } from "./river-menu";
 import { hitTitle } from "./search-found";
 import type { SearchQuestion } from "./search-question";
@@ -900,11 +907,11 @@ function menuFor({
               }),
             ),
           ]),
-      ...(shell?.Accounts === undefined
+      ...(shell?.accounts === undefined
         ? []
         : [
             { kind: "separator" as const, id: "sep-map-accounts" },
-            { kind: "part" as const, id: "map-accounts", Part: shell.Accounts },
+            { kind: "awaited" as const, id: "map-accounts", part: accountsPart(shell.accounts) },
           ]),
       { kind: "separator", id: "sep-map-look" },
       {
@@ -958,11 +965,44 @@ export interface MapMenuState extends Omit<RiverMenuState, "entries"> {
   entries: RiverMenuEntry[] | ((build: typeof menuFor) => RiverMenuEntry[]);
 }
 
+type LoadAccounts = NonNullable<JourneyShell["accounts"]>;
+const accountsParts = new WeakMap<LoadAccounts, PressedPart<RiverMenuEntry>>();
+/**
+ * The accounts' group as `load` brings it, once for as long as the window is open. One that did not come says so in its place, for the
+ * rest of the menu is no less without it, and the next menu asks again.
+ */
+export function accountsPart(load: LoadAccounts): PressedPart<RiverMenuEntry> {
+  const kept = accountsParts.get(load);
+  if (kept !== undefined) return kept;
+  const id = "map-accounts";
+  const part = pressedPart<RiverMenuEntry>("your accounts", () =>
+    load().then(
+      (Part) => ({ kind: "part", id, Part }),
+      (raw: unknown) => {
+        accountsParts.delete(load);
+        logRiverFailure(raw);
+        const why = "They did not load. Open this menu again.";
+        return { kind: "item", id, label: "Your accounts", why, onSelect: () => {} };
+      },
+    ),
+  );
+  accountsParts.set(load, part);
+  return part;
+}
+
 export function MapMenu({ menu, onClose }: { menu: MapMenuState | null; onClose(): void }) {
-  const ready = useMemo(() => {
+  const built = useMemo(() => {
     if (!menu) return null;
     const { entries } = menu;
     return { ...menu, entries: typeof entries === "function" ? entries(menuFor) : entries };
   }, [menu]);
+  const awaited = built?.entries.find((entry) => entry.kind === "awaited")?.part ?? null;
+  const here = usePressed(awaited, true, { close: onClose, refuse: () => {}, until: "press" });
+  const ready = useMemo(() => {
+    if (built === null || awaited === null) return built;
+    if (here === null) return null;
+    const entries = built.entries.map((entry) => (entry.kind === "awaited" ? here : entry));
+    return { ...built, entries };
+  }, [built, awaited, here]);
   return <RiverContextMenu menu={ready} onClose={onClose} />;
 }

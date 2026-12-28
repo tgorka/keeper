@@ -158,6 +158,23 @@ function Line() {
   ) : null;
 }
 
+/** Loads what a menu waits for before it is asked for: once the map has drawn, and the window has nothing to do. The press asks again for what did not come. */
+function AheadOfPress({ load }: { load(): Promise<unknown> }) {
+  const drawn = useStore(drawnStore, (s) => s.drawn);
+  useEffect(() => {
+    if (!drawn) return;
+    let live = true;
+    const ask = () => void (live && load().catch(logFailure("journey.aheadOfPress")));
+    // WebKit has no idle callback.
+    if (typeof requestIdleCallback === "function") requestIdleCallback(ask);
+    else setTimeout(ask, 1_000);
+    return () => {
+      live = false;
+    };
+  }, [drawn, load]);
+  return null;
+}
+
 const placesList = async () =>
   (await import("@/components/graph-journey/places/places-list")).PlacesList;
 
@@ -421,7 +438,7 @@ export function DesktopJourneyView({
   ...props
 }: Omit<JourneyViewProps, "shell"> & {
   /** The person's accounts for Options, from the window whose dialogs ask about them: no other loads them. */
-  accounts?: JourneyShell["Accounts"];
+  accounts?: JourneyShell["accounts"];
 }) {
   useEffect(() => {
     let live = true;
@@ -435,7 +452,7 @@ export function DesktopJourneyView({
     };
   }, []);
   const phone = onPhone();
-  const appShell = useMemo(() => ({ ...desktopJourneyShell, Accounts: accounts }), [accounts]);
+  const appShell = useMemo(() => ({ ...desktopJourneyShell, accounts }), [accounts]);
   const shell = props.detached
     ? detachedJourneyShell
     : phone
@@ -452,6 +469,7 @@ export function DesktopJourneyView({
         shell={shell}
         recovery={props.detached ? undefined : (props.recovery ?? defaultRecovery)}
       />
+      {shell.accounts && <AheadOfPress load={shell.accounts} />}
       {!props.detached && (
         <FeedsBoundary>
           <Suspense fallback={null}>

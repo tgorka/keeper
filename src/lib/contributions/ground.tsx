@@ -23,7 +23,6 @@ import {
 import { flushSync } from "react-dom";
 import type { RoomHandle, RoomProps } from "@/components/room/room";
 import { underDialog } from "@/lib/chord";
-import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
@@ -90,6 +89,9 @@ const RoomEnd = lazy(async (): Promise<{ default: ComponentType<{ onPlaces(): vo
     return { default: () => null };
   }
 });
+
+/** The person's accounts for Options: of the app window alone, and not of what it loads first. */
+const accountsInOptions = async () => (await import("./accounts-in-options")).AccountsInOptions;
 
 /** A view that has not answered for this long whether it may go is left by the next press, with what can be kept kept. */
 export const VIEW_THINKS_MS = 3_000;
@@ -545,7 +547,7 @@ function Standing({
             room={onRiver}
             rooms={rooms}
             onFailed={onMapFailed}
-            accounts={AccountsInOptions}
+            accounts={accountsInOptions}
           />
         </div>
       )}
