@@ -43,9 +43,11 @@ import { drawnStore } from "@/lib/places/published";
 import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { chooseRoomSize } from "@/lib/room/rooms";
 import { FIRST_TIME_MS } from "@/lib/side-menu";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { accountDialogsStore } from "@/lib/stores/account-dialogs";
 import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
@@ -100,6 +102,8 @@ afterEach(() => {
   resetSidebarFoldForTest();
   accountsStore.setState({ accounts: [], filterAccountId: null });
   accountDialogsStore.getState().close();
+  accountStore.setState({ vm: NO_ACCOUNT, mirrorStatus: "pending", awaitingSubscription: true });
+  hqHolderStore.setState({ holder: undefined, status: "pending" });
 });
 
 const goTo = (view: string) => act(() => primaryViewStore.getState().setView(view as PrimaryView));
@@ -311,19 +315,60 @@ describe("where nothing else leads out the menu stands, whatever was chosen", ()
     expect(sideMenu()).toBeInTheDocument();
   });
 
-  it("after two seconds without an answer of what there is, and not a moment before", async () => {
-    vi.useFakeTimers();
+  /** What Rust answers first: the drives are not bound yet, and there is no River (`shell_registry.rs`). */
+  const beforeTheDrives = () => {
     const { registry } = shellRegistryStore.getState();
-    shellRegistryStore.setState({ registry: null });
-    drawShell();
+    if (registry === null) throw new Error("the test's own registry is missing");
+    shellRegistryStore
+      .getState()
+      .applyRegistry({ ...registry, views: registry.views.filter(({ id }) => id !== RIVER_VIEW) });
+    return registry;
+  };
+
+  it("not at a start, where the River joins a moment after the shell", async () => {
+    const bound = beforeTheDrives();
+    drawShell({ view: "inbox" });
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-yet",
+    );
+    await settle(300);
+    act(() => shellRegistryStore.getState().applyRegistry(bound));
+    goTo(RIVER_VIEW);
+    await mapStands();
+    await settle();
+    expect(menu.drawn).toBe(0);
+  });
+
+  it("after two seconds without a River, and not a moment before", async () => {
+    vi.useFakeTimers();
+    const bound = beforeTheDrives();
+    drawShell({ view: "inbox" });
     act(() => void vi.advanceTimersByTime(MAP_COMES_MS - 1));
     expect(menu.drawn).toBe(0);
     act(() => void vi.advanceTimersByTime(1));
     expect(sideMenu()).toBeInTheDocument();
     vi.useRealTimers();
-    act(() => shellRegistryStore.setState({ registry }));
+    act(() => shellRegistryStore.getState().applyRegistry(bound));
+    goTo(RIVER_VIEW);
     await mapStands();
     expect(sideMenu()).toBeNull();
+  });
+
+  it("at once where no drive can come, and where the River was there and went", async () => {
+    const bound = beforeTheDrives();
+    accountStore.getState().setSubscribedVm({ ...NO_ACCOUNT, revision: 1 });
+    hqHolderStore.getState().setHolder({ kind: "nobody" });
+    drawShell({ view: "inbox" });
+    expect(sideMenu()).toBeInTheDocument();
+    act(() => shellRegistryStore.getState().applyRegistry(bound));
+    goTo(RIVER_VIEW);
+    await mapStands();
+    expect(sideMenu()).toBeNull();
+    act(() => hqHolderStore.getState().setHolder(undefined));
+    goTo("inbox");
+    act(() => void beforeTheDrives());
+    expect(sideMenu()).toBeInTheDocument();
   });
 
   it("says so to whoever presses its chord there", async () => {

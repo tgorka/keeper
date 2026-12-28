@@ -1,12 +1,14 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { DesktopVm, ShellRegistryVm } from "@/lib/ipc/client";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import {
   type CapabilitiesState,
   capabilitiesStore,
   DEFAULT_CAPABILITIES,
 } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { platformStore } from "@/lib/stores/platform";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
@@ -42,6 +44,13 @@ afterEach(() => {
   platformStore.setState({ desktop: null });
   homeStore.getState().reset();
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
+  accountStore.setState({ vm: NO_ACCOUNT, mirrorStatus: "pending", awaitingSubscription: true });
+  hqHolderStore.setState({ holder: undefined, status: "pending" });
+});
+
+const withoutRiver = (registry: ShellRegistryVm): ShellRegistryVm => ({
+  ...registry,
+  views: registry.views.filter((view) => view.id !== "journey"),
 });
 
 describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
@@ -52,6 +61,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: [],
         failed: false,
+        mayCome: true,
       }),
     ).toBe("not-yet");
     expect(
@@ -60,24 +70,25 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: ["journey"],
         failed: true,
+        mayCome: true,
       }),
     ).toBe("not-yet");
   });
 
-  it("returns not-here when the River view is absent from the registry", () => {
-    const registry = registryWithRiver();
-    const withoutRiver: ShellRegistryVm = {
-      ...registry,
-      views: registry.views.filter((view) => view.id !== "journey"),
+  it("returns not-yet for a River that is only missing from the registry, and not-here once none can come", () => {
+    const missing = {
+      registry: withoutRiver(registryWithRiver()),
+      capabilities: DESKTOP_CAPABILITIES,
+      hiddenViews: [],
+      failed: false,
     };
-    expect(
-      deriveRiverState({
-        registry: withoutRiver,
-        capabilities: DESKTOP_CAPABILITIES,
-        hiddenViews: [],
-        failed: false,
-      }),
-    ).toBe("not-here");
+    expect(deriveRiverState({ ...missing, mayCome: true })).toBe("not-yet");
+    expect(deriveRiverState({ ...missing, mayCome: false })).toBe("not-here");
+    // Whoever hid it, or saw it fail, waits for nothing.
+    expect(deriveRiverState({ ...missing, hiddenViews: ["journey"], mayCome: true })).toBe(
+      "not-here",
+    );
+    expect(deriveRiverState({ ...missing, failed: true, mayCome: true })).toBe("not-here");
   });
 
   it("returns not-here when the River view is hidden by this device's home", () => {
@@ -87,6 +98,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: ["journey"],
         failed: false,
+        mayCome: true,
       }),
     ).toBe("not-here");
   });
@@ -107,6 +119,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: [],
         failed: false,
+        mayCome: true,
       }),
     ).toBe("not-here");
   });
@@ -118,6 +131,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: [],
         failed: true,
+        mayCome: true,
       }),
     ).toBe("not-here");
   });
@@ -129,6 +143,7 @@ describe("deriveRiverState (AR/AD-5, E01-REQ-11)", () => {
         capabilities: DESKTOP_CAPABILITIES,
         hiddenViews: [],
         failed: false,
+        mayCome: true,
       }),
     ).toBe("there");
   });
@@ -143,7 +158,10 @@ describe("useRiverState", () => {
     const { result } = renderHook(() => useRiverState());
     expect(result.current).toBe("not-yet");
 
-    act(() => shellRegistryStore.setState({ registry: fullRegistry, failed: false }));
+    // The first answer, from before the drives are bound, and the one after it.
+    act(() => shellRegistryStore.getState().applyRegistry(withoutRiver(fullRegistry)));
+    expect(result.current).toBe("not-yet");
+    act(() => shellRegistryStore.getState().applyRegistry(fullRegistry));
     expect(result.current).toBe("there");
 
     act(() => riverFailureStore.getState().setFailed(true));
@@ -158,16 +176,34 @@ describe("useRiverState", () => {
     act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: [] })));
     expect(result.current).toBe("there");
 
-    act(() =>
-      shellRegistryStore.setState({
-        registry: {
-          ...fullRegistry,
-          views: fullRegistry.views.filter((view) => view.id !== "journey"),
-        },
-        failed: false,
-      }),
-    );
+    // It was there and went: nobody waits for that one.
+    act(() => shellRegistryStore.getState().applyRegistry(withoutRiver(fullRegistry)));
     expect(result.current).toBe("not-here");
+  });
+
+  it("knows a device to which no drive can come by what Rust has told, and by nothing less", () => {
+    capabilitiesStore.setState(DESKTOP_CAPABILITIES);
+    shellRegistryStore.getState().applyRegistry(withoutRiver(registryWithRiver()));
+    shellRegistryStore.setState({ hadRiver: false });
+    const { result } = renderHook(() => useRiverState());
+    const both = () => [result.current, currentRiverState()];
+    expect(both()).toEqual(["not-yet", "not-yet"]);
+    act(() => accountStore.getState().setSubscribedVm({ ...NO_ACCOUNT, revision: 1 }));
+    // Without an account a device may still be paired with a server of agents.
+    expect(both()).toEqual(["not-yet", "not-yet"]);
+    act(() => hqHolderStore.getState().setHolder({ kind: "nobody" }));
+    expect(both()).toEqual(["not-here", "not-here"]);
+    act(() =>
+      hqHolderStore
+        .getState()
+        .setHolder({ kind: "person", server: "https://a.example", actorId: "a", clientId: "c" }),
+    );
+    expect(both()).toEqual(["not-yet", "not-yet"]);
+    act(() => hqHolderStore.getState().setHolder({ kind: "nobody" }));
+    act(() =>
+      accountStore.getState().setSubscribedVm({ ...NO_ACCOUNT, configured: true, revision: 2 }),
+    );
+    expect(both()).toEqual(["not-yet", "not-yet"]);
   });
 });
 

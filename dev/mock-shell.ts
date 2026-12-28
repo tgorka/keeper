@@ -1443,12 +1443,16 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
 /** What `shell_registry` answers here: the committed snapshot (story 124.1). */
 export const MOCK_SHELL_REGISTRY = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
 
+/**
+ * `?joins=600`: the River joins that many milliseconds after the page came up, as on a real start, where the first answer comes before
+ * this device's drives are bound. Without it the committed registry is there from the first answer on and never moves.
+ */
+const riverJoinsMs = Number(new URLSearchParams(window.location.search).get("joins") ?? 0);
+const riverJoined = () => performance.now() >= riverJoinsMs;
+
 const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
   build_commit: "0000000mock",
-  shell_registry: MOCK_SHELL_REGISTRY,
-  // The committed registry never moves here: the follow is registered and never told.
-  shell_registry_follow: null,
   // A few registry actions for the palette and the ⌘? sheet, their chords
   // spelled as Rust spells them for this build (`chord_label`: the Mac's
   // glyphs, or Linux's Alt/Ctrl+Alt). A viewing aid; the Rust tests own it.
@@ -13478,6 +13482,20 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     sheets: null,
   }),
   // The optional account (Epic 82) — see the fixtures above HANDLERS.
+  shell_registry: () =>
+    riverJoined()
+      ? MOCK_SHELL_REGISTRY
+      : {
+          ...MOCK_SHELL_REGISTRY,
+          views: MOCK_SHELL_REGISTRY.views.filter(({ id }) => id !== "journey"),
+        },
+  shell_registry_follow: (payload) => {
+    const follower = payload.onChange as MockChannel<number>;
+    if (!riverJoined()) {
+      setTimeout(() => follower.onmessage?.(1), riverJoinsMs - performance.now() + 20);
+    }
+    return null;
+  },
   account_state: () => accountVm,
   account_subscribe: (payload) => {
     accountWatcher = payload.channel as MockChannel<OrgAccountVm>;
