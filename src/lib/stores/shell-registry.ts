@@ -32,6 +32,11 @@ export interface ShellRegistryState {
   registry: ShellRegistryVm | null;
   /** Whether the one fetch failed: the shell is then never drawn (R381). */
   failed: boolean;
+  /**
+   * The River has stood in it since this page came up. The first answer has none, for it comes before the drives are bound: one that is
+   * missing is still to come, until it was there once and went.
+   */
+  hadRiver: boolean;
   /** Mirror the served registry. */
   applyRegistry: (vm: ShellRegistryVm) => void;
   /** Record that the fetch failed. */
@@ -42,7 +47,13 @@ export interface ShellRegistryState {
 export const shellRegistryStore = createStore<ShellRegistryState>()((set) => ({
   registry: null,
   failed: false,
-  applyRegistry: (vm) => set({ registry: vm, failed: false }),
+  hadRiver: false,
+  applyRegistry: (vm) =>
+    set(({ hadRiver }) => ({
+      registry: vm,
+      failed: false,
+      hadRiver: hadRiver || vm.views.some(({ id }) => id === RIVER_VIEW),
+    })),
   failRegistry: () => set({ failed: true }),
 }));
 

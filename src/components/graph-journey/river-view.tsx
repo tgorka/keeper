@@ -88,6 +88,7 @@ import {
   useRequestedPlace,
 } from "@/lib/places/requested-place";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
+import { RIVER_HOME } from "@/lib/room/river-home";
 import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
@@ -282,8 +283,6 @@ const faceRect = (
 const FILTER_FIELD = "[data-filter-field]";
 /** The search stone when it stands in the river. */
 const FOUND_STONE = "[data-search-answer]";
-/** What takes focus on whatever stands in the river: the stone's name. */
-const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
 /** How long the first landscape may take to be decoded and to fade in. */
 const ARRIVES_MS = 1_500;
 /** How long a row that is come back to may take to be listed. */
@@ -1963,6 +1962,11 @@ export default function RiverView({
     .join("\n");
   const stoneCame = SEARCH_ANSWER.get() !== null;
   const search = useSearch(atlas, shown.hidden, river.tick, readFrom, stoneCame);
+  // A view that comes while the search is unfolded, as by a press on a notice, would come to stand hidden under it.
+  const { fold } = search;
+  useEffect(() => {
+    if (roomView !== undefined) fold();
+  }, [roomView, fold]);
   const answerStone = usePressed(SEARCH_ANSWER, search.waiting, {
     refuse: (sentence) => {
       setRefusal(sentence);
@@ -2173,15 +2177,16 @@ export default function RiverView({
     if (to === "answer" && found === null) return;
     // The stones are out of reach under a view, and what was asked leads off it by itself, once the bar is folded.
     if (room !== null) {
-      search.fold();
       if (to === "answer") {
+        search.fold();
         toFound.current = anew;
         if (!anew) room.door.leave(() => void focusFound());
         return;
       }
-      // Back to the view: what they asked over it was a look.
-      if (anew) search.end();
-      room.door.focus();
+      // Back to what had the keyboard as the bar was unfolded, which may stand beside the view, as the side menu does. What is in the
+      // view is not in reach yet, and the view gives it back itself.
+      // What they asked over it was a look, and ends with the fold: folded alone it would lead off the view.
+      if (searchRef.current?.back(anew ? search.end : undefined) !== true) room.door.focus();
       return;
     }
     if (to === "answer") {
@@ -2395,7 +2400,7 @@ export default function RiverView({
       placeTitle: (id) => placesNow.current.get(id)?.title ?? "a place",
       placeIsHere: (id) => placesNow.current.has(id),
       drives: atlas?.drives.map(driveKey).join() ?? "",
-      room: room === null ? null : { view: room.view, title: room.title },
+      room: room === null || room.apart ? null : { view: room.view, title: room.title },
       leavingRoomForMap,
       requested: askedOfRiver,
       isRoomHere: (view) => rooms?.isHere(view) ?? room?.door.open !== undefined,
@@ -4669,7 +4674,13 @@ export default function RiverView({
     // non-editing open files in stone or full screen); every other place key keeps its own bounds.
     const inRoom = room !== null && (room.covered || file.owns(event));
     if (key.type === "flag") {
-      if (mapModal) return;
+      // Under the view a dialog may wait on the map: the key leads out to it, and the flag waits for the answer.
+      const asked = rooms?.asks?.() === true;
+      if (asked) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      if (asked || mapModal) return;
     } else {
       if (inRoom || covered || modalOpen) return;
       if (target !== document.body && target !== document.documentElement) return;
@@ -4974,6 +4985,26 @@ export default function RiverView({
         : { ...PLACE_STONE_VM.node, title: named.title };
   askLiveRef.current.crumbs = crumbs;
   askLiveRef.current.lastCrumb = lastCrumb;
+  const listOn = (rock?: Rect) =>
+    PlacesList === null ? (
+      <p className="places-waits" role="status" data-over-view="" style={rock}>
+        Opening Places…
+      </p>
+    ) : (
+      <PlacesList
+        places={places.byId}
+        map={{
+          rock,
+          Glyph: PlaceGlyph,
+          List: FaceList,
+          room,
+          standing: onPlace,
+          turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
+          leaving: leaveList,
+        }}
+        onClose={() => setListing(false)}
+      />
+    );
 
   return (
     <DriveLookContext value={look}>
@@ -5240,6 +5271,8 @@ export default function RiverView({
                   )}
                 </div>
               )}
+              {/* There is no rock without a drive, and `Places` leads on all the same. */}
+              {frame === null && listing && listOn()}
               {frame !== null && (
                 <JourneyMap
                   connections={Connections}
@@ -5419,35 +5452,7 @@ export default function RiverView({
                   onFace={file.setFace}
                   room={roomHere}
                   hideMultiRocks={fileWay > 0 || listing}
-                  list={
-                    listing
-                      ? (rock) =>
-                          PlacesList === null ? (
-                            <p
-                              className="places-waits"
-                              role="status"
-                              data-over-view=""
-                              style={rock}
-                            >
-                              Opening Places…
-                            </p>
-                          ) : (
-                            <PlacesList
-                              places={places.byId}
-                              map={{
-                                rock,
-                                Glyph: PlaceGlyph,
-                                List: FaceList,
-                                room,
-                                standing: onPlace,
-                                turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
-                                leaving: leaveList,
-                              }}
-                              onClose={() => setListing(false)}
-                            />
-                          )
-                      : null
-                  }
+                  list={listing ? listOn : null}
                   onAskBeside={setAskBeside}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
