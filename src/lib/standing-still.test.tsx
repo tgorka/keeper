@@ -1,12 +1,13 @@
 /** What decides hears a press only on a card that has stood still in sight for its moment (all-in-river story 4.5). */
 import { act, cleanup, render } from "@testing-library/react";
-import { useRef } from "react";
+import { type RefObject, useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RIPE_MS } from "@/lib/presses";
 import { type Still, useStandsStill } from "@/lib/standing-still";
 
 let place = { left: 0, top: 0, width: 400, height: 200 };
 let still: Still;
+let visibility: DocumentVisibilityState = "visible";
 
 function Card({ says, clock }: { says: string; clock?: number }) {
   const card = useRef<HTMLElement>(null);
@@ -41,6 +42,8 @@ beforeEach(() => {
   // A click that does not say when it was made is of now: the page is older than any of these.
   vi.advanceTimersByTime(10_000);
   place = { left: 0, top: 0, width: 400, height: 200 };
+  visibility = "visible";
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
   vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
     () => ({ ...place, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => null }) as DOMRect,
   );
@@ -134,4 +137,80 @@ it("locks nobody out where something on the card goes on changing and moves noth
     rerender(<Card says="a" clock={clock} />);
   }
   expect([still.ready, click()]).toEqual([true, true]);
+});
+
+describe("a card nobody sees", () => {
+  it("does not hear the second click of two, however long it has stood", async () => {
+    render(<Card says="a" />);
+    await pass(5_000);
+    expect(still.counts({ detail: 2, timeStamp: performance.now() })).toBe(false);
+    expect(click()).toBe(true);
+  });
+
+  it.each([
+    ["a list or an open file", "inert", ""],
+    ["a dialog", "aria-hidden", "true"],
+    ["a view of keeper's", "data-covered", ""],
+  ])("does not stand under %s, and its moment begins when that goes", async (_what, name, value) => {
+    const { container } = render(<Card says="a" />);
+    await pass(2_000);
+    act(() => container.setAttribute(name, value));
+    await pass(5_000);
+    expect([still.ready, click(), pressed()]).toEqual([false, false, false]);
+    act(() => container.removeAttribute(name));
+    await pass(RIPE_MS - 50);
+    expect([still.ready, click()]).toEqual([false, false]);
+    await pass(100);
+    expect([still.ready, click()]).toEqual([true, true]);
+  });
+
+  it("begins anew also where something was over it only between two looks", async () => {
+    const { container } = render(<Card says="a" />);
+    await pass(2_000);
+    act(() => container.setAttribute("inert", ""));
+    await act(async () => {});
+    act(() => container.removeAttribute("inert"));
+    await act(async () => {});
+    expect(click()).toBe(false);
+    await pass(RIPE_MS + 50);
+    expect(click()).toBe(true);
+  });
+
+  it("does not stand in a window that is hidden, also with another text that came there", async () => {
+    const { rerender } = render(<Card says="a" />);
+    await pass(2_000);
+    visibility = "hidden";
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    rerender(<Card says="b" />);
+    await pass(60_000);
+    expect(click()).toBe(false);
+    visibility = "visible";
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    await pass(RIPE_MS - 50);
+    expect([still.ready, click()]).toEqual([false, false]);
+    await pass(100);
+    expect([still.ready, click()]).toEqual([true, true]);
+  });
+});
+
+it("watches the size of a card that is drawn around whoever asks", async () => {
+  const observed: Element[] = [];
+  vi.spyOn(ResizeObserver.prototype, "observe").mockImplementation((one) => {
+    observed.push(one);
+  });
+  function Inside({ card }: { card: RefObject<HTMLElement | null> }) {
+    useStandsStill(card, "a");
+    return null;
+  }
+  function Around() {
+    const card = useRef<HTMLElement>(null);
+    return (
+      <article ref={card}>
+        <Inside card={card} />
+      </article>
+    );
+  }
+  render(<Around />);
+  await pass(50);
+  expect(observed.map(({ tagName }) => tagName)).toEqual(["ARTICLE"]);
 });
