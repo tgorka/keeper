@@ -360,6 +360,10 @@
               "kind": {
                 "type": "string"
               },
+              "madeGood": {
+                "description": "It failed, and the same job succeeded since.",
+                "type": "boolean"
+              },
               "maxAttempts": {
                 "format": "uint32",
                 "minimum": 0,
@@ -768,6 +772,10 @@
               },
               "kind": {
                 "type": "string"
+              },
+              "madeGood": {
+                "description": "It failed, and the same job succeeded since.",
+                "type": "boolean"
               },
               "maxAttempts": {
                 "format": "uint32",

@@ -4,7 +4,7 @@
 import type { AccountsDomainTarget } from "./accounts";
 
 /** The SHA-256 of `catalogue/modules/jobs.json` these types were generated from. */
-export const MODULE_DIGEST = "c5d939bd4a3bd3a50c2a00b313eac939338d49f0f75b1098d0c87293d90f1845";
+export const MODULE_DIGEST = "4274743a3023a6db0e0262fe520552c51c575603bbed196ac79641e1e1f9a34e";
 
 /**
  * A client of the domain's directory.
@@ -68,6 +68,10 @@ export type JobAnswer = {
   failure?: FailureAnswer | null;
   id: string;
   kind: string;
+  /**
+   * It failed, and the same job succeeded since.
+   */
+  madeGood?: boolean;
   maxAttempts: number;
   /**
    * The worker's current progress step, trimmed; absent when unset or blank.
