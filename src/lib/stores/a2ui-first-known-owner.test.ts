@@ -63,12 +63,9 @@ async function open(unknown = true, stored?: Record<string, unknown>) {
   ).toBeGreaterThan(0);
   return base;
 }
-const everywhere = (base: ReturnType<typeof createMemoryA2uiTransport>) =>
-  JSON.stringify([
-    base.peekTyped(ID, "ana"),
-    a2uiApp().draft(ID) ?? null,
-    base.peekKeptTyped(ID, "ana"),
-  ]);
+/** Hers on the disk: on the panel, or in its kept states. What is only on the screen does not count. */
+const onTheDisk = (base: ReturnType<typeof createMemoryA2uiTransport>) =>
+  JSON.stringify([base.peekTyped(ID, "ana"), base.peekKeptTyped(ID, "ana")]);
 beforeEach(() => {
   vi.useFakeTimers();
 });
@@ -96,7 +93,7 @@ it("so does one after the agent drew the panel anew in between", async () => {
   await at(300);
   deliver(known);
   await at(3_000);
-  expect(everywhere(base)).toContain(LETTER);
+  expect(onTheDisk(base)).toContain(LETTER);
 });
 it("so does sending the form in between", async () => {
   const base = await open(true, { "/draft/note": LETTER });
@@ -109,7 +106,7 @@ it("so does sending the form in between", async () => {
   await at(300);
   deliver(known);
   await at(3_000);
-  expect(everywhere(base)).toContain(LETTER);
+  expect(onTheDisk(base)).toContain(LETTER);
 });
 it("what is typed into the field that looked empty takes the note's place, and the note is kept", async () => {
   const base = await open(true, { "/draft/note": LETTER });
@@ -118,7 +115,7 @@ it("what is typed into the field that looked empty takes the note's place, and t
   base.setOwner("ana");
   deliver(known);
   await at(3_000);
-  expect(everywhere(base)).toContain(LETTER);
+  expect(onTheDisk(base)).toContain(LETTER);
 });
 for (const unknown of [true, false]) {
   const who = unknown ? "unknown" : "nobody (control)";
@@ -150,4 +147,24 @@ it("a dismissal in between keeps the words that can be kept", async () => {
   base.setOwner("ana");
   expect(await dismissA2uiSurface(ID)).toBe(true);
   expect(base.peekKeptTyped(ID, "ana")).toEqual([{ "/draft/note": "h" }]);
+});
+
+it.each([
+  true,
+  false,
+])("a read that fails for another reason holds a dismissal up, not known at first: %s", async (unknown) => {
+  const base = await open(unknown);
+  a2uiApp().rememberDraft(ID, { note: "h" });
+  await at(3_000);
+  if (unknown) base.setOwner("ana");
+  const call = base.transport.call;
+  base.transport.call = ((operation, input) =>
+    operation === "a2ui.typed_get"
+      ? Promise.reject(Object.assign(new Error("INTERNAL"), { code: "INTERNAL", reason: "x" }))
+      : call(operation, input)) as typeof call;
+  a2uiApp().rememberDraft(ID, { note: "hello" });
+  deliver(known);
+  await at(3_000);
+  expect(await dismissA2uiSurface(ID)).toBe(false);
+  expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
 });

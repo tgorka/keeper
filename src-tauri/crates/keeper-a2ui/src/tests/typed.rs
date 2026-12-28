@@ -5891,3 +5891,54 @@ fn what_the_first_known_person_had_outlives_the_first_save_of_an_early_turn() {
         assert!(kept.kept.iter().all(|row| row.has_typed));
     }
 }
+
+/// A row of theirs that cannot be read does not keep the first known person from
+/// saving: it goes to the kept states as it is, which say that it is damaged.
+#[test]
+fn a_damaged_row_does_not_keep_an_early_turn_from_saving() {
+    let dir = tempfile::tempdir().expect("dir");
+    let ana = TypedOwner::paired("https://hq.example", "ana");
+    let owner = SwitchableOwner::new(ana.clone());
+    let open = || {
+        Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+            .expect("open store")
+    };
+    let keep = |store: &Store, turn: u64| {
+        store.typed_keep(TypedKeepInput {
+            surface_id: "booking".to_owned(),
+            typed: object(json!({"/draft/name": "Ada"})),
+            turn,
+        })
+    };
+    let store = open();
+    store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("upsert");
+    keep(&store, turn_for(&store, "booking")).expect("ana types");
+    drop(store);
+    let db = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    db.execute("UPDATE typed SET typed = '{broken'", [])
+        .expect("damage");
+    drop(db);
+
+    owner.set(TypedOwner::unknown());
+    let store = open();
+    let early = turn_for(&store, "booking");
+    owner.set(ana);
+    let read = || {
+        store.typed_get(TypedGetInput {
+            surface_id: "booking".to_owned(),
+        })
+    };
+    assert_eq!(
+        read().expect_err("damaged").reason(),
+        Some(reason::SAVED_DAMAGED)
+    );
+    keep(&store, early).expect("saved over the damaged row");
+    assert_eq!(
+        read().expect("whole again").typed,
+        object(json!({"/draft/name": "Ada"}))
+    );
+    let kept = store.kept_list(&KeptListInput::default()).expect("kept");
+    assert_eq!(kept.kept.len(), 1);
+}

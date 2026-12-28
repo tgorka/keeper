@@ -3291,8 +3291,8 @@ export function createA2uiMirror(
           if (disposed || isUnknownSurfaceError(error)) {
             return;
           }
+          ownerUnknown = isOwnerUnknownError(error);
           if (isUnavailableError(error)) {
-            ownerUnknown = isOwnerUnknownError(error);
             // Suppress ONLY when demonstrably newer confirmed evidence arrived AFTER this request
             // was dispatched (R914); never let an earlier save reply hide a later lock rejection.
             if (state.lastConfirmedObservationSeq > tracker.requestSeq) {

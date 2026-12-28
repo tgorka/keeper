@@ -181,10 +181,11 @@ impl Store {
         let inner = self.read()?;
         let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
         let (owner, turn) = self.issue_typed_turn(&input.surface_id, live.row.epoch)?;
-        let typed = self.live_typed_for(&input.surface_id, &owner, components_of(live))?;
         if owner.is_known() {
+            // Also where it turns out to be damaged: the first save puts it by as it is.
             self.typed_was_read(&input.surface_id, live.row.epoch)?;
         }
+        let typed = self.live_typed_for(&input.surface_id, &owner, components_of(live))?;
         Ok(TypedGetOutput {
             surface_id: input.surface_id,
             typed,
