@@ -1487,7 +1487,8 @@ def main():
             arguments += ["--card", options.card, "--hand", options.hand]
         if options.soak:
             arguments += ["--soak", str(options.soak)]
-        limit = 300 + (options.soak or 0) * 60
+        # A scenario that takes longer says so.
+        limit = options.soak * 60 + 300 if options.soak else getattr(scenarios()[name][1], "limit", 300)
         done = subprocess.run(
             [sys.executable, "-u", __file__, *arguments, "--child", name],
             env=env,

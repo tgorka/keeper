@@ -391,6 +391,8 @@ ALT_TIDE_ENTRY = node_id(5005)
 ALT_TIDE_NODE = node_id(22)
 ALT_TIDE_TITLE = "Alt harbor tide notes"
 ALT_ROOT_NODE = node_id(23)
+MOORINGS_ENTRY = node_id(5006)
+SESSION = node_id(7001)
 LINKED_OTHERS_SWITCH = "Show conversations of my other machines"
 ABOUT_POLL_INTERVAL_S = 0.30
 ABOUT_COOLDOWN_WINDOW_MS = 250
@@ -1425,6 +1427,8 @@ class AboutStone(Stone):
         (self.drive_folder / "tide-tables.md").write_bytes(tide_bytes)
         alt_bytes = f"# {ALT_TIDE_TITLE}\n\nAlternate drive content.\n".encode()
         (self.alt_folder / "alt-tide.md").write_bytes(alt_bytes)
+        moorings = b"# Moorings\n\nFour of them.\n"
+        (self.drive_folder / "moorings.md").write_bytes(moorings)
         # What was read on this device before lies in keeper's cache by its digest: without
         # it the file's viewer has only "not on this device yet" to show.
         read = self.replica().with_suffix(".files") / "cache/sha256"
@@ -1491,6 +1495,42 @@ class AboutStone(Stone):
                 _file_entry_row(SESSIONS_DIR, "files", FILES_ROOT, "60-sessions", "dir"),
                 _file_entry_row(TIDE_ENTRY, "files", FILES_ROOT, "tide-tables.md", "file", tide_bytes, "text/markdown"),
                 _file_entry_row(ALT_TIDE_ENTRY, "alt", ALT_ROOT, "alt-tide.md", "file", alt_bytes, "text/markdown"),
+                # What `edited_elsewhere` needs: another file of the drive, and a session of
+                # the person's own.
+                _file_entry_row(MOORINGS_ENTRY, "files", FILES_ROOT, "moorings.md", "file", moorings, "text/markdown"),
+                [
+                    "sessions",
+                    {
+                        "id": SESSION,
+                        "title": "The quay",
+                        "status": "open",
+                        "agent_actor": ACTOR,
+                        "created_by_actor": ACTOR,
+                        "created_by_client": "c1",
+                        "preferred_client": None,
+                        "parent_session": None,
+                        "invite": "[]",
+                        "archived": False,
+                        "heard_until": None,
+                        "created_at_ms": 1,
+                        "last_activity_ms": 1,
+                    }
+                    | who,
+                ],
+                [
+                    "session_members",
+                    {
+                        "id": f"{SESSION}/{ACTOR}",
+                        "session_id": SESSION,
+                        "actor_id": ACTOR,
+                        "role": "owner",
+                        "reads_trace": True,
+                        "added_by_actor": ACTOR,
+                        "added_at_ms": 1,
+                        "read_until": None,
+                    }
+                    | who,
+                ],
                 [
                     "kg_file_refs",
                     {"entry_id": FILES_ROOT, "graph": DRIVE, "node_id": node_id(1), "node_kind": "Collection"},
@@ -1572,6 +1612,47 @@ class AboutStone(Stone):
         self.call("files_set_roles", domain=DRIVE, drive="files", roles={"sessions": "60-sessions"})
         self.call("files_pin", domain=DRIVE, drive="files", path="60-sessions")
         self.call("files_set_folder", domain=DRIVE, drive="alt", folder=str(self.alt_folder))
+
+    def drives_taken_up(self):
+        """keeper has made its first pass over both folders, about a minute after it began,
+        and what that changed is told: from here on nothing of the drives changes by itself."""
+        folders = [f"root={one} " for one in (self.drive_folder, self.alt_folder)]
+
+        def armed():
+            lines = [one for one in self.log.read_text(errors="replace").splitlines() if "folder watch armed" in one]
+            return all(any(one in line for line in lines) for one in folders)
+
+        wait("keeper took up both folders", armed, 120, 1)
+        # It looks at its drives each 5 s: a change it still has to tell comes within that.
+        last, since = None, time.monotonic()
+        while time.monotonic() - since < 11:
+            now = self.active_threads().get("drivesRevision")
+            if now != last:
+                last, since = now, time.monotonic()
+            time.sleep(1)
+
+    def edited_elsewhere(self):
+        """Another device edited `moorings.md`, and the drives' server took it: how the drives'
+        revision stands before and after keeper has seen that. The server here sends no rows,
+        so the one keeper would get is written where keeper has it; and keeper looks at its
+        rows when one of them is written, as the title of a session the person renames."""
+        before = self.active_threads()["drivesRevision"]
+        text = b"# Moorings\n\nFive of them now.\n"
+        with sqlite3.connect(self.replica(), timeout=10) as rows:
+            changed = rows.execute(
+                "UPDATE files_entries SET revision = '2', updated_seq = '2', content_id = ?, size = ? WHERE id = ?",
+                (f"sha256:{hashlib.sha256(text).hexdigest()}", len(text), MOORINGS_ENTRY),
+            ).rowcount
+        rows.close()
+        same(changed, 1, "the row of the edited file")
+        self.call("agent_session_rename", database=DRIVE, sessionId=SESSION, title="The north quay")
+        after = wait(
+            "keeper saw that the drive changed",
+            lambda: (lambda now: now if now != before else None)(self.active_threads()["drivesRevision"]),
+            15,
+            0.5,
+        )
+        return before, after
 
     def call_raw(self, command, **arguments):
         said = self.own(
@@ -2425,6 +2506,10 @@ def about_node(world):
     if world.own(f"Boolean({back_btn})"):
         world.tap(back_btn, within=15)
 
+    # keeper's first pass over the folders changes the drives: not while it is tried below
+    # that nothing changes.
+    world.drives_taken_up()
+
     # Held Enter on Inspector Ask button (verified still closed while held), then
     # explicitly place caret at composer end, verify intact subject + body, and Send.
     world.tap(row)
@@ -2613,6 +2698,7 @@ def about_node(world):
     same(world.in_view(), False, "focus left native T3 client after second F6")
 
     # Escape returns to the original Tides folder visit with restored Inspector heading.
+    about_heading = world.one('[data-testid="node-conversations-heading"]')
     world.key("Escape")
     world.hidden_now("keyboard return off stone")
     wait("stone closed after Escape", lambda: not world.own(STANDS), 10)
@@ -2623,9 +2709,17 @@ def about_node(world):
             "document.querySelector('.journey-water-inspector')?.dataset.expanded === 'true'"
         )
         and (world.text(".journey-water-title") or "").strip() == TIDE_TITLE
-        and "Conversations about this"
-        in (world.text('[data-testid="node-conversations-heading"]') or ""),
+        # As it is written: it is drawn in capitals, and `innerText` says it as drawn.
+        and "Conversations about this" in (world.own(f"{about_heading}?.textContent") or ""),
         15,
+    )
+    wait(
+        "the focus is back on the heading over the conversations, and that is in sight",
+        lambda: world.own(
+            f"(() => {{ const h = {about_heading}, r = h?.getBoundingClientRect();"
+            " return document.activeElement === h && r.top >= 0 && r.bottom <= innerHeight; })()"
+        ),
+        5,
     )
     same((world.text(".journey-water-title") or "").strip(), TIDE_TITLE, "restored Inspector heading")
 
@@ -2766,11 +2860,14 @@ def about_node(world):
     same(world.spy.transcript_calls, 0, "zero remote transcript calls across full about_node flow")
 
 
-def about_apart(world):
-    """The same with a blank line the person makes under the draft's line: found as well,
-    beside one that was typed right behind the colon."""
+def two_about(world):
+    """Two conversations about the tide tables, both found: one with a blank line the person
+    made under the draft's line, one typed right behind its colon."""
     [first] = world.begin(PICNIC)
     world.bind_drives()
+    # keeper's first pass over the folders changes the drives: what is tried here is
+    # neither that nor what it does to what was found.
+    world.drives_taken_up()
     world.to_folder("Tides")
     row = world.map_row(TIDE_TITLE)
 
@@ -2778,7 +2875,7 @@ def about_apart(world):
         world.at_rest(lambda: world.box(row))
         world.tap(row)
         world.key("alt+a")
-        world.check_exact_draft("about_apart")
+        world.check_exact_draft("asked about the tide tables")
 
     ask()
     apart = world.send_about("SAY: Asked under the line.", "a blank line first", (first,), apart=True)
@@ -2791,6 +2888,29 @@ def about_apart(world):
     behind = world.send_about("SAY: Asked behind it.", "right behind the colon", (first, apart))
     world.shows("Asked behind it.", 40)
     world.found_about(apart, behind)
+    return apart, behind
+
+
+def about_apart(world):
+    """However the person goes on from the draft's line, under a blank line or right behind
+    its colon: both conversations are found as about the node."""
+    two_about(world)
+
+
+def about_kept(world):
+    """What was found stays found when the drive changes: another device edits another file
+    of it, and both conversations are still about the node, with nobody opening them again."""
+    both = two_about(world)
+    # On the stone keeper would look at the last one again by itself.
+    world.tap(world.one(AWAY))
+    wait("the stone is put away", lambda: not world.own(STANDS), 10)
+    world.found_about(*both)
+    before, after = world.edited_elsewhere()
+    print(f"  the drives' revision {before} -> {after}")
+    world.found_about(*both)
+    # keeper looks at its drives each 5 s: nor does it forget them at the next look.
+    time.sleep(12)
+    world.found_about(*both)
 
 
 for one in (
@@ -2803,8 +2923,11 @@ for one in (
     stone_hears,
 ):
     one.world = Stone
-for one in (asked_about, about_node, about_apart):
+for one in (asked_about, about_node, about_apart, about_kept):
     one.world = AboutStone
+# Two starts anew, a machine to link, and a minute until the folders are taken up.
+about_node.limit = 600
+about_kept.limit = about_apart.limit = 420
 SCENARIOS = [
     stone,
     stone_away,
@@ -2816,6 +2939,7 @@ SCENARIOS = [
     asked_about,
     about_node,
     about_apart,
+    about_kept,
 ]
 
 
