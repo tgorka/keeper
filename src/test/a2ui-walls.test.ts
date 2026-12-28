@@ -11,10 +11,11 @@
  *   module whose path, or a binding whose name, says "approv", nor names the approval commands
  *   `agent_session_approval_decide` and `agent_approval_always_allow` in a string. The same holds of a
  *   draft that waits to be sent, in Approvals and on the Drafts stone: its modules, and
- *   the commands that write, send, settle and delete one (all-in-river E03-REQ-04). And of the person's
- *   accounts: what asks before it signs out, forgets or deletes an archive, what does it, what hands out
- *   the setup link, verifies a device or turns incognito (all-in-river E04-REQ-03). A click's one path is
- *   `a2ui.action_emit`.
+ *   the commands that write, send, settle and delete one (all-in-river E03-REQ-04); and of the yes to
+ *   the account's settings preview (`accountPreviewSet`, `account_preview_set`), which is a person's
+ *   press too. And of the person's accounts: what asks before it signs out, forgets or deletes an
+ *   archive, what does it, what hands out the setup link, verifies a device or turns incognito
+ *   (all-in-river E04-REQ-03). A click's one path is `a2ui.action_emit`.
  *
  * Read from the TypeScript syntax tree, as `feature-imports.test.ts` does, so formatting cannot
  * hide an edge: `import`/`import type`, `export … from`, `import("…")` and ``import(`…`)`` calls,
@@ -34,9 +35,10 @@ const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
 /**
  * Approvals, and what reads, sends or changes a draft that waits, also on the Drafts stone of the map (all-in-river
  * E03-REQ-04): by the modules it lies in, and by the names its commands have in `client.ts`, whose module says nothing.
+ * And the call that says yes to the account's settings preview.
  */
 const APPROVAL =
-  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$/i;
+  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
 const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "agent_session_approval_decide",
   "agent_approval_always_allow",
@@ -44,6 +46,7 @@ const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
   "set_draft",
   "delete_draft",
   "messages.settle",
+  "account_preview_set",
 ]);
 
 /**
@@ -357,6 +360,8 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
       "const command = `agent_approval_always_allow`;",
       "names agent_approval_always_allow",
     ],
+    [CATALOG, 'import { accountPreviewSet } from "@/lib/ipc/client";', "imports accountPreviewSet"],
+    [MIRROR, 'void invoke("account_preview_set", { on: true });', "names account_preview_set"],
     [
       MIRROR,
       "const decide = () => import(`@/lib/stores/agent-approvals`);",

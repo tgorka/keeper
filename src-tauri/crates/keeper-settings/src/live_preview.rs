@@ -59,8 +59,8 @@ pub struct OptInAnswer {
     pub status: OptInBindStatus,
 }
 
-/// Answer returned by `account_settings_preview` (both daemon `window.call` and
-/// embedded/mobile Tauri command).
+/// Answer of `account_settings_preview`: `keeperd`'s `window.call`, and the window's own
+/// where it holds the replicas. The screen shows it by [`crate::preview_screen`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSettingsPreviewAnswer {
     pub opted_in: bool,
@@ -97,6 +97,9 @@ pub struct ArrivalsRow {
     pub now: bool,
     pub account: ArrivalsOnAccount,
     pub change: String,
+    /// It is turned on here and does not run now: `change` says why.
+    #[serde(default)]
+    pub waits: bool,
 }
 
 /// The rows of what arrives. `here` are the drives turned on on this device, each with
@@ -165,6 +168,7 @@ pub fn arrivals_undecided() -> Vec<ArrivalsRow> {
         change: "Not known yet: what this device did until now goes on once your account has \
                  answered."
             .to_owned(),
+        waits: true,
     }]
 }
 
@@ -199,6 +203,7 @@ fn arrivals_row(
             now: false,
             account,
             change: waits.to_owned(),
+            waits: true,
         };
     }
     // Turned on here and by the account another's: it is off here already.
@@ -214,6 +219,7 @@ fn arrivals_row(
         now,
         account,
         change: change.to_owned(),
+        waits: false,
     }
 }
 
