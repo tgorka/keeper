@@ -162,6 +162,8 @@ async fn the_wire_reaches_the_store_under_its_rule() {
             "a2ui.surface_restore",
             "a2ui.kept_list",
             "a2ui.kept_remove",
+            "a2ui.typed_keep",
+            "a2ui.typed_get",
         ] {
             let refused = client
                 .call(operation, json!({"text": "{}"}), through(door, "r1"))
@@ -340,6 +342,8 @@ async fn the_mcp_door_says_what_present_does() {
         "a2ui.surface_restore",
         "a2ui.kept_list",
         "a2ui.kept_remove",
+        "a2ui.typed_keep",
+        "a2ui.typed_get",
     ] {
         assert!(!ids.contains(&decide), "no decide: {ids:?}");
     }

@@ -79,6 +79,7 @@ fn emit(surface_id: &str, action_id: &str) -> ActionEmitInput {
         source_component_id: "send".to_owned(),
         event: "send".to_owned(),
         context: object(json!({"name": "Ada"})),
+        turn: None,
     }
 }
 

@@ -6,8 +6,10 @@
 //!
 //! A file is a text from outside, whoever saved it: it passes the checks a
 //! drawn definition and its `/state` pass, whole or not at all. Its digest
-//! only tells that somebody changed it. No owner token, no action and nothing
-//! typed is ever written into one, and nothing of a file's content is logged.
+//! only tells that somebody changed it. No owner token, no action and no
+//! secret field is ever written into one; unsent typed text is left out by
+//! default and included only when the person opts in via `include_typed: true`,
+//! and nothing of a file's content is logged.
 
 use std::collections::BTreeSet;
 
@@ -18,7 +20,8 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
 use keeper_a2ui_api::{
-    reason, Change, KeptState, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, UndoTarget, LIMITS,
+    reason, Change, KeptState, KeptWhole, OwnerSnapshot, SnapshotRow, StateCodec, SurfaceRow,
+    TypedOwner, UndoTarget, LIMITS,
 };
 use keeper_graph_protocol::{okf, tag};
 use loro::LoroDoc;
@@ -28,7 +31,7 @@ use std::sync::atomic::AtomicU64;
 
 use super::kept::{last_state, saved_of, whole_of};
 use super::{
-    blob_bytes, canonical_json, check_definition, full_batch, has_epoch_headroom,
+    blob_bytes, canonical_json, check_definition, full_batch, has_epoch_headroom, known,
     next_definition_rev, random, recorded_digest, state_key_pointer, traced, Caller, Definition,
     Inner, Key, Live, Store,
 };
@@ -113,7 +116,7 @@ fn in_order(value: Value) -> Value {
     }
 }
 
-pub(super) fn keys_in_order(map: Map<String, Value>) -> Map<String, Value> {
+pub(crate) fn keys_in_order(map: Map<String, Value>) -> Map<String, Value> {
     let mut entries: Vec<(String, Value)> = map.into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
@@ -141,7 +144,13 @@ fn sealed(mut panel: SavedPanel) -> Result<String, A2uiError> {
     })?;
     panel.digest = Some(digest_of(&read));
     let mut text = serde_json::to_string_pretty(&panel).map_err(internal)?;
-    if past_the_files_bound(text.len() + 1) {
+    let typed_past_bound = panel.typed.as_ref().is_some_and(|typed| {
+        top_level_typed_span(&text)
+            .ok()
+            .flatten()
+            .is_none_or(|span| !typed_span_within_limits(span, typed))
+    });
+    if past_the_files_bound(text.len() + 1) || typed_past_bound {
         text = serde_json::to_string(&panel).map_err(internal)?;
     }
     text.push('\n');
@@ -262,6 +271,156 @@ fn raw_json_numbers_supported(text: &str) -> bool {
     true
 }
 
+/// Whether a raw JSON slice for `"typed"` obeys both physical bounds shared
+/// with SQLite's [`parse_kept_typed`]: raw bytes within
+/// [`validate::STORED_TYPED_RAW_MAX_BYTES`] and effective bytes within
+/// `a2uiTypedMaxBytes`.
+fn typed_span_within_limits(raw_span: &str, typed: &Map<String, Value>) -> bool {
+    let Ok(raw_bytes) = u64::try_from(raw_span.len()) else {
+        return false;
+    };
+    raw_bytes <= validate::STORED_TYPED_RAW_MAX_BYTES
+        && validate::effective_typed_bytes(raw_bytes, typed) <= LIMITS.typed_max_bytes
+}
+
+/// Scan an RFC 8259 JSON object at the top level and return the exact raw byte
+/// slice of its `"typed"` member's value (excluding surrounding whitespace).
+///
+/// - Recognizes Unicode-escaped member names (e.g. `"\u0074yped"`).
+/// - Rejects duplicate top-level `"typed"` members, non-objects, or malformed
+///   structure (`Err(())`).
+/// - Uses an explicit stack rather than recursion so deeply nested hostile
+///   input cannot overflow the stack.
+fn top_level_typed_span(text: &str) -> Result<Option<&str>, ()> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let skip_ws = |mut i: usize| -> usize {
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let skip_string = |mut i: usize| -> Result<usize, ()> {
+        if i >= len || bytes[i] != b'"' {
+            return Err(());
+        }
+        i += 1;
+        while i < len {
+            match bytes[i] {
+                b'\\' => {
+                    i += 1;
+                    if i >= len {
+                        return Err(());
+                    }
+                    i += 1;
+                }
+                b'"' => return Ok(i + 1),
+                0x00..=0x1f => return Err(()),
+                _ => i += 1,
+            }
+        }
+        Err(())
+    };
+    let skip_value = |start: usize| -> Result<usize, ()> {
+        let mut i = start;
+        if i >= len {
+            return Err(());
+        }
+        match bytes[i] {
+            b'"' => skip_string(i),
+            b'{' | b'[' => {
+                let mut stack: Vec<u8> = Vec::new();
+                stack.push(if bytes[i] == b'{' { b'}' } else { b']' });
+                i += 1;
+                while i < len && !stack.is_empty() {
+                    match bytes[i] {
+                        b'"' => i = skip_string(i)?,
+                        b'{' => {
+                            stack.push(b'}');
+                            i += 1;
+                        }
+                        b'[' => {
+                            stack.push(b']');
+                            i += 1;
+                        }
+                        b'}' | b']' => {
+                            if stack.pop() != Some(bytes[i]) {
+                                return Err(());
+                            }
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !stack.is_empty() {
+                    return Err(());
+                }
+                Ok(i)
+            }
+            _ => {
+                while i < len
+                    && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']')
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(());
+                }
+                Ok(i)
+            }
+        }
+    };
+
+    let mut i = skip_ws(0);
+    if i >= len || bytes[i] != b'{' {
+        return Err(());
+    }
+    i = skip_ws(i + 1);
+    if i < len && bytes[i] == b'}' {
+        i = skip_ws(i + 1);
+        return if i == len { Ok(None) } else { Err(()) };
+    }
+    let mut found: Option<&str> = None;
+    loop {
+        let key_start = i;
+        let key_end = skip_string(key_start)?;
+        let key_raw = &text[key_start..key_end];
+        let is_typed = if key_raw.as_bytes().contains(&b'\\') {
+            serde_json::from_str::<String>(key_raw).map_err(|_| ())? == "typed"
+        } else {
+            &key_raw[1..key_raw.len() - 1] == "typed"
+        };
+        i = skip_ws(key_end);
+        if i >= len || bytes[i] != b':' {
+            return Err(());
+        }
+        i = skip_ws(i + 1);
+        let val_start = i;
+        let val_end = skip_value(val_start)?;
+        if is_typed {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(&text[val_start..val_end]);
+        }
+        i = skip_ws(val_end);
+        if i >= len {
+            return Err(());
+        }
+        match bytes[i] {
+            b',' => i = skip_ws(i + 1),
+            b'}' => {
+                i = skip_ws(i + 1);
+                if i != len {
+                    return Err(());
+                }
+                return Ok(found);
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
 /// What could be read of a file's text.
 pub(super) struct Reading {
     /// Its members, where they are what they should be. A newer file's are
@@ -340,9 +499,11 @@ impl Reading {
             .into_iter()
             .filter(|(key, _)| MEMBERS.contains(&key.as_str()))
             .collect();
-        // `tags`, whenever present, must be a JSON array (`null` is not a list).
+        // `tags`, whenever present, must be a JSON array (`null` is not a list);
+        // `typed`, whenever present, must be a JSON object (`null` is not a map).
         let tags_ok = known.get("tags").is_none_or(Value::is_array);
-        let panel = tags_ok
+        let typed_ok = known.get("typed").is_none_or(Value::is_object);
+        let panel = (tags_ok && typed_ok)
             .then(|| serde_json::from_value::<SavedPanel>(Value::Object(known)).ok())
             .flatten()
             .filter(|panel| is_a_panel_id(&panel.panel_id))
@@ -350,6 +511,22 @@ impl Reading {
                 let tags = tags_of(panel.tags.as_deref().unwrap_or_default())?;
                 Some(SavedPanel { tags, ..panel })
             });
+        // Enforce physical `"typed"` JSON span limits on imported files, matching SQLite's
+        // `parse_kept_typed` (raw bytes <= STORED_TYPED_RAW_MAX_BYTES and effective bytes <=
+        // a2uiTypedMaxBytes), and reject duplicate top-level `"typed"` members.
+        let typed_span_ok = if from_newer {
+            true
+        } else {
+            match top_level_typed_span(text) {
+                Ok(None) => true,
+                Ok(Some(span)) => panel
+                    .as_ref()
+                    .and_then(|p| p.typed.as_ref())
+                    .is_some_and(|typed| typed_span_within_limits(span, typed)),
+                Err(()) => false,
+            }
+        };
+        let panel = typed_span_ok.then_some(panel).flatten();
         let refused = if from_newer {
             Some(newer())
         } else {
@@ -428,6 +605,31 @@ pub(crate) fn parse_kept_json_state(text: &str) -> Option<Map<String, Value>> {
     Some(state)
 }
 
+/// Parse and validate a stored `typed` / `kept_typed` JSON column through the
+/// exact rules live reads, `state_check`, `surface_restore`, and
+/// `sqlite::kept::trim` enforce: non-empty, physical length within
+/// [`validate::STORED_TYPED_RAW_MAX_BYTES`], lossless RFC 8259 numeric
+/// literals, valid non-empty JSON object, passing [`validate::typed_map_stored`],
+/// and physical [`validate::effective_typed_bytes`] within `a2uiTypedMaxBytes`.
+pub(crate) fn parse_kept_typed(text: &str) -> Option<Map<String, Value>> {
+    let raw_bytes = u64::try_from(text.len()).ok()?;
+    if text.is_empty()
+        || raw_bytes > validate::STORED_TYPED_RAW_MAX_BYTES
+        || !raw_json_numbers_supported(text)
+    {
+        return None;
+    }
+    let typed = serde_json::from_str::<Map<String, Value>>(text).ok()?;
+    if typed.is_empty() {
+        return None;
+    }
+    validate::typed_map_stored(&typed).ok()?;
+    if validate::effective_typed_bytes(raw_bytes, &typed) > LIMITS.typed_max_bytes {
+        return None;
+    }
+    Some(typed)
+}
+
 /// Exact value equality, distinguishing integer vs float and `-0.0` vs `+0.0`.
 fn exact_value_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -497,6 +699,9 @@ fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<(Definition, St
     validate::scan_map(&panel.state, false)?;
     lossless_saved_map(&panel.state)?;
     validate::post_state(&panel.state, &panel.components)?;
+    if let Some(typed) = &panel.typed {
+        validate::typed_map_stored(typed)?;
+    }
     Ok((definition, text))
 }
 
@@ -638,7 +843,9 @@ impl Store {
     /// `a2ui.state_export`: a live surface as the text of one `*.panel.json`
     /// file. It writes no file, and it says to an agent what
     /// `a2ui.state_snapshot` says to it, with the panel's id and slot: no
-    /// owner token, no action, nothing typed.
+    /// owner token, no action, and no unsent typed text unless the person
+    /// explicitly opts in via `include_typed: true` (secret fields are never
+    /// written).
     ///
     /// # Errors
     /// As [`Store::state_get`]; `a2ui_tags`; `a2ui_json_depth` for a state nested deeper
@@ -654,6 +861,12 @@ impl Store {
             return Err(A2uiError::refuse(
                 reason::TAGS,
                 "only the person names a saved state's tags",
+            ));
+        }
+        if caller == Caller::Agent && input.include_typed.is_some() {
+            return Err(A2uiError::refuse(
+                reason::TYPED,
+                "only the person chooses whether a saved state includes unsent typing",
             ));
         }
         let tags = match &input.tags {
@@ -673,6 +886,13 @@ impl Store {
                 .definition
                 .as_ref()
                 .ok_or_else(A2uiError::unknown_surface)?;
+            let typed = if caller == Caller::Person && input.include_typed == Some(true) {
+                let owner = known(self.owner_snapshot()?.owner)?;
+                let map = self.live_typed_for(&input.surface_id, &owner, &definition.components)?;
+                (!map.is_empty()).then_some(map)
+            } else {
+                None
+            };
             // The digest it was drawn at is always said, a baseline's too.
             let digest = definition.catalog_digest.clone().or_else(|| {
                 self.catalogs
@@ -691,7 +911,7 @@ impl Store {
                 components: definition.components.clone(),
                 state: LoroCodec::state(&live.doc),
                 origin: None,
-                typed: None,
+                typed,
                 digest: None,
             };
             (panel, live.row.revision)
@@ -849,7 +1069,22 @@ impl Store {
             None
         };
         if let Some(kept) = &kept {
-            self.keepable(kept)?;
+            // Validate every owner's live typed row on the displaced surface
+            // before replacing it so Restore here never produces an unusable
+            // Undo backup (H9).
+            let live_typed_rows = self.backend.surface_typed_raw(&live.row.surface_id)?;
+            let mut live_typed_bytes: u64 = 0;
+            for raw in &live_typed_rows {
+                let Some(text) = raw.as_deref().filter(|t| parse_kept_typed(t).is_some()) else {
+                    return Err(A2uiError::refuse(
+                        reason::SAVED_DAMAGED,
+                        "the present panel's unsent typed text is damaged and cannot be kept",
+                    ));
+                };
+                live_typed_bytes =
+                    live_typed_bytes.saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
+            }
+            self.keepable_with_extra(kept, live_typed_bytes)?;
             // Validate the backup through the exact restore path (including any
             // digest and slot envelope added when restoring back `here`) so we
             // never replace a live panel with an unusable backup (D-125).
@@ -933,7 +1168,8 @@ impl Store {
         declared: &[&str],
     ) -> Result<StateCheckOutput, A2uiError> {
         self.retry_erasure();
-        let reading = self.reading(input.text.as_deref(), input.kept_id.as_deref())?;
+        let owner = self.owner_snapshot()?.owner;
+        let reading = self.reading_for(input.text.as_deref(), input.kept_id.as_deref(), &owner)?;
         let (drawn, refused) = match (&reading.refused, &reading.panel) {
             (Some(refused), _) => (None, Some(refused.clone())),
             (None, None) => (None, Some(damaged())),
@@ -963,22 +1199,38 @@ impl Store {
                 (now, here)
             }
         };
+        let mut saved = reading.panel;
+        if let Some(panel) = &mut saved {
+            let secrets = validate::secret_draft_paths(&panel.components);
+            if !secrets.is_empty() {
+                if let Some(mut typed) = panel.typed.take() {
+                    validate::strip_secret_typed(&mut typed, &secrets);
+                    panel.typed = (!typed.is_empty()).then_some(typed);
+                }
+            }
+        }
         Ok(StateCheckOutput {
             drawable: refused.is_none(),
             reason: refused.and_then(|error| error.reason().map(str::to_owned)),
             changed: reading.changed,
-            saved: reading.panel,
+            saved,
             parts: reading.parts,
             now,
             here,
         })
     }
 
-    /// The saved state a caller names: a file's text or a kept state's id.
-    fn reading(&self, text: Option<&str>, kept_id: Option<&str>) -> Result<Reading, A2uiError> {
+    /// The saved state a caller names: a file's text or a kept state's id,
+    /// exposing kept unsent typing strictly for `owner`.
+    fn reading_for(
+        &self,
+        text: Option<&str>,
+        kept_id: Option<&str>,
+        owner: &TypedOwner,
+    ) -> Result<Reading, A2uiError> {
         match (text, kept_id) {
             (Some(text), None) => Ok(Reading::of(text)),
-            (None, Some(kept_id)) => Ok(Reading::of_kept(self.kept_state(kept_id)?)),
+            (None, Some(kept_id)) => Ok(Reading::of_kept(self.kept_state_for(kept_id, owner)?)),
             _ => Err(A2uiError::refuse(
                 reason::SAVED_SOURCE,
                 "a file's text or a kept state's id, one of the two",
@@ -1016,21 +1268,34 @@ impl Store {
         };
         let bytes = input.text.as_ref().map_or(0, String::len);
         traced(&id, bytes, || {
-            // Every check of the saved state runs before the write lock, as an
-            // upsert's do.
+            // Capture the authoritative owner snapshot ONCE before reading any
+            // kept typing, and revalidate it under the store write lock right
+            // before committing so an account switch mid-restore can never
+            // transfer A's draft to B (C1).
             validate::surface_id(&id)?;
-            let reading = self.reading(input.text.as_deref(), input.kept_id.as_deref())?;
+            let initial_owner = self.owner_snapshot()?;
+            let reading = self.reading_for(
+                input.text.as_deref(),
+                input.kept_id.as_deref(),
+                &initial_owner.owner,
+            )?;
             if let Some(refused) = reading.refused {
                 return Err(refused);
             }
             let panel = reading.panel.ok_or_else(damaged)?;
+            if panel.typed.as_ref().is_some_and(|typed| !typed.is_empty()) {
+                // What was typed is drawn with it and gets a row, which has to be somebody's.
+                known(initial_owner.owner.clone())?;
+            }
             let drawn = self.draw_saved(&panel)?;
             let (revision, undo) = if input.here.is_some() {
                 // A kept state that is drawn in the place of its panel is live again
-                // and kept no more: undoing to and fro takes two places among the
-                // kept ones and not ten. A look beside takes nothing.
+                // and kept no more for this owner (while preserving the row if
+                // another account holds `kept_typed` on it). A look beside takes
+                // nothing.
                 let taken = input.kept_id.as_ref().map(|kept_id| Change::TakeKept {
                     kept_id: kept_id.clone(),
+                    owner: initial_owner.owner.clone(),
                 });
                 self.restore_here(
                     &id,
@@ -1039,9 +1304,13 @@ impl Store {
                     declared,
                     taken,
                     reading.terminal_undo.as_ref(),
+                    &initial_owner,
                 )?
             } else {
-                (self.restore_beside(&id, panel, drawn)?, None)
+                (
+                    self.restore_beside(&id, panel, drawn, &initial_owner)?,
+                    None,
+                )
             };
             let out = SurfaceRestoreOutput {
                 surface_id: id.clone(),
@@ -1062,6 +1331,10 @@ impl Store {
     /// The surface stays what it is: its token, its marks and its slot. An agent
     /// that has the token finds `surface_restored` in the action log, and changes
     /// nothing until it has read that ([`Live::heard`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one cohesive restore-here commit"
+    )]
     fn restore_here(
         &self,
         id: &str,
@@ -1070,6 +1343,7 @@ impl Store {
         declared: &[&str],
         taken: Option<Change>,
         terminal_undo: Option<&(String, UndoTarget)>,
+        initial_owner: &OwnerSnapshot,
     ) -> Result<(u64, Option<String>), A2uiError> {
         let mut inner = self.write()?;
         let live = inner
@@ -1105,7 +1379,24 @@ impl Store {
         if live.row.owner_token_sha256.is_some() {
             told = Self::tell_restored(live, &mut row, &mut actions, now)?;
         }
+        let secrets = validate::secret_draft_paths(&drawn.definition.components);
+        let restored_typed = panel
+            .typed
+            .clone()
+            .map(|mut map| {
+                validate::strip_secret_typed(&mut map, &secrets);
+                keys_in_order(map)
+            })
+            .filter(|map| !map.is_empty());
+        let had_live_backup = plan.kept.is_some();
+        let strip_secrets_on_disk = !secrets.is_empty();
         let mut changes: Vec<Change> = taken.into_iter().collect();
+        if strip_secrets_on_disk {
+            changes.push(Change::StripTypedSecrets {
+                surface_id: id.to_owned(),
+                secret_paths: secrets.into_iter().collect(),
+            });
+        }
         changes.extend(plan.kept.map(Change::KeepState));
         changes.push(Change::PutSurface(row.clone()));
         changes.push(Change::ReplaceState {
@@ -1113,9 +1404,43 @@ impl Store {
             snapshot: Some(drawn.snapshot),
             covered: live.deltas_held,
         });
+        if had_live_backup {
+            changes.push(Change::ClearSurfaceTyped {
+                surface_id: id.to_owned(),
+            });
+        }
+        if let Some(typed) = restored_typed {
+            validate::typed_map_stored(&typed)?;
+            let json =
+                serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
+            let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+            changes.push(Change::PutTyped {
+                surface_id: id.to_owned(),
+                owner: initial_owner.owner.clone(),
+                typed: json,
+                bytes,
+                updated_at_ms: now,
+            });
+        } else if !had_live_backup {
+            changes.push(Change::DeleteTyped {
+                surface_id: id.to_owned(),
+                owner: initial_owner.owner.clone(),
+            });
+        }
         changes.extend(told);
 
-        self.backend.commit(&changes)?;
+        // Revalidate owner snapshot inside the write lock and atomically inside
+        // the backend write transaction right before commit (C1).
+        if self.owner_snapshot()? != *initial_owner {
+            return Err(A2uiError::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "the signed-in account changed during restore; try again",
+            ));
+        }
+
+        self.backend
+            .commit_guarded(&changes, &|| self.guard_owner_snapshot(initial_owner))?;
+        self.prune_typed_turns(id, Some(row.epoch));
 
         let live = inner
             .surfaces
@@ -1126,9 +1451,14 @@ impl Store {
         live.doc = drawn.doc;
         live.deltas_held = 0;
         live.actions = actions;
-        let batch = full_batch(live, drawn.state, self.catalogs);
+        let turn = self.batch_turn(id, live.row.epoch);
+        let batch = full_batch(live, drawn.state, self.catalogs, turn);
         let revision = live.row.revision;
         self.emit(&batch, false);
+        drop(inner);
+        if strip_secrets_on_disk {
+            let _ = self.wipe_after_erasure(now);
+        }
         Ok((revision, undo))
     }
 
@@ -1138,7 +1468,13 @@ impl Store {
     /// (`wire_authored`), for that is what is drawn: it leaves this device
     /// only to a target the wire reaches. In a full store it takes the place
     /// of a dismissed surface, at once, and never of a live one.
-    fn restore_beside(&self, id: &str, panel: SavedPanel, drawn: Drawn) -> Result<u64, A2uiError> {
+    fn restore_beside(
+        &self,
+        id: &str,
+        panel: SavedPanel,
+        drawn: Drawn,
+        initial_owner: &OwnerSnapshot,
+    ) -> Result<u64, A2uiError> {
         let mut inner = self.write()?;
         if inner.surfaces.contains_key(id) {
             return Err(A2uiError::internal("a random surface id came twice"));
@@ -1159,6 +1495,15 @@ impl Store {
             restored: true,
             unread_restore: 0,
         };
+        let restored_typed = panel
+            .typed
+            .clone()
+            .map(|mut map| {
+                let secrets = validate::secret_draft_paths(&drawn.definition.components);
+                validate::strip_secret_typed(&mut map, &secrets);
+                keys_in_order(map)
+            })
+            .filter(|map| !map.is_empty());
         let mut changes: Vec<Change> = given_up
             .iter()
             .map(|victim| Change::EvictSurface {
@@ -1171,8 +1516,31 @@ impl Store {
             snapshot: Some(drawn.snapshot),
             covered: 0,
         });
+        if let Some(typed) = restored_typed {
+            validate::typed_map_stored(&typed)?;
+            let json =
+                serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
+            let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+            changes.push(Change::PutTyped {
+                surface_id: id.to_owned(),
+                owner: initial_owner.owner.clone(),
+                typed: json,
+                bytes,
+                updated_at_ms: row.last_active_ms,
+            });
+        }
 
-        self.backend.commit(&changes)?;
+        // Revalidate owner snapshot inside the write lock and atomically inside
+        // the backend write transaction right before commit (C1).
+        if self.owner_snapshot()? != *initial_owner {
+            return Err(A2uiError::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "the signed-in account changed during restore; try again",
+            ));
+        }
+
+        self.backend
+            .commit_guarded(&changes, &|| self.guard_owner_snapshot(initial_owner))?;
 
         for victim in given_up {
             self.evicted(&mut inner, &victim);
@@ -1186,7 +1554,8 @@ impl Store {
             told: AtomicU64::new(0),
         };
         let revision = live.row.revision;
-        let batch = full_batch(&live, drawn.state, self.catalogs);
+        let turn = self.batch_turn(id, live.row.epoch);
+        let batch = full_batch(&live, drawn.state, self.catalogs, turn);
         inner.surfaces.insert(id.to_owned(), live);
         self.emit(&batch, false);
         Ok(revision)

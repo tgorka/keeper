@@ -25,6 +25,7 @@ type Counts = Record<string, number>;
 
 /** Marked `KEPT` by hand, and how often: where its words are kept. Each names what registers it. */
 const KEPT_BY: Record<string, [number, string]> = {
+  "components/a2ui/catalog.tsx": [1, "lib/stores/a2ui-app.ts: writesWhenAsked("],
   "components/approval/drafted-section.tsx": [1, "lib/stores/proposed-drafts.ts: words.rescue("],
   "components/approval/drafts-stone-body.tsx": [
     1,
@@ -155,7 +156,6 @@ const NAME = "one name or address in a form that goes as it is saved";
 const SETTING = "one value of a setting, in a form that goes or is emptied as it is saved";
 /** Without a mark: what is typed there and not saved is not kept, and the page says so when it is asked. */
 const SAID_NOT_TO_BE_KEPT: Record<string, [number, string]> = {
-  "components/a2ui/catalog.tsx": [1, "what is typed into an agent's panel, for its action"],
   "components/account/account-setup-sheet.tsx": [1, SETTING],
   "components/agents/session-row-menu.tsx": [1, NAME],
   "components/chat/room-people/room-people.tsx": [1, NAME],
@@ -220,7 +220,9 @@ function saysOf(tag: string): Says {
   // One field for several values, one of them a secret.
   if (/\{\.\.\.\(key === "secret" && SECRET\)\}/.test(tag)) return "SECRET";
   if (/\{\.\.\.kept\w*\.field\}/.test(tag)) return "editor";
-  const [, mark] = /\{\.\.\.(KEPT|SECRET|NOTHING_TO_KEEP)\}/.exec(tag) ?? [];
+  // Also where the field has to look whether it is so.
+  const [, mark] =
+    /\{\.\.\.(?:\(\w+ && (?=\w+\)))?(KEPT|SECRET|NOTHING_TO_KEEP)\)?\}/.exec(tag) ?? [];
   if (mark !== undefined) return mark as Says;
   if (/\{\.\.\.(?:SAVED_ON_LEAVING|savedWhen\()/.test(tag)) return "saves";
   return ASKS.test(tag) ? "asks" : "none";
