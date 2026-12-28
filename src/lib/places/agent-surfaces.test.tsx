@@ -512,6 +512,68 @@ describe("a surface that goes", () => {
     }
   });
 
+  /** By the pointer, and without one as the keyboard, a voice or a screen reader does it. */
+  const clicks = (one: HTMLElement, detail: 0 | 1) =>
+    act(async () => void fireEvent.click(one, { detail }));
+  const isOpen = () => document.querySelector("[data-a2ui-drawing]") !== null;
+  const waits = (ms: number) => act(async () => new Promise((resolve) => setTimeout(resolve, ms)));
+
+  it.each([
+    ["the pointer", 1],
+    ["no pointer", 0],
+  ] as const)("hears each press by %s on a row that did not move, while an agent opens and closes another", async (_, detail) => {
+    startA2uiSurfaces();
+    await draws("birds");
+    await draws("tides");
+    const map = onTheMap();
+    await map.stand();
+    for (let round = 0; round < 4; round += 1) {
+      await draws("third");
+      await waits(150);
+      await takes("third");
+      await clicks(row(round % 2 === 0 ? /^birds/ : /^tides/), detail);
+      expect(isOpen(), `round ${round}`).toBe(true);
+      await press(/All surfaces/);
+      await waits(150);
+    }
+  });
+
+  it.each([
+    ["the pointer", 1],
+    ["no pointer", 0],
+  ] as const)("takes no press by %s for a row that only came there: it was meant for the one that went", async (_, detail) => {
+    const { ids } = await three();
+    await takes(ids[1] ?? "");
+    await clicks(row(new RegExp(`^${ids[2]}`)), detail);
+    expect(isOpen()).toBe(false);
+    // The one above it stood there all the while.
+    await clicks(row(new RegExp(`^${ids[0]}`)), detail);
+    expect(isOpen()).toBe(true);
+    await press(/All surfaces/);
+    await ripe();
+    await clicks(row(new RegExp(`^${ids[2]}`)), detail);
+    expect(isOpen()).toBe(true);
+    // A whole panel stood under the hand: no row was there before.
+    await takes(ids[2] ?? "");
+    expect(isOpen()).toBe(false);
+    await clicks(row(new RegExp(`^${ids[0]}`)), detail);
+    expect(isOpen()).toBe(false);
+    await ripe();
+    await clicks(row(new RegExp(`^${ids[0]}`)), detail);
+    expect(isOpen()).toBe(true);
+  });
+
+  it("holds a row for a moment that got the focus from one that went, though it did not move", async () => {
+    const { ids } = await three();
+    act(() => row(new RegExp(`^${ids[2]}`)).focus());
+    await takes(ids[2] ?? "");
+    expect(document.activeElement).toHaveAttribute("data-surface-row", ids[1]);
+    await clicks(document.activeElement as HTMLElement, 0);
+    expect(isOpen()).toBe(false);
+    await clicks(row(new RegExp(`^${ids[0]}`)), 0);
+    expect(isOpen()).toBe(true);
+  });
+
   it("is read out to nobody: an agent may open and close one all day", async () => {
     startA2uiSurfaces();
     await draws("birds");
@@ -520,7 +582,9 @@ describe("a surface that goes", () => {
     await press(/All surfaces/);
     expect(screen.getByText("1 open")).toBeInTheDocument();
     const live = () =>
-      document.querySelectorAll("[data-agent-surfaces] :is([role=status], [aria-live])");
+      document.querySelectorAll(
+        "[data-agent-surfaces] :is(output, [role=status], [role=alert], [role=log], [aria-live])",
+      );
     expect(live()).toHaveLength(0);
     await takes("birds");
     expect(screen.getByText(NONE_OPEN)).toBeInTheDocument();

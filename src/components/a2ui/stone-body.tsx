@@ -116,10 +116,8 @@ export function SurfacesFace({ title, kept, onKept }: DrawnFaceProps) {
   }, [open]);
 
   useEffect(followPresses, []);
-  // When a surface went from under the person's hands: another thing stands there now. Whoever was writing writes on
-  // for a moment, and a space would press the row that has the focus.
-  const wentMs = useRef(0);
-  useGoneSurface(face, here, stone.open, open, isSeen, wentMs);
+  const moved = useRef<Moved>(new Map());
+  useGoneSurface(face, here, stone.open, open, isSeen, moved);
   useFocusOnChange(face, open);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -151,7 +149,7 @@ export function SurfacesFace({ title, kept, onKept }: DrawnFaceProps) {
       onKeyDown={onKeyDown}
     >
       {!isSeen ? null : shown === null ? (
-        <SurfaceList title={title} surfaces={here} isSettled={isSettled} wentMs={wentMs} />
+        <SurfaceList title={title} surfaces={here} isSettled={isSettled} moved={moved} />
       ) : (
         // Another surface is another panel: nothing of one reaches the next.
         <OpenSurface
@@ -168,6 +166,17 @@ const home = (face: HTMLElement | null) =>
   face?.querySelector<HTMLElement>("[data-focus-home]") ?? null;
 const rowOf = (face: HTMLElement | null, surfaceId: string) =>
   face?.querySelector<HTMLElement>(`[data-surface-row="${CSS.escape(surfaceId)}"]`) ?? null;
+
+/**
+ * When something else came under the person's hands, by row, and for the {@link ALL} where a whole panel stood there.
+ * A press right after that was meant for what was there before; and whoever was writing writes on for a moment, where
+ * a space would press the row that has the focus. A row that did not move hears every press: else an agent that
+ * opens and closes a panel all the time would keep the person from all the others.
+ */
+type Moved = Map<string, number>;
+const ALL = "";
+const movedMs = (moved: Moved, row: string): number =>
+  Math.max(moved.get(ALL) ?? 0, moved.get(row) ?? 0);
 
 /** The one that has the place of `gone` in `ids`: the next that is still `here`, else the last before it. */
 function nextOf(ids: readonly string[], gone: string, here: readonly string[]): string | null {
@@ -186,7 +195,7 @@ function useGoneSurface(
   wanted: string | null,
   open: string | null,
   isSeen: boolean,
-  wentMs: RefObject<number>,
+  moved: RefObject<Moved>,
 ): void {
   const last = useRef<{ open: string | null; ids: readonly string[] }>({ open: null, ids: [] });
   const went = useRef<{ gone: string; ids: readonly string[] } | null>(null);
@@ -194,7 +203,7 @@ function useGoneSurface(
     const was = last.current;
     if (wanted !== null && open === null && was.open === wanted) {
       went.current = { gone: wanted, ids: was.ids };
-      wentMs.current = Date.now();
+      moved.current.set(ALL, Date.now());
       openSurface(null);
       // Under a view it went from nobody's eyes, and one that moved to a slot of the map is there still.
       const isGone = a2uiApp().store.getState().surfaces[wanted] === undefined;
@@ -273,7 +282,7 @@ function useKeptScroll(find: () => HTMLElement | null, of: string): void {
 function useSteadyRows(
   surfaces: readonly A2uiSurfaceEntry[],
   list: RefObject<HTMLElement | null>,
-  wentMs: RefObject<number>,
+  moved: RefObject<Moved>,
 ) {
   const order = useRef<readonly string[]>([]);
   const here = new Map(surfaces.map((entry) => [entry.surfaceId, entry]));
@@ -283,9 +292,15 @@ function useSteadyRows(
   useLayoutEffect(() => {
     const before = order.current;
     order.current = ids;
-    if (before.some((id) => !ids.includes(id))) wentMs.current = Date.now();
+    // What stands from the place of the first that went on, stood elsewhere until now.
+    const from = before.findIndex((id) => !here.has(id));
+    if (from >= 0) {
+      for (const id of before) if (!here.has(id)) moved.current.delete(id);
+      for (const id of ids.slice(from)) moved.current.set(id, Date.now());
+    }
     if (at.current === null || ids.includes(at.current) || !isLost()) return;
     const to = nextOf(before, at.current, ids);
+    if (to !== null) moved.current.set(to, Date.now());
     at.current = null;
     const face = list.current?.parentElement ?? null;
     (to === null ? home(face) : rowOf(face, to))?.focus({ preventScroll: true });
@@ -303,14 +318,13 @@ function SurfaceList({
   title,
   surfaces,
   isSettled,
-  wentMs,
+  moved,
 }: {
   title: string;
   surfaces: readonly A2uiSurfaceEntry[];
   /** It stands: no other thing is opened in its place as the person comes. */
   isSettled: boolean;
-  /** When something of it went. */
-  wentMs: RefObject<number>;
+  moved: RefObject<Moved>;
 }) {
   const { came, fresh } = useStore(a2uiStoneStore);
   useEffect(() => (isSettled ? seeList() : undefined), [isSettled]);
@@ -320,7 +334,7 @@ function SurfaceList({
     return () => clearInterval(timer);
   }, []);
   const list = useRef<HTMLDivElement>(null);
-  const { rows, ...hears } = useSteadyRows(surfaces, list, wentMs);
+  const { rows, ...hears } = useSteadyRows(surfaces, list, moved);
   useKeptScroll(() => list.current, "");
   const heading = useId();
   return (
@@ -361,12 +375,13 @@ function SurfaceList({
                     type="button"
                     data-surface-row={surfaceId}
                     onClick={(event) => {
-                      if (!meantForAnother(wentMs.current, event)) openSurface(surfaceId);
+                      const atMs = movedMs(moved.current, surfaceId);
+                      if (!meantForAnother(atMs, event)) openSurface(surfaceId);
                     }}
                     onKeyDown={(event) => {
                       onRowKey(event);
                       // They are still writing what they wrote when their panel went.
-                      if (/^\S$/u.test(event.key)) wentMs.current = Date.now();
+                      if (/^\S$/u.test(event.key)) moved.current.set(surfaceId, Date.now());
                     }}
                     // The map draws the ring, as for every button on it.
                     className="flex w-full min-w-0 flex-col gap-0.5 rounded-md px-2 py-2 text-left hover:bg-secondary focus-visible:bg-secondary"
