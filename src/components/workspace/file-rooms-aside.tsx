@@ -25,6 +25,7 @@ import {
   type RoomViewModel,
 } from "@/components/rooms/room-view";
 import { Button } from "@/components/ui/button";
+import { GivenUp } from "@/hooks/use-kept-field";
 import { type CoreOutput, coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { formatRoomTimestamp } from "@/lib/format-time";
@@ -116,6 +117,7 @@ export const FileRoomsAside = forwardRef<FileRoomsAsideHandle, FileRoomsAsidePro
     const [selfActorId, setSelfActorId] = useState("");
     const [domainMemberIds, setDomainMemberIds] = useState<Set<string> | null>(null);
 
+    const isGivenUp = useRef(false);
     const [mode, setMode] = useState<"room" | "list" | "create">("list");
     const [activeRoomId, setActiveRoomId] = useState<string | null>(initialRoomId);
     const [goneReason, setGoneReason] = useState<"left" | "removed" | null>(null);
@@ -353,6 +355,7 @@ export const FileRoomsAside = forwardRef<FileRoomsAsideHandle, FileRoomsAsidePro
             <button
               type="button"
               onClick={() => {
+                isGivenUp.current = true;
                 if (activeRoomId && rooms.some((r) => r.id === activeRoomId)) {
                   setMode("room");
                 } else {
@@ -366,30 +369,32 @@ export const FileRoomsAside = forwardRef<FileRoomsAsideHandle, FileRoomsAsidePro
             </button>
             <span className="font-medium text-foreground">New room for this file</span>
           </div>
-          <CreateRoomForm
-            domains={[target]}
-            initialTarget={target}
-            entryId={entryId}
-            fileName={fileName}
-            initialTitle={fileName ?? undefined}
-            proposedReaders={proposedReaders}
-            readersKnown={readersKnown}
-            onCancel={() => {
-              if (activeRoomId && rooms.some((r) => r.id === activeRoomId)) {
+          <GivenUp value={isGivenUp}>
+            <CreateRoomForm
+              domains={[target]}
+              initialTarget={target}
+              entryId={entryId}
+              fileName={fileName}
+              initialTitle={fileName ?? undefined}
+              proposedReaders={proposedReaders}
+              readersKnown={readersKnown}
+              onCancel={() => {
+                if (activeRoomId && rooms.some((r) => r.id === activeRoomId)) {
+                  setMode("room");
+                } else {
+                  setMode("list");
+                }
+              }}
+              onCreated={(_createdTarget, roomId) => {
+                writeFileRoom(fKey, roomId);
+                setGoneReason(null);
+                setActiveRoomId(roomId);
                 setMode("room");
-              } else {
-                setMode("list");
-              }
-            }}
-            onCreated={(_createdTarget, roomId) => {
-              writeFileRoom(fKey, roomId);
-              setGoneReason(null);
-              setActiveRoomId(roomId);
-              setMode("room");
-              void loadRooms(false);
-            }}
-            className="min-h-0 flex-1"
-          />
+                void loadRooms(false);
+              }}
+              className="min-h-0 flex-1"
+            />
+          </GivenUp>
         </div>
       );
     }

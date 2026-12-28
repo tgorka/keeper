@@ -16,6 +16,7 @@ import {
   useState,
 } from "react";
 import { useUnkeptFile } from "@/lib/close-edits";
+import { KEPT } from "@/lib/field-marks";
 import { HeldWords } from "@/lib/kept-texts";
 import type {
   PassageComment,
@@ -284,6 +285,7 @@ export function CommentsPanel({
                 Your comment
               </label>
               <textarea
+                {...KEPT}
                 ref={inputRef}
                 id={inputId}
                 rows={3}

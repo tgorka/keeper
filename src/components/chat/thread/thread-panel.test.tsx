@@ -67,6 +67,8 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 
 import { ConversationBody, REPLY_GOES_TO_THREAD } from "@/components/chat/conversation-body";
 import { REPLY_IN_ITS_THREAD } from "@/components/chat/message-bubble";
+import { writeAllNow } from "@/lib/draft-writes";
+import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import {
   type ConversationStores,
   ConversationStoresProvider,
@@ -751,6 +753,16 @@ describe("what is not sent yet", () => {
     expect(stores.attachments.getState().pending).toEqual([]);
   });
 
+  it("does not wait for the next person who works here", async () => {
+    setOffers({ turn: 3, texts: [] });
+    open();
+    write(await openThread(), "Ana's");
+    act(() => setOffers({ turn: 4, texts: [], resetEditors: true }));
+    close();
+    expect(within(await openThread()).getByRole("textbox")).toHaveValue("");
+    resetKeptTextsForTest();
+  });
+
   it("is kept when its send fails after the thread was closed, and not when it went", async () => {
     let end: (sent: boolean) => void = () => {};
     calls.sendText.mockImplementation(
@@ -769,7 +781,12 @@ describe("what is not sent yet", () => {
       fireEvent.keyDown(within(panel).getByRole("textbox"), { key: "Enter" });
       await waitFor(() => expect(calls.sendText).toHaveBeenCalled());
       close();
+      // Nobody knows yet whether it goes, and its text stands in no field: it is kept until then.
+      expect(await writeAllNow("quit")).toBe(true);
+      expect(untold().flatMap(({ texts }) => texts)).toMatchObject([{ text: "on its way" }]);
       await act(async () => end(sent));
+      await writeAllNow("quit");
+      expect(untold().flatMap(({ texts }) => texts)).toHaveLength(sent ? 0 : 1);
       const again = await openThread();
       await waitFor(() => expect(within(again).getByRole("textbox")).toHaveValue(left));
       write(again, "");

@@ -43,6 +43,7 @@ import {
   workOn,
 } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
+import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { onInboxChanged } from "@/lib/inbox-signal";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -262,6 +263,7 @@ function asking(
         value: ask.words,
         placeholder: "A part of its name",
         change: words,
+        typed: NOTHING_TO_KEEP,
       },
     ],
     choices:
