@@ -14,6 +14,7 @@ import { newElementId } from "@/lib/keeperbook/format";
 import { TEXT_SIZES } from "@/lib/keeperbook/page-style";
 import { ELEMENT_ATTRIBUTE, type PageView } from "@/lib/keeperbook/tools";
 import { BAND_HEIGHT, type PageModel, type TextElement } from "@/lib/keeperbook/types";
+import { saysWhatItHolds } from "@/lib/not-on-disk";
 import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
 import { FloatingBar } from "./floating-bar";
@@ -114,6 +115,12 @@ export function TextEditor(props: TextEditorProps) {
     props,
   });
   live.current.props = props;
+
+  // A word the keyboard still composes is not on the page yet.
+  useEffect(
+    () => saysWhatItHolds(() => (live.current.composing ? [{ key: model, kind: "page" }] : [])),
+    [model],
+  );
 
   const draw = useCallback((words: BoxWords) => {
     const root = ref.current;

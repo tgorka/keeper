@@ -79,6 +79,7 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "window_edits_look",
     "window_edits_open",
     "window_edits_told",
+    "window_edits_counted",
     "window_report_edits",
 ];
 

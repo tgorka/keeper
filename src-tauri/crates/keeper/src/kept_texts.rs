@@ -1043,6 +1043,17 @@ impl Kept {
             .collect()
     }
 
+    /// Whoever's they are: the page that wrote each text the disk has not as it is here.
+    fn not_on_the_disk(&self) -> Vec<Page> {
+        let written = self
+            .behind
+            .iter()
+            .filter(|key| self.texts.contains_key(key));
+        written
+            .map(|key| self.writer.get(key).map_or(0, |(page, _)| *page))
+            .collect()
+    }
+
     fn waiting(&self, author: Option<&Author>) -> usize {
         self.of(author)
             .filter(|(key, _)| !self.in_an_editor(key))
@@ -1141,6 +1152,19 @@ pub(crate) fn named(dir: &Path) {
     }
 }
 
+/// The pages whose texts the disk did not take, a page for each text, as it was last: for those
+/// who must not wait for the disk.
+static REFUSED: Mutex<Vec<Page>> = Mutex::new(Vec::new());
+
+/// How many texts the disk did not take whose page is no more. Of a page that `is_open` it is the
+/// page that says so.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn refused(is_open: impl Fn(Page) -> bool) -> u32 {
+    let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    let left = refused.iter().filter(|page| !is_open(**page)).count();
+    u32::try_from(left).unwrap_or(u32::MAX)
+}
+
 /// [`Kept::waiting`] as it was last, for those who must not wait for the disk; -1 until
 /// that is known of whoever works here.
 static WAITING: AtomicI64 = AtomicI64::new(-1);
@@ -1152,6 +1176,7 @@ fn with<T>(dir: &Path, body: impl FnOnce(&mut Kept, &Turns, &Path) -> T) -> T {
     let as_it_is = turns().get_or_insert_with(|| Turns::begin(None)).clone();
     kept.follow(&as_it_is);
     let done = body(kept, &as_it_is, dir);
+    *REFUSED.lock().unwrap_or_else(PoisonError::into_inner) = kept.not_on_the_disk();
     if kept.read && as_it_is.is_known() {
         let waiting = i64::try_from(kept.waiting(as_it_is.author())).unwrap_or(i64::MAX);
         // Under the turns' lock: a count of the last person's never outlives them.

@@ -7,6 +7,8 @@
  * was in flight.
  */
 
+import { justStored, type NotOnDisk } from "@/lib/not-on-disk";
+
 const ROOM_DRAFT_PREFIX = "keeper:room-draft:";
 
 interface SimpleStorage {
@@ -61,6 +63,10 @@ export function isRoomDraftKept(key: string, text: string): boolean {
   return storage() !== fallbackStore && readRoomDraft(key) === text;
 }
 
+/** The draft for as long as it is in this page alone. */
+export const roomDraftHere = (key: string, text: string): NotOnDisk[] =>
+  isRoomDraftKept(key, text) ? [] : [{ key: `${ROOM_DRAFT_PREFIX}${key}` }];
+
 export function writeRoomDraft(key: string, text: string): void {
   const fullKey = `${ROOM_DRAFT_PREFIX}${key}`;
   try {
@@ -69,6 +75,7 @@ export function writeRoomDraft(key: string, text: string): void {
       store.removeItem(fullKey);
     } else {
       store.setItem(fullKey, text);
+      justStored(fullKey);
     }
   } catch {
     if (text.length === 0) {

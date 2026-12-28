@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { newSessionDraftChanged } from "@/lib/close-edits";
+import { NEW_SESSION, newSessionDraftChanged } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import {
   type AgentDefaultSessionVm,
@@ -198,9 +198,7 @@ agentSessionsStore.subscribe(({ newDraft }, before) => {
   // Whoever empties it, also for somebody else who works here from now on.
   newSessionDraftChanged(newDraft !== null);
   keepNew.now(
-    newDraft === null
-      ? []
-      : [{ of: "new session", name: "New agent session", text: newDraft.body }],
+    newDraft === null ? [] : [{ of: NEW_SESSION, name: "New agent session", text: newDraft.body }],
   );
 });
 

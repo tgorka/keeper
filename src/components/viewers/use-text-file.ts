@@ -350,6 +350,8 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
           `file:${source.profileOrVaultId ?? "local"}`,
           source.label,
           () => source.label,
+          source.label,
+          draftKey,
         );
         releaseHolder(fresh);
         heldRef.current = fresh;

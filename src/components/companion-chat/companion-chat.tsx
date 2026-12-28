@@ -71,6 +71,7 @@ import {
   UNKNOWN_CHAT_AUDIENCE,
 } from "./audience";
 import {
+  chatDraftHere,
   clearChatDraft,
   clearPendingSend,
   clearSentFromDraft,
@@ -742,7 +743,11 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
     }, [onOpenInCompanion, threadId]);
 
     useEffect(
-      () => writesWhenAsked(() => isChatDraftKept(threadIdRef.current, draftRef.current)),
+      () =>
+        writesWhenAsked(
+          () => isChatDraftKept(threadIdRef.current, draftRef.current),
+          () => chatDraftHere(threadIdRef.current, draftRef.current),
+        ),
       [],
     );
     const handleDraftChange = useCallback(

@@ -52,7 +52,7 @@ import { TextFileViewer } from "@/components/viewers/text-file-viewer";
 import { TextEditorSurface } from "@/components/viewers/text-viewer";
 import { GivenUp, type KeptField, useKeptField } from "@/hooks/use-kept-field";
 import { readChord } from "@/lib/chord";
-import { useUnkeptFile } from "@/lib/close-edits";
+import { IN_A_FIELD, useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import {
   dictionaryAcceptSuggestion,
@@ -371,7 +371,7 @@ export function TranscriptViewer({
   useUnkeptFile(
     editing !== null &&
       vm?.transcript.utterances.find((line) => line.id === editing)?.text !== draft,
-    path,
+    lineKey(path, editing),
     "transcript",
   );
   /** What the line said when its editor was opened. */
@@ -416,7 +416,7 @@ export function TranscriptViewer({
   if (editing !== null) line.current = editing;
   // Here and not in the line's own editor, which goes as the line is scrolled away.
   const keptLine = useKeptField({
-    of: JSON.stringify(["transcript", path, line.current]),
+    of: lineKey(path, line.current),
     name: `Transcript line: ${edited === undefined ? path : lineName(path, edited)}`,
     text: editing === null ? null : draft,
     base: said,
@@ -1277,6 +1277,8 @@ function LineMenu({
     </DropdownMenu>
   );
 }
+/** What the changed words of a line are kept and counted as. */
+const lineKey = (path: string, line: string | null) => JSON.stringify(["transcript", path, line]);
 /** What a line is called in the list of unsaved texts: its file, and when it is said. */
 const lineName = (path: string, { start }: Utterance) =>
   `${path.split(/[\\/]/).pop() || path}, ${clock(start)}`;
@@ -1491,7 +1493,7 @@ function SpeakerNameForm({
 }) {
   const initial = mode === "rename" ? speakerName(speaker) : "";
   const [name, setName] = useState(initial);
-  useUnkeptFile(name !== initial, undefined, "transcript");
+  useUnkeptFile(name !== initial, IN_A_FIELD, "transcript");
   return (
     <form
       className="flex min-w-0 flex-wrap items-center gap-2"
@@ -1561,7 +1563,7 @@ function AddSpeaker({
   const [open, setOpen] = useState(false);
   const [origin, setOrigin] = useState<TrackOrigin>(origins[0] ?? "mixed");
   const [label, setLabel] = useState("");
-  useUnkeptFile(open && label !== "", undefined, "transcript");
+  useUnkeptFile(open && label !== "", IN_A_FIELD, "transcript");
   if (!open)
     return (
       <Button size="xs" variant="ghost" disabled={busy} onClick={() => setOpen(true)}>
@@ -1672,10 +1674,11 @@ function InsertPanel({
 }) {
   const [speakerId, setSpeakerId] = useState(utterance.speaker);
   const [text, setText] = useState("");
-  useUnkeptFile(text !== "", undefined, "transcript");
+  const of = JSON.stringify(["transcript line after", path, utterance.id]);
+  useUnkeptFile(text !== "", of, "transcript");
   const kept = useKeptField(
     {
-      of: JSON.stringify(["transcript line after", path, utterance.id]),
+      of,
       name: `New transcript line after ${lineName(path, utterance)}`,
       text,
     },

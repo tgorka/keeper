@@ -444,7 +444,8 @@ describe("RoomView", () => {
     fireEvent.change(screen.getByLabelText("Opening message"), {
       target: { value: "First line offline" },
     });
-    expect(editCounts()).toMatchObject({ drafts: 1, kinds: ["room"] });
+    // Its title and its opening message.
+    expect(editCounts()).toMatchObject({ drafts: 2, kinds: ["room"] });
     fireEvent.click(screen.getByRole("button", { name: "Create room" }));
 
     await waitFor(() => {

@@ -3967,6 +3967,17 @@ export async function windowEditsTold(
   await invoke<void>("window_edits_told", payload);
 }
 
+/** What this page holds in `turn` that is not safe on this disk, as it was when it heard `token`. */
+export async function windowEditsCounted(
+  page: number,
+  token: number,
+  turn: number,
+  files: number,
+  drafts: number,
+): Promise<void> {
+  await invoke<void>("window_edits_counted", { page, token, turn, files, drafts });
+}
+
 /** Start keeper anew, for an update that is installed: everything is written and put away first. */
 export async function windowRelaunch(): Promise<void> {
   await invoke<void>("window_relaunch");

@@ -17,6 +17,7 @@ import { flushSync } from "react-dom";
 import { keptDraftsChanged } from "./close-edits";
 import { followEnds, isEnded } from "./kept-accounts";
 import { HeldWords, markPreAnswerEdit, type Turn, turnNow } from "./kept-texts";
+import { saysWhatItHolds } from "./not-on-disk";
 
 /** Unsaved text and what it belongs to: a key no other thing a person edits has. */
 export interface Unsaved {
@@ -50,6 +51,17 @@ interface MountedDraft {
 const kept = new Map<string, KeptDraft>();
 /** Mounted `useKeptDraft` editors, snapshotted on turn transitions so pre-answer edits survive under `UNKNOWN`. */
 const mounted = new Set<MountedDraft>();
+// What stands in an open editor, until this disk has it.
+saysWhatItHolds(() =>
+  [...mounted].flatMap(({ latest, words, version }) => {
+    const typed = latest.current();
+    if (typed === null) return [];
+    const isKept = (typed.words ?? words).isOnDisk(typed.version ?? version.current.n);
+    return isKept && (typed.words !== undefined || version.current.text === typed.text)
+      ? []
+      : [{ key: typed.key, kind: typed.kind }];
+  }),
+);
 /** Which opening synchronously reserved a draft for its own StrictMode double-effect replay. */
 const takenBy = new WeakMap<KeptDraft, object>();
 let leaving = false;

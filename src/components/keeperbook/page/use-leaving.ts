@@ -21,6 +21,8 @@ export interface Leaving {
    * answer whether it came to something; what fails did not.
    */
   busyWith<T>(work: Promise<T>, came: (answer: T) => boolean): Promise<T>;
+  /** Whether any of that work is under way. */
+  isBusy(): boolean;
   /** Ends the text at once and waits for that work, not for ever; whether it ended, and all of it came to something. Asks nobody. */
   putDown(): Promise<boolean>;
   /**
@@ -160,5 +162,6 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
   }, [unkept, ask]);
   const stay = useCallback(() => ask(null)?.stay?.(), [ask]);
   const goAnyway = useCallback(() => ask(null)?.go ?? null, [ask]);
-  return { asked, stay, goAnyway, busyWith, putDown, leave, canLeave };
+  const isBusy = useCallback(() => work.current.size > 0, []);
+  return { asked, stay, goAnyway, busyWith, isBusy, putDown, leave, canLeave };
 }

@@ -10,6 +10,7 @@ import { logFailure } from "@/lib/failure";
 import * as core from "@/lib/ipc/client";
 import type { FailedDraftVm } from "@/lib/ipc/gen/FailedDraftVm";
 import { type Turn, turnNow } from "@/lib/kept-texts";
+import { type Holds, saysWhatItHolds } from "@/lib/not-on-disk";
 
 /**
  * Whether each change of a draft in this window goes to Rust as it is made, and not shortly after. The
@@ -25,12 +26,15 @@ const waiting = new Set<(reason: FlushReason) => unknown>();
 
 /**
  * `write` writes what its composer still waits to write, whenever {@link writeAllNow} asks, until the answer is called. One that
- * answers `false`, or fails, says that not all of it is kept; any other answer says that it is.
+ * answers `false`, or fails, says that not all of it is kept; any other answer says that it is. `holds` says without writing what
+ * would have to be written: whether keeper may be closed now is asked of it (`not-on-disk.ts`).
  */
-export function writesWhenAsked(write: (reason: FlushReason) => unknown): () => void {
+export function writesWhenAsked(write: (reason: FlushReason) => unknown, holds: Holds): () => void {
   waiting.add(write);
+  const saysNoMore = saysWhatItHolds(holds);
   return () => {
     waiting.delete(write);
+    saysNoMore();
   };
 }
 
@@ -85,6 +89,10 @@ const failedFollowers = new Set<() => void>();
 let queuedChatRevision = 0;
 let startedChatRevision = 0;
 const keyOf = (accountId: string, roomId: string) => `${accountId}\u0000${roomId}`;
+/** What a chat's draft is counted as, before its write is asked for and until Rust has it. */
+export const chatDraftKey = (accountId: string, roomId: string) =>
+  `chat:${keyOf(accountId, roomId)}`;
+saysWhatItHolds(() => [...chats.keys(), ...failed.keys()].map((key) => ({ key: `chat:${key}` })));
 const defaultChatLabel = (roomId: string) => `Chat draft (${roomId})`;
 
 /** Record that a composer queued a new debounced draft awaiting flush. */

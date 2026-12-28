@@ -56,9 +56,13 @@ export function accountLeft(accountId: string): void {
   }
 }
 
-writesWhenAsked(() => {
-  for (const { words, text, version } of between.values()) words.rescue(text, version, true);
-});
+writesWhenAsked(
+  () => {
+    for (const { words, text, version } of between.values()) words.rescue(text, version, true);
+  },
+  () =>
+    [...between].flatMap(([key, { words, version }]) => (words.isOnDisk(version) ? [] : [{ key }])),
+);
 keptTextsStore.subscribe((now, before) => {
   // Somebody else works here: none of it comes back to them.
   if (now.editors === before.editors) return;

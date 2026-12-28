@@ -45,6 +45,7 @@ import {
 } from "@/lib/ipc/client";
 import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { HeldWords } from "@/lib/kept-texts";
+import { saysWhatItHolds } from "@/lib/not-on-disk";
 import { runAgentCommand } from "@/lib/stores/agent-commands";
 import { agentSessionsStore, useAgentSessionsStore } from "@/lib/stores/agent-sessions";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -131,6 +132,11 @@ export function SessionView({
       sending.current -= 1;
     }
   };
+  // Nor is it anywhere else until the server has it.
+  useEffect(
+    () => saysWhatItHolds(() => (sending.current > 0 ? [{ key: draftKey }] : [])),
+    [draftKey],
+  );
   const openingToken = useRef({});
   const vmNameRef = useRef<string | undefined>(undefined);
   vmNameRef.current = vm?.displayName || vm?.title || undefined;

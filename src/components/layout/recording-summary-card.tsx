@@ -416,13 +416,14 @@ export function RecordingSummaryCard({
   // compare to, and sending a write from an unread editor would save the empty
   // seed over whatever is really in the file.
   const detailsChanged = stored !== null && !sameDetails(details, detailsOf(stored));
-  useUnkeptFile(editing && (titleChanged || detailsChanged), effectiveFolder, "recording");
+  const of = JSON.stringify(["recording", sessionFolder]);
+  useUnkeptFile(editing && (titleChanged || detailsChanged), of, "recording");
   // Nothing to send when neither half changed (an empty title field on an
   // untitled session is exactly that case), and nothing to send twice while a
   // save is in flight.
   const saveDisabled = saving || (!titleChanged && !detailsChanged);
   const kept = useKeptField({
-    of: JSON.stringify(["recording", sessionFolder]),
+    of,
     name: `Details of ${named ? `“${effectiveTitle}”` : "a recording"}`,
     text: editing ? metaText({ ...details, title: draft }) : null,
     base: metaText({

@@ -7,6 +7,8 @@
  * same `commandId` and T3 applies it at most once.
  */
 
+import { justStored, type NotOnDisk } from "@/lib/not-on-disk";
+
 const DRAFT_PREFIX = "keeper:companion-chat-draft:";
 const PENDING_PREFIX = "keeper:companion-chat-pending:";
 const HANDOVER_PREFIX = "keeper:companion-chat-handover:";
@@ -66,6 +68,10 @@ export function isChatDraftKept(threadId: string, text: string): boolean {
   return storage() !== fallbackStore && readChatDraft(threadId) === text;
 }
 
+/** The draft for as long as it is in this page alone. */
+export const chatDraftHere = (threadId: string, text: string): NotOnDisk[] =>
+  isChatDraftKept(threadId, text) ? [] : [{ key: `${DRAFT_PREFIX}${threadId}` }];
+
 export function writeChatDraft(threadId: string, text: string): void {
   try {
     const store = storage();
@@ -74,6 +80,7 @@ export function writeChatDraft(threadId: string, text: string): void {
       store.removeItem(`${DRAFT_PREFIX}${threadId}`);
     } else {
       store.setItem(`${DRAFT_PREFIX}${threadId}`, text);
+      justStored(`${DRAFT_PREFIX}${threadId}`);
     }
   } catch {
     // Storage unavailable or full; keep the draft in memory.

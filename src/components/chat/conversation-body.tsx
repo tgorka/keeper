@@ -441,18 +441,21 @@ export function ConversationBody({
     if (!inThread) {
       return;
     }
-    const remove = answersForThread(() => {
-      const { pending, submitting } = composer.getState();
-      const files = tray.getState();
-      return (
-        submitting !== null ||
-        underWay.current > 0 ||
-        files.pending.length > 0 ||
-        files.reading > 0 ||
-        // An edit's text is its message's: what it set aside is what is not sent.
-        (pending?.mode === "edit" ? beforeEdit : unsent).current.trim() !== ""
-      );
-    });
+    const remove = answersForThread(
+      () => {
+        const { pending, submitting } = composer.getState();
+        const files = tray.getState();
+        return (
+          submitting !== null ||
+          underWay.current > 0 ||
+          files.pending.length > 0 ||
+          files.reading > 0 ||
+          // An edit's text is its message's: what it set aside is what is not sent.
+          (pending?.mode === "edit" ? beforeEdit : unsent).current.trim() !== ""
+        );
+      },
+      () => threadText(accountId ?? "", roomId ?? "", timeline.getState().thread),
+    );
     const files = tray.subscribe(reportThreads);
     const sending = composer.subscribe(reportThreads);
     return () => {
@@ -460,7 +463,7 @@ export function ConversationBody({
       sending();
       remove();
     };
-  }, [inThread, composer, tray]);
+  }, [inThread, composer, tray, timeline, accountId, roomId]);
 
   // The body to prefill the composer with when entering edit mode (the target
   // message's current body), or `null` outside edit.

@@ -20,7 +20,7 @@ import { writesWhenAsked } from "@/lib/draft-writes";
 import { sayFailure } from "@/lib/failure";
 import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
-import { accountLeft } from "@/lib/kept-between";
+import { accountLeft, threadText } from "@/lib/kept-between";
 import { keptTextsStore } from "@/lib/kept-texts";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
 import { replyPreviewOf } from "@/lib/stores/composer";
@@ -182,7 +182,11 @@ interface GivenBack {
 }
 
 // The files are in this page alone; what was written waits in `kept-between.ts` as well.
-writesWhenAsked(() => [...waiting.values()].flat().every(({ files = 0 }) => files === 0));
+writesWhenAsked(
+  () => [...waiting.values()].flat().every(({ files = 0 }) => files === 0),
+  // `reportThreads` says it as it changes.
+  () => [],
+);
 keptTextsStore.subscribe((now, before) => {
   if (now.editors === before.editors) return;
   // Somebody else works here: what was typed before them is kept for whoever typed it, and waits for nobody.
@@ -194,12 +198,12 @@ keptTextsStore.subscribe((now, before) => {
   reportThreads();
 });
 
-/** Each open thread's word whether something stands there that is not sent. */
-const threads = new Set<() => boolean>();
+/** Each open thread's word whether something stands there that is not sent, and what its text is kept as. */
+const threads = new Map<() => boolean, () => string>();
 
-/** `unsent` answers for an open thread until the answer is called: its text is no draft of the room's. */
-export function answersForThread(unsent: () => boolean): () => void {
-  threads.add(unsent);
+/** `unsent` answers for an open thread until the answer is called: its text, kept as `of`, is no draft of the room's. */
+export function answersForThread(unsent: () => boolean, of: () => string): () => void {
+  threads.set(unsent, of);
   reportThreads();
   return () => {
     threads.delete(unsent);
@@ -212,16 +216,22 @@ export function answersForThread(unsent: () => boolean): () => void {
  * again: it goes with the page (D-53).
  */
 export function waitsHere(): boolean {
-  return waitingCount() > 0;
+  return waitingTexts().length > 0;
 }
 
-function waitingCount() {
-  return waiting.size + [...threads].filter((unsent) => unsent()).length;
+/** What waits for a place, and what stands in an open thread, by what its text is kept as. */
+function waitingTexts(): string[] {
+  const places = [...waiting.keys()].map((key) => {
+    const [accountId, roomId, ...thread] = key.split(" ");
+    return threadText(accountId, roomId, thread.length === 0 ? null : thread.join(" "));
+  });
+  const open = [...threads].flatMap(([unsent, of]) => (unsent() ? [of()] : []));
+  return [...new Set([...places, ...open])];
 }
 
 /** Open and put-aside thread composers share one source of truth with the quit question. */
 export function reportThreads() {
-  threadDraftsChanged(waitingCount());
+  threadDraftsChanged(waitingTexts());
 }
 
 /** Each shown conversation's take of the restores waiting for its room. */

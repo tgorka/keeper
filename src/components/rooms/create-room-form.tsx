@@ -67,13 +67,17 @@ export function CreateRoomForm({
   const [title, setTitle] = useState(untitled);
   const [selectedInvites, setSelectedInvites] = useState<string[]>([]);
   const [openingMessage, setOpeningMessage] = useState("");
-  useUnkeptFile(title !== untitled || openingMessage !== "", undefined, "room");
+  const [titleKey, messageKey] = ["title", "message"].map((part) =>
+    JSON.stringify(["new room", entryId, part]),
+  );
+  useUnkeptFile(title !== untitled, titleKey, "room");
+  useUnkeptFile(openingMessage !== "", messageKey, "room");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const where = `New room in ${target?.domain ?? "keeper"}`;
   const keptTitle = useKeptField(
     {
-      of: JSON.stringify(["new room", entryId, "title"]),
+      of: titleKey,
       name: `${where}: title`,
       text: title,
       base: untitled,
@@ -82,7 +86,7 @@ export function CreateRoomForm({
   );
   const keptMessage = useKeptField(
     {
-      of: JSON.stringify(["new room", entryId, "message"]),
+      of: messageKey,
       name: `${where}: opening message`,
       text: openingMessage,
     },

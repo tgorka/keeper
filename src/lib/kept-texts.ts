@@ -25,6 +25,7 @@ import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
 import type { TextEndVm } from "@/lib/ipc/gen/TextEndVm";
 import { followEnds, isEnded } from "@/lib/kept-accounts";
 import { hasKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
+import { type NotOnDisk, saysWhatItHolds } from "@/lib/not-on-disk";
 import { type KeptLeafDraft, leafDraftKey, leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import type { PassageComment } from "@/lib/viewers/comment-types";
 
@@ -144,8 +145,14 @@ type Words = Omit<KeptTextVm, "id" | "at">;
 /** The one value that has a text, by the text's id: whoever had it before writes another one from then on. */
 const holders = new Map<string, OneText>();
 
+// It is told to Rust as it is typed, and is on the disk once Rust says so.
+saysWhatItHolds(() => [...texts.keys()].map((id) => holders.get(id)?.counts ?? { key: id }));
+
 /** One text from its first word on, until it is saved or given up: what every value here has. */
-class OneText {
+abstract class OneText {
+  /** What it is counted as while the disk has it not: once, whoever else speaks of it. */
+  abstract get counts(): NotOnDisk;
+
   readonly #turn = turnFromHere();
   #kept: KeptTextVm | null = null;
   /** Put back from the disk, and nobody wrote on it since. */
@@ -293,6 +300,7 @@ export class HeldFile extends OneText {
       entryId,
       () => `Comments on ${this.name}`,
       nodeId,
+      this.#key,
     );
     // What was left unsaved in this file goes on here, and whoever had it has it no more.
     const previous = present.get(this.#key);
@@ -310,6 +318,10 @@ export class HeldFile extends OneText {
   }
   get #isPresent() {
     return present.get(this.#key) === this;
+  }
+
+  get counts(): NotOnDisk {
+    return { key: this.#key, kind: "file" };
   }
 
   /** This editor unmounted or moved to another file: refuse any late claim/putBack from it. */
@@ -368,6 +380,7 @@ export class HeldFile extends OneText {
     }
     [this.entryId, this.nodeId] = [entryId, nodeId];
     this.#comments.entryId = entryId;
+    this.#comments.countedAs = this.#key;
     this.#comments.nodeId = nodeId;
     if (!wasPresent) return;
     if (!present.has(this.#key)) present.set(this.#key, this);
@@ -450,8 +463,15 @@ export class HeldWords extends OneText {
     public entryId: string,
     readonly nameOf: (text: string) => string,
     public nodeId: string = entryId,
+    /** The key by which its editor counts it, where that is not `entryId`. */
+    public countedAs?: string,
   ) {
     super();
+  }
+
+  get counts(): NotOnDisk {
+    const isOfAFile = /^(?:note|comments|file|recording|node)\b/.test(this.domain);
+    return { key: this.countedAs ?? this.entryId, kind: isOfAFile ? "file" : undefined };
   }
 
   /** These could not be written. `held`: an editor has them still. */
@@ -463,6 +483,11 @@ export class HeldWords extends OneText {
     const { domain, entryId, nodeId } = this;
     const name = this.nameOf(text);
     this.keep({ version, domain, entryId, nodeId, name, text, baseText }, held);
+  }
+
+  /** Whether this disk has what was typed up to `version`, and offers it again after a start. */
+  isOnDisk(version: number): boolean {
+    return this.kept !== null && this.kept.version >= version && !texts.has(this.kept.id);
   }
 
   /** What was typed up to `version` is written after all; what is newer stays kept. */

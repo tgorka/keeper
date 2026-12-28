@@ -269,6 +269,8 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
             "recording",
             resolved.sessionId,
             () => `Recording note: ${resolved.filename}`,
+            resolved.sessionId,
+            draftKey(resolved.sessionId),
           );
           editVersion.current = 0;
         }
@@ -365,20 +367,24 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: reads latest values from refs so registration stays stable.
   useEffect(
     () =>
-      writesWhenAsked(() => {
-        const stubNow = stubRef.current;
-        const body = words.current;
-        const held = heldRef.current;
-        if (
-          stubNow === null ||
-          outcomeRef.current !== null ||
-          (body === committedBody.current && !inFlight.current.has(stubNow.sessionId))
-        ) {
-          return;
-        }
-        const version = editVersion.current || 1;
-        held?.rescue(body, version, stillShown()(), base.current);
-      }),
+      writesWhenAsked(
+        () => {
+          const stubNow = stubRef.current;
+          const body = words.current;
+          const held = heldRef.current;
+          if (
+            stubNow === null ||
+            outcomeRef.current !== null ||
+            (body === committedBody.current && !inFlight.current.has(stubNow.sessionId))
+          ) {
+            return;
+          }
+          const version = editVersion.current || 1;
+          held?.rescue(body, version, stillShown()(), base.current);
+          // While it stands here `useKeptDraft` above counts it.
+        },
+        () => [],
+      ),
     [],
   );
 

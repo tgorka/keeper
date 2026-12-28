@@ -24,6 +24,7 @@ export class Window {
     private readonly shelves: typeof import("./shelf-data"),
     private readonly senders: typeof import("./send-waiting"),
     private readonly writes: typeof import("@/lib/draft-writes"),
+    private readonly counts: typeof import("@/lib/close-edits"),
   ) {}
 
   /** What sends the work of closed pages; it ends with the window. */
@@ -45,6 +46,10 @@ export class Window {
   /** keeper quits or locks, and asks every window: whether it says that nothing of it would be lost. */
   asked(): Promise<boolean> {
     return this.writes.writeAllNow("lock");
+  }
+  /** What this window has at this moment that is not safe on this disk. */
+  counted(): { files: number; drafts: number } {
+    return this.counts.countNow();
   }
 
   get client(): CoreClient {
@@ -169,7 +174,8 @@ export class Device {
     await import("@/components/viewers/live/live-file");
     await import("../page-model");
     const writes = await import("@/lib/draft-writes");
-    const window = new Window(this, pages, shelves, senders, writes);
+    const counts = await import("@/lib/close-edits");
+    const window = new Window(this, pages, shelves, senders, writes, counts);
     this.windows.push(window);
     return window;
   }

@@ -7,17 +7,19 @@
 //! number: a report of a page that is no more, or one that a newer has overtaken,
 //! changes nothing here. Until its first report a window is unknown, not empty.
 //!
+//! `keeper-cli`'s close check asks every page anew ([`totals`]): what a page reports is what
+//! the quit question names, and not all that this disk has not got at one moment.
+//!
 //! Counts and kinds alone are asked for by others. The texts a report brings go to
 //! [`crate::kept_texts`] and no further.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-#[cfg(desktop)]
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_core::vm::{IpcError, IpcErrorCode, VoiceStateVm};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use ts_rs::TS;
@@ -45,6 +47,7 @@ pub enum Kind {
     Approval,
     Rules,
     Room,
+    Dictation,
 }
 
 /// What one page holds now, and what changed in its texts since it was heard last.
@@ -57,8 +60,7 @@ pub struct EditReport {
     seq: u32,
     /// The turn in which all of this began ([`crate::authors`]).
     turn: Turn,
-    files: u32,
-    drafts: u32,
+    /// What the quit question names of it. How much it is a page says only when it is asked.
     kinds: BTreeSet<Kind>,
     #[serde(default)]
     texts: Vec<KeptTextVm>,
@@ -137,6 +139,13 @@ pub enum EditsWordVm {
     Look {
         turn: Turn,
     },
+    // Say at once with these two, and write nothing for it, what this page has that is not
+    // safe on this disk ([`window_edits_counted`]).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    Count {
+        page: u32,
+        token: u32,
+    },
 }
 
 /// Why pages are asked to flush unsaved drafts.
@@ -168,17 +177,24 @@ pub(crate) struct FlushReport {
 
 type Hears = Box<dyn Fn(EditsWordVm) -> bool + Send>;
 
-struct Edits {
+/// What a page has at the moment it was asked with `token`, in the turn it then was.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct Counted {
+    token: u32,
+    turn: Turn,
     files: u32,
     drafts: u32,
-    #[cfg_attr(not(desktop), allow(dead_code))]
-    kinds: BTreeSet<Kind>,
 }
 
 struct Page {
     number: u32,
     seq: u32,
-    edits: Option<Edits>,
+    /// What it reported last, in this turn.
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    edits: Option<BTreeSet<Kind>>,
+    /// Its last answer to [`EditsWordVm::Count`].
+    counted: Option<Counted>,
     /// Last flush token sent to this page (so newly opened pages mid-flush receive it too).
     #[cfg_attr(not(desktop), allow(dead_code))]
     sent: u32,
@@ -195,18 +211,20 @@ struct Page {
     hears: Hears,
 }
 
-/// What every window would lose at once.
+/// What the windows hold that is not safe on this disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Totals {
     pub files: u32,
     pub drafts: u32,
-    /// Texts kept on the disk since an earlier run that nobody wrote on since: a stop
-    /// costs them nothing.
-    pub waiting_files: u32,
 }
 
 static PAGES: Mutex<BTreeMap<String, Page>> = Mutex::new(BTreeMap::new());
 static NUMBERS: AtomicU32 = AtomicU32::new(0);
+/// The question every page was asked last.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+static QUESTIONS: AtomicU32 = AtomicU32::new(0);
+/// A page answered it, or is no more.
+static ANSWERED: Condvar = Condvar::new();
 
 fn pages() -> MutexGuard<'static, BTreeMap<String, Page>> {
     PAGES.lock().unwrap_or_else(PoisonError::into_inner)
@@ -244,9 +262,14 @@ fn say_to_look() {
 
 /// Tell every page. One that does not hear any more is no more, and lets go of its texts.
 fn say(word: impl Fn(&Page) -> EditsWordVm) {
+    say_to(|_| true, word);
+}
+
+/// [`say`] to the windows of these labels.
+fn say_to(whom: impl Fn(&str) -> bool, word: impl Fn(&Page) -> EditsWordVm) {
     let mut gone = Vec::new();
-    pages().retain(|_, page| {
-        let hears = (page.hears)(word(page));
+    pages().retain(|label, page| {
+        let hears = !whom(label) || (page.hears)(word(page));
         if !hears {
             gone.push(page.number);
         }
@@ -302,6 +325,7 @@ fn opened(label: &str, hears: Hears) -> (u32, Option<u32>) {
         number,
         seq: 0,
         edits: None,
+        counted: None,
         sent: 0,
         told: 0,
         told_turn: kept_texts::turn(),
@@ -332,11 +356,7 @@ fn counted(label: &str, report: &EditReport) {
     page.seq = report.seq;
     // One that was on its way when somebody else began to work here is not of theirs.
     if report.turn == kept_texts::turn() {
-        page.edits = Some(Edits {
-            files: report.files,
-            drafts: report.drafts,
-            kinds: report.kinds.clone(),
-        });
+        page.edits = Some(report.kinds.clone());
     }
 }
 
@@ -610,6 +630,39 @@ pub fn window_edits_told(
         failed.unwrap_or_default(),
         turn,
     );
+}
+
+/// What the page has at this moment that is not safe on this disk: its answer to
+/// [`EditsWordVm::Count`], in the `turn` it is.
+#[tauri::command]
+pub fn window_edits_counted(
+    webview: tauri::Webview,
+    page: u32,
+    token: u32,
+    turn: Turn,
+    files: u32,
+    drafts: u32,
+) {
+    answered(
+        webview.label(),
+        page,
+        Counted {
+            token,
+            turn,
+            files,
+            drafts,
+        },
+    );
+}
+
+fn answered(label: &str, number: u32, now: Counted) {
+    let mut pages = pages();
+    if let Some(page) = pages.get_mut(label).filter(|page| page.number == number) {
+        if page.counted.is_none_or(|last| last.token < now.token) {
+            page.counted = Some(now);
+        }
+    }
+    ANSWERED.notify_all();
 }
 
 fn told(
@@ -910,22 +963,32 @@ fn is_written_in(label: &str) -> bool {
 }
 
 /// Whether one of the windows named did not say what it holds, or not that all of it was
-/// written when it was told `token`: it may hold something, and a person is asked.
+/// written when it was told `token`: it may hold something, and a person is asked. So they are
+/// for what the disk refused of a window that is gone.
 #[cfg(desktop)]
 pub(crate) fn unsure<'a>(token: u32, mut labels: impl Iterator<Item = &'a String>) -> bool {
     let pages = pages();
-    labels.any(|label| match pages.get(label) {
-        Some(page) if page.told == token => !page.all || page.edits.is_none(),
-        _ => is_written_in(label),
-    })
+    refused_of_closed(&pages) > 0
+        || labels.any(|label| match pages.get(label) {
+            Some(page) if page.told == token => !page.all || page.edits.is_none(),
+            _ => is_written_in(label),
+        })
+}
+
+/// How many texts the disk refused whose window is gone. What it refused of the others they
+/// say themselves.
+#[cfg_attr(not(desktop), allow(dead_code))]
+fn refused_of_closed(pages: &BTreeMap<String, Page>) -> u32 {
+    kept_texts::refused(|page| pages.values().any(|open| open.number == page))
 }
 
 /// What a person would lose, in words for the quit question.
 #[cfg(desktop)]
 pub(crate) fn at_risk() -> Vec<&'static str> {
+    let is_dictated = is_dictated(&crate::voice_ipc::voice_snapshot());
     let pages = pages();
     let edits = pages.values().filter_map(|page| page.edits.as_ref());
-    let kinds: BTreeSet<_> = edits.flat_map(|edits| &edits.kinds).collect();
+    let kinds: BTreeSet<_> = edits.flatten().collect();
     kinds
         .into_iter()
         .map(|kind| match kind {
@@ -940,49 +1003,102 @@ pub(crate) fn at_risk() -> Vec<&'static str> {
             Kind::Attachments => "unsent attachments",
             Kind::Transcript => "transcript edits",
             Kind::Recording => "recording details",
-            Kind::Approval => "approval edits",
+            Kind::Approval => "changes to messages waiting for approval",
             Kind::Rules => "rules for agents",
-            Kind::Room => "a room that is not made yet",
+            Kind::Room => "a new room",
+            Kind::Dictation => DICTATION,
         })
+        .chain(is_dictated.then_some(DICTATION))
         .collect()
+}
+
+#[cfg(desktop)]
+const DICTATION: &str = "a dictation that is not text yet";
+
+/// Whether somebody speaks to keeper and their words are not text yet, or stand nowhere but
+/// in memory. That the microphone waits for its phrase is no dictation.
+#[cfg_attr(not(desktop), allow(dead_code))]
+fn is_dictated(voice: &VoiceStateVm) -> bool {
+    matches!(
+        voice,
+        VoiceStateVm::Listening { .. } | VoiceStateVm::Heard { .. }
+    )
 }
 
 /// Window `label` is gone. Its texts stay on the disk but for those it said were saved
 /// or discarded, and are offered again.
 #[cfg(desktop)]
 pub(crate) fn gone(label: &str) {
-    if let Some(page) = pages().remove(label) {
+    let page = pages().remove(label);
+    ANSWERED.notify_all();
+    if let Some(page) = page {
         let_go(vec![page.number]);
     }
 }
 
-/// What the windows named hold together: `None` while one that a person writes in has not
-/// reported yet, or the kept texts were not read.
-#[cfg_attr(not(desktop), allow(dead_code))] // The lock asks, and `keeper-cli`'s close check.
-pub(crate) fn totals<'a>(labels: impl Iterator<Item = &'a str>) -> Option<Totals> {
+/// What the windows named have at this moment that is not safe on this disk, and what it refused
+/// of windows that are gone. Every page is asked now and says it itself: `None` where one that a
+/// person writes in does not within `within`, or keeper does not know yet who works here.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) fn totals<'a>(
+    labels: impl Iterator<Item = &'a str>,
+    within: Duration,
+) -> Option<Totals> {
+    let by = Instant::now() + within;
     // Behind the lock a window without a page shows the lock page alone: nothing can be
     // written there, and what was is on the disk.
     let locked = crate::window_lock::is_locked();
-    let pages = pages();
-    let labels: Vec<_> = labels
-        .filter(|label| is_written_in(label) && !(locked && !pages.contains_key(*label)))
-        .collect();
-    let waiting_files = match kept_texts::waiting() {
-        // Nobody is there yet to read them for.
-        None if locked && labels.is_empty() => 0,
-        waiting => waiting?,
+    let labels: Vec<_> = {
+        let pages = pages();
+        labels
+            .filter(|label| is_written_in(label) && !(locked && !pages.contains_key(*label)))
+            .collect()
     };
+    // Behind the lock no page may say anything; before it, nobody is there yet to read the
+    // kept texts for.
+    let is_known = if locked {
+        labels.is_empty()
+    } else {
+        kept_texts::waiting().is_some()
+    };
+    if !is_known {
+        return None;
+    }
+    let is_dictated = is_dictated(&crate::voice_ipc::voice_snapshot());
+    let token = QUESTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    say_to(
+        |label| labels.contains(&label),
+        |page| EditsWordVm::Count {
+            page: page.number,
+            token,
+        },
+    );
+    let waits = |pages: &mut BTreeMap<String, Page>| {
+        // One that is no more answers nothing: that is known at once.
+        labels.iter().all(|label| pages.contains_key(*label))
+            && labels.iter().any(|label| {
+                let page = pages.get(*label);
+                page.is_some_and(|page| page.counted.is_none_or(|now| now.token < token))
+            })
+    };
+    let left = by.saturating_duration_since(Instant::now());
+    let (pages, _) = ANSWERED
+        .wait_timeout_while(pages(), left, waits)
+        .unwrap_or_else(PoisonError::into_inner);
+    let turn = kept_texts::turn();
     let none = Totals {
-        files: 0,
-        drafts: 0,
-        waiting_files,
+        files: refused_of_closed(&pages),
+        drafts: u32::from(is_dictated),
     };
     labels.into_iter().try_fold(none, |all, label| {
-        let edits = pages.get(label)?.edits.as_ref()?;
+        let now = pages.get(label)?.counted?;
+        // Somebody else came to work here since: what was said is not of now.
+        if now.token < token || now.turn != turn {
+            return None;
+        }
         Some(Totals {
-            files: all.files.checked_add(edits.files)?,
-            drafts: all.drafts.checked_add(edits.drafts)?,
-            ..all
+            files: all.files.checked_add(now.files)?,
+            drafts: all.drafts.checked_add(now.drafts)?,
         })
     })
 }
@@ -991,21 +1107,20 @@ pub(crate) fn totals<'a>(labels: impl Iterator<Item = &'a str>) -> Option<Totals
 mod tests {
     use super::*;
 
-    fn report(page: u32, seq: u32, files: u32, kinds: &[Kind]) -> EditReport {
+    fn report(page: u32, seq: u32, kinds: &[Kind]) -> EditReport {
         EditReport {
             page,
             seq,
             turn: kept_texts::turn(),
-            files,
             kinds: kinds.iter().copied().collect(),
             ..EditReport::default()
         }
     }
 
-    fn files(label: &str) -> Option<u32> {
+    fn reported(label: &str) -> Option<Vec<Kind>> {
         let pages = pages();
-        let edits = pages.get(label)?.edits.as_ref()?;
-        Some(edits.files)
+        let kinds = pages.get(label)?.edits.as_ref()?;
+        Some(kinds.iter().copied().collect())
     }
 
     fn open(label: &str) -> u32 {
@@ -1018,28 +1133,28 @@ mod tests {
     fn a_report_that_was_overtaken_changes_nothing() {
         let page = open("journey-00000000000000a1");
         let label = "journey-00000000000000a1";
-        assert_eq!(files(label), None, "unknown, not empty");
-        counted(label, &report(page, 2, 2, &[]));
-        counted(label, &report(page, 1, 1, &[]));
-        assert_eq!(files(label), Some(2));
-        counted(label, &report(page, 3, 0, &[]));
-        assert_eq!(files(label), Some(0));
+        assert_eq!(reported(label), None, "unknown, not empty");
+        counted(label, &report(page, 2, &[Kind::File]));
+        counted(label, &report(page, 1, &[Kind::Page]));
+        assert_eq!(reported(label), Some(vec![Kind::File]));
+        counted(label, &report(page, 3, &[]));
+        assert_eq!(reported(label), Some(vec![]));
     }
 
     #[test]
     fn a_page_that_is_no_more_neither_counts_nor_comes_back() {
         let label = "journey-00000000000000a2";
         let before = open(label);
-        counted(label, &report(before, 7, 1, &[Kind::Comments]));
+        counted(label, &report(before, 7, &[Kind::Comments]));
         let after = open(label);
-        assert_eq!(files(label), None, "loaded again it has not reported");
-        counted(label, &report(before, 8, 1, &[]));
-        assert_eq!(files(label), None);
-        counted(label, &report(after, 1, 3, &[]));
-        assert_eq!(files(label), Some(3));
+        assert_eq!(reported(label), None, "loaded again it has not reported");
+        counted(label, &report(before, 8, &[]));
+        assert_eq!(reported(label), None);
+        counted(label, &report(after, 1, &[Kind::File]));
+        assert_eq!(reported(label), Some(vec![Kind::File]));
         pages().remove(label);
-        counted(label, &report(after, 2, 3, &[]));
-        assert_eq!(files(label), None);
+        counted(label, &report(after, 2, &[]));
+        assert_eq!(reported(label), None);
         assert!(!pages().contains_key(label));
     }
 
@@ -1053,6 +1168,7 @@ mod tests {
                 number: 0,
                 seq: 0,
                 edits: None,
+                counted: None,
                 sent: 0,
                 told: 0,
                 told_turn: kept_texts::turn(),
@@ -1102,7 +1218,7 @@ mod tests {
         let asks = || unsure(5, [&label].into_iter());
         assert!(asks(), "it never opened itself");
         let page = open(&label);
-        counted(&label, &report(page, 1, 0, &[]));
+        counted(&label, &report(page, 1, &[]));
         assert!(asks(), "it did not answer");
         told(&label, page, 5, false, Vec::new(), Vec::new(), None);
         assert!(asks(), "something was refused");
@@ -1183,7 +1299,7 @@ mod tests {
             }),
         )
         .0;
-        counted(&ok_label, &report(ok_page, 1, 0, &[]));
+        counted(&ok_label, &report(ok_page, 1, &[]));
 
         // Case 1: Confirmed lock flush carries `confirmed_ids`.
         let token_ok = 9001;
@@ -1288,7 +1404,7 @@ mod tests {
         // Case 4: Newly opened writing window mid-flush that never answers fails closed.
         let silent_label = "journey-00000000000000b2".to_owned();
         let silent_page = open(&silent_label);
-        counted(&silent_label, &report(silent_page, 1, 0, &[]));
+        counted(&silent_label, &report(silent_page, 1, &[]));
         let token_timeout = 9004;
         let initial = vec![ok_label.clone()];
         let both = vec![ok_label.clone(), silent_label.clone()];
@@ -1457,42 +1573,178 @@ mod tests {
         assert!(body.contains("close_work::gone(window.label());"));
     }
 
-    /// `keeper-cli app safe-to-close`: every window's texts count, one that did not say is
-    /// unknown, and behind the lock page nothing can be written.
+    /// A page that says what it has, `held`, whenever it is asked, as `close-report.ts` does.
+    fn answers(label: &'static str, held: impl Fn() -> (u32, u32) + Send + 'static) -> u32 {
+        let hears = move |word| {
+            if let EditsWordVm::Count { page, token } = word {
+                let (files, drafts) = held();
+                // Its answer comes on the windows' thread, later than the question.
+                std::thread::spawn(move || {
+                    let turn = kept_texts::turn();
+                    answered(
+                        label,
+                        page,
+                        Counted {
+                            token,
+                            turn,
+                            files,
+                            drafts,
+                        },
+                    );
+                });
+            }
+            true
+        };
+        opened(label, Box::new(hears)).0
+    }
+
+    fn held(labels: &[&str], within: u64) -> Option<(u32, u32)> {
+        totals(labels.iter().copied(), Duration::from_millis(within))
+            .map(|held| (held.files, held.drafts))
+    }
+
+    /// `keeper-cli app safe-to-close`: every window is asked at that moment, one that does not
+    /// say is unknown, and behind the lock page nothing can be written.
     #[test]
     fn safe_to_close_counts_the_texts_of_every_window() {
         use crate::window_lock::{set_locked, WindowLockReason};
+        use std::sync::atomic::AtomicU32;
+        use std::sync::Arc;
         let dir = tempfile::tempdir().expect("a folder");
         let [first, second] = ["main", "journey-00000000000000b1"];
-        let held =
-            || totals([first, second, "voice"].into_iter()).map(|held| (held.files, held.drafts));
-        assert_eq!(held(), None);
+        let both = || held(&[first, second, "voice"], 5_000);
+        assert_eq!(both(), None);
         set_locked(true, Some(WindowLockReason::StartedLocked));
-        assert_eq!(held(), Some((0, 0)), "only the lock page was there");
+        assert_eq!(both(), Some((0, 0)), "only the lock page was there");
         set_locked(false, None);
 
         kept_texts::works_here(Who::Nobody);
-        let page = open(first);
-        let mut texts = report(page, 1, 1, &[]);
-        texts.drafts = 2;
-        counted(first, &texts);
-        let late = open(second);
-        counted(second, &report(late, 1, 0, &[]));
-        assert_eq!(held(), None, "the kept texts were not read");
+        let typed = Arc::new(AtomicU32::new(2));
+        let drafts = Arc::clone(&typed);
+        let page = answers(first, move || (1, drafts.load(Ordering::SeqCst)));
+        answers(second, || (0, 0));
+        assert_eq!(both(), None, "the kept texts were not read");
         assert!(kept_texts::offered(dir.path(), page).unread.is_none());
-        assert_eq!(held(), Some((1, 2)));
-        let late = open(second);
-        assert_eq!(held(), None, "loaded again it did not say");
-        counted(second, &report(late, 1, 3, &[]));
-        assert_eq!(held(), Some((4, 2)));
+        assert_eq!(both(), Some((1, 2)));
+        typed.store(5, Ordering::SeqCst);
+        assert_eq!(
+            both(),
+            Some((1, 5)),
+            "as it is now, and not as it said before"
+        );
 
-        // What the disk did not take stays in its window, hidden: it counts.
-        pages().remove(first);
+        // What the page reported by itself is no answer: it may have changed since.
+        let silent = open(second);
+        counted(second, &report(silent, 1, &[]));
+        assert_eq!(held(&[first, second], 100), None);
+        answers(second, || (3, 0));
+        assert_eq!(both(), Some((4, 5)));
+        assert_eq!(held(&[first], 5_000), Some((1, 5)));
+
         set_locked(true, Some(WindowLockReason::StartedLocked));
-        assert_eq!(held(), Some((3, 0)));
-        pages().remove(second);
-        assert_eq!(held(), Some((0, 0)));
+        assert_eq!(both(), None, "a page behind the lock may say nothing");
         set_locked(false, None);
-        assert_eq!(held(), None);
+
+        pages().remove(first);
+        let asked = Instant::now();
+        assert_eq!(both(), None, "a window without a page");
+        assert!(asked.elapsed() < Duration::from_secs(4), "and at once");
+        pages().remove(second);
+    }
+
+    /// An answer of the person before, or to an earlier question, says nothing of now.
+    #[test]
+    fn safe_to_close_takes_no_answer_of_another_question_or_turn() {
+        let dir = tempfile::tempdir().expect("a folder");
+        kept_texts::works_here(Who::Nobody);
+        let label = "journey-00000000000000b7";
+        let late = |token_before: u32, turn_before: Turn| {
+            let hears = move |word| {
+                if let EditsWordVm::Count { page, token } = word {
+                    std::thread::spawn(move || {
+                        let now = Counted {
+                            token: token - token_before,
+                            turn: kept_texts::turn().wrapping_sub(turn_before),
+                            files: 0,
+                            drafts: 0,
+                        };
+                        answered(label, page, now);
+                    });
+                }
+                true
+            };
+            opened(label, Box::new(hears)).0
+        };
+        let page = late(0, 0);
+        assert!(kept_texts::offered(dir.path(), page).unread.is_none());
+        assert_eq!(held(&[label], 5_000), Some((0, 0)));
+        late(1, 0);
+        assert_eq!(held(&[label], 100), None);
+        late(0, 1);
+        assert_eq!(held(&[label], 5_000), None);
+        pages().remove(label);
+    }
+
+    /// The disk refuses a text, and its window is closed: it is in keeper's memory alone.
+    #[cfg(unix)]
+    #[test]
+    fn safe_to_close_counts_what_the_disk_refused_of_a_window_that_is_gone() {
+        let dir = tempfile::tempdir().expect("a folder");
+        kept_texts::works_here(Who::Nobody);
+        let label = "journey-00000000000000b8";
+        let page = answers(label, || (0, 0));
+        assert!(kept_texts::offered(dir.path(), page).unread.is_none());
+        let typed = |version| KeptTextVm {
+            id: "t-1".to_owned(),
+            version,
+            domain: "harbor".to_owned(),
+            entry_id: "e-1".to_owned(),
+            node_id: "n-1".to_owned(),
+            name: "plan.md".to_owned(),
+            text: "half a thought".to_owned(),
+            base_text: String::new(),
+            at: 0,
+        };
+        let turn = kept_texts::turn();
+        let writes = |version| {
+            let texts = vec![typed(version)];
+            let took = kept_texts::take(dir.path(), page, || true, turn, texts, Vec::new(), &[]);
+            took.map(|taken| taken.write.failed_writes.len())
+        };
+        assert_eq!(writes(1).ok(), Some(0));
+        let folder = dir.path().join("unsaved-files");
+        let aside = dir.path().join("aside");
+        std::fs::rename(&folder, &aside).expect("aside");
+        std::fs::write(&folder, "no folder").expect("in its place");
+        assert_eq!(writes(2).ok(), Some(1), "the disk refuses it");
+        assert_eq!(
+            held(&[label], 5_000),
+            Some((0, 0)),
+            "its page is there, and says so itself"
+        );
+        pages().remove(label);
+        kept_texts::let_go(&[page]);
+        assert_eq!(held(&[], 0), Some((1, 0)));
+        assert!(unsure(1, [].into_iter()), "nor does a quit pass over it");
+        std::fs::remove_file(&folder).expect("away");
+        std::fs::rename(&aside, &folder).expect("back");
+        kept_texts::settle(dir.path()).expect("written");
+        assert_eq!(held(&[], 0), Some((0, 0)));
+        assert!(!unsure(1, [].into_iter()));
+    }
+
+    #[test]
+    fn a_dictation_is_what_is_heard_and_not_text_yet() {
+        let level = None;
+        let heard = String::new();
+        assert!(is_dictated(&VoiceStateVm::Listening { heard, level }));
+        let text = "half a thought".to_owned();
+        assert!(is_dictated(&VoiceStateVm::Heard { text, level }));
+        assert!(!is_dictated(&VoiceStateVm::Speaking));
+        assert!(!is_dictated(&VoiceStateVm::Idle {
+            wake: None,
+            listening_for_wake: true,
+            last_wait_ms: None,
+        }));
     }
 }

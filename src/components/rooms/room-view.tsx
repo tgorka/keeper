@@ -61,6 +61,7 @@ import {
   isRoomDraftKept,
   placeHandoverInRoomDraft,
   readRoomDraft,
+  roomDraftHere,
   roomDraftKey,
   writeRoomDraft,
 } from "./room-draft-storage";
@@ -234,7 +235,11 @@ export const RoomView = forwardRef<RoomViewHandle, RoomViewProps>(function RoomV
   }, [draftHandover, view, handOverDraft, roomId]);
 
   useEffect(
-    () => writesWhenAsked(() => isRoomDraftKept(targetKeyRef.current, draftRef.current)),
+    () =>
+      writesWhenAsked(
+        () => isRoomDraftKept(targetKeyRef.current, draftRef.current),
+        () => roomDraftHere(targetKeyRef.current, draftRef.current),
+      ),
     [],
   );
   const updateDraft = useCallback(

@@ -35,9 +35,13 @@ export function keepsTextsOf(forget: () => void): StoreTexts {
     if (accounts !== undefined && accounts.length > 0) words.nodeId = ofAccounts(accounts);
     words.rescue(text, version, isHere, base);
   };
-  writesWhenAsked(() => {
-    for (const one of held.values()) rescue(one, true);
-  });
+  writesWhenAsked(
+    () => {
+      for (const one of held.values()) rescue(one, true);
+    },
+    () =>
+      [...held].flatMap(([key, { words, version }]) => (words.isOnDisk(version) ? [] : [{ key }])),
+  );
   keptTextsStore.subscribe((now, before) => {
     if (now.editors === before.editors || held.size === 0) return;
     for (const one of held.values()) rescue(one, false);

@@ -21,6 +21,7 @@ import { RecordingMetaCard } from "@/components/recording/recording-meta-card";
 import { CreateRoomForm } from "@/components/rooms/create-room-form";
 import { PromotePanel } from "@/components/sessions/promote-panel";
 import { TranscriptViewer } from "@/components/transcription/transcript-viewer";
+import { editCounts } from "@/lib/close-edits";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
 import * as ipc from "@/lib/ipc/client";
@@ -39,6 +40,7 @@ import {
   BO,
   begins,
   core,
+  counted,
   ends,
   keeper,
   kept,
@@ -54,6 +56,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   windowEditsOpen: vi.fn(),
   windowEditsLook: vi.fn(),
   windowEditsTold: vi.fn(async () => {}),
+  windowEditsCounted: vi.fn(async () => {}),
   windowReportEdits: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
   listPendingDrafts: vi.fn(async () => []),
@@ -233,7 +236,11 @@ const EDITORS: (Editor & { typed: string })[] = [
   {
     place: "a new room's opening message",
     draw: () => (
-      <CreateRoomForm domains={[{ server: "s", domain: "harbor" }]} onCreated={vi.fn()} />
+      <Closes>
+        {(close) => (
+          <CreateRoomForm domains={[{ server: "s", domain: "harbor" }]} onCreated={close} />
+        )}
+      </Closes>
     ),
     field: () => screen.getByRole("textbox", { name: "Opening message" }),
     typed: WORDS,
@@ -246,7 +253,11 @@ const EDITORS: (Editor & { typed: string })[] = [
   {
     place: "a new room's title",
     draw: () => (
-      <CreateRoomForm domains={[{ server: "s", domain: "harbor" }]} onCreated={vi.fn()} />
+      <Closes>
+        {(close) => (
+          <CreateRoomForm domains={[{ server: "s", domain: "harbor" }]} onCreated={close} />
+        )}
+      </Closes>
     ),
     field: () => screen.getByRole("textbox", { name: "Room title" }),
     typed: LINE,
@@ -456,6 +467,29 @@ describe.each(EDITORS)("$place", ({ draw, field, before = "", typed, name, text 
     type(it, `${typed}!`);
     expect(await asked(kind)).toBe(true);
     expect(kept()).toEqual([[name, `${text}!`]]);
+  });
+
+  it("counts once until the disk has it, or it is saved or sent", async () => {
+    const it = await open();
+    const total = async () => {
+      const { files = 0, drafts = 0 } = await counted();
+      return files + drafts;
+    };
+    expect(await total()).toBe(0);
+    type(it, typed);
+    expect(await total()).toBe(1);
+    keeper.isFull = true;
+    await asked("locking");
+    expect(await total()).toBe(1);
+    keeper.isFull = false;
+    await asked("locking");
+    // Some are named by the quit question whatever the disk has.
+    const { files, drafts } = editCounts();
+    expect(files + drafts).toBeLessThanOrEqual(1);
+    expect(await total()).toBe(files + drafts);
+    end(it);
+    await settled();
+    expect(await total()).toBe(0);
   });
 
   it("is not called kept where the disk takes nothing, and stays where it is", async () => {

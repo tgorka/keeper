@@ -63,6 +63,14 @@ export async function asked(kind: "quitting" | "locking") {
   await waitFor(() => expect(ipc.windowEditsTold).toHaveBeenCalled());
   return vi.mocked(ipc.windowEditsTold).mock.lastCall?.[2];
 }
+/** Ask the page as `keeper-cli app safe-to-close` does: what it has at this moment that is not safe on this disk. */
+export async function counted() {
+  vi.mocked(ipc.windowEditsCounted).mockClear();
+  await act(async () => keeper.say({ kind: "count", page: 7, token: 2 }));
+  const [page, token, turn, files, drafts] = vi.mocked(ipc.windowEditsCounted).mock.lastCall ?? [];
+  expect([page, token, turn]).toEqual([7, 2, keeper.turn]);
+  return { files, drafts };
+}
 export const kept = () => offered().map(({ name, text }) => [name, text]);
 
 /** `localStorage` as a browser has it; Node's own is not there without a file. It outlives a page. */

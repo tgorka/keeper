@@ -21,6 +21,7 @@
 import { Loader2, Mic, Square, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { coreClient, isCoreError } from "@/lib/core";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { cn } from "@/lib/utils";
@@ -113,6 +114,8 @@ export function DictationMic({
 }: DictationMicProps) {
   const isLinux = usePlatformStore((s) => s.desktop?.chord === "linux");
   const [phase, setPhase] = useState<DictationPhase>("idle");
+  // What was said is in this page alone until it is text.
+  useUnkeptFile(phase !== "idle", undefined, "dictation");
   const [elapsedSecs, setElapsedSecs] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [storedLanguage, setStoredLanguage] = useState<string>(() => readStoredLanguage());

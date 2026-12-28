@@ -39,6 +39,10 @@
     const word = raw.message ?? raw;
     if (word.kind === "look") return look();
     if (E2E.silent) return;
+    if (word.kind === "count") {
+      const { page, token } = word;
+      return answer("window_edits_counted", { page, token, turn: began, files: 0, drafts: 0 });
+    }
     await answer("window_edits_told", { page: word.page, token: word.token, all: true });
   });
   const steps = {

@@ -391,12 +391,13 @@ function ApprovalRow({
   onDiscard,
 }: ApprovalRowProps) {
   const [editValue, setEditValue] = useState(draft.body);
-  useUnkeptFile(editing && editValue !== draft.body, undefined, "approval");
+  const of = JSON.stringify(["approval", draft.accountId, draft.roomId]);
+  useUnkeptFile(editing && editValue !== draft.body, of, "approval");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   /** The body the editor was opened on. */
   const [seed, setSeed] = useState(draft.body);
   const kept = useKeptField({
-    of: JSON.stringify(["approval", draft.accountId, draft.roomId]),
+    of,
     name: `Draft for ${draft.displayName} (${draft.accountUserId})`,
     account: draft.accountId,
     text: editing ? editValue : null,

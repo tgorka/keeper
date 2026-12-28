@@ -10,13 +10,17 @@ use keeper_core_adapter::notes::NotesVaults;
 use keeper_files::Files;
 use keeper_hq_client::Hq;
 
+/// How long a window's page may take to say what it has. keeperd, and this process's own close check,
+/// give the whole answer one second.
+const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_millis(700);
+
 /// What closing this window would cut or lose, for keeperd's close check and this process's own.
-/// Asked off the windows' thread; it waits for nothing that works.
+/// Asked off the windows' thread, which has to carry the pages' answers meanwhile.
 pub(crate) fn window_facts(app: &tauri::AppHandle) -> keeper_daemon::shell::WindowFacts {
     use tauri::Manager as _;
     let state = app.try_state::<crate::ipc::AppState>();
     let windows = app.webview_windows();
-    let unsaved = crate::close_work::totals(windows.keys().map(String::as_str));
+    let unsaved = crate::close_work::totals(windows.keys().map(String::as_str), ANSWERS_WITHIN);
     keeper_daemon::shell::WindowFacts {
         recording: state.and_then(|state| crate::ipc::recording_under_way(&state.recording_run)),
         unsaved_files: unsaved.map(|held| held.files),

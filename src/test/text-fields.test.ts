@@ -30,7 +30,7 @@ const KEPT_BY: Record<string, string> = {
     "components/graph-journey/rules-dialog.tsx: <KeepsText",
   "components/graph/node-panel.tsx": "components/graph/node-panel.tsx: useKeptDraft(",
   "components/keeperbook/page/text-editor.tsx":
-    "lib/keeperbook/session/open-page.ts: writesWhenAsked(keepAll)",
+    "lib/keeperbook/session/open-page.ts: writesWhenAsked(keepAll,",
   "components/notes/note-editor.tsx": "hooks/use-notes-body.ts: writesWhenAsked(",
   "components/recording/recording-meta-card.tsx": "lib/stores/recording-meta.ts: keepsTextsOf(",
   "components/recording/recording-note-stub.tsx":

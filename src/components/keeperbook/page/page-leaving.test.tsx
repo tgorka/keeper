@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { editCounts } from "@/lib/close-edits";
+import { countNow, editCounts } from "@/lib/close-edits";
 import { chatDraftRevision } from "@/lib/draft-writes";
 import { finishAll } from "@/lib/keeperbook/in-hand";
 import { KeeperbookPage, type PageHandle } from "./index";
@@ -49,6 +49,33 @@ function later<T>() {
   });
   return { promise, end };
 }
+
+describe("whether keeper may be closed now", () => {
+  const [none, one] = [0, 1].map((files) => ({ files, drafts: 0 }));
+
+  it("counts a stroke under the pen, and no looking around", () => {
+    open();
+    for (const [gesture, held] of [
+      ["pan", none],
+      ["stroke", one],
+      [null, none],
+    ] as const) {
+      act(() => surface.props?.onGesture?.(gesture));
+      expect(countNow()).toEqual(held);
+    }
+  });
+
+  it("counts a word that the keyboard still composes", () => {
+    open();
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    const box = screen.getByRole("textbox");
+    expect(countNow()).toEqual(none);
+    fireEvent.compositionStart(box);
+    expect(countNow()).toEqual(one);
+    fireEvent.compositionEnd(box);
+    expect(countNow()).toEqual(none);
+  });
+});
 
 describe("a button that is held down", () => {
   it.each([
