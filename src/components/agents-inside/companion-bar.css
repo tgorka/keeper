@@ -63,7 +63,7 @@
   border-width: 1px;
   border-radius: 6px;
   padding-inline: 10px;
-  font-size: 14px;
+  font-size: var(--text-sm);
   font-weight: 600;
   white-space: nowrap;
 }

@@ -65,7 +65,7 @@ import { pickedFiles } from "@/lib/picked-files";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, drawnStore, publishedPlaces, showPlaces } from "@/lib/places/published";
-import { toggleSideMenu } from "@/lib/side-menu";
+import { sideMenuKeys, toggleSideMenu } from "@/lib/side-menu";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
 import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
@@ -282,7 +282,11 @@ export const desktopJourneyShell: JourneyShell = {
   placesList,
   Line,
   Accounts: AccountsInOptions,
-  sideMenu: { shown: () => sideMenuStore.getState().shown, toggle: toggleSideMenu },
+  sideMenu: {
+    shown: () => sideMenuStore.getState().shown,
+    toggle: toggleSideMenu,
+    chord: sideMenuKeys,
+  },
   say: (sentence) => void toast(sentence, { id: "journey-says" }),
   nodeOfEntry: async (domain, entryId) => {
     const node = await filesNodeOfEntry(domain, entryId);

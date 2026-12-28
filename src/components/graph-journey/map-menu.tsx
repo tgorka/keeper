@@ -943,6 +943,7 @@ function menuFor({
               id: "map-side-menu",
               label: "Side menu",
               icon: <PanelLeft className="size-3.5" />,
+              shortcut: shell.sideMenu.chord(),
               checked: shell.sideMenu.shown(),
               onSelect: shell.sideMenu.toggle,
             },

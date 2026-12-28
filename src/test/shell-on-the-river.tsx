@@ -13,7 +13,7 @@ import { AccountsInOptions } from "@/lib/contributions/accounts-in-options";
 import NeedsLine from "@/lib/contributions/needs-line";
 import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { publishedStore, showPlaces } from "@/lib/places/published";
-import { toggleSideMenu } from "@/lib/side-menu";
+import { sideMenuKeys, toggleSideMenu } from "@/lib/side-menu";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -75,7 +75,11 @@ export function drawShell({
     placesList: async () => PlacesList,
     Line: NeedsLine,
     Accounts: AccountsInOptions,
-    sideMenu: { shown: () => sideMenuStore.getState().shown, toggle: toggleSideMenu },
+    sideMenu: {
+      shown: () => sideMenuStore.getState().shown,
+      toggle: toggleSideMenu,
+      chord: sideMenuKeys,
+    },
     ...more,
   });
   publishedStore.setState({ places });

@@ -303,7 +303,7 @@ export interface JourneyShell {
    */
   Accounts?: ComponentType<MenuPartProps>;
   /** keeper's side menu, which Options shows and hides (E04-REQ-04). Absent where there is none, as `placesList` is. */
-  sideMenu?: { shown(): boolean; toggle(): void };
+  sideMenu?: { shown(): boolean; toggle(): void; chord(): string };
   /** The one thing that needs the person, right before Options, once the map has drawn (E04-REQ-02). Absent where `placesList` is. */
   Line?: ComponentType;
   /**
