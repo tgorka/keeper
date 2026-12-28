@@ -1,0 +1,64 @@
+/* The person's accounts in Options (`accounts-in-options.tsx`): the menu's own items, with a heading and with what an account unfolds into. */
+.accounts-head {
+  padding: 6px 10px 3px;
+  color: color-mix(in srgb, var(--river-edge-contains) 78%, var(--river-jade));
+  font-size: 11.5px;
+}
+
+.accounts-in .journey-context-item {
+  padding-inline-start: 24px;
+}
+
+.accounts-in .accounts-in .journey-context-item {
+  padding-inline-start: 47px;
+}
+
+/* An act without a mark begins where the others do. */
+.accounts-mark {
+  justify-content: center;
+  width: 14px;
+}
+
+.accounts-hue {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.journey-context-item.accounts-danger,
+.accounts-danger > .journey-context-icon {
+  color: var(--destructive);
+}
+
+/* Which way it goes, on the side where the menu has its marks. */
+.accounts-fold {
+  flex: none;
+  transition: rotate 120ms ease-out;
+}
+
+[aria-expanded="true"] > .accounts-fold {
+  rotate: 90deg;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .accounts-fold {
+    transition: none;
+  }
+}
+
+/* How an account stands and what is chosen: read, so never fainter than the menu's other small words. */
+.accounts-under {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.accounts-said {
+  flex: none;
+}
+
+.accounts-said,
+.accounts-under {
+  color: color-mix(in srgb, var(--river-edge-contains) 78%, var(--river-jade));
+  font-size: 11.5px;
+}

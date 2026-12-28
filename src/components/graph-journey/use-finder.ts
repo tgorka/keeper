@@ -13,19 +13,11 @@
  * (epic-journey-search, E05-REQ-03). What `graph.find` would refuse (`find-rules.ts`) is never
  * asked: the stone says why in one sentence.
  */
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import type { GraphRiverPriority, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { Atlas, AtlasQuestion, FinderHit, TagOption } from "./atlas";
-import {
-  type Added,
-  addTagFilter,
-  characters,
-  MAX_TEXT,
-  removeTagFilter,
-  toggleTagFilter,
-  withNamedProperty,
-} from "./find-rules";
+import { characters, MAX_TEXT } from "./find-words";
 import { LINKS_TO } from "./river-edges";
 import { type Results, usePages } from "./use-pages";
 import type { RiverTick } from "./use-river";
@@ -99,16 +91,14 @@ export interface Finder {
   setText(text: string): void;
   setScope(scope: SearchScope): void;
   setFilters(filters: Filters): void;
-  /** Add a `#tag` (or `-tag` / `!tag`) filter, in its canonical form; say why when it is not one. */
-  addTag(raw: string, exclude?: boolean): boolean;
-  /** Toggle a tag filter between included (`#tag`) and excluded (`−#tag`). Returns true if moved. */
-  toggleTag(tag: string, fromExcluded: boolean): boolean;
-  /** Remove an included or excluded tag filter. */
-  removeTag(tag: string, fromExcluded: boolean): void;
+  /** Changes some of the filters, as the chips do by their own rules (`use-tag-chips.ts`). */
+  narrow(part: Partial<Filters>): void;
+  /** Why something was not taken, for {@link Finder.notice}. */
+  say(notice: string | null): void;
   /** Available tags across the active (non-hidden) drives, most used first (when vocabulary is bound). */
   loadTags?: () => Promise<readonly TagOption[]>;
-  /** Add a `key=value` filter; say why when it is not one. */
-  addProperty(raw: string): boolean | Promise<boolean>;
+  /** The whole names the drives have for a property's short one. */
+  propertiesCalled(written: string): Promise<readonly string[]>;
   setSort(sort: string): void;
   /** Reset the filters (the words stay). */
   reset(): void;
@@ -139,15 +129,11 @@ export function useFinder(
   /** The sort picked for a stone's entries, by {@link orderKey}: another stone's is forgotten. */
   const [order, setOrder] = useState<Record<string, string | undefined>>({});
   const [notice, setNotice] = useState<string | null>(null);
-  const latest = useRef(filters.properties);
-  latest.current = filters.properties;
   const loadTags = useMemo(
     () => (atlas === null || !atlas.queries ? undefined : () => atlas.tags(hidden)),
     [atlas, hidden],
   );
   const excludedTags = filters.excludedTags ?? [];
-  const latestTags = useRef({ tags: filters.tags, excludedTags });
-  latestTags.current = { tags: filters.tags, excludedTags };
   // A sort saved on the stone replaces the one picked; an unchosen stone stays `updated`.
   const orderKey = JSON.stringify([stone?.node.id, stone?.view.sort_chosen && stone.view.sort]);
   // Until one is picked here, the stone's: its drives list their members by it.
@@ -212,61 +198,22 @@ export function useFinder(
     setScope,
     setFilters: (next) => {
       setNotice(null);
-      const merged = { ...NO_FILTERS, ...next };
-      latestTags.current = { tags: merged.tags, excludedTags: merged.excludedTags };
-      setFilters(merged);
+      setFilters({ ...NO_FILTERS, ...next });
     },
-    addTag: (raw, exclude) => {
-      const current = latestTags.current;
-      const next = addTagFilter(current, raw, exclude);
-      setNotice(next.notice);
-      if (next.tags !== current.tags || next.excludedTags !== current.excludedTags) {
-        latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
-        setFilters((now) => ({ ...now, tags: next.tags, excludedTags: next.excludedTags }));
-      }
-      return next.notice === null;
-    },
-    toggleTag: (tag, fromExcluded) => {
-      const current = latestTags.current;
-      const next = toggleTagFilter(current, tag, fromExcluded);
-      setNotice(next.notice);
-      if (next.tags !== current.tags || next.excludedTags !== current.excludedTags) {
-        latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
-        setFilters((now) => ({ ...now, tags: next.tags, excludedTags: next.excludedTags }));
-        return true;
-      }
-      return false;
-    },
-    removeTag: (tag, fromExcluded) => {
-      setNotice(null);
-      const current = latestTags.current;
-      const next = removeTagFilter(current, tag, fromExcluded);
-      latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
-      setFilters((now) => ({ ...now, tags: next.tags, excludedTags: next.excludedTags }));
-    },
+    narrow: (part) => setFilters((now) => ({ ...now, ...part })),
+    say: setNotice,
     loadTags,
-    addProperty: (raw) => {
-      const take = ({ list, notice }: Added) => {
-        setNotice(notice);
-        setFilters((now) => (now.properties === list ? now : { ...now, properties: list }));
-        return notice === null;
-      };
-      const called = async (key: string) =>
-        (await atlas?.propertiesCalled(key, hidden).catch(logNames)) ?? [];
-      const added = withNamedProperty(() => latest.current, raw, called);
-      return added instanceof Promise ? added.then(take) : take(added);
-    },
+    propertiesCalled: async (written) =>
+      (await atlas?.propertiesCalled(written, hidden).catch(logNames)) ?? [],
     setSort: (sort) => (mode === "entries" ? setOrder({ [orderKey]: sort }) : setSearchSort(sort)),
     reset: () => {
       setNotice(null);
-      latestTags.current = { tags: [], excludedTags: [] };
       setFilters(NO_FILTERS);
     },
     clearSearch: () => {
       setScope(null);
       setNotice(null);
       setTextState("");
-      latestTags.current = { tags: [], excludedTags: [] };
       setFilters(NO_FILTERS);
     },
   };

@@ -117,10 +117,22 @@ export function followPresses(): () => void {
 export const heldSince = (atMs: number): boolean =>
   [...presses.values()].some((beganMs) => beganMs <= atMs);
 
+/** What of a click says how and when it was made: the browser's own or React's. */
+export type Click = Pick<MouseEvent, "detail" | "timeStamp">;
+
+/** How long ago the hand made `click`. On a busy page that is long before anybody hears it. One that does not say when is of now. */
+const agoMs = ({ timeStamp }: Click): number =>
+  timeStamp > 0 ? Math.max(0, performance.now() - timeStamp) : 0;
+
 /**
  * Whether a press now was meant for what stood there before rows moved at `atMs`: it comes right after,
  * or something is held since before. A click without any press, a screen reader's, counts after that
  * moment as any other.
+ *
+ * With the click of a pointer it is asked when that one was made, and nothing else: a palm that lies on the screen, or a release nobody
+ * heard of, keeps no one from answering.
  */
-export const meantForAnother = (atMs: number): boolean =>
-  Date.now() - atMs < RIPE_MS || heldSince(atMs);
+export const meantForAnother = (atMs: number, click?: Click): boolean =>
+  click !== undefined && click.detail > 0
+    ? Date.now() - agoMs(click) - atMs < RIPE_MS
+    : Date.now() - atMs < RIPE_MS || heldSince(atMs);
