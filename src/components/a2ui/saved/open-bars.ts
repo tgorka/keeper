@@ -51,6 +51,16 @@ export function rememberSaved(surfaceId: string, ids: readonly string[]): void {
   saved.set(surfaceId, ids);
 }
 
+/** The person deleted the kept state `id`: it made room for nothing. */
+export function forgetSaved(id: string): void {
+  for (const [surfaceId, ids] of saved) {
+    saved.set(
+      surfaceId,
+      ids.filter((one) => one !== id),
+    );
+  }
+}
+
 /** {@link rememberSaved}'s, taken: the panel is dismissed. */
 export function savedBefore(surfaceId: string): readonly string[] {
   const ids = saved.get(surfaceId) ?? [];

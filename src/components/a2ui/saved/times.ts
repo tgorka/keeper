@@ -17,3 +17,6 @@ export function listTime(at: Date, now: Date = new Date()): string {
 
 /** In full: over an open state, and for a screen reader. */
 export const fullTime = (at: Date): string => whole.format(at);
+
+/** The clock alone, for what is told apart by it. */
+export const clockTime = (at: Date): string => clock.format(at);
