@@ -175,6 +175,25 @@ describe("the conversation on the map", () => {
     expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0);
   });
 
+  it.each([
+    ["wide", 1260, 910],
+    ["narrow (950 px window)", 795, 972],
+    ["narrower (620 px window)", 572, 872],
+  ])("is open again where it was left open, on a %s map", async (_, width, height) => {
+    planeSize = { width, height };
+    const held = new Map([["keeper:river-talk-open", "1"]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => held.get(key) ?? null,
+      setItem: (key: string, value: string) => void held.set(key, value),
+      removeItem: (key: string) => void held.delete(key),
+    });
+    await open([...others(), COMPANION]);
+    await act(() => TALK.load());
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    expect(panel()).toHaveTextContent("microphone 0");
+    expect(held.get("keeper:river-talk-open")).toBe("1");
+  });
+
   it("goes along where the person walks, and is about what is before them", async () => {
     await open([...others(), COMPANION]);
     key();
