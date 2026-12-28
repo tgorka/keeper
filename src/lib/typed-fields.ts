@@ -37,8 +37,10 @@ const wordsIn = (field: Element): string =>
 
 /** What stood in a field nobody answers for, before the person typed. */
 const before = new WeakMap<Element, string>();
-/** The fields the person typed in, since they were last asked for. */
+/** The fields the person typed in, but for those that had nothing to lose when keeper last asked. */
 const typedIn = new Set<Element>();
+/** Those of them that were typed in since keeper last asked. */
+let looked = new WeakSet<EventTarget>();
 
 function isUnsaved(field: Element): boolean {
   if (!field.isConnected) return false;
@@ -64,19 +66,33 @@ function onFocus(event: Event) {
 
 /** Runs at every key: it looks at a field once, and then again only after keeper asked. */
 function onInput(event: Event) {
-  if (typedIn.has(event.target as Element)) return;
+  if (looked.has(event.target as Element)) return;
   const field = fieldOf(event);
-  if (field === null || typedIn.has(field)) return;
+  if (field === null || looked.has(field)) return;
   for (const one of typedIn) if (!one.isConnected) typedIn.delete(one);
   typedIn.add(field);
+  looked.add(field);
   // Whoever asks just now asks once more.
   if (!isAnswered(saysOf(field))) workBegan();
 }
 
-/** Whether no field holds typed words that nobody answers for. */
+/** How many fields hold typed words that nobody answers for. It may be asked at any time, and changes nothing. */
+export function unansweredFields(): number {
+  let count = 0;
+  for (const field of typedIn) if (isUnsaved(field)) count += 1;
+  return count;
+}
+
+/** Whether there is none, for keeper. What is typed from now on is said anew. */
 function isAllAnswered(): boolean {
-  for (const field of typedIn) if (!isUnsaved(field)) typedIn.delete(field);
-  return typedIn.size === 0;
+  looked = new WeakSet();
+  for (const field of typedIn) {
+    // One that its form calls saved may be called unsaved again, where the save fails after all.
+    if (!isUnsaved(field) && !(field.isConnected && saysOf(field) === "saved")) {
+      typedIn.delete(field);
+    }
+  }
+  return unansweredFields() === 0;
 }
 
 /** Watch what is typed in this page, and answer for the fields that nobody else does, until the answer is called. */
@@ -91,5 +107,6 @@ export function followTypedFields(): () => void {
     document.removeEventListener("input", onInput, true);
     forget();
     typedIn.clear();
+    looked = new WeakSet();
   };
 }
