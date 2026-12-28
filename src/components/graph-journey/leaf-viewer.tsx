@@ -440,7 +440,19 @@ async function read(
   early?.catch((error: unknown) => {
     if (coming && notHere(error)) onPhase("downloading");
   });
-  const meta = await filesReadonlyGet(domain.domain, entryId);
+  const got = await filesReadonlyGet(domain.domain, entryId);
+  // Of a file without a node the title is its own name in the drive, and no words of a person's.
+  const meta =
+    ofEntry === undefined || got?.name
+      ? got
+      : {
+          media_type: null,
+          size_bytes: null,
+          fetched: false,
+          drive_id: null,
+          ...got,
+          name: node.title,
+        };
   coming = false;
   const viewerName = leafViewerName(locatorFormat, meta);
   const name = leafFileName(node.title, locatorFormat, meta);

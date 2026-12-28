@@ -224,6 +224,15 @@ it.each([
   expect(vi.mocked(filesReadonlyText)).not.toHaveBeenCalled();
 });
 
+it("is known by its name in the drive where the read tells nothing of it", async () => {
+  vi.mocked(filesReadonlyGet).mockResolvedValue(null as never);
+  await onTheMap();
+  act(() => {
+    landOnRiverNodeNow("", { open: true, bare: { ...PLAN, path: "wiki/Harbor.png" } });
+  });
+  await waitFor(() => expect(viewer()?.querySelector("img") ?? null).not.toBeNull());
+});
+
 it("offers nothing that acts on a node, and no such button that is off", async () => {
   await onTheMap();
   ask();

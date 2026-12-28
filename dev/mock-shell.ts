@@ -9187,6 +9187,30 @@ function mockLocal(entry: MockReadOnlyEntry): ReadOnlyListingVm["entries"][numbe
     arriving: false,
   };
 }
+/** `plan.pdf`, whose node the river does not know: one page with three lines. */
+function planPdf(): ArrayBuffer {
+  const words = ["Plan", "Harbor walk at nine, ferry back at five.", "Bring the tide table."];
+  const lines = words.map((line, i) => `/F1 ${i === 0 ? 28 : 14} Tf (${line}) Tj 0 -36 Td`);
+  const drawn = `BT 72 720 Td ${lines.join(" ")} ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${drawn.length} >>\nstream\n${drawn}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let file = "%PDF-1.4\n";
+  const at = objects.map((object, i) => {
+    const start = file.length;
+    file += `${i + 1} 0 obj\n${object}\nendobj\n`;
+    return `${String(start).padStart(10, "0")} 00000 n \n`;
+  });
+  const table = file.length;
+  file += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${at.join("")}`;
+  file += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${table}\n%%EOF\n`;
+  return new TextEncoder().encode(file).buffer;
+}
+
 /** The notes this window had made: `New Note` and `Today's Journal`. */
 const MADE_NOTES = new Map<string, { path: string; title: string; text: string }>();
 function madeNote(id: string, path: string, title: string, text: string) {
@@ -13256,7 +13280,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     return null;
   },
   files_readonly_bytes: ({ domain, entryId }) =>
-    keeperbookHas(entryId) ? keeperbookBytes(String(domain), String(entryId)) : bytesOfRecording(),
+    keeperbookHas(entryId)
+      ? keeperbookBytes(String(domain), String(entryId))
+      : entryId === "ro-plan"
+        ? planPdf()
+        : bytesOfRecording(),
   // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
   files_drive_of: () =>
     versionsParam === null ? null : { domain: RIVER_DOMAIN.domain, drive: "notes" },
