@@ -80,6 +80,17 @@ it("deletes one copy once the person has read whether there is a second", async 
   expect(ipc.remove.mock.calls).toEqual([[["c.pdf"], false]]);
 });
 
+it("keeps the focus when the last copy goes", async () => {
+  ipc.left.mockResolvedValue(LEFT);
+  ipc.remove.mockResolvedValue(NONE);
+  render(<PickedCopies open />);
+  await screen.findByText("4 copies are here.");
+  const dialog = await asks("Delete the copy of c.pdf");
+  fireEvent.click(dialog.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveFocus());
+  expect(screen.getByRole("status")).toHaveTextContent("Deleted.");
+});
+
 it("deletes together only what has a second copy, and says why something stayed", async () => {
   ipc.left.mockResolvedValue(LEFT);
   ipc.remove.mockResolvedValue({ ...LEFT, said: "An upload still needs “b.pdf”, so it stays." });
@@ -118,15 +129,17 @@ it("offers nothing while keeper looks, and asks again until it is done", async (
   try {
     const files = LEFT.files.map((file) => ({ ...file, ask: null }));
     ipc.left.mockResolvedValueOnce({ ...LEFT, files, all: null, looking: true });
+    ipc.left.mockRejectedValueOnce(new Error("no"));
     ipc.left.mockResolvedValue(LEFT);
     render(<PickedCopies open />);
     expect(await screen.findByText(/keeper is looking for second copies/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Delete/, hidden: true })).toBeNull();
     await act(async () => void (await vi.advanceTimersByTimeAsync(2_000)));
-    expect(button("Delete the copy of a.pdf")).toBeInTheDocument();
     expect(ipc.left.mock.calls).toEqual([[true], [false]]);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(2_000)));
+    expect(button("Delete the copy of a.pdf")).toBeInTheDocument();
     await act(async () => void (await vi.advanceTimersByTimeAsync(10_000)));
-    expect(ipc.left).toHaveBeenCalledTimes(2);
+    expect(ipc.left).toHaveBeenCalledTimes(3);
   } finally {
     vi.useRealTimers();
   }

@@ -28,14 +28,18 @@ const LOOK_AGAIN_MS = 2_000;
 export function PickedCopies({ open }: { open: boolean }) {
   const [left, setLeft] = useState<PickedLeftVm | null>(null);
   const [asked, setAsked] = useState<PickedAskVm | null>(null);
+  // Apart from what it asks, which is still read while it closes.
+  const [asking, setAsking] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [done, setDone] = useState(false);
   // A tapped button does not take the focus in every webview, so what asked is kept.
   const opener = useRef<HTMLElement | null>(null);
   const summary = useRef<HTMLElement>(null);
+  const status = useRef<HTMLParagraphElement>(null);
   const ask = (what: PickedAskVm | null, by: HTMLElement) => {
     opener.current = by;
     setAsked(what);
+    setAsking(true);
   };
   useEffect(() => {
     if (!open) return;
@@ -52,9 +56,16 @@ export function PickedCopies({ open }: { open: boolean }) {
     if (!open || !left?.looking) return;
     let live = true;
     const timer = setTimeout(() => {
-      pickedLeft(false).then((vm) => {
-        if (live) setLeft({ ...vm, said: left.said });
-      }, logLeft);
+      pickedLeft(false).then(
+        (vm) => {
+          if (live) setLeft({ ...vm, said: left.said });
+        },
+        (raw: unknown) => {
+          logLeft(raw);
+          // A new one, so that it is asked again.
+          if (live) setLeft({ ...left });
+        },
+      );
     }, LOOK_AGAIN_MS);
     return () => {
       live = false;
@@ -75,7 +86,7 @@ export function PickedCopies({ open }: { open: boolean }) {
       setLeft((was) => (was === null ? null : { ...was, said }));
     } finally {
       setDeleting(false);
-      setAsked(null);
+      setAsking(false);
     }
   }
 
@@ -84,7 +95,7 @@ export function PickedCopies({ open }: { open: boolean }) {
     <div className="flex min-w-0 flex-col gap-1 text-muted-foreground">
       {left.sentence !== null && <p>{left.sentence}</p>}
       {/* Always there, so that what comes of a delete is heard. */}
-      <p role="status" aria-live="polite">
+      <p ref={status} role="status" aria-live="polite" tabIndex={-1}>
         {left.looking ? "keeper is looking for second copies in your drives…" : done && "Deleted."}
       </p>
       {left.said !== null && (
@@ -134,16 +145,18 @@ export function PickedCopies({ open }: { open: boolean }) {
         </details>
       )}
       <AlertDialog
-        open={asked !== null}
+        open={asking}
         onOpenChange={(next) => {
           // Under way it cannot be taken back.
-          if (!next && !deleting) setAsked(null);
+          if (!next && !deleting) setAsking(false);
         }}
       >
         <AlertDialogContent
           onCloseAutoFocus={(event) => {
-            // What asked went with its copy: then the list has the focus.
-            const back = opener.current?.isConnected ? opener.current : summary.current;
+            // What asked went with its copy: then the list has the focus, or what is said when the last
+            // one went.
+            const by = opener.current?.isConnected ? opener.current : null;
+            const back = by ?? summary.current ?? status.current;
             if (back === null) return;
             event.preventDefault();
             back.focus();

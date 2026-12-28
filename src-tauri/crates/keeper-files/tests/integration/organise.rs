@@ -719,9 +719,63 @@ fn a_second_copy_that_the_server_denies_is_none() {
     let left = picked.settle(left, domains, &[]);
     assert!(left_vm(&left, None, false).all.is_none());
     assert!(asks(&left).values().all(|ask| !ask.known));
+    // That no holds while nobody can be asked: the row here is as old as it was.
+    dev.replica.set_online(false);
+    let left = picked.settle(left, domains, &[]);
+    assert!(asks(&left).values().all(|ask| !ask.known));
+    let (left, said) = picked.delete_asked(left, &all.ids[..1], true, domains, &[]);
+    assert!(said.expect("why").contains("finds no second copy") && left.len() == 2);
     // While keeper looks nothing can be deleted at all.
     let looking = left_vm(&left, None, true);
     assert!(looking.looking && looking.files.iter().all(|copy| copy.ask.is_none()));
+    // Until the server says yes.
+    dev.replica.set_online(true);
+    world.store.allow_grants();
+    assert!(picked.settle(left, domains, &[]).is_empty());
+}
+
+/// The queues are read after the server was asked, which may take long.
+#[test]
+fn a_put_that_begins_to_wait_while_a_confirmed_copy_is_asked_about_keeps_it() {
+    let world = World::new();
+    let other = device(&world);
+    let picked = phone_picks(&other);
+    write(other.picks.path(), "mine.txt", b"same");
+    let sent = upload(&other, &picked, &[source(&other, "mine.txt")]);
+    let entry = sent.outcomes[0].entry_id.clone().expect("an entry");
+    let copy = pick(&other, &picked, "a.txt", b"same");
+    world.store.set_reachable(false);
+    assert_eq!(
+        upload(&other, &picked, std::slice::from_ref(&copy)).waiting,
+        1
+    );
+    world.store.set_reachable(true);
+    let states = [other.state.path().to_path_buf()];
+    let queue = Layout::under(&states[0]).queue_file;
+    let waits = fs::read(&queue).expect("the queue");
+    fs::write(&queue, b"[]").expect("write");
+    let late = queue.clone();
+    let then: Box<dyn FnOnce() + Send> = Box::new(move || fs::write(late, waits).expect("write"));
+    // It fires as the entry is read again, once the server said yes.
+    let dev = device_over(&world, |replica| Source {
+        database: DOMAIN.to_owned(),
+        replica: Arc::new(Racing {
+            inner: Arc::clone(replica),
+            watched: format!("entry {entry}"),
+            then: std::sync::Mutex::new(Some(then)),
+            sent: std::sync::Mutex::new(Vec::new()),
+        }),
+        actor: "ana".to_owned(),
+        client: "ana.1".to_owned(),
+    });
+    let domains = std::slice::from_ref(&dev.files);
+    let left = picked.left();
+    let ids = [left_vm(&left, None, false).files[0].id.clone()];
+    assert_eq!(fs::read(&queue).expect("the queue"), b"[]", "not yet");
+    let (left, said) = picked.delete_asked(left, &ids, true, domains, &states);
+    assert!(said.expect("why").contains("still needs") && left.len() == 1);
+    assert!(Path::new(&copy).exists());
+    assert_ne!(fs::read(&queue).expect("the queue"), b"[]", "it began then");
 }
 
 /// The one copy a person read about goes on what was last heard.
@@ -1189,8 +1243,8 @@ fn a_drive_with_a_put_waiting_to_be_sent_into_it_is_not_offered_for_delete_and_n
 }
 
 /// A replica that, the first time this device reads the live children of
-/// the folder `watched`, or the live files of one size of the domain `watched`,
-/// lets `then` run once the read is answered — a pull landing between two
+/// the folder `watched`, the live files of one size of the domain `watched`, or
+/// the one entry of a `watched` that is `entry <id>`, lets `then` run once the read is answered — a pull landing between two
 /// reads — and records each command it is asked to send.
 struct Racing {
     inner: Arc<FilesReplica>,
@@ -1211,8 +1265,10 @@ impl Replica for Racing {
         let rows = self.inner.query(sql, params)?;
         let read = sql.contains("lifecycle = 'live' ORDER BY name_fold, id")
             || sql.contains("AND size = ? AND lifecycle = 'live'");
-        let watched = read
-            && params.first().and_then(serde_json::Value::as_str) == Some(self.watched.as_str());
+        let of = params.first().and_then(serde_json::Value::as_str);
+        let entry = self.watched.strip_prefix("entry ");
+        let watched = (read && of == Some(self.watched.as_str()))
+            || (sql.contains("FROM files_entries WHERE id = ?") && entry.is_some() && of == entry);
         if watched {
             let then = self
                 .then
