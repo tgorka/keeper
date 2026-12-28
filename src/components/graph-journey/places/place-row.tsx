@@ -400,6 +400,8 @@ export const rowHeight = (lines: 1 | 2, width: number, touch = false) =>
 
 export interface PlaceRowsProps {
   label: string;
+  /** The folder's stone they stand on, when it is not the feature's own: the map's keys find them by it. */
+  of?: string;
   rows: readonly PlaceRow[];
   /** The stone's width: what a row's height follows. */
   width: number;
@@ -506,7 +508,8 @@ export function PlaceRows({
   );
 }
 
-interface RowProps extends Pick<PlaceRowsProps, "acts" | "driveOf" | "onSelect" | "onTarget"> {
+interface RowProps
+  extends Pick<PlaceRowsProps, "acts" | "driveOf" | "of" | "onSelect" | "onTarget"> {
   row: PlaceRow;
   now: number;
   /** Some row has an icon: one without keeps the room for it. */
@@ -515,7 +518,18 @@ interface RowProps extends Pick<PlaceRowsProps, "acts" | "driveOf" | "onSelect" 
   returned: boolean;
 }
 
-function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onTarget }: RowProps) {
+function Row({
+  row,
+  now,
+  icons,
+  selected,
+  returned,
+  acts,
+  driveOf,
+  of,
+  onSelect,
+  onTarget,
+}: RowProps) {
   const end = useId();
   const name = useId();
   const whose = useId();
@@ -586,6 +600,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
         role={target === undefined ? undefined : "link"}
         data-vrow
         data-place-row={row.id}
+        data-row-of={of}
         className="journey-face-pick place-row-pick"
         aria-current={selected ? "true" : undefined}
         aria-describedby={

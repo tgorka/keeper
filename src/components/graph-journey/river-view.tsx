@@ -233,7 +233,12 @@ import {
   type StoneBox,
   useRowBoxes,
 } from "./river-edges";
-import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
+import {
+  type KeptTops,
+  NO_TOPS,
+  RiverStoneFace,
+  type RiverStoneFaceProps,
+} from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
 import { answerTitle, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
@@ -450,6 +455,8 @@ interface PlacesProps {
   strip: ReactNode;
   /** There is something in the strip. */
   stripped: boolean;
+  /** What such a feature shows where its folder holds nothing. */
+  bare: RiverStoneFaceProps["bare"];
   /** Inline review surface replacing the folder's list inside the stone face (E02-REQ-06). */
   review?: ReactNode;
   /** What the left bank leads back to when that is no stone of the map: a feature, or an answer. */
@@ -1241,6 +1248,7 @@ function JourneyMap(
         tops={tops}
         pin={props.pin}
         strip={props.strip}
+        bare={props.bare}
         review={props.review}
         notebook={maybeNotebook(frame.path, atlas, stone.node.id, props.onPagePress)}
         returnedTo={props.returnedTo}
@@ -5370,6 +5378,20 @@ export default function RiverView({
                         />
                       )}
                     </>
+                  }
+                  bare={
+                    feature !== null && places.inFolder !== null
+                      ? (at) => (
+                          <feature.FolderRows
+                            {...at}
+                            key={places.inFolder?.id}
+                            place={places.inFolder as PlaceVm}
+                            whole={places.byId.get(places.inFolder?.id ?? "")}
+                            driveOf={(at) => driveNamed(atlas, at)}
+                            onTarget={goTarget}
+                          />
+                        )
+                      : undefined
                   }
                   review={
                     activeTexts !== null &&
