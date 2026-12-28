@@ -142,8 +142,10 @@ impl KeptWhy {
     /// What gives way under a bound, the lowest first and among equals the oldest:
     /// 0, the panel was only changed; 1, its own agent deleted it; 2, it was lost,
     /// which an agent can bring about here (it draws until others give way) and on
-    /// another device; 3, a person's act left it. So nothing an agent calls, on
-    /// whichever device, pushes out what is of weight 3.
+    /// another device; 3, a person's act left it. Unsent typed text counts for more
+    /// than the weight among panels, and for less than a person's act within one.
+    /// [`Self::Saved`] stands above all of it: the person was told that it is kept.
+    /// It has no weight of its own, for an older keeper reads none above 3.
     #[must_use]
     pub const fn weight(self) -> u8 {
         match self {

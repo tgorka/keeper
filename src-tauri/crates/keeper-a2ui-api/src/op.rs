@@ -446,6 +446,10 @@ pub struct StateKeepOutput {
     pub panel_id: String,
     /// When it was kept, in ms since the epoch.
     pub kept_at_ms: u64,
+    /// How many states the person had saved before gave way to it under a bound
+    /// (`a2uiKept*`), the oldest first. Omitted for none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gave_way: u64,
 }
 
 /// `a2ui.kept_list`'s input.

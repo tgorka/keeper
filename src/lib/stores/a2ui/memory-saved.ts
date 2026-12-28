@@ -1,8 +1,9 @@
 /**
  * The saved states of the in-memory stand-in for `keeper-a2ui` (`a2ui-memory-transport.ts`), for tests and the
  * dev pages only. It answers `a2ui.state_export`, `state_check`, `surface_restore`, `state_keep` and `kept_list`
- * in the shapes and by the order of the real store's; it checks nothing of a definition, and its bounds, its
- * clock and its disk are none. What the real ones do is `keeper-a2ui`'s tests' to say.
+ * in the shapes and by the order of the real store's, and lets go of kept states in the order of its `trim`; it
+ * checks nothing of a definition, keeps nothing on a disk, and nothing of it gets too old. What the real one
+ * does is `keeper-a2ui`'s tests' to say.
  */
 import type {
   KeptPanel,
@@ -72,6 +73,27 @@ export interface MemorySaved {
   damage(id: string): void;
 }
 
+/** The bounds of `syncular/limits.json`: `a2uiKeptMaxStates` of a panel, `a2uiKeptMaxPanels`, `a2uiKeptMaxBytes`. */
+const STATES_MAX = 10;
+const PANELS_MAX = 20;
+const BYTES_MAX = 32 * 1024 * 1024;
+
+/** `KeptWhy::weight` of `keeper-a2ui-api`. */
+const WEIGHT: Record<KeptWhy, number> = {
+  replaced: 0,
+  changed_elsewhere: 0,
+  deleted: 1,
+  evicted: 2,
+  refused: 2,
+  removed_elsewhere: 2,
+  replaced_elsewhere: 2,
+  replaced_by_person: 3,
+  restored_over: 3,
+  dismissed: 3,
+  saved: 3,
+};
+const PERSONS_ACT = 3;
+
 const isBag = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
@@ -128,7 +150,43 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
   const keep = (surfaceId: string, surface: SavableSurface, why: KeptWhy): string => {
     const id = next();
     kept = [{ id, surfaceId, why, saved: savedOf(surfaceId, surface), damaged: false }, ...kept];
+    letGo(surface.panelId, WEIGHT[why] === PERSONS_ACT ? id : null);
     return id;
+  };
+  /** As `keeper-a2ui`'s `trim`: what a bound takes, `made` being the state a person's act left right now. */
+  const letGo = (panelId: string, made: string | null) => {
+    const typed = ({ saved }: Kept) => Number(saved.typed != null);
+    const among = (one: Kept) => [Number(one.why === "saved"), typed(one), WEIGHT[one.why]];
+    const inPanel = (one: Kept) => [
+      Number(one.id === made),
+      Number(one.why === "saved"),
+      Number(WEIGHT[one.why] === PERSONS_ACT),
+      typed(one),
+      WEIGHT[one.why],
+    ];
+    /** The last to go first; `kept` has the newest first, and a sort keeps that among equals. */
+    const ranked = (of: readonly Kept[], by: (one: Kept) => number[]) =>
+      [...of].sort((a, b) => {
+        const [is, other] = [by(a), by(b)];
+        const at = is.findIndex((value, index) => value !== other[index]);
+        return at < 0 ? 0 : (other[at] ?? 0) - (is[at] ?? 0);
+      });
+    const ofPanel = kept.filter(({ saved }) => saved.panel_id === panelId);
+    const gone = new Set(ranked(ofPanel, inPanel).slice(STATES_MAX));
+    const left = ranked(
+      kept.filter((one) => !gone.has(one)),
+      among,
+    );
+    const panels = [...new Set(left.map(({ saved }) => saved.panel_id))].slice(0, PANELS_MAX);
+    let bytes = 0;
+    for (const one of left) {
+      if (!panels.includes(one.saved.panel_id)) gone.add(one);
+      else {
+        bytes += JSON.stringify(one.saved).length;
+        if (bytes > BYTES_MAX) gone.add(one);
+      }
+    }
+    kept = kept.filter((one) => !gone.has(one));
   };
 
   /** The surfaces of the panel `panelId`, a dismissed one with a row among them. */
@@ -260,8 +318,17 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
     },
     "a2ui.state_keep": async ({ surface_id }) => {
       const surface = live(surface_id);
+      const own = () => kept.filter(({ why }) => why === "saved").length;
+      const before = own();
       const kept_id = keep(surface_id, surface, "saved");
-      return { surface_id, kept_id, panel_id: surface.panelId, kept_at_ms: host.now() };
+      const gave_way = before + 1 - own();
+      return {
+        surface_id,
+        kept_id,
+        panel_id: surface.panelId,
+        kept_at_ms: host.now(),
+        ...(gave_way > 0 && { gave_way }),
+      };
     },
     "a2ui.kept_list": async ({ panel_id, surface_id }) => {
       const ofSurface =

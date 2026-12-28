@@ -412,8 +412,9 @@ pub enum Change {
     /// Keep a panel's state, before the change of the same commit that removes
     /// or replaces it. The kept ones past a bound of `limits.json` go in the same
     /// transaction, those of the lowest [`KeptWhy::weight`] first and of these the
-    /// oldest. One of the highest weight is there once this is committed: a
-    /// backend that cannot keep it fails the commit. What is `a2uiKeptTtlMs` old
+    /// oldest, and what the person saved after all others. The way back of a restore
+    /// and what the person saves are there once this is committed: a backend that
+    /// cannot keep one fails the commit. What is `a2uiKeptTtlMs` old
     /// goes as well. This and those below are this device's alone: a replicating
     /// backend hands nothing of them on.
     KeepState(KeptState),

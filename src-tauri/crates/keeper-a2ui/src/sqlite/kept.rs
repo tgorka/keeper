@@ -1309,7 +1309,8 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
     )
     .map_err(storage)?;
     let_go_of_old(tx, seen)?;
-    trim(tx, &state.panel_id)?;
+    let made = (state.why.weight() == PERSONS_ACT.unsigned_abs()).then_some(seq);
+    trim(tx, &state.panel_id, made)?;
     let there: bool = tx
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM kept WHERE seq = ?1)",
@@ -1352,29 +1353,54 @@ impl PanelKey {
 struct TrimRow {
     seq: i64,
     panel: PanelKey,
+    /// Intact, and put here by the person (`KeptWhy::Saved`).
+    saved: bool,
     has_typed: bool,
     rank: i8,
     bytes: u64,
 }
 
+/// What a panel or a state is held by, the highest last to go.
+type Priority = (bool, bool, i8, i64);
+
 impl TrimRow {
-    /// Retention priority: intact rows with typed text outrank intact rows
-    /// without typed text; within each group, higher `KeptWhy::weight` wins,
-    /// then newer `seq`. Corrupt rows (`rank = -1, has_typed = false`) go first.
-    fn priority(&self) -> (bool, i8, i64) {
-        (self.has_typed, self.rank, self.seq)
+    /// Among all panels: what the person saved outranks everything, for they were
+    /// told that it is kept; then intact rows with typed text those without;
+    /// within each group a higher `KeptWhy::weight`, then a newer `seq`. Corrupt
+    /// rows (`rank = -1`, neither saved nor typed) go first.
+    fn priority(&self) -> Priority {
+        (self.saved, self.has_typed, self.rank, self.seq)
+    }
+
+    /// Among the states of one panel: as [`TrimRow::priority`], but what a person's
+    /// act left stands above what an agent's or another device's did, typed or not,
+    /// and `made`, the state a person's act leaves right now, above all: a
+    /// dismissal and a restore always have their way back.
+    fn priority_in_panel(&self, made: Option<i64>) -> (bool, bool, bool, bool, i8, i64) {
+        (
+            made == Some(self.seq),
+            self.saved,
+            self.rank == PERSONS_ACT,
+            self.has_typed,
+            self.rank,
+            self.seq,
+        )
     }
 }
+
+/// `KeptWhy::weight` of what a person's act left.
+const PERSONS_ACT: i8 = 3;
 
 /// Let go what passes a bound now that a state of `panel_id` is kept: the panel's
 /// own past `a2uiKeptMaxStates`, the panels past `a2uiKeptMaxPanels` (one stands
 /// where its highest-priority state does), then whatever does not fit
-/// `a2uiKeptMaxBytes`. Panels without typed text go before panels with typed
-/// text, and whenever a kept state holding typed text is dropped under a bound,
+/// `a2uiKeptMaxBytes`. `made` is that state's `seq` where a person's act left it.
+/// What the person saved goes last under each bound; of the rest, panels without
+/// typed text go before panels with typed text, and whenever a kept state holding typed text is dropped under a bound,
 /// `kept_typed_dropped` records it per owner. Computed in Rust over validated
 /// sizes and saturating `u128` sums so one damaged `bytes` or `weight` column
 /// never overflows SQLite or stops an unrelated save.
-fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
+fn trim(tx: &Transaction<'_>, panel_id: &str, made: Option<i64>) -> Result<(), PortError> {
     let mut blob_bytes: BTreeMap<i64, u64> = BTreeMap::new();
     {
         let mut stmt = tx
@@ -1448,7 +1474,8 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                  k.raw, \
                  c.raw_has_snapshot, \
                  c.raw_delta_count, \
-                 c.raw_digest \
+                 c.raw_digest, \
+                 k.why \
                  FROM kept k LEFT JOIN kept_content c ON c.seq = k.seq",
             )
             .map_err(storage)?;
@@ -1531,9 +1558,12 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                 .saturating_add(length_at(7))
                 .saturating_add(blobs_len)
                 .saturating_add(typed_bytes.get(&seq).copied().unwrap_or(0));
+            let saved = rank == PERSONS_ACT
+                && readable(row, 14).as_deref() == Some(KeptWhy::Saved.as_str());
             rows.push(TrimRow {
                 seq,
                 panel,
+                saved,
                 has_typed: content_intact && has_typed_seqs.contains(&seq),
                 rank,
                 bytes: actual,
@@ -1545,20 +1575,14 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
 
     // 1. At most `a2uiKeptMaxStates` for `panel_id`.
     let target = PanelKey::Text(panel_id.as_bytes().to_vec());
-    let mut of_panel: Vec<(bool, i8, i64)> = rows
-        .iter()
-        .filter(|row| row.panel == target)
-        .map(TrimRow::priority)
-        .collect();
-    of_panel.sort_by(|a, b| b.cmp(a));
+    let mut of_panel: Vec<&TrimRow> = rows.iter().filter(|row| row.panel == target).collect();
+    of_panel.sort_by_key(|row| std::cmp::Reverse(row.priority_in_panel(made)));
     let max_states = usize::try_from(LIMITS.kept_max_states).unwrap_or(usize::MAX);
-    for (_, _, seq) in of_panel.into_iter().skip(max_states) {
-        dropped.insert(seq);
-    }
+    dropped.extend(of_panel.into_iter().skip(max_states).map(|row| row.seq));
 
     // 2. At most `a2uiKeptMaxPanels` panels; each panel stands at its highest
-    // `(has_typed, rank, seq)`.
-    let mut panel_top: BTreeMap<&PanelKey, (bool, i8, i64)> = BTreeMap::new();
+    // [`Priority`].
+    let mut panel_top: BTreeMap<&PanelKey, Priority> = BTreeMap::new();
     for row in &rows {
         if dropped.contains(&row.seq) {
             continue;
@@ -1571,7 +1595,7 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
     }
     let max_panels = usize::try_from(LIMITS.kept_max_panels).unwrap_or(usize::MAX);
     if panel_top.len() > max_panels {
-        let mut ranked_panels: Vec<((bool, i8, i64), &PanelKey)> = panel_top
+        let mut ranked_panels: Vec<(Priority, &PanelKey)> = panel_top
             .into_iter()
             .map(|(panel, top)| (top, panel))
             .collect();
