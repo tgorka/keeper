@@ -1,0 +1,338 @@
+/**
+ * What follows a saved panel's files (D-125, A2UI/AD-16): its page, and the nodes of its folder, its page and its states
+ * in the person's graph.
+ *
+ * The file is first and is all that a save promises. What is done here comes after it, may fail, and is done again at
+ * the next save, or when a panel or a list of states is opened next: so nothing is made twice, for a node is told by
+ * the file it stands for, and each step looks first at what is there. It is the person's own direct change of the
+ * graph, through the edits the map uses for a new file.
+ *
+ * - A title is the name the person confirmed, as the file or the folder has it, never a word of an agent's. A title
+ *   somebody gave a node since stays.
+ * - Each node says that it is a panel's and not to be trusted: the second sign by which its text stays outside content
+ *   where somebody takes the file's own name away.
+ * - Edges lead to the nodes the person was shown at the save and to no other, and say nothing.
+ */
+import { askGraph } from "@/lib/ask-graph";
+import type { CoreClient } from "@/lib/core";
+import type { GraphEditVm } from "@/lib/core/gen/operations";
+import { type FileEntry, pageFiles, refusalOf } from "@/lib/keeperbook/session/page-files";
+import { isUntold, OUTSIDE_TITLE, owedOf, paid } from "@/lib/stores/a2ui/nodes-owed";
+import {
+  ABOUT_MAX,
+  isKeepers,
+  type PageState,
+  pageName,
+  pageText,
+  samePage,
+  stateRead,
+} from "@/lib/stores/a2ui/panel-page";
+import { isTooLarge, jsonOf, type StateFiles, textOf } from "@/lib/stores/a2ui/saved-files";
+import {
+  isSavedPanel,
+  PANELS_FOLDER,
+  readFileName,
+  shownName,
+} from "@/lib/stores/a2ui/saved-names";
+import { type DrivePlace, placeKey } from "@/lib/stores/a2ui/saved-places";
+import { logSaved } from "@/lib/stores/a2ui/saved-states";
+import { fileKey } from "@/lib/stores/a2ui/state-marks";
+import { heardState, saidOfState } from "@/lib/stores/a2ui/state-said";
+
+type Core = Pick<CoreClient, "call">;
+
+// ── The graph ───────────────────────────────────────────────────────────────────────────────────
+
+const ID = /^[A-Za-z0-9-]{1,64}$/;
+
+function graphOf(core: Core, { server, domain }: DrivePlace) {
+  const target = { server, domain };
+  /** What an edit came to; `null` where the graph, or its server, said no. */
+  const edit = async (edit: GraphEditVm): Promise<{ readonly node: string | null } | null> => {
+    const answer = await core.call("graph.edit", { target, edit });
+    if (answer.ok) return { node: answer.created_node ?? null };
+    // Its sentence may name a node.
+    logSaved("a2ui.node_edit", new Error("refused"));
+    return null;
+  };
+  const rows = async (query: string): Promise<readonly (readonly unknown[])[]> => {
+    const answer = await askGraph(core, { target, query, limit: 1_000 });
+    if (answer.problem != null) throw new Error("the graph did not answer");
+    return answer.rows.map((row) => row.map((cell) => cell?.value));
+  };
+  return {
+    edit,
+    /** The nodes `node` leads to by itself. */
+    async leadsTo(node: string): Promise<ReadonlySet<unknown>> {
+      const found = await rows(
+        `MATCH (a)-[:links_to]->(b) WHERE a.id = '${node}' RETURN DISTINCT b.id`,
+      );
+      return new Set(found.map(([id]) => id));
+    },
+    /** The node of the file a conversation is saved in, its first part; `null` where that is not one alone. */
+    async conversation(thread: string): Promise<string | null> {
+      // What an agent said of itself may be anything; an id is this.
+      if (!/^[A-Za-z0-9._~:%-]{1,512}$/.test(thread)) return null;
+      const found = await rows(
+        [
+          `MATCH (f:File) WHERE f.\`okf:extra\`.t3_thread = '${thread}'`,
+          "RETURN f.id, f.`okf:extra`.part, f.`okf:extra`.t3_environment",
+        ].join(" "),
+      );
+      const parts = new Set(found.map(([, part]) => String(part)));
+      const places = new Set(found.map(([, , environment]) => String(environment)));
+      if (parts.size !== found.length || places.size > 1) return null;
+      const first = [...found].sort((a, b) => Number(a[1]) - Number(b[1]))[0]?.[0];
+      return typeof first === "string" ? first : null;
+    },
+    async told(node: string) {
+      const view = await core.call("graph.view_node", { target, node });
+      if (!view.ok) return null;
+      const has = (key: string) => view.properties.find((one) => one.key === key)?.value;
+      return { title: view.node.title, has };
+    },
+  };
+}
+type Graph = ReturnType<typeof graphOf>;
+
+const MARK = "okf:integrity";
+const TYPE = "okf:type";
+type Says = "Panel" | "Panel state";
+
+/** The node of `entry`, told as the person called it; `null` where it does not stand whole. */
+async function nodeFor(
+  graph: Graph,
+  entry: FileEntry,
+  title: string,
+  says: Says,
+): Promise<string | null> {
+  let node = entry.node;
+  if (node?.lifecycle === "merged") return node.id;
+  if (node === null || node.lifecycle !== "active") {
+    // One that was archived with its file comes back, the same with its edges.
+    const said = { title, tags: [], captured: false };
+    const made = await graph.edit({ kind: "add_entry", entry_id: entry.id, said });
+    const id = made?.node ?? (made === null ? null : (node?.id ?? null));
+    if (id === null) return null;
+    node = { id, title, lifecycle: "active" };
+  }
+  const { id } = node;
+  const told = await graph.told(id);
+  if (told === null) return null;
+  // The type is set last. Where it stands and the mark does not, the person took the mark away: it stays so.
+  const signs =
+    told.has(TYPE) === says
+      ? []
+      : ([
+          [MARK, "untrusted"],
+          [TYPE, says],
+        ] as const);
+  for (const [key, value] of signs) {
+    const held = told.has(key);
+    // A folder may be more to the person than a panel's: what they called it stays.
+    if (held === value || (entry.dir && held !== undefined)) continue;
+    const edit: GraphEditVm = {
+      kind: "set_property",
+      node_id: id,
+      key,
+      value: { kind: "text", value },
+    };
+    if ((await graph.edit(edit)) === null) return null;
+  }
+  if (told.title === OUTSIDE_TITLE && title !== OUTSIDE_TITLE) {
+    if ((await graph.edit({ kind: "set_title", node_id: id, title })) === null) return null;
+  }
+  return id;
+}
+
+/** Ties `node` to each of `about` it does not lead to yet. One the graph refuses is let go: that node may be gone. */
+async function tie(graph: Graph, node: string, about: readonly string[]): Promise<void> {
+  const wanted = about.filter((id) => ID.test(id) && id !== node).slice(0, ABOUT_MAX);
+  if (wanted.length === 0) return;
+  const there = await graph.leadsTo(node);
+  for (const id of wanted) {
+    if (there.has(id)) continue;
+    const target = { kind: "existing", id } as const;
+    const relation = "okf:links_to";
+    await graph.edit({ kind: "connect", node_id: node, relation, outgoing: true, target });
+  }
+}
+
+// ── The page and the nodes ──────────────────────────────────────────────────────────────────────
+
+/** What a state's file says that its page repeats; `null` where that cannot be read, or is no saved state. */
+async function readOf(files: StateFiles, place: DrivePlace, entry: FileEntry) {
+  const key = fileKey(entry);
+  if (saidOfState(key) === undefined) {
+    if (isTooLarge(entry)) return null;
+    try {
+      heardState(key, jsonOf(await textOf(files, entry.id)));
+    } catch (error: unknown) {
+      logSaved("a2ui.page_read", error);
+      return null;
+    }
+  }
+  return stateRead(saidOfState(key), place.domain);
+}
+
+const fold = (name: string) => name.normalize("NFC").toLowerCase();
+const byAge = (a: FileEntry, b: FileEntry) => (a.name === b.name ? 0 : a.name < b.name ? 1 : -1);
+
+/** How often the page is written again where another device did so first. */
+const TRIES = 3;
+
+/** Writes the page where it does not say already what is so; `false`: somebody made it their own, and it stays. */
+async function writePage(
+  files: StateFiles,
+  graph: Graph,
+  place: DrivePlace,
+  folder: string,
+): Promise<boolean> {
+  const { drive, domain } = place;
+  const called = folder.slice(folder.lastIndexOf("/") + 1);
+  const path = `${folder}/${pageName(called)}`;
+  for (let again = 1; ; again += 1) {
+    const listed = (await files.list({ drive, path: folder })) ?? [];
+    const saved = listed.filter(({ dir, name }) => !dir && isSavedPanel(name)).sort(byAge);
+    const there = listed.find((one) => !one.dir && fold(one.path) === fold(path));
+    const old = there === undefined ? null : await textOf(files, there.id);
+    if (old === null && saved.length === 0) return true;
+    if (old !== null && !(await isKeepers(old))) return false;
+    const states: PageState[] = [];
+    for (const entry of saved) {
+      const { name, at } = readFileName(entry.name);
+      states.push({ file: entry.name, name, at, read: await readOf(files, place, entry) });
+    }
+    const thread = states.find(({ read }) => read?.thread)?.read?.thread ?? null;
+    // Only a file on the person's own drive names its conversation, and only there it is looked for.
+    const conversation =
+      thread === null || !place.own
+        ? null
+        : await graph.conversation(thread).catch((error: unknown) => {
+            logSaved("a2ui.page_conversation", error);
+            return null;
+          });
+    const facts = { domain, title: shownName(called), states, conversation, before: old };
+    const text = await pageText(facts, new Date());
+    if (old !== null && samePage(old, text)) return true;
+    const at =
+      there === undefined ? { drive, path } : { entry: there.id, expected: there.revision };
+    try {
+      // keeper's words and an agent's: not the person's own writing.
+      await files.put(at, new TextEncoder().encode(text), { written: false });
+      return true;
+    } catch (error: unknown) {
+      const { kind } = refusalOf(error);
+      if (again >= TRIES || (kind !== "changed" && kind !== "exists")) throw error;
+    }
+  }
+}
+
+export interface Followed {
+  /** The page says what is so, or somebody made it their own. */
+  readonly page: boolean;
+  /** Every node that was asked for stands, with its edges. */
+  readonly nodes: boolean;
+}
+
+async function followOnce(
+  core: Core,
+  files: StateFiles,
+  place: DrivePlace,
+  folder: string,
+  asked: readonly string[],
+): Promise<Followed> {
+  const { drive } = place;
+  const graph = graphOf(core, place);
+  const page = await writePage(files, graph, place, folder).then(
+    () => true,
+    (error: unknown) => {
+      logSaved("a2ui.page", error);
+      return false;
+    },
+  );
+  let nodes = true;
+  try {
+    const listed = (await files.list({ drive, path: folder })) ?? [];
+    const states = listed.filter(({ dir, name }) => !dir && isSavedPanel(name));
+    // By itself keeper makes what this device owes, and on a drive that is the person's alone what is missing.
+    const wanted = states.filter(
+      (entry) =>
+        asked.includes(entry.id) ||
+        owedOf(entry.id) !== undefined ||
+        (place.own && isUntold(entry)),
+    );
+    if (wanted.length === 0) return { page, nodes };
+    const above = (await files.list({ drive, path: PANELS_FOLDER })) ?? [];
+    const dir = above.find((one) => one.dir && fold(one.path) === fold(folder));
+    const title = shownName(folder.slice(folder.lastIndexOf("/") + 1));
+    // The folder first: what lies in it is held by its node.
+    if (dir === undefined || (await nodeFor(graph, dir, title, "Panel")) === null) {
+      return { page, nodes: false };
+    }
+    const own = pageName(folder.slice(folder.lastIndexOf("/") + 1));
+    const text = listed.find((one) => !one.dir && fold(one.name) === fold(own));
+    const pageNode = text === undefined ? null : await nodeFor(graph, text, title, "Panel");
+    nodes = pageNode !== null;
+    for (const entry of wanted) {
+      const node = await nodeFor(graph, entry, readFileName(entry.name).name, "Panel state");
+      if (node === null) {
+        nodes = false;
+        continue;
+      }
+      const { about } = owedOf(entry.id) ?? { about: [] };
+      await tie(graph, node, about);
+      if (pageNode !== null) await tie(graph, pageNode, about);
+      // Without the page's node its edges are owed still.
+      if (pageNode !== null || about.length === 0) paid(entry.id);
+    }
+    return { page, nodes };
+  } catch (error: unknown) {
+    logSaved("a2ui.nodes", error);
+    return { page, nodes: false };
+  }
+}
+
+/** One folder at a time, whoever asks: a save, a removal, or an opened list. */
+const running = new Map<string, Promise<unknown>>();
+
+/**
+ * Writes the page of `folder` and makes the nodes that are missing. `asked`: states whose nodes are wanted whatever
+ * keeper would do by itself, as after a save or an `Undo`. Never throws.
+ */
+export function panelFollows(
+  core: CoreClient,
+  place: DrivePlace,
+  folder: string,
+  asked: readonly string[] = [],
+  files: StateFiles = pageFiles(core, { server: place.server, domain: place.domain }),
+): Promise<Followed> {
+  const key = `${placeKey(place)} ${fold(folder)}`;
+  const mine = (running.get(key) ?? Promise.resolve()).then(() =>
+    followOnce(core, files, place, folder, asked),
+  );
+  running.set(key, mine);
+  void mine.finally(() => {
+    if (running.get(key) === mine) running.delete(key);
+  });
+  return mine;
+}
+
+/** Of a state's node: what a new name or a removal of its file changes. `false`: the graph did not take it. */
+export async function nodeChanged(
+  core: Core,
+  place: DrivePlace,
+  node: string,
+  to: { readonly title: string } | "gone",
+): Promise<boolean> {
+  try {
+    const edit: GraphEditVm =
+      to === "gone"
+        ? { kind: "archive_node", node_id: node }
+        : { kind: "set_title", node_id: node, title: to.title };
+    return (await graphOf(core, place).edit(edit)) !== null;
+  } catch (error: unknown) {
+    logSaved("a2ui.node_changed", error);
+    return false;
+  }
+}

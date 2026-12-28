@@ -1,0 +1,292 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { writeCookie } from "@/components/ui/cookie-writer";
+import { pageFiles } from "@/lib/keeperbook/session/page-files";
+import { createMemoryDrive, MEMORY_SERVER } from "@/lib/stores/a2ui/memory-drive";
+import { createMemoryGraph } from "@/lib/stores/a2ui/memory-graph";
+import { OUTSIDE_TITLE, oweNode } from "@/lib/stores/a2ui/nodes-owed";
+import { nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
+import { forgetFoldersForTest, saveState } from "@/lib/stores/a2ui/saved-files";
+import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
+import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
+
+const FOLDER = "files/panels/Dawn-bird-count";
+const PAGE = `${FOLDER}/Dawn-bird-count.panel.md`;
+const PANEL = "a".repeat(32);
+const node = (n: number) => `01JQ0KF00000000000000${String(n).padStart(5, "0")}`;
+const text = (more: object = {}, n = 1) =>
+  `${JSON.stringify({ format: 1, panel_id: PANEL, title: "Agent’s words", state: { n }, ...more })}\n`;
+
+function begin(own = true) {
+  const drive = createMemoryDrive([
+    { name: "harbor", displayName: "Harbor", kind: "personal", readers: ["Wren"] },
+  ]);
+  const graph = createMemoryGraph(drive, "harbor");
+  const { filesReadonlyGet: get, filesReadonlyText: read } = drive.shell;
+  const reads = { get, text: read, bytes: async () => new ArrayBuffer(0) };
+  const files = pageFiles(graph.client, { server: MEMORY_SERVER, domain: "harbor" }, reads);
+  const place: DrivePlace = {
+    ...{ server: MEMORY_SERVER, domain: "harbor", drive: "harbor", label: "Harbor" },
+    ...{ own, readers: [], writable: true },
+  };
+  let minute = 0;
+  /** One press of `Save state`: the file, what is owed for it, and what follows. */
+  const save = async (name: string, more: object = {}, about: readonly string[] = []) => {
+    minute += 1;
+    const at = new Date(2026, 5, 18, 7, minute);
+    const folder = { wanted: "Dawn bird count" };
+    const end = await saveState(files, {
+      ...{ place, panelId: PANEL, folder, name, at, text: text(more, minute) },
+    });
+    if (end.kind !== "saved") throw new Error(end.kind);
+    oweNode(end.state.id, about);
+    return { state: end.state, followed: await follow([end.state.id]) };
+  };
+  const follow = (asked: readonly string[] = []) =>
+    panelFollows(graph.client, place, FOLDER, asked, files);
+  const page = () => drive.files("harbor")[PAGE];
+  const puts = () => drive.calls.filter(({ operation }) => operation === "files.put").length;
+  return { drive, graph, files, place, save, follow, page, puts };
+}
+const cookie = () => /keeper_a2ui_nodes_owed=([^;]*)/.exec(document.cookie)?.[1] ?? "";
+
+beforeEach(() => {
+  writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+  forgetFoldersForTest();
+  forgetSaidForTest();
+});
+
+describe("what follows a saved panel (D-125)", () => {
+  it("is a page and a node for the folder, the page and the state, in the person's words", async () => {
+    const { graph, save, page } = begin();
+    const about = [graph.add({ id: node(1) }).id, graph.add({ id: node(2) }).id];
+    const { state, followed } = await save("First sweep", {}, about);
+    expect(followed).toEqual({ page: true, nodes: true });
+    expect(page()).toContain("- [First sweep](2026-06-18-0701-First-sweep.panel.json)");
+    const untrusted = { "okf:integrity": "untrusted" };
+    expect(graph.nodeAt(FOLDER)).toMatchObject({
+      ...{ kind: "Collection", title: "Dawn bird count" },
+      properties: { ...untrusted, "okf:type": "Panel" },
+    });
+    expect(graph.nodeAt(PAGE)).toMatchObject({
+      ...{ kind: "Resource", title: "Dawn bird count" },
+      properties: { ...untrusted, "okf:type": "Panel" },
+    });
+    expect(graph.nodeAt(state.path)).toMatchObject({
+      ...{ kind: "Resource", title: "First sweep" },
+      properties: { ...untrusted, "okf:type": "Panel state" },
+    });
+    expect(graph.nodes.map(({ title }) => title)).not.toContain("Agent’s words");
+    const ids = [graph.nodeAt(state.path)?.id, graph.nodeAt(PAGE)?.id];
+    expect(graph.links).toEqual(ids.flatMap((id) => about.map((to) => [id, to])));
+    expect(cookie()).toBe("");
+  });
+
+  it("is made once, however often it is asked for, and at the same time", async () => {
+    const { graph, save, follow, puts } = begin();
+    const about = [graph.add({ id: node(1) }).id];
+    const { state } = await save("First sweep", {}, about);
+    const [nodes, links, sent] = [graph.nodes.length, graph.links.length, puts()];
+    oweNode(state.id, about);
+    await Promise.all([follow([state.id]), follow([state.id]), follow()]);
+    expect([graph.nodes.length, graph.links.length, puts()]).toEqual([nodes, links, sent]);
+  });
+
+  it("is whole at the next try where the graph said no, or nothing, after the file was written", async () => {
+    for (const mood of ["refuse", "fail"] as const) {
+      const { drive, graph, save, follow } = begin();
+      const about = [graph.add({ id: node(1) }).id];
+      graph.setMood(mood);
+      const { state, followed } = await save("First sweep", {}, about);
+      expect(followed).toEqual({ page: true, nodes: false });
+      expect(drive.files("harbor")[state.path]).toBeDefined();
+      expect(graph.nodes).toHaveLength(1);
+      // Ids alone are kept of it, also over a restart.
+      expect(cookie()).toMatch(new RegExp(`^[0-9a-f]+\\.${state.id}\\.${node(1)}$`));
+      forgetSaidForTest();
+      graph.setMood("well");
+      expect(await follow()).toEqual({ page: true, nodes: true });
+      expect(graph.nodeAt(state.path)?.title).toBe("First sweep");
+      expect(graph.links).toHaveLength(2);
+      expect(cookie()).toBe("");
+    }
+  });
+
+  it("still owes a state whose own node alone was refused, with the nodes it is tied to", async () => {
+    const { graph, save, follow } = begin();
+    const about = [graph.add({ id: node(1) }).id];
+    await save("First sweep");
+    // The folder's node and the page's stand already.
+    graph.setMood("refuse");
+    const { state, followed } = await save("Second sweep", {}, about);
+    expect(followed).toEqual({ page: true, nodes: false });
+    expect(cookie()).toContain(`${state.id}.${node(1)}`);
+    graph.setMood("well");
+    await follow();
+    const second = graph.nodeAt(state.path)?.id;
+    expect(graph.links.filter(([from]) => from === second)).toEqual([[second, node(1)]]);
+    expect(cookie()).toBe("");
+  });
+
+  it("makes all of it once where two ask at the same moment for what is not there yet", async () => {
+    const { drive, graph, follow, puts } = begin();
+    drive.write("harbor", `${FOLDER}/2026-06-18-0600-First-sweep.panel.json`, text());
+    const whole = { page: true, nodes: true };
+    expect(await Promise.all([follow(), follow(), follow()])).toEqual([whole, whole, whole]);
+    expect(puts()).toBe(1);
+    const made = graph.nodes.filter(({ properties }) => properties["okf:type"] !== undefined);
+    expect(made).toHaveLength(3);
+  });
+
+  it("makes by itself what is missing on the own drive, and on a group's only what this device owes", async () => {
+    for (const own of [true, false]) {
+      const { drive, graph, save, follow } = begin(own);
+      const theirs = `${FOLDER}/2026-06-18-0600-Theirs.panel.json`;
+      drive.write("harbor", theirs, text({}, 9));
+      await follow();
+      expect(graph.nodeAt(theirs) !== undefined, `own: ${own}`).toBe(own);
+      const { state } = await save("Mine");
+      expect(graph.nodeAt(state.path)?.title).toBe("Mine");
+      expect(graph.nodeAt(theirs) !== undefined).toBe(own);
+    }
+  });
+
+  it("gives the import's nameless node its title and leaves one that a person named", async () => {
+    const { drive, graph, follow } = begin();
+    const path = `${FOLDER}/2026-06-18-0600-First-sweep.panel.json`;
+    const entry = drive.write("harbor", path, text());
+    graph.add({ id: "node-import", entry, title: OUTSIDE_TITLE });
+    const folder = drive.idAt("harbor", FOLDER);
+    graph.add({ id: "node-folder", entry: folder, kind: "Collection", title: "Birds!" });
+    expect(await follow()).toEqual({ page: true, nodes: true });
+    expect(graph.nodeAt(path)).toMatchObject({ id: "node-import", title: "First sweep" });
+    expect(graph.nodeAt(FOLDER)).toMatchObject({ id: "node-folder", title: "Birds!" });
+  });
+
+  it("takes a removed state's node along and brings the same one back with its edges", async () => {
+    const { drive, graph, place, save, follow, page } = begin();
+    const { state } = await save("First sweep", {}, [graph.add({ id: node(1) }).id]);
+    const id = graph.nodeAt(state.path)?.id ?? "";
+    const links = [...graph.links];
+    const gone = { entry: state.id, expected_revision: "1" };
+    const removed = await drive.client.call("files.delete", {
+      ...{ target: { server: MEMORY_SERVER, domain: "harbor" }, ...gone },
+    });
+    expect(await nodeChanged(graph.client, place, id, "gone")).toBe(true);
+    await follow();
+    expect(graph.nodes.find((one) => one.id === id)?.active).toBe(false);
+    expect(page()).toContain("There is none at the moment.");
+    await drive.client.call("files.reverse", {
+      ...{ target: { server: MEMORY_SERVER, domain: "harbor" } },
+      event_id: String((removed as { event_id?: unknown }).event_id),
+    });
+    await follow([state.id]);
+    expect(graph.nodeAt(state.path)).toMatchObject({ id, active: true, title: "First sweep" });
+    expect(graph.links).toEqual(links);
+    expect(page()).toContain("- [First sweep](");
+  });
+
+  it("does not put back a mark its person took away", async () => {
+    const { graph, save } = begin();
+    await save("First sweep");
+    const [folder, page] = [graph.nodeAt(FOLDER), graph.nodeAt(PAGE)];
+    for (const one of [folder, page]) delete one?.properties["okf:integrity"];
+    await save("Second sweep");
+    for (const one of [folder, page]) expect(one?.properties).toEqual({ "okf:type": "Panel" });
+  });
+
+  it("does not bring back by itself a node its person archived", async () => {
+    const { graph, place, save, follow } = begin();
+    const { state } = await save("First sweep");
+    await nodeChanged(graph.client, place, graph.nodeAt(state.path)?.id ?? "", "gone");
+    await follow();
+    expect(graph.nodeAt(state.path)?.active).toBe(false);
+  });
+
+  it("makes the page anew where it is missing or old, and writes nothing where it says so already", async () => {
+    const { drive, save, follow, page, puts } = begin();
+    await save("First sweep");
+    const first = page();
+    drive.change("harbor", drive.idAt("harbor", PAGE) ?? "", null);
+    await follow();
+    expect(page()?.replace(/at: .*/, "")).toBe(first?.replace(/at: .*/, ""));
+    drive.write("harbor", `${FOLDER}/2026-06-18-0600-Older.panel.json`, text({}, 9));
+    await follow();
+    expect(page()).toContain("[Older](");
+    const sent = puts();
+    await follow();
+    expect(puts()).toBe(sent);
+  });
+
+  it("leaves a page that somebody changed, and still makes the nodes", async () => {
+    const { drive, graph, save, page } = begin();
+    await save("First sweep");
+    const mine = `${page()}\nMy own words.\n`;
+    drive.change("harbor", drive.idAt("harbor", PAGE) ?? "", null);
+    drive.write("harbor", PAGE, mine);
+    const { state, followed } = await save("Second sweep");
+    expect(followed).toEqual({ page: true, nodes: true });
+    expect(page()).toBe(mine);
+    expect(graph.nodeAt(state.path)?.title).toBe("Second sweep");
+  });
+
+  it("keeps the page from agents once a state of the panel is", async () => {
+    const { save, page } = begin();
+    await save("First sweep");
+    expect(page()).not.toContain("tags:");
+    await save("Second sweep", { tags: ["private"] });
+    expect(page()).toContain("\ntags: [private]\n");
+    await save("Third sweep");
+    expect(page()).toContain("\ntags: [private]\n");
+  });
+
+  it("names the conversation's file by its node, on the own drive alone and where there is one", async () => {
+    const origin = { agent: "Sedge", t3_thread: "thread-42" };
+    const cases = [
+      [true, [[node(7), 1, "one"]], true],
+      [
+        true,
+        [
+          [node(8), 2, "one"],
+          [node(7), 1, "one"],
+        ],
+        true,
+      ],
+      // Which of two copies it is, nobody can tell.
+      [
+        true,
+        [
+          [node(7), 1, "one"],
+          [node(8), 1, "one"],
+        ],
+        false,
+      ],
+      [true, [], false],
+      [false, [[node(7), 1, "one"]], false],
+    ] as const;
+    for (const [own, rows, named] of cases) {
+      const { graph, save, page } = begin(own);
+      graph.setConversation("thread-42", rows);
+      await save("First sweep", { origin });
+      expect(page()?.includes(`sources:\n  - "keeper://d/harbor/node/${node(7)}"`)).toBe(named);
+      expect(page()).not.toContain("thread-42");
+    }
+  });
+
+  it("lets an edge go that the graph does not take, and is whole without it", async () => {
+    const { graph, save } = begin();
+    const there = graph.add({ id: node(1) }).id;
+    const { followed } = await save("First sweep", {}, [node(5), there]);
+    expect(followed.nodes).toBe(true);
+    expect(graph.links.map(([, to]) => to)).toEqual([there, there]);
+    expect(cookie()).toBe("");
+  });
+
+  it("remembers the last few states it owes, by ids alone and in little room", () => {
+    const about = Array.from({ length: 40 }, (_, n) => node(n));
+    for (let n = 0; n < 12; n += 1) oweNode(node(100 + n), about);
+    expect(cookie().length).toBeLessThanOrEqual(3000);
+    expect(cookie()).toMatch(/^[0-9A-Za-z._-]+$/);
+    expect(cookie()).toContain(node(111));
+    expect(cookie()).not.toContain(node(100));
+  });
+});

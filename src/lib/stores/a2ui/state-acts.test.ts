@@ -55,6 +55,8 @@ async function shown(id: string): Promise<FileState> {
     revision,
     contentId,
     size,
+    node: null,
+    nodeFollows: false,
   };
 }
 

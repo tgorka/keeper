@@ -195,7 +195,7 @@ describe("the question before a save to a drive", () => {
     expect(within(asked).getByLabelText("Keep from agents")).not.toBeChecked();
     // The drawing stands there and nothing in it can be used meanwhile.
     expect(document.querySelector("[data-a2ui-drawing]")).toHaveAttribute("inert");
-    expect(Object.keys(drive.files("harbor"))).toEqual([]);
+    expect(Object.keys(drive.states("harbor"))).toEqual([]);
     // The store has what is typed by now: only the box may put it into the file.
     await act(async () => a2uiApp().flushTyped(BIRDS_ID));
     expect(store.peekTyped(BIRDS_ID)).toEqual({ "/draft/note": NOTE });
@@ -206,7 +206,7 @@ describe("the question before a save to a drive", () => {
     await press("Save state", asked);
     expect(await screen.findByText("“At sunrise” is saved on Harbor.")).toBeInTheDocument();
     expect(await row("At sunrise")).toHaveFocus();
-    const [[path, text] = ["", ""]] = Object.entries(drive.files("harbor"));
+    const [[path, text] = ["", ""]] = Object.entries(drive.states("harbor"));
     expect(path).toMatch(/^files\/panels\/Dawn-bird-count\/\d{4}-.*-At-sunrise\.panel\.json$/);
     expect(JSON.parse(text)).toMatchObject({ state: birds(2, 1, 8), title: BIRDS_TITLE });
     expect(text).not.toContain(NOTE);
@@ -227,7 +227,7 @@ describe("the question before a save to a drive", () => {
     fireEvent.click(within(asked).getByLabelText("Keep from agents"));
     await press("Save state", asked);
     await screen.findByText(/is saved on Harbor/);
-    const [text = ""] = Object.values(drive.files("harbor"));
+    const [text = ""] = Object.values(drive.states("harbor"));
     expect(JSON.parse(text)).toMatchObject({ tags: ["private"], typed: { "/draft/note": NOTE } });
     // Off again at the next one.
     await press("Save state");
@@ -287,7 +287,7 @@ describe("the question before a save to a drive", () => {
     await strip();
     await saveNamed("At sunrise");
     await screen.findByText(/is saved on Harbor/);
-    const [text = ""] = Object.values(drive.files("harbor"));
+    const [text = ""] = Object.values(drive.states("harbor"));
     drive.write(MARSH.name, "files/panels/Birds-of-May/2026-05-02-0640-First.panel.json", text);
     await press("Save state");
     const asked = await form();
@@ -349,7 +349,7 @@ describe("what the drive is at the press", () => {
     expect(offered.map(({ text }) => text)).toEqual(places);
     expect(within(asked).getByRole("button", { name: "Save state" })).toBeDisabled();
     expect(written()).toEqual([]);
-    expect(drive.files(MARSH.name)).toEqual({});
+    expect(drive.states(MARSH.name)).toEqual({});
   });
 
   it("goes on once the person chose again among those it has now", async () => {
@@ -386,7 +386,7 @@ describe("what the file says of who drew the panel", () => {
   };
   const written = async (domain: MemoryDomain) => {
     await screen.findByText(new RegExp(`is saved on ${domain.displayName}\\.`));
-    const [text = ""] = Object.values(drive.files(domain.name));
+    const [text = ""] = Object.values(drive.states(domain.name));
     return { text, origin: (JSON.parse(text) as { origin?: unknown }).origin };
   };
   const NO_ID = /letter-about|t3_|"t3"|environment/;
@@ -451,7 +451,7 @@ describe("what the file says of who drew the panel", () => {
     expect(await within(asked).findByRole("alert")).toHaveTextContent(
       /^Who reads Harbor has changed meanwhile\. This state was not saved\./,
     );
-    expect(drive.files(HARBOR.name)).toEqual({});
+    expect(drive.states(HARBOR.name)).toEqual({});
     await choose(asked, "Harbor");
     expect(place).toHaveAccessibleDescription(BY_NAME);
     expect(place).not.toHaveAccessibleDescription(BY_ID);
@@ -473,7 +473,7 @@ describe("a drive that became a group's, with nobody else in it yet", () => {
       "Harbor is no longer your own drive. This state was not saved. Choose again where it goes.",
     );
     expect(within(asked).getByLabelText<HTMLSelectElement>("Place").value).toBe("");
-    expect(drive.files(HARBOR.name)).toEqual({});
+    expect(drive.states(HARBOR.name)).toEqual({});
   });
 
   it("gets nothing sent again that was made for the person's own", async () => {
@@ -483,7 +483,7 @@ describe("a drive that became a group's, with nobody else in it yet", () => {
     await screen.findByRole("alert");
     drive.setSilent(false);
     drive.setDomains([SHARED, MARSH]);
-    const puts = () => drive.calls.filter(({ operation }) => operation === "files.put").length;
+    const puts = () => drive.sent();
     const before = puts();
     await press("Send again");
     expect(
@@ -495,7 +495,7 @@ describe("a drive that became a group's, with nobody else in it yet", () => {
 
 describe("a save that does not end well", () => {
   const UNKNOWN = /keeper does not know whether “At sunrise” reached Harbor\./;
-  const files = () => Object.keys(drive.files("harbor"));
+  const files = () => Object.keys(drive.states("harbor"));
 
   it("is told as saved where the answer alone was lost", async () => {
     await strip();
@@ -577,7 +577,7 @@ describe("a save that does not end well", () => {
     expect(drive.waiting()).toHaveLength(1);
   });
 
-  const puts = () => drive.calls.filter(({ operation }) => operation === "files.put").length;
+  const puts = () => drive.sent();
 
   it("is told as not known where nobody says; the next Save state looks, and a press sends", async () => {
     await strip();
@@ -929,7 +929,7 @@ describe("the list and a state opened to read", () => {
 
   it("opens a newer, a changed and a damaged one to read and says why", async () => {
     await begin();
-    const [path = "", text = ""] = Object.entries(drive.files("harbor"))[0] ?? [];
+    const [path = "", text = ""] = Object.entries(drive.states("harbor"))[0] ?? [];
     const beside = (name: string, as: string) =>
       drive.write("harbor", path.replace("At-sunrise", name), as);
     beside("Newer", text.replace('"format": 1', '"format": 2'));

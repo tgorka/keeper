@@ -3,7 +3,8 @@
  * reads of its cache, for the tests of saved panels and the dev page only. It keeps names as a drive does
  * (one name once in a folder, whatever its case) and has the queue of `keeper-files`: a put is queued first,
  * may fail after that, holds its name while it waits, is in no listing then, and goes with the next flush; one
- * the server refuses is out of it again. It knows nothing of revisions.
+ * the server refuses is out of it again. A file is written over only by its revision. The nodes of its files are
+ * `memory-graph.ts`'s.
  */
 import type { CoreClient } from "@/lib/core";
 import type { DomainAnswer, DomainsAnswer } from "@/lib/core/gen/modules/accounts";
@@ -56,6 +57,10 @@ export interface MemoryDrive {
   readonly calls: readonly { readonly operation: string; readonly input: unknown }[];
   /** The files of `domain`, by path. */
   files(domain: string): Record<string, string>;
+  /** Those of them that are saved states: not the page beside them. */
+  states(domain: string): Record<string, string>;
+  /** How often a saved state was sent. */
+  sent(): number;
   /** Puts a file there as another device would, its folders with it. */
   write(domain: string, path: string, text: string): string;
   setDomains(domains: readonly MemoryDomain[]): void;
@@ -84,6 +89,12 @@ export interface MemoryDrive {
   setBehind(domain: string, behind: boolean): void;
   /** Moves or removes an entry as another device would. */
   change(domain: string, id: string, to: string | null): void;
+  /** Where `id` lies, once the drive has it; `null` before that. */
+  at(domain: string, id: string): { readonly path: string; readonly dir: boolean } | null;
+  /** The entry at `path`. */
+  idAt(domain: string, path: string): string | null;
+  /** What a listing says of an entry's node. */
+  showNodes(nodeOf: (id: string) => unknown): void;
 }
 
 export type NextPut = "lost" | "failed" | "refused" | "turned_away" | "dropped" | "silent";
@@ -107,6 +118,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
   /** What this device knows of a domain where that is not what the server has. */
   let known: { domain: string; entries: Map<string, Entry> } | null = null;
   let made = 0;
+  let nodeOf: (id: string) => unknown = () => undefined;
   const calls: { operation: string; input: unknown }[] = [];
   const entries = new Map<string, Map<string, Entry>>();
   const of = (domain: string) => {
@@ -182,6 +194,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     content_id: dir ? undefined : contentOf(text),
     mtime_ms: at,
     size: text.length,
+    node: nodeOf(id),
   });
   const byId = (domain: string, id: string): Entry => {
     const found = [...of(domain).values()].find((entry) => entry.id === id);
@@ -234,7 +247,23 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       refused(domain);
       return { outcome: "created", id: add(domain, at, true).id, path: at };
     },
-    "files.put": ({ drive, path, content, create }) => {
+    "files.put": ({ target, entry: old, expected_revision: expected, ...input }) => {
+      const { drive, path, content, create } = input;
+      const written = Uint8Array.from(atob(String(content)), (char) => char.charCodeAt(0));
+      if (old !== undefined) {
+        reached();
+        const { domain } = target as { domain: string };
+        refused(domain);
+        const entry = byId(domain, String(old));
+        if (String(entry.revision) !== expected) throw refusal("CONFLICT", "files.changed");
+        const next = {
+          ...entry,
+          text: new TextDecoder().decode(written),
+          revision: entry.revision + 1,
+        };
+        of(domain).set(fold(entry.path), next);
+        return { outcome: "accepted", entry_id: entry.id, revision: String(next.revision) };
+      }
       const [domain, at] = [String(drive), String(path)];
       if (create !== true) throw refusal("INVALID_ARGUMENT", "a file is never written over here");
       const name = at.slice(at.lastIndexOf("/") + 1);
@@ -243,8 +272,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       }
       const waits = queue.some((one) => one.domain === domain && fold(one.path) === fold(at));
       if (waits || of(domain).has(fold(at))) throw refusal("CONFLICT", "files.exists");
-      const bytes = Uint8Array.from(atob(String(content)), (char) => char.charCodeAt(0));
-      const text = new TextDecoder().decode(bytes);
+      const text = new TextDecoder().decode(written);
       if (!offline) refused(domain);
       const end = next;
       next = null;
@@ -320,9 +348,22 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     },
   } as unknown as CoreClient;
 
+  const files = (domain: string, so: (path: string) => boolean = () => true) =>
+    Object.fromEntries(
+      [...of(domain).values()]
+        .filter(({ dir, path }) => !dir && so(path))
+        .map(({ path, text }) => [path, text]),
+    );
+  const isState = (path: string) => path.endsWith(".json");
   return {
     client,
     calls,
+    states: (domain) => files(domain, isState),
+    sent: () =>
+      calls.filter(({ operation, input }) => {
+        const { path } = (input ?? {}) as { path?: unknown };
+        return operation === "files.put" && typeof path === "string" && isState(path);
+      }).length,
     shell: {
       filesReadonlyRoots: async () =>
         held.map(({ name, writable = true }) => ({
@@ -340,10 +381,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       },
       filesReadonlyText: async (domain, entryId) => ({ text: byId(domain, entryId).text }),
     },
-    files: (domain) =>
-      Object.fromEntries(
-        [...of(domain).values()].filter(({ dir }) => !dir).map(({ path, text }) => [path, text]),
-      ),
+    files: (domain) => files(domain),
     write(domain, path, text) {
       folders(domain, path);
       return add(domain, path, false, text).id;
@@ -386,5 +424,10 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
       queue = [];
     },
     waiting: () => queue.map(({ path }) => path),
+    at: (domain, id) => [...of(domain).values()].find((entry) => entry.id === id) ?? null,
+    idAt: (domain, path) => of(domain).get(fold(path))?.id ?? null,
+    showNodes(of) {
+      nodeOf = of;
+    },
   };
 }
