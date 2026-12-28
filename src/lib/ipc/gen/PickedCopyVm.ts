@@ -4,12 +4,12 @@ import type { PickedAskVm } from "./PickedAskVm";
 /**
  * One copy that is left.
  */
-export type PickedCopyVm = { 
+export type PickedCopyVm = { id: string, 
 /**
- * Its name and size.
+ * Its name and size, and why it cannot be deleted now.
  */
 text: string, 
 /**
- * How it is deleted; `null` while an upload needs it, which `text` says then.
+ * How it is deleted; `null` while an upload needs it, or before keeper looked.
  */
 ask: PickedAskVm | null, };

@@ -203,7 +203,7 @@ fn open_to_fetch(hq: &Hq, domain: &str) -> Result<Files, String> {
 /// subscription, which the linked replica gets when it comes. The transfer asks the
 /// server first in both cases, and only one that cannot be reached lets the cache
 /// answer. A removed device and a domain the person left get [`open`]'s refusal.
-fn open_to_read(service: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
+pub(crate) fn open_to_read(service: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
     open(service, domain, transfer)
         .or_else(|error| open_unlinked(service, domain, transfer).ok_or(error))
 }

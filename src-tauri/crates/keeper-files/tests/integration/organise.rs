@@ -456,7 +456,7 @@ fn a_copy_a_put_waits_to_send_stays_until_the_drive_has_it() {
     assert!(left.len() == 1 && left[0].waits);
     assert_eq!((told.len(), &told[0].path), (1, &left[0].path));
     // Neither can a person delete it, whom its drive tells that it waits.
-    assert!(told[0].waits && left_vm(&told, None).files.is_empty());
+    assert!(told[0].waits && left_vm(&told, None, false).files.is_empty());
     dev.replica.set_online(true);
     world.store.set_reachable(true);
     let left = picked.settle(left, domains, &[]);
@@ -612,9 +612,10 @@ fn a_put_that_begins_to_wait_while_the_drives_are_asked_keeps_its_copy() {
 
 /// What the page asks of each copy that is left, by its name.
 fn asks(left: &[Left]) -> std::collections::BTreeMap<String, PickedAskVm> {
-    let vm = left_vm(left, None);
+    let vm = left_vm(left, None, false);
     let named = |copy: PickedCopyVm| {
         let name = copy.text.split(',').next()?.to_owned();
+        assert!(!copy.id.is_empty());
         Some((name, copy.ask?))
     };
     vm.files.into_iter().filter_map(named).collect()
@@ -646,7 +647,9 @@ fn a_person_deletes_a_copy_and_what_was_true_when_asked_is_looked_at_again() {
     let each = asks(&left);
     assert!(each["a.jpg"].known && each["a.jpg"].says.contains("“Docs/kept.txt” of"));
     assert!(!each["c.jpg"].known && each["c.jpg"].says.contains("knows no second copy"));
-    let all = left_vm(&left, None).all.expect("two have a second copy");
+    let all = left_vm(&left, None, false)
+        .all
+        .expect("two have a second copy");
     assert_eq!(all.ids.len(), 2);
     assert!(all.says.contains("2 without one"), "{}", all.says);
 
@@ -681,6 +684,68 @@ fn a_person_deletes_a_copy_and_what_was_true_when_asked_is_looked_at_again() {
     assert_eq!(fs::read(caches("d.jpg")).expect("read"), b"a newer pick");
 }
 
+/// A server that says no is believed over what this device last heard: such a copy has no second one,
+/// and goes with no others. Without an answer what was last heard counts, as the question says.
+#[test]
+fn a_second_copy_that_the_server_denies_is_none() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    let domains = std::slice::from_ref(&dev.files);
+    write(dev.picks.path(), "kept.txt", b"1234");
+    upload(&dev, &picked, &[source(&dev, "kept.txt")]);
+    for name in ["a.jpg", "b.jpg"] {
+        write(dev.picks.path(), &format!("Caches/{name}"), b"1234");
+    }
+    dev.replica.set_online(false);
+    let left = picked.settle(picked.left(), domains, &[]);
+    let all = left_vm(&left, None, false).all.expect("last heard of");
+    // No answer yet, and the question was asked: then the server says no.
+    dev.replica.set_online(true);
+    world.store.refuse_grant("*", 403, "files.download_refused");
+    let (left, said) = picked.delete_asked(left, &all.ids, true, domains, &[]);
+    assert_eq!(left.len(), 2);
+    assert!(said
+        .expect("why")
+        .contains("finds no second copy of “a.jpg” now"));
+    let left = picked.settle(left, domains, &[]);
+    assert!(left_vm(&left, None, false).all.is_none());
+    assert!(asks(&left).values().all(|ask| !ask.known));
+    // While keeper looks nothing can be deleted at all.
+    let looking = left_vm(&left, None, true);
+    assert!(looking.looking && looking.files.iter().all(|copy| copy.ask.is_none()));
+}
+
+/// A folder is sent file by file: each that waits needs it.
+#[test]
+fn a_document_that_is_a_folder_stays_while_one_of_its_files_waits() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    let domains = std::slice::from_ref(&dev.files);
+    let inbox = dev.picks.path().join("tmp/dev.example-Inbox");
+    write(&inbox, "Talk.key/Data/a.jpg", b"abcd");
+    let taken = picked.take(&inbox.join("Talk.key"));
+    let ids = {
+        let left = picked.settle(picked.left(), domains, &[]);
+        asks(&left)["Talk.key"].ids.clone()
+    };
+    let sources = [taken.display().to_string()];
+    world.store.set_reachable(false);
+    assert_eq!(upload(&dev, &picked, &sources).waiting, 1);
+    let (left, said) = picked.delete_asked(picked.left(), &ids, false, domains, &[]);
+    assert!(said.expect("why").contains("still needs") && left.len() == 1);
+    let left = picked.settle(left, domains, &[]);
+    assert!(left[0].waits && taken.join("Data/a.jpg").exists());
+
+    world.store.set_reachable(true);
+    dev.files.flush().expect("flush");
+    let left = picked.settle(left, domains, &[]);
+    let (left, said) = picked.delete_asked(left, &ids, false, domains, &[]);
+    assert_eq!((said, left.len()), (None, 0));
+    assert!(!taken.exists());
+}
+
 #[test]
 fn a_person_cannot_delete_a_copy_that_an_upload_still_needs() {
     let world = World::new();
@@ -709,7 +774,7 @@ fn a_person_cannot_delete_a_copy_that_an_upload_still_needs() {
     // Once that is known it is said, and there is no button.
     fs::write(&queue, &waits).expect("write");
     let left = picked.settle(left, domains, &states);
-    let vm = left_vm(&left, None);
+    let vm = left_vm(&left, None, false);
     assert!(vm.files[0].ask.is_none() && vm.files[0].text.contains("still needs it"));
 
     fs::write(&queue, b"[]").expect("write");

@@ -793,11 +793,12 @@ picked and not sent stays. What waited, and what an earlier run or an earlier ke
 launch, on return to the front and on pull-to-refresh, when a live file in one of the drives has the
 very same content, the server says at that moment that its store holds it, and no put in any queue
 on this phone waits for it, whichever server or account it is of. A document that is a folder (a
-package) is taken too and never deleted. The rest is counted and named under Settings › Privacy &
-diagnostics › Archive & storage, and keeper deletes none of it by itself. A person can: one copy at
-a time, or together those of which keeper knows a second one; before each goes, that and the upload
-queues are looked at again. An update of the app renames its container: a put that still waits then
-no longer finds its source and is given up, while the copy itself stays and is named there.
+package) is taken too, and keeper never deletes it by itself. The rest is counted and named under
+Settings › Privacy & diagnostics › Archive & storage, and keeper deletes none of it by itself. A
+person can: one copy at a time, or together those of which keeper knows a second one; before each
+goes, that and the upload queues are looked at again. An update of the app renames its container: a
+put that still waits then no longer finds its source and is given up, while the copy itself stays
+and is named there.
 
 The fourth item is Notes on the phone (`CapabilitiesVm.notes`, `src/components/notes/**`,
 `src/components/capture/**`, `notes_available` in `crates/keeper/src/ipc.rs`): notes live

@@ -15,10 +15,18 @@ sentence: string | null,
  */
 files: Array<PickedCopyVm>, 
 /**
+ * How many more there are than `files` names; `null` when none.
+ */
+more: string | null, 
+/**
  * All that have a second copy, when there are several.
  */
 all: PickedAskVm | null, 
 /**
  * Why something the person asked to delete stays.
  */
-said: string | null, };
+said: string | null, 
+/**
+ * keeper looks through the drives now: what it finds is told then, and nothing can be deleted.
+ */
+looking: boolean, };

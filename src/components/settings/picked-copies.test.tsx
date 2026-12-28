@@ -1,5 +1,5 @@
 /** The copies of picked files that are left are named in Rust's words, and go only when confirmed. */
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { PickedAskVm } from "@/lib/ipc/gen/PickedAskVm";
 import type { PickedLeftVm } from "@/lib/ipc/gen/PickedLeftVm";
@@ -9,7 +9,14 @@ const ipc = vi.hoisted(() => ({ left: vi.fn(), remove: vi.fn() }));
 vi.mock("@/lib/ipc/client", () => ({ pickedLeft: ipc.left, pickedDelete: ipc.remove }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
-const NONE: PickedLeftVm = { sentence: null, files: [], all: null, said: null };
+const NONE: PickedLeftVm = {
+  sentence: null,
+  files: [],
+  more: null,
+  all: null,
+  said: null,
+  looking: false,
+};
 const ask = (id: string, known: boolean): PickedAskVm => ({
   label: `Delete the copy of ${id}`,
   question: `Delete the copy of “${id}”?`,
@@ -20,11 +27,12 @@ const ask = (id: string, known: boolean): PickedAskVm => ({
 const LEFT: PickedLeftVm = {
   sentence: "4 copies are here.",
   files: [
-    { text: "a.pdf, 1 KB", ask: ask("a.pdf", true) },
-    { text: "b.pdf, 1 KB", ask: ask("b.pdf", true) },
-    { text: "c.pdf, 1 KB", ask: ask("c.pdf", false) },
-    { text: "d.pdf, 1 KB. An upload still needs it.", ask: null },
+    { id: "1", text: "a.pdf, 1 KB", ask: ask("a.pdf", true) },
+    { id: "2", text: "b.pdf, 1 KB", ask: ask("b.pdf", true) },
+    { id: "3", text: "c.pdf, 1 KB", ask: ask("c.pdf", false) },
+    { id: "4", text: "d.pdf, 1 KB. An upload still needs it.", ask: null },
   ],
+  more: "And 7 more, none of them longer.",
   all: {
     label: "Delete the 2 with a second copy",
     question: "Delete 2 copies (2 KB)?",
@@ -33,6 +41,7 @@ const LEFT: PickedLeftVm = {
     known: true,
   },
   said: null,
+  looking: false,
 };
 
 // In braces: a function that is returned here is called after the test.
@@ -52,15 +61,20 @@ it("deletes one copy once the person has read whether there is a second", async 
   ipc.remove.mockResolvedValue({ ...LEFT, sentence: "3 copies are here." });
   render(<PickedCopies open />);
   await screen.findByText("4 copies are here.");
+  expect(ipc.left.mock.calls).toEqual([[true]]);
+  expect(screen.getByText(/^And 7 more/)).toBeInTheDocument();
+  button("Delete the copy of c.pdf").focus();
   let dialog = await asks("Delete the copy of c.pdf");
   expect(dialog.getByText("keeper knows no second copy of it.")).toBeInTheDocument();
   fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   expect(ipc.remove).not.toHaveBeenCalled();
+  await waitFor(() => expect(button("Delete the copy of c.pdf")).toHaveFocus());
 
   dialog = await asks("Delete the copy of c.pdf");
   fireEvent.click(dialog.getByRole("button", { name: "Delete" }));
   expect(await screen.findByText("3 copies are here.")).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("Deleted.");
   expect(ipc.remove.mock.calls).toEqual([[["c.pdf"], false]]);
 });
 
@@ -95,6 +109,25 @@ it("cannot be cancelled once it deletes, and says when that failed", async () =>
   fail();
   expect(await screen.findByRole("alert")).toHaveTextContent("The disk said no.");
   expect(screen.getByText("4 copies are here.")).toBeInTheDocument();
+});
+
+it("offers nothing while keeper looks, and asks again until it is done", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const files = LEFT.files.map((file) => ({ ...file, ask: null }));
+    ipc.left.mockResolvedValueOnce({ ...LEFT, files, all: null, looking: true });
+    ipc.left.mockResolvedValue(LEFT);
+    render(<PickedCopies open />);
+    expect(await screen.findByText(/keeper is looking for second copies/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Delete/, hidden: true })).toBeNull();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(2_000)));
+    expect(button("Delete the copy of a.pdf")).toBeInTheDocument();
+    expect(ipc.left.mock.calls).toEqual([[true], [false]]);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(10_000)));
+    expect(ipc.left).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each([
