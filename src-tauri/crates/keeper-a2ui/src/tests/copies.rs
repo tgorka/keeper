@@ -144,8 +144,9 @@ fn the_step_from_schema_8_leaves_its_own_copy_without_typed_text() {
     std::fs::write(&earlier, b"of the step before").expect("a file");
     let db = Connection::open(file(dir.path(), "a2ui.db")).expect("conn");
     db.execute(
-        "INSERT INTO typed (surface_id, surface_epoch, owner_server, owner_person, typed, bytes, updated_at_ms) \
-         SELECT surface_id, epoch, 's', 'p', '{\"/draft/a\":\"typed by hand\"}', 28, 1 FROM surface",
+        "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, updated_at_ms) \
+         SELECT surface_id, 's', 'p', '{\"/draft/a\":\"typed by hand\"}', 28, 1 FROM surface \
+         WHERE surface_id = 'orders'",
         [],
     )
     .expect("typed");
