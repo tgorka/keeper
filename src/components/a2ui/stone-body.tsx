@@ -30,7 +30,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
 import { ago } from "@/lib/places/ago";
-import { followPresses, meantForAnother } from "@/lib/presses";
+import { followPresses, meantForAnother, RIPE_MS } from "@/lib/presses";
 import { plainLine } from "@/lib/stores/a2ui/saved-names";
 import { a2uiApp, heldBeside } from "@/lib/stores/a2ui-app";
 import type { A2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
@@ -117,6 +117,10 @@ export function SurfacesFace({ title, kept, onKept }: DrawnFaceProps) {
 
   useEffect(followPresses, []);
   const moved = useRef<Moved>(new Map());
+  const listing = isSeen && open === null;
+  useLayoutEffect(() => {
+    if (!listing) moved.current.clear();
+  }, [listing]);
   useGoneSurface(face, here, stone.open, open, isSeen, moved);
   useFocusOnChange(face, open);
 
@@ -203,7 +207,7 @@ function useGoneSurface(
     const was = last.current;
     if (wanted !== null && open === null && was.open === wanted) {
       went.current = { gone: wanted, ids: was.ids };
-      moved.current.set(ALL, Date.now());
+      if (isSeen) moved.current.set(ALL, Date.now());
       openSurface(null);
       // Under a view it went from nobody's eyes, and one that moved to a slot of the map is there still.
       const isGone = a2uiApp().store.getState().surfaces[wanted] === undefined;
@@ -285,6 +289,8 @@ function useSteadyRows(
   moved: RefObject<Moved>,
 ) {
   const order = useRef<readonly string[]>([]);
+  /** When a row left an index of the list: a new row landing there within the half second is held too. */
+  const vacated = useRef<Map<number, number>>(new Map());
   const here = new Map(surfaces.map((entry) => [entry.surfaceId, entry]));
   const ids = [...new Set([...order.current, ...here.keys()])].filter((id) => here.has(id));
   /** The row that has the focus. What is taken from the page says no blur; a person who goes elsewhere does. */
@@ -292,15 +298,24 @@ function useSteadyRows(
   useLayoutEffect(() => {
     const before = order.current;
     order.current = ids;
+    const now = Date.now();
     // What stands from the place of the first that went on, stood elsewhere until now.
     const from = before.findIndex((id) => !here.has(id));
     if (from >= 0) {
       for (const id of before) if (!here.has(id)) moved.current.delete(id);
-      for (const id of ids.slice(from)) moved.current.set(id, Date.now());
+      for (const id of ids.slice(from)) moved.current.set(id, now);
+      for (let i = ids.length; i < before.length; i += 1) vacated.current.set(i, now);
+    }
+    for (let i = 0; i < ids.length; i += 1) {
+      const leftAt = vacated.current.get(i);
+      if (leftAt === undefined) continue;
+      vacated.current.delete(i);
+      const id = ids[i];
+      if (id !== undefined && now - leftAt < RIPE_MS) moved.current.set(id, now);
     }
     if (at.current === null || ids.includes(at.current) || !isLost()) return;
     const to = nextOf(before, at.current, ids);
-    if (to !== null) moved.current.set(to, Date.now());
+    if (to !== null) moved.current.set(to, now);
     at.current = null;
     const face = list.current?.parentElement ?? null;
     (to === null ? home(face) : rowOf(face, to))?.focus({ preventScroll: true });

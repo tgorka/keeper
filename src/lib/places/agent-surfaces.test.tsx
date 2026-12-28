@@ -41,6 +41,7 @@ import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import {
   a2uiStoneStore,
   broughtBack,
+  isComing,
   openSurface,
   resetA2uiStoneForTest,
   showOnStone,
@@ -574,6 +575,43 @@ describe("a surface that goes", () => {
     expect(isOpen()).toBe(true);
   });
 
+  it("holds a new row that lands in a vacated place within the half second, without holding rows above it", async () => {
+    startA2uiSurfaces();
+    await draws("birds");
+    await draws("tides");
+    const map = onTheMap();
+    await map.stand();
+    const ids = screen.getAllByRole("button").map((one) => one.dataset.surfaceRow ?? "");
+    await takes(ids[1] ?? "");
+    await draws("other");
+    await clicks(row(/^other/), 1);
+    expect(isOpen()).toBe(false);
+    await clicks(row(/^other/), 0);
+    expect(isOpen()).toBe(false);
+    // The row above it stood still and still opens at once.
+    await clicks(row(new RegExp(`^${ids[0]}`)), 1);
+    expect(isOpen()).toBe(true);
+    await press(/All surfaces/);
+    // A row landing in a place vacated more than half a second ago opens at once.
+    await takes("other");
+    await ripe();
+    await draws("later");
+    await clicks(row(/^later/), 1);
+    expect(isOpen()).toBe(true);
+  });
+
+  it("clears held rows when the list is opened anew", async () => {
+    const { ids } = await three();
+    await takes(ids[1] ?? "");
+    await clicks(row(new RegExp(`^${ids[2]}`)), 1);
+    expect(isOpen()).toBe(false);
+    await clicks(row(new RegExp(`^${ids[0]}`)), 1);
+    expect(isOpen()).toBe(true);
+    await press(/All surfaces/);
+    await clicks(row(new RegExp(`^${ids[2]}`)), 1);
+    expect(isOpen()).toBe(true);
+  });
+
   it("is read out to nobody: an agent may open and close one all day", async () => {
     startA2uiSurfaces();
     await draws("birds");
@@ -809,6 +847,10 @@ describe("what the person brings back", () => {
     await draws("late");
     vi.useRealTimers();
     expect(a2uiStoneStore.getState()).toMatchObject({ open: null, fresh: ["late"] });
+    // Brought back without opening (`Restore beside`): a late batch is still no news.
+    act(() => broughtBack("beside_copy"));
+    await draws("beside_copy");
+    expect(a2uiStoneStore.getState().fresh).not.toContain("beside_copy");
   });
 
   it("does not call a restored panel gone while its batch is still on its way", async () => {
@@ -823,6 +865,14 @@ describe("what the person brings back", () => {
     await draws("late_copy");
     await act(async () => again.onClick());
     expect(await screen.findByRole("heading", { name: "late_copy" })).toBeInTheDocument();
+    // If a restored panel arrives and then goes within 3 s, Show says it is gone, not on its way.
+    await shows("came_and_went");
+    expect(notice().head).toBe(COMING_SENTENCE);
+    const retry = notice().action as unknown as { onClick: () => void };
+    await draws("came_and_went");
+    await takes("came_and_went");
+    await act(async () => retry.onClick());
+    expect(notice().head).toBe(GONE_SENTENCE);
     // Once the wait is over and nothing came, Show says it is gone.
     try {
       await shows("never_came", async () => {
@@ -833,6 +883,15 @@ describe("what the person brings back", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("clears an expected restore on arrival even before the map's feed is mounted", async () => {
+    startA2uiSurfaces();
+    act(() => broughtBack("without_map"));
+    expect(isComing("without_map")).toBe(true);
+    await draws("without_map");
+    await takes("without_map");
+    expect(isComing("without_map")).toBe(false);
   });
 });
 
