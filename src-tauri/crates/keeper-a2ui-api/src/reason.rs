@@ -129,8 +129,9 @@ pub const TYPED_BYTES: &str = "a2ui_typed_bytes";
 pub const TYPED: &str = "a2ui_typed";
 
 /// `INVALID_ARGUMENT`: an `origin` whose name is over `a2uiOriginNameMaxBytes`,
-/// whose conversation or environment is no id of T3's, or that names an
-/// environment and no conversation (A2UI/AD-19).
+/// whose conversation or environment is no id of T3's, that names an environment
+/// and no conversation, or whose name holds the conversation's id (A2UI/AD-19); or an
+/// agent that chose whether a saved state's text names its conversation.
 pub const ORIGIN: &str = "a2ui_origin";
 
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.

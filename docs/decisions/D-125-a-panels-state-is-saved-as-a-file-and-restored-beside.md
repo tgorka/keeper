@@ -151,6 +151,8 @@ says of such a text whether it may be drawn, and draws it again.
   beside its conversation. An agent's own export has no id either, not even the one it said, for the store does not know which drive the agent writes to; a door and the store refuse it the choice. `Save state` says what of
   this goes into the file, under who reads it: "The file also says who drew this panel, and names the T3 conversation by its id." or "The file also says which agent drew this panel."; nothing where nothing does.
   As the save is pressed the drive has to be the person's own still, or the question stands anew: the text was made for the drive that was shown.
+  A name goes where the id does not, so one that holds the id of its call's conversation, in whatever letters, is refused (`a2ui_origin`); one that was told before its conversation was is left out of a file with the id.
+  Nothing is rewritten: a file that waits in the queue, and every file already on a drive, keeps what it said when it was written, also where that drive gets a reader later.
 - **A saved state speaks for itself alone.** `origin` in a `*.panel.json` is the file's word, whatever `told_by` stands in it: whoever can write a file on a drive writes the ids of another's
   conversation into it and computes the digest anew. So a panel restored from one, beside or here, shows "The saved state says it is …", without a title, also after a restart; the batch says so with
   `fromSaved`, for a panel restored here keeps its agent and is not marked `restored`. What was told of a panel stands behind that and comes back when its agent draws it anew with

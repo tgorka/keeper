@@ -84,7 +84,10 @@ function originInFile(told: A2uiPanelOrigin, conversation: boolean): A2uiPanelOr
     const { t3_environment, ...rest } = told;
     return told.told_by === "agent" && t3_environment !== undefined ? told : rest;
   }
-  return told.agent === undefined ? undefined : { told_by: "agent", agent: told.agent };
+  const { agent, t3_thread: id } = told;
+  if (agent === undefined) return undefined;
+  if (id !== undefined && agent.toLowerCase().includes(id.toLowerCase())) return undefined;
+  return { told_by: "agent", agent };
 }
 
 /** What a dismissed panel's row still knows. */

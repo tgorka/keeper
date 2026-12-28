@@ -1077,7 +1077,8 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   You may say who you are with `origin` of `a2ui.surface_upsert`: `agent`, the name you go by (at most `a2uiOriginNameMaxBytes`), and the T3 conversation
   you draw in, `t3_thread` with its `t3_environment`, by their ids. The person reads it at the panel as what you say, never as confirmed. Where your connection
   was started by T3 its conversation counts and yours does not. What was told first stays, and a later upsert fills only what nobody said. It gives no right and
-  no answer of keeper's depends on it; one that names nothing is refused with `INVALID_ARGUMENT` (`a2ui_origin`). It stays on that computer, but for
+  no answer of keeper's depends on it; one that names nothing is refused with `INVALID_ARGUMENT` (`a2ui_origin`), and so is a name that holds
+  your conversation's id, for the name goes into files the id is kept out of: say a name, the conversation is known. It stays on that computer, but for
   a file the person saves: that has your name, and on a drive nobody else reads the conversation's id. No batch you follow carries it, and of another panel you never read it. In the text of your own panel stands the name you
   gave, and no conversation: a file is read by whoever reads its drive, and an id may hold words of a task. Where the person put a saved state in its place it has none of it until you draw it anew with a `state` of your own: what that says is not yours.
   A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days

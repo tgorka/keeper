@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "0cca20c1bb28a94b713329965ebf35756cb71cf7d4c51bb7ac65739b41e1fac9";
+export const MODULE_DIGEST = "b1005f9c9993ef5f04176ae39b25aa8a1ffab3568bd2f12180bd28ce053b8e39";
 
 export type { A2uiBatchVm };
 
@@ -575,7 +575,9 @@ export type SurfaceInput = {
  */
 export type SurfaceOriginInput = {
   /**
-   * The name you go by, one line of at most `a2uiOriginNameMaxBytes`.
+   * The name you go by, one line of at most `a2uiOriginNameMaxBytes`. One that
+   * holds your conversation's id is refused (`a2ui_origin`): say a name, the
+   * conversation is known.
    */
   agent?: string | null;
   /**

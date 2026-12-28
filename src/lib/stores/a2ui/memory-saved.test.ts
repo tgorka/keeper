@@ -55,6 +55,14 @@ describe("the stand-in of the saved states", () => {
     expect(await read(false)).toEqual({ told_by: "agent", agent: "Sedge" });
   });
 
+  it("leaves out a name that holds the id, with the id", async () => {
+    const { store, file } = begin();
+    const origin = { ...T3, agent: "Sedge of THREAD-1" };
+    store.agent.upsert(ID, { components: COMPONENTS, state: {}, origin });
+    expect(JSON.parse(await file(true)).origin).toEqual(origin);
+    expect(await file(false)).not.toMatch(/origin|thread-1/i);
+  });
+
   it("remembers who drew a panel its agent draws again after the dismissal", async () => {
     const { store, call, last } = begin();
     store.agent.upsert(ID, { components: COMPONENTS, state: {}, origin: T3 });

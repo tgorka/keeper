@@ -65,7 +65,8 @@ async fn refused_a2ui_calls_log_no_payload_and_no_token() {
         let client = connected.expect("connect");
         let mut told = upsert("told");
         told["surface_id"] = Value::from(format!("told_{}", said.len()));
-        told["origin"] = json!({"agent": MARK, "t3_thread": MARK});
+        // The mark without its number: a name that holds the id is refused.
+        told["origin"] = json!({"agent": "LEAKMARK by name", "t3_thread": MARK});
         client
             .call("a2ui.surface_upsert", told, through(Door::Mcp, said))
             .await
@@ -100,11 +101,14 @@ async fn refused_a2ui_calls_log_no_payload_and_no_token() {
             json!({"surface_id": "orders", "owner_token": [token]}),
         ),
     ];
-    // The store refuses an origin that names nothing.
+    // The store refuses an origin that names nothing, and a name that is an id.
     let mut nobody = upsert("drawn");
     nobody["origin"] = json!({"agent": MARK, "t3_thread": odd});
+    let mut by_id = upsert("drawn");
+    by_id["origin"] = json!({"agent": MARK, "t3_thread": MARK});
     let mut calls: Vec<(&str, Value)> = vec![
         ("a2ui.surface_upsert", nobody),
+        ("a2ui.surface_upsert", by_id),
         ("a2ui.surface_upsert", unknown_property),
         ("a2ui.surface_upsert", unknown_name),
         ("a2ui.surface_upsert", twice),
@@ -125,7 +129,7 @@ async fn refused_a2ui_calls_log_no_payload_and_no_token() {
         .lines()
         .filter(|l| l.contains("a wire call answered an error"))
         .count();
-    assert_eq!(errors, 7, "every refusal was logged: {text}");
+    assert_eq!(errors, 8, "every refusal was logged: {text}");
     assert!(text.contains("a2ui_not_in_catalog"), "{text}");
     assert!(
         !text.contains("LEAKMARK"),

@@ -707,6 +707,76 @@ fn a_file_names_no_conversation_by_itself() {
     assert_eq!(again, Some(in_the_file(from_t3())));
 }
 
+/// A name goes into files that the conversation's id is kept out of, so it may not
+/// hold that id: neither the one T3 told of the call nor the one the agent says, in
+/// whatever letters and with whatever hidden between. Nothing is drawn then.
+#[test]
+fn a_name_that_holds_the_conversations_id_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let call = |id: &str, name: &str, said: Option<&str>, by_t3| {
+        let input = SurfaceUpsertInput {
+            origin: says(name, said),
+            ..upsert(id)
+        };
+        store.surface_upsert_told(Caller::Agent, input, &[], by_t3)
+    };
+    let hidden = THREAD.replace("the-marsh", "the\u{200b}-\u{202e}marsh");
+    for name in [
+        THREAD.to_owned(),
+        THREAD.to_uppercase(),
+        format!("Sedge ({THREAD})"),
+        hidden,
+    ] {
+        for (said, told) in [
+            (None, by_t3(THREAD)),
+            (Some(THREAD), None),
+            (Some(THREAD), by_t3("another")),
+            (Some("another"), by_t3(THREAD)),
+        ] {
+            let refused = call("orders", &name, said, told).expect_err("the id as a name");
+            assert_eq!(refused.reason(), Some(reason::ORIGIN), "{name}");
+            // What to do is in it, and nothing of what was said.
+            let why = refused.message();
+            assert!(why.contains("say a name"), "{why}");
+            assert!(!why.to_lowercase().contains("letter-about"), "{why}");
+        }
+    }
+    let none = store.state_export(Caller::Person, surface("orders", None).into());
+    let none = none.expect_err("nothing was drawn");
+    assert_eq!(none.reason(), Some(reason::UNKNOWN_SURFACE));
+    // Another conversation's id is a name as any, for nobody here knows it as one.
+    call("other", THREAD, None, by_t3("another")).expect("drawn");
+}
+
+/// A name that was told before the conversation was could not be refused. A file for
+/// others has neither then, whoever asks for it; one that names the conversation has
+/// both.
+#[test]
+fn a_name_told_before_its_conversation_is_in_no_file_for_others() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let name = format!("Sedge {}", THREAD.to_uppercase());
+    let token = draw(&store, "orders", None, None, says(&name, None)).expect("a token");
+    assert!(export(&store, "orders", false).contains("ABOUT-THE-MARSH"));
+    draw(&store, "orders", Some(&token), by_t3(THREAD), None);
+    let both = json!({"told_by": "t3", "agent": name, "t3_thread": THREAD});
+    let shown = shown(&store, "orders").map(in_the_file);
+    assert_eq!(shown, Some(both.clone()));
+
+    let own = store.state_export(Caller::Agent, surface("orders", Some(&token)).into());
+    for text in [export(&store, "orders", false), own.expect("its own").text] {
+        assert!(!text.contains("origin"), "{text}");
+        assert!(!text.to_lowercase().contains("letter-about"), "{text}");
+    }
+    let named: Value = serde_json::from_str(&export(&store, "orders", true)).expect("JSON");
+    assert_eq!(named["origin"], both);
+    // Nor by way of the person's own drive and a panel restored from there.
+    let copy = restore(&store, Some(&named.to_string()), None, None);
+    let text = export(&store, &copy, false);
+    assert!(!text.to_lowercase().contains("letter-about"), "{text}");
+}
+
 /// An agent is told of none, not of its own panel's in a batch and of no
 /// other's in any answer; the person's window is told.
 #[test]

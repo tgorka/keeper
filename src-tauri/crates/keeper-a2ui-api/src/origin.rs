@@ -78,7 +78,9 @@ impl PanelOrigins {
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceOriginInput {
-    /// The name you go by, one line of at most `a2uiOriginNameMaxBytes`.
+    /// The name you go by, one line of at most `a2uiOriginNameMaxBytes`. One that
+    /// holds your conversation's id is refused (`a2ui_origin`): say a name, the
+    /// conversation is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     /// The T3 environment of `t3_thread`.

@@ -453,6 +453,39 @@ describe("what the file says of who drew the panel", () => {
   });
 });
 
+describe("a drive that became a group's, with nobody else in it yet", () => {
+  const SHARED: MemoryDomain = { ...HARBOR, kind: "group" };
+
+  it("is told as that at the press, and not as other readers", async () => {
+    await strip();
+    await press("Save state");
+    const asked = await form();
+    drive.setDomains([SHARED, MARSH]);
+    await press("Save state", asked);
+    expect(await within(asked).findByRole("alert")).toHaveTextContent(
+      "Harbor is no longer your own drive. This state was not saved. Choose again where it goes.",
+    );
+    expect(within(asked).getByLabelText<HTMLSelectElement>("Place").value).toBe("");
+    expect(drive.files(HARBOR.name)).toEqual({});
+  });
+
+  it("gets nothing sent again that was made for the person's own", async () => {
+    await strip();
+    drive.nextPut("silent");
+    await saveNamed("At sunrise");
+    await screen.findByRole("alert");
+    drive.setSilent(false);
+    drive.setDomains([SHARED, MARSH]);
+    const puts = () => drive.calls.filter(({ operation }) => operation === "files.put").length;
+    const before = puts();
+    await press("Send again");
+    expect(
+      await screen.findByText("Harbor is no longer your own drive, so keeper sent nothing there."),
+    ).toBeVisible();
+    expect(puts()).toBe(before);
+  });
+});
+
 describe("a save that does not end well", () => {
   const UNKNOWN = /keeper does not know whether “At sunrise” reached Harbor\./;
   const files = () => Object.keys(drive.files("harbor"));

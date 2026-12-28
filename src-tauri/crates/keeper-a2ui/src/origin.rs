@@ -101,12 +101,24 @@ pub(crate) fn by_t3(
     })
 }
 
-/// What an agent says of itself; `None` where it says nothing after all.
+/// Whether `name`, as it is kept, holds the id of the conversation `thread`; in
+/// which letters does not matter.
+fn holds(name: &str, thread: &str) -> bool {
+    name.to_lowercase().contains(&thread.to_ascii_lowercase())
+}
+
+/// What an agent says of itself; `None` where it says nothing after all. `by_t3` is
+/// what T3 told of the same call.
 ///
 /// # Errors
 /// `a2ui_origin`: a name over `a2uiOriginNameMaxBytes`, a conversation or an
-/// environment that is no id, or an environment without a conversation.
-pub(crate) fn said(input: &SurfaceOriginInput) -> Result<Option<A2uiPanelOrigin>, A2uiError> {
+/// environment that is no id, an environment without a conversation, or a name that
+/// holds the id of a conversation this call is of: the name goes into files that the
+/// id is kept out of ([`in_a_file`]).
+pub(crate) fn said(
+    input: &SurfaceOriginInput,
+    by_t3: Option<&A2uiPanelOrigin>,
+) -> Result<Option<A2uiPanelOrigin>, A2uiError> {
     let refuse = |why: &str| Err(A2uiError::refuse(reason::ORIGIN, why));
     let name = input.agent.as_deref();
     if name.is_some_and(|name| !within(name, LIMITS.origin_name_max_bytes)) {
@@ -119,9 +131,20 @@ pub(crate) fn said(input: &SurfaceOriginInput) -> Result<Option<A2uiPanelOrigin>
     if input.t3_environment.is_some() && input.t3_thread.is_none() {
         return refuse("an environment without a conversation names none");
     }
+    let name = name.and_then(plain);
+    let threads = [
+        by_t3.and_then(|told| told.t3_thread.as_deref()),
+        input.t3_thread.as_deref(),
+    ];
+    let held = |name: &str| threads.into_iter().flatten().any(|id| holds(name, id));
+    if name.as_deref().is_some_and(held) {
+        return refuse(
+            "the agent's name holds its conversation's id: say a name, the conversation is known",
+        );
+    }
     let origin = A2uiPanelOrigin {
         told_by: A2uiToldBy::Agent,
-        agent: name.and_then(plain),
+        agent: name,
         t3_environment: input.t3_environment.clone(),
         t3_thread: input.t3_thread.clone(),
     };
@@ -160,9 +183,10 @@ pub(crate) fn of_the_panel(origins: &PanelOrigins) -> Option<A2uiPanelOrigin> {
 /// read it. The name an agent gave itself stays. The `conversation`'s id stays
 /// only where the person's window asked for it, for an id may hold words of the
 /// conversation's task; without one nobody told of a conversation, so what is left
-/// is the agent's own word. The environment that keeper itself added is in no file,
-/// as no door is told which T3 keeper is connected to; one the agent named stays
-/// beside its conversation.
+/// is the agent's own word. A name that holds the id goes with it: one that was told
+/// before the conversation was could not be refused ([`said`]). The environment that
+/// keeper itself added is in no file, as no door is told which T3 keeper is connected
+/// to; one the agent named stays beside its conversation.
 pub(crate) fn in_a_file(told: A2uiPanelOrigin, conversation: bool) -> Option<A2uiPanelOrigin> {
     if conversation && told.t3_thread.is_some() {
         return Some(A2uiPanelOrigin {
@@ -172,7 +196,11 @@ pub(crate) fn in_a_file(told: A2uiPanelOrigin, conversation: bool) -> Option<A2u
             ..told
         });
     }
-    told.agent.map(|agent| A2uiPanelOrigin {
+    let thread = told.t3_thread.as_deref();
+    let name = told
+        .agent
+        .filter(|name| thread.is_none_or(|id| !holds(name, id)));
+    name.map(|agent| A2uiPanelOrigin {
         told_by: A2uiToldBy::Agent,
         agent: Some(agent),
         t3_environment: None,
@@ -253,7 +281,7 @@ mod tests {
     }
 
     fn agent(name: Option<&str>, thread: Option<&str>) -> Option<A2uiPanelOrigin> {
-        said(&input(name, thread)).expect("taken")
+        said(&input(name, thread), None).expect("taken")
     }
 
     fn t3(thread: &str) -> Option<A2uiPanelOrigin> {
@@ -282,7 +310,7 @@ mod tests {
         assert_eq!(told.agent, Some(fits.clone()));
         // The bound holds what was sent, hidden letters and all.
         for long in [fits.clone() + "n", fits + "\u{200b}"] {
-            let refused = said(&input(Some(&long), None)).expect_err("too long");
+            let refused = said(&input(Some(&long), None), None).expect_err("too long");
             assert_eq!(refused.reason(), Some(reason::ORIGIN));
         }
     }
@@ -306,7 +334,7 @@ mod tests {
             "za\u{17c}",
             &"a".repeat(bound + 1),
         ] {
-            let refused = said(&input(Some("Sedge"), Some(other))).expect_err("no id");
+            let refused = said(&input(Some("Sedge"), Some(other)), None).expect_err("no id");
             assert_eq!(refused.reason(), Some(reason::ORIGIN), "{other:?}");
             assert_eq!(t3(other), None, "{other:?}");
         }
@@ -314,7 +342,7 @@ mod tests {
             t3_environment: Some("environment-1".to_owned()),
             ..SurfaceOriginInput::default()
         };
-        assert!(said(&alone).is_err(), "an environment holds many");
+        assert!(said(&alone, None).is_err(), "an environment holds many");
         assert_eq!(agent(None, None), None);
         assert_eq!(agent(Some("\u{200b}"), None), None, "nothing was said");
         // keeper's own word on its T3 passes the same door.
