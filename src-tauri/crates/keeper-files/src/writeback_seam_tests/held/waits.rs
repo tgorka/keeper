@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::put::PutReport;
+use crate::queue::PendingOp;
 use crate::unsent::NotShown;
 use crate::Relies;
 
@@ -335,6 +336,23 @@ fn what_is_written_on_in_a_waiting_save_needs_no_copy_of_it() {
     }
 }
 
+/// The stop took the bytes of a waiting save out of keeper's own cache and left their file its
+/// size: nobody is shown that, nor a window that asks for a part of it.
+#[test]
+fn a_damaged_body_in_the_cache_is_not_shown() {
+    let mut here = Here::pinned(false);
+    let id = here.opened_once();
+    here.offline(true);
+    here.save_from_the_map(&id, FROM_THE_MAP);
+    assert_eq!(here.shown(&id), (FROM_THE_MAP.to_vec(), None));
+    let kept = here.dev.files.cache().path(&cid(FROM_THE_MAP)).unwrap();
+    fs::write(kept, vec![0; FROM_THE_MAP.len()]).unwrap();
+    here.stop();
+    here.offline(true);
+    let lost = Some("lost".to_owned());
+    assert_eq!(here.shown(&id), (BEFORE.to_vec(), lost));
+}
+
 /// The last save is lost with the file it was to be sent from, and the one before it is not: that
 /// one opens, and is told not to be the last. What is made from it goes on from there.
 #[test]
@@ -425,23 +443,29 @@ fn a_folder_named_through_a_link_waits_for_no_save_of_its_own() {
     std::os::unix::fs::symlink(here.folder.path(), &link).unwrap();
     here.dev.files.set_folder(DRIVE, &link).unwrap();
     here.passes(1);
-    here.offline(true);
-    for text in ["first", "second", "third"] {
-        fs::write(here.path("new.md"), text).unwrap();
-        let report = {
+    for (waits, name) in [(Waits::Offline, "new.md"), (Waits::Refused, "newer.md")] {
+        match waits {
+            Waits::Offline => here.offline(true),
+            Waits::Refused => here.refuses(true),
+        }
+        let texts = ["first", "second", "third"].map(|text| format!("{text} in {name}"));
+        for text in &texts {
+            fs::write(here.path(name), text).unwrap();
             here.passes(1);
-            here.pass()
-        };
-        let lines = &report.drive(DRIVE).unwrap().problems;
-        let waits_for_a_save = |line: &crate::writeback::WriteBackProblemVm| {
-            line.problem == WriteBackProblem::AfterASave
-        };
-        assert!(!lines.iter().any(waits_for_a_save), "{text}: {lines:?}");
+            let report = here.pass();
+            let lines = &report.drive(DRIVE).unwrap().problems;
+            let mut lines = lines.iter().map(|line| line.problem);
+            assert!(
+                !lines.any(|line| line == WriteBackProblem::AfterASave),
+                "{text}"
+            );
+        }
+        here.offline(false);
+        here.refuses(false);
+        here.go_on();
+        let live = texts.map(|text| live_with(&here.world, text.as_bytes()));
+        assert_eq!((live, here.queue_len()), ([0, 0, 1], 0), "{name}");
     }
-    here.offline(false);
-    here.go_on();
-    assert_eq!(live_with(&here.world, b"third"), 1);
-    assert_eq!((live_with(&here.world, b"first"), here.queue_len()), (0, 0));
     fs::remove_file(link).unwrap();
 }
 
@@ -522,4 +546,131 @@ fn a_large_file_that_waits_is_read_no_more_than_twice_for_each_try() {
     }
     let times = (read_so_far() - before) as f64 / LARGE as f64;
     assert!(times < 8.5, "read {times} times in four tries");
+}
+
+impl Here {
+    /// `after` typed in the folder's `a.md`, by the editor of notes, over what it held.
+    fn typed(&self, after: &[u8]) {
+        let before = self.read("a.md").unwrap();
+        fs::write(self.path("a.md"), after).unwrap();
+        crate::editor::wrote(self.folder.path(), "a.md", &before, after);
+    }
+}
+
+/// The text in the folder was a program's, which the drive has not got; what a person typed over
+/// it is theirs all the same, and no program passes it.
+#[test]
+fn words_typed_in_the_folder_over_a_programs_text_are_not_passed() {
+    let mut here = Here::pinned(false);
+    let id = here.opened_once();
+    here.offline(true);
+    fs::write(here.path("a.md"), IN_THE_FOLDER).unwrap();
+    here.passes(2);
+    let typed = [IN_THE_FOLDER, b", and typed over it"].concat();
+    here.typed(&typed);
+    here.passes(2);
+    let put = here.put_of(&typed).expect("it waits");
+    assert!(put.typed && !put.written, "some of it is theirs: {put:?}");
+    let (elsewhere, theirs) = (TempDir::new().unwrap(), b"a program's again");
+    let file = elsewhere.path().join("again.md");
+    fs::write(&file, theirs).unwrap();
+    let files = &here.dev.files;
+    let target = Target::Entry(id.clone());
+    let late = files.put_relying(&file, &target, Relies::Nothing, (false, true), &mut |_| {});
+    assert!(late.is_err(), "in silence: {late:?}");
+    here.offline(false);
+    here.go_on();
+    assert_eq!(here.on_the_drive(&id), Some(cid(&typed)));
+}
+
+/// Words typed in the folder wait at the store, and the stop took them from their file: what is
+/// saved there next is not made to wait for them, and they are kept beside it.
+#[test]
+fn typed_words_that_only_the_store_has_are_kept_beside_the_next_save() {
+    let mut here = Here::pinned(false);
+    let id = here.opened_once();
+    here.refuses(true);
+    let typed = [BEFORE, b", and typed on"].concat();
+    here.typed(&typed);
+    here.passes(3);
+    let put = here.put_of(&typed).expect("it waits");
+    assert!(put.typed && put.body.is_none(), "{put:?}");
+    here.tear("a.md", Torn::Half);
+    here.passes(3);
+    fs::write(here.path("a.md"), IN_THE_FOLDER).unwrap();
+    here.passes(3);
+    let waits = here
+        .put_of(IN_THE_FOLDER)
+        .expect("it is queued, and waits for none");
+    assert!(matches!(waits.op, PendingOp::Replace { .. }), "{waits:?}");
+    here.refuses(false);
+    here.go_on();
+    let files = here.of_a();
+    assert_eq!(
+        here.on_the_drive(&id),
+        Some(cid(IN_THE_FOLDER)),
+        "{files:?}"
+    );
+    assert_eq!(live_with(&here.world, &typed), 1, "{files:?}");
+    assert_eq!((files.len(), here.queue_len()), (2, 0), "{files:?}");
+}
+
+/// A file was changed elsewhere and is written here, again and again, while nobody can say what
+/// became of its first copy: there is one copy at a time, and what was written last is the next.
+#[test]
+fn a_file_written_on_makes_one_copy_at_a_time() {
+    let mut here = Here::pinned(false);
+    let id = here.opened_once();
+    replace_on_server(&here.world, &id, b"changed elsewhere");
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (first, is_over) = (cid(b"written 1"), Arc::clone(&over));
+    here.dev._replica.at_the_door(move |_, params| {
+        let operation = &params["payload"]["operation"];
+        let is_the_copy = operation["op"] == "create" && operation["content_id"] == *first;
+        (is_the_copy && !is_over.load(Ordering::SeqCst)).then(|| {
+            keeper_ports::ReplicaError::Unheard {
+                code: "transport.timeout".to_owned(),
+                message: "timed out".to_owned(),
+                retryable: true,
+            }
+        })
+    });
+    for n in 1..=4 {
+        fs::write(here.path("a.md"), format!("written {n}")).unwrap();
+        here.passes(3);
+        let queue = here.dev.files.pending().unwrap();
+        assert_eq!(queue.len(), 1, "after {n}: {queue:?}");
+        assert!(queue[0].conflict_of.is_some(), "after {n}: {queue:?}");
+    }
+    over.store(true, Ordering::SeqCst);
+    here.go_on();
+    let live = [1, 2, 3, 4].map(|n| live_with(&here.world, format!("written {n}").as_bytes()));
+    let files = here.of_a();
+    assert_eq!((live, files.len()), ([1, 0, 0, 1], 3), "{files:?}");
+    assert_eq!(here.queue_len(), 0);
+}
+
+/// The server refuses the copy of a held file for which the drive's version was chosen: it stays
+/// that one copy, however often it is asked again.
+#[test]
+fn a_chosen_copy_that_is_refused_is_made_once() {
+    let mut here = Here::pinned(false);
+    let id = here.opened_once();
+    here.tear("a.md", Torn::Half);
+    here.passes(3);
+    let half = cid(&BEFORE[..BEFORE.len() / 2]);
+    let breaks = move |params: &serde_json::Value| params.to_string().contains(&half);
+    here.world.server.break_validator(breaks);
+    assert_eq!(here.choose(None, HeldChoice::Theirs), 1);
+    for _ in 0..3 {
+        here.go_on();
+        let queue = here.dev.files.pending().unwrap();
+        assert_eq!(queue.len(), 1, "{queue:?}");
+    }
+    here.world.server.mend_validator();
+    here.go_on();
+    let files = here.of_a();
+    assert_eq!((files.len(), here.queue_len()), (2, 0), "{files:?}");
+    assert_eq!(here.on_the_drive(&id), Some(cid(BEFORE)));
+    assert_eq!(here.read("a.md").as_deref(), Some(BEFORE));
 }

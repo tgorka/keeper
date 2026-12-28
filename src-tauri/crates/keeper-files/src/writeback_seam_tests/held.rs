@@ -161,9 +161,10 @@ impl Here {
         .with_probes(probes)
     }
 
-    /// keeper is closed or killed, and opened again.
+    /// keeper is closed or killed, and opened again: what it had read it knows no more.
     fn restart(&mut self) {
         self.dev.files = self.opened();
+        self.dev.files.proven().clear();
         self.wb = WriteBack::new().without_watcher();
     }
 
