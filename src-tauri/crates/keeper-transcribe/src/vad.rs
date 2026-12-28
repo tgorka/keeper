@@ -62,16 +62,19 @@ impl Vad {
         Ok(Self { session })
     }
 
-    /// Sample ranges in `samples` that hold speech, sorted and non-overlapping.
+    /// Sample ranges in `samples` that hold speech, sorted and non-overlapping, and how
+    /// many samples of them the model itself takes for speech, without pauses and padding.
     ///
     /// # Errors
     /// The model's own, or non-finite probabilities/states from the model.
-    pub fn regions(&mut self, samples: &[f32]) -> Result<Vec<Range<usize>>, EngineError> {
+    pub fn regions(&mut self, samples: &[f32]) -> Result<(Vec<Range<usize>>, usize), EngineError> {
         if samples.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let probs = self.probabilities(samples)?;
-        regions_from_probs(&probs, samples.len())
+        let spoken =
+            (probs.iter().filter(|p| **p >= THRESHOLD).count() * WINDOW).min(samples.len());
+        Ok((regions_from_probs(&probs, samples.len())?, spoken))
     }
 
     fn probabilities(&mut self, samples: &[f32]) -> Result<Vec<f32>, EngineError> {
@@ -181,6 +184,27 @@ pub(crate) fn normalize_regions(regions: &[Range<usize>], max_len: usize) -> Vec
         merged.push(range);
     }
     merged
+}
+
+/// The regions where `speaks` says yes of the sample it is asked about, joined and padded
+/// as the detector's own.
+///
+/// # Errors
+/// None of its own: every answer is a finite probability.
+pub(crate) fn regions_where(
+    total_samples: usize,
+    speaks: impl Fn(usize) -> bool,
+) -> Result<Vec<Range<usize>>, EngineError> {
+    if total_samples == 0 {
+        return Ok(Vec::new());
+    }
+    let probs: Vec<f32> = (0..total_samples.div_ceil(WINDOW))
+        .map(|frame| {
+            let mid = (frame * WINDOW + WINDOW / 2).min(total_samples - 1);
+            f32::from(u8::from(speaks(mid)))
+        })
+        .collect();
+    regions_from_probs(&probs, total_samples)
 }
 
 /// Turns per-frame speech probabilities into sorted, padded, non-overlapping
@@ -351,6 +375,27 @@ mod tests {
         let regions = regions_from_probs(&probs, total).expect("ok");
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0], (20 * WINDOW - PAD)..total);
+    }
+
+    #[test]
+    fn a_yes_or_no_of_each_sample_gives_regions_joined_and_padded_as_the_detectors() {
+        let talk = |at: usize| {
+            (10 * RATE..12 * RATE).contains(&at) || (13 * RATE..14 * RATE).contains(&at)
+        };
+        let regions = regions_where(60 * RATE, talk).expect("ok");
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert!(regions[0].start.abs_diff(10 * RATE - PAD) <= WINDOW);
+        assert!(regions[0].end.abs_diff(14 * RATE + PAD) <= WINDOW);
+        assert!(regions_where(60 * RATE, |_| false).expect("ok").is_empty());
+        assert!(regions_where(0, |_| true).expect("ok").is_empty());
+        for total in [100, 10 * RATE] {
+            let regions = regions_where(total, |at| {
+                assert!(at < total, "queried sample {at} >= {total}");
+                true
+            })
+            .expect("ok");
+            assert_eq!(regions, vec![0..total]);
+        }
     }
 
     #[test]

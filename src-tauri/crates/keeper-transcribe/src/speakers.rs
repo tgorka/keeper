@@ -435,6 +435,107 @@ fn turns(windows: &[Window], people: &[Vec<f32>], frames: usize) -> Vec<(usize, 
     found
 }
 
+/// Minimum consecutive active segmentation frames (~51 ms) required before
+/// `Speakers::speech()` treats a hit as speech, suppressing isolated 1–2 frame
+/// noise/rustle blips that would otherwise expand into >= 800 ms padded regions.
+const MIN_SPEECH_FRAMES: usize = 3;
+
+/// Turns per-window segmentation speech flags into padded, merged sample regions.
+fn speech_regions(
+    total_samples: usize,
+    spoken: &[Vec<bool>],
+) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+    let filtered = drop_brief_speech_blips(spoken, MIN_SPEECH_FRAMES);
+    crate::vad::regions_where(total_samples, |sample| {
+        filtered
+            .get(sample / WINDOW)
+            .and_then(|frames| {
+                let last = frames.len().checked_sub(1)?;
+                let within = ((sample % WINDOW).saturating_sub(LATER) / FRAME).min(last);
+                Some(frames[within])
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Clears runs of fewer than `min_run` consecutive `true` frames across window
+/// boundaries while preserving each window's frame count.
+fn drop_brief_speech_blips(spoken: &[Vec<bool>], min_run: usize) -> Vec<Vec<bool>> {
+    let total: usize = spoken.iter().map(Vec::len).sum();
+    let mut flat = Vec::with_capacity(total);
+    for window in spoken {
+        flat.extend_from_slice(window);
+    }
+    let mut i = 0;
+    while i < flat.len() {
+        if !flat[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < flat.len() && flat[i] {
+            i += 1;
+        }
+        if i - start < min_run {
+            flat[start..i].fill(false);
+        }
+    }
+    let mut offset = 0;
+    spoken
+        .iter()
+        .map(|window| {
+            let slice = flat[offset..offset + window.len()].to_vec();
+            offset += window.len();
+            slice
+        })
+        .collect()
+}
+
+/// Validates a segmentation output tensor (`[batch, frames, 7]`, finite logits)
+/// and picks each frame's top speaker combination.
+fn decode_answers(
+    dims: &[i64],
+    scores: &[f32],
+    batch: usize,
+) -> Result<Vec<Vec<[bool; LOCAL]>>, EngineError> {
+    let expected_batch = i64::try_from(batch)
+        .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
+    let expected_answers = i64::try_from(ANSWERS.len())
+        .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
+    if dims.len() != 3 || dims[0] != expected_batch || dims[1] <= 0 || dims[2] != expected_answers {
+        return Err(EngineError(
+            "the speaker model returned an unexpected shape".to_owned(),
+        ));
+    }
+    let frames = usize::try_from(dims[1])
+        .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
+    let expected_len = batch
+        .checked_mul(frames)
+        .and_then(|n| n.checked_mul(ANSWERS.len()));
+    if expected_len != Some(scores.len()) {
+        return Err(EngineError(
+            "the speaker model returned an unexpected shape".to_owned(),
+        ));
+    }
+    if !scores.iter().all(|s| s.is_finite()) {
+        return Err(EngineError(
+            "the speaker model returned a non-finite score".to_owned(),
+        ));
+    }
+    Ok(scores
+        .chunks(frames * ANSWERS.len())
+        .map(|window| {
+            window
+                .chunks(ANSWERS.len())
+                .map(|frame| {
+                    let best = (0..ANSWERS.len()).max_by(|a, b| frame[*a].total_cmp(&frame[*b]));
+                    ANSWERS[best.unwrap_or(0)]
+                })
+                .collect()
+        })
+        .collect())
+}
+
 fn overlaps(range: std::ops::Range<usize>, regions: &[std::ops::Range<usize>]) -> bool {
     if range.is_empty() {
         return false;
@@ -511,34 +612,8 @@ impl Speakers {
         }
         let mut found = Vec::with_capacity(starts.len());
         for batch in starts.chunks(BATCH) {
-            let mut input = vec![0.0; batch.len() * WINDOW];
-            for (row, &start) in input.chunks_mut(WINDOW).zip(batch) {
-                let heard = &samples[start.min(samples.len())..(start + WINDOW).min(samples.len())];
-                row[..heard.len()].copy_from_slice(heard);
-            }
-            let scores: Vec<f32> = {
-                let outputs = self
-                    .segmentation
-                    .run(ort::inputs![
-                        "x" => TensorRef::from_array_view(([batch.len(), 1, WINDOW], input.as_slice())).map_err(voices)?,
-                    ])
-                    .map_err(voices)?;
-                outputs["y"]
-                    .try_extract_tensor::<f32>()
-                    .map_err(voices)?
-                    .1
-                    .to_vec()
-            };
-            let frames = scores.len() / batch.len() / ANSWERS.len();
-            for (scores, &start) in scores.chunks(frames * ANSWERS.len()).zip(batch) {
-                let mut answers: Vec<[bool; LOCAL]> = scores
-                    .chunks(ANSWERS.len())
-                    .map(|frame| {
-                        let best =
-                            (0..ANSWERS.len()).max_by(|a, b| frame[*a].total_cmp(&frame[*b]));
-                        ANSWERS[best.unwrap_or(0)]
-                    })
-                    .collect();
+            for (mut answers, &start) in self.answers(samples, batch)?.into_iter().zip(batch) {
+                let frames = answers.len();
                 if let Some(regions) = regions {
                     for (at, answer) in answers.iter_mut().enumerate() {
                         let from = (start + at * FRAME + LATER).min(samples.len());
@@ -587,6 +662,49 @@ impl Speakers {
             }
         }
         Ok(found)
+    }
+
+    /// Where in `samples` anybody speaks, whoever it is: a second word beside the speech
+    /// detector's. The track is asked once from end to end, and no voice is told apart.
+    ///
+    /// # Errors
+    /// The model's own.
+    pub fn speech(&mut self, samples: &[f32]) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+        let starts: Vec<usize> = (0..samples.len()).step_by(WINDOW).collect();
+        let mut spoken: Vec<Vec<bool>> = Vec::with_capacity(starts.len());
+        for batch in starts.chunks(BATCH) {
+            for scores in self.answers(samples, batch)? {
+                spoken.push(scores.iter().map(|on| on.contains(&true)).collect());
+            }
+        }
+        speech_regions(samples.len(), &spoken)
+    }
+
+    /// Who of three speaks in each frame of the windows that begin at `starts`.
+    fn answers(
+        &mut self,
+        samples: &[f32],
+        starts: &[usize],
+    ) -> Result<Vec<Vec<[bool; LOCAL]>>, EngineError> {
+        if starts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = vec![0.0; starts.len() * WINDOW];
+        for (row, &start) in input.chunks_mut(WINDOW).zip(starts) {
+            let heard = &samples[start.min(samples.len())..(start + WINDOW).min(samples.len())];
+            row[..heard.len()].copy_from_slice(heard);
+        }
+        let outputs = self
+            .segmentation
+            .run(ort::inputs![
+                "x" => TensorRef::from_array_view(([starts.len(), 1, WINDOW], input.as_slice())).map_err(voices)?,
+            ])
+            .map_err(voices)?;
+        let y = outputs
+            .get("y")
+            .ok_or_else(|| EngineError("the speaker model has no output y".to_owned()))?;
+        let (shape, scores) = y.try_extract_tensor::<f32>().map_err(voices)?;
+        decode_answers(shape, scores, starts.len())
     }
 
     /// Who spoke when in `samples`.
@@ -1105,5 +1223,81 @@ mod tests {
         assert!(overlaps(450..451, &regions));
         assert!(!overlaps(500..600, &regions));
         assert!(!overlaps(150..150, &regions));
+    }
+
+    #[test]
+    fn speech_regions_bridge_the_window_seam_and_stay_empty_when_silent() {
+        // Pyannote segmentation emits 589 frames per 10 s window; continuous speech across
+        // the 10 s seam must join into one region rather than splitting at `WINDOW`.
+        let frames_per_window = 589;
+        let mut first = vec![false; frames_per_window];
+        let mut second = vec![false; frames_per_window];
+        first[400..].fill(true);
+        second[..200].fill(true);
+        let regions = speech_regions(2 * WINDOW, &[first, second]).expect("ok");
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert!(regions[0].start < WINDOW && regions[0].end > WINDOW);
+
+        let silent = vec![vec![false; frames_per_window]; 2];
+        assert!(speech_regions(2 * WINDOW, &silent).expect("ok").is_empty());
+
+        let exact_window = vec![vec![true; frames_per_window]];
+        assert_eq!(
+            speech_regions(WINDOW, &exact_window).expect("ok"),
+            vec![0..WINDOW]
+        );
+    }
+
+    #[test]
+    fn speech_regions_drop_brief_blips_and_ignore_zero_padded_tail_frames() {
+        let frames_per_window = 589;
+        // Isolated 1-frame and 2-frame noise blips are suppressed.
+        let mut blips = vec![false; frames_per_window];
+        blips[100] = true;
+        blips[300..302].fill(true);
+        assert!(speech_regions(WINDOW, &[blips]).expect("ok").is_empty());
+
+        // A 3-frame burst across the 10 s seam (2 + 1) is preserved.
+        let mut first = vec![false; frames_per_window];
+        let mut second = vec![false; frames_per_window];
+        first[frames_per_window - 2..].fill(true);
+        second[0] = true;
+        let seam = speech_regions(2 * WINDOW, &[first, second]).expect("ok");
+        assert_eq!(seam.len(), 1, "{seam:?}");
+
+        // Activity solely in the zero-padded tail past `total_samples` never leaks in.
+        let total = WINDOW + 2 * RATE; // 12 s total: window 1 ends at ~118 frames
+        let silent = vec![false; frames_per_window];
+        let mut tail_only = vec![false; frames_per_window];
+        tail_only[300..].fill(true);
+        assert!(speech_regions(total, &[silent, tail_only])
+            .expect("ok")
+            .is_empty());
+    }
+
+    #[test]
+    fn decode_answers_validates_3d_shape_and_rejects_non_finite_scores() {
+        // Valid `[1, 2, 7]`: frame 0 silent (index 0), frame 1 speaker 0 (index 1).
+        let mut valid = vec![0.0_f32; 2 * ANSWERS.len()];
+        valid[0] = 1.0;
+        valid[ANSWERS.len() + 1] = 1.0;
+        let decoded = decode_answers(&[1, 2, 7], &valid, 1).expect("valid");
+        assert_eq!(decoded, vec![vec![ANSWERS[0], ANSWERS[1]]]);
+
+        // Zero frames, transposed `[1, 7, 2]`, wrong rank, and mismatched length all fail.
+        assert!(decode_answers(&[1, 0, 7], &[], 1).is_err());
+        assert!(decode_answers(&[1, 7, 2], &valid, 1).is_err());
+        assert!(decode_answers(&[2, 7], &valid, 1).is_err());
+        assert!(decode_answers(&[1, 2, 7], &valid[..7], 1).is_err());
+
+        // Non-finite logits (+NaN, -NaN, +inf, -inf) must error rather than fabricate speech.
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut corrupted = valid.clone();
+            corrupted[6] = bad;
+            assert!(
+                decode_answers(&[1, 2, 7], &corrupted, 1).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 }

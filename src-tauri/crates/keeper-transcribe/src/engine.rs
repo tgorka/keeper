@@ -19,6 +19,7 @@ use crate::models::Checked;
 use crate::speakers::Speakers;
 use crate::speech::Speech;
 use crate::vad::Vad;
+use crate::RATE;
 
 pub(crate) fn failed(what: &str, error: impl std::fmt::Display) -> EngineError {
     EngineError(format!("{what}: {error}"))
@@ -35,6 +36,24 @@ pub(crate) fn session(path: &Path, threads: usize) -> Result<Session, EngineErro
             .commit_from_file(path)
     };
     build().map_err(|e| failed("a model could not be opened", e))
+}
+
+/// A track at least this long is asked about twice when next to no speech is found in it:
+/// less than this share of it. The detector misses a talk far from the microphone, quiet
+/// and cut by a pendant's own silence. The model that tells voices apart hears it, but also
+/// takes noise for voices, so its word is asked only here, and what is then written is held
+/// to the same sureness as everything else.
+const ASKED_TWICE_FROM: usize = 180 * RATE;
+/// Under 1% (`spoken * 100 < len`) in overflow-safe integer arithmetic.
+const NEXT_TO_NONE_DENOM: usize = 100;
+
+/// Whether `spoken` samples are next to no speech for a track of `len` samples, which is
+/// some minutes long.
+fn next_to_none(spoken: usize, len: usize) -> bool {
+    len >= ASKED_TWICE_FROM
+        && spoken
+            .checked_mul(NEXT_TO_NONE_DENOM)
+            .is_some_and(|scaled| scaled < len)
 }
 
 struct CachedVad {
@@ -70,7 +89,11 @@ impl Loaded {
                 return Ok(Some(cached.regions.clone()));
             }
         }
-        let regions = vad.regions(samples)?;
+        let (mut regions, spoken) = vad.regions(samples)?;
+        if next_to_none(spoken, samples.len()) {
+            regions.extend(self.speakers.speech(samples)?);
+            regions = crate::vad::normalize_regions(&regions, samples.len());
+        }
         self.last_vad = Some(CachedVad {
             len: samples.len(),
             hash,
@@ -202,6 +225,20 @@ impl SpeechEngine for OnnxEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_track_with_next_to_no_speech_is_asked_about_twice() {
+        let hour = 3_600 * RATE;
+        assert!(next_to_none(0, hour));
+        assert!(next_to_none(35 * RATE, hour));
+        assert!(!next_to_none(36 * RATE, hour));
+        assert!(!next_to_none(29_000, 2_900_000));
+        assert!(next_to_none(28_999, 2_900_000));
+        assert!(next_to_none(0, ASKED_TWICE_FROM));
+        assert!(!next_to_none(0, ASKED_TWICE_FROM - 1));
+        assert!(!next_to_none(ASKED_TWICE_FROM, ASKED_TWICE_FROM));
+        assert!(!next_to_none(usize::MAX, usize::MAX));
+    }
 
     #[test]
     fn equal_length_tracks_with_different_samples_do_not_share_a_vad_hash() {
