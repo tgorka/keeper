@@ -110,6 +110,7 @@ function Stone() {
       resume: deed,
       finish: deed,
       dismiss: deed,
+      quiet: deed,
       reveal: deed,
       find: () => null,
       back,
