@@ -167,7 +167,9 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   tray made or lists have one way in, `src/lib/open-note.ts`, by the rules of `openSetting`. A new note opens over the stone the person stands
   on; any other opens as its file does where the map has that, else as a new one. The map asks the room and the open file and only then runs the
   function that makes the note (`RequestRiverNodeOptions.bare`), so whoever stays has none made; the tray's is made in Rust before the window hears
-  of it. The note is made by the code Notes uses (`makeNote`), but no panel holds it, or an empty one would stay in the vault. The frame draws
+  of it. What shows it is loaded before it is made, and one that nobody came to see is let go again. Only Rust knows which note the day's journal
+  is, and makes it where it is not there: where a file of the vault's drive is open it is looked up first, for that file may be it, and then nobody
+  is asked to leave it. The price: whoever then stays with another unsaved file of that drive has the day's page made. The note is made by the code Notes uses (`makeNote`), but no panel holds it, or an empty one would stay in the vault. The frame draws
   the one note editor (`JourneyShell.notes`), which waits for no entry, no node and no network. **A note has one editor:** while the frame has
   it, its panel in Notes says so and leads there (`one-note-panel.tsx`, laid around the panel where it is bound), `openNoteForFile` leads
   there too, and one that is open in Notes while the person is there is not opened over the map. A note that is gone, as an empty new one is

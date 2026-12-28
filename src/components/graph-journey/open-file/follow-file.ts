@@ -140,8 +140,12 @@ async function followMade(
   if ((await parts).includes(false) || !isTheirs()) return null;
   const made = await make();
   if (made === null) return null;
-  const at = isTheirs() ? await show(on, made, asked, leaveBy(on, yes)) : null;
-  if (at === null) made.unseen?.();
+  let at: LocatedRiverNode | null = null;
+  try {
+    if (isTheirs()) at = await show(on, made, asked, leaveBy(on, yes));
+  } finally {
+    if (at === null) made.unseen?.();
+  }
   return at;
 }
 

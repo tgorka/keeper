@@ -576,8 +576,8 @@ and look at it on the stone at 1200 x 780 of map. A view lays itself out by its 
   `useKeptDraft` keeps needs no guard.
 - `within(step)` for a step back inside the view: Escape and Back take it first. An Escape you used yourself needs `preventDefault()` alone.
 - `need(px)` when the view has to be wider than its entry says, and `hold()` while the size must not change, as under a pen.
-- `leadToOpen({ domain, node, entryId })` before you open a file, with what you know of it, or `leadToOpen({ vaultId, noteId })` before you
-  open a note: `true` says that it is open under the room and that the person is led there.
+- `leadToOpen({ domain, node, entryId, path })` before you open a file, with what you know of it: `true` says that it is open under the room
+  and that the person is led there. Before you open a note ask `leadToOpenNote` (`src/lib/open-note.ts`), which also brings it from under an answer.
 - `bar` and `place` are typed and do nothing yet.
 
 The bar says the view's name, so the `h1` in the pane's own `<header>` is not drawn there. What you add to the map that leads somewhere
@@ -629,7 +629,9 @@ and not under a pen. So ask `knownLeaf(leaf)` before you do something with an op
 open files with `isSameLeaf`, and never by `node.id`.
 
 **A note stands in the frame with its own editor** (`src/lib/contributions/note-in-frame.tsx`, brought by `JourneyShell.notes`). To open one from
-anywhere, call `src/lib/open-note.ts`, and for a new one `newNote`: it is made only once the room and the open file have let the person go.
+anywhere, call `src/lib/open-note.ts`, and for a new one `newNote`: it is made only once the room and the open file have let the person go
+and what shows it is loaded. The open file is closed as the new one opens, never before: a yes to leaving it holds for that file as it was.
+A conversation beside a file is kept in `localStorage` by an id (`keptAs`), never by a link that says where the file lies.
 What takes a note away for good says so with `tellNoteGone` (`src/lib/notes/gone.ts`): the frame closes it, and Back and Forward forget it.
 
 Keeperbook is the example (`src/components/keeperbook/page/keeperbook-page.tsx`). Its other parts reach the map through the
