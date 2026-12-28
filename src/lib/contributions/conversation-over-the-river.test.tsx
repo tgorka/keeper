@@ -26,6 +26,7 @@ import {
   companionInsideStore,
   openCompanion,
   resetCompanionInsideForTest,
+  returnToCompanion,
   shrinkCompanion,
 } from "@/lib/stores/companion-inside";
 import { homeStore } from "@/lib/stores/home";
@@ -260,7 +261,7 @@ describe("the conversation on its stone and in the whole window", () => {
     expect(inside.loads()).toBe(1);
   });
 
-  it("is seen in the whole window though its list of links was left open on the stone", async () => {
+  it("is seen in the whole window though its list of links was left open on the stone, and on the stone again", async () => {
     await converse("stone", { also: [PLACE] });
     await waitFor(() => expect(inside.place()).toMatchObject({ x: STONE.x, shown: true }));
     fireEvent.click(screen.getByRole("button", { name: "1 link" }));
@@ -269,6 +270,49 @@ describe("the conversation on its stone and in the whole window", () => {
     await waitFor(() => expect(inside.place()).toMatchObject({ x: LIST, shown: true }));
     await settle();
     expect(shown()).toBe(true);
+    // They went on to the conversation: it stands there when they are back, and not the list over it.
+    act(() => shrinkCompanion());
+    await waitFor(() => expect(inside.place()).toMatchObject({ x: STONE.x, shown: true }));
+  });
+
+  it("comes back to the stone by its flag when that is where it stood last", async () => {
+    await converse("stone", { also: [PLACE] });
+    await waitFor(() => expect(inside.place()).toMatchObject({ x: STONE.x, shown: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
+    await waitFor(() => expect(inside.place()).toMatchObject({ x: LIST, shown: true }));
+    fireEvent.click(bar().getByRole("button", { name: /^Shrink to stone/ }));
+    await waitFor(() => expect(inside.place()).toMatchObject({ x: STONE.x, shown: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Put away" }));
+    await waitFor(() => expect(standsOn()).toBeNull());
+    await waitFor(() => expect(shown()).toBe(false));
+    // What a press on the flag does (`places/companion.tsx`).
+    act(() => returnToCompanion());
+    await waitFor(() => expect(standsOn()).toBe("conversation"));
+    expect(view()).toBe(RIVER_VIEW);
+    await waitFor(() => expect(inside.place()).toMatchObject({ x: STONE.x, shown: true }));
+    expect(inside.loads()).toBe(1);
+  });
+
+  it("is seen when it opens while the River's search is unfolded, as by a press on a notice", async () => {
+    const threads = await converse();
+    act(() => shrinkCompanion());
+    await waitFor(() => expect(view()).toBe(RIVER_VIEW));
+    const field = document.querySelector<HTMLElement>(".journey-search input") as HTMLElement;
+    fireEvent.click(field);
+    act(() => field.focus());
+    await waitFor(() =>
+      expect(document.querySelector(".journey-topline")).toHaveAttribute("data-search", "open"),
+    );
+    const { id, machine } = threads[1];
+    await act(async () => {
+      await openCompanion(
+        { threadId: id, environmentId: machine.environmentId },
+        { where: "here" },
+      );
+    });
+    await waitFor(() => expect(whole()).not.toHaveAttribute("inert"));
+    await waitFor(() => expect(shown()).toBe(true));
+    expect(document.querySelector(".journey-topline")).not.toHaveAttribute("data-search");
   });
 
   it("is no step of Back: the arrow of the river leads where it led before", async () => {
