@@ -71,6 +71,9 @@ export function AfterRecordingSwitch() {
 /** Above the drives whose arriving recordings this Mac may transcribe by itself. */
 export const ARRIVALS_LEGEND = "Transcribe recordings that arrive";
 
+/** How often a switch that waits for the account or a sign-in is read again. */
+const ARRIVALS_AGAIN_MS = 5_000;
+
 /**
  * One switch for each of the person's own drives (D-73): this Mac transcribes what another
  * program records into it. One Mac does it for a drive, so turning it on here turns it off there.
@@ -106,6 +109,22 @@ function ArrivalSwitches() {
   };
   const drives = arrivals?.drives ?? [];
   const refusal = arrivals?.refusal ?? null;
+  // A drive that waits goes on by itself, or turns out to be another Mac's; what is refused
+  // for now, as right after a sign-in, is known a moment later.
+  const waiting = !saving && (refusal !== null || drives.some((drive) => drive.waits !== null));
+  useEffect(() => {
+    if (!waiting) return;
+    let live = true;
+    const again = setInterval(() => {
+      void transcriptionArrivals()
+        .then((next) => live && setArrivals(next))
+        .catch(logFailure("transcription.arrivals"));
+    }, ARRIVALS_AGAIN_MS);
+    return () => {
+      live = false;
+      clearInterval(again);
+    };
+  }, [waiting]);
   // Without an account there is no drive anything could arrive in.
   if (drives.length === 0 && refusal === null && error === null) return null;
   return (
@@ -128,6 +147,9 @@ function ArrivalSwitches() {
             <p className="break-words text-muted-foreground text-xs">
               {drive.elsewhere} does it now. Turn it on here to have this Mac do it instead.
             </p>
+          )}
+          {drive.waits !== null && (
+            <p className="break-words text-muted-foreground text-xs">{drive.waits}</p>
           )}
         </div>
       ))}

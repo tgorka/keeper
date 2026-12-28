@@ -2767,8 +2767,8 @@ async fn legacy_file_without_t3_about_is_not_rewritten_until_genuine_change() {
 /// Story 3.4: Shaped-save path (`verified_entry_subject`) enforces exact
 /// parity with the shared TS/Rust subject grammar: rejected lines (empty or
 /// whitespace-only title, >120 scalars, disallowed joiners/variation selectors
-/// such as `é\u{200D}` or `a\u{FE0F}`, bidi/soft-hyphen/tag chars, single
-/// trailing LF/CR/CRLF, mixed separators) NEVER emit `t3_about`, even if
+/// such as `é\u{200D}` or `a\u{FE0F}`, bidi/soft-hyphen/tag chars, no colon
+/// right behind the link) NEVER emit `t3_about`, even if
 /// `Message::about_subject` was set!
 #[tokio::test(start_paused = true)]
 async fn story_3_4_shaped_save_rejects_nonconforming_subject_vectors() {
@@ -2797,12 +2797,9 @@ async fn story_3_4_shaped_save_rejects_nonconforming_subject_vectors() {
         format!("About \"x\u{061c}y\" ({}):\n\nBody", subj.uri),
         format!("About \"x\u{00ad}y\" ({}):\n\nBody", subj.uri),
         format!("About \"x\u{e0041}y\" ({}):\n\nBody", subj.uri),
-        format!("About \"Single LF\" ({}):\n", subj.uri),
-        format!("About \"Single CR\" ({}):\r", subj.uri),
-        format!("About \"Single CRLF\" ({}):\r\n", subj.uri),
-        format!("About \"Mixed\" ({}):\r\n\nBody", subj.uri),
-        format!("About \"Mixed2\" ({}):\n\r\nBody", subj.uri),
-        format!("About \"Extra\" ({}): extra\n\nBody", subj.uri),
+        format!("About \"No colon\" ({}) Body", subj.uri),
+        format!("About \"No colon\" ({})\n\nBody", subj.uri),
+        format!("About \"Space\" ({}) :Body", subj.uri),
         over_title,
         over_bytes,
     ];

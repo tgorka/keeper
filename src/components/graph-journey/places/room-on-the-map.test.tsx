@@ -10,8 +10,9 @@ import { filesReadonlyListAll } from "@/lib/files-list-all";
 import { leaveKeepingDrafts, useKeptDraft } from "@/lib/kept-drafts";
 import { agentShowStore, resetAgentShowForTest } from "@/lib/links/agent-show";
 import { agentShown, type WindowShowEvent } from "@/lib/links/agent-show-river";
+import { nodeLink } from "@/lib/links/keeper-link";
 import { openProposedTexts, openSetting } from "@/lib/open-setting";
-import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import type { RoomDoor, RoomGround, RoomOnRiver, RoomWalkHandlers } from "@/lib/room/ground";
 import { type Rect, type Room, useRoom } from "@/lib/room/room";
 import {
@@ -44,14 +45,16 @@ import {
 import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { LeafViewerProps } from "../leaf-viewer";
-import { FEATURE_STONE, OPEN_FILE } from "../pressed";
+import { FACE_FILTER, FEATURE_STONE, OPEN_FILE, SEARCH_ANSWER } from "../pressed";
 import RiverView, { resetFollowedLinksForTest } from "../river-view";
 import type { JourneyShell } from "../shell-port";
 import type { PlaceVm } from "./contract";
 
 vi.mock("@/lib/files-list-all", () => ({ filesReadonlyListAll: vi.fn() }));
 
-beforeAll(() => Promise.all([FEATURE_STONE.load(), OPEN_FILE.load()]));
+beforeAll(() =>
+  Promise.all([FEATURE_STONE, FACE_FILTER, SEARCH_ANSWER, OPEN_FILE].map((part) => part.load())),
+);
 
 const linux = platformStore.getState().desktop;
 beforeEach(() => {
@@ -1095,6 +1098,44 @@ describe("room visits in Back and Forward", () => {
     fireEvent.click(back());
     expect(await screen.findByRole("region", { name: "Sync" })).toBeInTheDocument();
     expect(back()).toHaveAccessibleName("Back to Notes");
+  });
+
+  it("steps from a room to what was asked for from outside, without the stone under the room between them", async () => {
+    resetRequestedPlaceForTest();
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true });
+    const h = renderGroundHarness({ bindViewDoor: true });
+    const land = async (id: string, onArrive = vi.fn()) => {
+      act(() => void landOnRiverNodeNow(nodeLink("tgdrive", id), { onArrive }));
+      await waitFor(() => expect(onArrive).toHaveBeenCalledOnce());
+    };
+    const room = async () => {
+      primaryViewStore.setState({ view: "notes" });
+      h.openView("notes");
+      await screen.findByRole("region", { name: "Notes" });
+    };
+    try {
+      await screen.findByRole("list", { name: "All drives entries" });
+      await enterFolder("Agents");
+      await room();
+      await land(RIVER_IDS.sessions);
+      await screen.findByRole("list", { name: "Session records entries" });
+      expect(back()).toHaveAccessibleName("Back to Notes");
+      fireEvent.click(back());
+      expect(await screen.findByRole("region", { name: "Notes" })).toBeInTheDocument();
+      expect(back()).toHaveAccessibleName("Back to Agents");
+
+      // Led to the stone that was under it, they stand there: what is asked next leaves it as a visit.
+      primaryViewStore.setState({ view: "notes" });
+      await land(RIVER_IDS.sessions);
+      expect(back()).toHaveAccessibleName("Back to Notes");
+      await land(RIVER_IDS.agents);
+      await screen.findByRole("list", { name: "Agents entries" });
+      expect(back()).toHaveAccessibleName("Back to Session records");
+    } finally {
+      resetRequestedPlaceForTest();
+    }
   });
 
   it("fires canLeave and keeps room drafts when jumping from Files over unsaved file A to Map (no file), including across unavailable places", async () => {

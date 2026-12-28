@@ -429,7 +429,9 @@ describe("while typing", () => {
     await opened();
     await type("MATCH (n:Folders) RETURN n");
     await waitFor(() => expect(line()).toContain("No kind is called Folders here"));
-    expect(document.querySelector(".cypher-wrong")?.textContent).toBe("Folders");
+    await waitFor(() =>
+      expect(document.querySelector(".cypher-wrong")?.textContent).toBe("Folders"),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Use Collection" }));
     expect(text()).toBe("MATCH (n:Collection) RETURN n");
     expect(document.querySelector(".cypher-wrong")).toBeNull();

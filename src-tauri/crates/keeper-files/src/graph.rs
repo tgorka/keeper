@@ -48,6 +48,17 @@ pub struct Annotation {
 }
 
 impl Files {
+    /// The graph node bound to `entry_id`, whatever its lifecycle; `None` while it has
+    /// none, as a file that was made this moment.
+    ///
+    /// # Errors
+    ///
+    /// Any [`FilesError`] reading the replica.
+    pub fn node_of_entry(&self, entry_id: &str) -> Result<Option<NodeMark>, FilesError> {
+        let mut found = self.annotations(&[entry_id])?;
+        Ok(found.remove(entry_id).and_then(|one| one.node))
+    }
+
     /// The node and tags of each of `entry_ids` that has a node, keyed by entry id. A replica
     /// that holds no graph tables (its error message contains "no such table") answers an empty map; any other
     /// replica error is returned.

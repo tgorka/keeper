@@ -69,6 +69,10 @@ pub struct Notices {
     well: watch::Sender<()>,
     revision: watch::Sender<u64>,
     drives_revision: watch::Sender<u64>,
+    /// What a test looks at whenever the revision was raised, before anything
+    /// else runs.
+    #[cfg(test)]
+    looks: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Default for Notices {
@@ -79,6 +83,8 @@ impl Default for Notices {
             well: watch::Sender::new(()),
             revision: watch::Sender::new(0),
             drives_revision: watch::Sender::new(0),
+            #[cfg(test)]
+            looks: std::sync::Mutex::default(),
         }
     }
 }
@@ -127,7 +133,17 @@ impl Notices {
             *revision += 1;
             now = *revision;
         });
+        #[cfg(test)]
+        if let Some(look) = crate::lock(&self.looks).as_ref() {
+            look();
+        }
         now
+    }
+
+    /// Have `look` called whenever the revision was raised.
+    #[cfg(test)]
+    pub(crate) fn look_when_moved(&self, look: impl Fn() + Send + 'static) {
+        *crate::lock(&self.looks) = Some(Box::new(look));
     }
 
     /// The index's revision.

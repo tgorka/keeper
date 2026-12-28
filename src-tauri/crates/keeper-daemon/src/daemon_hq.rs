@@ -377,6 +377,192 @@ impl keeper_hq_client::approvals::card::DriveFiles for CardFiles {
     }
 }
 
+/// Read-only view of whether an OIDC account descriptor is configured on this
+/// installation and, if so, which principal `(iss, sub)` is currently signed
+/// in. Accountless consent (`stored_subject == None`) is ONLY eligible under
+/// [`AccountPrincipalState::NoAccountConfigured`]; once an account descriptor
+/// exists, consent MUST match the exact signed-in principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountPrincipalState {
+    /// No `account.toml` descriptor exists on this device.
+    NoAccountConfigured,
+    /// An `account.toml` descriptor exists, but no bound session is signed in.
+    SignedOut,
+    /// An `account.toml` descriptor exists and this exact SHA-256 `(iss, sub)`
+    /// principal hash is currently signed in.
+    SignedIn(String),
+}
+
+/// Read-only lookup of this daemon's current [`AccountPrincipalState`], or
+/// `Err(())` when the descriptor or secret store could not be read.
+pub type SubjectReader = Arc<dyn Fn() -> Result<AccountPrincipalState, ()> + Send + Sync>;
+
+/// Reads the current [`AccountPrincipalState`] strictly read-only from
+/// `account_toml` (bounded, symlink-refusing via `load_readonly_nofollow`) and
+/// `secrets` (verifying `Binding::session` so a stale session from another
+/// descriptor is never trusted).
+pub(crate) fn read_principal_state_readonly(
+    account_toml: &Path,
+    secrets: &dyn Secrets,
+) -> Result<AccountPrincipalState, ()> {
+    let d = match descriptor::load_readonly_nofollow(account_toml) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(AccountPrincipalState::NoAccountConfigured),
+        Err(_) => return Err(()),
+    };
+    let key = keeper_core::org_account::session::session_key(&d.id);
+    let Some(raw) = secrets.get(&key).map_err(|_| ())? else {
+        return Ok(AccountPrincipalState::SignedOut);
+    };
+    let session: keeper_core::org_account::session::StoredSession =
+        serde_json::from_str(&raw).map_err(|_| ())?;
+    if !session.matches_binding(&keeper_core::org_account::session::Binding::session(&d))
+        || session.check_roles(&d).is_err()
+    {
+        return Ok(AccountPrincipalState::SignedOut);
+    }
+    Ok(AccountPrincipalState::SignedIn(
+        crate::state::preview_subject_hash(&session.iss, &session.sub),
+    ))
+}
+
+/// Resolves the required `ACCOUNT_SETTINGS_PREVIEW_SUBJECT` value for
+/// `(principal, ownership)`, or `None` when the combination is disqualified
+/// (Round 9, P0 #1):
+/// - `SignedIn(cur)` requires `VerifiedOidc { subject_hash == cur }`.
+/// - `NoAccountConfigured` requires `Manual { server, actor_id }` (bound to
+///   `preview_manual_subject_hash(server, actor_id)`) or `Unpaired` (`None`).
+///   An `UnverifiedOidc` or `VerifiedOidc` pairing is NEVER accepted under
+///   `NoAccountConfigured`.
+/// - `SignedOut` never matches.
+pub(crate) fn expected_subject_for_pairing(
+    principal: &AccountPrincipalState,
+    ownership: &keeper_hq_client::PairingOwnership,
+) -> Option<Option<String>> {
+    match (principal, ownership) {
+        (
+            AccountPrincipalState::SignedIn(cur),
+            keeper_hq_client::PairingOwnership::VerifiedOidc { subject_hash },
+        ) if subject_hash == cur => Some(Some(cur.clone())),
+        (
+            AccountPrincipalState::NoAccountConfigured,
+            keeper_hq_client::PairingOwnership::Manual { server, actor_id },
+        ) => Some(Some(
+            keeper_core::org_account::session::preview_manual_subject_hash(server, actor_id),
+        )),
+        (
+            AccountPrincipalState::NoAccountConfigured,
+            keeper_hq_client::PairingOwnership::Unpaired,
+        ) => Some(None),
+        _ => None,
+    }
+}
+
+/// Checks whether a stored `ACCOUNT_SETTINGS_PREVIEW_SUBJECT` value is
+/// authorized for BOTH `principal` AND `ownership` (Round 9, P0 #1).
+pub(crate) fn consent_matches_pairing(
+    stored_subject: Option<&str>,
+    principal: &AccountPrincipalState,
+    ownership: &keeper_hq_client::PairingOwnership,
+) -> bool {
+    let Some(expected) = expected_subject_for_pairing(principal, ownership) else {
+        return false;
+    };
+    stored_subject == expected.as_deref()
+}
+
+/// Whose the list of what arrives here is ([`crate::arrivals_here`]): the person's who is
+/// signed in and has this pairing, as for the preview. A device paired by a code is its
+/// actor's, also while somebody is signed in to an account its server does not take: what
+/// arrives goes by the pairing alone, as it always did, and nothing of the account is told.
+pub(crate) fn arrivals_subject_for(
+    principal: &AccountPrincipalState,
+    ownership: &keeper_hq_client::PairingOwnership,
+) -> Option<String> {
+    match (principal, ownership) {
+        (
+            AccountPrincipalState::SignedIn(_),
+            keeper_hq_client::PairingOwnership::Manual { server, actor_id },
+        ) => Some(crate::arrivals_here::by_code(server, actor_id)),
+        _ => expected_subject_for_pairing(principal, ownership)?,
+    }
+}
+
+/// What `keeperd`'s replicas may hold of the person's own settings.
+pub(crate) struct DaemonConsentPolicy {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) subject_reader: SubjectReader,
+    pub(crate) hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>>,
+    pub(crate) arrivals: crate::arrivals_here::Watch,
+}
+
+impl DaemonConsentPolicy {
+    fn may_hold_settings(&self) -> bool {
+        if !crate::state::may_work_now(&self.data_dir) {
+            return false;
+        }
+        let read = |key: &str| crate::state::read_setting_readonly(&self.data_dir, key);
+        // What arrives is transcribed here by the same records, whatever the person said
+        // of the preview.
+        let kept = self
+            .arrivals
+            .kept(|| crate::arrivals_here::Kept::read(read));
+        if kept == Some(crate::arrivals_here::Kept::NotYet) {
+            return true;
+        }
+        let listed = kept.filter(crate::arrivals_here::Kept::needs_records);
+        let opted_in = read(crate::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN)
+            .ok()
+            .flatten()
+            .is_some_and(|raw| raw.trim() == "1");
+        // Who is signed in is asked of the secret store: not where nothing turns on it.
+        if !opted_in && listed.is_none() {
+            return false;
+        }
+        let Some(hq) = self.hq.get().and_then(std::sync::Weak::upgrade) else {
+            return false;
+        };
+        let Ok(principal) = (self.subject_reader)() else {
+            return false;
+        };
+        let ownership = hq.pairing_ownership();
+        let subject = arrivals_subject_for(&principal, &ownership);
+        if listed.is_some_and(|kept| kept.may_hold_records(subject.as_deref())) {
+            return true;
+        }
+        opted_in
+            && read(crate::state::ACCOUNT_SETTINGS_PREVIEW_SUBJECT).is_ok_and(|stored| {
+                let stored = stored
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty());
+                consent_matches_pairing(stored.as_deref(), &principal, &ownership)
+            })
+    }
+}
+
+impl keeper_replica::UnitExclusionPolicy for DaemonConsentPolicy {
+    fn generation(&self) -> u64 {
+        let hq_gen = self
+            .hq
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map_or(0, |hq| hq.pairing_generation());
+        crate::state::preview_consent_generation()
+            .wrapping_add(keeper_keyed::generation())
+            .wrapping_add(hq_gen)
+    }
+    fn may_work_now(&self) -> bool {
+        crate::state::may_work_now(&self.data_dir)
+    }
+    fn excluded_scope_keys(&self) -> Vec<String> {
+        if self.may_hold_settings() {
+            Vec::new()
+        } else {
+            vec!["settings_owner".to_owned()]
+        }
+    }
+}
+
 /// `keeperd`'s `Hq`, and whether its start has ended (opened, failed, or
 /// held back by [`preflight`]).
 #[derive(Clone)]
@@ -391,6 +577,7 @@ pub struct DaemonHq {
     task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     data_dir: PathBuf,
     secrets: Arc<dyn Secrets>,
+    subject_reader: SubjectReader,
     /// Set by [`Self::shutdown`]: the credential check's retries end.
     stopping: Arc<watch::Sender<bool>>,
     /// The credential check's backoff ([`RETRY_FIRST`], [`RETRY_MAX`]).
@@ -417,6 +604,11 @@ impl DaemonHq {
             data_dir.to_path_buf(),
             Arc::clone(&secrets),
         ));
+        let opt_in_account_toml = account_toml.clone();
+        let opt_in_secrets = Arc::clone(&secrets);
+        let subject_reader: SubjectReader = Arc::new(move || {
+            read_principal_state_readonly(&opt_in_account_toml, opt_in_secrets.as_ref())
+        });
         let descriptor = Descriptor::new(account_toml);
         let http = std::sync::OnceLock::new();
         let account = Arc::new(OrgAccount::new(
@@ -428,27 +620,64 @@ impl DaemonHq {
             },
         ));
         let hosts_dir = data_dir.to_path_buf();
+        let opt_in_dir = data_dir.to_path_buf();
+        let policy_subject_reader = Arc::clone(&subject_reader);
+        let policy_hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let policy_hq_for_policy = Arc::clone(&policy_hq);
+        // Story S2: generation-checked live consent policy reconciling any
+        // persisted `settings_owner` registration (explicit or window-held,
+        // completed or pending) BEFORE the replica owner starts or sends any
+        // pull round whenever this device is locked, not explicitly opted in,
+        // or signed in as a different OIDC principal than the consenting one
+        // or the active agents-server pairing.
+        let opener =
+            keeper_replica::SyncularOpener::with_exclusion_policy(Arc::new(DaemonConsentPolicy {
+                data_dir: opt_in_dir,
+                subject_reader: policy_subject_reader,
+                hq: policy_hq_for_policy,
+                arrivals: crate::arrivals_here::Watch::default(),
+            }));
         let hq = Hq::new(
             platform,
-            Arc::new(keeper_replica::SyncularOpener),
+            Arc::new(opener),
             Arc::new(keeper_hq_client::routes::HttpRoutes::new()),
             account,
             "keeper".to_owned(),
             move || device_hosts(&hosts_dir),
         );
+        let _ = policy_hq.set(Arc::downgrade(&hq));
+        // Guard scheduled/silent attestation and pairing persistence when this
+        // device's protected store is locked (Round 10, P1 #3).
+        let gate_dir = data_dir.to_path_buf();
+        hq.set_may_work_now(Arc::new(move || crate::state::may_work_now(&gate_dir)));
         // A drive-write approval card reads the file from the drive's domain
         // under the download grant (120.2), as the app's window does.
         hq.set_card_files(Arc::new(CardFiles(Arc::downgrade(&hq))));
-        Self::over(hq, data_dir, secrets, false)
+        Self::over(hq, data_dir, secrets, subject_reader, false)
     }
 
     /// An `Hq` a test already started: ready at once.
     #[must_use]
     pub fn started(hq: Arc<Hq>, data_dir: &Path) -> Self {
-        Self::over(hq, data_dir, Arc::new(NoSecrets), true)
+        let gate_dir = data_dir.to_path_buf();
+        hq.set_may_work_now(Arc::new(move || crate::state::may_work_now(&gate_dir)));
+        Self::over(
+            hq,
+            data_dir,
+            Arc::new(NoSecrets),
+            Arc::new(|| Ok(AccountPrincipalState::NoAccountConfigured)),
+            true,
+        )
     }
 
-    fn over(hq: Arc<Hq>, data_dir: &Path, secrets: Arc<dyn Secrets>, ready: bool) -> Self {
+    fn over(
+        hq: Arc<Hq>,
+        data_dir: &Path,
+        secrets: Arc<dyn Secrets>,
+        subject_reader: SubjectReader,
+        ready: bool,
+    ) -> Self {
         Self {
             hq,
             ready: Arc::new(AtomicBool::new(ready)),
@@ -456,9 +685,17 @@ impl DaemonHq {
             task: Arc::new(std::sync::Mutex::new(None)),
             data_dir: data_dir.to_path_buf(),
             secrets,
+            subject_reader,
             stopping: Arc::new(watch::channel(false).0),
             retry: (RETRY_FIRST, RETRY_MAX),
         }
+    }
+
+    /// Read-only OIDC subject hash reader bound to this daemon's descriptor
+    /// and secret store (for Story S2 subject verification).
+    #[must_use]
+    pub fn subject_reader(&self) -> SubjectReader {
+        Arc::clone(&self.subject_reader)
     }
 
     /// The credential check retried from `first`, doubling to `max` (a

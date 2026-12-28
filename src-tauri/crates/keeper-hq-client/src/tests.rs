@@ -177,6 +177,7 @@ impl World {
             bound: None,
             host: Some("test".to_owned()),
             enrolled_host: Some("test".to_owned()),
+            subject_hash: None,
         };
         self.platform
             .keychain_set(
@@ -4375,7 +4376,9 @@ async fn only_a_successful_discovery_that_omits_a_domain_leaves_it() {
     // The server answers again, without crew: the running task applies it.
     *lock(&world.routes.discovery) = Some(Ok(found(&["makidrive"])));
     for _ in 0..1000 {
-        if !held_here(&hq, "crew") {
+        if !held_here(&hq, "crew")
+            && hq.domains().borrow().state == keeper_accounts::DomainsState::Current
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4962,6 +4965,7 @@ async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() 
         host: Some("test".to_owned()),
         enrolled_host: None,
         bound: None,
+        subject_hash: None,
     };
     w.platform
         .keychain_set(

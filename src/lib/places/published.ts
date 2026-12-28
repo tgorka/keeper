@@ -68,7 +68,12 @@ export interface NodeCreate {
   /** Why nothing can be made now: read on the stone, not only where the act is pointed at. */
   why: string | null;
   /** What it asks before it makes one; that has the stone to itself. `null` while nothing is asked. */
-  asks: Pick<PlaceFace, "lead" | "fields" | "choices" | "acts" | "cancel"> | null;
+  asks:
+    | (Pick<PlaceFace, "lead" | "fields" | "choices" | "acts" | "cancel"> & {
+        /** Closes the question where it answered itself, which is nobody's Cancel. */
+        close?: () => void;
+      })
+    | null;
   /** Drives this module's nodes offer for bar command completion (`module::action::<drive>`). */
   drives?: readonly string[];
   /** Open the prepared form for a bar command, optionally pre-selecting `drive`. */

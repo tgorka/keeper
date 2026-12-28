@@ -385,6 +385,11 @@ export interface PlaceFace {
   crumb?: string;
   /** One sentence under the title, or nothing. */
   lead?: string | null;
+  /**
+   * Read out as it comes, for what changes in the lead and must be heard. `null` while there is nothing to
+   * hear yet: a region is heard only when it stood before its words came.
+   */
+  heard?: string | null;
   fields?: PlaceField[];
   choices?: PlaceChoice[];
   /** Settings, each changed at once where it stands. */
