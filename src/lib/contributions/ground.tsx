@@ -479,7 +479,7 @@ function Standing({
     // Of two that wait the one that can be answered, once the map is in reach: the other lies under it, out of reach by itself.
     const dialog = [...(ground.current?.querySelectorAll<HTMLElement>(DIALOG_ON_MAP) ?? [])]
       .filter((one) => one.closest("[inert]")?.matches("[data-covered]") === true)
-      .at(-1);
+      .pop();
     if (!isCovered.current || dialog === undefined) return false;
     leave(() => {
       // The dialog and none of its buttons: the first may be the one that deletes.
