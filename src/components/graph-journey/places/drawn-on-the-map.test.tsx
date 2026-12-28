@@ -9,6 +9,17 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { StoneFace } from "@/components/agents-inside/stone-face";
+import {
+  REMOVE_RECORDING_CONFIRM,
+  RemoveRecordingDialog,
+} from "@/components/recordings/remove-recording-dialog";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { resetCoreClientForTest } from "@/lib/core";
 import {
   requestPullConfirm,
@@ -173,6 +184,75 @@ const box = (selector: string) => {
   const { left, width } = (document.querySelector(selector) as HTMLElement).style;
   return { left: Number.parseFloat(left), width: Number.parseFloat(width) };
 };
+
+describe("a question open over what stands on a stone", () => {
+  const Asks = () => (
+    <AlertDialog defaultOpen>
+      <AlertDialogContent>
+        <AlertDialogTitle>Remove this recording?</AlertDialogTitle>
+        <AlertDialogDescription>It is the only copy.</AlertDialogDescription>
+        <AlertDialogCancel>Cancel</AlertDialogCancel>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+
+  it("keeps its keys to itself: an arrow does not leave the stone, nor take the question away", async () => {
+    const place = conversation();
+    const face = { crumb: "Find", cancel: () => {}, body: async () => Asks };
+    await map({ ...place, face: { ...face, acts: [], rows: [], links: [], empty: "" } });
+    act(() => requestRiverPlace("conversation"));
+    const question = await screen.findByRole("alertdialog", { name: "Remove this recording?" });
+    for (const key of ["ArrowLeft", "ArrowRight", "l", "m"]) fireEvent.keyDown(question, { key });
+    await settle();
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    expect(document.querySelector('[data-place-stone="conversation"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(crumbs()).toEqual(["All drives", "Restore map position"]);
+  });
+
+  /** What leads back, or to a flag, wherever the person is on the map; and whether a webview may do its own with it. */
+  const LEAVES: [string, (on: Element) => boolean, boolean][] = [
+    [
+      "Alt ←",
+      (on) => fireEvent.keyDown(on, { key: "ArrowLeft", code: "ArrowLeft", altKey: true }),
+      false,
+    ],
+    ["the mouse's Back button", (on) => fireEvent.mouseUp(on, { button: 3 }), false],
+    ["Alt 1", (on) => fireEvent.keyDown(on, { key: "1", code: "Digit1", altKey: true }), true],
+  ];
+  it.each(
+    LEAVES,
+  )("is not taken away by %s while the removal runs, whose refusal is heard", async (_, leave, goesOn) => {
+    let refuse = (_raw: unknown) => {};
+    mockIPC((command) => {
+      if (command === "recording_remove_preview") {
+        const plan = { folder: "recordings/2026/Walk", drive: "tgdrive", bytes: 1, files: 1 };
+        return { ...plan, durability: "local", notes: [] };
+      }
+      if (command !== "recording_remove") return null;
+      return new Promise((_, no) => {
+        refuse = no;
+      });
+    });
+    const Removal = () => (
+      <RemoveRecordingDialog sessionId="walk" onClose={() => {}} onRemoved={() => {}} />
+    );
+    const place = conversation();
+    const face = { crumb: "Find", cancel: () => {}, body: async () => Removal };
+    await map({ ...place, face: { ...face, acts: [], rows: [], links: [], empty: "" } });
+    act(() => requestRiverPlace("conversation"));
+    fireEvent.click(await screen.findByRole("button", { name: REMOVE_RECORDING_CONFIRM }));
+    const went = leave(screen.getByRole("alertdialog"));
+    await settle();
+    expect(document.querySelector('[data-place-stone="conversation"]')).not.toBeNull();
+    const why = { message: "The drive can only be read.", accountId: null, retriable: false };
+    await act(async () => refuse({ code: "internal", ...why }));
+    const question = within(screen.getByRole("alertdialog"));
+    expect(question.getByRole("alert")).toHaveTextContent("The drive can only be read.");
+    expect(went).toBe(goesOn);
+  });
+});
 
 describe("a stone with a drawn face", () => {
   it("is wider, has its neighbours beside it, no column of the map's and no pin", async () => {

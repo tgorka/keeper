@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RecordingHitVm, RecordingSearchVm, TranscriptionProgressVm } from "@/lib/ipc/client";
 
@@ -10,10 +10,14 @@ const transcriptionStart = vi.fn();
 const recordingsReconcileNow = vi.fn();
 const recordingRemovePreview = vi.fn();
 const recordingRemove = vi.fn();
+const recordingsSorted = vi.fn();
 // The shell's "the index landed" event: captured so a test can fire it.
 let reconciled: (() => void) | undefined;
 vi.mock("@/lib/ipc/client", () => ({
   searchRecordings: (filter: unknown) => searchRecordings(filter),
+  recordingsSorted: (only: unknown) => recordingsSorted(only),
+  recordingDestinationProfiles: () =>
+    Promise.resolve([{ id: "tg", name: "main", recordingsRoot: "/tg/sound", subfolder: "sound" }]),
   recordingOpenPath: (path: unknown) => recordingOpenPath(path),
   revealPath: (path: unknown) => revealPath(path),
   transcriptionStart: (path: unknown, onProgress: unknown, replace: unknown) =>
@@ -47,12 +51,11 @@ import {
   RECORDINGS_COUNT_SLOT,
   RECORDINGS_LIST_LABEL,
   RECORDINGS_MORE_ACTIONS_LABEL,
-  RECORDINGS_PANE_TITLE,
   RECORDINGS_RECONCILE_LABEL,
   RECORDINGS_RECONCILE_WAITING,
   RECORDINGS_REFRESH_LABEL,
-  RecordingsPane,
-} from "@/components/recordings/recordings-pane";
+} from "@/components/recordings/recordings-browser";
+import { RECORDINGS_PANE_TITLE, RecordingsPane } from "@/components/recordings/recordings-pane";
 import {
   REMOVE_RECORDING_CONFIRM,
   REMOVE_RECORDING_LABEL,
@@ -103,6 +106,8 @@ function found(rows: RecordingHitVm[], total = rows.length): RecordingSearchVm {
 beforeEach(() => {
   searchRecordings.mockReset();
   searchRecordings.mockResolvedValue(found([]));
+  recordingsSorted.mockReset();
+  recordingsSorted.mockResolvedValue({ sorted: false, stay: true, drives: [], unread: false });
   recordingOpenPath.mockReset();
   recordingOpenPath.mockResolvedValue(undefined);
   revealPath.mockReset();
@@ -135,6 +140,93 @@ describe("RecordingsPane", () => {
     expect(name.closest("li")).toHaveTextContent("Talk");
     expect(screen.getAllByRole("button", { name: /meeting it is of/ })).toHaveLength(1);
     meetings.of = new Map();
+  });
+
+  it("offers the kinds where something is sorted, and searches by the folders the drives name", async () => {
+    render(<RecordingsPane />);
+    await waitFor(() => expect(recordingsSorted).toHaveBeenCalledWith(undefined));
+    expect(screen.queryByRole("button", { name: "Conversations" })).toBeNull();
+    cleanup();
+
+    recordingsSorted.mockImplementation(async (only?: string) => ({
+      sorted: true,
+      stay: only !== "spoken",
+      drives:
+        only === undefined
+          ? []
+          : [{ profileId: "tg", recordings: [{ folder: `sound/2026/${only}` }] }],
+      unread: false,
+    }));
+    render(<RecordingsPane />);
+    const talks = await screen.findByRole("button", { name: "Conversations" });
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(talks);
+    await waitFor(() =>
+      expect(searchRecordings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          folders: { stay: true, of: ["tg/2026/conversation"], sessions: [] },
+        }),
+      ),
+    );
+    expect(talks).toHaveAttribute("aria-pressed", "true");
+    // None of that kind is no empty archive.
+    expect(await screen.findByText(NOTHING_MATCHES)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide silence" }));
+    await waitFor(() =>
+      expect(searchRecordings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ folders: { stay: false, of: ["tg/2026/spoken"], sessions: [] } }),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    await waitFor(() => expect(searchRecordings.mock.lastCall?.[0]).not.toHaveProperty("folders"));
+  });
+
+  it("goes back to all without asking a drive, says what could not be read, and loses no press", async () => {
+    const told = (only: string | undefined, unread = false) => ({
+      sorted: true,
+      stay: only !== "spoken",
+      drives: [],
+      unread,
+    });
+    recordingsSorted.mockImplementation(async (only?: string) => told(only, only !== undefined));
+    render(<RecordingsPane />);
+    const button = (name: string) => screen.getByRole("button", { name });
+    fireEvent.click(await screen.findByRole("button", { name: "Conversations" }));
+    expect(await screen.findByText(/some of this kind may be missing here/)).toBeInTheDocument();
+    expect(button("Conversations")).toHaveAttribute("aria-pressed", "true");
+
+    // No drive answers any more: all that is on this disk is a press away all the same.
+    recordingsSorted.mockRejectedValue(new Error("no answer"));
+    fireEvent.click(button("All"));
+    expect(button("All")).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(searchRecordings.mock.lastCall?.[0]).not.toHaveProperty("folders"));
+    expect(screen.queryByText(/may be missing here/)).toBeNull();
+    // And a kind that cannot be asked for says so, over the list that stands.
+    fireEvent.click(button("Self"));
+    expect(await screen.findByText(/could not be read/)).toBeInTheDocument();
+    expect(button("All")).toHaveAttribute("aria-pressed", "true");
+
+    // It is not asked for again behind the person's back.
+    recordingsSorted.mockImplementation(async (only?: string) => told(only));
+    await act(async () => reconciled?.());
+    expect(recordingsSorted).toHaveBeenLastCalledWith(undefined);
+    expect(button("All")).toHaveAttribute("aria-pressed", "true");
+
+    // The index moves while the answer to a press is on its way: the press counts.
+    let answer = (_: unknown) => {};
+    recordingsSorted.mockImplementation(async (only?: string) => told(only));
+    recordingsSorted.mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          answer = done;
+        }),
+    );
+    fireEvent.click(button("Monologues"));
+    act(() => reconciled?.());
+    await waitFor(() => expect(button("Monologues")).toHaveAttribute("aria-pressed", "true"));
+    await act(async () => answer(told("monologue")));
+    expect(button("Monologues")).toHaveAttribute("aria-pressed", "true");
   });
 
   it("names itself as a region so the shell's absence assertion has something to miss", async () => {

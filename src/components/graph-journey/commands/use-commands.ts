@@ -42,6 +42,8 @@ export interface UseBarCommandsOptions {
   onCancelSearch(): void;
   onOpenCypher(): void;
   onOpenPlace?(id: string): void;
+  /** Out of the bar, as the bar itself goes: back where the person was, or down to the answer. */
+  onLeave?(to: "answer" | "bar"): void;
   onDone(): void;
 }
 

@@ -6663,6 +6663,8 @@ fn ambiguous_legacy_put_and_draft_stay_unadopted_after_sibling_fence_left() {
         domain: None,
         membership: None,
         ambiguous_owner: false,
+        again: None,
+        typed: false,
     };
     let queue = Queue::new(layout.queue_file.clone());
     queue.save([&queued]).expect("seed");
@@ -7079,6 +7081,8 @@ fn full_leave_on_shared_layout_marks_ambiguous_put_and_draft_before_dropping_row
         domain: None,
         membership: None,
         ambiguous_owner: false,
+        again: None,
+        typed: false,
     };
     Queue::new(layout.queue_file.clone())
         .save([&queued])

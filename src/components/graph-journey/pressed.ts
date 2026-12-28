@@ -103,8 +103,15 @@ export const OPEN_FILE = pressedPart("this file", () =>
 export const OPEN_MADE = pressedPart("this file", () =>
   import("./open-file/open-made").then((module) => module.openMade),
 );
+/** What opens a file the map has no node for, over its folder's stone or the one they stand on. */
+export const FOLLOW_FILE = pressedPart("this file", () =>
+  import("./open-file/follow-file").then((module) => module.followFile),
+);
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
+);
+export const FOLDER_TEXTS_PANEL = pressedPart("the proposed texts", () =>
+  import("./folder-texts-panel").then((module) => module.FolderTextsPanel),
 );
 export const REPLACE_FLAG = pressedPart("the flags", () =>
   import("./places/replace-flag").then((module) => module.ReplaceFlag),
@@ -161,6 +168,10 @@ export const openerOf = (
     if (shell?.nodeOpen === undefined || opened === null) throw new Error("nothing opens it here");
     return shell.nodeOpen(opened.module);
   });
+
+/** The list of all places, as keeper's shell brings it; `null` where it brings none. */
+export const placesListOf = (shell: JourneyShell | undefined) =>
+  shell?.placesList === undefined ? null : pressedPart("the places", shell.placesList);
 
 const logPart = logFailure("journey.pressedPart");
 

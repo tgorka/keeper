@@ -185,6 +185,24 @@ describe("chords", () => {
     expect(notesVaultsStore.getState().switcherNonce).toBe(switcherNonce);
   });
 
+  it.each([
+    ["⌘⌥N", "KeyN"],
+    ["⌘⌥J", "KeyJ"],
+    ["⌘⌥V", "KeyV"],
+  ])("%s does nothing in Notes while the list of places stands over it", async (_, code) => {
+    primaryViewStore.setState({ view: "notes" });
+    const view = document.createElement("section");
+    view.className = "room";
+    view.dataset.hidden = "";
+    document.body.append(view);
+    renderHook(useEveryShortcut);
+    const { switcherNonce } = notesVaultsStore.getState();
+    await press(verb(code));
+    expect(called()).toEqual([]);
+    expect(notesVaultsStore.getState().switcherNonce).toBe(switcherNonce);
+    view.remove();
+  });
+
   it("⌘⇧F searches the first source that is shown, and says so when none is", async () => {
     renderHook(useEveryShortcut);
     hide("inbox", "archive");

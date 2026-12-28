@@ -419,6 +419,22 @@ describe("pull request confirmation", () => {
     expect(openUrl).not.toHaveBeenCalled();
   });
 
+  it("is answered by no Escape while the list of all places stands over the stone", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+    act(() => requestPullConfirm(PR_ID));
+    const dialog = screen.getByRole("alertdialog", { name: "Open pull request in browser?" });
+    const stone = dialog.parentElement as HTMLElement;
+    stone.setAttribute("inert", "");
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(dialog).toBeInTheDocument();
+    stone.removeAttribute("inert");
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
   it("suppresses F6 and Shift+F11 while PullConfirm is open, and preserves client loads across confirm/cancel", async () => {
     setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
       { repository: "tgorka/keeper", number: 42 },

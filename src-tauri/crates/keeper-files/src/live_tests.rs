@@ -31,6 +31,8 @@ fn put(name: &str, refused: bool, sent: bool) -> Pending {
         domain: None,
         membership: None,
         ambiguous_owner: false,
+        again: None,
+        typed: false,
     }
 }
 

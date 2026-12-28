@@ -348,6 +348,17 @@ describe("what is saved where", () => {
     );
   });
 
+  it("offers no Cancel while the conversations are being saved", async () => {
+    await section("on");
+    await press("Choose what is saved");
+    fireEvent.click(within(form()).getByRole("radio", { name: "harbor" }));
+    fireEvent.click(yes());
+    expect(within(form()).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(form(), { key: "Escape" });
+    expect(form()).toBeInTheDocument();
+    await act(async () => {});
+  });
+
   it("takes no second yes for readers who came while the first was asked", async () => {
     await section("on");
     await press("Choose what is saved");

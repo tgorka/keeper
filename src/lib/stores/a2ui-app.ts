@@ -18,7 +18,6 @@
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
 import { createStore } from "zustand/vanilla";
-import { workBegan, workLost, writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
 import {
@@ -41,6 +40,7 @@ import { isHostedSlot } from "@/lib/stores/a2ui-slots";
 import { A2UI_PANEL_KIND, type A2uiCalls, type A2uiTransport } from "@/lib/stores/a2ui-transport";
 import { accountStore } from "@/lib/stores/account";
 import { panelsStore } from "@/lib/stores/panels";
+import { workBegan, workLost, writesWhenAsked } from "@/lib/work-at-close";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 
 /** The window the paint log's bound counts over. */
@@ -157,7 +157,7 @@ export function startA2uiSurfaces(): void {
     const sid = hqSubscriptionId;
     hqSubscriptionId = null;
     if (sid !== null) {
-      Promise.resolve(hqStatusUnsubscribe(sid)).catch(() => undefined);
+      Promise.resolve(hqStatusUnsubscribe(sid)).catch(logFailure("a2ui.hq_status"));
     }
   };
   try {
@@ -188,7 +188,7 @@ export function startA2uiSurfaces(): void {
           return;
         }
         if (hqCancelled) {
-          Promise.resolve(hqStatusUnsubscribe(sid)).catch(() => undefined);
+          Promise.resolve(hqStatusUnsubscribe(sid)).catch(logFailure("a2ui.hq_status"));
         } else {
           hqSubscriptionId = sid;
         }
@@ -314,7 +314,9 @@ export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
       // before until that person's text was asked for, and puts by what the save would go over.
       await appTransport()
         .call("a2ui.typed_get", { surface_id: surfaceId })
-        .catch(() => undefined);
+        .catch(() => {
+          logFailure("a2ui.dismiss")(new Error("a2ui.typed_get failed before dismiss"));
+        });
       flushed = await mirror.flushTyped(surfaceId);
     }
     // Where it is not known who is signed in nothing can be kept, maybe for as long as keeper runs. The

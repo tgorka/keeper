@@ -20,6 +20,7 @@ import {
   IDLE_POLL_MS,
   lengthOf,
   levelOf,
+  loadRecordingsStoneBody,
   RecordingsPlace,
   type RecordingsState,
   recordingsVm,
@@ -28,7 +29,9 @@ import {
   spokenTime,
 } from "./recordings";
 import { type NewRecordingState, newRecording, RecordingsCreate } from "./recordings-create";
+import { recordingsHere } from "./recordings-here";
 import { LIST_STANDS_MS } from "./recordings-saved";
+import { requestedPlaceStore, resetRequestedPlaceForTest } from "./requested-place";
 
 const NOW = Date.UTC(2026, 11, 22, 14, 0);
 const ROOT = "/home/ada/tgdrive/40-media/recordings";
@@ -138,13 +141,18 @@ const deeds = () => ({
   ask: vi.fn(() => null),
   change: vi.fn(),
   cancel: vi.fn(),
+  close: vi.fn(),
   start: vi.fn(async () => null),
   pause: vi.fn(async () => null),
   resume: vi.fn(async () => null),
   finish: vi.fn(async () => null),
   dismiss: vi.fn(async () => null),
   reveal: vi.fn(async () => null),
-  openAll: vi.fn(() => null),
+  find: vi.fn(() => null),
+  back: vi.fn(),
+  leave: vi.fn(),
+  room: vi.fn(() => null),
+  only: vi.fn(),
 });
 
 /** A state of the stone: `ask` is the other fill's, which says `create` from the same device. */
@@ -206,7 +214,7 @@ describe("what Recordings says", () => {
     expect(acts(here({ saved, settings: null }))).toEqual(["new*"]);
     const face = { settings: [], acts: [], rows: [], empty: "", links: [], done: true };
     const open = here({ saved, settings: { act, face } });
-    expect(open.face).toBe(face);
+    expect(open.face).toMatchObject(face);
     expect(open.reading.text).toBe("1 saved");
     // One that runs has the stone, whatever was open.
     const live = here({ status: LIVE, settings: { act, face } });
@@ -224,7 +232,7 @@ describe("what Recordings says", () => {
 
     const some = here({ saved: { rows: [hit("a"), hit("b")], total: 12 }, archive: true });
     expect(some.reading).toEqual({ tone: "quiet", text: "12 saved" });
-    expect(acts(some)).toEqual(["new*", "all"]);
+    expect(acts(some)).toEqual(["new*", "find"]);
     expect(some.face.note).toBe("The 2 newest of 12.");
     // The stone's own switch counts what is listed: it is told that this is not all.
     expect(some.face.total).toBe(12);
@@ -387,8 +395,39 @@ describe("what Recordings says", () => {
 
   it("offers nothing new while no fill says what could be", () => {
     const place = here({ create: null, saved: { rows: [hit("a")], total: 1 }, archive: true });
-    expect(acts(place)).toEqual(["all"]);
+    expect(acts(place)).toEqual(["find"]);
     expect(place.face.lead).toBeNull();
+  });
+
+  it("offers a screen, an app or a camera only where this device has the view that records them (E03-REQ-07)", () => {
+    const does = deeds();
+    const place = here({ films: true, do: does });
+    expect(acts(place)).toEqual(["new*", "room"]);
+    void place.face.acts[1].run();
+    expect(does.room).toHaveBeenCalledOnce();
+    expect(does.start).not.toHaveBeenCalled();
+    expect(acts(here({}))).toEqual(["new*"]);
+  });
+
+  it("puts the archive with its search in place of the list, and one that runs beside it (E03-REQ-06)", () => {
+    const does = deeds();
+    const saved = { rows: [hit("a")], total: 9_000 };
+    const found = here({ saved, archive: true, finds: true, do: does });
+    expect(found.face).toMatchObject({ crumb: "Find", acts: [], rows: [], links: [] });
+    expect(found.face.body).toBe(loadRecordingsStoneBody);
+    expect(found.reading.text).toBe("9,000 saved");
+    found.face.cancel?.();
+    expect(does.back).toHaveBeenCalledOnce();
+    // It stays in sight, and is finished from there.
+    const live = here({ saved, archive: true, finds: true, status: LIVE });
+    expect(live.face.crumb).toBe("Find");
+    expect(acts(live)).toEqual(["pause", "finish*"]);
+    expect(live.face.note).toBe("A recording runs.");
+    // What a new one asks has the stone.
+    const ask = { title: "", profileId: null, sourceId: null, systemAudio: false };
+    expect(here({ saved, archive: true, finds: true, ask }).face.crumb).toBeUndefined();
+    // It stays when the last one there was is removed: the person closes it.
+    expect(here({ saved, finds: true }).face.crumb).toBe("Find");
   });
 
   it("says no drive's name before it is known which it is", () => {
@@ -719,6 +758,69 @@ describe("what Recordings says", () => {
     expect(none.reading.text).toBe("Not read yet");
   });
 
+  it("offers the kinds only where something is sorted, and says of all how many are saved", () => {
+    const one = { rows: [hit("a", { domain: "alpha" })], total: 1 };
+    expect(here({ saved: one }).face.choices).toBeUndefined();
+    const all = here({ saved: { ...one, total: 60, sorted: true } });
+    const [choice] = all.face.choices ?? [];
+    expect(choice).toMatchObject({ label: "Show", value: "all" });
+    expect(choice?.options.map(({ label }) => label)).toEqual([
+      "All",
+      "Conversations",
+      "Monologues",
+      "Self",
+      "Hide silence",
+    ]);
+
+    const talks = here({
+      only: "conversation",
+      saved: { ...one, total: 3, only: "conversation", all: 60, sorted: true },
+    });
+    expect(talks.face.choices?.[0]?.value).toBe("conversation");
+    expect(talks.reading.text).toBe("60 saved");
+    expect([talks.face.rows.length, talks.face.total]).toEqual([1, 3]);
+    expect(talks.face.note).toBe("The 1 newest of 3.");
+
+    // Asked for and not read yet: what is there is of another kind, so none of it stands under this one.
+    const turning = here({ only: "self", saved: { ...one, total: 60, sorted: true } });
+    expect([turning.face.rows, turning.face.empty]).toEqual([[], "Reading what was recorded."]);
+    expect(turning.reading.text).toBe("60 saved");
+    // None of that kind: the place stays, with the way back.
+    const none = here({
+      only: "monologue",
+      setup: NOTHING,
+      saved: { rows: [], total: 0, only: "monologue", all: 60, sorted: true },
+    });
+    expect(none.face.empty).toBe("No recording here is of this kind.");
+    // While one runs the list says of what it is as well, with the way back.
+    const live = here({
+      status: LIVE,
+      only: "conversation",
+      saved: { ...one, total: 3, only: "conversation", all: 60, sorted: true },
+    });
+    expect(live.face.choices?.[0]?.value).toBe("conversation");
+    expect(live.face.rows).toHaveLength(1);
+    // What was just saved is of no kind yet: it stands where only silence is hidden.
+    const ended = status({ ...LIVE, state: "finalized" });
+    const spoken = { ...one, total: 1, only: "spoken" as const, all: 2, sorted: true };
+    const just = here({ status: ended, only: "spoken", saved: spoken });
+    expect(just.face.rows[0]?.detail).toBe("Just saved");
+    expect(just.reading.text).toBe("3 saved");
+    // Said to be silent since: it is left out like any other, however long ago nothing new was recorded.
+    const folder = `40-Media/recordings/${FOLDER.slice(ROOT.length + 1)}`;
+    const silent = { ...spoken, leftOut: [{ domain: "tgdrive", folder }] };
+    const hidden = here({ status: ended, only: "spoken", saved: silent });
+    expect(hidden.face.rows).toHaveLength(1);
+    expect(hidden.reading.text).toBe("2 saved");
+    // Another drive's folder of the same name is another recording.
+    const elsewhere = { ...spoken, leftOut: [{ domain: "neuradrive", folder }] };
+    const beside = here({ status: ended, only: "spoken", saved: elsewhere });
+    expect(beside.face.rows[0]?.detail).toBe("Just saved");
+    const talk = { ...spoken, only: "conversation" as const };
+    expect(here({ status: ended, only: "conversation", saved: talk }).face.rows).toHaveLength(1);
+    expect(none.face.choices?.[0]?.options[0]?.id).toBe("all");
+  });
+
   it.each([
     [0, "0 seconds"],
     [1_000, "1 second"],
@@ -753,6 +855,7 @@ const device = vi.hoisted(() => ({
   recordingDestinationProfiles: vi.fn(),
   searchRecordings: vi.fn(),
   recordingsInDrives: vi.fn(),
+  recordingsSorted: vi.fn(),
   recordingsReconcileNow: vi.fn(),
   listenRecordingsReconciled: vi.fn(),
   listenRecordingRemoved: vi.fn(),
@@ -965,6 +1068,53 @@ describe("the Recordings feed", () => {
     expect(place()?.face.choices).toBeUndefined();
   });
 
+  it("says nothing of a Cancel when the running recording closed the question itself", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    let go: (started: unknown) => void = () => {};
+    device.recordingAudioStart.mockImplementation(
+      () =>
+        new Promise((done) => {
+          go = done;
+        }),
+    );
+    const start = place()?.face.acts.find(({ id }) => id === "start");
+    const said = vi.fn();
+    await act(async () => void Promise.resolve(start?.run()).then(said));
+    // Seen running by the status before the start itself is answered.
+    session = status({ ...LIVE, startedAtEpochMs: NOW });
+    await pass(6_000);
+    expect(place()?.reading.tone).toBe("live");
+    expect(place()?.face.choices).toBeUndefined();
+    await act(async () => go(session));
+    expect(said).toHaveBeenCalledWith(null);
+  });
+
+  it("says that a recording runs which had started when it was cancelled", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    let go: (started: unknown) => void = () => {};
+    device.recordingAudioStart.mockImplementation(
+      () =>
+        new Promise((done) => {
+          go = done;
+        }),
+    );
+    const start = place()?.face.acts.find(({ id }) => id === "start");
+    let said: unknown;
+    await act(async () => {
+      const starting = Promise.resolve(start?.run());
+      place()?.face.cancel?.();
+      session = status({ ...LIVE, startedAtEpochMs: NOW });
+      go(session);
+      said = await starting;
+    });
+    expect(said).toMatch(/had already started when you cancelled/);
+    expect(place()?.reading.tone).toBe("live");
+  });
+
   it("asks only while a person can see it: once for whether it is there, at once when they look", async () => {
     let hidden = false;
     vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
@@ -1050,6 +1200,123 @@ describe("the Recordings feed", () => {
     await pass(IDLE_POLL_MS);
     expect(place()?.reading.tone).toBe("live");
     stop();
+  });
+
+  describe("the archive with its search (E03-REQ-06)", () => {
+    beforeEach(() => {
+      archive = [hit("walk")];
+      // As on Linux: there is no Recordings view here, and the index is filled all the same.
+      capabilitiesStore.setState({
+        capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true },
+        hydrated: true,
+      });
+    });
+    const offered = () => place()?.face.acts.map(({ id }) => id);
+
+    it("is offered where the index of this device holds something, whatever views it has", async () => {
+      render(<Fills />);
+      await pass(0);
+      expect(offered()).toContain("find");
+      // A screen, an app and a camera are chosen in the Recording view, which is not here.
+      expect(offered()).not.toContain("room");
+    });
+
+    it("is not offered where only a drive's rows know of recordings, on a Mac either: nothing is there to search", async () => {
+      archive = [];
+      // It has the Recordings view, and its index is empty all the same.
+      capabilitiesStore.setState({
+        capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, recording: true },
+        hydrated: true,
+      });
+      device.recordingsInDrives.mockResolvedValue([
+        {
+          domain: "tgdrive",
+          drive: "main",
+          profileId: "files-tg",
+          unread: false,
+          total: 1,
+          recordings: [
+            {
+              folder: "40-media/recordings/2026/walk",
+              folderId: "f1",
+              mediaIds: ["e1"],
+              title: "Walk",
+              recordedAt: null,
+              changedMs: NOW,
+              sizeBytes: 1,
+              here: false,
+            },
+          ],
+        },
+      ]);
+      render(<Fills />);
+      await pass(0);
+      expect(place()?.face.rows.map(({ title }) => title)).toEqual(["Walk"]);
+      expect(offered()).toContain("room");
+      expect(offered()).not.toContain("find");
+    });
+
+    /** Its own stone stands in the river, which this test does not draw. */
+    const onItsStone = () => {
+      const stone = document.createElement("div");
+      stone.dataset.placeStone = ID;
+      document.body.append(stone);
+      return () => stone.remove();
+    };
+
+    it("opens on the stone, stays while one that began elsewhere runs, and gives way to one asked for here", async () => {
+      const gone = onItsStone();
+      render(<Fills />);
+      await pass(0);
+      await press("find");
+      expect(place()?.face.crumb).toBe("Find");
+      session = LIVE;
+      await pass(IDLE_POLL_MS);
+      expect(place()?.face.crumb).toBe("Find");
+      expect(place()?.face.acts.map(({ id }) => id)).toEqual(["pause", "finish"]);
+
+      session = status({ state: "finalized", outputPath: FOLDER });
+      await pass(IDLE_POLL_MS);
+      act(() => recordingsHere.setState(({ awaited }) => ({ awaited: awaited + 1 })));
+      expect(place()?.face.crumb).toBeUndefined();
+      // Rust still begins it: the stone looks every second, not at its idle pace.
+      session = LIVE;
+      await pass(1_000);
+      expect(place()?.reading.tone).toBe("live");
+      gone();
+    });
+
+    it("goes back to the act it was opened by, and is forgotten with the stone", async () => {
+      const gone = onItsStone();
+      render(<Fills />);
+      await pass(0);
+      await press("find");
+      act(() => place()?.face.cancel?.());
+      expect(place()?.face.crumb).toBeUndefined();
+      expect(place()?.face.returnTo).toMatchObject({ row: "find" });
+      await press("find");
+      act(() => place()?.face.onLeave?.());
+      expect(place()?.face).toMatchObject({ returnTo: null });
+      expect(place()?.face.crumb).toBeUndefined();
+      gone();
+    });
+
+    it("leads from a folder's strip to its own stone, for a strip has no room for it", async () => {
+      render(<Fills />);
+      await pass(0);
+      await press("find");
+      expect(place()?.face.crumb).toBeUndefined();
+      expect(requestedPlaceStore.getState().placeId).toBe(ID);
+      resetRequestedPlaceForTest();
+    });
+
+    it("says that it stands on the map for as long as it does", async () => {
+      const { unmount } = render(<Fills />);
+      await pass(0);
+      expect(recordingsHere.getState().stands).toBe(true);
+      unmount();
+      expect(recordingsHere.getState().stands).toBe(false);
+    });
   });
 
   it("closes the question when one is started elsewhere, and it stays closed after that one", async () => {

@@ -57,7 +57,9 @@ use keeper_files_api::wire::WireOp;
 use keeper_files_api::CHANGE_LIMIT;
 use keeper_folder::exclude::ExcludeSet;
 use keeper_folder::platform::OpenFileState;
-use keeper_folder::stability::{verify_while_reading, FileSample, StabilityGate, StabilityVerdict};
+use keeper_folder::stability::{
+    open_writer_veto, verify_while_reading, FileSample, StabilityGate, StabilityVerdict,
+};
 use keeper_folder::volume::{self, VolumeMarker};
 use keeper_folder::watch::{FolderWatcher, WatchConfig, WatchEvent};
 use keeper_paths::names::{name_fold, UnspellableName};
@@ -67,7 +69,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::command::Delivered;
+use crate::command::{unreachable, word_of, Delivered};
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
 use crate::live_tree::{LiveTree, Named};
 use crate::local::store::FolderId;
@@ -104,8 +106,18 @@ pub const FOREIGN_SENTENCE: &str =
     "This is not the folder keeper was given. Nothing in it is sent until you choose it again.";
 /// A folder moved to another drive above the bound.
 pub const MOVED_AS_NEW_SENTENCE: &str = "This folder moved to another drive as new files.";
+/// A file here that another version of it, which waits already, goes before.
+pub const AFTER_A_SAVE_SENTENCE: &str = "Another version of this file waits to be sent, and goes first. This one stays here on the disk. keeper sends it afterwards, and keeps both where they differ.";
+/// What the person can do for a file that waits after a version which cannot be sent.
+pub const UNDER_ANOTHER_NAME_SENTENCE: &str =
+    "The file on this disk waits for that. To send it now, save it under another name.";
+/// What the person saved, once it could not go to the drive as the file it was saved as.
+pub const KEPT_BESIDE_SENTENCE: &str = "This is what you saved. It could not take the place of the file, so it goes to the drive beside it, under this name.";
 /// Any other failure of one path; the rest of the folder goes on.
 pub const FAILED_SENTENCE: &str = "This file could not be sent. keeper tries again.";
+/// A file that was sent, and of which the server has not told the end.
+pub const UNHEARD_SENTENCE: &str =
+    "keeper sent this file, and the server has not said yet what became of it. keeper asks again.";
 /// A file gone from its place that is still on this disk, where keeper
 /// does not send.
 pub const KEPT_SENTENCE: &str = "This file moved to a name or into a folder keeper does not send. It is still on this disk, so it is not deleted from the drive.";
@@ -147,6 +159,7 @@ pub enum WriteBackProblem {
     KeptLocally,
     HeldDeleted,
     MovedElsewhere,
+    AfterASave,
 }
 
 impl WriteBackProblem {
@@ -167,6 +180,7 @@ impl WriteBackProblem {
             Self::KeptLocally => KEPT_LOCALLY_SENTENCE,
             Self::HeldDeleted => HELD_DELETED_SENTENCE,
             Self::MovedElsewhere => MOVED_ELSEWHERE_SENTENCE,
+            Self::AfterASave => AFTER_A_SAVE_SENTENCE,
         }
     }
 }
@@ -282,6 +296,10 @@ struct DriveState {
     folder: PathBuf,
     gate: StabilityGate,
     excludes: Excludes,
+    /// The files that wait for their turn ([`Went::Waits`]), each as the last pass
+    /// found it and with what it held: until somebody writes it there is nothing to
+    /// settle in it, and nothing to read again.
+    waiting: HashMap<PathBuf, (FileSample, String)>,
     _watcher: Option<FolderWatcher>,
 }
 
@@ -443,6 +461,7 @@ impl WriteBack {
                     folder: folder.to_path_buf(),
                     gate: StabilityGate::new(folder, excludes()?, self.settle_ms),
                     excludes: Excludes::new(excludes()?),
+                    waiting: HashMap::new(),
                     _watcher: watcher,
                 },
             );
@@ -1363,6 +1382,20 @@ struct PutItem {
     sample: FileSample,
     /// The live entry of a changed file; `None` for a new one.
     entry: Option<Entry>,
+    /// What the file held at `sample`, where that was read already: a changed file's
+    /// always, for what a program writes into a large file is not read twice.
+    content_id: Option<String>,
+}
+
+/// What became of one file in a pass.
+enum Went {
+    /// The server took it.
+    Accepted,
+    /// It did not go. Nothing is deleted in a pass that could not send what it found.
+    Not,
+    /// It waits for its turn behind another version of itself, for as long as that one
+    /// is stuck: it holds back nothing else. With what it holds, where that is known.
+    Waits(Option<String>),
 }
 
 /// What a sent change came to.
@@ -1436,6 +1469,9 @@ pub(crate) type Hook = Box<dyn Fn(&Files) + Send + Sync>;
 #[derive(Default)]
 struct Waiting {
     creates: HashSet<(String, String)>,
+    /// The entry of each create that was refused for good, by its place: it
+    /// waits there for its own bytes alone, and gives way to newer ones.
+    refused: HashMap<(String, String), String>,
     replaces: HashMap<String, String>,
 }
 
@@ -1928,33 +1964,56 @@ impl Files {
         let mut puts = Vec::new();
         for scan in &mut scans {
             let state = wb.state(&scan.drive, &scan.folder)?;
-            puts.extend(self.settled_puts(scan, &mut state.gate, now, sent_ok)?);
+            let waited = std::mem::take(&mut state.waiting);
+            puts.extend(self.settled_puts(scan, &mut state.gate, &waited, now, sent_ok)?);
         }
         let cards = wb.cards();
         for item in puts {
             let Some(index) = scans.iter().position(|scan| scan.drive == item.drive) else {
                 continue;
             };
-            let abs = item.abs.clone();
-            let accepted = self.put_one(item, &mut scans[index].report, &cards)?;
-            sent_ok &= accepted;
-            if accepted {
+            let (abs, sample) = (item.abs.clone(), item.sample);
+            let went = self.put_one(item, &mut scans[index].report, &cards)?;
+            if matches!(went, Went::Accepted) {
                 stirred = true;
-            } else if let Some(state) = wb.drives.get_mut(&scans[index].drive) {
+                continue;
+            }
+            sent_ok &= matches!(went, Went::Waits(_));
+            if let Some(state) = wb.drives.get_mut(&scans[index].drive) {
                 // Judged again from fresh samples: a file that moved under
                 // its upload must settle once more.
                 state.gate.forget(&abs);
+                if let Went::Waits(Some(content_id)) = went {
+                    state.waiting.insert(abs, (sample, content_id));
+                }
             }
         }
         // A conflict copy or a re-created file the server refused waits in
-        // the queue and goes again with every flush: its path is named
-        // while it does.
-        for (drive, rel) in self.refused_places()? {
+        // the queue and goes again with every flush, and so does any put that
+        // keeps failing: its path is named while it does, and it is not the
+        // network it waits for.
+        for (drive, rel, problem, sentence) in self.told_places()? {
             if let Some(scan) = scans.iter_mut().find(|scan| scan.drive == drive) {
-                if !scan.report.problems.iter().any(|line| line.path == rel) {
-                    scan.report
-                        .problems
-                        .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+                let mut told = WriteBackProblemVm {
+                    sentence: sentence.to_owned(),
+                    ..WriteBackProblemVm::new(&rel, problem)
+                };
+                let lines = &mut scan.report.problems;
+                let is_told = lines
+                    .iter()
+                    .any(|line| line.path == rel && line.problem == problem);
+                match lines.iter_mut().find(|line| line.path == rel) {
+                    Some(line) if line.problem == WriteBackProblem::WaitingForNetwork => {
+                        *line = told;
+                    }
+                    // Of two versions one waits because the other fails: that it waits is
+                    // no news of how long, nor of what the person can do.
+                    Some(line) if line.problem == WriteBackProblem::AfterASave && !is_told => {
+                        told.sentence = format!("{sentence} {UNDER_ANOTHER_NAME_SENTENCE}");
+                        lines.push(told);
+                    }
+                    Some(_) => {}
+                    None => lines.push(told),
                 }
             }
         }
@@ -3037,7 +3096,13 @@ impl Files {
                 PendingOp::Create {
                     parent_id, name, ..
                 } => {
-                    waiting.creates.insert((parent_id.clone(), name_fold(name)));
+                    let place = (parent_id.clone(), name_fold(name));
+                    if pending.is_refused_for_good() {
+                        let id = pending.entry_id().to_owned();
+                        waiting.refused.insert(place, id);
+                    } else {
+                        waiting.creates.insert(place);
+                    }
                 }
                 PendingOp::Replace {
                     entry_id,
@@ -3143,11 +3208,20 @@ impl Files {
                 // Deleted elsewhere and untouched here: 119.3's to decide.
                 continue;
             }
-            let waits = tree.at(parent_of(&file.rel))?.is_some_and(|parent| {
-                waiting
-                    .creates
-                    .contains(&(parent.id.clone(), name_fold(leaf_of(&file.rel))))
-            });
+            let waits = match tree.at(parent_of(&file.rel))? {
+                Some(parent) => {
+                    let place = (parent.id.clone(), name_fold(leaf_of(&file.rel)));
+                    waiting.creates.contains(&place)
+                        || match waiting.refused.get(&place) {
+                            Some(id) => self
+                                .local
+                                .seen(id)?
+                                .is_none_or(|seen| identity_of(&seen, &file.sample)),
+                            None => false,
+                        }
+                }
+                None => false,
+            };
             if waits {
                 report.problems.push(WriteBackProblemVm::new(
                     &file.rel,
@@ -3697,6 +3771,7 @@ impl Files {
         &self,
         scan: &mut Scan<'_>,
         gate: &mut StabilityGate,
+        waited: &HashMap<PathBuf, (FileSample, String)>,
         now: i64,
         structure_ok: bool,
     ) -> Result<Vec<PutItem>, FilesError> {
@@ -3719,8 +3794,17 @@ impl Files {
         }
         for (index, entry) in candidates {
             let file = &scan.disk.files[index];
+            let as_it_waited = waited
+                .get(&file.abs)
+                .filter(|(sample, _)| *sample == file.sample);
             match gate.is_stable(&file.abs, now) {
                 StabilityVerdict::Stable => {}
+                // It was quiet when it began to wait, and nobody wrote it since.
+                StabilityVerdict::Settling { .. }
+                    if as_it_waited.is_some() && !open_writer_veto(&file.abs, &file.sample) =>
+                {
+                    gate.forget(&file.abs);
+                }
                 StabilityVerdict::Settling { .. } => {
                     scan.report.settling.push(file.rel.clone());
                     continue;
@@ -3756,8 +3840,10 @@ impl Files {
                 scan.report.problems.push(line);
                 continue;
             }
+            let mut content_id = as_it_waited.map(|(_, content_id)| content_id.clone());
             if let Some(entry) = &entry {
-                let Some(content_id) = content_of(&file.abs, &sample) else {
+                content_id = content_id.or_else(|| content_of(&file.abs, &sample));
+                let Some(content_id) = content_id.clone() else {
                     scan.report.settling.push(file.rel.clone());
                     continue;
                 };
@@ -3765,7 +3851,12 @@ impl Files {
                     || self
                         .local
                         .seen(&entry.id)?
-                        .is_some_and(|seen| seen.content_id == content_id);
+                        .is_some_and(|seen| seen.content_id == content_id)
+                    || self.queue.load()?.iter().any(|put| {
+                        // On its way as a copy, of which the ledger says nothing yet.
+                        put.conflict_of.as_deref() == Some(entry.id.as_str())
+                            && put.content_id == content_id
+                    });
                 if had {
                     self.record_sample(
                         &entry.id,
@@ -3787,18 +3878,19 @@ impl Files {
                 abs: file.abs.clone(),
                 sample,
                 entry,
+                content_id,
             });
         }
         Ok(puts)
     }
 
-    /// Upload and name one file; whether its put was accepted.
+    /// Upload and name one file; what became of it.
     fn put_one(
         &self,
         item: PutItem,
         report: &mut DriveWriteBack,
         cards: &Cards,
-    ) -> Result<bool, FilesError> {
+    ) -> Result<Went, FilesError> {
         let PutItem {
             drive,
             generation,
@@ -3806,9 +3898,13 @@ impl Files {
             abs,
             sample,
             entry,
+            content_id,
         } = item;
+        let content = content_id.as_deref();
         let planned = match &entry {
-            Some(entry) => self.base_of(entry).map(|(op, of)| (drive.clone(), op, of)),
+            Some(entry) => self
+                .over_what_waits(entry, (&drive, &rel), (&abs, content))
+                .map(|(op, of)| (drive.clone(), op, of)),
             None => self
                 .plan(&Target::Path {
                     drive: drive.clone(),
@@ -3820,7 +3916,7 @@ impl Files {
         // device's, which is not this one's to replace. The next pass sees both.
         if entry.is_none() && matches!(planned, Ok((_, PendingOp::Replace { .. }, _))) {
             report.settling.push(rel);
-            return Ok(false);
+            return Ok(Went::Not);
         }
         let (drive, op, conflict_of) = match planned {
             Ok(planned) => planned,
@@ -3829,9 +3925,30 @@ impl Files {
                 report
                     .problems
                     .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
-                return Ok(false);
+                return Ok(Went::Not);
             }
         };
+        let after_a_save = |report: &mut DriveWriteBack| {
+            report
+                .problems
+                .push(WriteBackProblemVm::new(&rel, WriteBackProblem::AfterASave));
+            let content_id = content_id.clone();
+            Went::Waits(content_id.or_else(|| content_of(&abs, &sample)))
+        };
+        // One copy at a time: what becomes of the one on its way is waited for, and
+        // this file, written again meanwhile, is looked at after it.
+        let is_after_a_copy = conflict_of.as_deref().map(|of| self.has_copy_under_way(of));
+        match is_after_a_copy {
+            None | Some(Ok(false)) => {}
+            Some(Ok(true)) => return Ok(after_a_save(report)),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "files: a put could not be planned");
+                report
+                    .problems
+                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+                return Ok(Went::Not);
+            }
+        }
         // A copy planned before any send (no base known): what this device
         // has at the path is the original's place here, so the copy's bytes
         // can leave it once the server takes them (119.3).
@@ -3843,7 +3960,7 @@ impl Files {
             }
         }
         let planned_copy = conflict_of.clone();
-        let written = self.is_the_editors(&op, &drive, &rel, &abs, &sample)?;
+        let written = self.is_the_editors(&op, (&drive, &rel), content)?;
         // Tier 4: the bytes that went up are the file only if its identity
         // did not move between the first read and the last part.
         let still = || matches!(FileSample::of(&abs), Ok(Some(now)) if now == sample);
@@ -3859,8 +3976,8 @@ impl Files {
                 sentence: UPLOADING_SENTENCE.to_owned(),
             });
         };
-        let put = self.put_planned(
-            &abs,
+        let put = self.put_from_folder(
+            (&abs, content),
             drive.clone(),
             op,
             conflict_of,
@@ -3870,12 +3987,15 @@ impl Files {
         );
         let put = match put {
             Ok(put) => put,
+            Err(FilesError::Changed { waiting: true, .. } | FilesError::Exists(_)) => {
+                return Ok(after_a_save(report));
+            }
             Err(error) => {
                 tracing::warn!(%error, "files: a put failed");
                 report
                     .problems
                     .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
-                return Ok(false);
+                return Ok(Went::Not);
             }
         };
         // A conflict copy keeps the person's bytes as a new entry, and the
@@ -3889,34 +4009,34 @@ impl Files {
             }
             _ => Some(put.entry_id.clone()),
         };
-        let accepted = match put.outcome {
+        let went = match put.outcome {
             PutOutcome::Accepted
             | PutOutcome::ConflictCopy { .. }
             | PutOutcome::Recreated { .. } => {
                 report.uploaded.push(rel.clone());
-                true
+                Went::Accepted
             }
             PutOutcome::Queued | PutOutcome::Sent => {
                 report.problems.push(WriteBackProblemVm::new(
                     &rel,
                     WriteBackProblem::WaitingForNetwork,
                 ));
-                false
+                Went::Not
             }
             PutOutcome::Refused { .. } => {
                 report
                     .problems
                     .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
-                false
+                Went::Not
             }
             // Its folder became `temp` meanwhile: it stays here, and is no problem.
-            PutOutcome::Dropped(Dropped::StaysHere) => return Ok(false),
+            PutOutcome::Dropped(Dropped::StaysHere) => return Ok(Went::Not),
             PutOutcome::Dropped(Dropped::SourceGone | Dropped::SourceChanged) => {
                 report.problems.push(WriteBackProblemVm::new(
                     &rel,
                     WriteBackProblem::ChangedWhileUploading,
                 ));
-                return Ok(false);
+                return Ok(Went::Not);
             }
         };
         if let Some(seen_entry) = seen_entry {
@@ -3929,18 +4049,16 @@ impl Files {
                 &generation,
             )?;
         }
-        Ok(accepted)
+        Ok(went)
     }
 
-    /// Whether keeper's own editor alone wrote what a changed file holds, since
+    /// Whether keeper's own editor alone wrote what a changed file `holds`, since
     /// this device last knew it to be what the drive has.
     fn is_the_editors(
         &self,
         op: &PendingOp,
-        drive: &str,
-        rel: &str,
-        abs: &Path,
-        sample: &FileSample,
+        (drive, rel): (&str, &str),
+        holds: Option<&str>,
     ) -> Result<bool, FilesError> {
         let PendingOp::Replace { entry_id, .. } = op else {
             return Ok(false);
@@ -3948,7 +4066,7 @@ impl Files {
         let (Some(seen), Some(folder), Some(holds)) = (
             self.local.seen(entry_id)?,
             self.local.drive(drive)?.and_then(|row| row.folder),
-            content_of(abs, sample),
+            holds,
         ) else {
             return Ok(false);
         };
@@ -3956,16 +4074,53 @@ impl Files {
             &folder,
             rel,
             &seen.content_id,
-            &holds,
+            holds,
         ))
+    }
+
+    /// Whether a conflict copy of the entry `of` waits here and nobody knows yet
+    /// what becomes of it. One that was refused is no reason to wait.
+    fn has_copy_under_way(&self, of: &str) -> Result<bool, FilesError> {
+        for put in self.queue.load()? {
+            let is_open = put.refused.is_none() && !put.is_refused_for_good();
+            if put.conflict_of.as_deref() == Some(of) && is_open && !self.is_lost(&put)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Files::base_of`] of the changed file at `abs`, after a save that the
+    /// server refused for good and that is in its way was set aside
+    /// ([`Files::set_refused_aside`]).
+    fn over_what_waits(
+        &self,
+        entry: &Entry,
+        (drive, rel): (&str, &str),
+        (abs, content): (&Path, Option<&str>),
+    ) -> Result<(PendingOp, Option<String>), FilesError> {
+        let planned = self.base_of(entry, None)?;
+        let Some(content) = content else {
+            return Ok(planned);
+        };
+        let typed = self.is_the_editors(&planned.0, (drive, rel), Some(content))?;
+        match self.set_refused_aside((drive, &planned.0), (abs, content), typed)? {
+            Some(base) => self.base_of(entry, Some(base)),
+            None => Ok(planned),
+        }
     }
 
     /// The operation that writes a changed file of `entry`, based on the
     /// revision its bytes came from: a waiting replace's base, the
     /// manifest's revision while it still holds the bytes this device had,
     /// or the fetched revision (a stale one comes back as a conflict copy);
-    /// with none known, a conflict copy beside it.
-    fn base_of(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
+    /// with none known, the one of a save that was set `aside` for it, else a
+    /// conflict copy beside it.
+    fn base_of(
+        &self,
+        entry: &Entry,
+        aside: Option<String>,
+    ) -> Result<(PendingOp, Option<String>), FilesError> {
         let replace = |expected_revision: String| PendingOp::Replace {
             entry_id: entry.id.clone(),
             expected_revision,
@@ -3986,6 +4141,9 @@ impl Files {
             if !row.revision.is_empty() {
                 return Ok((replace(row.revision), None));
             }
+        }
+        if let Some(base) = aside {
+            return Ok((replace(base), None));
         }
         let taken: Vec<String> = self
             .children(&entry.parent_id)?
@@ -4215,9 +4373,14 @@ impl Files {
     pub(crate) fn send_change(&self, operations: Vec<WireOp>) -> Result<ChangeSent, FilesError> {
         let request_id = ulid::Ulid::new().to_string();
         let payload = json!({ "operations": operations });
-        Ok(match self.deliver("files.change", &request_id, payload)? {
-            Delivered::NotSent | Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
-            Delivered::Receipt(row) => match row.outcome {
+        Ok(match self.ask("files.change", &request_id, payload)? {
+            Err(answer) if unreachable(&answer) => ChangeSent::Waiting,
+            // Whatever the server's trouble with it: the files beside it need not wait.
+            Err(answer) => ChangeSent::Failed(word_of(&answer.into())),
+            Ok(Delivered::NotSent | Delivered::Unreached | Delivered::Unseen) => {
+                ChangeSent::Waiting
+            }
+            Ok(Delivered::Receipt(row)) => match row.outcome {
                 Outcome::Accepted => ChangeSent::Accepted,
                 outcome => {
                     ChangeSent::Failed(format!("{outcome:?}: {}", row.reason.unwrap_or_default()))

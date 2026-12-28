@@ -144,6 +144,13 @@ export const MESSAGES_SIGN = {
   cloth: "blue",
 } as const satisfies PlaceSign;
 
+export const DRAFTS_SIGN = {
+  id: "drafts",
+  title: "Drafts",
+  icon: "mail",
+  cloth: "amber",
+} as const satisfies PlaceSign;
+
 export const SETTINGS_SIGN = {
   id: "settings",
   title: "Settings",
@@ -185,12 +192,13 @@ const unloadedPlace = (sign: PlaceSign, again: () => null): PlaceVm => ({
 /**
  * The feed `load` brings, asked for once the map has drawn and not before. `useWanted` is a hook that
  * says whether this device has the feature at all: until then nothing is asked for and nothing said.
- * It hears what the feed is given, as a module's its nodes: one without any may have nothing to say.
+ * It hears what the feed is given, as a module's its nodes: one without any may have nothing to say; and
+ * whether the map has drawn, for one that has to ask somebody first.
  */
 export function laterFeed<P extends object = object>(
   sign: PlaceSign,
   load: () => Promise<{ default: ComponentType<P> }>,
-  useWanted: (given: P) => boolean = () => true,
+  useWanted: (given: P, drawn: boolean) => boolean = () => true,
 ): ComponentType<P> {
   return laterCode(
     sign.id,
@@ -247,7 +255,7 @@ export function laterCode<P extends object>(
   id: string,
   load: () => Promise<{ default: ComponentType<P> }>,
   say: (now: "loading" | "failed" | null, again: () => null) => void,
-  useWanted: (given: P) => boolean = () => true,
+  useWanted: (given: P, drawn: boolean) => boolean = () => true,
 ): ComponentType<P> {
   // A feed that came once is there at once when the map is opened again; a load
   // already in flight is shared rather than started twice concurrently.
@@ -272,7 +280,7 @@ export function laterCode<P extends object>(
   };
   return function LaterFeed(props: P) {
     const drawn = useStore(drawnStore, (s) => s.drawn);
-    const wanted = useWanted(props);
+    const wanted = useWanted(props, drawn);
     const [Feed, setFeed] = useState<ComponentType<P> | null>(() => held);
     const [failed, setFailed] = useState(false);
 

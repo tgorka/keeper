@@ -350,6 +350,14 @@ server* and has nothing to play. One that another program made and whose `record
 called by its folder's name. A drive that could not be read is named above the list. The Recordings view
 and its search know only what is on this disk (*Every synced folder that holds recordings is indexed*, below).
 
+Where something says what kind of recording one is, the stone and the recordings browser offer **All**,
+**Conversations**, **Monologues**, **Self** and **Hide silence**. It is said by a tag `recording/<kind>` on the
+node of the recording's folder or of its sound, which a person sets or keeper-hq's `recording.classify` does.
+Rust reads the kinds from the drives' rows and filters before it cuts a page, so the newest of a kind are listed
+however many others are newer. A recording nobody has sorted is of no kind: it is in **All** and stays where
+silence is hidden. **Hide silence** hides those with no word in their transcript, which may still hold sounds,
+unless another tag of theirs says that somebody speaks. A drive that cannot be read says so beside the list.
+
 ### A recording made by another program
 
 Any program may put a recording into a drive. It needs no part of keeper, only one folder below the drive's
@@ -510,7 +518,7 @@ whose widget goes with it, and what is left once it is gone. That last
 sentence follows the recording's durability in the index: only a recording
 that reached the drive's remote (`pushed`, `verified`) is "deleted from
 *drive* on every device. The drive's history still has it."; one committed
-here but not pushed "has not left this Mac yet — removing it deletes the only
+here but not pushed "has not left this device yet — removing it deletes the only
 copy"; one not even committed "has not reached *drive*'s history yet —
 removing it deletes the only copy". A plain folder on this Mac is "the only
 place it is". keeper deletes; it does not move the folder to a trash.

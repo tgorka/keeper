@@ -393,6 +393,12 @@ pub struct VouchedFileVm {
     pub file: std::path::PathBuf,
     #[serde(default)]
     pub media_type: Option<String>,
+    /// The content of a file's body that waits on this device to be sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<String>,
+    /// Something newer of it was saved here and cannot be shown, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_shown: Option<String>,
 }
 
 /// The chat's file query over one drive, as keeperd's replica answers it.

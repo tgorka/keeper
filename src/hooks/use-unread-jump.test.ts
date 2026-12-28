@@ -67,7 +67,28 @@ afterEach(() => {
   primaryViewStore.setState({ view: "inbox" });
 });
 
+/** A view that makes way for the list of places, or for the unfolded search. */
+const under = (): (() => void) => {
+  const view = document.createElement("section");
+  view.className = "room";
+  view.dataset.hidden = "";
+  document.body.append(view);
+  return () => view.remove();
+};
+
 describe("useUnreadJump", () => {
+  it("chooses no chat in a view that nobody sees", () => {
+    roomsStore.setState({ rooms: [room("!a"), room("!b", true)] });
+    roomsStore.getState().selectRoom({ accountId: ACC, roomId: "!a" });
+    renderHook(() => useUnreadJump());
+    const gone = under();
+    press("ArrowDown", { meta: true, alt: true });
+    expect(roomsStore.getState().selected?.roomId).toBe("!a");
+    gone();
+    press("ArrowDown", { meta: true, alt: true });
+    expect(roomsStore.getState().selected?.roomId).toBe("!b");
+  });
+
   it("selects + opens the next unread on ⌥⌘↓, focuses composer, preventDefaults", () => {
     // a(read) b(unread) c(read) d(unread), start on a.
     roomsStore.setState({

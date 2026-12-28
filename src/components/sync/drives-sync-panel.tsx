@@ -34,6 +34,7 @@ import type { GraphSyncLineVm } from "@/lib/ipc/gen/GraphSyncLineVm";
 import type { SyncLink } from "@/lib/ipc/gen/SyncLink";
 import type { WriteBackProblemVm } from "@/lib/ipc/gen/WriteBackProblemVm";
 import { isIpcError } from "@/lib/panel-kinds";
+import type { NotSentAt } from "@/lib/places/sync-state";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -174,10 +175,42 @@ export function DrivesSyncPane() {
   );
 }
 
-function DomainSync({ domain, onSynced }: { domain: DomainSyncVm; onSynced: () => Promise<void> }) {
+/** What of a domain the person came for: the Sync stone brings it into sight. */
+export interface SyncShown {
+  /** `null`: a domain that could not be opened has none. */
+  drive: string | null;
+  file: NotSentAt | null;
+}
+
+/** What the Sync stone adds to a domain; the view has none of it. */
+interface OnTheStone {
+  /** Marked with `data-shown`, and in sight though its list is folded. */
+  shown?: SyncShown;
+  /** The conflict copy at `path` of `drive` was pressed, on the row called `row`. */
+  onConflict?: (drive: DriveSyncVm, path: string, row: string) => void;
+}
+
+/** How many of a list stand while it is folded. */
+const FOLDED = 5;
+const foldedWith = (index: number) => ({
+  unfoldToAll: true,
+  foldedTo: Math.max(FOLDED, index + 1),
+});
+
+export function DomainSync({
+  domain,
+  onSynced,
+  shown,
+  onConflict,
+}: { domain: DomainSyncVm; onSynced: () => Promise<void> } & OnTheStone) {
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<{ ok: boolean; sentence: string } | null>(null);
-  const queue = useFold(domain.queue.items, { unfoldToAll: true, foldedTo: 5 });
+  const file = shown?.file ?? null;
+  const wanted = file !== null && "requestId" in file ? file.requestId : null;
+  const queue = useFold(
+    domain.queue.items,
+    foldedWith(domain.queue.items.findIndex(({ requestId }) => requestId === wanted)),
+  );
   const queueLabel = `${DRIVES_SYNC_QUEUE_LABEL}: ${domain.displayName}`;
 
   const syncNow = () => {
@@ -239,7 +272,11 @@ function DomainSync({ domain, onSynced }: { domain: DomainSyncVm; onSynced: () =
           <p>{domain.queue.sentence}</p>
           <ul aria-label={queueLabel} className="flex flex-col gap-1">
             {queue.visible.map((put) => (
-              <li key={put.requestId} className="flex flex-col">
+              <li
+                key={put.requestId}
+                className="flex flex-col"
+                data-shown={put.requestId === wanted || undefined}
+              >
                 <span className="flex min-w-0 items-baseline justify-between gap-3">
                   <span className="min-w-0 flex-1 truncate font-mono text-xs" title={put.name}>
                     {put.drive}: {put.name}
@@ -263,7 +300,13 @@ function DomainSync({ domain, onSynced }: { domain: DomainSyncVm; onSynced: () =
       )}
       {domain.noDrive !== null && <p className="text-muted-foreground">{domain.noDrive}</p>}
       {domain.drives.map((drive) => (
-        <DriveSync key={drive.drive} domain={domain} drive={drive} />
+        <DriveSync
+          key={drive.drive}
+          domain={domain}
+          drive={drive}
+          shown={shown?.drive === drive.drive ? shown : undefined}
+          onConflict={onConflict}
+        />
       ))}
     </article>
   );
@@ -306,13 +349,22 @@ function GraphLine({ domain }: { domain: DomainSyncVm }) {
   );
 }
 
-function DriveSync({ domain, drive }: { domain: DomainSyncVm; drive: DriveSyncVm }) {
+function DriveSync({
+  domain,
+  drive,
+  shown,
+  onConflict,
+}: { domain: DomainSyncVm; drive: DriveSyncVm } & OnTheStone) {
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   const { card, upload } = drive;
   const writeBack = card.writeBack;
   const label = `${drive.drive} (${domain.displayName})`;
   return (
-    <section aria-label={label} className="flex flex-col gap-1 border-border border-t pt-2">
+    <section
+      aria-label={label}
+      className="flex flex-col gap-1 border-border border-t pt-2"
+      data-shown={shown?.file === null || undefined}
+    >
       <h4 className="font-medium">{drive.drive}</h4>
       <div className="flex min-w-0 items-center justify-between gap-3">
         <p className="min-w-0 flex-1 truncate font-mono text-xs" title={drive.folderLine}>
@@ -381,6 +433,7 @@ function DriveSync({ domain, drive }: { domain: DomainSyncVm; drive: DriveSyncVm
             <Problems
               problems={writeBack.problems}
               label={`${DRIVES_SYNC_PROBLEMS_LABEL}: ${label}`}
+              shown={shown?.file ?? null}
             />
           )}
           {writeBack.conflicts.length > 0 && (
@@ -393,6 +446,8 @@ function DriveSync({ domain, drive }: { domain: DomainSyncVm; drive: DriveSyncVm
                 title={null}
                 label={`${SYNC_CONFLICT_TITLE}: ${label}`}
                 paths={writeBack.conflicts}
+                drive={drive.drive}
+                onPath={onConflict && ((path, row) => onConflict(drive, path, row))}
               />
               <p className="text-muted-foreground">{SYNC_CONFLICT_NOTE}</p>
             </div>
@@ -407,19 +462,34 @@ function PathList({
   title,
   label,
   paths,
+  drive,
+  onPath,
 }: {
   title: string | null;
   label: string;
   paths: string[];
+  drive?: string;
+  onPath?: (path: string, row: string) => void;
 }) {
-  const fold = useFold(paths, { unfoldToAll: true, foldedTo: 5 });
+  const fold = useFold(paths, { unfoldToAll: true, foldedTo: FOLDED });
   return (
     <div className="flex flex-col gap-1 text-muted-foreground">
       {title !== null && <p>{title}</p>}
       <ul aria-label={label}>
         {fold.visible.map((path) => (
           <li key={path} className="break-all font-mono text-xs">
-            {path}
+            {onPath === undefined ? (
+              path
+            ) : (
+              <button
+                type="button"
+                data-place-row={`${drive}/${path}`}
+                className="break-all text-left underline decoration-dotted underline-offset-2 hover:text-foreground"
+                onClick={() => onPath(path, `${drive}/${path}`)}
+              >
+                {path}
+              </button>
+            )}
           </li>
         ))}
       </ul>
@@ -428,14 +498,26 @@ function PathList({
   );
 }
 
-function Problems({ problems, label }: { problems: WriteBackProblemVm[]; label: string }) {
-  const fold = useFold(problems, { unfoldToAll: true, foldedTo: 5 });
+function Problems({
+  problems,
+  label,
+  shown,
+}: {
+  problems: WriteBackProblemVm[];
+  label: string;
+  shown: NotSentAt | null;
+}) {
+  const wanted = shown !== null && "path" in shown ? shown.path : null;
+  const fold = useFold(problems, foldedWith(problems.findIndex(({ path }) => path === wanted)));
   return (
     <div className="flex flex-col gap-1">
       <p className="font-medium">{DRIVES_SYNC_PROBLEMS_LABEL}</p>
       <ul aria-label={label} className="flex flex-col gap-1">
         {fold.visible.map((line) => (
-          <li key={`${line.problem}:${line.escaped ?? line.path}`}>
+          <li
+            key={`${line.problem}:${line.escaped ?? line.path}`}
+            data-shown={line.path === wanted || undefined}
+          >
             <span className="break-all font-mono text-xs">{line.escaped ?? line.path}</span>
             <span className="block text-muted-foreground">{line.sentence}</span>
           </li>

@@ -1,26 +1,31 @@
 /**
  * Sync on the river map (epic-journey-places, E06-REQ-17): a row a drive with its one state, and
- * under it its files in two versions and the ones that were not sent, each leading to the file on
- * the map or to where it is settled. Everything else about a drive's sync is the Sync view's. It
- * stands on the drives' nodes of the module `sync`, on each with that drive's alone (graph-modules E05 S1).
+ * under it its files in two versions and the ones that were not sent. A file in two versions leads to
+ * the file on the map or to where it is settled; everything else opens its drive on this stone, with
+ * all that the Sync view says of it (`sync-stone-body.tsx`, which comes with the press). It stands on
+ * the drives' nodes of the module `sync`, on each with that drive's alone (graph-modules E05 S1).
  * Under the drives stands what they follow outside keeper, which `sync-connections.ts` says (D-88).
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import type {
   PlaceAct,
+  PlaceFace,
   PlaceLink,
+  PlaceReturn,
   PlaceRow,
   PlaceSaid,
   PlaceTie,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
+import type { SyncShown } from "@/components/sync/drives-sync-panel";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
 import { logFailure } from "@/lib/failure";
 import { filesSyncNow } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { type Drill, drillOf, useDrill } from "./drill";
 import { type FollowedOf, followedStore, LateConnections, readingWith, SAID_MS } from "./followed";
 import { loadingPlace, SYNC_SIGN } from "./later";
 import { leadTo } from "./leads";
@@ -44,7 +49,18 @@ import {
 } from "./sync-state";
 import { settingsIn, syncIn } from "./within";
 
-const SYNC_VIEW = { to: "view", view: "sync" } as const;
+/** A drive open on the stone, and what of it the person pressed. */
+export interface SyncAt extends SyncShown {
+  domain: string;
+}
+
+export const syncDrill = drillOf<SyncAt>(SYNC_SIGN.id);
+
+export const loadSyncStoneBody = () =>
+  import("@/components/sync/sync-stone-body").then((module) => module.SyncStoneBody);
+
+type Opens = Pick<Drill<SyncAt>, "open" | "back" | "leave">;
+
 /** The right bank holds about four stones: some files in two versions, and the notices. */
 const CONFLICTS_ON_THE_BANK = 3;
 
@@ -105,19 +121,35 @@ export async function syncNow(
   return { said: parts.join(" ") || null, refused: refused.join(" ") || null };
 }
 
-function driveRow(read: SyncRead, { domain, drive, name, state }: ListedDrive): PlaceRow {
+/** What a press on row `id` does: the drive opens on the stone, at `file` where it is of one. */
+const opensDrive = (
+  go: Opens,
+  id: string,
+  { domain, drive }: ListedDrive,
+  file: SyncShown["file"] = null,
+): Pick<PlaceRow, "id" | "opens" | "target"> => ({
+  id,
+  opens: true,
+  target: {
+    to: "elsewhere",
+    run: () => go.open({ domain: domain.domain, drive: drive?.drive ?? null, file }, id),
+  },
+});
+
+function driveRow(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow {
+  const { domain, drive, name, state } = one;
   return {
-    id: `drive:${domain.domain}/${drive?.drive ?? ""}`,
+    ...opensDrive(go, `drive:${domain.domain}/${drive?.drive ?? ""}`, one),
     title: name,
     detail: stateWords(state),
     ...STATE_LOOK[state.kind],
     drive: { domain: domain.domain, server: read.vm?.server ?? null },
-    target: leadTo(SYNC_VIEW),
   };
 }
 
 /** What stands under a drive's row: its files in two versions, then the ones that were not sent. */
-function filesUnder(read: SyncRead, { domain, drive }: ListedDrive): PlaceRow[] {
+function filesUnder(read: SyncRead, one: ListedDrive, go: Opens): PlaceRow[] {
+  const { domain, drive } = one;
   if (drive === null) return [];
   const mark = { domain: domain.domain, server: read.vm?.server ?? null };
   const conflicts = conflictsOf(domain.domain, drive);
@@ -127,13 +159,12 @@ function filesUnder(read: SyncRead, { domain, drive }: ListedDrive): PlaceRow[] 
       ? []
       : [
           {
-            id: `${id}:${domain.domain}/${drive.drive}`,
+            ...opensDrive(go, `${id}:${domain.domain}/${drive.drive}`, one),
             title: `${countLabel(left, { one: "more file", many: "more files" })} ${words}`,
             tone: "warn",
             icon: "warning",
             inset: true,
             drive: mark,
-            target: leadTo(SYNC_VIEW),
           },
         ];
   return [
@@ -154,15 +185,14 @@ function filesUnder(read: SyncRead, { domain, drive }: ListedDrive): PlaceRow[] 
     }),
     ...more("conflicts", conflicts.length - CONFLICTS_LISTED, "in two versions"),
     ...refused.slice(0, CONFLICTS_LISTED).map(
-      ({ id, name, sentence }): PlaceRow => ({
-        id,
+      ({ id, name, sentence, at }): PlaceRow => ({
+        ...opensDrive(go, id, one, at),
         title: name,
         detail: sentence,
         icon: "warning",
         tone: "warn",
         inset: true,
         drive: mark,
-        target: leadTo(SYNC_VIEW),
       }),
     ),
     ...more("refused", refused.length - CONFLICTS_LISTED, "not sent"),
@@ -183,6 +213,9 @@ function onTheMap(read: SyncRead, drives: readonly ListedDrive[]) {
   return [...links].map(([link, at]) => ({ link, ...at }));
 }
 
+const isAt = ({ domain, drive }: ListedDrive, at: SyncAt): boolean =>
+  domain.domain === at.domain && (drive?.drive ?? null) === at.drive;
+
 /** Where it stands, and its settings, where it has them. */
 interface SyncStands {
   at?: readonly NodeAt[];
@@ -191,6 +224,10 @@ interface SyncStands {
   of?: readonly string[] | null;
   /** What the drives follow outside keeper; `null` while its code is not here. */
   followed?: FollowedOf | null;
+  /** The drive open on it, and where its list goes on after that. */
+  open?: SyncAt | null;
+  returnTo?: PlaceReturn | null;
+  go?: Opens;
 }
 
 /** `null` where this device keeps no drive in step with a server; until that is known it says that it is loading. */
@@ -198,7 +235,15 @@ export function syncVm(
   read: SyncRead,
   runs: readonly SyncRun[],
   run: (domains: Domains) => ReturnType<PlaceAct["run"]>,
-  { at = [], settings = null, of = null, followed = null }: SyncStands = {},
+  {
+    at = [],
+    settings = null,
+    of = null,
+    followed = null,
+    open = null,
+    returnTo = null,
+    go = syncDrill,
+  }: SyncStands = {},
 ): PlaceVm | null {
   const { vm, failed } = read;
   if (vm === null && failed === null) {
@@ -211,51 +256,73 @@ export function syncVm(
     .filter(({ error, link }) => error === null && link !== "stopped")
     .map(({ domain }) => ({ domain }));
   const off = able.length === 0 ? "No drive can be synced now." : null;
+  const opened = open === null ? undefined : drives.find((one) => isAt(one, open));
   const conflicts = onTheMap(read, drives);
   const follows = followed?.(of) ?? null;
+  const links: PlaceLink[] = [
+    ...(opened === undefined ? conflicts : onTheMap(read, [opened]))
+      .slice(0, CONFLICTS_ON_THE_BANK)
+      .map(
+        ({ link, title, domain }): PlaceLink => ({
+          id: link,
+          verb: "Two versions",
+          title,
+          icon: "file",
+          drive: { domain, server: vm?.server ?? null },
+          target: { to: "node", link },
+        }),
+      ),
+    {
+      id: "notifications",
+      verb: "Raises",
+      title: "Notifications",
+      icon: "bell",
+      target: { to: "place", id: "notifications" },
+    },
+  ];
+  const list: PlaceFace = {
+    lead: failed ?? vm?.serverSentence ?? null,
+    acts: [
+      {
+        id: "now",
+        label: "Sync now",
+        icon: "sync",
+        main: true,
+        off: now.running ? "Syncing now." : off,
+        run: () => run(able),
+      },
+      ...(settings === null ? [] : [settings.act]),
+    ],
+    rows: [
+      ...drives.flatMap((one) => [driveRow(read, one, go), ...filesUnder(read, one, go)]),
+      ...(follows?.rows ?? []),
+    ],
+    empty: failed === null ? "No drive is on this device." : "What was not read is not listed.",
+    links,
+    note: [now.said, follows?.note].filter(Boolean).join(" ") || null,
+    returnTo,
+    onLeave: go.leave,
+  };
+  const face: PlaceFace =
+    opened === undefined
+      ? (settings?.face ?? list)
+      : {
+          crumb: opened.name,
+          acts: [],
+          cancel: go.back,
+          cancelLabel: "All drives",
+          body: loadSyncStoneBody,
+          bodyKey: opened.domain.domain,
+          rows: [],
+          empty: "",
+          links,
+          onLeave: go.leave,
+        };
   return {
     ...SYNC_SIGN,
     folders: stonesOf(at, []),
     reading: readingWith(syncReading(read), follows),
-    face: settings?.face ?? {
-      lead: failed ?? vm?.serverSentence ?? null,
-      acts: [
-        {
-          id: "now",
-          label: "Sync now",
-          icon: "sync",
-          main: true,
-          off: now.running ? "Syncing now." : off,
-          run: () => run(able),
-        },
-        ...(settings === null ? [] : [settings.act]),
-      ],
-      rows: [
-        ...drives.flatMap((one) => [driveRow(read, one), ...filesUnder(read, one)]),
-        ...(follows?.rows ?? []),
-      ],
-      empty: failed === null ? "No drive is on this device." : "What was not read is not listed.",
-      links: [
-        ...conflicts.slice(0, CONFLICTS_ON_THE_BANK).map(
-          ({ link, title, domain }): PlaceLink => ({
-            id: link,
-            verb: "Two versions",
-            title,
-            icon: "file",
-            drive: { domain, server: vm?.server ?? null },
-            target: { to: "node", link },
-          }),
-        ),
-        {
-          id: "notifications",
-          verb: "Raises",
-          title: "Notifications",
-          icon: "bell",
-          target: { to: "place", id: "notifications" },
-        },
-      ],
-      note: [now.said, follows?.note].filter(Boolean).join(" ") || null,
-    },
+    face,
     ties: conflicts.map(({ link }): PlaceTie => ({ link, verb: "Two versions" })),
     within(domains): PlaceSaid | null {
       const vm = syncVm(syncIn(read, domains), runs, run, {
@@ -263,6 +330,7 @@ export function syncVm(
         settings,
         of: domains,
         followed,
+        go,
       });
       return vm && { reading: vm.reading, face: settingsIn(vm.face, domains) };
     },
@@ -276,6 +344,13 @@ export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) 
   const hidden = useHiddenViews().includes("sync");
   const settings = useSettingsHere("sync");
   const followed = useStore(followedStore, ({ of }) => of);
+  const { at: open, returnTo } = useDrill(syncDrill);
+  // Its drive is not among them any more: the list stands again.
+  const gone =
+    open !== null && read.vm !== null && !listedDrives(read).some((one) => isAt(one, open));
+  useEffect(() => {
+    if (gone) syncDrill.leave();
+  }, [gone]);
   const [runs, setRuns] = useState<readonly SyncRun[]>([]);
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   useEffect(() => {
@@ -306,8 +381,8 @@ export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) 
       timers.current.add(timer);
       return refused;
     };
-    return syncVm(read, runs, run, { at, settings, followed });
-  }, [read, runs, hidden, at, settings, followed]);
+    return syncVm(read, runs, run, { at, settings, followed, open, returnTo });
+  }, [read, runs, hidden, at, settings, followed, open, returnTo]);
   useEffect(() => publishPlace("sync", vm), [vm]);
   useEffect(() => () => publishPlace("sync", null), []);
   return hidden ? null : <LateConnections />;

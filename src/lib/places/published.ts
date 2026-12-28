@@ -17,6 +17,7 @@ export const PLACE_ORDER = [
   "calendar",
   "inbox",
   "messages",
+  "drafts",
   "companion",
   "conversation",
   "pinned-companion",
@@ -67,7 +68,12 @@ export interface NodeCreate {
   /** Why nothing can be made now: read on the stone, not only where the act is pointed at. */
   why: string | null;
   /** What it asks before it makes one; that has the stone to itself. `null` while nothing is asked. */
-  asks: Pick<PlaceFace, "lead" | "fields" | "choices" | "acts" | "cancel"> | null;
+  asks:
+    | (Pick<PlaceFace, "lead" | "fields" | "choices" | "acts" | "cancel"> & {
+        /** Closes the question where it answered itself, which is nobody's Cancel. */
+        close?: () => void;
+      })
+    | null;
   /** Drives this module's nodes offer for bar command completion (`module::action::<drive>`). */
   drives?: readonly string[];
   /** Open the prepared form for a bar command, optionally pre-selecting `drive`. */
@@ -88,10 +94,35 @@ export const showingStore = createStore<{ ids: readonly string[] }>(() => ({ ids
 /** Whether a map has drawn in this window: what may wait for that waits for this. */
 export const drawnStore = createStore<{ drawn: boolean }>(() => ({ drawn: false }));
 
-export function showPlaces(ids: readonly string[]): void {
-  // The map says what it shows once it has drawn, though it be nothing.
-  if (!drawnStore.getState().drawn) drawnStore.setState({ drawn: true });
+/** What the map says it shows, and what others show beside it: the list of places, the line at the right of a bar. */
+let onMap: readonly string[] = [];
+const beside = new Set<{ readonly ids: readonly string[] }>();
+
+function sayShown(): void {
+  const ids =
+    beside.size === 0 ? onMap : [...new Set([onMap, ...[...beside].map((one) => one.ids)].flat())];
   showingStore.setState((held) =>
     held.ids.length === ids.length && held.ids.every((id, at) => id === ids[at]) ? held : { ids },
   );
+}
+
+export function showPlaces(ids: readonly string[]): void {
+  // The map says what it shows once it has drawn, though it be nothing.
+  if (!drawnStore.getState().drawn) drawnStore.setState({ drawn: true });
+  onMap = ids;
+  sayShown();
+}
+
+/** What the line at the right of a bar shows itself as: what it speaks of is asked for wherever the person is. */
+export const THE_LINE = "the-line";
+
+/** Somebody sees how `ids` are though the map shows no flag or stone of theirs, until the answer is called. */
+export function showAlso(ids: readonly string[]): () => void {
+  const one = { ids };
+  beside.add(one);
+  sayShown();
+  return () => {
+    beside.delete(one);
+    sayShown();
+  };
 }
