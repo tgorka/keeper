@@ -72,6 +72,7 @@ pub mod journey_places;
 pub mod left_out;
 #[cfg(feature = "module")]
 pub mod live;
+pub mod live_preview;
 pub mod models;
 pub mod move_once;
 pub mod moved;

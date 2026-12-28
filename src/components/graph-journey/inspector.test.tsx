@@ -864,6 +864,7 @@ describe("Inspector Ask reactivity & return token (story 3.4)", () => {
 
   it("reacts to subscribeAvailability, hides while editing, and restores expansion on return from conversation", async () => {
     rig();
+    primaryViewStore.setState({ view: RIVER_VIEW });
     let available = false;
     const listeners = new Set<() => void>();
     const setAvailable = (next: boolean) => {
@@ -918,6 +919,7 @@ describe("Inspector Ask reactivity & return token (story 3.4)", () => {
     const askBtnAfter = await screen.findByTestId("inspector-ask-about");
 
     // Asking from expanded Inspector remembers expansion and restores Inspector on return from Companion.
+    act(() => askBtnAfter.focus());
     fireEvent.click(askBtnAfter);
     await waitFor(() =>
       expect(ask).toHaveBeenCalledWith(
@@ -933,6 +935,16 @@ describe("Inspector Ask reactivity & return token (story 3.4)", () => {
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
     await waitFor(() => expect(panel()).toHaveAttribute("data-expanded", "true"));
+    // The map comes back in steps and its row takes the focus after the Inspector is there. The way back
+    // still ends where it began.
+    const row = rowOf(RIVER_IDS.harborWalk);
+    act(() => row.focus());
+    await waitFor(() => expect(screen.getByTestId("inspector-ask-about")).toHaveFocus());
+    // What the person presses next is theirs.
+    fireEvent.pointerDown(row);
+    act(() => row.focus());
+    await act(() => new Promise((passed) => setTimeout(passed, 200)));
+    expect(row).toHaveFocus();
   });
 
   it("expires Inspector return token on separate-window Ask, refusal, or interleaved ordinary full-screen visit", async () => {

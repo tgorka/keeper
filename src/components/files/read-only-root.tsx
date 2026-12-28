@@ -23,6 +23,7 @@ import {
   EntryContextMenu,
   type UploadBatch,
   UploadPanel,
+  type UploadStateSetter,
   useEntryWrites,
 } from "@/components/files/drive-writes";
 import {
@@ -295,8 +296,10 @@ export function ReadOnlyRootBrowser({
     };
     setUploads((queued) => [...queued, batch]);
   }, []);
-  const setUploadState = useCallback((id: number, state: UploadBatch["state"]) => {
-    setUploads((queued) => queued.map((batch) => (batch.id === id ? { ...batch, state } : batch)));
+  const setUploadState = useCallback<UploadStateSetter>((id, next) => {
+    setUploads((queued) =>
+      queued.map((batch) => (batch.id === id ? { ...batch, state: next(batch.state) } : batch)),
+    );
   }, []);
   const writable = listing?.write.writable === true && listing.card.error === null;
   const listedFolder = listing?.path ?? path;

@@ -26,7 +26,7 @@ use keeper_ports::companion::{
     AboutDriveTarget, AboutSubjectLink, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts,
     NeighbourFileRequest, NeighbourNoteRequest, NeighbourNoteTarget, ProjectRecord,
     ResolvedNeighbourKind, ResolvedNeighbourSubject, ThreadRecord, WorktreeBase,
-    ABOUT_SUBJECT_MAX_BYTES, THREAD_ID_MAX,
+    ABOUT_SUBJECTS_KEPT, ABOUT_SUBJECTS_READ, ABOUT_SUBJECT_MAX_BYTES, THREAD_ID_MAX,
 };
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
@@ -80,8 +80,11 @@ const MAX_JS_SAFE_INT: u64 = 9_007_199_254_740_991;
 /// (Story 3.4).
 pub const MAX_SUBJECT_THREADS: usize = 64;
 
-/// Maximum distinct newest subjects stored per local thread entry (Story 3.4).
-pub const MAX_SUBJECTS_PER_THREAD: usize = 8;
+/// Maximum distinct subjects stored per local thread entry (Story 3.4): keeper
+/// puts the present one before each message, so a conversation the person keeps
+/// may name many. Few do; how many of those fit is for
+/// [`MAX_SUBJECT_INDEX_BYTES`] to say.
+pub const MAX_SUBJECTS_PER_THREAD: usize = ABOUT_SUBJECTS_KEPT;
 
 /// Maximum estimated byte footprint of the in-memory subject evidence index
 /// (256 KiB; Story 3.4).
@@ -140,6 +143,24 @@ impl SubjectThreadFreshness {
             finished_run_id: row.finished.as_ref().map(|run| run.id.clone()),
             archived: from_archive || row.archived_at_ms.is_some(),
         }
+    }
+
+    /// Whether `now` is the row of the same conversation after it went on: its
+    /// agent runs, waits for the person, finishes or runs again. What the
+    /// person's message named stands in it as before.
+    ///
+    /// A turn the person took back may have held that message, and no row tells:
+    /// the conversation is then still said to be about the node until it is
+    /// opened again, when what is read anew replaces what was known.
+    #[must_use]
+    pub(crate) fn went_on(&self, now: &Self) -> bool {
+        self.same_conversation(now) && self.updated_at_ms <= now.updated_at_ms
+    }
+
+    /// [`Self::went_on`], whichever of the two is the later row. An archived
+    /// conversation does not go on: its row is the same one or another thing.
+    fn same_conversation(&self, other: &Self) -> bool {
+        self == other || (!self.archived && !other.archived && self.project_id == other.project_id)
     }
 
     fn shrink_to_fit(&mut self) {
@@ -223,16 +244,31 @@ fn predicted_hashmap_table_bytes<K, V>(next_len: usize, cur_cap: usize) -> usize
     hashmap_table_bytes::<K, V>(cap)
 }
 
+/// What one conversation says of nodes: the person's own message names them, so
+/// neither a change of the drives' rows nor the conversation going on makes it
+/// untrue ([`SubjectThreadFreshness::went_on`]), and `about_node` verifies the
+/// node it is asked of anew each time.
+///
+/// It was checked against the drives as they were bound, though:
+/// [`Slot::rebound`] clears every entry. `binding_rev` is ahead of that only
+/// where this device itself did something: bound or let go of a folder, locked,
+/// changed its shell. A disk taken out and a domain that came or went are known
+/// once the watcher, or a lookup, has looked.
 #[derive(Clone)]
 struct SubjectThreadEntry {
     observed_seq: u64,
     connection_gen: u64,
-    drives_gen: u64,
     binding_rev: u64,
-    drives_revision: u64,
     freshness: SubjectThreadFreshness,
     from_archive: bool,
     subjects: Vec<SubjectNodeKey>,
+    /// Whether it may name more than `subjects`: a message of the person's was
+    /// not read, a node could not be verified, or there was no room for all. Kept
+    /// without any subject too, until it is read whole or gone.
+    ///
+    /// Of what was read, that is: what the person writes afterwards is no more
+    /// known than a conversation nobody opened yet, and marks nothing.
+    incomplete: bool,
     heap_bytes: usize,
 }
 
@@ -277,10 +313,12 @@ struct SubjectIndex {
     next_seq: u64,
     /// Monotonic counter incremented on EVERY mutation, clear, replacement, or
     /// eviction of `entries` so in-flight `about_node` reads reject evicted
-    /// evidence.
+    /// evidence. A conversation that only went on is as much evidence as before
+    /// ([`SubjectIndex::follow`]) and does not count.
     mutation_gen: u64,
-    partial: bool,
-    domain_coverage_partial: bool,
+    /// Whether a conversation was forgotten for want of room: which one, and so
+    /// whether it was about a node, is not known any more.
+    evicted: bool,
 }
 
 impl SubjectIndex {
@@ -304,8 +342,7 @@ impl SubjectIndex {
         self.entries.clear();
         self.entries.shrink_to_fit();
         self.entries_heap_bytes = 0;
-        self.partial = false;
-        self.domain_coverage_partial = false;
+        self.evicted = false;
         self.bump_mutation();
         self.refresh_total_bytes();
     }
@@ -328,16 +365,13 @@ impl SubjectIndex {
     fn replace_thread(
         &mut self,
         connection_gen: u64,
-        drives_gen: u64,
         binding_rev: u64,
-        drives_revision: u64,
         mut environment_id: String,
         mut thread_id: String,
         mut freshness: SubjectThreadFreshness,
         from_archive: bool,
         mut subjects: Vec<SubjectNodeKey>,
-        subjects_partial: bool,
-        domain_coverage_partial: bool,
+        mut incomplete: bool,
     ) {
         environment_id.shrink_to_fit();
         thread_id.shrink_to_fit();
@@ -347,19 +381,13 @@ impl SubjectIndex {
         // Always advance mutation_gen on a replacement (including replacing with
         // empty) so any concurrent `about_node` read re-verifies.
         self.bump_mutation();
-        if subjects_partial {
-            self.partial = true;
-        }
-        if domain_coverage_partial {
-            self.domain_coverage_partial = true;
-        }
-        if subjects.is_empty() {
+        if subjects.is_empty() && !incomplete {
             self.refresh_total_bytes();
             return;
         }
         if subjects.len() > MAX_SUBJECTS_PER_THREAD {
             subjects.truncate(MAX_SUBJECTS_PER_THREAD);
-            self.partial = true;
+            incomplete = true;
         }
         for subj in &mut subjects {
             subj.server.shrink_to_fit();
@@ -384,7 +412,7 @@ impl SubjectIndex {
         {
             subjects.pop();
             subjects.shrink_to_fit();
-            self.partial = true;
+            incomplete = true;
             entry_heap_bytes = SubjectThreadEntry::retained_heap_bytes(
                 &map_key,
                 &freshness,
@@ -392,13 +420,12 @@ impl SubjectIndex {
                 subjects.capacity(),
             );
         }
-        if subjects.is_empty()
-            || size_of::<Self>()
-                .saturating_add(min_single_table)
-                .saturating_add(entry_heap_bytes)
-                > MAX_SUBJECT_INDEX_BYTES
+        if size_of::<Self>()
+            .saturating_add(min_single_table)
+            .saturating_add(entry_heap_bytes)
+            > MAX_SUBJECT_INDEX_BYTES
         {
-            self.partial = true;
+            self.evicted = true;
             self.refresh_total_bytes();
             return;
         }
@@ -417,22 +444,15 @@ impl SubjectIndex {
             {
                 break;
             }
-            let oldest_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.observed_seq)
-                .map(|(k, _)| k.clone());
-            let Some(oldest_key) = oldest_key else {
+            if !self.evict_one() {
                 break;
-            };
-            let _ = self.remove_key(&oldest_key);
+            }
             // Reclaim excess HashMap table storage after evictions so table
             // capacity cannot strand the index above the 256 KiB budget.
             if self.entries.capacity() > self.entries.len().saturating_mul(2).max(4) {
                 self.entries.shrink_to_fit();
                 self.refresh_total_bytes();
             }
-            self.partial = true;
         }
 
         // Final check after evictions (if HashMap capacity was still oversized).
@@ -458,7 +478,7 @@ impl SubjectIndex {
                 .saturating_add(entry_heap_bytes)
                 > MAX_SUBJECT_INDEX_BYTES
             {
-                self.partial = true;
+                self.evicted = true;
                 return;
             }
         }
@@ -471,16 +491,30 @@ impl SubjectIndex {
             SubjectThreadEntry {
                 observed_seq,
                 connection_gen,
-                drives_gen,
                 binding_rev,
-                drives_revision,
                 freshness,
                 from_archive,
                 subjects,
+                incomplete,
                 heap_bytes: entry_heap_bytes,
             },
         );
         self.refresh_total_bytes();
+    }
+
+    /// Make room: forget the conversation observed longest ago, one that names
+    /// no node before any that does. `false` when there is none left.
+    fn evict_one(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| (!entry.subjects.is_empty(), entry.observed_seq))
+            .map(|(key, _)| key.clone());
+        let Some(oldest) = oldest else {
+            return false;
+        };
+        self.evicted = true;
+        self.remove_key(&oldest)
     }
 
     fn touch(&mut self, environment_id: &str, thread_id: &str) {
@@ -507,19 +541,52 @@ impl SubjectIndex {
         removed
     }
 
-    fn remove_thread_if_changed(&mut self, row: &ThreadRecord) -> bool {
-        let expected = SubjectThreadFreshness::from_record(row, false);
+    /// Keep what was found of the conversation `key` while it only went on, its
+    /// freshness brought up to `now`, and forget it otherwise. Whether anything
+    /// was forgotten.
+    fn follow(&mut self, key: &(String, String), now: &SubjectThreadFreshness) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        if entry.from_archive || !entry.freshness.went_on(now) {
+            return self.remove_key(key);
+        }
+        if entry.freshness == *now {
+            return false;
+        }
+        entry.freshness = now.clone();
+        entry.freshness.shrink_to_fit();
+        let heap_bytes = SubjectThreadEntry::retained_heap_bytes(
+            key,
+            &entry.freshness,
+            &entry.subjects,
+            entry.subjects.capacity(),
+        );
+        let before = std::mem::replace(&mut entry.heap_bytes, heap_bytes);
+        self.entries_heap_bytes = self
+            .entries_heap_bytes
+            .saturating_sub(before)
+            .saturating_add(heap_bytes);
+        self.refresh_total_bytes();
+        // The id of its latest run may be longer than the one before it.
+        let mut removed = false;
+        while self.total_bytes > MAX_SUBJECT_INDEX_BYTES && self.evict_one() {
+            removed = true;
+        }
+        removed
+    }
+
+    fn follow_thread(&mut self, row: &ThreadRecord) -> bool {
+        let now = SubjectThreadFreshness::from_record(row, false);
         let keys: Vec<(String, String)> = self
             .entries
-            .iter()
-            .filter(|((_, tid), entry)| {
-                tid == &row.id && (entry.from_archive || entry.freshness != expected)
-            })
-            .map(|(k, _)| k.clone())
+            .keys()
+            .filter(|(_, tid)| tid == &row.id)
+            .cloned()
             .collect();
         let mut removed = false;
         for key in keys {
-            removed |= self.remove_key(&key);
+            removed |= self.follow(&key, &now);
         }
         removed
     }
@@ -559,19 +626,13 @@ impl SubjectIndex {
         env: &str,
         live_rows: &HashMap<String, SubjectThreadFreshness>,
     ) -> bool {
-        let keys: Vec<(String, String)> = self
-            .entries
-            .iter()
-            .filter(|((entry_env, tid), entry)| {
-                entry_env != env
-                    || entry.from_archive
-                    || live_rows.get(tid) != Some(&entry.freshness)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
+        let keys: Vec<(String, String)> = self.entries.keys().cloned().collect();
         let mut removed = false;
         for key in keys {
-            removed |= self.remove_key(&key);
+            removed |= match live_rows.get(&key.1).filter(|_| key.0 == env) {
+                Some(now) => self.follow(&key, now),
+                None => self.remove_key(&key),
+            };
         }
         removed
     }
@@ -589,18 +650,14 @@ impl SubjectIndex {
         target: &AboutDriveTarget,
         env: &str,
         conn_gen: u64,
-        drives_gen: u64,
         binding_rev: u64,
-        drives_revision: u64,
     ) -> SubjectSnapshot {
         let stale_keys: Vec<(String, String)> = self
             .entries
             .iter()
             .filter(|((entry_env, _), entry)| {
                 entry.connection_gen != conn_gen
-                    || entry.drives_gen != drives_gen
                     || entry.binding_rev != binding_rev
-                    || entry.drives_revision != drives_revision
                     || entry_env != env
             })
             .map(|(k, _)| k.clone())
@@ -608,6 +665,7 @@ impl SubjectIndex {
         for key in stale_keys {
             let _ = self.remove_key(&key);
         }
+        let partial = self.evicted || self.entries.values().any(|entry| entry.incomplete);
         let matches = self
             .entries
             .iter()
@@ -627,20 +685,17 @@ impl SubjectIndex {
             .collect();
         SubjectSnapshot {
             matches,
-            partial: self.partial || self.domain_coverage_partial,
+            partial,
             mutation_gen: self.mutation_gen,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn verify_live_subjects_unchanged(
         &self,
         target: &AboutDriveTarget,
         env: &str,
         conn_gen: u64,
-        drives_gen: u64,
         binding_rev: u64,
-        drives_revision: u64,
         expected_mutation_gen: u64,
         live_subject_checks: &[(String, SubjectThreadFreshness, bool)],
     ) -> bool {
@@ -652,11 +707,11 @@ impl SubjectIndex {
                 return false;
             };
             if entry.connection_gen != conn_gen
-                || entry.drives_gen != drives_gen
                 || entry.binding_rev != binding_rev
-                || entry.drives_revision != drives_revision
                 || entry.from_archive != *expected_from_archive
-                || entry.freshness != *expected_freshness
+                // Which of the two rows is the later one is not decided here:
+                // the row shown was compared with the listing just now.
+                || !entry.freshness.same_conversation(expected_freshness)
             {
                 return false;
             }
@@ -676,8 +731,8 @@ impl SubjectIndex {
 struct ResolvedNeighbours {
     vm: CompanionNeighboursVm,
     subjects: Vec<SubjectNodeKey>,
+    /// Whether the conversation may name nodes that are not among `subjects`.
     subjects_partial: bool,
-    domain_coverage_partial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -713,6 +768,27 @@ impl RowSnapshot {
             archived: self.archived,
         }
     }
+
+    /// [`SubjectThreadFreshness::went_on`], of a row as a reading saw it.
+    fn went_on(&self, now: &Self) -> bool {
+        self.from_archive == now.from_archive
+            && self.workspace_root == now.workspace_root
+            && self.freshness().went_on(&now.freshness())
+    }
+}
+
+/// Whether the conversation `row` is of only went on since a reading of it
+/// began with these fields.
+fn reading_went_on(
+    row: &ThreadRecord,
+    project_id: &str,
+    updated_at_ms: u64,
+    archived: bool,
+) -> bool {
+    !archived
+        && row.archived_at_ms.is_none()
+        && row.project_id == project_id
+        && row.updated_at_ms >= updated_at_ms
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -788,6 +864,10 @@ struct InFlight {
     key: CacheKey,
     done: watch::Sender<Option<Outcome>>,
     cancelled: Arc<AtomicBool>,
+    /// Whether the conversation went on since this reading of it began: its
+    /// links are then of the row before and nobody is given them, while what
+    /// its messages name is as true ([`InFlightGuard::finish`]).
+    went_on: AtomicBool,
     #[cfg(test)]
     waiters: std::sync::atomic::AtomicUsize,
 }
@@ -973,11 +1053,22 @@ impl Slot {
     /// results and local subject evidence, cancel any in-flight lookup, and
     /// wake waiters (Story 3.4).
     pub(crate) fn rebound(&self) {
+        self.drives_moved(|subjects| subjects.clear_all());
+    }
+
+    /// Record a change of the drives' rows under bindings that stay: as
+    /// [`Self::rebound`], but local subject evidence is kept
+    /// ([`SubjectThreadEntry`]), and what it is known to lack with it.
+    pub(crate) fn rows_changed(&self) {
+        self.drives_moved(|_| ());
+    }
+
+    fn drives_moved(&self, evidence: impl FnOnce(&mut SubjectIndex)) {
         self.drives_gen.fetch_add(1, Ordering::SeqCst);
         let (active, stamp) = {
             let mut state = lock(&self.state);
             state.cached = None;
-            state.subjects.clear_all();
+            evidence(&mut state.subjects);
             (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
@@ -1251,10 +1342,13 @@ impl Slot {
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
     }
 
-    /// Clear cached VM, evict changed local subject evidence independently of
-    /// forward cache keys, and cancel any in-flight read for a conversation
-    /// whose freshness snapshot changed while live, without cancelling a newer
-    /// lookup that already read `row`'s updated freshness fields.
+    /// Clear cached VM and cancel any in-flight read for a conversation whose
+    /// freshness snapshot changed while live, without cancelling a newer lookup
+    /// that already read `row`'s updated freshness fields. Independently of
+    /// forward cache keys, local subject evidence follows a conversation that
+    /// only went on ([`SubjectThreadFreshness::went_on`]) and is evicted
+    /// otherwise; a reading of such a conversation goes on too, for what its
+    /// messages name, and is told that nobody is to be given its links.
     pub(crate) fn invalidate_thread_changed(
         &self,
         row: &keeper_ports::companion::ThreadRecord,
@@ -1280,7 +1374,7 @@ impl Slot {
         let (touched, active, stamp) = {
             let mut state = lock(&self.state);
             prune_starts(&mut state.starts, now_ms);
-            let mut touched = state.subjects.remove_thread_if_changed(row);
+            let mut touched = state.subjects.follow_thread(row);
             if state
                 .cached
                 .as_ref()
@@ -1295,7 +1389,13 @@ impl Slot {
                 .is_some_and(|active| stale_cache_key(&active.key))
             {
                 touched = true;
-                state.in_flight.take()
+                state.in_flight.take_if(|active| {
+                    let key = &active.key;
+                    let went_on =
+                        reading_went_on(row, &key.project_id, key.updated_at_ms, key.archived);
+                    active.went_on.store(went_on, Ordering::Release);
+                    !went_on
+                })
             } else {
                 None
             };
@@ -1305,7 +1405,10 @@ impl Slot {
                 .is_some_and(|stamp| stale_stamp_key(&stamp.key))
             {
                 touched = true;
-                state.stamp_in_flight.take()
+                state.stamp_in_flight.take_if(|stamp| {
+                    let key = &stamp.key;
+                    !reading_went_on(row, &key.project_id, key.updated_at_ms, key.archived)
+                })
             } else {
                 None
             };
@@ -1387,7 +1490,8 @@ impl Slot {
 
     /// Reconcile local subject evidence and forward cache against a
     /// replacement snapshot listing, synchronously evicting lost, archived,
-    /// or changed entries (Story 3.4).
+    /// or changed entries (Story 3.4); evidence of a conversation that only
+    /// went on is kept.
     pub(crate) fn reconcile_listing(
         &self,
         env: &str,
@@ -1462,26 +1566,19 @@ impl Slot {
     }
 
     /// Copy matching local subject evidence for `target` under the leaf lock
-    /// and release immediately (Story 3.4). Also evicts any entry whose
-    /// connection/drive/binding/revision no longer matches.
+    /// and release immediately (Story 3.4). Also evicts any entry of another
+    /// connection, environment or binding revision.
     pub(crate) fn snapshot_subjects_for_target(
         &self,
         target: &AboutDriveTarget,
         env: &str,
         conn_gen: u64,
-        drives_gen: u64,
         binding_rev: u64,
-        drives_revision: u64,
     ) -> SubjectSnapshot {
         let mut state = lock(&self.state);
-        state.subjects.snapshot_for_target(
-            target,
-            env,
-            conn_gen,
-            drives_gen,
-            binding_rev,
-            drives_revision,
-        )
+        state
+            .subjects
+            .snapshot_for_target(target, env, conn_gen, binding_rev)
     }
 
     /// Evict subject entries discovered to be stale/missing during listing
@@ -1557,9 +1654,7 @@ impl Slot {
                 check.target,
                 check.env,
                 expected_conn_gen,
-                expected_drives_gen,
                 expected_binding_rev,
-                expected_drives_revision,
                 check.subject_mutation_gen,
                 check.live_subject_checks,
             ) {
@@ -1580,13 +1675,12 @@ impl Slot {
     }
 
     #[cfg(test)]
-    pub(crate) fn subject_index_stats(&self) -> (usize, usize, bool, bool) {
+    pub(crate) fn subject_index_stats(&self) -> (usize, usize, bool) {
         let state = lock(&self.state);
         (
             state.subjects.entries.len(),
             state.subjects.total_bytes,
-            state.subjects.partial,
-            state.subjects.domain_coverage_partial,
+            state.subjects.evicted,
         )
     }
 
@@ -1595,9 +1689,7 @@ impl Slot {
     pub(crate) fn replace_thread_subjects_for_test(
         &self,
         connection_gen: u64,
-        drives_gen: u64,
         binding_rev: u64,
-        drives_revision: u64,
         environment_id: &str,
         thread_id: &str,
         freshness: SubjectThreadFreshness,
@@ -1607,15 +1699,12 @@ impl Slot {
         let mut state = lock(&self.state);
         state.subjects.replace_thread(
             connection_gen,
-            drives_gen,
             binding_rev,
-            drives_revision,
             environment_id.to_owned(),
             thread_id.to_owned(),
             freshness,
             from_archive,
             subjects,
-            false,
             false,
         );
     }
@@ -1857,6 +1946,7 @@ fn acquire_miss_under_lock(
         key: key.clone(),
         done: watch::Sender::new(None),
         cancelled: Arc::new(AtomicBool::new(false)),
+        went_on: AtomicBool::new(false),
         #[cfg(test)]
         waiters: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -1985,14 +2075,15 @@ impl InFlightGuard<'_> {
                     &key.environment_id,
                 )
             })
-            .and_then(|()| ensure_local_row_unchanged(companion, &key.thread_id, expected_row))
-            .and_then(|()| {
+            .and_then(|()| local_row_since(companion, &key.thread_id, expected_row))
+            .and_then(|row| {
                 recheck_drives_binding(
                     companion,
                     key.drives_gen,
                     key.binding_rev,
                     key.drives_revision,
                 )
+                .map(|()| row)
             });
         let (final_outcome, need_off_check) = {
             let mut state = lock(&self.slot.state);
@@ -2018,25 +2109,31 @@ impl InFlightGuard<'_> {
             let mut need_off_check = false;
             let final_outcome = match outcome {
                 Ok(resolved) if valid => {
-                    state.cached = Some(CachedEntry {
-                        key: key.clone(),
-                        value: resolved.vm.clone(),
-                        cached_at_ms: started_at_ms,
-                    });
+                    let row = post_check.as_ref().unwrap_or(expected_row);
+                    let went_on =
+                        row != expected_row || self.in_flight.went_on.load(Ordering::Acquire);
+                    if !went_on {
+                        state.cached = Some(CachedEntry {
+                            key: key.clone(),
+                            value: resolved.vm.clone(),
+                            cached_at_ms: started_at_ms,
+                        });
+                    }
                     state.subjects.replace_thread(
                         key.connection_gen,
-                        key.drives_gen,
                         key.binding_rev,
-                        key.drives_revision,
                         key.environment_id.clone(),
                         key.thread_id.clone(),
-                        expected_row.freshness(),
-                        expected_row.from_archive,
+                        row.freshness(),
+                        row.from_archive,
                         resolved.subjects,
                         resolved.subjects_partial,
-                        resolved.domain_coverage_partial,
                     );
-                    Ok(resolved.vm)
+                    if went_on {
+                        Err(Fault::Busy)
+                    } else {
+                        Ok(resolved.vm)
+                    }
                 }
                 Ok(_) => {
                     if let Err(fault) = post_check {
@@ -2221,6 +2318,12 @@ async fn neighbours_inner(
 
     let (drives_stamp, stamp_guard) =
         acquire_and_read_drives_stamp(companion, &ctx, &mut invalidated, false).await?;
+    // Nothing of the conversation was read yet: it is read as it stands now.
+    let expected_row = local_row_since(companion, thread_id, &expected_row)?;
+    let ctx = CallContext {
+        expected_row: &expected_row,
+        ..ctx
+    };
 
     let key = CacheKey {
         connection_gen: gen_before,
@@ -2434,7 +2537,7 @@ async fn acquire_and_read_drives_stamp<'a>(
                         guard.finish_ok(stamp.clone());
                         recheck_all_valid(companion, ctx)?;
                         Ok((stamp, None))
-                    } else if let Err(fault) = recheck_all_valid(companion, ctx) {
+                    } else if let Err(fault) = recheck_reading(companion, ctx) {
                         guard.finish_ok(stamp);
                         Err(fault)
                     } else {
@@ -2475,7 +2578,7 @@ async fn run_stamp_lead(
                     flight.cancelled.store(true, Ordering::Release);
                     return Err(invalidated_fault(companion, ctx.switch_gen, ctx.gen_before, ctx.env));
                 }
-                if let Err(fault) = recheck_all_valid(companion, ctx) {
+                if let Err(fault) = recheck_reading(companion, ctx) {
                     flight.cancelled.store(true, Ordering::Release);
                     return Err(fault);
                 }
@@ -2497,7 +2600,7 @@ async fn run_stamp_lead(
             if flight.cancelled.load(Ordering::Acquire) {
                 return Err(cancelled_fault(companion, ctx));
             }
-            recheck_all_valid(companion, ctx)?;
+            recheck_reading(companion, ctx)?;
             Err(Fault::Busy)
         }
         Ok(Ok(Err(_))) => {
@@ -2532,7 +2635,7 @@ async fn wait_for_stamp(
                     if let Some(Err(fault)) = done {
                         return match fault {
                             Fault::Busy => {
-                                recheck_all_valid(companion, ctx)?;
+                                recheck_reading(companion, ctx)?;
                                 Err(Fault::Busy)
                             }
                             other => Err(other),
@@ -2541,7 +2644,7 @@ async fn wait_for_stamp(
                     if changed.is_err() {
                         return Err(invalidated_fault(companion, ctx.switch_gen, ctx.gen_before, ctx.env));
                     }
-                    recheck_all_valid(companion, ctx)?;
+                    recheck_reading(companion, ctx)?;
                 }
                 res = &mut wait_fut => {
                     break match res {
@@ -2559,11 +2662,11 @@ async fn wait_for_stamp(
     };
     match waited {
         Ok(stamp) => {
-            recheck_all_valid(companion, ctx)?;
+            recheck_reading(companion, ctx)?;
             Ok(stamp)
         }
         Err(Fault::Busy) => {
-            recheck_all_valid(companion, ctx)?;
+            recheck_reading(companion, ctx)?;
             Err(Fault::Busy)
         }
         Err(other) => Err(other),
@@ -2635,7 +2738,8 @@ fn build_still_eligible(
         index_slot
             .lookup_local_state(&listing, &expected_thread_id)
             .is_some_and(|(row, project, from_archive)| {
-                RowSnapshot::from_local(&row, project.as_ref(), from_archive) == expected_row
+                let now = RowSnapshot::from_local(&row, project.as_ref(), from_archive);
+                now == expected_row || expected_row.went_on(&now)
             })
     })
 }
@@ -2680,7 +2784,7 @@ async fn fetch_and_resolve(
                         cancelled.store(true, Ordering::Release);
                         return Err(cancelled_fault(companion, ctx));
                     }
-                    if let Err(fault) = recheck_all_valid(companion, ctx) {
+                    if let Err(fault) = recheck_reading(companion, ctx) {
                         cancelled.store(true, Ordering::Release);
                         return Err(fault);
                     }
@@ -2693,7 +2797,7 @@ async fn fetch_and_resolve(
                             let precedence = if cancelled.load(Ordering::Acquire) {
                                 Err(cancelled_fault(companion, ctx))
                             } else {
-                                recheck_all_valid(companion, ctx)
+                                recheck_reading(companion, ctx)
                             };
                             let refusal = authoritative_refusal(&fault);
                             let final_fault = match precedence {
@@ -2717,7 +2821,7 @@ async fn fetch_and_resolve(
                             let precedence = if cancelled.load(Ordering::Acquire) {
                                 Err(cancelled_fault(companion, ctx))
                             } else {
-                                recheck_all_valid(companion, ctx)
+                                recheck_reading(companion, ctx)
                             };
                             let final_fault = match precedence {
                                 Err(prec) => prec,
@@ -2743,7 +2847,7 @@ async fn fetch_and_resolve(
     if cancelled.load(Ordering::Acquire) {
         return Err(cancelled_fault(companion, ctx));
     }
-    recheck_all_valid(companion, ctx)?;
+    recheck_reading(companion, ctx)?;
 
     let (mut query, pulls, mut partial) = evaluate_facts(
         companion,
@@ -2771,7 +2875,7 @@ async fn fetch_and_resolve(
                         cancelled.store(true, Ordering::Release);
                         return Err(cancelled_fault(companion, ctx));
                     }
-                    if let Err(fault) = recheck_all_valid(companion, ctx) {
+                    if let Err(fault) = recheck_reading(companion, ctx) {
                         cancelled.store(true, Ordering::Release);
                         return Err(fault);
                     }
@@ -2800,15 +2904,14 @@ async fn fetch_and_resolve(
     if cancelled.load(Ordering::Acquire) {
         return Err(cancelled_fault(companion, ctx));
     }
-    recheck_all_valid(companion, ctx)?;
+    recheck_reading(companion, ctx)?;
     if reply.stale || reply.stamp_after != drives_stamp {
         return Err(Fault::Busy);
     }
 
-    let (bound_subjects, subjects_truncated, subjects_ambiguous, domain_coverage_partial) =
+    let (bound_subjects, bound_partial) =
         bind_explicit_subjects(companion, &validated_subjects, &reply, drives_stamp);
-    let subjects_partial =
-        facts.partial || candidates_truncated || subjects_truncated || subjects_ambiguous;
+    let subjects_partial = facts.subjects_partial || candidates_truncated || bound_partial;
 
     partial = partial || reply.partial;
     let mut vm = assemble_vm(companion, reply, pulls, partial);
@@ -2817,7 +2920,6 @@ async fn fetch_and_resolve(
         vm,
         subjects: bound_subjects,
         subjects_partial,
-        domain_coverage_partial,
     })
 }
 
@@ -2926,11 +3028,36 @@ fn cancelled_fault(companion: &Companion, ctx: &CallContext<'_>) -> Fault {
     Fault::Busy
 }
 
+/// [`recheck_all_valid`] for a reading under way: its conversation may have gone
+/// on, which [`InFlightGuard::finish`] sees to.
+fn recheck_reading(companion: &Companion, ctx: &CallContext<'_>) -> Result<(), Fault> {
+    recheck_still_valid(companion, ctx.switch_gen, ctx.gen_before, ctx.env)?;
+    let _ = local_row_since(companion, ctx.thread_id, ctx.expected_row)?;
+    recheck_drives_binding(
+        companion,
+        ctx.drives_gen_before,
+        ctx.binding_rev_before,
+        ctx.drives_revision_before,
+    )
+}
+
 fn ensure_local_row_unchanged(
     companion: &Companion,
     thread_id: &str,
     expected: &RowSnapshot,
 ) -> Result<(), Fault> {
+    match local_row_since(companion, thread_id, expected)? {
+        now if now == *expected => Ok(()),
+        _ => Err(Fault::Busy),
+    }
+}
+
+/// The conversation's row now, where it is as `expected` or only went on since.
+fn local_row_since(
+    companion: &Companion,
+    thread_id: &str,
+    expected: &RowSnapshot,
+) -> Result<RowSnapshot, Fault> {
     let current = companion.listing(|listing| {
         if !listing.live() {
             return Err(());
@@ -2952,16 +3079,16 @@ fn ensure_local_row_unchanged(
             Err(Fault::Unavailable(reason))
         }
         Ok(None) => Err(Fault::UnknownThread),
-        Ok(Some(actual)) if actual != *expected => Err(Fault::Busy),
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(actual)) if actual != *expected && !expected.went_on(&actual) => Err(Fault::Busy),
+        Ok(Some(actual)) => Ok(actual),
     }
 }
 
 /// Validate bounded canonical explicit node subjects from
 /// `facts.explicit_subjects` BEFORE drive verification and BEFORE applying the
-/// 8-valid-subject cap (Story 3.4): deduplicates newest-first up to
-/// [`MAX_NOTE_CANDIDATES`] (32) so nonexistent references never displace valid
-/// older matches from the 8 stored slots.
+/// cap on valid subjects (Story 3.4): deduplicates newest-first up to
+/// [`ABOUT_SUBJECTS_READ`] so nonexistent references never displace valid
+/// older matches from the [`MAX_SUBJECTS_PER_THREAD`] stored slots.
 fn validate_explicit_subjects(
     companion: &Companion,
     explicit_subjects: &[AboutSubjectLink],
@@ -2994,7 +3121,7 @@ fn validate_explicit_subjects(
         if !seen.insert(key) {
             continue;
         }
-        if out.len() >= MAX_NOTE_CANDIDATES {
+        if out.len() >= ABOUT_SUBJECTS_READ {
             truncated = true;
             continue;
         }
@@ -3010,25 +3137,26 @@ fn validate_explicit_subjects(
 /// Bind each verified explicit subject from `reply.subjects` to its EXACT
 /// uniquely held server (never borrowing another domain's server, never storing
 /// a wildcard, and never retaining absent/unverified targets), applying the
-/// [`MAX_SUBJECTS_PER_THREAD`] (8) cap ONLY after verification (Story 3.4).
+/// [`MAX_SUBJECTS_PER_THREAD`] cap ONLY after verification (Story 3.4): the
+/// newest stay, and the last of a list that long, which is what the first message
+/// names. Also whether one of them could not be decided, or was cut: a
+/// conversation that names none is known whole, whatever of the drives could not
+/// be read.
 fn bind_explicit_subjects(
     companion: &Companion,
     validated: &[AboutSubjectLink],
     reply: &NeighbourDriveReply,
     drives_stamp: &str,
-) -> (Vec<SubjectNodeKey>, bool, bool, bool) {
-    let unbound = drives_stamp == "unbound";
-    let domain_coverage_partial = reply.partial || unbound;
-    if unbound || validated.is_empty() {
-        return (Vec::new(), false, false, domain_coverage_partial);
+) -> (Vec<SubjectNodeKey>, bool) {
+    if drives_stamp == "unbound" || validated.is_empty() {
+        return (Vec::new(), !validated.is_empty());
     }
 
     let mut bound = Vec::new();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
-    let mut truncated = false;
-    let mut ambiguous = reply.subjects.len() != validated.len();
+    let mut partial = reply.subjects.len() != validated.len();
 
-    for (subject, outcome) in validated.iter().zip(reply.subjects.iter()) {
+    for (at, (subject, outcome)) in validated.iter().zip(reply.subjects.iter()).enumerate() {
         match outcome {
             ResolvedNeighbourSubject::Verified(target) => {
                 if target.domain != subject.domain
@@ -3040,7 +3168,7 @@ fn bind_explicit_subjects(
                         &target.node_id,
                     )
                 {
-                    ambiguous = true;
+                    partial = true;
                     continue;
                 }
                 let dedup = (
@@ -3052,8 +3180,11 @@ fn bind_explicit_subjects(
                     continue;
                 }
                 if bound.len() >= MAX_SUBJECTS_PER_THREAD {
-                    truncated = true;
-                    continue;
+                    partial = true;
+                    if at + 1 < validated.len() {
+                        continue;
+                    }
+                    bound.pop();
                 }
                 bound.push(SubjectNodeKey {
                     server: target.server.clone(),
@@ -3063,11 +3194,11 @@ fn bind_explicit_subjects(
             }
             ResolvedNeighbourSubject::Absent => {}
             ResolvedNeighbourSubject::Ambiguous => {
-                ambiguous = true;
+                partial = true;
             }
         }
     }
-    (bound, truncated, ambiguous, domain_coverage_partial)
+    (bound, partial)
 }
 
 /// Apply all companion-side security and redaction policies to raw provider
@@ -4245,6 +4376,7 @@ mod tests {
         script.neighbour_facts.insert(
             "t-wt".to_owned(),
             NeighbourFacts {
+                subjects_partial: false,
                 worktree: WorktreeBase::Explicit("/drives/work/wt-1".to_owned()),
                 checkpoint_files: vec![
                     // Valid under worktree
@@ -5393,6 +5525,7 @@ mod tests {
                 at_ms: 100,
             }],
             explicit_subjects: Vec::new(),
+            subjects_partial: false,
             partial: false,
         };
         let invalid_facts = make_facts(WorktreeBase::Invalid);
@@ -7335,6 +7468,7 @@ mod tests {
                         at_ms: 100,
                     }],
                     explicit_subjects: Vec::new(),
+                    subjects_partial: false,
                     partial: false,
                 },
             );
@@ -8411,9 +8545,7 @@ mod tests {
             &target_of("work", "col-1"),
             ENVIRONMENT,
             bench.companion.connection_generation(),
-            bench.companion.neighbours().drives_gen(),
             bench.drives.binding_revision(),
-            bench.companion.notices().drives_revision(),
         );
         assert_eq!(snap1.matches.len(), 1);
         assert_eq!(snap1.matches[0].thread_id, "t1");
@@ -8448,15 +8580,14 @@ mod tests {
             &target_of("work", "col-1"),
             ENVIRONMENT,
             bench.companion.connection_generation(),
-            bench.companion.neighbours().drives_gen(),
             bench.drives.binding_revision(),
-            bench.companion.notices().drives_revision(),
         );
         assert!(after_gone.matches.is_empty());
 
         // 5. Re-populate t1, then re-populate t2 so forward cache holds t2 again.
-        //    Mutate t1's freshness (active/finished/project) via
-        //    `invalidate_thread_changed`: evicts t1 independently of forward cache!
+        //    t1 goes on (a new finished run): its evidence stays. Moved to
+        //    another project via `invalidate_thread_changed`: evicts t1
+        //    independently of forward cache!
         bench.clock.advance(IDENTITY_COOLDOWN_MS + 1);
         let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t1"))
             .await
@@ -8465,7 +8596,7 @@ mod tests {
         let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t2"))
             .await
             .expect("t2 re-checked");
-        let changed_t1 = ThreadRecord {
+        let finished_t1 = ThreadRecord {
             finished: Some(FinishedRun {
                 id: "run-new".to_owned(),
                 ended_at_ms: 100,
@@ -8475,7 +8606,16 @@ mod tests {
         bench
             .companion
             .neighbours()
-            .invalidate_thread_changed(&changed_t1, bench.companion.now_ms());
+            .invalidate_thread_changed(&finished_t1, bench.companion.now_ms());
+        assert_eq!(bench.companion.neighbours().subject_index_stats().0, 2);
+        let moved_t1 = ThreadRecord {
+            project_id: "p2".to_owned(),
+            ..finished_t1
+        };
+        bench
+            .companion
+            .neighbours()
+            .invalidate_thread_changed(&moved_t1, bench.companion.now_ms());
         assert_eq!(bench.companion.neighbours().subject_index_stats().0, 1);
 
         // 6. Replacement with empty explicit_subjects removes t2's stale subject entry!
@@ -8516,7 +8656,7 @@ mod tests {
     }
 
     /// Story 3.4: Explicit subjects are resolved against held servers BEFORE
-    /// the 8-valid-subject cap; never borrow an unrelated server or store a
+    /// the cap on valid subjects; never borrow an unrelated server or store a
     /// wildcard; nonexistent targets never displace valid older matches and
     /// creating a previously missing node later creates zero evidence without
     /// another observation.
@@ -8543,7 +8683,7 @@ mod tests {
 
         let mut script = Script::connected();
         script.projects = vec![project("p1", Some("/drives/work/repo"))];
-        script.threads = vec![thread("t-mix", "p1", 100), thread("t-nine", "p1", 200)];
+        script.threads = vec![thread("t-mix", "p1", 100), thread("t-many", "p1", 200)];
 
         // t-mix has:
         // - an unrelated Markdown note on srv-a / dom-a (in `note_tokens`)
@@ -8571,17 +8711,19 @@ mod tests {
             },
         );
 
-        // t-nine has 9 verified subjects + 2 missing newer ones ->
-        // the 2 missing MUST NOT take slots, so the 8 newest verified survive
-        // and the 9th verified is truncated with partial=true!
-        let mut nine_subjects = vec![subj("domb", "ghost-a"), subj("domb", "ghost-b")];
-        for i in 0..9 {
-            nine_subjects.push(subj("domb", &format!("real-{i}")));
+        // t-many has 2 verified subjects more than are kept + 2 missing newer
+        // ones -> the 2 missing MUST NOT take slots, so the newest verified
+        // survive and the oldest, which the first message names; the 2 between
+        // them are truncated with partial=true!
+        const MANY: usize = MAX_SUBJECTS_PER_THREAD + 2;
+        let mut many_subjects = vec![subj("domb", "ghost-a"), subj("domb", "ghost-b")];
+        for i in 0..MANY {
+            many_subjects.push(subj("domb", &format!("real-{i}")));
         }
         script.neighbour_facts.insert(
-            "t-nine".to_owned(),
+            "t-many".to_owned(),
             NeighbourFacts {
-                explicit_subjects: nine_subjects,
+                explicit_subjects: many_subjects,
                 ..NeighbourFacts::default()
             },
         );
@@ -8608,7 +8750,7 @@ mod tests {
         bench.drives.verify_subject(srv_b, "domb", "graph-only-1");
         bench.drives.verify_subject(srv_b, "domb", "dir-1");
         bench.drives.verify_subject(srv_a, "doma", "file-a-1");
-        for i in 0..9 {
+        for i in 0..MANY {
             bench
                 .drives
                 .verify_subject(srv_b, "domb", format!("real-{i}"));
@@ -8619,9 +8761,7 @@ mod tests {
             .expect("t-mix ok");
 
         let conn_gen = bench.companion.connection_generation();
-        let drives_gen = bench.companion.neighbours().drives_gen();
         let binding_rev = bench.drives.binding_revision();
-        let drives_rev = bench.companion.notices().drives_revision();
 
         // Verified subjects survive with EXACT servers (NEVER borrowing srv-a for domb!).
         for (srv, dom, id) in [
@@ -8633,9 +8773,7 @@ mod tests {
                 &target_of(srv, dom, id),
                 ENVIRONMENT,
                 conn_gen,
-                drives_gen,
                 binding_rev,
-                drives_rev,
             );
             assert_eq!(
                 snap.matches.len(),
@@ -8651,9 +8789,7 @@ mod tests {
                 &target_of(wrong_srv, dom, id),
                 ENVIRONMENT,
                 conn_gen,
-                drives_gen,
                 binding_rev,
-                drives_rev,
             );
             assert!(
                 wrong.matches.is_empty(),
@@ -8669,9 +8805,7 @@ mod tests {
                 &target_of(srv_a, "dup", "dup-node"),
                 ENVIRONMENT,
                 conn_gen,
-                drives_gen,
                 binding_rev,
-                drives_rev,
             )
             .matches
             .is_empty());
@@ -8687,45 +8821,438 @@ mod tests {
                     &target_of(srv_b, "domb", "missing-0"),
                     ENVIRONMENT,
                     conn_gen,
-                    drives_gen,
                     binding_rev,
-                    drives_rev,
                 )
                 .matches
                 .is_empty(),
             "previously missing node must not materialize evidence retroactively"
         );
 
-        // 9 verified + 2 missing -> missing take 0 slots; newest 8 verified (real-0..real-7)
-        // survive and real-8 is truncated with partial=true.
+        // Missing take 0 slots; the newest verified survive with the oldest, and
+        // the two before it are truncated with partial=true.
         bench.clock.advance(GLOBAL_COOLDOWN_MS + 1);
-        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t-nine"))
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t-many"))
             .await
-            .expect("t-nine ok");
-        for i in 0..8 {
+            .expect("t-many ok");
+        for i in (0..MAX_SUBJECTS_PER_THREAD - 1).chain([MANY - 1]) {
             let snap = bench.companion.neighbours().snapshot_subjects_for_target(
                 &target_of(srv_b, "domb", &format!("real-{i}")),
                 ENVIRONMENT,
                 conn_gen,
-                drives_gen,
                 binding_rev,
-                drives_rev,
             );
             assert_eq!(snap.matches.len(), 1, "real-{i} must survive");
         }
-        assert!(bench
-            .companion
-            .neighbours()
-            .snapshot_subjects_for_target(
-                &target_of(srv_b, "domb", "real-8"),
+        for i in [MANY - 3, MANY - 2] {
+            let snap = bench.companion.neighbours().snapshot_subjects_for_target(
+                &target_of(srv_b, "domb", &format!("real-{i}")),
                 ENVIRONMENT,
                 conn_gen,
-                drives_gen,
                 binding_rev,
-                drives_rev,
+            );
+            assert!(snap.matches.is_empty(), "real-{i} has no place");
+            assert!(snap.partial);
+        }
+    }
+
+    /// Rows of the drives change all day, by anybody's hand. What a
+    /// conversation was found to say of a node outlives that, the links read
+    /// around it and a lookup under way do not; and once other drives are
+    /// bound, what was found is gone as well.
+    #[tokio::test]
+    async fn a_change_of_rows_keeps_what_was_found_and_nothing_else() {
+        use keeper_ports::companion::{AboutDriveTarget, AboutSubjectLink};
+
+        const SERVER: &str = "https://hq.example";
+        let naming = |id: &str| NeighbourFacts {
+            explicit_subjects: vec![AboutSubjectLink {
+                domain: "work".to_owned(),
+                node_id: id.to_owned(),
+                uri: keeper_link_api::node_link("work", id),
+            }],
+            ..NeighbourFacts::default()
+        };
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t1", "p1", 100)];
+        script
+            .neighbour_facts
+            .insert("t1".to_owned(), naming("first"));
+        let bench = ready_bench(script, Vec::new()).await;
+        bench.drives.set_neighbours_stamp("stamp-1");
+        bench.drives.verify_subject(SERVER, "work", "first");
+        bench.drives.verify_subject(SERVER, "work", "second");
+        let companion = &bench.companion;
+        let slot = companion.neighbours();
+        let about = |id: &str| -> Vec<String> {
+            slot.snapshot_subjects_for_target(
+                &AboutDriveTarget {
+                    server: SERVER.to_owned(),
+                    domain: "work".to_owned(),
+                    node_id: id.to_owned(),
+                },
+                ENVIRONMENT,
+                companion.connection_generation(),
+                bench.drives.binding_revision(),
             )
             .matches
-            .is_empty());
+            .into_iter()
+            .map(|found| found.thread_id)
+            .collect()
+        };
+        let rows_change = || {
+            companion.neighbours_rows_changed();
+            companion.notices().drives_moved();
+        };
+        let open = || {
+            bench.clock.advance(IDENTITY_COOLDOWN_MS + 1);
+            let companion = Arc::clone(companion);
+            tokio::spawn(async move { neighbours(&companion, input(ENVIRONMENT, "t1")).await })
+        };
+
+        soon(open()).await.expect("join").expect("read");
+        assert_eq!(about("first"), ["t1"]);
+        let held = slot.subject_index_stats();
+        rows_change();
+        assert!(
+            lock(&slot.state).cached.is_none(),
+            "its links are read anew"
+        );
+        assert_eq!(about("first"), ["t1"]);
+        assert_eq!(slot.subject_index_stats(), held);
+
+        // It names another node now; rows change while that is read.
+        bench.fake.script(|script| {
+            script
+                .neighbour_facts
+                .insert("t1".to_owned(), naming("second"));
+        });
+        let (entered, release) = bench.drives.hold_resolve_neighbours();
+        let mut entered = Box::pin(entered.notified());
+        entered.as_mut().enable();
+        let reading = open();
+        soon(entered).await;
+        rows_change();
+        release();
+        assert_eq!(soon(reading).await.expect("join"), Err(Fault::Busy));
+        assert_eq!(about("first"), ["t1"]);
+        assert!(about("second").is_empty(), "nothing is told of that read");
+
+        soon(open()).await.expect("join").expect("read again");
+        assert!(about("first").is_empty());
+        assert_eq!(about("second"), ["t1"]);
+
+        companion.neighbours_rebound();
+        assert!(about("second").is_empty(), "other drives are bound");
+        assert_eq!(slot.subject_index_stats().0, 0);
+
+        // Bound anew, before anybody was told.
+        soon(open()).await.expect("join").expect("read once more");
+        assert_eq!(about("second"), ["t1"]);
+        bench.drives.bump_binding_revision();
+        assert!(about("second").is_empty());
+    }
+
+    /// A conversation that goes on takes what was found of it along; any other
+    /// change of its row ends that. What it holds is counted as before.
+    #[test]
+    fn what_was_found_follows_a_conversation_that_goes_on() {
+        let row = |updated_at_ms: u64| ThreadRecord {
+            active: true,
+            ..thread("t1", "p1", updated_at_ms)
+        };
+        let ended = |id: &str, updated_at_ms: u64| ThreadRecord {
+            active: false,
+            finished: Some(FinishedRun {
+                id: id.to_owned(),
+                ended_at_ms: updated_at_ms,
+            }),
+            ..row(updated_at_ms)
+        };
+        let found = |incomplete: bool| {
+            let mut index = SubjectIndex::default();
+            index.replace_thread(
+                1,
+                1,
+                ENVIRONMENT.to_owned(),
+                "t1".to_owned(),
+                SubjectThreadFreshness::from_record(&row(100), false),
+                false,
+                vec![SubjectNodeKey {
+                    server: "https://hq.example".to_owned(),
+                    domain: "work".to_owned(),
+                    node_id: "n1".to_owned(),
+                }],
+                incomplete,
+            );
+            index
+        };
+        let key = (ENVIRONMENT.to_owned(), "t1".to_owned());
+
+        for incomplete in [false, true] {
+            let mut index = found(incomplete);
+            let (was, mutation) = (index.total_bytes, index.mutation_gen);
+            let long = "r".repeat(300);
+            for now in [
+                row(100),
+                row(200),
+                ended("run-1", 200),
+                row(200),
+                ended(&long, 900),
+            ] {
+                assert!(!index.follow_thread(&now), "it is forgotten");
+                let entry = &index.entries[&key];
+                let fresh = SubjectThreadFreshness::from_record(&now, false);
+                assert!(entry.freshness == fresh);
+                assert_eq!(entry.incomplete, incomplete);
+            }
+            assert!(index.total_bytes >= was + long.len(), "its room is counted");
+            assert_eq!(index.mutation_gen, mutation, "it is as much evidence");
+            assert!(!index.follow_thread(&row(900)));
+            assert_eq!(index.total_bytes, was);
+        }
+
+        let archived = ThreadRecord {
+            archived_at_ms: Some(300),
+            ..row(300)
+        };
+        let elsewhere = ThreadRecord {
+            project_id: "p2".to_owned(),
+            ..row(300)
+        };
+        for now in [row(99), archived, elsewhere] {
+            let mut index = found(false);
+            assert!(index.follow_thread(&now));
+            assert!(index.entries.is_empty());
+        }
+        // A whole list says the same, and one without it that it is gone.
+        let listed = |row: &ThreadRecord| {
+            let fresh = SubjectThreadFreshness::from_record(row, false);
+            HashMap::from([("t1".to_owned(), fresh)])
+        };
+        let mut index = found(false);
+        assert!(!index.reconcile_listing(ENVIRONMENT, &listed(&ended("run-1", 500))));
+        assert!(index.reconcile_listing(ENVIRONMENT, &listed(&row(499))));
+        let mut index = found(false);
+        assert!(index.reconcile_listing("another-home", &listed(&row(100))));
+        let mut index = found(false);
+        assert!(index.reconcile_listing(ENVIRONMENT, &HashMap::new()));
+    }
+
+    /// What is not known belongs to one conversation: it makes every answer
+    /// incomplete until that one is read whole or gone, and no longer. For want
+    /// of room it goes first, and only then nobody can say any more which
+    /// conversation it was.
+    #[test]
+    fn what_is_not_known_belongs_to_its_conversation() {
+        let node = |id: &str| SubjectNodeKey {
+            server: "https://hq.example".to_owned(),
+            domain: "work".to_owned(),
+            node_id: id.to_owned(),
+        };
+        let read = |index: &mut SubjectIndex, id: &str, nodes: &[&str], incomplete: bool| {
+            index.replace_thread(
+                1,
+                1,
+                ENVIRONMENT.to_owned(),
+                id.to_owned(),
+                SubjectThreadFreshness::from_record(&thread(id, "p1", 100), false),
+                false,
+                nodes.iter().map(|id| node(id)).collect(),
+                incomplete,
+            );
+        };
+        let about = |index: &mut SubjectIndex, id: &str| {
+            let target = AboutDriveTarget {
+                server: "https://hq.example".to_owned(),
+                domain: "work".to_owned(),
+                node_id: id.to_owned(),
+            };
+            let found = index.snapshot_for_target(&target, ENVIRONMENT, 1, 1);
+            (found.matches.len(), found.partial)
+        };
+
+        let mut index = SubjectIndex::default();
+        read(&mut index, "t-known", &["n1"], false);
+        assert_eq!(about(&mut index, "n1"), (1, false));
+        read(&mut index, "t-long", &[], true);
+        assert_eq!(about(&mut index, "n1"), (1, true));
+        assert_eq!(about(&mut index, "n2"), (0, true));
+        read(&mut index, "t-long", &["n2"], true);
+        assert_eq!(about(&mut index, "n1"), (1, true));
+        assert_eq!(about(&mut index, "n2"), (1, true));
+        read(&mut index, "t-long", &[], false);
+        assert_eq!(about(&mut index, "n1"), (1, false));
+        assert_eq!(index.entries.len(), 1, "nothing is kept of it");
+        read(&mut index, "t-long", &[], true);
+        assert!(index.remove_thread("t-long"));
+        assert_eq!(about(&mut index, "n1"), (1, false));
+
+        read(&mut index, "t-long", &[], true);
+        for i in 2..MAX_SUBJECT_THREADS {
+            read(&mut index, &format!("t-{i}"), &["n3"], false);
+        }
+        assert_eq!(index.entries.len(), MAX_SUBJECT_THREADS);
+        assert!(!index.evicted);
+        read(&mut index, "t-one-more", &["n3"], false);
+        assert_eq!(index.entries.len(), MAX_SUBJECT_THREADS);
+        assert_eq!(about(&mut index, "n1"), (1, true), "t-long made room");
+        assert!(index.evicted);
+        index.clear_all();
+        assert_eq!(about(&mut index, "n1"), (0, false));
+    }
+
+    /// The agent goes on while its conversation is read. Before anything of it
+    /// was asked for, it is read as it stands then; later, nobody is given links
+    /// of a moment that passed, and what its messages name is kept. A
+    /// conversation that did anything else meanwhile leaves nothing, and neither
+    /// does one that went on while keeper itself was switched off, disconnected
+    /// or given other drives.
+    #[tokio::test]
+    async fn a_reading_outlives_a_step_of_the_agent() {
+        #[derive(Clone, Copy, Debug)]
+        enum At {
+            Stamp,
+            Facts,
+            Drives,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            WentOn,
+            WentBack,
+            Moved,
+            Gone,
+            WentOnSwitchedOff,
+            WentOnRebound,
+            WentOnDisconnected,
+        }
+
+        for at in [At::Stamp, At::Facts, At::Drives] {
+            for then in [
+                Then::WentOn,
+                Then::WentBack,
+                Then::Moved,
+                Then::Gone,
+                Then::WentOnSwitchedOff,
+                Then::WentOnRebound,
+                Then::WentOnDisconnected,
+            ] {
+                let mut script = Script::connected();
+                script.projects = vec![
+                    project("p1", Some("/drives/work/repo")),
+                    project("p2", Some("/drives/work/other")),
+                ];
+                script.threads = vec![thread("t1", "p1", 100)];
+                script.neighbour_facts.insert(
+                    "t1".to_owned(),
+                    NeighbourFacts {
+                        explicit_subjects: vec![AboutSubjectLink {
+                            domain: "work".to_owned(),
+                            node_id: "n1".to_owned(),
+                            uri: keeper_link_api::node_link("work", "n1"),
+                        }],
+                        ..NeighbourFacts::default()
+                    },
+                );
+                let bench = ready_bench(script, Vec::new()).await;
+                bench.drives.set_neighbours_stamp("stamp-1");
+                bench
+                    .drives
+                    .verify_subject("https://hq.example", "work", "n1");
+                let slot = bench.companion.neighbours();
+
+                let c = Arc::clone(&bench.companion);
+                let read = async move { neighbours(&c, input(ENVIRONMENT, "t1")).await };
+                let mut held = None;
+                let mut release: Option<Box<dyn FnOnce()>> = None;
+                let reading = match at {
+                    At::Facts => {
+                        held = Some(bench.fake.hold("neighbour_facts"));
+                        let reading = tokio::spawn(read);
+                        soon(bench.fake.called("neighbour_facts", 1)).await;
+                        reading
+                    }
+                    At::Stamp | At::Drives => {
+                        let entered = if matches!(at, At::Stamp) {
+                            let (entered, go) = bench.drives.hold_neighbours_stamp();
+                            release = Some(Box::new(go));
+                            entered
+                        } else {
+                            let (entered, go) = bench.drives.hold_resolve_neighbours();
+                            release = Some(Box::new(go));
+                            entered
+                        };
+                        let mut entered = Box::pin(entered.notified());
+                        entered.as_mut().enable();
+                        let reading = tokio::spawn(read);
+                        soon(entered).await;
+                        reading
+                    }
+                };
+
+                let now_ms = bench.companion.now_ms();
+                let row = match then {
+                    Then::WentBack => thread("t1", "p1", 99),
+                    Then::Moved => thread("t1", "p2", 101),
+                    Then::Gone => thread("t1", "p1", 100),
+                    _ => ThreadRecord {
+                        active: true,
+                        ..thread("t1", "p1", 101)
+                    },
+                };
+                let change = match then {
+                    Then::Gone => Change::RowGone("t1".to_owned()),
+                    _ => Change::Row(Box::new(row.clone())),
+                };
+                bench.companion.listing(|listing| {
+                    let _ = listing.apply(2, change, now_ms);
+                });
+                if then == Then::Gone {
+                    slot.invalidate_thread("t1", now_ms);
+                } else {
+                    slot.invalidate_thread_changed(&row, now_ms);
+                }
+                bench.companion.notices().moved();
+                match then {
+                    Then::WentOnSwitchedOff => bench.switch.turn(false),
+                    Then::WentOnRebound => bench.companion.neighbours_rebound(),
+                    Then::WentOnDisconnected => {
+                        let _ = crate::connect::disconnect(&bench.companion).await;
+                    }
+                    _ => {}
+                }
+                drop(held);
+                if let Some(go) = release {
+                    go();
+                }
+
+                let answer = soon(reading).await.expect("join");
+                let found = slot.subject_index_stats().0;
+                let case = format!("{at:?} {then:?}: {answer:?}");
+                match (at, then) {
+                    (At::Stamp, Then::WentOn) => {
+                        assert!(answer.is_ok(), "{case}");
+                        assert_eq!(found, 1, "{case}");
+                    }
+                    (_, Then::WentOn) => {
+                        assert_eq!(answer, Err(Fault::Busy), "{case}");
+                        assert_eq!(found, 1, "{case}");
+                        assert!(!slot.has_cached(), "{case}");
+                        assert!(!slot.has_in_flight(), "{case}");
+                        let fresh = SubjectThreadFreshness::from_record(&row, false);
+                        assert!(lock(&slot.state)
+                            .subjects
+                            .entries
+                            .values()
+                            .all(|entry| entry.freshness == fresh));
+                    }
+                    _ => {
+                        assert!(answer.is_err(), "{case}");
+                        assert_eq!(found, 0, "{case}");
+                    }
+                }
+            }
+        }
     }
 
     /// Story 3.4: A stalled settings database reader (`Switch::on`) never
@@ -9126,11 +9653,11 @@ mod tests {
             heap
         };
 
-        // 1. > 8 subjects on one thread truncates to 8 and marks partial.
-        let many: Vec<SubjectNodeKey> = (0..12).map(|i| key(&format!("n-{i}"))).collect();
+        // 1. More subjects on one thread than are kept truncates and marks partial.
+        let many: Vec<SubjectNodeKey> = (0..MAX_SUBJECTS_PER_THREAD + 4)
+            .map(|i| key(&format!("n-{i}")))
+            .collect();
         idx.replace_thread(
-            0,
-            0,
             0,
             0,
             ENVIRONMENT.to_owned(),
@@ -9139,9 +9666,8 @@ mod tests {
             false,
             many,
             false,
-            false,
         );
-        assert!(idx.partial);
+        assert!(idx.entries.values().all(|entry| entry.incomplete));
         assert_eq!(
             idx.entries
                 .get(&(ENVIRONMENT.to_owned(), "t-many".to_owned()))
@@ -9152,13 +9678,13 @@ mod tests {
         );
         assert_eq!(idx.total_bytes, independent_retained_bytes(&idx));
         assert!(idx.total_bytes <= MAX_SUBJECT_INDEX_BYTES);
+        // Twenty such conversations fit beside each other.
+        assert!(idx.total_bytes * 20 <= MAX_SUBJECT_INDEX_BYTES);
 
         // 2. 64-thread LRU eviction: insert t0..t63, touch t0, insert t64 -> t1 evicted, t0 kept!
         idx.clear_all();
         for i in 0..MAX_SUBJECT_THREADS {
             idx.replace_thread(
-                0,
-                0,
                 0,
                 0,
                 ENVIRONMENT.to_owned(),
@@ -9167,16 +9693,13 @@ mod tests {
                 false,
                 vec![key(&format!("node-{i}"))],
                 false,
-                false,
             );
             assert!(independent_retained_bytes(&idx) <= MAX_SUBJECT_INDEX_BYTES);
         }
         assert_eq!(idx.entries.len(), MAX_SUBJECT_THREADS);
-        assert!(!idx.partial);
+        assert!(!idx.evicted);
         idx.touch(ENVIRONMENT, "t-000");
         idx.replace_thread(
-            0,
-            0,
             0,
             0,
             ENVIRONMENT.to_owned(),
@@ -9185,10 +9708,9 @@ mod tests {
             false,
             vec![key("node-64")],
             false,
-            false,
         );
         assert_eq!(idx.entries.len(), MAX_SUBJECT_THREADS);
-        assert!(idx.partial);
+        assert!(idx.evicted);
         assert!(independent_retained_bytes(&idx) <= MAX_SUBJECT_INDEX_BYTES);
         assert!(
             idx.entries
@@ -9220,8 +9742,6 @@ mod tests {
             idx.replace_thread(
                 0,
                 0,
-                0,
-                0,
                 max_env.clone(),
                 format!("{}-{i:02}", "t".repeat(500)),
                 SubjectThreadFreshness {
@@ -9234,7 +9754,6 @@ mod tests {
                 false,
                 subjects,
                 false,
-                false,
             );
             let actual = independent_retained_bytes(&idx);
             assert_eq!(idx.total_bytes, actual);
@@ -9243,15 +9762,13 @@ mod tests {
                 "independent retained bytes exceeded 256 KiB: {actual}"
             );
         }
-        assert!(idx.partial);
+        assert!(idx.evicted);
         assert!(idx.entries.len() < 64);
 
         // Many 1-element buckets with maximal thread/project/server/node keys.
         idx.clear_all();
         for i in 0..64 {
             idx.replace_thread(
-                0,
-                0,
                 0,
                 0,
                 max_env.clone(),
@@ -9270,7 +9787,6 @@ mod tests {
                     node_id: format!("{max_node}-{i:02}"),
                 }],
                 false,
-                false,
             );
             let actual = independent_retained_bytes(&idx);
             assert_eq!(idx.total_bytes, actual);
@@ -9287,19 +9803,14 @@ mod tests {
         idx.replace_thread(
             0,
             0,
-            0,
-            0,
             ENVIRONMENT.to_owned(),
             "t-live-keep".to_owned(),
             fresh("p1", 10),
             false,
             vec![key("n1")],
             false,
-            false,
         );
         idx.replace_thread(
-            0,
-            0,
             0,
             0,
             ENVIRONMENT.to_owned(),
@@ -9308,11 +9819,8 @@ mod tests {
             false,
             vec![key("n1")],
             false,
-            false,
         );
         idx.replace_thread(
-            0,
-            0,
             0,
             0,
             ENVIRONMENT.to_owned(),
@@ -9323,7 +9831,6 @@ mod tests {
             },
             true,
             vec![key("n1")],
-            false,
             false,
         );
         assert!(idx.mutation_gen > gen_before);

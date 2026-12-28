@@ -1509,6 +1509,46 @@ async fn what_arrives_is_asked_of_keeperd() {
     drop(headless.stop().await);
 }
 
+/// The switch on a device without a record among the person's, over the window's own two
+/// calls: the drives with a folder here are listed without their records, one that is
+/// turned on waits for them, and a drive that is not theirs is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_switch_of_a_device_without_a_record_is_keeperds() {
+    let (_dir, headless, channel, _folder) = attached_with_a_drive().await;
+    let listed = || async {
+        let answer = call(&channel, "arrivals_unbound", json!({})).await;
+        answer.map(|answer| (answer[0].clone(), answer[1][0].clone()))
+    };
+    let mut first = listed().await;
+    for _ in 0..100 {
+        if first.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        first = listed().await;
+    }
+    let (waits, drive) = first.expect("listed once keeperd has looked");
+    assert_eq!((waits, &drive["name"]), (Value::Null, &json!("tg")));
+    assert_eq!(drive["place"], Value::Null);
+
+    let ask = |drive: Value, on: bool| {
+        let args = json!({"drive": drive, "transcribes": on, "machine": "a".repeat(64)});
+        call(&channel, "arrivals_ask", args)
+    };
+    let refused = ask(json!("files-of-somebody-else"), true).await;
+    let refused = refused.expect_err("not one of theirs");
+    assert!(refused["detail"]
+        .to_string()
+        .contains("not one of your own"));
+    ask(drive["id"].clone(), true).await.expect("turned on");
+    let place = listed().await.expect("listed").1["place"].clone();
+    assert_eq!(place, json!({"asked": {"over": false}}));
+    ask(drive["id"].clone(), false).await.expect("turned off");
+    assert_eq!(listed().await.expect("listed").1["place"], Value::Null);
+    drop(channel);
+    drop(headless.stop().await);
+}
+
 /// P1-REQ-01 in daemon mode: CLI and MCP cannot call `home_choose`; the
 /// window's `window.call` reaches `keeperd` and answers from `Hq::home_choose`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

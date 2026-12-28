@@ -84,6 +84,8 @@ class Whole(World):
     """A keeper past its first run, with a drive on it, and its own page in sight."""
 
     size = 1416, 910
+    # The drive's server. Here nobody answers.
+    harbor = "http://127.0.0.1:9"
 
     def __init__(self, options):
         super().__init__(options)
@@ -124,11 +126,17 @@ class Whole(World):
         # Its page is slow to begin on a machine with much to do.
         wait("the window's size", sized, 40)
 
+    def replica(self):
+        """Where keeper has the drive's rows on this device."""
+        of = self.harbor.removeprefix("http://").replace(":", "_")
+        name = f"{of}-{hashlib.sha256(self.harbor.encode()).hexdigest()[:32]}"
+        return self.home / "data/dev.tgorka.keeper/hq/servers" / name / DRIVE / f"{ACTOR}.sqlite"
+
     def settle_in(self):
         """keeper's data as a device has it that is set up and holds one drive."""
         data = self.home / "data/dev.tgorka.keeper"
         data.mkdir(parents=True, mode=0o700)
-        server = "http://127.0.0.1:9"
+        server = self.harbor
         with sqlite3.connect(data / "keeper.db") as settings:
             settings.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             settings.executemany(
@@ -144,12 +152,10 @@ class Whole(World):
         secrets = self.home / "secrets.json"
         secrets.write_text(json.dumps({f"agents-server/{server}": json.dumps(device)}))
         secrets.chmod(0o600)
-        name = f"127.0.0.1_9-{hashlib.sha256(server.encode()).hexdigest()[:32]}"
-        folder = data / "hq/servers" / name / DRIVE
-        folder.mkdir(parents=True, mode=0o700)
+        self.replica().parent.mkdir(parents=True, mode=0o700)
         assert self.seed, "the whole keeper's scenarios need --seed"
         subprocess.run(
-            [self.seed, folder / f"{ACTOR}.sqlite", DRIVE, "c1"],
+            [self.seed, self.replica(), DRIVE, "c1"],
             input=json.dumps(drive_rows()),
             text=True,
             check=True,
