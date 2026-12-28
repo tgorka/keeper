@@ -235,6 +235,7 @@ import { useBarRoom } from "./search-room";
 import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
+import { meet, talkBounds } from "./talk/talk-bounds";
 import type { TalkHostProps, TalkState } from "./talk/talk-host";
 import { LaterTalk } from "./talk/talk-later";
 import type { TopicAsk, TopicState } from "./topics";
@@ -660,9 +661,11 @@ function JourneyMap(
   const connected = browsing && !filed && subject?.connections;
   const counts = useRowLinks(browsing && !filed && !connected ? atlas : null, finder.results);
   const links = counts?.button;
-  /** The open conversation stands where the preview and the neighbours do. */
-  const talking = writing !== null && props.talkOpen;
-  const { flags: flagBoxes, room } = useMemo(
+  /** On a map too small for the writing stone the open conversation lies over the right bank. */
+  const lies = writing === null && props.talkOpen && !talkHidden;
+  /** It stands where the preview and the neighbours do. */
+  const talking = lies || (writing !== null && props.talkOpen);
+  const { flags: flagsLaid, room } = useMemo(
     () =>
       writing
         ? { flags: writing.flags, room: null }
@@ -675,6 +678,11 @@ function JourneyMap(
           }),
     [size, filled, rightSlots, sources, bottomReserve, writing],
   );
+  const flagBoxes = useMemo(() => {
+    if (!lies) return flagsLaid;
+    const talk = talkBounds(null, size, bottomReserve);
+    return flagsLaid.map((box) => (box !== null && meet(box, talk) ? null : box));
+  }, [lies, flagsLaid, size, bottomReserve]);
   const slotCount = browsing ? 1 : Math.min(rightSlots, room?.right.slots ?? rightSlots);
   useLayoutEffect(() => onBankShown(slotCount), [onBankShown, slotCount]);
   const wheelAccum = useRef(0);
@@ -1497,6 +1505,7 @@ function JourneyMap(
           }
         />
         {showBankTrack &&
+          !talking &&
           bankMetrics !== null &&
           (() => {
             const jumpTrack = (track: Element, y: number) =>

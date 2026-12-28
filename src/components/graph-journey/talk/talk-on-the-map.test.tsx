@@ -14,6 +14,8 @@ import type { PlaceVm } from "../places/contract";
 import { FEATURE_STONE } from "../pressed";
 import RiverView from "../river-view";
 import type { JourneyShell } from "../shell-port";
+import { talkBounds } from "./talk-bounds";
+import { TALK } from "./talk-later";
 
 beforeAll(() => FEATURE_STONE.load());
 
@@ -141,6 +143,36 @@ describe("the conversation on the map", () => {
     await waitFor(() =>
       expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0),
     );
+  });
+
+  it("has nothing of the map drawn over it where it lies on the right bank (950 px window)", async () => {
+    planeSize = { width: 795, height: 972 };
+    await open([...others(), COMPANION]);
+    const flagged = () =>
+      [...document.querySelectorAll<HTMLElement>(".place-flag")].map(({ style }) => ({
+        left: Number.parseFloat(style.left),
+        right: Number.parseFloat(style.left) + Number.parseFloat(style.width),
+      }));
+    const pager = () => document.querySelector(".journey-bank-pager");
+    await waitFor(() => expect(pager()).toBeInTheDocument());
+    const before = flagged();
+    const { left } = talkBounds(null, planeSize, 0);
+    expect(before.some(({ right }) => right > left)).toBe(true);
+    // So small a map has no line for it: the key is heard once its part has come.
+    await act(() => TALK.load());
+    key();
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    expect(pager()).toBeNull();
+    // Nor what would be seen through it: the neighbours, as on a map where it has their place.
+    expect(document.querySelectorAll('[data-place="right"]')).toHaveLength(0);
+    // Those beside it stay, and all are there again once it is folded.
+    expect(flagged().length).toBeGreaterThan(0);
+    for (const { right } of flagged()) expect(right).toBeLessThanOrEqual(left);
+    key();
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(flagged()).toEqual(before);
+    expect(pager()).toBeInTheDocument();
+    expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0);
   });
 
   it("goes along where the person walks, and is about what is before them", async () => {
