@@ -223,6 +223,13 @@ pub struct ActionEmitInput {
     pub event: String,
     /// The action's explicitly bound context, and nothing else.
     pub context: Map<String, Value>,
+    /// Optional account and panel document turn token from `a2ui.typed_get`.
+    /// Required when the component's event context reads from `/draft`; when
+    /// present, verified against the current signed-in account and live panel
+    /// document before appending, refusing mismatches with `CONFLICT`
+    /// (`a2ui_typed_owner_changed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
 }
 
 /// `a2ui.action_emit`'s answer, identical on a replay.
@@ -247,6 +254,11 @@ pub struct StateExportInput {
     /// their canonical text, each once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// Include what the person had typed on this panel and not sent, the
+    /// person's alone to choose; off by default. Secret fields are never
+    /// written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_typed: Option<bool>,
 }
 
 impl From<SurfaceInput> for StateExportInput {
@@ -255,6 +267,7 @@ impl From<SurfaceInput> for StateExportInput {
             surface_id: input.surface_id,
             owner_token: input.owner_token,
             tags: None,
+            include_typed: None,
         }
     }
 }
@@ -338,6 +351,8 @@ pub enum SavedPart {
     State,
     /// The last changes of `/state`; what was there before them is read.
     LastChanges,
+    /// Unsent typed text for the signed-in account.
+    Typed,
 }
 
 /// A panel as it is now, beside a saved state of it.
@@ -422,6 +437,10 @@ pub struct KeptListInput {
     pub panel_id: Option<String>,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// `a2ui.kept_list`'s answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
@@ -433,6 +452,11 @@ pub struct KeptListOutput {
     /// Each stays where it lies, and its id with it, until it can be kept or the
     /// person removes it.
     pub left: Vec<LeftPanel>,
+    /// How many kept states holding unsent typed text for the signed-in
+    /// account were dropped under a storage bound, so nothing typed vanishes
+    /// without notice.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub typed_dropped: u64,
 }
 
 /// A stored panel keeper can neither draw nor keep.
@@ -478,6 +502,10 @@ pub struct KeptPanel {
     /// It was kept as it lay in the store, not as JSON. `a2ui.state_check` says
     /// whether it can be drawn.
     pub raw: bool,
+    /// True when this kept state holds unsent typed text for the current
+    /// signed-in account.
+    #[serde(default)]
+    pub has_typed: bool,
     /// The surfaces of its `panel_id` it can be put in the place of, a dismissed
     /// one that still has its row among them.
     pub here: Vec<String>,
@@ -512,4 +540,63 @@ pub struct KeptRemoveOutput {
     /// and runs once readers release it. Omitted once disk erasure finishes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub erasure_pending: bool,
+}
+
+/// `a2ui.typed_keep`'s input: persist what the person has typed on a panel
+/// (keyed by `/draft/...` pointers) on this device alone, under the current
+/// signed-in account. An empty map clears this account's typed text for the
+/// panel and erases it from disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TypedKeepInput {
+    pub surface_id: String,
+    /// Unsent typed values keyed by RFC 6901 `/draft/...` pointers. Secret
+    /// fields are stripped and never stored.
+    pub typed: Map<String, Value>,
+    /// The required token returned by `a2ui.typed_get` for the active account
+    /// and panel document generation. Omitting this field is refused with
+    /// `INVALID_ARGUMENT`; an unknown or stale token is refused with
+    /// `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is written.
+    pub turn: u64,
+}
+
+/// `a2ui.typed_keep`'s answer, returned only after the write is committed
+/// durably to disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TypedKeepOutput {
+    pub surface_id: String,
+    /// The current account and document turn token after the commit.
+    pub turn: u64,
+    /// True when clearing typed text could not rewrite freed pages off disk
+    /// yet because another reader held the database open; the rewrite stays
+    /// owed and runs once readers release it. Omitted once disk erasure
+    /// finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erasure_pending: bool,
+}
+
+/// `a2ui.typed_get`'s input: read the current signed-in account's unsent typed
+/// text for a live panel on this device alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TypedGetInput {
+    pub surface_id: String,
+}
+
+/// `a2ui.typed_get`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TypedGetOutput {
+    pub surface_id: String,
+    /// The current signed-in account's unsent typed values keyed by
+    /// `/draft/...` pointers; empty when none is kept.
+    pub typed: Map<String, Value>,
+    /// The active account and panel document turn token to pass back to
+    /// `a2ui.typed_keep`.
+    pub turn: u64,
 }

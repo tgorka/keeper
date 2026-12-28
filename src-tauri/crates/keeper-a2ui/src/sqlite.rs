@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use keeper_a2ui_api::{
     ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PeerId, PortError, RemoteCallback,
-    SnapshotRow, StateBackend, StoredSurface, SurfaceRow,
+    SnapshotRow, StateBackend, StoredSurface, SurfaceRow, TypedOwner,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -136,6 +136,32 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     INSERT INTO meta (key, value) VALUES ('kept_wipe_owed', 2);
     ALTER TABLE surface ADD COLUMN unread_restore INTEGER NOT NULL DEFAULT 0;",
+    // v8 (Story 1.4, AD-18): unsent typed text on this device alone, isolated
+    // by authoritative owner `(owner_server, owner_person)`, carried with kept
+    // states on cascade, and never read by any replicating backend.
+    "CREATE TABLE IF NOT EXISTS typed (
+        surface_id TEXT NOT NULL REFERENCES surface ON DELETE CASCADE,
+        owner_server TEXT NOT NULL,
+        owner_person TEXT NOT NULL,
+        typed TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (surface_id, owner_server, owner_person)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS kept_typed (
+        kept_seq INTEGER NOT NULL REFERENCES kept ON DELETE CASCADE,
+        owner_server TEXT NOT NULL,
+        owner_person TEXT NOT NULL,
+        typed TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        PRIMARY KEY (kept_seq, owner_server, owner_person)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS kept_typed_dropped (
+        owner_server TEXT NOT NULL,
+        owner_person TEXT NOT NULL,
+        count INTEGER NOT NULL,
+        PRIMARY KEY (owner_server, owner_person)
+    ) STRICT;",
 ];
 
 /// How long a statement waits for another connection.
@@ -261,35 +287,90 @@ impl LocalSqliteBackend {
     }
 
     /// One `IMMEDIATE` transaction: every change or none; `arrived` marks
-    /// the blobs it stores as a replica's, and the deltas it appends record
-    /// `created_ms` as when they were written.
+    /// the blobs it stores as a replica's, the deltas it appends record
+    /// `created_ms` as when they were written, and `guard` (when provided) runs
+    /// inside the write transaction immediately before `COMMIT`.
     fn commit_as(
         &self,
         changes: &[Change],
         arrived: bool,
         created_ms: Option<u64>,
+        guard: Option<&dyn Fn() -> Result<(), PortError>>,
     ) -> Result<(), PortError> {
         let mut conn = self.conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
+        let mut removed_any = false;
         for change in changes {
-            apply(&tx, change, arrived, created_ms)?;
+            removed_any |= apply(&tx, change, arrived, created_ms)?;
+        }
+        if let Some(guard) = guard {
+            guard()?;
         }
         tx.commit().map_err(storage)?;
         // The changes are durable: a log that cannot be cut now is no failure of
         // theirs.
-        if changes.iter().any(removes) || self.log_owed.load(Ordering::SeqCst) {
+        if removed_any || self.log_owed.load(Ordering::SeqCst) {
             self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    fn remove_kept_with_guard(
+        &self,
+        kept_id: &str,
+        owner: &TypedOwner,
+        guard: Option<&dyn Fn() -> Result<(), PortError>>,
+    ) -> Result<u64, PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let removed = kept::remove(&tx, kept_id, owner)?;
+        if let Some(guard) = guard {
+            guard()?;
+        }
+        tx.commit().map_err(storage)?;
+        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        Ok(removed)
+    }
+
+    fn remove_kept_of_with_guard(
+        &self,
+        panel_id: &str,
+        owner: &TypedOwner,
+        guard: Option<&dyn Fn() -> Result<(), PortError>>,
+    ) -> Result<u64, PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let removed = kept::remove_of(&tx, panel_id, owner)?;
+        if let Some(guard) = guard {
+            guard()?;
+        }
+        tx.commit().map_err(storage)?;
+        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        Ok(removed)
     }
 
     /// [`StateBackend::commit`] at `now_ms`: the deltas it appends record it,
     /// so a replicating backend sends each one with the same
     /// `created_at_ms` every time.
     pub(crate) fn commit_at(&self, changes: &[Change], now_ms: u64) -> Result<(), PortError> {
-        self.commit_as(changes, false, Some(now_ms))
+        self.commit_as(changes, false, Some(now_ms), None)
+    }
+
+    /// As [`LocalSqliteBackend::commit_at`], running `guard` inside the
+    /// `BEGIN IMMEDIATE` transaction immediately before `COMMIT`.
+    pub(crate) fn commit_at_guarded(
+        &self,
+        changes: &[Change],
+        now_ms: u64,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        self.commit_as(changes, false, Some(now_ms), Some(guard))
     }
 
     /// Clear the tombstone the floors of `surface_ids` keep: surfaces
@@ -420,12 +501,16 @@ fn removes(change: &Change) -> bool {
         | Change::RemoveKept { .. }
         | Change::RemoveKeptOf { .. }
         | Change::RemoveLeft { .. }
-        | Change::ExpireKept { .. } => true,
+        | Change::ExpireKept { .. }
+        | Change::DeleteTyped { .. }
+        | Change::ClearSurfaceTyped { .. }
+        | Change::StripTypedSecrets { .. } => true,
         Change::PutSurface(_)
         | Change::ReplaceState { .. }
         | Change::AppendDelta { .. }
         | Change::AppendAction { .. }
-        | Change::DropActions { .. } => false,
+        | Change::DropActions { .. }
+        | Change::PutTyped { .. } => false,
     }
 }
 
@@ -501,8 +586,10 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
             MIGRATIONS.len()
         )));
     }
-    if applied == MIGRATIONS.len() {
+    if applied >= 7 {
         ensure_v7_kept_content_columns(&tx)?;
+    }
+    if applied == MIGRATIONS.len() {
         return tx.commit().map_err(storage);
     }
     for step in &MIGRATIONS[applied..] {
@@ -713,13 +800,15 @@ fn folds_own(tx: &Transaction<'_>, surface_id: &str, covered: usize) -> Result<b
 }
 
 /// Apply `change`; `arrived` marks the blobs it stores as a replica's, and
-/// a delta it appends records `created_ms`.
+/// a delta it appends records `created_ms`. Returns `true` when the change
+/// removed or replaced data whose old pages should be checkpointed out of the
+/// WAL.
 fn apply(
     tx: &Transaction<'_>,
     change: &Change,
     arrived: bool,
     created_ms: Option<u64>,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     match change {
         Change::PutSurface(row) => {
             tx.prepare_cached(&format!(
@@ -857,22 +946,40 @@ fn apply(
             .map_err(storage)?;
         }
         Change::KeepState(state) => kept::keep(tx, state)?,
-        Change::TakeKept { kept_id } => kept::take(tx, kept_id)?,
-        Change::RemoveKept { kept_id } => {
-            let _ = kept::remove(tx, kept_id)?;
+        Change::TakeKept { kept_id, owner } => kept::take(tx, kept_id, owner)?,
+        Change::RemoveKept { kept_id, owner } => {
+            let _ = kept::remove(tx, kept_id, owner)?;
         }
-        Change::RemoveKeptOf { panel_id } => {
-            let _ = kept::remove_of(tx, panel_id)?;
+        Change::RemoveKeptOf { panel_id, owner } => {
+            let _ = kept::remove_of(tx, panel_id, owner)?;
         }
-        Change::RemoveLeft { surface_id } => {
+        Change::RemoveLeft { surface_id, owner } => {
+            kept::ensure_left_removable(tx, surface_id, owner)?;
             raise_floor(tx, surface_id, false)?;
             tx.execute("DELETE FROM surface WHERE surface_id = ?1", [surface_id])
                 .map_err(storage)?;
             kept::left_is_removed(tx)?;
         }
         Change::ExpireKept { now_ms } => kept::expire(tx, *now_ms)?,
+        Change::PutTyped {
+            surface_id,
+            owner,
+            typed,
+            bytes,
+            updated_at_ms,
+        } => {
+            return kept::put_typed(tx, surface_id, owner, typed, *bytes, *updated_at_ms);
+        }
+        Change::DeleteTyped { surface_id, owner } => kept::delete_typed(tx, surface_id, owner)?,
+        Change::ClearSurfaceTyped { surface_id } => kept::clear_surface_typed(tx, surface_id)?,
+        Change::StripTypedSecrets {
+            surface_id,
+            secret_paths,
+        } => {
+            return kept::strip_surface_typed_secrets(tx, surface_id, secret_paths);
+        }
     }
-    Ok(())
+    Ok(removes(change))
 }
 
 impl StateBackend for LocalSqliteBackend {
@@ -915,36 +1022,60 @@ impl StateBackend for LocalSqliteBackend {
             .collect()
     }
 
-    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
+    fn kept(&self, now_ms: u64, owner: &TypedOwner) -> Result<Vec<KeptRow>, PortError> {
         let conn = self.conn()?;
-        kept::all(&conn, now_ms)
+        kept::all(&conn, now_ms, owner)
     }
 
-    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
+    fn kept_whole(
+        &self,
+        kept_id: &str,
+        now_ms: u64,
+        owner: &TypedOwner,
+    ) -> Result<Option<KeptWhole>, PortError> {
         let conn = self.conn()?;
-        kept::whole(&conn, kept_id, now_ms)
+        kept::whole(&conn, kept_id, now_ms, owner)
     }
 
-    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
-        let mut conn = self.conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let removed = kept::remove(&tx, kept_id)?;
-        tx.commit().map_err(storage)?;
-        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
-        Ok(removed)
+    fn typed_get(&self, surface_id: &str, owner: &TypedOwner) -> Result<Option<String>, PortError> {
+        let conn = self.conn()?;
+        kept::typed_get(&conn, surface_id, owner)
     }
 
-    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
-        let mut conn = self.conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let removed = kept::remove_of(&tx, panel_id)?;
-        tx.commit().map_err(storage)?;
-        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
-        Ok(removed)
+    fn surface_typed_raw(&self, surface_id: &str) -> Result<Vec<Option<String>>, PortError> {
+        let conn = self.conn()?;
+        kept::surface_typed_raw(&conn, surface_id)
+    }
+
+    fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
+        let conn = self.conn()?;
+        kept::typed_dropped(&conn, owner)
+    }
+
+    fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+        self.remove_kept_with_guard(kept_id, owner, None)
+    }
+
+    fn remove_kept_guarded(
+        &self,
+        kept_id: &str,
+        owner: &TypedOwner,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<u64, PortError> {
+        self.remove_kept_with_guard(kept_id, owner, Some(guard))
+    }
+
+    fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+        self.remove_kept_of_with_guard(panel_id, owner, None)
+    }
+
+    fn remove_kept_of_guarded(
+        &self,
+        panel_id: &str,
+        owner: &TypedOwner,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<u64, PortError> {
+        self.remove_kept_of_with_guard(panel_id, owner, Some(guard))
     }
 
     /// `secure_delete` overwrites a cell that is deleted, and not what is left of
@@ -1020,20 +1151,29 @@ impl StateBackend for LocalSqliteBackend {
 
     /// One `IMMEDIATE` transaction: every change or none.
     fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
-        self.commit_as(changes, false, None)
+        self.commit_as(changes, false, None, None)
+    }
+
+    /// One `IMMEDIATE` transaction guarded immediately before `COMMIT`.
+    fn commit_guarded(
+        &self,
+        changes: &[Change],
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        self.commit_as(changes, false, None, Some(guard))
     }
 
     /// As [`StateBackend::commit`], its blobs marked as a replica's.
     fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
-        self.commit_as(changes, true, None)
+        self.commit_as(changes, true, None, None)
     }
 
     /// No remote side: nothing arrives, so the callback is never called.
     fn on_remote(&self, _callback: RemoteCallback) {}
 }
 
-/// Take a store's file back to schema `version` (5 or 6), with everything in it:
-/// what a keeper of before left. Its columns are held against those that
+/// Take a store's file back to schema `version` (5, 6 or 7), with everything in
+/// it: what a keeper of before left. Its columns are held against those that
 /// version's own steps make.
 #[cfg(test)]
 pub(crate) fn back_to(version: usize, data_dir: &Path) {
@@ -1051,12 +1191,16 @@ pub(crate) fn back_to(version: usize, data_dir: &Path) {
         before.execute_batch(step).expect("a step");
     }
     let conn = Connection::open(data_dir.join(DIR).join(FILE)).expect("the file");
-    conn.execute_batch(
-        "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept; \
-         ALTER TABLE surface DROP COLUMN unread_restore; \
-         DELETE FROM meta WHERE key LIKE 'kept_%';",
-    )
-    .expect("back to v6");
+    conn.execute_batch("DROP TABLE kept_typed_dropped; DROP TABLE kept_typed; DROP TABLE typed;")
+        .expect("back to v7");
+    if version < 7 {
+        conn.execute_batch(
+            "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept; \
+             ALTER TABLE surface DROP COLUMN unread_restore; \
+             DELETE FROM meta WHERE key LIKE 'kept_%';",
+        )
+        .expect("back to v6");
+    }
     if version < 6 {
         conn.execute_batch(
             "ALTER TABLE surface DROP COLUMN restored; \
@@ -1622,7 +1766,7 @@ mod tests {
         }
 
         let json_whole = backend
-            .kept_whole("json-1", 1_766_016_000_000)
+            .kept_whole("json-1", 1_766_016_000_000, &TypedOwner::local_unpaired())
             .expect("read json")
             .expect("present");
         assert!(!json_whole.state_lost);
@@ -1630,7 +1774,7 @@ mod tests {
         assert_eq!(json_whole.undo_target, None);
 
         let raw_whole = backend
-            .kept_whole("raw-1", 1_766_016_000_000)
+            .kept_whole("raw-1", 1_766_016_000_000, &TypedOwner::local_unpaired())
             .expect("read raw")
             .expect("present");
         assert!(
