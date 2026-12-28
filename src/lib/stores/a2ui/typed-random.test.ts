@@ -174,7 +174,10 @@ async function session(kind: Kind, seed: number): Promise<void> {
         // What a refused save says of a lock hides nothing: the person sees their own words on.
         const { code } = error as { code?: string };
         const shut = code === "UNAVAILABLE" && operation !== "a2ui.typed_keep";
-        if (gone.get(panel) === document && (shut || code === "CONFLICT")) hears(span);
+        // A turn that was over already, as the page knows, is refused with no news in it.
+        const isOver =
+          code === "CONFLICT" && (input as { turn?: number }).turn === turnOf.get(panel);
+        if (gone.get(panel) === document && (shut || isOver)) hears(span);
         throw error;
       } finally {
         if (typed) inFlight.set(panel, (inFlight.get(panel) as number) - 1);
@@ -219,7 +222,15 @@ async function session(kind: Kind, seed: number): Promise<void> {
   const model = new Map<Panel, Map<Field, string>>(PANELS.map((panel) => [panel, new Map()]));
   let number = 0;
   /** Everything typed, with how much was said to be lost by then. */
-  const words: { panel: Panel; field: Field; text: string; who: string; losses: number }[] = [];
+  const words: {
+    panel: Panel;
+    field: Field;
+    text: string;
+    who: string;
+    /** What stood in the field for whoever typed over it. */
+    over: unknown;
+    losses: number;
+  }[] = [];
   const shown = (panel: Panel) => draftToTyped(mirror.draft(panel), new Set());
   const isRead = (panel: Panel) => shown(panel)[MARK] !== undefined;
   /** Whether the page has the form, and not only an empty panel. */
@@ -268,6 +279,7 @@ async function session(kind: Kind, seed: number): Promise<void> {
       ? ""
       : `${person()}@${spans.length - 1}#${secret ? "secret" : ""}${number}`;
     steps.push(`type ${panel} ${field} = "${text}"`);
+    const over = shown(panel)[`/draft/${field}`];
     const draft = (mirror.draft(panel) ?? {}) as Record<string, unknown>;
     const [container, index] = field.split("/");
     if (index === undefined) {
@@ -279,7 +291,7 @@ async function session(kind: Kind, seed: number): Promise<void> {
     }
     mirror.rememberDraft(panel, draft, mirror.draftGeneration(panel));
     if (secret) return;
-    words.push({ panel, field, text, who: person(), losses });
+    words.push({ panel, field, text, who: person(), over, losses });
     if (empties) model.get(panel)?.delete(field);
     else model.get(panel)?.set(field, text);
   };
@@ -399,8 +411,9 @@ async function session(kind: Kind, seed: number): Promise<void> {
         () => {
           const panel = dice.pick(PANELS);
           // Rust goes on above the revisions the former one had; the stand-in begins at one again, which
-          // a page that waits for a lost batch would take for something old.
-          if (mirror.store.getState().surfaces[panel]?.resyncing) return;
+          // a page that missed a batch would take for something old.
+          const drawn = mirror.store.getState().surfaces[panel];
+          if (drawn?.resyncing || drawn?.revision !== store.agent.peek(panel)?.revision) return;
           steps.push(`${panel} is another document`);
           const missed = dice.chance(0.5);
           if (missed) store.dropNextBatch();
@@ -445,6 +458,9 @@ async function session(kind: Kind, seed: number): Promise<void> {
     store.setOwner("ana");
   }
   for (const panel of PANELS) draw(panel);
+  await settle(6_000);
+  // Once more, for a page whose question for a lost batch was lost as well.
+  for (const panel of PANELS) draw(panel);
   if (kind !== "calm") {
     hears(spans.length - 1);
     mirror.invalidateAccount();
@@ -461,7 +477,7 @@ async function session(kind: Kind, seed: number): Promise<void> {
   for (const [i, { panel, field, text, who, losses: before }] of words.entries()) {
     const later = words
       .slice(i + 1)
-      .some((w) => w.panel === panel && w.field === field && w.who === who);
+      .some((w) => w.panel === panel && w.field === field && (w.who === who || w.over === text));
     const free =
       text === "" || later || accepted.has(text) || (field === "pin" && everSecret.has(panel));
     if (!free && losses === before && !isKept(panel, `/draft/${field}`, text))
@@ -474,8 +490,9 @@ async function session(kind: Kind, seed: number): Promise<void> {
     if (everSecret.has(panel)) delete disk["/draft/pin"];
     const seen = shown(panel);
     // The first person known may have saved over it: then it went to the kept states (D-125).
-    if (mirror.store.getState().surfaces[panel]?.pendingActionId !== null)
-      fail(`a button of ${panel} rests for good`);
+    const drawn = mirror.store.getState().surfaces[panel];
+    if (drawn === undefined) fail(`${panel} is not on the page in the end`);
+    if (drawn?.pendingActionId !== null) fail(`a button of ${panel} rests for good`);
     if (seen[MARK] === undefined && !isKept(panel, MARK, `${person()}@0#mark`))
       fail(`${panel} does not show in the end what is on the disk`);
     for (const [pointer, text] of Object.entries(disk)) {

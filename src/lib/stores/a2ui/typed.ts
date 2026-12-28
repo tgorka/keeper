@@ -110,7 +110,7 @@ const newPanel = (id: string) => ({
   id,
   /** The turn `typed` belongs to: the last one a batch or an answer named. */
   turn: undefined as number | undefined,
-  /** The turns it had before: an answer that names one is only late. */
+  /** The turns that are over, also `turn` where Rust refused it: an answer that names one is only late. */
   past: new Set<number | undefined>(),
   /**
    * `hidden`: whose it is, is not known. `told`: a batch named the turn. `read`: Rust answered the text
@@ -345,7 +345,7 @@ export function createTypedText(options: TypedTextOptions) {
   };
 
   /** Another person's panel, or another document: nothing from before is good for it. */
-  const change = (panel: Panel, turn: number | undefined) => {
+  const change = (panel: Panel, turn = panel.turn) => {
     if (held(panel)) {
       lose(panel);
     }
@@ -361,9 +361,17 @@ export function createTypedText(options: TypedTextOptions) {
 
   /** Rust refused the turn: whose the panel is now has to be asked. */
   const endTurn = (panel: Panel) => {
-    change(panel, undefined);
+    change(panel);
     doubt(panel);
     panel.look = panel.bound;
+  };
+
+  const isGood = (panel: Panel, turn: number | undefined) =>
+    turn === panel.turn && !panel.past.has(turn);
+
+  const setTurn = (panel: Panel, turn: number) => {
+    panel.turn = turn;
+    panel.past.delete(turn);
   };
 
   // ---- one request at a time ----
@@ -433,7 +441,7 @@ export function createTypedText(options: TypedTextOptions) {
   const late = (panel: Panel, request: Request, error: unknown, turn: number | undefined) => {
     const isNews = turn !== undefined && turn !== panel.turn && !panel.past.has(turn);
     const wasLoose = panel.loose.delete(request);
-    if (isNews || isShut(error) || (isTurnOver(error) && request.turn === panel.turn)) {
+    if (isNews || isShut(error) || (isTurnOver(error) && isGood(panel, request.turn))) {
       doubt();
     }
     if (wasLoose && panel.stage === "read" && panel.timer === null && !panel.keep) {
@@ -472,7 +480,7 @@ export function createTypedText(options: TypedTextOptions) {
       change(panel, turn);
       doubt(panel);
     }
-    panel.turn = turn;
+    setTurn(panel, turn);
     panel.look = isDoubted;
     if (isDoubted) {
       return;
@@ -550,7 +558,7 @@ export function createTypedText(options: TypedTextOptions) {
 
   /** What came of a click that was sent. */
   const clicked = (panel: Panel, click: Waiting, error: unknown) => {
-    if (!isHere(panel) || click.turn !== panel.turn) {
+    if (!isHere(panel) || !isGood(panel, click.turn)) {
       return;
     }
     if (isTurnOver(error)) {
@@ -612,7 +620,7 @@ export function createTypedText(options: TypedTextOptions) {
       change(panel, turn);
       anew(panel);
     }
-    panel.turn = turn;
+    setTurn(panel, turn);
     if (panel.stage === "hidden") {
       endStray(panel);
       forget(panel);

@@ -185,6 +185,29 @@ it("a turn nobody has seen puts every other panel in doubt, also where the answe
   expect(mirror.draft("panel_two")).toEqual({ a: "ana" });
 });
 
+it("a turn that follows a refused one puts every other panel in doubt too", async () => {
+  const slow = gate();
+  const { store, mirror } = await setup({
+    panels: ["panel_one", "panel_two"],
+    before: (operation, panel, nth) =>
+      operation === READ && panel === "panel_one" && nth === 2 ? slow.wait : undefined,
+  });
+  for (const who of ["ben", "ana"]) {
+    for (const panel of ["panel_one", "panel_two"])
+      store.seedTyped(panel, { "/draft/a": who }, who);
+  }
+  mirror.rememberDraft("panel_one", { b: "of the first ana" });
+  store.setOwner("ben");
+  expect(await mirror.flushTyped("panel_one")).toBe(false);
+  await tick();
+  expect(mirror.draft("panel_two")).toEqual({ a: "ben" });
+  store.setOwner("ana");
+  slow.release();
+  await tick();
+  expect(mirror.draft("panel_one")).toEqual({ a: "ana" });
+  expect(mirror.draft("panel_two")).toEqual({ a: "ana" });
+});
+
 it("a panel without fields that is asked for its person comes to rest", async () => {
   const { store, mirror, asked } = await setup({ disk: { "/draft/b": "kept" } });
   // An edit that changes nothing on the disk, and then no field to show it in.
