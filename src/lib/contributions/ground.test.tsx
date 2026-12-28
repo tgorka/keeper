@@ -34,6 +34,7 @@ import { type Rect, type Room, useRoom } from "@/lib/room/room";
 import { NOTES_STONES, ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import {
+  companionInsideStore,
   openCompanion,
   resetCompanionInsideForTest,
   stoneAnew,
@@ -746,6 +747,60 @@ describe("what stands on the map under a view in full screen", () => {
     await waitFor(() => expect(dialog).toHaveFocus());
     // In sight it is a dialog like any other.
     expect(asks()).toBe(false);
+  });
+});
+
+describe("the conversation's stone under a view", () => {
+  it("is where it stands again once somebody goes to the map alone, and not to something on it", async () => {
+    await opened();
+    const stands = () => companionInsideStore.getState().stood;
+    companionInsideStore.setState({ onStone: true, stood: "here" });
+    act(() => map.room?.door.leave(() => {}));
+    await waitFor(() => expect(view()).toBe("journey"));
+    expect(stands()).toBe("here");
+    go("sync");
+    await inRoom();
+    act(() => map.room?.door.leave());
+    await waitFor(() => expect(view()).toBe("journey"));
+    expect(stands()).toBe("stone");
+    // By the menu or the palette, and with something the caller does there.
+    for (const [then, where] of [
+      [undefined, "stone"],
+      [() => {}, "here"],
+    ] as const) {
+      companionInsideStore.setState({ stood: "here" });
+      go("sync");
+      await inRoom();
+      act(() => primaryViewStore.getState().setView(RIVER_VIEW, then));
+      await waitFor(() => expect(view()).toBe("journey"));
+      expect(stands()).toBe(where);
+    }
+  });
+});
+
+describe("two dialogs that wait on the covered map at once", () => {
+  it.each([
+    ["the first", 0],
+    ["the second", 1],
+  ])("lead to the one that is in reach, %s in the page", async (_, answerable) => {
+    await opened();
+    fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
+    const covered = await waitFor(() => {
+      const box = document.querySelector("[data-covered]");
+      expect(box).not.toBeNull();
+      return box as HTMLElement;
+    });
+    const dialogs = [0, 1].map((at) => {
+      const held = covered.appendChild(document.createElement("div"));
+      // What lies under another dialog is out of reach by itself, and stays so.
+      if (at !== answerable) held.setAttribute("inert", "");
+      const dialog = held.appendChild(document.createElement("div"));
+      dialog.setAttribute("aria-modal", "true");
+      return dialog;
+    });
+    act(() => void map.rooms?.asks?.());
+    await waitFor(() => expect(view()).toBe("journey"));
+    await waitFor(() => expect(dialogs[answerable]).toHaveFocus());
   });
 });
 

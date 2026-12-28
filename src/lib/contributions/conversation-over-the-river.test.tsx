@@ -17,6 +17,7 @@ import "@/components/agents-inside/companion-view";
 import { StoneFace } from "@/components/agents-inside/stone-face";
 import type { PlaceLink, PlaceVm } from "@/components/graph-journey/places/contract";
 import { AppToaster } from "@/components/layout/app-toaster";
+import type { ShellRegistryVm } from "@/lib/ipc/client";
 import { publishedStore } from "@/lib/places/published";
 import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -28,10 +29,12 @@ import {
   resetCompanionInsideForTest,
   returnToCompanion,
   riverMeasured,
+  showCompanion,
   shrinkCompanion,
 } from "@/lib/stores/companion-inside";
 import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { sideMenuStore } from "@/lib/stores/side-menu";
 import { homeVm } from "@/test/home-vm";
 import { list, onAWideMap, ownBack, press, standsOn } from "@/test/places-list-rig";
@@ -282,9 +285,80 @@ describe("the conversation on its stone and in the whole window", () => {
     await waitFor(() => expect(inside.place()).toMatchObject({ x: STONE.x, shown: true }));
   });
 
-  it("comes back to the stone by its flag when that is where it stood last", async () => {
+  /** From its stone to the whole window by the button, by whatever else opens it there, and there from the first. */
+  const IN: Record<string, () => Promise<unknown>> = {
+    "Full screen on its stone": async () => {
+      await converse("stone", { also: [PLACE] });
+      fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
+    },
+    // The menu's entry, a notice, a row of `Places` in full screen.
+    "another way than the stone's button": async () => {
+      await converse("stone", { also: [PLACE] });
+      act(() => showCompanion());
+    },
+    "a way that never led over a stone": () => converse("here", { also: [PLACE] }),
+  };
+  const flag = async () => {
+    press("1", { altKey: true });
+    await waitFor(() => expect(standsOn()).toBe("recordings"));
+  };
+  /** Out of it, and on to another stone where the way out led to the map alone. */
+  const OUT: Record<string, () => Promise<unknown>> = {
+    Shrink: async () => {
+      fireEvent.click(bar().getByRole("button", { name: /^Shrink to/ }));
+      await waitFor(() => expect(view()).toBe(RIVER_VIEW));
+      await flag();
+    },
+    "River in the menu or the palette": async () => {
+      act(() => primaryViewStore.getState().setView(RIVER_VIEW));
+      await flag();
+    },
+    // To where it says: the step before the stone, or the river where there is none.
+    "the arrow beside the search": async () => {
+      press("k", { altKey: true });
+      await waitFor(() => expect(whole()).toHaveAttribute("inert"));
+      fireEvent.click(back());
+      await waitFor(() => expect(view()).toBe(RIVER_VIEW));
+      // In the bar, which is still unfolded, the key would be a letter.
+      press("Escape");
+      await flag();
+    },
+    "the key of a flag": flag,
+    "another view": async () => {
+      act(() => primaryViewStore.getState().setView("files"));
+      await waitFor(() => expect(roomBox()?.dataset.room).toBe("files"));
+    },
+  };
+  it.each(
+    Object.keys(IN).flatMap((into) =>
+      Object.keys(OUT).map((out) => {
+        // On the map the person saw it on its stone again, if one lay there; from anywhere else it is where they left it.
+        const saw =
+          into !== "a way that never led over a stone" &&
+          ["Shrink", "River in the menu or the palette"].includes(out);
+        return [into, out, saw ? "its stone" : "the whole window"] as const;
+      }),
+    ),
+  )("in by %s, out by %s: its flag leads to %s", async (into, out, where) => {
+    await IN[into]();
+    await waitFor(() => expect(view()).toBe(COMPANION_VIEW));
+    await waitFor(() => expect(inside.place()).toMatchObject({ x: LIST, shown: true }));
+    await OUT[out]();
+    // The feeds say how large the map is, and there are none here.
+    act(() => riverMeasured({ width: WIDE, height: 900 }));
+    // What a press on the flag does (`places/companion.tsx`).
+    act(() => returnToCompanion());
+    if (where === "its stone") {
+      await waitFor(() => expect(standsOn()).toBe("conversation"));
+      expect(view()).toBe(RIVER_VIEW);
+    } else await waitFor(() => expect(view()).toBe(COMPANION_VIEW));
+    const at = where === "its stone" ? STONE.x : LIST;
+    await waitFor(() => expect(inside.place()).toMatchObject({ x: at, shown: true }));
+    expect(inside.loads()).toBe(1);
+  });
+
+  it("comes back to the stone by its flag also after it was put away there", async () => {
     await converse("stone", { also: [PLACE] });
-    await waitFor(() => expect(inside.place()).toMatchObject({ x: STONE.x, shown: true }));
     fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
     await waitFor(() => expect(inside.place()).toMatchObject({ x: LIST, shown: true }));
     fireEvent.click(bar().getByRole("button", { name: /^Shrink to stone/ }));
@@ -292,27 +366,27 @@ describe("the conversation on its stone and in the whole window", () => {
     fireEvent.click(screen.getByRole("button", { name: "Put away" }));
     await waitFor(() => expect(standsOn()).toBeNull());
     await waitFor(() => expect(shown()).toBe(false));
-    // The feeds say how large the map is, and there are none here.
     act(() => riverMeasured({ width: WIDE, height: 900 }));
-    // What a press on the flag does (`places/companion.tsx`).
     act(() => returnToCompanion());
     await waitFor(() => expect(standsOn()).toBe("conversation"));
-    expect(view()).toBe(RIVER_VIEW);
-    await waitFor(() => expect(inside.place()).toMatchObject({ x: STONE.x, shown: true }));
     expect(inside.loads()).toBe(1);
   });
 
-  it("comes back to the whole window by its flag when it was left there for another stone", async () => {
+  it("shrinks to Chats once the River has gone, says so, and is not pulled out of them when it comes again", async () => {
     await converse("stone", { also: [PLACE] });
     fireEvent.click(screen.getByRole("button", { name: /^Full screen/ }));
     await waitFor(() => expect(view()).toBe(COMPANION_VIEW));
-    // The way to a flag leads over the River, where the conversation's old stone still lies for a moment.
-    press("1", { altKey: true });
-    await waitFor(() => expect(standsOn()).toBe("recordings"));
-    act(() => riverMeasured({ width: WIDE, height: 900 }));
-    act(() => returnToCompanion());
-    await waitFor(() => expect(inside.place()).toMatchObject({ x: LIST, shown: true }));
-    expect(view()).toBe(COMPANION_VIEW);
+    const { registry, applyRegistry } = shellRegistryStore.getState();
+    const whole = registry as ShellRegistryVm;
+    act(() => applyRegistry(whole));
+    act(() =>
+      applyRegistry({ ...whole, views: whole.views.filter(({ id }) => id !== RIVER_VIEW) }),
+    );
+    fireEvent.click(bar().getByRole("button", { name: /^Shrink to Chats/ }));
+    expect(view()).toBe("inbox");
+    act(() => applyRegistry(whole));
+    await settle();
+    expect(view()).toBe("inbox");
   });
 
   it("is seen when it opens while the River's search is unfolded, as by a press on a notice", async () => {

@@ -38,6 +38,7 @@ import {
   withPlaceViewAction,
 } from "@/lib/places/requested-place";
 import { stoneRoom } from "@/lib/places/stone-room";
+import { currentRiverState, riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { companionStore } from "@/lib/stores/companion";
 import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-cookie";
@@ -666,12 +667,36 @@ export async function detachCompanion(): Promise<boolean> {
   );
 }
 
-const goBackTo = (view: PrimaryView | null): void => {
+/** The River has left the registry, or this device's home hides it. One that failed says so in its own place, and what leads on. */
+const riverGone = (): boolean =>
+  currentRiverState() === "not-here" && !riverFailureStore.getState().failed;
+
+const wayBackTo = (view: PrimaryView | null): PrimaryView => {
   const hidden = hiddenViews();
   const ways: (PrimaryView | null)[] = [view, RIVER_VIEW, "inbox"];
-  const back = ways.find((one) => one !== null && !hidden.includes(one)) ?? "home";
-  primaryViewStore.getState().setView(back);
+  const leads = (one: PrimaryView | null): one is PrimaryView =>
+    one !== null && !hidden.includes(one) && !(one === RIVER_VIEW && riverGone());
+  return ways.find(leads) ?? "home";
 };
+
+const goBackTo = (view: PrimaryView | null): void =>
+  primaryViewStore.getState().setView(wayBackTo(view));
+
+/** Where `Shrink` leads out of the whole window. */
+export const shrinksTo = ({
+  cameFrom,
+  fromStone,
+}: Pick<CompanionInsideStore, "cameFrom" | "fromStone">): PrimaryView | "stone" =>
+  fromStone && !riverGone() ? "stone" : wayBackTo(cameFrom);
+
+/**
+ * The person went to the map and to nothing on it (`ground.tsx`): where the conversation's stone lies there, that is where it stands
+ * now, and its flag brings it back there. The stone is mounted under every view, so it does not come to stand anew; and whoever goes on
+ * to a flag or a node passes the map too, with that stone still on it.
+ */
+export function stoneInSightAgain(): void {
+  if (getState().onStone) setState({ stood: "stone" });
+}
 
 /** To the map, which stands where it was left; the view is hidden and keeps its page. */
 export const leaveToAtlas = (): void => goBackTo(RIVER_VIEW);
@@ -681,14 +706,15 @@ export const leaveToAtlas = (): void => goBackTo(RIVER_VIEW);
  * `inside`: the keyboard is in the client, and stays there where the client does.
  */
 export function shrinkCompanion(inside = false): void {
-  const { cameFrom, fromStone } = getState();
-  if (!fromStone) {
-    goBackTo(cameFrom);
+  const state = getState();
+  if (shrinksTo(state) !== "stone") {
+    goBackTo(state.cameFrom);
     return;
   }
   keep({ full: false });
   setState({ enters: inside });
   toStone();
+  stoneInSightAgain();
 }
 
 /** The companion in the whole window as it was, wherever its conversations open: the view says where that is. */
@@ -912,11 +938,6 @@ export function followCompanionInside(): () => void {
       setState({ cameFrom: before.view, fromStone, stood: "here" });
     }
     if (view !== COMPANION_VIEW && before.view === COMPANION_VIEW) donePicking();
-    // The stone lies mounted under every view, so it is not come to stand anew when it is in sight again. Only `Shrink` leads back to it
-    // (`full` is over then): whoever goes anywhere else from the whole window passes the River too, with the old stone still on it.
-    const { onStone, full } = getState();
-    if (view === RIVER_VIEW && before.view !== view && onStone && !full)
-      setState({ stood: "stone" });
     if (view !== before.view) hideIfNotStanding();
   });
   const offCompanion = companionStore.subscribe(({ on, status }) => {

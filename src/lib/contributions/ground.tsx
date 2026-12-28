@@ -60,7 +60,7 @@ import {
   type UnderFullScreen,
 } from "@/lib/room/rooms";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
-import { hasHeldKeys, refocusOnceReleased } from "@/lib/stores/companion-inside";
+import { hasHeldKeys, refocusOnceReleased, stoneInSightAgain } from "@/lib/stores/companion-inside";
 import { hiddenViews } from "@/lib/stores/hidden-views";
 import {
   COMPANION_VIEW,
@@ -415,7 +415,9 @@ function Standing({
         toMap && document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const out = () => {
         go();
-        if (toMap && !hasCommit) queueMicrotask(() => focusOpener(trigger));
+        if (!toMap || hasCommit) return;
+        stoneInSightAgain();
+        queueMicrotask(() => focusOpener(trigger));
       };
       pass(out, { toMap, plain: toMap && !hasCommit });
     });
@@ -427,6 +429,7 @@ function Standing({
       pass(
         () => {
           primaryViewStore.setState({ view: RIVER_VIEW });
+          if (then === undefined) stoneInSightAgain();
           // Once the map is in reach again, after this drawing.
           queueMicrotask(() => {
             if (then !== undefined) then();
@@ -473,8 +476,11 @@ function Standing({
   const isCovered = useRef(false);
   /** A question or a dialog that was left standing on the covered map asks first: it is led to, and nothing opens over it or under it. */
   const asks = useCallback(() => {
-    const dialog = ground.current?.querySelector<HTMLElement>(DIALOG_ON_MAP) ?? null;
-    if (!isCovered.current || dialog === null) return false;
+    // Of two that wait the one that can be answered, once the map is in reach: the other lies under it, out of reach by itself.
+    const dialog = [...(ground.current?.querySelectorAll<HTMLElement>(DIALOG_ON_MAP) ?? [])]
+      .filter((one) => one.closest("[inert]")?.matches("[data-covered]") === true)
+      .at(-1);
+    if (!isCovered.current || dialog === undefined) return false;
     leave(() => {
       // The dialog and none of its buttons: the first may be the one that deletes.
       if (!dialog.hasAttribute("tabindex")) dialog.tabIndex = -1;
