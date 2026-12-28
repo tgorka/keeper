@@ -76,14 +76,25 @@ import {
 } from "@/lib/links/agent-show-river";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { openSetting } from "@/lib/open-setting";
 import { giveFocusBack } from "@/lib/places/question-focus";
-import { useRequestedPlace } from "@/lib/places/requested-place";
+import {
+  type LocatedRiverNode,
+  useRequestedNode,
+  useRequestedPlace,
+} from "@/lib/places/requested-place";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
-import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  closeFolderTexts,
+  matchingProposedFolders,
+  openFolderTexts,
+  proposedTextsBarLabel,
+  useProposedTextsStone,
+} from "@/lib/stores/proposed-texts";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
@@ -175,7 +186,7 @@ import { nodesOn, PLACE_END, type RelationEnd } from "./places/relation-of";
 import { placesLayout } from "./places/slots";
 import { type FlagTie, flagEnd, tieEdges } from "./places/ties";
 import { flagTies, type Pinning, usePinning, usePlaces } from "./places/use-places";
-import { type KeptWalk, useWalk } from "./places/use-walk";
+import { type KeptWalk, sameFocus, useWalk } from "./places/use-walk";
 import { VisitControls } from "./places/visit-controls";
 import {
   ACTION_DIALOG,
@@ -185,6 +196,7 @@ import {
   CONVERSATION_CHAT_DIALOG,
   came,
   FEATURE_STONE,
+  FOLDER_TEXTS_PANEL,
   LEAVE_OUT,
   OPEN_FILE,
   OPEN_MADE,
@@ -279,9 +291,19 @@ function Landscape({ id }: { id: LandscapeId }) {
   );
 }
 
+/** Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. */
+function isStone(map: Atlas | null, focus: string, to: string): boolean {
+  if (sameFocus(focus, to) || map === null) return sameFocus(focus, to);
+  const folders = map.foldersOf(focus);
+  return map
+    .placesOf(to)
+    .some((one) =>
+      folders.some(({ drive, id }) => id === one.id && driveKey(drive) === driveKey(one.drive)),
+    );
+}
+
 function openDriveSettings() {
-  settingsUiStore.getState().revealSection("sync");
-  primaryViewStore.getState().setView("settings");
+  openSetting("sync");
 }
 
 /**
@@ -429,6 +451,8 @@ interface PlacesProps {
   strip: ReactNode;
   /** There is something in the strip. */
   stripped: boolean;
+  /** Inline review surface replacing the folder's list inside the stone face (E02-REQ-06). */
+  review?: ReactNode;
   /** What the left bank leads back to when that is no stone of the map: a feature, or an answer. */
   cameFrom: string | null;
   onCameFrom(): void;
@@ -1208,6 +1232,7 @@ function JourneyMap(
         tops={tops}
         pin={props.pin}
         strip={props.strip}
+        review={props.review}
         notebook={maybeNotebook(frame.path, atlas, stone.node.id, props.onPagePress)}
         returnedTo={props.returnedTo}
         reveal={props.reveal}
@@ -1985,6 +2010,7 @@ export default function RiverView({
     filterHere();
   };
   const filterHere = () => {
+    closeFolderTexts();
     search.end();
     setMapFilterOpen(true);
     focusAfter.current = FILTER_FIELD;
@@ -2611,40 +2637,168 @@ export default function RiverView({
   });
   askNow.current = askFrom;
 
-  /** To a node of the map from anywhere on it: a file is shown in its folder, picked. */
-  const goNode = file.first((hit: FinderHit, through: string | null = null) => {
-    if (frame === null) return;
+  const frameRef = useRef(frame);
+  frameRef.current = frame;
+  const atlasRef = useRef(atlas);
+  atlasRef.current = atlas;
+  const onPlaceRef = useRef(onPlace);
+  onPlaceRef.current = onPlace;
+  const shownHiddenRef = useRef(shown.hidden);
+  shownHiddenRef.current = shown.hidden;
+
+  /**
+   * Navigate to a node of the map once any open file has approved leaving. A drive that is hidden comes
+   * back with it, also where the stone stood on already is the one it lies on.
+   */
+  const navigateToNode = (
+    { hit, drive }: { hit: FinderHit; drive?: DomainVm },
+    through: string | null = null,
+  ) => {
+    const liveFrame = frameRef.current;
+    if (liveFrame === null) return;
+    if (drive !== undefined && shownHiddenRef.current.includes(driveKey(drive))) {
+      river.toggleDrive(drive);
+    }
     const folder = hit.node.kind === "Collection";
-    const to = folder ? hit.node.id : (hit.collection?.id ?? frame.focus);
-    const there = frame.focus.split("+").includes(to) || to === frame.focus;
+    const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
+    const there = isStone(atlasRef.current, liveFrame.focus, to);
+    // The stone's own name, where `to` is folded into it: the walk and the selection know it by that.
+    const at = there ? liveFrame.focus : to;
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
     const onIt =
       !selection?.connections &&
       there &&
-      onPlace === null &&
-      !standing &&
+      onPlaceRef.current === null &&
+      !standingRef.current &&
       (folder || selectedRow === hit.node.id);
     if (!onIt) walk.leave(through);
     leaveFilter();
     keepIncomingOf(null);
-    setSelection(folder ? null : { id: hit.node.id, holder: to, node: hit.node, path: hit.path });
+    setSelection(folder ? null : { id: hit.node.id, holder: at, node: hit.node, path: hit.path });
     if (!folder) setReveal(hit.node.id);
-    walk.toMap(to);
+    walk.toMap(at);
     if (there) {
       if (searching) search.end();
-      if (folder) focusAfter.current = stoneButton(frame.focus);
+      if (folder) focusAfter.current = stoneButton(liveFrame.focus);
       return;
     }
     if (folder) travelFocus.current = to;
     river.travel(to, folder ? hit.path.length + 1 : Math.max(hit.path.length, 1));
-  });
+  };
+  /** To a node of the map from anywhere on it: a file is shown in its folder, picked. */
+  const goNode = file.first(navigateToNode);
   const goLink = async (link: string, through: string | null = null) => {
     const asked = walk.press();
     const state = await places.links.read(link);
     // They have gone on meanwhile: nobody is moved from where they are now.
     if (asked !== walk.ticket()) return;
-    if (typeof state !== "string") goNode(state.hit, through);
+    if (typeof state !== "string") goNode(state, through);
     else setRefusal(ASTRAY[state]);
+  };
+  const awaitingNodeArrival = useRef<{
+    targetId: string;
+    driveKey: string;
+    ticket: number;
+    located: LocatedRiverNode;
+    resolve: (located: LocatedRiverNode | null) => void;
+  } | null>(null);
+  useEffect(() => {
+    const waiting = awaitingNodeArrival.current;
+    if (waiting === null) return;
+    if (walk.ticket() !== waiting.ticket) {
+      awaitingNodeArrival.current = null;
+      waiting.resolve(null);
+      return;
+    }
+    if (frame === null) return;
+    const here = isStone(atlasRef.current, frame.focus, waiting.targetId);
+    const visible = !shown.hidden.includes(waiting.driveKey);
+    if (here && visible && onPlace === null && !standing) {
+      awaitingNodeArrival.current = null;
+      waiting.resolve(waiting.located);
+      return;
+    }
+    // The river stands still elsewhere: the journey failed. `river.error` does not tell that, since a
+    // frame that came says there which drives it could not read.
+    if (river.going === null && river.settled() && (!here || !visible)) {
+      awaitingNodeArrival.current = null;
+      waiting.resolve(null);
+    }
+  }, [frame, onPlace, standing, shown.hidden, river, walk]);
+  useEffect(
+    () => () => {
+      const waiting = awaitingNodeArrival.current;
+      if (waiting !== null) {
+        awaitingNodeArrival.current = null;
+        waiting.resolve(null);
+      }
+    },
+    [],
+  );
+  const followNodeLink = async (
+    link: string,
+    onMissing?: () => void,
+  ): Promise<LocatedRiverNode | null> => {
+    const previous = awaitingNodeArrival.current;
+    if (previous !== null) {
+      awaitingNodeArrival.current = null;
+      previous.resolve(null);
+    }
+    const asked = walk.press();
+    const state = await places.links.read(link);
+    if (asked !== walk.ticket()) return null;
+    if (typeof state === "string") {
+      if (onMissing === undefined) setRefusal(ASTRAY[state]);
+      else onMissing();
+      return null;
+    }
+    return new Promise<LocatedRiverNode | null>((resolve) => {
+      file.leave(
+        () => {
+          const liveFrame = frameRef.current;
+          if (liveFrame === null || asked !== walk.ticket()) {
+            resolve(null);
+            return;
+          }
+          const { hit, drive } = state;
+          const targetDriveKey = driveKey(drive);
+          const hiddenBefore = shownHiddenRef.current.includes(targetDriveKey);
+          const folder = hit.node.kind === "Collection";
+          const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
+          const there = isStone(atlasRef.current, liveFrame.focus, to);
+          const rawPlace = atlasRef.current
+            ?.placesOf(hit.node.id)
+            .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
+          const located: LocatedRiverNode = {
+            server: drive.server,
+            domain: drive.domain,
+            node: rawPlace?.id ?? hit.node.id,
+            title: hit.node.title,
+          };
+          navigateToNode(state);
+          if (there && !hiddenBefore && onPlaceRef.current === null && !standingRef.current) {
+            resolve(located);
+          } else {
+            awaitingNodeArrival.current = {
+              targetId: to,
+              driveKey: targetDriveKey,
+              ticket: walk.ticket(),
+              located,
+              resolve,
+            };
+          }
+        },
+        () => resolve(null),
+      );
+    });
+  };
+  const goNodeLink = async (link: string, onMissing?: () => void) => {
+    const located = await followNodeLink(link, onMissing);
+    // A room that was left for it gave the focus to nobody, for where it led would have it.
+    if (located === null && document.activeElement === document.body) {
+      viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
+    }
+    return located;
   };
   /** The file itself, as its own press opens it, over the stone of a feature it is a row of. */
   const goFile = async (link: string, through: string | null) => {
@@ -2682,7 +2836,7 @@ export default function RiverView({
     }
     if (folder !== null) {
       transition?.abort();
-      goNode(folder.hit, through);
+      goNode(folder, through);
       return true;
     }
     if (FEATURE_STONE.get() === null) {
@@ -2706,7 +2860,8 @@ export default function RiverView({
       });
     });
   };
-  useRequestedPlace(places.byId, goPlace, detached, frame && walk.landing);
+  useRequestedPlace(places.byId, goPlace, detached, frame && room === null ? walk.landing : null);
+  useRequestedNode(goNodeLink, detached, frame && room === null ? walk.landing : null);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
@@ -2933,9 +3088,85 @@ export default function RiverView({
   const spoken = useMemo(() => {
     if (onPlace !== null || standing || atlas === null || focusedId === null) return [];
     const here = linksOf(atlas, focusedId);
+    const nativeTexts = !detached && shell?.folderTexts !== undefined;
     const ties = [...byId.values()].flatMap(({ ties }) => ties);
-    return ties.filter(({ link, says }) => says !== undefined && here.includes(link));
-  }, [byId, atlas, focusedId, onPlace, standing]);
+    return ties.filter(
+      ({ kind, link, says }) =>
+        says !== undefined && (!nativeTexts || kind !== "texts") && here.includes(link),
+    );
+  }, [byId, atlas, focusedId, onPlace, standing, detached, shell?.folderTexts]);
+
+  /** Waiting proposed texts on the current folder stone, matched by exact `(server, domain, id)` (E02-REQ-06). */
+  const proposedFolders = useProposedTextsStone((s) => s.folders);
+  const openProposedFolder = useProposedTextsStone((s) => s.openFolder);
+  const activeFolderPlaces = useMemo(() => {
+    if (
+      detached ||
+      onPlace !== null ||
+      standing ||
+      atlas === null ||
+      focusedId === null ||
+      shell?.folderTexts === undefined
+    ) {
+      return [];
+    }
+    const seen = new Set<string>();
+    const out: { server: string; domain: string; id: string }[] = [];
+    for (const place of [...atlas.placesOf(focusedId), ...atlas.foldersOf(focusedId)]) {
+      if (shown.hidden.includes(driveKey(place.drive))) continue;
+      const key = `${place.drive.server}\0${place.drive.domain}\0${place.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ server: place.drive.server, domain: place.drive.domain, id: place.id });
+    }
+    return out;
+  }, [detached, onPlace, standing, atlas, focusedId, shown.hidden, shell?.folderTexts]);
+  const waitingTexts = useMemo(
+    () => matchingProposedFolders(activeFolderPlaces, proposedFolders),
+    [activeFolderPlaces, proposedFolders],
+  );
+  const activeTexts = useMemo(() => {
+    if (openProposedFolder === null || shell?.folderTexts === undefined) return null;
+    const matched = activeFolderPlaces.some(
+      (place) =>
+        place.server === openProposedFolder.server &&
+        place.domain === openProposedFolder.domain &&
+        place.id === openProposedFolder.folder,
+    );
+    return matched ? openProposedFolder : null;
+  }, [openProposedFolder, activeFolderPlaces, shell?.folderTexts]);
+  const closeActiveTexts = () => {
+    const closing = activeTexts;
+    closeFolderTexts();
+    if (frame === null) return;
+    if (waitingTexts.length > 0) {
+      const stillWaiting =
+        closing !== null &&
+        waitingTexts.some(
+          (w) =>
+            w.server === closing.server && w.domain === closing.domain && w.id === closing.folder,
+        );
+      focusAfter.current = stillWaiting
+        ? `[data-folder-texts-btn="${CSS.escape(`${closing.server}\u001f${closing.domain}\u001f${closing.folder}`)}"]`
+        : "[data-folder-texts-bar] button";
+    } else {
+      focusAfter.current = stoneButton(frame.focus);
+    }
+  };
+  const FolderTextsHost = usePressed(FOLDER_TEXTS_PANEL, activeTexts !== null, {
+    close: closeActiveTexts,
+    refuse: setRefusal,
+  });
+  useEffect(() => {
+    if (detached || shell?.folderTexts === undefined) return;
+    if (openProposedFolder !== null && activeTexts === null) {
+      closeFolderTexts();
+    }
+  }, [detached, shell?.folderTexts, openProposedFolder, activeTexts]);
+  useEffect(() => {
+    if (detached || shell?.folderTexts === undefined) return;
+    return () => closeFolderTexts();
+  }, [detached, shell?.folderTexts]);
 
   // ── A relationship, asked about at its name (JP/AD-11) ──
 
@@ -3735,6 +3966,7 @@ export default function RiverView({
       !standing &&
       placeHere === null &&
       filtering &&
+      activeTexts === null &&
       !selection?.connections &&
       !filed
     ) {
@@ -3895,6 +4127,10 @@ export default function RiverView({
         }
         if (filed) {
           file.door.current?.back();
+          return;
+        }
+        if (activeTexts !== null) {
+          closeActiveTexts();
           return;
         }
         if (selection?.connections) return walk.goBack();
@@ -4270,8 +4506,8 @@ export default function RiverView({
     river.retry();
   };
   /** Read the map, its lists and the inspector again after a change. */
-  const refresh = () => {
-    river.retry();
+  const refresh = (here?: boolean) => {
+    river.retry(here);
     finder.refresh();
     inspector.current?.retry();
   };
@@ -4339,7 +4575,7 @@ export default function RiverView({
       nodeId === null ? "gone" : await places.links.read(nodeLink(drive.domain, nodeId));
     if (asked !== walk.ticket()) return;
     setTopics(null);
-    if (typeof state !== "string") goNode(state.hit);
+    if (typeof state !== "string") goNode(state);
     setRefusal(state === "gone" ? pendingSentence : sentence);
   };
 
@@ -4534,7 +4770,8 @@ export default function RiverView({
   // The breadcrumb ends with the selected row when it is one of the focus's own (Flow A step 6). A
   // search travels nowhere: what is picked on its stone is not said here (INV-14).
   const row =
-    frame === null || selection === null || selection.holder !== frame.focus
+    // A stone reached by one drive's id is the whole stone's once its frame lands.
+    frame === null || selection === null || !sameFocus(selection.holder, frame.focus)
       ? null
       : (rowOf(frame, selection.id) ?? selection.node);
   // A feature's own stone is at the top of the map, beside the drives' folders.
@@ -4648,7 +4885,7 @@ export default function RiverView({
             state={topics}
             client={client}
             onState={setTopics}
-            onChanged={refresh}
+            onChanged={() => refresh()}
             onRefused={setRefusal}
           />
         )}
@@ -4788,7 +5025,7 @@ export default function RiverView({
                       ? "None of the drives' maps is on this device."
                       : `${mapName ?? "This drive"} is not on this device.`
                   }
-                  onRetry={mapName === null ? undefined : river.retry}
+                  onRetry={mapName === null ? undefined : () => river.retry()}
                   settings={!detached}
                 />
               )}
@@ -4819,7 +5056,7 @@ export default function RiverView({
                       connections: { offset: 0 },
                     });
                   }}
-                  onVisit={goNode}
+                  onVisit={(hit) => goNode({ hit })}
                   onPosition={(connections) =>
                     selection && setSelection({ ...selection, connections })
                   }
@@ -4886,6 +5123,27 @@ export default function RiverView({
                   strip={
                     <>
                       {placeHere === null && replaceFlag}
+                      {waitingTexts.length > 0 && (
+                        <div className="place-strip" data-folder-texts-bar="">
+                          {waitingTexts.map(({ server, domain, id, title, count }) => (
+                            <button
+                              key={`${server}\0${domain}\0${id}`}
+                              type="button"
+                              className="place-stone-act"
+                              data-folder-texts-btn={`${server}\u001f${domain}\u001f${id}`}
+                              onClick={() => openFolderTexts({ server, domain, folder: id, title })}
+                            >
+                              <span className="place-stone-act-label">
+                                {proposedTextsBarLabel(
+                                  count,
+                                  waitingTexts.length > 1 ? domain : undefined,
+                                )}
+                              </span>
+                              <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       {spoken.length > 0 && (
                         <div className="place-strip">
                           {spoken.map(({ link, says, run }) => (
@@ -4914,9 +5172,24 @@ export default function RiverView({
                       )}
                     </>
                   }
+                  review={
+                    activeTexts !== null &&
+                    shell?.folderTexts !== undefined &&
+                    FolderTextsHost !== null ? (
+                      <FolderTextsHost
+                        key={`${activeTexts.server}\0${activeTexts.domain}\0${activeTexts.folder}`}
+                        load={shell.folderTexts}
+                        at={activeTexts}
+                        onClose={closeActiveTexts}
+                        several={(atlas?.drives.length ?? 0) > 1}
+                        onChanged={() => refresh(true)}
+                      />
+                    ) : null
+                  }
                   stripped={
                     placeHere === null &&
                     ((feature !== null && places.inFolder !== null) ||
+                      waitingTexts.length > 0 ||
                       spoken.length > 0 ||
                       replaceFlag !== false)
                   }
@@ -5167,7 +5440,7 @@ export default function RiverView({
             connectionsShell={shell?.connections}
             onRefuse={(sentence) => setRefusal(sentence)}
             onPasteStoneAddress={(node, address) => createIn("add-page", node, address)}
-            onDone={refresh}
+            onDone={() => refresh()}
           />
         )}
         {opened !== null && NodeOpen !== null && (

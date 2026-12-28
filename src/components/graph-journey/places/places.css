@@ -1859,6 +1859,46 @@
   }
 }
 
+/* ── Inline proposed-texts review on a folder stone (all-in-river E02-REQ-06) ── */
+.folder-texts-stone {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 6px var(--face-side) 4px;
+  pointer-events: auto;
+}
+
+.folder-texts-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--face-rule);
+}
+
+.folder-texts-title {
+  margin: 0;
+  color: var(--journey-ink);
+  font-size: var(--face-text);
+  font-weight: 620;
+  line-height: 1.25;
+}
+
+.folder-texts-scroll {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
 /* ── A feature on its folder's stone (story 2) ── */
 .place-strip {
   display: flex;

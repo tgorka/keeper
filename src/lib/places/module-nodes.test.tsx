@@ -625,6 +625,8 @@ describe("the feeds of the map (E03-REQ-07)", () => {
     Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
     installMockShell();
     vi.useFakeTimers();
+    // The mock names its recordings by this week's days: an hour begun late on its last evening would rename them.
+    vi.setSystemTime(new Date().setHours(12, 0, 0, 0));
     vi.spyOn(console, "debug").mockImplementation(() => {});
     vi.spyOn(console, "info").mockImplementation(() => {});
     companionStore.setState({ on: true });

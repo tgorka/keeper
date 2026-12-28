@@ -167,7 +167,7 @@ export const textsWait = (count: number): string =>
 /** The texts a model proposed: a row for each folder, since those of one are decided together. */
 function textNotices({ texts }: NoticeSignals): Notice[] {
   const all = (texts.value?.folders ?? []).map(
-    ({ id, title, domain, count, newest, newestAtMs }): Notice => ({
+    ({ server, id, title, domain, link, count, newest, newestAtMs }): Notice => ({
       id: `texts:${id}`,
       covers: [`texts:${id}:${newest}`],
       title: `${textsWait(count)} in ${title}`,
@@ -176,7 +176,7 @@ function textNotices({ texts }: NoticeSignals): Notice[] {
       tone: "warn",
       atMs: newestAtMs,
       domain,
-      lead: { to: "texts", folder: id },
+      lead: { to: "texts", folder: id, domain, server, link, title },
       from: null,
     }),
   );

@@ -1,9 +1,6 @@
-/** The companion's own section of Settings, named before the view comes up, as every way there does. */
-import { goToView, viewIsThere } from "@/lib/go-to-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
+/** The companion's own section of Settings, routed through the shared Settings opener. */
+import { openSetting } from "@/lib/open-setting";
 
 export function toCompanionSettings(): void {
-  if (!viewIsThere("settings")) return;
-  settingsUiStore.getState().revealSection("companion");
-  goToView("settings");
+  openSetting("companion");
 }

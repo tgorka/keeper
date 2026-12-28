@@ -210,9 +210,12 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
     return LOCAL_TARGET;
   }, [companionStatus?.connected]);
 
+  // Which question is open: one that was left no longer closes the next when its answer comes.
+  const turn = useRef(0);
   const go = useMemo<WorkflowsGo>(
     () => ({
       openStart(target?: string, workflow?: string) {
+        turn.current += 1;
         const chosen = target ?? pickDefaultTarget();
         const loaded = loadStartDraft(chosen);
         const draft: WorkflowStartDraft =
@@ -224,6 +227,7 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
       },
 
       openAnswer(question: WorkflowQuestionVm) {
+        turn.current += 1;
         const key = questionDraftKey(question.runId, question.name, question.askedAtMs);
         const savedReason = loadAnswerReasonDraft(key);
         const defaultChoice = question.choices.length === 1 ? question.choices[0].value : null;
@@ -238,10 +242,12 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
       },
 
       openDetail(itemId: string) {
+        turn.current += 1;
         setMode({ kind: "detail", itemId });
       },
 
       back() {
+        turn.current += 1;
         setMode({ kind: "list" });
       },
 
@@ -274,6 +280,7 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
           (cand) => cand.runId === current.runId && cand.name === current.name,
         );
         const key = questionDraftKey(current.runId, current.name, q?.askedAtMs);
+        const mine = turn.current;
         let answerId = answerIds.current.get(key);
         if (!answerId) {
           answerId = makeId();
@@ -290,11 +297,14 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
           });
           answerIds.current.delete(key);
           clearAnswerReasonDraft(key);
+          if (turn.current !== mine) return "Your answer had already been sent when you cancelled.";
           setMode({ kind: "list" });
           return null;
         } catch (raw: unknown) {
           const msg = errorSentence(raw, "Could not send your answer.");
-          setMode((prev) => (prev.kind === "answer" ? { ...prev, error: msg } : prev));
+          if (turn.current === mine) {
+            setMode((prev) => (prev.kind === "answer" ? { ...prev, error: msg } : prev));
+          }
           return msg;
         }
       },
@@ -317,6 +327,9 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
         const current = modeRef.current;
         if (current.kind !== "start") return null;
         const { target, draft } = current;
+        const mine = turn.current;
+        const went = (workflow: string) =>
+          turn.current === mine ? null : `“${workflow}” had already been sent when you cancelled.`;
 
         if (target === LOCAL_TARGET) {
           const localWorkflows = localVmRef.current?.workflows ?? [];
@@ -350,11 +363,14 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
             });
             startKeys.current.delete(keySlot);
             clearStartDraft(target);
-            setMode({ kind: "list" });
-            return null;
+            const said = went(workflow);
+            if (said === null) setMode({ kind: "list" });
+            return said;
           } catch (raw: unknown) {
             const msg = errorSentence(raw, "Could not start the workflow.");
-            setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+            if (turn.current === mine) {
+              setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+            }
             return msg;
           }
         }
@@ -412,15 +428,20 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
           });
           if (answer.outcome === "refused") {
             const msg = answer.sentence || "The server refused this workflow run.";
-            setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+            if (turn.current === mine) {
+              setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+            }
             return msg;
           }
           clearStartDraft(target);
-          setMode({ kind: "list" });
-          return null;
+          const said = went(workflow);
+          if (said === null) setMode({ kind: "list" });
+          return said;
         } catch (raw: unknown) {
           const msg = errorSentence(raw, "Could not start the workflow.");
-          setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+          if (turn.current === mine) {
+            setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+          }
           return msg;
         }
       },
