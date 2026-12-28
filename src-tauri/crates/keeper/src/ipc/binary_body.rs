@@ -8,7 +8,8 @@ use tauri::ipc::InvokeBody;
 ///
 /// The page sends a raw body, and everywhere but on Android that is what arrives. Tauri cannot read a
 /// request's body there and hands over JSON alone ([`InvokeBody`]), so the page sends `{"base64": "…"}`
-/// (`src/lib/ipc/binary-body.ts`).
+/// (`src/lib/ipc/binary-body.ts`). That is the one exception to the rule that no media crosses as base64
+/// (`AGENTS.md`), so it is refused on every other system, and goes once Tauri hands over raw bodies there.
 ///
 /// A list of numbers is refused. Tauri makes one of a raw body when it could not read the first answer of
 /// a call and makes the call once more: the file may have been taken by then, and would go out twice.
@@ -19,10 +20,16 @@ pub(crate) enum BinaryBody<'a> {
 }
 
 impl<'a> BinaryBody<'a> {
-    /// `None` for a body of any other shape.
+    /// `None` for a body of any other shape, or of one that has no place on this system.
     pub(crate) fn of(body: &'a InvokeBody) -> Option<Self> {
+        Self::on(cfg!(target_os = "android"), body)
+    }
+
+    /// [`Self::of`] on Android, or on any other system.
+    pub(crate) fn on(android: bool, body: &'a InvokeBody) -> Option<Self> {
         match body {
             InvokeBody::Raw(bytes) => Some(Self::Raw(bytes)),
+            InvokeBody::Json(_) if !android => None,
             InvokeBody::Json(json) => {
                 let text = json.get("base64")?.as_str()?;
                 let length = decoded_length(text)?;
@@ -61,7 +68,7 @@ mod tests {
     use serde_json::json;
 
     fn read(body: &InvokeBody) -> Option<Vec<u8>> {
-        let body = BinaryBody::of(body)?;
+        let body = BinaryBody::on(true, body)?;
         let bytes = body.read()?;
         assert_eq!(body.len(), bytes.len(), "the length told before");
         Some(bytes)
@@ -102,12 +109,22 @@ mod tests {
     #[test]
     fn no_padding_talks_a_long_text_down() {
         let json = InvokeBody::Json(json!({ "base64": "=".repeat(4096) }));
-        assert!(BinaryBody::of(&json).is_none());
+        assert!(BinaryBody::on(true, &json).is_none());
     }
 
     #[test]
     fn a_call_that_tauri_makes_once_more_is_refused() {
         let again = InvokeBody::Json(json!([137, 80, 78, 71]));
-        assert!(BinaryBody::of(&again).is_none());
+        assert!(BinaryBody::on(true, &again).is_none());
+    }
+
+    #[test]
+    fn base64_is_taken_on_android_alone() {
+        let text = InvokeBody::Json(json!({ "base64": "dGVh" }));
+        assert!(BinaryBody::on(true, &text).is_some());
+        assert!(BinaryBody::on(false, &text).is_none());
+        // The system this runs on, as the commands ask.
+        assert_eq!(BinaryBody::of(&text).is_some(), cfg!(target_os = "android"));
+        assert!(BinaryBody::on(false, &InvokeBody::Raw(b"tea".to_vec())).is_some());
     }
 }

@@ -11,7 +11,8 @@ export function toBase64(bytes: Uint8Array): string {
 
 /**
  * `bytes` as the payload of an `invoke`: a raw body, at their own size. Tauri has none on Android and would make a list of numbers
- * of them, several times as long, so there they go as base64. Rust reads either (`keeper/src/ipc/binary_body.rs`).
+ * of them, several times as long, so there, and there alone, they go as base64 (`AGENTS.md`). Rust reads that on Android and refuses
+ * it everywhere else (`keeper/src/ipc/binary_body.rs`).
  */
 export function binaryBody(bytes: ArrayBuffer): ArrayBuffer | { base64: string } {
   return ANDROID_FACTS === null ? bytes : { base64: toBase64(new Uint8Array(bytes)) };

@@ -1280,7 +1280,7 @@ struct RawAttachment {
 }
 
 fn raw_attachment(
-    body: &tauri::ipc::InvokeBody,
+    body: Option<BinaryBody<'_>>,
     headers: &tauri::http::HeaderMap,
 ) -> Result<RawAttachment, IpcError> {
     let no_bytes = || IpcError {
@@ -1289,7 +1289,7 @@ fn raw_attachment(
         account_id: None,
         retriable: false,
     };
-    let body = BinaryBody::of(body).ok_or_else(no_bytes)?;
+    let body = body.ok_or_else(no_bytes)?;
     let name =
         crate::ipc::decode_header(headers, "x-filename").unwrap_or_else(|| "pasted".to_owned());
     keeper_hq_client::attachments::within_bound(&name, body.len() as u64)
@@ -1320,7 +1320,7 @@ pub async fn agent_attach_bytes(
         mime,
         name,
         bytes,
-    } = raw_attachment(request.body(), request.headers())?;
+    } = raw_attachment(BinaryBody::of(request.body()), request.headers())?;
     // Daemon mode: the bytes go to keeperd as a file of the window's own
     // (`<data dir>/shell/attach/`, 0600 in a 0700 folder), which keeperd
     // stages and removes; no bytes cross the pair.
@@ -2376,8 +2376,11 @@ mod tests {
         let body = tauri::ipc::InvokeBody::Raw(vec![0u8; over]);
         // Non-ASCII, percent-encoded: "café.zip". No database header: the
         // bound is checked before anything else is read.
-        let refused = raw_attachment(&body, &headers(&[("x-filename", "caf%C3%A9.zip")]))
-            .expect_err("over the bound");
+        let refused = raw_attachment(
+            BinaryBody::of(&body),
+            &headers(&[("x-filename", "caf%C3%A9.zip")]),
+        )
+        .expect_err("over the bound");
         assert_eq!(
             refused.message,
             too_large("café.zip", ATTACHMENT_MAX_BYTES + 1)
@@ -2385,7 +2388,7 @@ mod tests {
 
         let body = tauri::ipc::InvokeBody::Raw(b"tea,3\n".to_vec());
         let read = raw_attachment(
-            &body,
+            BinaryBody::of(&body),
             &headers(&[
                 ("x-database", "alpha"),
                 ("x-session-id", "dev1.1"),
@@ -2401,14 +2404,18 @@ mod tests {
         assert_eq!(read.bytes, b"tea,3\n");
 
         let json = tauri::ipc::InvokeBody::Json(serde_json::json!({}));
-        assert!(raw_attachment(&json, &headers(&[])).is_err(), "no bytes");
+        assert!(
+            raw_attachment(BinaryBody::of(&json), &headers(&[])).is_err(),
+            "no bytes"
+        );
     }
 
     #[test]
     fn a_paste_on_android_is_read_whole_and_one_over_the_bound_is_refused_unread() {
         let of = |text: String| tauri::ipc::InvokeBody::Json(serde_json::json!({ "base64": text }));
+        let tea = of("dGVhLDMK".to_owned());
         let read = raw_attachment(
-            &of("dGVhLDMK".to_owned()),
+            BinaryBody::on(true, &tea),
             &headers(&[
                 ("x-database", "alpha"),
                 ("x-session-id", "dev1.1"),
@@ -2421,8 +2428,12 @@ mod tests {
 
         // No base64 at all: the sentence says that nobody tried to read it.
         let over = usize::try_from(ATTACHMENT_MAX_BYTES).expect("fits") / 3 * 4 + 8;
-        let refused = raw_attachment(&of("?".repeat(over)), &headers(&[("x-filename", "a.zip")]))
-            .expect_err("over the bound");
+        let much = of("?".repeat(over));
+        let refused = raw_attachment(
+            BinaryBody::on(true, &much),
+            &headers(&[("x-filename", "a.zip")]),
+        )
+        .expect_err("over the bound");
         assert_eq!(refused.message, too_large("a.zip", over as u64 / 4 * 3));
     }
 }
