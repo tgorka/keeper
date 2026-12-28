@@ -243,6 +243,14 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   still stands somewhere: the foot of the menu says all of it, Sync has its row and flag, and Messages says `Offline` in the place of its quiet
   reading. Refused: Chats offline before a sync in trouble, as something that goes by itself. A chat session the server ended reads as offline
   too, until keeper starts again. The menu is as it was.
+- **What a flag counts is there with its press (Story 4.5).** A place whose folder holds nothing said "13 new" over "Nothing here yet.". The
+  rule is the stone's and not the flag's (`places/folder-rows.tsx`), so that it holds for a line of Activity, a link and a walk as well: the
+  rows are those of the folder's drives (`within`), as the count is, and what is about no drive stays on the place's own stone, which a line
+  says. Refused: leading the flag to that stone instead, for the folder would go on saying nothing to whoever walks there. A notice about
+  changes that wait leads to the first open one (`asked-changes.ts`), its focus on the words and on no button.
+  **What is on its way says so after 300 ms** (`coming.tsx`). **A click is for what the hand saw** (`came.ts`): what comes or changes its
+  place on the map marks itself, and hears no click that was made before it had been in sight for 200 ms, nor the second of a click that
+  another thing heard. 200 ms, for nobody answers to what they see in less, so that nobody waits for it. Keys are never held back.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
