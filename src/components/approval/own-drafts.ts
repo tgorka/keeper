@@ -23,6 +23,7 @@ import {
 } from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { draftsStore, usePendingDraftKeys } from "@/lib/stores/drafts";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { meantForAnother, rowsJustMoved, useDrafted } from "@/lib/stores/proposed-drafts";
 
 /** A stable composite key for one draft row (`` `${accountId} ${roomId}` ``). */
@@ -250,6 +251,15 @@ export function useOwnDrafts(on = true): OwnDraftsState {
     if (on) void requery();
   }, [pendingKeys, accountKey, on]);
   return useStore(ownDraftsStore);
+}
+
+/**
+ * Whether the map has a Drafts stone to load (`feeds.tsx`): not where Approvals is hidden, and nothing is
+ * asked for before the map has drawn. It is here, and not with the feeds, for the map's first load.
+ */
+export function useDraftsWanted(_given: object, drawn: boolean): boolean {
+  const hidden = useHiddenViews().includes("approval");
+  return useDraftsWait(drawn && !hidden) && !hidden;
 }
 
 /**

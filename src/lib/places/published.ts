@@ -17,6 +17,7 @@ export const PLACE_ORDER = [
   "calendar",
   "inbox",
   "messages",
+  "drafts",
   "companion",
   "conversation",
   "pinned-companion",

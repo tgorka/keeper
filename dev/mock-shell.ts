@@ -86,7 +86,6 @@ import type {
   AgentToolStepVm,
   AgentTurnFoldVm,
   AgentViewPrefsVm,
-  ApprovalDraftVm,
   AutoUpdateRestartVm,
   AutoUpdateVm,
   BotModelVm,
@@ -227,6 +226,7 @@ import {
 } from "./media-block-fixture";
 import { messagesCall, messengerHandlers } from "./messenger";
 import { roomsAtFake, roomUrisFake } from "./messenger/addresses";
+import { ownDrafts } from "./messenger/drafts";
 import {
   MOCK_ACTIONS,
   MOCK_INSIDE,
@@ -1518,12 +1518,6 @@ const ANSWERS: Record<string, unknown> = {
         companionInside: MOCK_LINUX && MOCK_INSIDE !== null,
         graphView: !MOCK_LINUX,
       } satisfies CapabilitiesVm),
-  /**
-   * No agent drafts wait for approval. Without it the Approvals view's
-   * `list_pending_drafts` fell through to `undefined` and the pane crashed on
-   * "drafts is not iterable" — a harness gap, not an app bug.
-   */
-  list_pending_drafts: [] satisfies ApprovalDraftVm[],
   // ---------------------------------------------------------------------------
   // The two answers that decide WHICH screen boots (`src/App.tsx`
   // `renderContent`). Without them every `bun run dev` stopped at the first-run
@@ -11811,14 +11805,17 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     channel.onmessage?.(failureState);
     return id;
   },
+  // The person's own drafts: none, or three with `?drafts=some`. Never `undefined`: the
+  // Approvals view reads a list.
+  list_pending_drafts: () => ownDrafts.list(),
   // `?failure=draft`: saving a composer draft fails, deleting one works (R410).
-  set_draft: () => {
+  set_draft: (payload) => {
     if (failureParam.includes("draft")) {
       throw { code: "internal", message: "database is locked", accountId: null, retriable: true };
     }
-    return null;
+    return ownDrafts.set(payload as Parameters<typeof ownDrafts.set>[0]);
   },
-  delete_draft: () => null,
+  delete_draft: (payload) => ownDrafts.remove(payload as Parameters<typeof ownDrafts.remove>[0]),
   failure_unsubscribe: (payload) => {
     failureWatchers.delete(String(payload.subscriptionId));
     return null;
