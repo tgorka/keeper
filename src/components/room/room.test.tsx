@@ -437,9 +437,14 @@ describe("what a view may ask", () => {
     const note = { vaultId: "v1", noteId: "n1", path: "Week plan.md" };
     const found = { node: { id: "k" }, place: { drive, id: "k" }, path: [] };
     const id = "note v1 n1";
-    const open = { node: { id }, place: { drive, id }, path: [], bare: true, note };
-    act(() => leafDraftsStore.setState({ openLeaf: open as never }));
+    const link = "keeper://d/harbor/path/notes/Week%20plan.md";
+    const open = { node: { id, link }, place: { drive, id }, path: [], bare: true, note };
     const inFiles = { domain: "harbor", entryId: "e-1", path: "Notes/Week plan.md" };
+    // A note whose vault is in no drive here is no file of this one, though its path is the same.
+    const inNoDrive = { ...open, node: { id, link: "" } };
+    act(() => leafDraftsStore.setState({ openLeaf: inNoDrive as never }));
+    expect(room.leadToOpen(inFiles)).toBe(false);
+    act(() => leafDraftsStore.setState({ openLeaf: open as never }));
     expect(room.leadToOpen({ ...inFiles, path: "Notes/Other.md" })).toBe(false);
     expect(room.leadToOpen({ ...inFiles, path: "Week plan.md" })).toBe(false);
     expect(room.leadToOpen({ ...inFiles, domain: "highlands" })).toBe(false);

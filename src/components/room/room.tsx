@@ -385,11 +385,12 @@ export default function RoomOverRiver(props: RoomProps) {
         const its = [open.place.id, open.node.id, open.found?.place.id];
         const matchesNode = node !== undefined && its.includes(node);
         const matchesEntry = entryId !== undefined && open.entryId === entryId;
-        // A note is open before its drive has said which entry it is.
+        // A note is open before its drive has said which entry it is. One without a link is in no drive here.
         const { note } = open;
         const vault = notesVaultsStore.getState().vaults?.find(({ id }) => id === note?.vaultId);
         const liesThere =
           path !== undefined &&
+          open.node.link !== "" &&
           note?.path !== undefined &&
           vault !== undefined &&
           notePathForFile([vault], vault.profileId, path)?.vaultPath === note.path;
