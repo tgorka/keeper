@@ -11,9 +11,12 @@ import { platformStore } from "@/lib/stores/platform";
 import { rig, settle, shellWith } from "@/test/river-map-rig";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { PlaceVm } from "../places/contract";
+import { PHONE_BAR } from "../places/slots";
 import { FEATURE_STONE } from "../pressed";
 import RiverView from "../river-view";
 import type { JourneyShell } from "../shell-port";
+import { talkBounds } from "./talk-bounds";
+import { TALK } from "./talk-later";
 
 beforeAll(() => FEATURE_STONE.load());
 
@@ -141,6 +144,64 @@ describe("the conversation on the map", () => {
     await waitFor(() =>
       expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0),
     );
+  });
+
+  it("has nothing of the map drawn over it where it lies on the right bank (950 px window)", async () => {
+    planeSize = { width: 795, height: 972 };
+    await open([...others(), COMPANION]);
+    const flagged = () =>
+      [...document.querySelectorAll<HTMLElement>(".place-flag")].map(({ style }) => ({
+        left: Number.parseFloat(style.left),
+        right: Number.parseFloat(style.left) + Number.parseFloat(style.width),
+      }));
+    const pager = () => document.querySelector(".journey-bank-pager");
+    await waitFor(() => expect(pager()).toBeInTheDocument());
+    const before = flagged();
+    const { left } = talkBounds(null, planeSize, 0);
+    expect(before.some(({ right }) => right > left)).toBe(true);
+    // So small a map has no line for it: the key is heard once its part has come.
+    await act(() => TALK.load());
+    key();
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    expect(pager()).toBeNull();
+    // Nor what would be seen through it: the neighbours, as on a map where it has their place.
+    expect(document.querySelectorAll('[data-place="right"]')).toHaveLength(0);
+    // Those beside it stay, and all are there again once it is folded.
+    expect(flagged().length).toBeGreaterThan(0);
+    for (const { right } of flagged()) expect(right).toBeLessThanOrEqual(left);
+    key();
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(flagged()).toEqual(before);
+    expect(pager()).toBeInTheDocument();
+    expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0);
+  });
+
+  it("leaves the bar at the foot of the narrowest map to itself", () => {
+    const foot = (width: number) => {
+      const { top, height } = talkBounds(null, { width, height: 872 }, 0);
+      return 872 - top - height;
+    };
+    expect(foot(631)).toBe(12);
+    expect(foot(630)).toBe(PHONE_BAR);
+  });
+
+  it.each([
+    ["wide", 1260, 910],
+    ["narrow (950 px window)", 795, 972],
+    ["narrower (620 px window)", 572, 872],
+  ])("is open again where it was left open, on a %s map", async (_, width, height) => {
+    planeSize = { width, height };
+    const held = new Map([["keeper:river-talk-open", "1"]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => held.get(key) ?? null,
+      setItem: (key: string, value: string) => void held.set(key, value),
+      removeItem: (key: string) => void held.delete(key),
+    });
+    await open([...others(), COMPANION]);
+    await act(() => TALK.load());
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    expect(panel()).toHaveTextContent("microphone 0");
+    expect(held.get("keeper:river-talk-open")).toBe("1");
   });
 
   it("goes along where the person walks, and is about what is before them", async () => {
