@@ -804,6 +804,52 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// A row as a sync leaves it.
+    fn row(&self, table: &str, values: Value) {
+        let row = RowOp::Upsert {
+            table: table.to_owned(),
+            values: map(values),
+            base_version: None,
+        };
+        self.scripted.mutate(vec![row]).unwrap();
+    }
+
+    /// The list's one entry of a proposal that does `op` to a file, kept under `Apply as mine`.
+    fn of_file(&self, op: &Value) -> WireProposalVm {
+        let change = json!({"operations": [op]}).to_string();
+        self.row(
+            "files_proposals",
+            json!({
+                "id": format!("{}/1", id(91)), "domain": "tgdrive", "proposal_id": id(91),
+                "revision": "1", "status": "open", "reason": null, "digest": "d", "change": change,
+                "reviewers": "[\"ana\"]", "expires_at_ms": null, "proposer_actor": "ana",
+                "proposer_client": "dev1", "proposer_context": null, "origin_actor": null,
+                "origin_chain": null, "source_labels": "[]", "created_at_ms": 1,
+                "decided_at_ms": null, "decided_by": null, "decided_event_id": null,
+                "change_set_id": null, "job_id": null, "job_ordinal": null, "job_attempt_id": null,
+                "author_actor": "ana", "author_client": "dev1",
+            }),
+        );
+        let record: WireProposalRecord = serde_json::from_value(json!({
+            "proposal_id": id(91), "revision": "1", "digest": "d", "server": "https://hq.example",
+            "domain": "tgdrive", "at_ms": 1, "expires_at_ms": null, "door": "mcp", "bytes": 10,
+            "gated": true, "module": "files",
+        }))
+        .unwrap();
+        let mut list = wire_proposals_from(&self.host(), vec![record], 1);
+        list.entries.remove(0)
+    }
+
+    /// The node `node` is the one of the drive's entry `entry`.
+    fn bound(&self, entry: u32, node: u32, kind: &str) {
+        self.row(
+            "kg_file_refs",
+            json!({"entry_id": id(entry), "graph": "tgdrive", "node_id": id(node), "node_kind": kind}),
+        );
+    }
+}
+
 fn archive_edge(n: u32) -> Value {
     json!({"op": "archive_edge", "id": id(n), "expected_revision": "4",
            "from_lifecycle_revision": "2", "to_lifecycle_revision": "2"})
@@ -908,6 +954,57 @@ fn what_stops_being_private_says_so_by_the_contract_s_own_rule() {
     rig.tie(25, "contains", 2, 9);
     rig.tie(26, "contains", 6, 2);
     assert_eq!(rig.one(&archive_edge(25)).ends_private, Some(true));
+}
+
+/// A program names a file by its entry and knows of no node: its place is that of the folders it lies in.
+#[test]
+fn a_file_says_which_rules_count_where_it_goes_and_when_it_leaves_a_private_folder() {
+    let rig = rig();
+    rig.home();
+    rig.drive();
+    rig.entry(55, 50, "Secrets", "dir", "1");
+    rig.entry(56, 55, "2026", "dir", "1");
+    rig.entry(57, 56, "Letter.md", "file", "1");
+    // `Trips` has rules of its own, `Secrets` is private.
+    rig.bound(51, 5, "Collection");
+    rig.bound(55, 6, "Collection");
+    let moved = |file: u32, folder: u32| {
+        let op = json!({"op": "move", "id": id(file), "expected_revision": "1",
+                        "parent_id": id(folder), "name": "Letter.md"});
+        rig.of_file(&op).operations.remove(0)
+    };
+    let rules = |op: &WireOperationVm| -> Vec<Option<WireRulesHere>> {
+        op.names.iter().map(|name| name.rules).collect()
+    };
+    let out = moved(57, 51);
+    assert_eq!(out.ends_private, Some(true), "out of a private folder");
+    assert_eq!(
+        rules(&out),
+        [Some(WireRulesHere::None), Some(WireRulesHere::Own)]
+    );
+    assert_eq!(moved(57, 55).ends_private, None, "within the private one");
+    assert_eq!(moved(52, 51).ends_private, None, "it was not private");
+    // In a folder of a folder with rules they come from above.
+    rig.entry(58, 51, "Notes.md", "file", "1");
+    assert_eq!(rules(&moved(58, 50))[0], Some(WireRulesHere::Above));
+}
+
+#[test]
+fn a_file_that_is_replaced_says_why_it_waits() {
+    let rig = rig();
+    rig.home();
+    rig.drive();
+    rig.entry(53, 50, "inbox", "dir", "1");
+    rig.entry(54, 53, "Mail.md", "file", "1");
+    let replaced = |file: u32| {
+        let op = json!({"op": "replace", "id": id(file), "expected_revision": "1",
+                        "content_id": "sha256:new", "size": 9, "mtime_ms": 2000, "mode": null});
+        rig.of_file(&op).gated_by
+    };
+    assert_eq!(replaced(54), Some(WireGatedBy::Inbox));
+    assert_eq!(replaced(52), Some(WireGatedBy::Private));
+    let gone = json!({"op": "delete", "id": id(54), "expected_revision": "1"});
+    assert_eq!(rig.of_file(&gone).gated_by, None);
 }
 
 #[test]
