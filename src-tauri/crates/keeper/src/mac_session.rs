@@ -3,12 +3,11 @@
 //! The window server keeps a small dictionary of each login session, and tells a program its own. That the
 //! session is on the screen (`kCGSSessionOnConsoleKey`) is documented: it is not while another person is
 //! switched to. That the screen is locked (`CGSSessionScreenIsLocked`) stands in no header; on macOS 27.0 it
-//! is there and true for as long as the screen is locked. macOS says it in no documented way.
+//! is there and true for as long as the screen is locked. macOS says it in no documented way. Others report
+//! it true also as the screen saver starts or the display goes dark, before a password is asked for.
 
-use std::ffi::c_void;
-
-use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2_core_graphics::CGSessionCopyCurrentDictionary;
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 const ON_SCREEN: &str = "kCGSSessionOnConsoleKey";
@@ -16,36 +15,28 @@ const LOCKED: &str = "CGSSessionScreenIsLocked";
 
 type Session = NSDictionary<NSString, AnyObject>;
 
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGSessionCopyCurrentDictionary() -> *mut c_void;
-}
-
 /// Asked anew each time. A program outside any session on the screen, such as one started over the network,
 /// has none, and then it is not theirs.
+#[allow(unsafe_code)]
 pub fn is_the_persons() -> bool {
-    let Some(session) = session() else {
+    let Some(session) = CGSessionCopyCurrentDictionary() else {
         return false;
     };
+    let session: *const _ = &*session;
+    // SAFETY: a `CFDictionary` of Core Foundation objects is toll-free bridged to an `NSDictionary`: the same
+    // object, by either name. The window server's keys are strings, and its values are read as any object and
+    // asked for their class before use. The reference ends with this call, before `session` is let go.
+    is_theirs(unsafe { &*session.cast::<Session>() })
+}
+
+/// On the screen has to be said. An unlocked screen has no word about a lock, and a word that cannot be read
+/// counts as one.
+fn is_theirs(session: &Session) -> bool {
     let says = |key: &str| {
         let value = session.objectForKey(&NSString::from_str(key))?;
-        Some(value.downcast::<NSNumber>().ok()?.boolValue())
+        Some(value.downcast::<NSNumber>().ok().map(|yes| yes.boolValue()))
     };
-    is_theirs(says(ON_SCREEN), says(LOCKED))
-}
-
-/// An unlocked screen has no word about a lock.
-fn is_theirs(on_screen: Option<bool>, locked: Option<bool>) -> bool {
-    on_screen == Some(true) && locked != Some(true)
-}
-
-#[allow(unsafe_code)]
-fn session() -> Option<Retained<Session>> {
-    // SAFETY: `CGSessionCopyCurrentDictionary(void)` takes nothing, may be called on any thread, and answers
-    // NULL or a `CFDictionaryRef` the caller owns (the Copy rule). That is toll-free bridged to an
-    // `NSDictionary`, whose keys are strings and whose values are read as objects and checked before use.
-    // `from_raw` takes over that one reference and lets it go.
-    unsafe { Retained::from_raw(CGSessionCopyCurrentDictionary().cast::<Session>()) }
+    says(ON_SCREEN) == Some(Some(true)) && matches!(says(LOCKED), None | Some(Some(false)))
 }
 
 #[cfg(test)]
@@ -54,21 +45,28 @@ mod tests {
 
     #[test]
     fn it_is_theirs_on_the_screen_and_unlocked_alone() {
+        let (yes, no) = (NSNumber::new_bool(true), NSNumber::new_bool(false));
+        let odd = NSString::from_str("odd");
+        let (yes, no, odd): (&AnyObject, &AnyObject, &AnyObject) = (&yes, &no, &odd);
         for (on_screen, locked, theirs) in [
-            (Some(true), None, true),
-            (Some(true), Some(false), true),
-            (Some(true), Some(true), false),
-            (Some(false), None, false),
-            (Some(false), Some(true), false),
+            (Some(yes), None, true),
+            (Some(yes), Some(no), true),
+            (Some(yes), Some(yes), false),
+            (Some(yes), Some(odd), false),
+            (Some(no), None, false),
+            (Some(odd), None, false),
             (None, None, false),
         ] {
-            assert_eq!(
-                is_theirs(on_screen, locked),
-                theirs,
-                "{on_screen:?} {locked:?}"
-            );
+            let keys = [ON_SCREEN, LOCKED].map(NSString::from_str);
+            let said: Vec<(&NSString, &AnyObject)> = [(&*keys[0], on_screen), (&*keys[1], locked)]
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, value?)))
+                .collect();
+            let (keys, values): (Vec<_>, Vec<_>) = said.into_iter().unzip();
+            let session = Session::from_slices(&keys, &values);
+            assert_eq!(is_theirs(&session), theirs, "{session:?}");
         }
-        // Whatever this machine answers, it can be asked again and again.
-        assert_eq!(is_the_persons(), is_the_persons());
+        // Whatever this machine answers, it can be asked.
+        is_the_persons();
     }
 }

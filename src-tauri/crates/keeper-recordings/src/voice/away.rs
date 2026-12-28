@@ -32,7 +32,7 @@ pub const PHONE: Limit = Limit {
 /// person's own all the same.
 pub const MAC: Limit = Limit {
     after: Duration::ZERO,
-    says: "The screen was locked, so keeper stopped listening. Unlock it to ask again.",
+    says: "The screen was locked or somebody else's, so keeper stopped listening. Ask again.",
 };
 
 /// Where the person is, as the system says.

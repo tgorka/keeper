@@ -126,8 +126,8 @@ impl VoicePlatform {
         voice_download: "download a voice for it under System Settings > Accessibility > Spoken Content > System Voice",
         full_duplex: true,
         // macOS itself goes on through a locked screen, so the clause is keeper's own rule
-        // ([`away::MAC`]).
-        limits: "Turn listening on while keeper is in front and it keeps listening when another app is in front. It stops while the screen is locked and starts again when you unlock it. It stops when you turn it off, when the system takes the microphone away, or when keeper quits. The microphone indicator in the menu bar stays on the whole time and cannot be hidden, and listening uses battery.",
+        // ([`away::MAC`]). "Can count": macOS says so with some settings and not with others.
+        limits: "Turn listening on while keeper is in front and it keeps listening when another app is in front. It stops while the screen is locked, which a screen saver or a dark display can count as too, and starts again when you are back. It stops when you turn it off, when the system takes the microphone away, or when keeper quits. The microphone indicator in the menu bar stays on the whole time and cannot be hidden, and listening uses battery.",
         away: Some(away::MAC),
     };
 

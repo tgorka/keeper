@@ -1156,9 +1156,9 @@ What the design does not cover, and what is done about it:
   (`tools/tao/NOTICE`, change 3), whose new app-delegate methods read `NSData` bytes and an
   `NSError`'s description with `msg_send!` in tao's own style.
 - The Mac's own session, for listening that ends with the lock (D-128): `crates/keeper/src/mac_session.rs`, one audited function,
-  `session`: `CGSessionCopyCurrentDictionary` takes nothing, may be called on any thread and answers NULL or a dictionary the
-  caller owns, which `Retained::from_raw` takes over as the `NSDictionary` it is bridged to. Its values are read with safe
-  bindings and checked before use. The key for the lock, `CGSSessionScreenIsLocked`, stands in no header of Apple's; it was seen
-  true on a locked Mac with macOS 27.0 (28 Dec 2026). Should a later macOS drop it, a locked Mac would listen as before D-128:
-  look again with each new macOS (`ioreg -n Root -d1 -a` shows the same dictionary).
+  `is_the_persons`. The call, `CGSessionCopyCurrentDictionary`, has a safe binding; what is audited is that its `CFDictionary` is
+  read as the `NSDictionary` it is bridged to, with string keys and values that are asked for their class before use. The key for
+  the lock, `CGSSessionScreenIsLocked`, stands in no header of Apple's; it was seen true on a locked Mac with macOS 27.0
+  (28 Dec 2026). Should a later macOS drop it, a locked Mac would listen as before D-128: look again with each new macOS
+  (`ioreg -n Root -d1 -a` shows the same dictionary).
 - macOS open-file probe for drive release (story 119.1, decision 2 (R2), D-42): `crates/keeper/src/macos_open_probe.rs` inspects open vnode descriptors via Darwin `libproc` behind `keeper_files::local::Probes` (`open` and `open_pass`), keeping `keeper-folder` and `keeper-files` 100% `unsafe`-free. Eight narrow function-level `#[allow(unsafe_code)]` helpers wrap each C call with a `// SAFETY:` comment — `clear_errno` and `last_errno` (read/write thread-local `errno` through `libc::__error()`), `current_euid` (`libc::geteuid()`), `proc_list_all_pids` (`libc::proc_listpids` with NULL/0 size probe or bounded `Vec<pid_t>` buffer), `proc_short_bsd_uid` (`libc::proc_pidinfo` `PROC_PIDT_SHORTBSDINFO` into a 64-byte `#[repr(C)] ProcBsdShortInfo` with compile-time size/offset assertions and runtime `got == 64` check), `proc_list_fds_size` and `proc_list_fds_fill` (`libc::proc_pidinfo` `PROC_PIDLISTFDS` with NULL/0 size probe or bounded `Vec<proc_fdinfo>`), and `proc_fd_vnode_info` (`libc::proc_pidfdinfo` `PROC_PIDFDVNODEINFO` into a `#[repr(C)] VnodeFdInfo` with compile-time size assertions). Policy and device-ID comparison (`keeper_files::local::{dev_u32, dev_ino_matches_u32}`) stay safe Rust tested on Linux; real-process macOS tests run under `#[cfg(all(test, target_os = "macos"))]` in macOS CI.
