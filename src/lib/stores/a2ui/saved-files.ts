@@ -111,8 +111,9 @@ async function panelOf(
   const known = panelOfFolder.get(folder.id);
   if (known !== undefined) return known;
   let offline: unknown = null;
-  for (const entry of states.slice(0, TRIES)) {
-    if (nobodys.has(fileKey(entry)) || isTooLarge(entry)) continue;
+  // Too large ones are no saved states, however many somebody laid in front.
+  for (const entry of states.filter((one) => !isTooLarge(one)).slice(0, TRIES)) {
+    if (nobodys.has(fileKey(entry))) continue;
     try {
       const file = jsonOf(await textOf(files, entry.id));
       const found = panelIn(file);

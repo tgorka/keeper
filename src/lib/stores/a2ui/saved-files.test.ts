@@ -280,4 +280,14 @@ describe("the saved states of a panel on a drive", () => {
       "files/panels/Tides",
     ]);
   });
+
+  it("finds a panel's folder behind files that are too large to be its states", async () => {
+    const { drive, files } = begin();
+    const at = "files/panels/Birds/2026-06-18";
+    drive.write("harbor", `${at}-0600-a.panel.json`, textOfPanel(PANEL));
+    const huge = "x".repeat(2 * 1024 * 1024 + 1);
+    for (const hour of ["07", "08", "09"])
+      drive.write("harbor", `${at}-${hour}00-a.panel.json`, huge);
+    expect((await folderOf(files, PLACE, PANEL, "Birds"))?.states).toHaveLength(4);
+  });
 });

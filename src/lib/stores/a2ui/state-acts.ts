@@ -394,28 +394,40 @@ const WHY: Record<Exclude<WhyNot, "taken" | "bad_name" | "gone" | "changed">, st
   refused: "The drive refused it.",
 };
 
-/** Why `act` was not done, or that nobody knows. `state`: what it is called where its row does not say it. */
+/**
+ * Why `act` was not done, or that nobody knows. `state`: what it is called where its row does not say it, in keeper's
+ * bar or over the window.
+ */
 export function outcomeSentence(
   act: Act,
   outcome: Exclude<Outcome, { kind: "done" }>,
-  state = "this state",
+  state?: string,
 ): string {
   const did = DID[act];
+  const which = state ?? "this state";
   if (outcome.kind === "unknown") {
-    return `keeper got no clear answer, so it does not know whether ${state} was ${did}.`;
+    return `keeper got no clear answer, so it does not know whether ${which} was ${did}.`;
   }
+  const not = state === undefined ? null : `${state} was not ${did}.`;
   switch (outcome.why) {
     case "taken":
-      return act === "back"
-        ? `Another file has the name of ${state} now, so it cannot come back.`
-        : "This name is taken. Give it another one.";
+      if (act === "back") {
+        return `Another file has the name of ${which} now, so it cannot come back.`;
+      }
+      return not ? `${not} That name is taken.` : "This name is taken. Give it another one.";
     case "bad_name":
-      return "The drive does not take this name. Give it another one.";
+      return not
+        ? `${not} The drive does not take that name.`
+        : "The drive does not take this name. Give it another one.";
     case "gone":
-      return `${state === "this state" ? "This state" : state} is not there any more. Somebody moved or removed it.`;
+      return `${state ?? "This state"} is not there any more. Somebody moved or removed it.`;
     case "changed":
-      return `Somebody changed ${state} meanwhile. Nothing was ${did}.`;
-    default:
-      return `${WHY[outcome.why]} Nothing was ${did}.${["behind", "not_ready"].includes(outcome.why) ? " Try again in a moment." : ""}`;
+      return `Somebody changed ${which} meanwhile. Nothing was ${did}.`;
+    default: {
+      const again = ["behind", "not_ready"].includes(outcome.why) ? " Try again in a moment." : "";
+      return not
+        ? `${not} ${WHY[outcome.why]}${again}`
+        : `${WHY[outcome.why]} Nothing was ${did}.${again}`;
+    }
   }
 }

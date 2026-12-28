@@ -4,7 +4,7 @@
  * be undone; where others lose the file, or nothing brings it back, it is asked first.
  */
 import { Ellipsis } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { plainLine, shownName } from "@/lib/stores/a2ui/saved-names";
 import { type Since, sinceWords } from "@/lib/stores/a2ui/state-changes";
@@ -12,8 +12,9 @@ import { cn } from "@/lib/utils";
 import { AskFirst } from "./ask-first";
 import { HELD, resting } from "./gate";
 import { intoSight } from "./list-place";
+import type { Say } from "./notice-line";
 import { RenameForm } from "./rename-form";
-import type { RowActs, RowEnd } from "./row-acts";
+import { askedFirst, type RowActs, type RowEnd } from "./row-acts";
 import { clockTime, fullTime, listTime } from "./times";
 import { rowKey, type SavedRow } from "./use-panel-states";
 
@@ -36,6 +37,7 @@ export function SavedListRow({
   tabbable,
   part,
   acts,
+  say,
   next,
   onPart,
   onHere,
@@ -49,6 +51,7 @@ export function SavedListRow({
   tabbable: boolean;
   part: RowPart | null;
   acts: RowActs;
+  say: Say;
   /** The row that has the focus once this one is gone. */
   next: string | null;
   onPart: (part: RowPart | null) => void;
@@ -64,6 +67,14 @@ export function SavedListRow({
   useEffect(() => {
     if (part !== null && opened.current !== null) intoSight(opened.current);
   }, [part]);
+  /** What was pressed stands open still, so that its end can be said there. */
+  const stands = useRef(false);
+  useLayoutEffect(() => {
+    stands.current = part !== null;
+    return () => {
+      stands.current = false;
+    };
+  }, [part]);
   const panel = everyPanel ? panelOf(row) : null;
   const typed = row.from === "device" && row.typed;
   const more = row.from === "device" || row.place.writable;
@@ -74,10 +85,14 @@ export function SavedListRow({
   };
   const done = (end: RowEnd) => {
     if (end === HELD) return;
+    if (end === null) return show(null);
+    if (!stands.current) {
+      const text = end === "ask" ? row.from === "drive" && askedFirst(row) : end.late;
+      return say(text === false ? null : { text });
+    }
     // Others read the drive by now, or nobody can say that they do not.
-    if (end === "ask") return show("ask");
-    setFailed(end?.why ?? null);
-    if (end === null) onPart(null);
+    if (end === "ask") show("ask");
+    else setFailed(end.why);
   };
   const remove = (asked: boolean) => void acts.remove(row, next, asked).then(done);
   const cancel = () => {

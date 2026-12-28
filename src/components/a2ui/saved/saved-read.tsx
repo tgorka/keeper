@@ -14,6 +14,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -43,7 +44,7 @@ import { a2uiApp, holdBeside, slotOfSurface } from "@/lib/stores/a2ui-app";
 import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import type { Gate } from "./gate";
 import type { Notice } from "./panel-bar";
-import { sayBeside } from "./say";
+import { sayBeside, sayOver } from "./say";
 import { fullTime } from "./times";
 import { filesOf, type SavedRow } from "./use-panel-states";
 
@@ -267,6 +268,13 @@ export function SavedRead({
   const there = useStore(a2uiApp().store, ({ surfaces }) => surfaces[here ?? ""] !== undefined);
   const notDrawn = answer === null ? null : whyNotDrawn(answer);
 
+  const alive = useRef(false);
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   const act = async (what: "beside" | "here", run: () => Promise<void>) => {
     if (doing !== null) return;
     setDoing(what);
@@ -275,8 +283,16 @@ export function SavedRead({
       await gate.alone(run);
     } catch (error: unknown) {
       logSaved("a2ui.surface_restore", error);
-      const why = what === "here" ? whyNotReplaced : whyNot;
-      setRefused(why(error, "keeper could not restore it."));
+      const why = (what === "here" ? whyNotReplaced : whyNot)(
+        error,
+        "keeper could not restore it.",
+      );
+      // Where this state is closed by now, it is said over the window.
+      if (!alive.current) {
+        void sayOver({ text: `“${apart(row.name)}” was not restored. ${why}` });
+        return;
+      }
+      setRefused(why);
       // What is there now may be another state, or this one may be gone.
       again();
     } finally {

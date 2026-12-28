@@ -29,7 +29,13 @@ import { rowKey, type SavedRow } from "./use-panel-states";
  * What a row shows of the end of its act: why it was not done, that it has to be asked first after all, or nothing
  * more (`null`). `HELD`: another act runs, and nothing was begun.
  */
-export type RowEnd = null | { readonly why: string } | "ask" | typeof HELD;
+export type RowEnd = null | Refused | "ask" | typeof HELD;
+
+export interface Refused {
+  readonly why: string;
+  /** The same where the row does not stand there any more to say it: it names the state. */
+  readonly late: string;
+}
 
 export interface RowActs {
   readonly busy: boolean;
@@ -42,36 +48,52 @@ export interface RowActs {
 export const quoted = (name: string): string => `“${apart(name)}”`;
 
 const LATER = " Its last traces leave the disk a little later.";
-const NOT_YOURS = "keeper could not delete it under the present sign-in. Nothing was deleted.";
-const NOBODY_KNOWS = "keeper did not hear whether it was deleted. Look at the list again.";
+const NOT_YOURS = "keeper could not delete it under the present sign-in.";
 
+/** What became of `what`, a kept state or a panel that could not be kept. */
 export function keptSentence(
   what: string,
   outcome: Awaited<ReturnType<typeof removeKept>>,
-): { readonly done: string } | { readonly failed: string } {
+): { readonly done: string } | Refused {
   if (outcome.kind === "done") {
     return { done: `${what} is deleted from this device.${outcome.later ? LATER : ""}` };
   }
-  if (outcome.kind === "unknown") return { failed: NOBODY_KNOWS };
-  // Not for the account in use to delete, or that changed just now: which of the two, nobody is told.
-  if (isA2uiCallError(outcome.error) && outcome.error.reason === A2UI_TYPED_OWNER_CHANGED_REASON) {
-    return { failed: NOT_YOURS };
+  if (outcome.kind === "unknown") {
+    const heard = (which: string) =>
+      `keeper did not hear whether ${which} was deleted. Look at the list again.`;
+    return { why: heard("it"), late: heard(what) };
   }
-  return { failed: whyNot(outcome.error, "keeper could not delete it.") };
+  // Not for the account in use to delete, or that changed just now: which of the two, nobody is told.
+  const { error } = outcome;
+  const yours = !isA2uiCallError(error) || error.reason !== A2UI_TYPED_OWNER_CHANGED_REASON;
+  const why = yours ? whyNot(error, "keeper could not delete it.") : NOT_YOURS;
+  return { why: `${why} Nothing was deleted.`, late: `${what} was not deleted. ${why}` };
 }
+
+/** That a deletion nobody was asked about was not made, where the question for it has no row to stand at. */
+export const askedFirst = (row: FileState): string =>
+  `${quoted(row.name)} was not deleted: keeper asks first now, for others may read ${row.place.label}.`;
 
 export function rowActs({
   gate,
   reload,
   say,
   goTo,
+  hide,
 }: {
   gate: Gate;
   reload: () => Promise<unknown>;
   say: Say;
-  /** Gives the focus to the row of that key, once the list is drawn. */
-  goTo: (key: string | null) => void;
+  /** Gives the focus to the row of that key, once the list is drawn; `lost`: only where it is nowhere. */
+  goTo: (key: string | null, lost?: "lost") => void;
+  /** Takes a row out of the list before that is read again; `false`: it may be seen. */
+  hide: (key: string, gone: boolean) => void;
 }): RowActs {
+  /** Reads the list again, after the sentence and out of the gate: neither waits for an answer that may not come. */
+  const follow = (key?: string) =>
+    void reload().then(() => {
+      if (key !== undefined) goTo(key, "lost");
+    });
   const driveOf = ({ place }: FileState) => stateDrive(coreClient(), place);
 
   /** Where the row is not what it was, or may not be, the list is read and the notice says why; else the row does. */
@@ -81,20 +103,21 @@ export function rowActs({
     outcome: Exclude<Outcome, { kind: "done" }>,
   ): Promise<RowEnd> => {
     const stands = outcome.kind === "not" && !["gone", "changed", "behind"].includes(outcome.why);
-    if (stands) return { why: outcomeSentence(act, outcome) };
-    await reload();
-    say({ text: outcomeSentence(act, outcome, quoted(row.name)) });
+    const late = outcomeSentence(act, outcome, quoted(row.name));
+    if (stands) return { why: outcomeSentence(act, outcome), late };
+    say({ text: late });
     goTo(rowKey(row));
+    follow(rowKey(row));
     return null;
   };
 
   /** What `Undo` does; the notice runs it, in the gate as everything else. */
   const back = async (row: FileState, event: string): Promise<void> => {
     const outcome = await bringBack(driveOf(row), row, event);
-    await reload();
+    follow(rowKey(row));
     if (outcome.kind === "done") {
+      hide(rowKey(row), false);
       say({ text: `${quoted(row.name)} is back on ${row.place.label}.` });
-      goTo(rowKey(row));
       return;
     }
     // It may do another time: with a connection, or once that other file has another name.
@@ -135,19 +158,20 @@ export function rowActs({
         // As the file has it: a long name is cut.
         const file = renamedFile(row.path.slice(row.path.lastIndexOf("/") + 1), name);
         const { name: next } = readFileName(file);
-        await reload();
         say({ text: `${quoted(row.name)} is now called ${quoted(next)}.` });
         goTo(rowKey(row));
+        follow(rowKey(row));
         return null;
       }),
     remove: (row, next, asked) =>
       gate.alone(async () => {
         if (row.from === "device") {
           const told = keptSentence(quoted(row.name), await removeKept({ kept_id: row.id }));
-          await reload();
-          if ("failed" in told) return { why: told.failed };
+          follow();
+          if (!("done" in told)) return told;
           forgetSaved(row.id);
           say({ text: told.done });
+          hide(rowKey(row), true);
           goTo(next);
           return null;
         }
@@ -156,12 +180,13 @@ export function rowActs({
         const outcome = await removeState(driveOf(row), row);
         if (outcome.kind !== "done") return undone("remove", row, outcome);
         const { event } = outcome;
-        await reload();
         say({
           text: `${quoted(row.name)} is deleted from ${row.place.label}.`,
           ...(event !== null && { undo: () => back(row, event), undoLabel: "Undo" }),
         });
+        hide(rowKey(row), true);
         goTo(next);
+        follow();
         return null;
       }),
   };

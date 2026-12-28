@@ -20,6 +20,7 @@ import { panelsStore } from "@/lib/stores/panels";
 import type { PrimaryView } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { focusBar, savedBefore } from "./open-bars";
+import type { Notice } from "./panel-bar";
 
 /** Long enough to be read, reached and pressed; it waits while the pointer or the focus is on it. */
 const UNDO_MS = 12_000;
@@ -64,6 +65,19 @@ export async function wayTo(surfaceId: string): Promise<ShowAction | null> {
       else goToView((beside?.id ?? "files") as PrimaryView, present);
     },
   };
+}
+
+/**
+ * What was done, over the window, where the bar or the dialog it was done in is gone; with its way back, or the way
+ * to its panel where that is not on the screen.
+ */
+export async function sayOver({ text, undo, surfaceId }: Notice): Promise<void> {
+  if (undo) {
+    toast(text, { duration: UNDO_MS, action: { label: "Undo", onClick: () => void undo() } });
+    return;
+  }
+  const show = surfaceId === undefined ? null : await wayTo(surfaceId);
+  toast(text, { duration: UNDO_MS, ...(show && { action: show }) });
 }
 
 /** `copy` was drawn beside; `name` is the state's. */

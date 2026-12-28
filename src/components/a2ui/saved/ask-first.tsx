@@ -2,6 +2,7 @@
 import { type ReactNode, useEffect, useId, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { resting } from "./gate";
+import { isHere } from "./list-place";
 
 export function AskFirst({
   question,
@@ -21,7 +22,11 @@ export function AskFirst({
 }) {
   const cancel = useRef<HTMLButtonElement>(null);
   const id = useId();
-  useEffect(() => cancel.current?.focus(), []);
+  // Not from a person who went elsewhere while it was found out that this has to be asked.
+  useEffect(() => {
+    const list = cancel.current?.closest<HTMLElement>("[data-saved-list]") ?? null;
+    if (isHere(list)) cancel.current?.focus();
+  }, []);
   return (
     <fieldset
       aria-labelledby={`${id}-question`}

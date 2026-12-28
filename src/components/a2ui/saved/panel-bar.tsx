@@ -16,7 +16,7 @@ import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { cn } from "@/lib/utils";
 import { useGate } from "./gate";
-import { NoticeLine } from "./notice-line";
+import { NoticeLine, useNotice } from "./notice-line";
 import { barOpened, barUsed, type OpenBar, rememberSaved } from "./open-bars";
 import type { SavedView, StatesProps } from "./saved-pane";
 import { usePanelStates } from "./use-panel-states";
@@ -68,7 +68,7 @@ export default function PanelBar({
 }: PanelBarProps) {
   const entry = useA2uiSurfaceEntry(a2uiApp(), surfaceId);
   const [view, setView] = useState<SavedView | null>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
+  const [notice, say] = useNotice();
   const states = usePanelStates(surfaceId, name, entry?.definitionRev ?? 0);
   const gate = useGate();
   const width = useWidth(stage);
@@ -92,12 +92,12 @@ export default function PanelBar({
   const open = useCallback(
     (next: SavedView) => {
       cancelAnimationFrame(returning.current);
-      setNotice(null);
+      say(null);
       setView(next);
       // Another device may have saved one since, and an agent's change left one.
       if (next.kind === "list") void reload();
     },
-    [reload],
+    [reload, say],
   );
   const me = useMemo<OpenBar>(
     () => ({
@@ -133,7 +133,7 @@ export default function PanelBar({
     view: view ?? { kind: "list" },
     onView: setView,
     onClose: close,
-    onNotice: setNotice,
+    onNotice: say,
     gate,
   };
   return (
@@ -182,9 +182,9 @@ export default function PanelBar({
         notice={notice}
         gate={gate}
         onUndone={() =>
-          // What was pressed is gone; where nothing else took the focus, it goes to the list's button.
+          // What was pressed is gone. An open list takes the focus as it is read again; without one its button does.
           requestAnimationFrame(() => {
-            if (document.activeElement === document.body) list.current?.focus();
+            if (kind !== "list" && document.activeElement === document.body) list.current?.focus();
           })
         }
       />

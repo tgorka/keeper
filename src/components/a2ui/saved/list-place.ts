@@ -46,6 +46,11 @@ export function isHere(list: HTMLElement | null): boolean {
   return now === null || list === null || list.contains(now) || now.contains(list);
 }
 
+/** Whether nothing has the focus, or only what holds `list`. */
+export function isLost(list: HTMLElement | null): boolean {
+  return isHere(list) && !list?.contains(document.activeElement);
+}
+
 /** Whether `element` is further down than what is seen of `list`. */
 export function useBelowSight(element: HTMLElement | null, list: HTMLElement | null): boolean {
   const [below, setBelow] = useState(false);

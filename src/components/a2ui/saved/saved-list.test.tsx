@@ -81,7 +81,7 @@ async function strip() {
   resetA2uiAppForTest(store.transport);
   startA2uiSurfaces();
   panelsStore.getState().presentPanel({ kind: "a2ui", surfaceId: BIRDS_ID });
-  render(
+  const view = render(
     <>
       <PanelStrip />
       <Toaster />
@@ -89,6 +89,15 @@ async function strip() {
   );
   await screen.findByText("North hide");
   await screen.findByRole("button", { name: /^Saved states/ });
+  /** As the window does where another view has no place for panels. */
+  const leave = () =>
+    view.rerender(
+      <>
+        {null}
+        <Toaster />
+      </>,
+    );
+  return { leave };
 }
 const press = async (name: string | RegExp, within_: HTMLElement = document.body) => {
   const button = await within(within_).findByRole("button", { name });
@@ -124,9 +133,10 @@ async function begin() {
   draw(birds(6, 3, 12));
   await save("harbor", "0735", "After-the-mist");
   await keep("0748");
-  await strip();
+  const view = await strip();
   await press(/^Saved states/);
   await listed(5);
+  return view;
 }
 const more = (name: string) => press(/^More for/, item(name));
 const said = (text: Parameters<typeof screen.findByText>[0]) => screen.findByText(text);
@@ -399,6 +409,8 @@ describe("removal", () => {
     expect(row("At sunrise")).toHaveFocus();
     expect(count()).toBe("Saved states 4");
     expect(Object.keys(drive.files("harbor"))).toHaveLength(2);
+    // As a press in a browser does.
+    act(() => button("Undo").focus());
     await press("Undo");
     expect(await said(words("“First sweep” is back on Harbor."))).toBeVisible();
     await listed(5);
@@ -413,7 +425,9 @@ describe("removal", () => {
     await listed(4);
     drive.setOffline(true);
     await press("Undo");
-    expect(await said(/cannot be reached right now\. Nothing was brought back/)).toBeVisible();
+    expect(
+      await said(/“First sweep” was not brought back\. The drive cannot be reached right now/),
+    ).toBeVisible();
     drive.setOffline(false);
     await press("Undo");
     await listed(5);
@@ -490,9 +504,11 @@ function hold(operation: string) {
     asked: string,
     input: unknown,
   ) => {
-    const answer = await call(asked, input);
+    // A refusal is held as an answer is.
+    const [answer] = await Promise.allSettled([call(asked, input)]);
     if (asked === operation) await until;
-    return answer;
+    if (answer.status === "rejected") throw answer.reason;
+    return answer.value;
   }) as never);
   return async () => {
     await act(async () => letGo());
@@ -502,6 +518,140 @@ function hold(operation: string) {
 const rests = (button: HTMLElement) => button.getAttribute("aria-disabled") === "true";
 const button = (name: string | RegExp, within_: HTMLElement = document.body) =>
   within(within_).getByRole("button", { name });
+
+/** A notice over the window. */
+const over = async (text: string) =>
+  waitFor(() => {
+    const all = [...document.querySelectorAll<HTMLElement>("[data-sonner-toast]")];
+    const found = all.find((one) => one.textContent?.replace(/[\u2068\u2069]/g, "").includes(text));
+    if (found === undefined) throw new Error(`nothing over the window says ${text}`);
+    return found;
+  });
+const everyPanel = async () => {
+  await act(async () => savedStatesCommand());
+  return screen.findByRole("dialog", { name: "Saved states of agent surfaces" });
+};
+const closeDialog = async () => {
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Close" })));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+};
+
+describe("an act that ends after what it was done in is gone", () => {
+  const DELETED = "“First sweep” is deleted from Harbor.";
+  const PATH = `${FOLDER}/2026-06-18-0712-First-sweep.panel.json`;
+  /** Its `Undo` is over the window as well, brings the file back and says so. */
+  const undoOver = async () => {
+    expect(drive.files("harbor")).not.toHaveProperty(PATH);
+    await press("Undo", await over(DELETED));
+    await over("“First sweep” is back on Harbor.");
+    expect(drive.files("harbor")).toHaveProperty(PATH);
+  };
+
+  it("is said over the window with its Undo, where the list of every panel was closed", async () => {
+    draw(birds(2, 1, 8));
+    await save("harbor", "0712", "First-sweep");
+    render(<Toaster />);
+    resetA2uiAppForTest(store.transport);
+    startA2uiSurfaces();
+    await everyPanel();
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    const letGo = hold("files.delete");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await closeDialog();
+    await letGo();
+    await undoOver();
+  });
+
+  it("is said over the window and named, where the panel was dismissed", async () => {
+    await begin();
+    const letGo = hold("files.delete");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await press("Dismiss surface");
+    const panel = await over("Kept on this device for up to 30 days");
+    await letGo();
+    // Two ways back, and each says of what.
+    expect(panel).not.toHaveTextContent("First sweep");
+    await undoOver();
+    expect(store.agent.peek(BIRDS_ID)).toBeNull();
+  });
+
+  it("is said over the window where another view took the panel's place", async () => {
+    const { leave } = await begin();
+    const letGo = hold("files.delete");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    act(leave);
+    await waitFor(() => expect(rows()).toEqual([]));
+    await letGo();
+    await undoOver();
+  });
+
+  it("is said in the bar where only the list was closed, also that it was not done, or is asked first", async () => {
+    await begin();
+    let letGo = hold("files.history");
+    drive.setOffline(true);
+    await more("First sweep");
+    drive.setState("offline");
+    await press("Delete", item("First sweep"));
+    await press(/^Saved states/);
+    await letGo();
+    expect(
+      await said(words("“First sweep” was not deleted. The drive cannot be reached right now.")),
+    ).toBeVisible();
+
+    drive.setOffline(false);
+    drive.setState("current");
+    await press(/^Saved states/);
+    await listed(5);
+    drive.setDomains([{ ...HARBOR, readers: ["Wren", "Teal"] }]);
+    letGo = hold("accounts.domains");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    await press(/^Saved states/);
+    await letGo();
+    expect(
+      await said(
+        words("“First sweep” was not deleted: keeper asks first now, for others may read Harbor."),
+      ),
+    ).toBeVisible();
+    expect(Object.keys(drive.files("harbor"))).toHaveLength(3);
+  });
+});
+
+describe("a list that is slow to be read again", () => {
+  it("holds up neither the sentence nor Undo nor the next act", async () => {
+    await begin();
+    const letGo = hold("files.ls");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    expect(await said(words("“First sweep” is deleted from Harbor."))).toBeVisible();
+    expect(rows()).toHaveLength(4);
+    expect(row("At sunrise")).toHaveFocus();
+    expect(rests(button("Undo"))).toBe(false);
+    await more("At sunrise");
+    expect(rests(button("Delete", item("At sunrise")))).toBe(false);
+    await press("Undo");
+    expect(await said(words("“First sweep” is back on Harbor."))).toBeVisible();
+    await letGo();
+    await listed(5);
+    expect(row("First sweep")).toBeVisible();
+  });
+
+  it("nor does a question take the focus from a person who types elsewhere by now", async () => {
+    await begin();
+    drive.setDomains([{ ...HARBOR, readers: ["Wren", "Teal"] }]);
+    const letGo = hold("accounts.domains");
+    await more("First sweep");
+    await press("Delete", item("First sweep"));
+    const field = screen.getByLabelText("Field note");
+    act(() => field.focus());
+    await letGo();
+    expect(await within(item("First sweep")).findByRole("group")).toBeVisible();
+    expect(field).toHaveFocus();
+  });
+});
 
 describe("two acts at once", () => {
   it("cannot be: while Undo runs nothing is deleted, and the next deletion has its own Undo", async () => {
@@ -781,7 +931,9 @@ describe("every panel's list", () => {
     expect(tides).toHaveTextContent(/Tide table.*Too large to keep/);
     expect(nameless).toHaveTextContent(/A panel without a name.*Couldn’t be written/);
     await press("Delete Tide table…", group);
-    expect(group).toHaveTextContent(/Anything typed on it and not sent goes too\. A newer keeper/);
+    expect(group).toHaveTextContent(
+      /not sent goes too\. A newer keeper, or a start with more room, might still show or keep it/,
+    );
     expect(within(group).getByRole("button", { name: "Cancel" })).toHaveFocus();
     expect((await store.transport.call("a2ui.kept_list", {})).left).toHaveLength(2);
     await press("Delete", group);

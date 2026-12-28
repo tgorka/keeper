@@ -2,7 +2,7 @@
  * The panels that can neither be drawn nor kept (`a2ui.kept_list`'s `left`), at the end of every panel's
  * list (D-125). All that can be done with one is to delete it, and that is asked first.
  */
-import { useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { LeftPanel, LeftWhy } from "@/lib/core/gen/modules/a2ui";
 import { formatFileSize } from "@/lib/file-size";
@@ -37,6 +37,17 @@ export function LeftPanels({
   const { busy } = gate;
   const [asked, setAsked] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  /** Deleted, and in the last reading still. */
+  const [gone, setGone] = useState<readonly string[]>([]);
+  const shown = left.filter((panel) => !gone.includes(panel.surface_id));
+  /** A question stands open, and can say why it was not done. */
+  const stands = useRef(false);
+  useLayoutEffect(() => {
+    stands.current = asked !== null;
+    return () => {
+      stands.current = false;
+    };
+  }, [asked]);
   const heading = useRef<HTMLHeadingElement>(null);
   const id = useId();
   const cancel = (surfaceId: string) => {
@@ -48,12 +59,14 @@ export function LeftPanels({
       title ? quoted(title) : NAMELESS,
       await removeKept({ surface_id: surfaceId }),
     );
-    await reload();
-    if ("failed" in told) {
-      setFailed(told.failed);
+    void reload();
+    if (!("done" in told)) {
+      if (stands.current) setFailed(told.why);
+      else say({ text: told.late });
       return;
     }
     setAsked(null);
+    setGone((was) => [...was, surfaceId]);
     say({ text: told.done });
     if (isHere(box)) heading.current?.focus();
   };
@@ -67,7 +80,7 @@ export function LeftPanels({
       >
         Cannot be opened
         <span className="font-mono text-xs font-normal text-muted-foreground tabular-nums">
-          {left.length}
+          {shown.length}
         </span>
       </h4>
       <p className="px-3 pb-1 text-meta text-muted-foreground">
@@ -75,7 +88,7 @@ export function LeftPanels({
       </p>
       {/* biome-ignore lint/a11y/noRedundantRoles: WebKit drops a list's role once its markers are styled away */}
       <ul role="list" className="m-0 flex list-none flex-col gap-0.5 px-1 py-0">
-        {left.map((panel) => {
+        {shown.map((panel) => {
           const { surface_id: surfaceId, title, bytes, why } = panel;
           const name = plainLine(title ?? "") || NAMELESS;
           const open = asked === surfaceId;
@@ -121,7 +134,8 @@ export function LeftPanels({
                     onDelete={() => void gate.alone(() => remove(panel))}
                   >
                     Anything typed on it and not sent goes too. A newer keeper, or a start with more
-                    room, might still open it; once it is deleted, this device cannot bring it back.
+                    room, might still show or keep it; once it is deleted, this device cannot bring
+                    it back.
                   </AskFirst>
                 </div>
               )}

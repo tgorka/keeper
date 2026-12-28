@@ -29,6 +29,7 @@ import {
   focusOn,
   intoSight,
   isHere,
+  isLost,
   type Scrolled,
   scrolledNow,
   useBelowSight,
@@ -104,10 +105,22 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
   const everyPanel = surfaceId === null;
   const [box, setBox] = useState<HTMLDivElement | null>(null);
   const top = useRef<HTMLHeadingElement>(null);
-  const kept = device === null || device === "failed" ? NO_ROWS : device.states;
+  /** What was deleted and is in the last reading still. */
+  const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
+  const kept = useMemo(
+    () =>
+      device === null || device === "failed"
+        ? NO_ROWS
+        : device.states.filter((row) => !hidden.has(rowKey(row))),
+    [device, hidden],
+  );
   const onDrives = useMemo(
-    () => (drives ?? []).map((group) => ({ ...group, states: newestFirst(group.states) })),
-    [drives],
+    () =>
+      (drives ?? []).map((group) => {
+        const states = group.states.filter((row) => !hidden.has(rowKey(row)));
+        return { ...group, states: newestFirst(states) };
+      }),
+    [drives, hidden],
   );
   const groups = useMemo<readonly (readonly SavedRow[])[]>(
     () => [...onDrives.map((group) => group.states), kept],
@@ -168,11 +181,13 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
   }, [shown, reading, stop, at, box]);
 
   // After something was done with a row: the focus to the one named, once the list is drawn without it.
-  const [goal, setGoal] = useState<{ readonly key: string | null } | null>(null);
+  const [goal, setGoal] = useState<{ readonly key: string | null; readonly lost: boolean } | null>(
+    null,
+  );
   // biome-ignore lint/correctness/useExhaustiveDependencies: once for each goal, over the rows as they are then
   useEffect(() => {
     // Only where it is here still, or nowhere: the person may be typing in the panel by now.
-    if (goal === null || !isHere(box)) return;
+    if (goal === null || !(goal.lost ? isLost : isHere)(box)) return;
     const row = rowOf(goal.key ?? "") ?? (stop === null ? undefined : rowOf(stop));
     if (row) focusOn(row);
     else top.current?.focus();
@@ -181,10 +196,14 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
     gate,
     reload,
     say,
-    goTo: (key) => {
-      setMoved(key);
-      setGoal({ key });
+    goTo: (key, lost) => {
+      if (lost === undefined || isLost(box)) setMoved(key);
+      setGoal({ key, lost: lost !== undefined });
     },
+    hide: (key, gone) =>
+      setHidden(
+        (was) => new Set([...[...was].filter((one) => one !== key), ...(gone ? [key] : [])]),
+      ),
   });
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -237,6 +256,7 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
             tabbable={key === stop}
             part={open?.key === key ? open.part : null}
             acts={acts}
+            say={say}
             next={keys[place + 1] ?? keys[place - 1] ?? null}
             onPart={(part) => setOpen(part === null ? null : { key, part })}
             onHere={() => setMoved(key)}

@@ -241,6 +241,14 @@ describe("a new name", () => {
     expect(of("gone")).toBe("“Tides” is not there any more. Somebody moved or removed it.");
     expect(of("changed")).toBe("Somebody changed “Tides” meanwhile. Nothing was deleted.");
     expect(outcomeSentence("remove", { kind: "not", why: "gone" })).toMatch(/^This state is not/);
+    const not = (why: "offline" | "taken" | "bad_name" | "behind") =>
+      outcomeSentence("rename", { kind: "not", why }, "“Tides”");
+    expect(not("offline")).toBe("“Tides” was not renamed. The drive cannot be reached right now.");
+    expect(not("taken")).toBe("“Tides” was not renamed. That name is taken.");
+    expect(not("bad_name")).toBe("“Tides” was not renamed. The drive does not take that name.");
+    expect(not("behind")).toBe(
+      "“Tides” was not renamed. The drive has something newer than this device. Try again in a moment.",
+    );
   });
 
   it.each(["history_unread", "locked"])("does not blame the connection for %s", async (reason) => {

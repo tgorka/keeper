@@ -4,32 +4,21 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { toast } from "sonner";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { useGate } from "./gate";
-import { NoticeLine } from "./notice-line";
-import type { Notice } from "./panel-bar";
+import { NoticeLine, useNotice } from "./notice-line";
 import { SavedList } from "./saved-list";
 import { SavedRead } from "./saved-read";
-import { wayTo } from "./say";
+import { sayOver } from "./say";
 import { rowKey, type SavedRow, usePanelStates } from "./use-panel-states";
-
-/** What was done, over the window; with the way to the panel where it is not on the screen. */
-async function say({ text, undo, surfaceId }: Notice): Promise<void> {
-  if (undo) {
-    toast(text, { action: { label: "Undo", onClick: () => void undo() } });
-    return;
-  }
-  const show = surfaceId === undefined ? null : await wayTo(surfaceId);
-  toast(text, show === null ? undefined : { action: show });
-}
 
 function EveryPanel({ onGone }: { onGone: () => void }) {
   const [open, setOpen] = useState(true);
   const [row, setRow] = useState<SavedRow | null>(null);
   const [at, setAt] = useState<string | null>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
+  // Closed, it says nothing any more, though it stands a moment longer.
+  const [notice, say] = useNotice(open);
   const states = usePanelStates(null, "", 0);
   const gate = useGate();
   // Read when the key comes: the dialog's layer may hold the handler of an earlier drawing.
@@ -72,10 +61,10 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
             at={at}
             shown={row === null}
             surfaceId={null}
-            say={setNotice}
+            say={say}
             gate={gate}
             onOpen={(next) => {
-              setNotice(null);
+              say(null);
               setAt(rowKey(next));
               setRow(next);
             }}
@@ -90,7 +79,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
             onBack={() => setRow(null)}
             onDone={(notice) => {
               setOpen(false);
-              if (notice !== null) void say(notice);
+              if (notice !== null) void sayOver(notice);
             }}
           />
         )}
