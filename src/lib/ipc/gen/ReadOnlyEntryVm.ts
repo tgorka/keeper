@@ -20,6 +20,10 @@ name: string,
  */
 path: string, 
 /**
+ * The revision it is at: what a change that relies on this listing names.
+ */
+revision: string, 
+/**
  * High-level entry kind for icon and preview selection.
  */
 kind: ReadOnlyKind, 
@@ -51,4 +55,14 @@ tags: Array<string>,
  * The entry of the text from outside that stands beside it until a person
  * chooses one of the two (D-95). That one has no row of its own.
  */
-outside?: string, };
+outside?: string, 
+/**
+ * The revision whose bytes this device has, where they are not the newest
+ * one's: those are not here yet.
+ */
+behind?: string, 
+/**
+ * What was saved into it on this device still waits here to be sent, so
+ * neither its revision nor its size tells of that.
+ */
+unsent?: boolean, };

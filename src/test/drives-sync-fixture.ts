@@ -105,6 +105,7 @@ export const versionThere = (
     id: `e:${path}`,
     name: path.slice(path.lastIndexOf("/") + 1),
     path,
+    revision: "3",
     kind: "file",
     size: 40,
     mediaType: "text/markdown",

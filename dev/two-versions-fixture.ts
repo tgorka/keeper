@@ -33,6 +33,7 @@ const held: Held[] = Array.from({ length: COUNT }, (_, at) => {
     path: `${FOLDER}${name}`,
     kind: "file",
     size: week(n, copied).length,
+    revision: "1",
     mediaType: "text/markdown",
     mtimeMs,
     text: week(n, copied),
@@ -70,11 +71,17 @@ export function twiceChange(path: string): void {
   if (one === undefined) return;
   one.text += "Friday: another device was here.\n";
   one.size = one.text.length;
-  one.mtimeMs = Date.now();
+  one.revision = String(Number(one.revision) + 1);
 }
-export function twiceDelete(path: string): void {
-  held.splice(
-    held.findIndex((one) => one.path === path),
-    1,
-  );
+/** `files.delete` of a file in two versions, at the revision that was shown; `undefined` for any other file. */
+export function twiceDeleteCall(operation: string, input: unknown): unknown {
+  const { entry, expected_revision: shown } = (input ?? {}) as Record<string, unknown>;
+  const one = held.find((it) => it.id === entry);
+  if (operation !== "files.delete" || one === undefined) return undefined;
+  if (one.revision !== shown) {
+    const message = "the file has changed since it was read";
+    throw { code: "CONFLICT", reason: "files.changed", message, retryable: false };
+  }
+  held.splice(held.indexOf(one), 1);
+  return { ok: true, outcome: "accepted", entry_id: one.id };
 }

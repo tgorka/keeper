@@ -289,7 +289,7 @@ import { transcriptionMockHandlers } from "./transcription-fixture";
 import {
   isTwice,
   twiceCopies,
-  twiceDelete,
+  twiceDeleteCall,
   twiceEntries,
   twiceLocal,
   twiceText,
@@ -9145,7 +9145,10 @@ const MOCK_READ_ONLY_WRITE =
         reason:
           "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
       };
-type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
+type MockReadOnlyEntry = Omit<
+  ReadOnlyListingVm["entries"][number],
+  "local" | "node" | "tags" | "revision"
+>;
 const MOCK_Q4_ENTRY = "01JGENTRY0000000000000000Q4";
 /** A file of the river's fixture, here so a conflict can lead to its stone. */
 const MOCK_SURVEY = "Work/Survey brief.md";
@@ -9298,6 +9301,7 @@ function madeNote(id: string, path: string, title: string, text: string) {
 function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
   const listed = path === "Plans" ? twiceEntries() : (MOCK_READ_ONLY_TREE[path] ?? []);
   return listed.map((entry) => ({
+    revision: "1",
     ...entry,
     local: path === "Plans" ? twiceLocal(entry.path) : mockLocal(entry),
     node:
@@ -9479,6 +9483,7 @@ function mockOpenListing(path: string): ReadOnlyListingVm {
     label: `${MOCK_OPEN.domain} · ${MOCK_OPEN.drive}`,
     path,
     entries: entries.map((entry) => ({
+      revision: "1",
       ...entry,
       local: mockLocal(entry),
       node: null,
@@ -9886,10 +9891,6 @@ const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => un
         };
   },
   files_delete: (payload): null => {
-    if (isTwice(String(payload.path))) {
-      twiceDelete(String(payload.path));
-      return null;
-    }
     if (payload.path === "") {
       if (payload.domain !== MOCK_EMPTY.domain) {
         filesRefusal(
@@ -10857,6 +10858,7 @@ const RIVER_OPERATIONS = [
   "files.old_versions",
   "files.start_removal",
   "files.copy",
+  "files.delete",
   "graph.edit_version",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
@@ -10884,7 +10886,10 @@ const riverFake = riverTransport({
   linkedFiles: riverParam === "connections",
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
-    const versions = versionsCall(operation, input) ?? oldVersionsCall(operation, input);
+    const versions =
+      versionsCall(operation, input) ??
+      oldVersionsCall(operation, input) ??
+      twiceDeleteCall(operation, input);
     if (versions !== undefined) return versions;
     const run = operation === "graph.cypher" && asked.check !== true;
     if (operation === "graph.cypher" && target?.domain === RIVER_DOMAIN.domain) {
