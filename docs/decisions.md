@@ -2355,6 +2355,9 @@ provisional until the coordinator allocates it at landing.
   same-UID system daemons such as `routined`), and files held only via `NSDocument` or `mmap`
   without a retained fd are invisible to `libproc`; unlinking rather than truncating leaves existing
   readers intact. Phones (`ios`, `android`) and Windows keep (R1) (`OpenUnknown`) until 119.5 / AC12.
+  Since 2026-12-28 `keeperd` asks by the same probe, and nobody is said to have a file open before
+  macOS has told the asking process of its own handle on that very file: what refuses depends on who
+  asks, and a service may be told less than an app.
 - **What it amends:** none; it binds 119.2, 119.4, 119.5 and 119.6. **Status / owner:** decided for
   story 119.1 (DF/OQ-12), 2026-11-30.
 

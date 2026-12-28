@@ -12,7 +12,8 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
@@ -377,6 +378,35 @@ fn walk_open_vnodes(mut on_vnode: impl FnMut(u32, u64) -> VisitAction) -> Result
     Ok(false)
 }
 
+/// Whether macOS tells this process of the file at `path` when somebody has it open, tried on a
+/// handle of its own.
+///
+/// [`walk_open_vnodes`] passes over a descriptor that refuses to say what it is (D-42): some always
+/// do, on files that only the system's own programs may see. How much refuses depends on who asks,
+/// and a service that launchd started may be told less than an app. So nobody is said to have the
+/// file open before macOS has told this process of that very file.
+fn is_told_of(path: &Path, target_dev: u64, target_ino: u64) -> bool {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let mut options = std::fs::OpenOptions::new();
+    let Ok(held) = options.read(true).custom_flags(flags).open(path) else {
+        return false;
+    };
+    let Ok(own_pid) = libc::pid_t::try_from(std::process::id()) else {
+        return false;
+    };
+    let (got, expected, vst_dev, vst_ino) = proc_fd_vnode_info(own_pid, held.as_raw_fd());
+    got > 0 && got == expected && dev_ino_matches_u32(target_dev, target_ino, vst_dev, vst_ino)
+}
+
+/// `Closed` only where macOS would have told of the file ([`is_told_of`]).
+fn closed_if_told(path: &Path, meta: &std::fs::Metadata) -> OpenFileState {
+    if is_told_of(path, meta.dev(), meta.ino()) {
+        OpenFileState::Closed
+    } else {
+        OpenFileState::Unknown
+    }
+}
+
 /// Single-file open-file probe used by `dehydrate()`.
 pub(crate) fn probe_open_file_state(path: &Path) -> OpenFileState {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -392,7 +422,7 @@ pub(crate) fn probe_open_file_state(path: &Path) -> OpenFileState {
         }
     }) {
         Ok(true) => OpenFileState::Open,
-        Ok(false) => OpenFileState::Closed,
+        Ok(false) => closed_if_told(path, &meta),
         Err(()) => OpenFileState::Unknown,
     }
 }
@@ -418,7 +448,7 @@ pub(crate) fn snapshot_open_probe() -> OpenProbe {
         if open_set.contains(&(dev_u32(meta.dev()), meta.ino())) {
             OpenFileState::Open
         } else {
-            OpenFileState::Closed
+            closed_if_told(path, &meta)
         }
     })
 }
@@ -427,6 +457,7 @@ pub(crate) fn snapshot_open_probe() -> OpenProbe {
 mod macos_tests {
     use std::fs::{self, File};
     use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -497,6 +528,25 @@ mod macos_tests {
         let snap_after = snapshot_open_probe();
         assert_eq!(snap_after(&target), OpenFileState::Closed);
         assert_eq!(snap_after(&link), OpenFileState::Closed);
+    }
+
+    /// Nobody has it open, and macOS would not tell this process if somebody had, as far as it knows:
+    /// a file it may not open itself is not said to be closed.
+    #[test]
+    fn a_file_this_process_is_not_told_of_is_not_said_to_be_closed() {
+        let dir = TempDir::new("not-told");
+        let target = dir.path().join("shut.bin");
+        fs::write(&target, b"shut").expect("write target");
+        assert_eq!(probe_open_file_state(&target), OpenFileState::Closed);
+
+        let mode = |mode| fs::set_permissions(&target, fs::Permissions::from_mode(mode));
+        mode(0o000).expect("shut it");
+        let snap = snapshot_open_probe();
+        assert_eq!(probe_open_file_state(&target), OpenFileState::Unknown);
+        assert_eq!(snap(&target), OpenFileState::Unknown);
+
+        mode(0o600).expect("open it again");
+        assert_eq!(snap(&target), OpenFileState::Closed);
     }
 
     #[test]

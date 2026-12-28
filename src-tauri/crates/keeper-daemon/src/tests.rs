@@ -1513,3 +1513,58 @@ async fn a_phone_lists_app_and_files() {
     );
     assert_eq!(module_ids(&core.local()).await, ["app", "files", "link"]);
 }
+
+/// The workspace denies unsafe code, and this crate may lift that eight times: on the helpers by
+/// which a Mac is asked what is open (`macos_open_probe.rs`, the audited inventory in
+/// `docs/constraints-and-limitations.md`). A ninth, or one anywhere else, needs a decision first.
+#[test]
+fn only_eight_helpers_of_one_file_may_be_unsafe() {
+    const LINT: &str = concat!("unsafe", "_code");
+    const HELPERS: [&str; 8] = [
+        "clear_errno",
+        "last_errno",
+        "current_euid",
+        "proc_list_all_pids",
+        "proc_short_bsd_uid",
+        "proc_list_fds_size",
+        "proc_list_fds_fill",
+        "proc_fd_vnode_info",
+    ];
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut left = vec![here.to_owned()];
+    let mut lifted: Vec<(String, String)> = Vec::new();
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the crate's folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                left.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let is_code = name.ends_with(".rs") || name == "Cargo.toml";
+            let Some(text) = is_code.then(|| std::fs::read_to_string(&path).unwrap()) else {
+                continue;
+            };
+            let is_said = |line: &&str| !line.starts_with("//") && !line.starts_with('#');
+            let mut lines = text.lines().map(str::trim).peekable();
+            while let Some(line) = lines.next() {
+                let attribute = line.starts_with("#[") || line.starts_with("#![");
+                if line.contains(LINT) && (attribute || is_said(&line)) {
+                    let next = lines.peek().copied().unwrap_or_default();
+                    let function = next.strip_prefix("fn ").and_then(|f| f.split('(').next());
+                    let is_plain = line == format!("#[allow({LINT})]");
+                    let what = function.filter(|_| is_plain).unwrap_or(line);
+                    lifted.push((name.clone(), what.to_owned()));
+                }
+            }
+        }
+    }
+    lifted.sort();
+    let mut audited = HELPERS.map(|f| ("macos_open_probe.rs".to_owned(), f.to_owned()));
+    audited.sort();
+    assert_eq!(lifted, audited);
+    let library = include_str!("lib.rs");
+    assert!(library.contains("\n#[cfg(target_os = \"macos\")]\nmod macos_open_probe;\n"));
+    let manifest = include_str!("../Cargo.toml");
+    assert!(manifest.contains("\n[lints]\nworkspace = true\n"));
+}
