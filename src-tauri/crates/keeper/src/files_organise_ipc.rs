@@ -170,18 +170,20 @@ async fn upload_relayed(
 
 /// Stop the upload `run_id` before its next file; the file being sent
 /// finishes.
+///
+/// # Errors
+/// keeper's background service did not hear of it: the upload goes on.
 #[tauri::command]
-pub fn files_upload_cancel(run_id: String) {
+pub async fn files_upload_cancel(run_id: String) -> Result<(), IpcError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
-        tauri::async_runtime::spawn(async move {
-            let _ =
-                crate::relay::call("files_upload_cancel", serde_json::json!({"run_id": run_id}))
-                    .await;
-        });
-        return;
+        let args = serde_json::json!({ "run_id": run_id });
+        return crate::relay::call("files_upload_cancel", args)
+            .await
+            .map(|_| ());
     }
     cancelled().insert(run_id);
+    Ok(())
 }
 
 /// Rename the entry at `path` of `drive` to `name` in its folder; its new

@@ -879,7 +879,7 @@ impl Files {
     /// put in turn — stored first, in parts when large and never read whole
     /// into memory; queued when the server cannot be reached — answering
     /// `collide` for a taken name. `progress` hears each file's bytes;
-    /// `cancelled` is asked between files, and a cancel leaves the rest
+    /// `cancelled` is asked before folders are made and between files, and a cancel leaves the rest
     /// unsent.
     ///
     /// # Errors
@@ -896,6 +896,11 @@ impl Files {
         self.guard_left()?;
         if let Some(reason) = plan.vm.refusal.clone() {
             return Err(OrganiseError::Refused(reason));
+        }
+        let makes = |(_, state): &(String, FolderState)| matches!(state, FolderState::Make);
+        if plan.folders.iter().any(makes) && cancelled() {
+            // Nothing went yet: no folder is made for what will not come.
+            return Ok(nothing_sent(&plan));
         }
         let ids = self.make_upload_folders(&plan)?;
         let drive = plan.vm.drive.clone();
@@ -960,7 +965,7 @@ impl Files {
                     run.cancelled = true;
                     break 'item (
                         UploadOutcomeKind::Skipped,
-                        "Not sent: the upload was cancelled.".to_owned(),
+                        NOT_SENT_CANCELLED.to_owned(),
                         None,
                     );
                 }
@@ -1194,8 +1199,48 @@ fn run_summary(run: &UploadRunVm) -> String {
     };
     if run.cancelled {
         line.push_str(" The upload was cancelled.");
+        // Nobody is to wonder later where empty ones came from.
+        if !run.folders.is_empty() {
+            line.push_str(" Its folders are in the drive already.");
+        }
     }
     line
+}
+
+/// Why a file that a cancel left out is not in the drive.
+const NOT_SENT_CANCELLED: &str = "Not sent: the upload was cancelled.";
+
+/// The run of `plan` that was cancelled before anything of it went.
+fn nothing_sent(plan: &UploadPlan) -> UploadRunVm {
+    let mut run = UploadRunVm {
+        outcomes: Vec::new(),
+        folders: Vec::new(),
+        sent: 0,
+        waiting: 0,
+        unconfirmed: 0,
+        refused: 0,
+        skipped: 0,
+        cancelled: true,
+        summary: String::new(),
+    };
+    for item in &plan.items {
+        let (kind, sentence) = match &item.refusal {
+            Some(why) => (UploadOutcomeKind::Refused, why.clone()),
+            None => (UploadOutcomeKind::Skipped, NOT_SENT_CANCELLED.to_owned()),
+        };
+        match kind {
+            UploadOutcomeKind::Refused => run.refused += 1,
+            _ => run.skipped += 1,
+        }
+        run.outcomes.push(UploadOutcomeVm {
+            target: item.target.clone(),
+            kind,
+            sentence,
+            entry_id: None,
+        });
+    }
+    run.summary = run_summary(&run);
+    run
 }
 
 // ── rename, delete, new folder, open here ───────────────────────────────

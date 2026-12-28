@@ -79,8 +79,8 @@ pub struct WindowHost {
 ///   job once it ends, or with the task when it is aborted before the job
 ///   starts.
 /// - It is asked to stop by `files_upload_cancel` (every run of that run
-///   id), by its subscription's end (unsubscribed, the window detached), and
-///   by keeperd's stop ([`Uploads::cancel_all`]), which also refuses every
+///   id; one that comes before its run is kept for it), by its subscription's
+///   end (unsubscribed, the window detached), and by keeperd's stop ([`Uploads::cancel_all`]), which also refuses every
 ///   later registration and then waits for the runs ([`Uploads::wait`]).
 #[derive(Clone, Default)]
 pub struct Uploads(Arc<Mutex<UploadSets>>);
@@ -90,7 +90,14 @@ struct UploadSets {
     next: u64,
     stopping: bool,
     runs: std::collections::HashMap<u64, UploadRun>,
+    /// The run ids asked to stop that no run had then, the oldest first: the
+    /// window's upload and its stop are two calls, and either may come first.
+    early: std::collections::VecDeque<String>,
 }
+
+/// How many stops without a run are kept. One that came after its run's end
+/// stays among them until others push it out.
+const EARLY_STOPS: usize = 32;
 
 struct UploadRun {
     run_id: String,
@@ -140,7 +147,9 @@ impl Uploads {
         }
         sets.next += 1;
         let id = sets.next;
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let early = sets.early.iter().position(|asked| asked == run_id);
+        let stopped = early.and_then(|at| sets.early.remove(at)).is_some();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(stopped));
         sets.runs.insert(
             id,
             UploadRun {
@@ -155,10 +164,20 @@ impl Uploads {
         })
     }
 
-    /// Ask every run of the window's `run_id` to stop before its next file.
+    /// Ask every run of the window's `run_id` to stop before its next file,
+    /// or the next one of that id before its first, when none has begun.
     pub fn cancel(&self, run_id: &str) {
-        for run in self.lock().runs.values().filter(|run| run.run_id == run_id) {
+        let mut sets = self.lock();
+        let mut begun = false;
+        for run in sets.runs.values().filter(|run| run.run_id == run_id) {
             run.cancel.store(true, std::sync::atomic::Ordering::Release);
+            begun = true;
+        }
+        if !begun {
+            if sets.early.len() == EARLY_STOPS {
+                sets.early.pop_front();
+            }
+            sets.early.push_back(run_id.to_owned());
         }
     }
 

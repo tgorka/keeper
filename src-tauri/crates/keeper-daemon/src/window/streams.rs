@@ -1198,6 +1198,32 @@ mod tests {
         }
     }
 
+    /// The window asks for an upload and for its stop in two calls: a stop
+    /// that comes first is kept for that run alone, and for one run.
+    #[tokio::test]
+    async fn a_stop_that_comes_before_its_upload_stops_it() {
+        let subscriptions = Subscriptions::new(bounds());
+        let uploads = Uploads::default();
+        uploads.cancel("run");
+        for (run, sent) in [("other", 1), ("run", 0), ("run", 1)] {
+            let files = counter();
+            super::start_upload(
+                &subscriptions,
+                &uploads,
+                run,
+                job(std::sync::Arc::clone(&files), 1),
+            )
+            .unwrap();
+            assert!(uploads.wait(Duration::from_secs(5)).await, "{run}");
+            assert_eq!(done(&files), sent, "{run}");
+        }
+        // Those that never find a run do not pile up.
+        for late in 0..1_000 {
+            uploads.cancel(&format!("late-{late}"));
+        }
+        assert_eq!(uploads.lock().early.len(), super::super::EARLY_STOPS);
+    }
+
     /// The re-check: keeperd's stop asks every registered run to stop, also
     /// one whose task has not run yet, waits for it, and refuses every later
     /// upload.

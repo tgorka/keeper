@@ -732,6 +732,43 @@ fn a_cancel_between_files_leaves_the_rest_unsent() {
     assert!(content_at(&dev, "Docs/2.txt").is_none());
 }
 
+/// A folder is made before its files go: none is once nothing of it will come, and one that is there
+/// already is said.
+#[test]
+fn a_cancel_makes_no_folder_or_says_that_it_is_there() {
+    let world = World::new();
+    let dev = device(&world);
+    write(dev.picks.path(), "Trip/a.txt", b"a");
+    write(dev.picks.path(), "Trip/b.txt", b"b");
+    let sources = [source(&dev, "Trip")];
+    let run = |cancel_from: usize| {
+        let plan = dev.files.upload_plan(OPEN, DRIVE, "Docs", &sources);
+        let asked = std::cell::Cell::new(0);
+        let run = dev
+            .files
+            .upload_run(plan.expect("plan"), Collide::Skip, &mut |_| {}, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() >= cancel_from
+            })
+            .expect("run");
+        dev.replica.pull();
+        run
+    };
+    // Before anything went.
+    let stopped = run(1);
+    assert!(stopped.cancelled && stopped.folders.is_empty());
+    assert_eq!(stopped.summary, "2 skipped. The upload was cancelled.");
+    assert!(!dev.files.in_drive(DRIVE, "Docs/Trip").expect("asked"));
+    // Once the folder was made, before its first file.
+    let stopped = run(2);
+    assert_eq!((stopped.sent, stopped.skipped), (0, 2));
+    assert_eq!(
+        stopped.summary,
+        "2 skipped. The upload was cancelled. Its folders are in the drive already."
+    );
+    assert!(dev.files.in_drive(DRIVE, "Docs/Trip").expect("asked"));
+}
+
 #[test]
 fn rename_delete_and_a_new_folder_reach_the_manifest() {
     let world = World::new();
