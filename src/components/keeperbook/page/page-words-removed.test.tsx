@@ -427,4 +427,236 @@ describe("composing while another person removes the text box", () => {
     expect(tablet.model.doc.unread.size).toBe(0);
     expect(screen.queryByText(UNREAD_NOTICE.words)).toBeNull();
   });
+
+  it("converts composed letters cleanly when the composed prefix already appeared earlier in the removed box", async () => {
+    const { peerDrive, tablet, peer } = await openPair("kanji is hard ");
+    const box = editBox("kanji is hard");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of "kan") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    const node = box.firstChild as Text;
+    node.nodeValue = "kanji is hard 漢";
+    document.getSelection()?.collapse(node, node.nodeValue.length);
+    fireEvent.input(box);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["漢"]);
+    expect(boxWords(peer)).toEqual(["漢"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("cancels composed letters cleanly when the composed prefix already appeared earlier in the removed box", async () => {
+    const { peerDrive, tablet, peer } = await openPair("The cat sat ");
+    const box = editBox("The cat sat");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of "Th") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    box.textContent = "The cat sat ";
+    fireEvent.input(box);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual([]);
+    expect(boxWords(peer)).toEqual([]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("autocorrects composed letters cleanly when the composed prefix already appeared earlier in the removed box", async () => {
+    const { peerDrive, tablet, peer } = await openPair("test the app ");
+    const box = editBox("test the app");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of "te") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    const node = box.firstChild as Text;
+    node.nodeValue = "test the app the";
+    document.getSelection()?.collapse(node, node.nodeValue.length);
+    fireEvent.input(box);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["the"]);
+    expect(boxWords(peer)).toEqual(["the"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("does not resurrect the original removed box if the replacement box is also removed before composition ends", async () => {
+    const { peerDrive, tablet, peer } = await openPair("Buy milk");
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of " fre") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    // Peer now sees the rescued box and removes it too before composition ends.
+    const moved = textBoxes(peer).find((one) => one.id !== BOX_ID);
+    expect(moved).toBeDefined();
+    if (moved !== undefined) peer.model.apply({ kind: "remove", ids: [moved.id] });
+    await pass(200);
+
+    for (const ch of "sh") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["sh"]);
+    expect(boxWords(peer)).toEqual(["sh"]);
+    expect(tablet.model.text).not.toContain("Buy milk");
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("commits only the composed letters when switching tools mid-composition after the box was removed", async () => {
+    const { peerDrive, tablet, peer } = await openPair("kanji is hard ");
+    const box = editBox("kanji is hard");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of "kan") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    const node = box.firstChild as Text;
+    node.nodeValue = "kanji is hard 漢";
+    document.getSelection()?.collapse(node, node.nodeValue.length);
+    fireEvent.input(box);
+    // Switch away to the Pen tool before compositionend fires.
+    fireEvent.click(screen.getByRole("button", { name: "Pen" }));
+    await pass(200);
+
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(boxWords(tablet)).toEqual(["漢"]);
+    expect(boxWords(peer)).toEqual(["漢"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("leaves no box behind if the replacement box is removed and composition is cancelled or accepted unchanged", async () => {
+    const { peerDrive, tablet, peer } = await openPair("Buy milk");
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    for (const ch of " fre") type(box, ch);
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    const moved = textBoxes(peer).find((one) => one.id !== BOX_ID);
+    expect(moved).toBeDefined();
+    if (moved !== undefined) peer.model.apply({ kind: "remove", ids: [moved.id] });
+    await pass(200);
+
+    // Composition ends with no new letters since the replacement box was removed.
+    fireEvent.compositionEnd(box);
+    await pass(200);
+
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(boxWords(tablet)).toEqual([]);
+    expect(boxWords(peer)).toEqual([]);
+    expect(tablet.model.text).not.toContain("Buy milk");
+  });
+
+  it("preserves redo and does not make Ctrl+Z delete a rescued box in PageHistory", async () => {
+    const { peerDrive, tablet, peer } = await openPair("Buy milk");
+    const box = editBox("Buy milk");
+
+    peerDrive.offline = true;
+    for (const ch of " fresh") type(box, ch);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    // Add a stroke via model (counted by PageHistory), then undo it so redo is available.
+    const strokeId = pid("s2");
+    act(() => {
+      tablet.model.apply({
+        kind: "add",
+        elements: [
+          {
+            type: "stroke",
+            id: strokeId,
+            rev: 1,
+            band: pid("b1"),
+            kind: "pen",
+            ink: "blue",
+            width: 2.4,
+            x: 10,
+            y: 2,
+            points: [0, 0, 12, 8],
+            pressure: null,
+          },
+        ],
+      });
+    });
+    key("z", { ctrlKey: true });
+    expect(tablet.model.doc.elements.has(strokeId)).toBe(false);
+
+    // Peer removes the original box, triggering takeIn() on the tablet.
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+    // Redo still restores the undone stroke, and undo does not delete the rescued box.
+    key("y", { ctrlKey: true });
+    expect(tablet.model.doc.elements.has(strokeId)).toBe(true);
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+
+    key("z", { ctrlKey: true });
+    expect(tablet.model.doc.elements.has(strokeId)).toBe(false);
+    expect(boxWords(tablet)).toEqual(["fresh"]);
+  });
 });

@@ -7,7 +7,9 @@ import { actBetween, type PageAct, replay } from "./acts";
 import { parsePage } from "./format";
 import { createPageModel } from "./page-model";
 import { plainWords } from "./sanitize";
-import { band, page, pid, words } from "./session/page-fixture";
+import type { KeptJournal } from "./session/journal-store";
+import { band, page, pid, stroke, strokeElement, words } from "./session/page-fixture";
+import { recovered } from "./session/recover";
 import type { PageModel, TextElement } from "./types";
 
 const BOX_ID = pid("t");
@@ -21,9 +23,9 @@ const textBoxes = (model: PageModel): TextElement[] =>
 const boxWords = (model: PageModel): string[] =>
   textBoxes(model).map((box) => plainWords(box.html));
 
-/** Simulates another person removing `BOX_ID` without having seen `loose`, leaving `loose` in its place. */
-const removeLeaving = (text: string, loose: string): string =>
-  text.replace(new RegExp(`<div id="${BOX_ID}(?:\\.[^"]*)?"[^>]*>[^\\n]*</div>\\n`, "g"), loose);
+/** Simulates another person removing `id` without having seen `loose`, leaving `loose` in its place. */
+const removeLeaving = (text: string, loose: string, id = BOX_ID): string =>
+  text.replace(new RegExp(`<div id="${id}(?:\\.[^"]*)?"[^>]*>[^\\n]*</div>\\n`, "g"), loose);
 
 describe("only a window's own letters are taken from a removed box", () => {
   it("does not take another person's letter after undoing a deletion of it", () => {
@@ -91,6 +93,203 @@ describe("only a window's own letters are taken from a removed box", () => {
     expect(boxWords(bob).sort()).toEqual(["apples", "bread"]);
     expect(alice.doc.unread.size).toBe(0);
     expect(bob.doc.unread.size).toBe(0);
+  });
+
+  it("does not steal a single letter or short suffix out of another person's loose word", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    // Alice types " fresh" keystroke by keystroke; Carol later sees all of it.
+    let typed = "Buy milk";
+    for (const ch of " fresh") {
+      typed += ch;
+      alice.apply({ kind: "text", id: BOX_ID, html: typed });
+    }
+
+    const bob = createPageModel(alice.text);
+    bob.apply({ kind: "text", id: BOX_ID, html: "Buy milk fresh hello" });
+
+    // Carol had seen "Buy milk fresh" and removed the box while Bob typed " hello", leaving only " hello" loose.
+    const merged = removeLeaving(alice.text, " hello");
+    alice.acceptRemote(merged);
+    expect(alice.takeIn?.() ?? []).toEqual([]);
+    expect(textBoxes(alice)).toEqual([]);
+
+    bob.acceptRemote(merged);
+    bob.takeIn?.();
+    expect(boxWords(bob)).toEqual(["hello"]);
+    expect(bob.doc.unread.size).toBe(0);
+  });
+
+  it("does not steal a mid-word suffix out of another person's loose words, yet still rescues a lone partial send", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    let typed = "Buy milk";
+    for (const ch of " this") {
+      typed += ch;
+      alice.apply({ kind: "text", id: BOX_ID, html: typed });
+    }
+
+    // Carol saw "Buy milk this" and removed the box while Bob typed " is great".
+    alice.acceptRemote(removeLeaving(alice.text, " is great"));
+    expect(alice.takeIn?.() ?? []).toEqual([]);
+    expect(textBoxes(alice)).toEqual([]);
+
+    // Partial-send recovery: if Carol saw only "Buy milk fre", Alice's lone "sh" is still rescued.
+    const solo = createPageModel(base);
+    let wordsNow = "Buy milk";
+    for (const ch of " fresh") {
+      wordsNow += ch;
+      solo.apply({ kind: "text", id: BOX_ID, html: wordsNow });
+    }
+    solo.acceptRemote(removeLeaving(solo.text, "sh"));
+    solo.takeIn?.();
+    expect(boxWords(solo)).toEqual(["sh"]);
+    expect(solo.doc.unread.size).toBe(0);
+  });
+
+  it("does not steal loose words from another band in a multi-box removal or during an in-place edit", () => {
+    const t1 = pid("t1");
+    const t2 = pid("t2");
+    const base = page([
+      band("b1", words("t1", "Buy milk")),
+      band("b2"),
+      band("b3"),
+      band("b4"),
+      band("b5", words("t2", "Note")),
+    ]);
+    const alice = createPageModel(base);
+    let typed = "Buy milk";
+    for (const ch of " fresh") {
+      typed += ch;
+      alice.apply({ kind: "text", id: t1, html: typed });
+    }
+
+    // Batch removal: Carol saw Alice's " fresh" on b1 and removed both t1 (b1) and t2 (b5), leaving Bob's " hello" on b5.
+    const batchRemoved = removeLeaving(removeLeaving(alice.text, "", t1), " hello", t2);
+    alice.acceptRemote(batchRemoved);
+    expect(alice.takeIn?.() ?? []).toEqual([]);
+    expect(textBoxes(alice)).toEqual([]);
+
+    // Even if Bob typed the exact same word " fresh" on b5, b1 must not steal from b5.
+    const aliceSame = createPageModel(base);
+    aliceSame.apply({ kind: "text", id: t1, html: "Buy milk fresh" });
+    const sameWordOtherBand = removeLeaving(removeLeaving(aliceSame.text, "", t1), " fresh", t2);
+    aliceSame.acceptRemote(sameWordOtherBand);
+    expect(aliceSame.takeIn?.() ?? []).toEqual([]);
+    expect(textBoxes(aliceSame)).toEqual([]);
+
+    // Non-removed box in-place edit: Carol deletes Alice's word inside t1 while unrelated loose text exists in b1.
+    const aliceEdit = createPageModel(base);
+    aliceEdit.apply({ kind: "text", id: t1, html: "Buy milk fresh" });
+    const editedInPlace = aliceEdit.text
+      .replace("Buy milk fresh", "Buy milk")
+      .replace(`<section id="${pid("b1")}">\n`, `<section id="${pid("b1")}">\n fresh\n`);
+    aliceEdit.acceptRemote(editedInPlace);
+    expect(aliceEdit.takeIn?.() ?? []).toEqual([]);
+    expect(aliceEdit.doc.elements.get(t1)?.type).toBe("text");
+    expect(aliceEdit.text).toContain("\n fresh\n");
+  });
+
+  it("keeps bold formatting without leaving a dangling tag when moving bold words from a removed box", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    alice.apply({ kind: "text", id: BOX_ID, html: "<b>Buy milk</b>" });
+    alice.apply({ kind: "text", id: BOX_ID, html: "<b>Buy milk fresh</b>" });
+
+    // Carol removed "Buy milk" before seeing bold or " fresh", leaving "<b> fresh</b>" loose.
+    alice.acceptRemote(removeLeaving(base, "<b> fresh</b>"));
+    alice.takeIn?.();
+
+    const boxes = textBoxes(alice);
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0].html).toBe("<b> fresh</b>");
+    expect(alice.doc.unread.size).toBe(0);
+    // No stray <b> left inside the section outside the box line.
+    const outsideBoxes = alice.text.replace(/<div\b[^>]*>[^\n]*<\/div>/g, "");
+    expect(outsideBoxes).not.toContain("<b>");
+    expect(outsideBoxes).not.toContain("</b>");
+  });
+
+  it("keeps own-ness when undoing deletion of one's own letter and when redoing one's own typing", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milk fresh" });
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milk frsh" });
+    alice.undo();
+    expect(boxWords(alice)).toEqual(["Buy milk fresh"]);
+
+    alice.acceptRemote(removeLeaving(base, " fresh"));
+    alice.takeIn?.();
+    expect(boxWords(alice)).toEqual(["fresh"]);
+    expect(alice.doc.unread.size).toBe(0);
+
+    // Redo of own typing also keeps own-ness.
+    const bob = createPageModel(base);
+    bob.apply({ kind: "text", id: BOX_ID, html: "Buy milk bread" });
+    bob.undo();
+    bob.redo();
+    expect(boxWords(bob)).toEqual(["Buy milk bread"]);
+
+    bob.acceptRemote(removeLeaving(base, " bread"));
+    bob.takeIn?.();
+    expect(boxWords(bob)).toEqual(["bread"]);
+    expect(bob.doc.unread.size).toBe(0);
+  });
+
+  it("does not wipe redo or add an undo step when moving loose letters into a box", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milk fresh" });
+    alice.apply({ kind: "add", elements: [strokeElement("s1")] });
+    alice.undo();
+    expect(alice.canRedo).toBe(true);
+    expect(alice.doc.elements.has(pid("s1"))).toBe(false);
+
+    alice.acceptRemote(removeLeaving(base, " fresh"));
+    alice.takeIn?.();
+    expect(boxWords(alice)).toEqual(["fresh"]);
+    // Redo stack still holds the undone stroke, and undo does not delete the rescued box.
+    expect(alice.canRedo).toBe(true);
+    alice.redo();
+    expect(alice.doc.elements.has(pid("s1"))).toBe(true);
+    expect(boxWords(alice)).toEqual(["fresh"]);
+
+    // Undoing removes the redone stroke, leaving the rescued box untouched.
+    alice.undo();
+    expect(alice.doc.elements.has(pid("s1"))).toBe(false);
+    expect(boxWords(alice)).toEqual(["fresh"]);
+  });
+
+  it("handles two consecutive remote removals before takeIn without overlapping cuts or duplicates", () => {
+    const t1 = pid("t1");
+    const t2 = pid("t2");
+    const base = page([band("b1", words("t1", "One"), words("t2", "Two")), band("b2")]);
+    const alice = createPageModel(base);
+    alice.apply({ kind: "text", id: t1, html: "One apples" });
+    alice.apply({ kind: "text", id: t2, html: "Two bread" });
+
+    const afterFirst = removeLeaving(alice.text, " apples", t1);
+    alice.acceptRemote(afterFirst);
+    const afterSecond = removeLeaving(afterFirst, " bread", t2);
+    alice.acceptRemote(afterSecond);
+
+    alice.takeIn?.();
+    expect(boxWords(alice).sort()).toEqual(["apples", "bread"]);
+    expect(alice.doc.unread.size).toBe(0);
+  });
+
+  it("shifts loose cuts cleanly when takeIn creates the first band on a bandless page", () => {
+    const bandless = `<!doctype html><title>Page</title><main class="p t-ruled">\n${stroke("s1")}\n${words("t", "Buy milk")}\n</main>\n`;
+    const alice = createPageModel(bandless);
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milk fresh" });
+    // Peer removes the box on the bandless page (with a stroke ahead of the loose words), leaving " fresh" loose.
+    const removedBandless = `<!doctype html><title>Page</title><main class="p t-ruled">\n${stroke("s1")}\n fresh\n</main>\n`;
+    alice.acceptRemote(removedBandless);
+    alice.takeIn?.();
+
+    expect(boxWords(alice)).toEqual(["fresh"]);
+    expect(alice.doc.elements.has(pid("s1"))).toBe(true);
+    expect(alice.doc.unread.size).toBe(0);
   });
 });
 
@@ -203,5 +402,118 @@ describe("replaying a journal after a window dies with moved letters", () => {
       .join(" ");
 
     expect(allWords).toContain("fresh");
+  });
+
+  it("does not delete another person's matching loose text if the rescued box was removed later in the journal", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    const acts = recordJournal(alice);
+
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milk fresh" });
+    alice.acceptRemote(removeLeaving(base, " fresh"));
+    alice.takeIn?.();
+    const movedId = textBoxes(alice)[0].id;
+    // Alice then deletes the rescued box before crashing; both acts remain unsent in the journal.
+    alice.apply({ kind: "remove", ids: [movedId] });
+
+    // Meanwhile on the server, Bob has loose " fresh" from another box.
+    const serverWithBobLoose = removeLeaving(base, " fresh");
+    const replayed = replay(serverWithBobLoose, acts, {
+      mayBeThere: () => false,
+      writer: () => "w1",
+    });
+
+    expect(replayed).toContain(" fresh");
+    expect(parsePage(replayed).elements.has(movedId)).toBe(false);
+  });
+
+  it("cuts multi-run moved text longest-first without tearing words and aborts atomically on partial match", () => {
+    const base = initial("Buy milk");
+    const leftBox: TextElement = {
+      type: "text",
+      id: "left-aaaaaaaaaa",
+      rev: 1,
+      band: pid("b1"),
+      x: 80,
+      y: 50,
+      w: 420,
+      ink: "ink",
+      size: "body",
+      html: "a cat",
+    };
+    const beforeDoc = parsePage(removeLeaving(base, "cat a"));
+    const afterModel = createPageModel(removeLeaving(base, ""));
+    afterModel.apply({ kind: "add", elements: [leftBox] });
+    const act = actBetween(beforeDoc, afterModel.doc, [leftBox.id], ["a", "cat"], [BOX_ID]);
+
+    // Short run "a" listed before long run "cat" against loose "cat a": cuts both cleanly, not "a" inside "cat".
+    const replayed = replay(removeLeaving(base, "cat a"), [act], {
+      mayBeThere: () => false,
+      writer: () => "w1",
+    });
+    const doc = parsePage(replayed);
+    expect(doc.unread.size).toBe(0);
+    expect(doc.elements.get(leftBox.id)?.type).toBe("text");
+
+    // Partial match: loose has "cat bob" (missing standalone "a") -> atomic abort leaves "cat bob" intact.
+    const partial = replay(removeLeaving(base, "cat bob"), [act], {
+      mayBeThere: () => false,
+      writer: () => "w1",
+    });
+    expect(partial).toContain("cat bob");
+  });
+
+  it("strips loose text when recovered merges a drive file with loose words and a kept stand holding the rescued box", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    const acts = recordJournal(alice);
+
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milk fresh" });
+    const driveWithLoose = removeLeaving(base, " fresh");
+    alice.acceptRemote(driveWithLoose);
+    alice.takeIn?.();
+    const standWithMoved = alice.text;
+    const movedId = textBoxes(alice)[0].id;
+
+    const journal: KeptJournal = {
+      head: {
+        id: "owner\nw1",
+        owner: "owner",
+        principal: "alice",
+        server: "s",
+        domain: "d",
+        entryId: "p1",
+        writer: "w1",
+        title: "Page",
+        place: null,
+        unborn: false,
+        gone: false,
+        mark: null,
+        handed: [],
+        live: 0,
+        within: acts.length,
+        erased: {},
+        strays: [],
+        changedMs: 1,
+      },
+      text: {
+        id: "owner\nw1",
+        text: standWithMoved,
+        revision: "1",
+        ahead: true,
+        erased: {},
+      },
+      acts: acts.map((act, i) => ({ journal: "owner\nw1", g: i + 1, by: "w1", act })),
+    };
+
+    const result = recovered({ revision: "2", contentId: null, text: driveWithLoose }, [journal]);
+    expect(result).not.toBeNull();
+    const doc = parsePage(result?.text ?? "");
+    const boxes = [...doc.elements.values()].filter(
+      (element): element is TextElement => element.type === "text",
+    );
+    expect(boxes.map((one) => one.id)).toEqual([movedId]);
+    expect(boxes.map((one) => plainWords(one.html))).toEqual(["fresh"]);
+    expect(doc.unread.size).toBe(0);
   });
 });

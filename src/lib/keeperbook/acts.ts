@@ -7,7 +7,15 @@
  * Doing an act twice does it once: an element that is there is not added again, words that are there are not typed
  * again. That is what makes it safe to send what may have arrived already.
  */
-import { assemble, looseRanges, readLine, readLines, withRev, writeElement } from "./format";
+import {
+  assemble,
+  looseRanges,
+  type Range,
+  readLine,
+  readLines,
+  withRev,
+  writeElement,
+} from "./format";
 import {
   type OpContext,
   opSplices,
@@ -17,6 +25,7 @@ import {
   sameContent,
   samePlace,
 } from "./ops";
+import { splitsSpacedWord } from "./own-letters";
 import { newElementId } from "./page-model";
 import { htmlTokens, sanitizeHtml } from "./sanitize";
 import type { PageDoc, PageElement, PageMeta, PageOp, TextSplice } from "./types";
@@ -530,13 +539,26 @@ function ofOneWriter(acts: readonly PageAct[], how: Replay): (id: string) => boo
 }
 
 /** The page without the loose letters that the acts to be done again put into a box. */
-function withoutMoved(text: string, acts: readonly PageAct[], how: Replay): string {
+export function withoutMoved(text: string, acts: readonly PageAct[], how: Replay = {}): string {
   return acts.reduce((now, { moved, elements }, index) => {
     if (moved === undefined || how.isThere?.(index) === true) return now;
     const added = elements.filter(({ before, after }) => before === null && after !== null);
     // The box is there: its letters went from where they lay in the same change.
     if (added.length === 0 || added.some(({ id }) => now.includes(`id="${id}`))) return now;
-    return moved.reduce(withoutLoose, now);
+    // If a later act in `acts` removes any of these boxes (without re-adding it), do not touch loose text.
+    const removedLater = added.some(({ id }) => {
+      let present = true;
+      for (let j = index + 1; j < acts.length; j += 1) {
+        const entry = acts[j].elements.find((one) => one.id === id);
+        if (entry !== undefined) present = entry.after !== null;
+      }
+      return !present;
+    });
+    if (removedLater) return now;
+    const bands = new Set(
+      added.map(({ after }) => after?.band).filter((band): band is string => band !== undefined),
+    );
+    return withoutLooseAll(now, moved, bands);
   }, text);
 }
 
@@ -562,18 +584,110 @@ function withoutSuperseded(acts: readonly PageAct[], how: Replay): readonly Page
   });
 }
 
-function withoutLoose(text: string, letters: string): string {
+interface LooseSegment {
+  readonly text: string;
+  readonly at: number;
+  readonly band: string;
+}
+
+/**
+ * Cuts all `moved` strings out of loose segments of `text` atomically: longest first, non-overlapping,
+ * respecting spaced word boundaries, and scoped to `targetBands` (plus unbanded loose text) unless a target band is gone.
+ */
+function withoutLooseAll(
+  text: string,
+  moved: readonly string[],
+  targetBands: ReadonlySet<string>,
+): string {
+  const pieces = moved.filter((one) => one !== "").sort((a, b) => b.length - a.length);
+  if (pieces.length === 0) return text;
+  const allSegments: LooseSegment[] = [];
+  const presentBands = new Set<string>();
+  let band = "";
   let start = 0;
   for (const line of readLines(text)) {
     for (const [from, to] of looseRanges(line)) {
-      const at = line.text.slice(from, to).indexOf(letters);
-      if (at === -1) continue;
-      const cut = start + from + at;
-      return text.slice(0, cut) + text.slice(cut + letters.length);
+      let segBand = band;
+      for (const token of line.tokens) {
+        if (token.to > from) break;
+        if (token.t === "open") segBand = token.value;
+        else if (token.t === "close" || token.t === "end") segBand = "";
+      }
+      allSegments.push({ text: line.text.slice(from, to), at: start + from, band: segBand });
+    }
+    for (const token of line.tokens) {
+      if (token.t === "open") {
+        band = token.value;
+        presentBands.add(band);
+      } else if (token.t === "close" || token.t === "end") {
+        band = "";
+      }
     }
     start += line.text.length;
   }
-  return text;
+  if (allSegments.length === 0) return text;
+
+  const pickCuts = (segments: readonly LooseSegment[]): Range[] | null => {
+    const placed: { readonly seg: number; readonly from: number; readonly to: number }[] = [];
+    for (const piece of pieces) {
+      let chosen: { readonly seg: number; readonly from: number; readonly to: number } | null =
+        null;
+      let fallback: { readonly seg: number; readonly from: number; readonly to: number } | null =
+        null;
+      for (let s = 0; s < segments.length && chosen === null; s += 1) {
+        const segText = segments[s].text;
+        for (let i = segText.indexOf(piece); i !== -1; i = segText.indexOf(piece, i + 1)) {
+          const end = i + piece.length;
+          if (placed.some((p) => p.seg === s && i < p.to && p.from < end)) continue;
+          const cand = { seg: s, from: i, to: end };
+          if (!splitsSpacedWord(segText, i, end)) {
+            chosen = cand;
+            break;
+          }
+          fallback ??= cand;
+        }
+      }
+      const hit = chosen ?? fallback;
+      if (hit === null) return null;
+      placed.push(hit);
+    }
+    // Validate coalesced cuts per segment so no remaining spaced word is torn.
+    const bySeg = new Map<number, [number, number][]>();
+    for (const { seg, from, to } of placed) {
+      const list = bySeg.get(seg);
+      if (list === undefined) bySeg.set(seg, [[from, to]]);
+      else list.push([from, to]);
+    }
+    for (const [s, ranges] of bySeg) {
+      const segText = segments[s].text;
+      ranges.sort((a, b) => a[0] - b[0]);
+      const merged: [number, number][] = [[ranges[0][0], ranges[0][1]]];
+      for (let i = 1; i < ranges.length; i += 1) {
+        const last = merged[merged.length - 1];
+        if (ranges[i][0] <= last[1]) last[1] = Math.max(last[1], ranges[i][1]);
+        else merged.push(ranges[i]);
+      }
+      if (merged.some(([a, b]) => splitsSpacedWord(segText, a, b))) return null;
+    }
+    return placed
+      .map(({ seg, from, to }): Range => [segments[seg].at + from, segments[seg].at + to])
+      .sort((a, b) => a[0] - b[0]);
+  };
+
+  const scoped =
+    targetBands.size === 0
+      ? allSegments
+      : allSegments.filter((seg) => seg.band === "" || targetBands.has(seg.band));
+  const missingBand = [...targetBands].some((id) => !presentBands.has(id));
+  const cuts = pickCuts(scoped) ?? (missingBand ? pickCuts(allSegments) : null);
+  if (cuts === null) return text;
+  let out = "";
+  let at = 0;
+  for (const [from, to] of cuts) {
+    out += text.slice(at, from);
+    at = to;
+  }
+  return out + text.slice(at);
 }
 
 /** Does `acts` again on the page `text`, one after another. */

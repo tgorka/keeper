@@ -44,7 +44,10 @@ export type InkName = (typeof INKS)[number] | (typeof MARKERS)[number];
 export type StrokeKind = "pen" | "marker" | "shape";
 
 interface ElementBase {
-  /** Unique in the page: 10 characters of `[a-z0-9]`, starting with a letter. */
+  /**
+   * Unique in the page: 10 characters of `[a-z0-9]` starting with a letter, or `left-` followed by
+   * 10 characters for words rescued from a concurrently removed text box.
+   */
   readonly id: string;
   /** Raised by one with every change; the highest wins when a merge leaves two lines (KB/AD-2). */
   readonly rev: number;

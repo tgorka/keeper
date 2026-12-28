@@ -2,7 +2,15 @@
  * A page as it is with everything this device kept of it (KB/AD-9, KB/AD-11): the drive's file, the pages the
  * journals stood on where the file may lack something of them, and the unsent acts done again on that.
  */
-import { type Erased, erasedBetween, replay, together, without, withoutErased } from "../acts";
+import {
+  type Erased,
+  erasedBetween,
+  replay,
+  together,
+  without,
+  withoutErased,
+  withoutMoved,
+} from "../acts";
 import { wasGiven } from "./journal";
 import type { Handed, JournalAct, JournalHead, KeptJournal, Stand } from "./journal-store";
 import { isLater, type PageFiles } from "./page-files";
@@ -127,7 +135,22 @@ export function recovered(
     if (!stand.ahead && !fileIsOlder) continue;
     // Nothing was written to the file since, so what the page had is newer in all of it.
     const holdsFile: boolean = stand.revision !== null && !movedOn && !now.ahead;
-    const text: string = holdsFile ? stand.text : together(now.text, stand.text, erased);
+    let baseText = now.text;
+    if (!holdsFile && one.acts.length > 0) {
+      const standActs = one.acts.map(({ g, act }) =>
+        withoutErased(act, { ...(g <= one.head.within ? one.text?.erased : {}), ...erased }),
+      );
+      // Strip loose letters for boxes that `stand.text` will copy onto `now.text`, before `together` adds them.
+      baseText = withoutMoved(now.text, standActs, {
+        isThere: (index) =>
+          one.acts[index].g > one.head.within ||
+          !standActs[index].elements.some(
+            ({ before, after, id }) =>
+              before === null && after !== null && stand.text.includes(`id="${id}`),
+          ),
+      });
+    }
+    const text: string = holdsFile ? stand.text : together(baseText, stand.text, erased);
     used.add(one);
     now = { text, revision: now.revision, ahead: true, erased };
   }

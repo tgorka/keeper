@@ -9,6 +9,7 @@ import {
   type Line,
   newElementId,
   parsePage,
+  type Range,
   readLine,
   readLines,
   splitLines,
@@ -30,6 +31,7 @@ import {
   touch,
 } from "./ops";
 import {
+  bandRange,
   type Loose,
   looseIn,
   lostFrom,
@@ -38,6 +40,7 @@ import {
   ownAmong,
   placeAfter,
   putIn,
+  restoredOn,
   typedOn,
 } from "./own-letters";
 import { pageSplices } from "./page-diff";
@@ -79,6 +82,8 @@ interface Act {
   readonly metaAfter: PageMeta;
   /** What reached over the edge already when the page was narrower: it does not need the width the act gave. */
   readonly over: ReadonlyMap<string, PageElement>;
+  /** This window's own-letter marks before the act, for text boxes it changed. */
+  readonly own: ReadonlyMap<string, OwnLetters>;
 }
 
 /** When others last changed something. This, not a likeness of values, says what is still this person's to take back. */
@@ -170,13 +175,19 @@ function actBetween(
   after: PageDoc,
   changed: ReadonlySet<string>,
   at: number,
+  ownBefore: ReadonlyMap<string, OwnLetters>,
 ): Act {
   const elements = new Map<string, { before?: PageElement; after?: PageElement }>();
+  const own = new Map<string, OwnLetters>();
   for (const id of changed) {
     const [old, now] = [before.elements.get(id), after.elements.get(id)];
     // An act raises the revision of what it changes, all but the words.
     const mine = old?.rev !== now?.rev || wordsOf(old) !== wordsOf(now);
-    if (mine) elements.set(id, { before: old, after: now });
+    if (mine) {
+      elements.set(id, { before: old, after: now });
+      const marks = ownBefore.get(id);
+      if (marks !== undefined) own.set(id, marks);
+    }
   }
   const over = new Map<string, PageElement>();
   const { width } = before.meta;
@@ -192,6 +203,7 @@ function actBetween(
     metaBefore: before.meta,
     metaAfter: after.meta,
     over,
+    own,
   };
 }
 
@@ -433,13 +445,21 @@ class Model implements PageModel {
     const cuts = left.flatMap((one) => one.cuts).sort((a, b) => a[0] - b[0]);
     const elements = left.map((one) => below(one, this.context.newId()));
     const taken = new Map(left.map((one, i) => [one.box.id, elements[i].id]));
+    let ok = true;
     return this.run(
       [
-        () => cuts.map(([from, to]) => ({ from, to, insert: "" })),
-        (state) => opSplices(state, { kind: "add", elements }, this.context),
+        (_state, start) => {
+          const shifted = movedAlong(cuts, start);
+          if (shifted === null) {
+            ok = false;
+            return [];
+          }
+          return shifted.map(([from, to]) => ({ from, to, insert: "" }));
+        },
+        (state) => (ok ? opSplices(state, { kind: "add", elements }, this.context) : []),
       ],
       "local",
-      (act) => this.remember(act),
+      () => {},
       { moved: cuts.map(([from, to]) => text.slice(from, to)), taken },
     );
   }
@@ -448,14 +468,38 @@ class Model implements PageModel {
   private leftBy(next: PageState, splices: readonly TextSplice[]): Left[] {
     const { doc, lines } = this.state;
     const [starts, nextStarts] = [lineStarts(lines), lineStarts(next.lines)];
-    const came = putIn(splices).flatMap((range) => looseIn(next.lines, nextStarts, range));
+    const inserted = putIn(splices);
+    const pending = new Set(this.left.map((one) => one.box.id));
+    const taken: Range[] = this.left.flatMap((one) => one.cuts);
     const out: Left[] = [];
     for (const [id, own] of this.own) {
+      if (pending.has(id)) continue;
       const box = doc.elements.get(id);
       const now = next.doc.elements.get(id);
       if (box?.type !== "text" || wordsOf(now) === box.html) continue;
-      // With pieces of it there a merge tore it: nobody removed it. A box that is there again was removed and brought back.
+      // With pieces of it there a merge tore it: nobody removed it.
       if (now === undefined && hasTraces(next.text, id)) continue;
+      // Only proceed when `now` exists if none of the box's previous lines survived (remove + undo, not an in-place edit).
+      if (now !== undefined) {
+        const oldLineIds = new Set(
+          lines.flatMap(({ tokens }) =>
+            tokens.flatMap((token) =>
+              (token.t === "element" || token.t === "husk") && token.id === id
+                ? [token.lineId]
+                : [],
+            ),
+          ),
+        );
+        const keptLine = next.lines.some(({ tokens }) =>
+          tokens.some(
+            (token) =>
+              (token.t === "element" || token.t === "husk") &&
+              token.id === id &&
+              oldLineIds.has(token.lineId),
+          ),
+        );
+        if (keptLine) continue;
+      }
       const loose = lines.flatMap((line, i) => {
         const isIts = line.tokens.some(
           (token) => (token.t === "element" || token.t === "husk") && token.id === id,
@@ -464,11 +508,21 @@ class Model implements PageModel {
         return place === false ? [] : looseIn(next.lines, nextStarts, place);
       });
       const lost = lostFrom(own, wordsOf(now));
-      // With rows and neighbours that went too the letters may have come to another line, in this very change.
-      const mine = ownAmong(lost, loose) ?? ownAmong(lost, came);
-      const taken = out.flatMap((one) => one.cuts);
+      let mine = ownAmong(lost, loose);
+      if (mine === null) {
+        // With rows and neighbours that went too the letters may have moved within the band's span in this change.
+        const band = bandRange(lines, starts, box.band);
+        const [bandFrom, bandTo] =
+          band === null ? [0, next.text.length] : placeAfter(splices, band[0], band[1]);
+        const came = inserted.flatMap(([a, b]) => {
+          const [low, high] = [Math.max(a, bandFrom), Math.min(b, bandTo)];
+          return low < high ? looseIn(next.lines, nextStarts, [low, high]) : [];
+        });
+        mine = ownAmong(lost, came);
+      }
       if (mine === null || mine.cuts.some(([a, b]) => taken.some(([c, d]) => a < d && c < b)))
         continue;
+      taken.push(...mine.cuts);
       out.push({ ...mine, box });
     }
     return out;
@@ -521,8 +575,8 @@ class Model implements PageModel {
     const needsPlaces = this.left.length > 0 || (this.own.size > 0 && state.doc.unread.size > 0);
     if (needsPlaces) {
       const change = splices ?? pageSplices(text, nextText);
-      const left = this.leftBy(state, change);
       this.moveLeft(change);
+      const left = this.leftBy(state, change);
       this.left = [...this.left, ...left];
     }
     this.commit(state, "remote", touched, null);
@@ -546,10 +600,11 @@ class Model implements PageModel {
 
   /** Runs steps one after another and tells them as one change. */
   private run(
-    steps: readonly ((state: PageState) => TextSplice[])[],
+    steps: readonly ((state: PageState, start: readonly TextSplice[]) => TextSplice[])[],
     origin: PageChange["origin"],
     record: (act: Act) => void,
     extra?: Pick<PageChange, "moved" | "taken">,
+    fromAct?: Act,
   ): readonly TextSplice[] {
     const log = new SpliceLog(this.state.text.length);
     let { state } = this;
@@ -565,7 +620,7 @@ class Model implements PageModel {
     step(start);
     const prepared = state;
     for (const make of steps) {
-      step(make(state));
+      step(make(state, start));
       changed = state !== prepared;
     }
     if (!changed || state.text === base.text) return [];
@@ -579,7 +634,7 @@ class Model implements PageModel {
     step(sweepSplices(state, bands));
     const splices = log.result();
     this.moveLeft(splices);
-    this.commit(state, origin, touched, record, extra);
+    this.commit(state, origin, touched, record, extra, fromAct);
     return splices;
   }
 
@@ -658,6 +713,8 @@ class Model implements PageModel {
       ],
       "undo",
       (done) => to.push(done),
+      undefined,
+      act,
     );
   }
 
@@ -716,15 +773,28 @@ class Model implements PageModel {
     after: PageDoc,
     changed: ReadonlySet<string>,
     isHere: boolean,
+    fromAct?: Act,
   ): void {
-    if (isHere) this.typing += 1;
+    if (isHere || fromAct !== undefined) this.typing += 1;
     for (const id of changed) {
       const [was, is] = [wordsOf(before.elements.get(id)), wordsOf(after.elements.get(id))];
       const own = this.own.get(id);
       if (is === null) this.own.delete(id);
-      else if (was !== is && (isHere || own !== undefined)) {
-        const known = own ?? (was === null ? undefined : typedOn(undefined, was, 0));
-        this.own.set(id, typedOn(known, is, isHere ? this.typing : 0));
+      else if (was !== is) {
+        if (fromAct !== undefined) {
+          const known = own ?? (was === null ? undefined : typedOn(undefined, was, 0));
+          const next = restoredOn(
+            known,
+            is,
+            fromAct.own.get(id),
+            wordsOf(fromAct.elements.get(id)?.after),
+            this.typing,
+          );
+          if (own !== undefined || next.typed.some((t) => t > 0)) this.own.set(id, next);
+        } else if (isHere || own !== undefined) {
+          const known = own ?? (was === null ? undefined : typedOn(undefined, was, 0));
+          this.own.set(id, typedOn(known, is, isHere ? this.typing : 0));
+        }
       }
     }
   }
@@ -764,6 +834,7 @@ class Model implements PageModel {
     touched: Touched,
     record: ((act: Act) => void) | null,
     extra?: Pick<PageChange, "moved" | "taken">,
+    fromAct?: Act,
   ): void {
     const { doc } = this.state;
     const bandsChanged = doc.bands !== next.doc.bands;
@@ -778,7 +849,8 @@ class Model implements PageModel {
     // With other bands an element can stand in another one although its line is the same; so with another width.
     const local = !bandsChanged && doc.meta.width === next.doc.meta.width;
     const changed = changedIds(doc, next.doc, local ? touched : null);
-    this.noteTyping(doc, next.doc, changed, origin === "local");
+    const ownBefore = record === null ? null : new Map(this.own);
+    this.noteTyping(doc, next.doc, changed, origin === "local", fromAct);
     if (record === null) this.noteOthers(doc, next.doc, changed);
     else {
       for (const [id, marks] of this.others.letters) {
@@ -786,7 +858,7 @@ class Model implements PageModel {
         if (was === null || is === null || was === is || !changed.has(id)) continue;
         this.others.letters.set(id, touchedBy(was, is, marks, null));
       }
-      record(actBetween(doc, next.doc, changed, this.clock));
+      record(actBetween(doc, next.doc, changed, this.clock, ownBefore ?? this.own));
     }
     if (this.listeners.size === 0) return;
     const change = { doc: next.doc, touched: changed, bandsChanged, origin, ...extra };

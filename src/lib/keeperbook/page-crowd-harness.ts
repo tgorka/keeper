@@ -315,7 +315,10 @@ class Judge {
     );
   }
 
-  hear({ doc, origin }: PageChange, now: { readonly doc: PageDoc; readonly text: string }): void {
+  hear(
+    { doc, origin, moved }: PageChange,
+    now: { readonly doc: PageDoc; readonly text: string },
+  ): void {
     if (now.doc === doc) this.textOf.set(doc, now.text);
     const before = this.page;
     this.page = doc;
@@ -358,8 +361,8 @@ class Judge {
     }
     for (const id of doc.elements.keys()) if (!before.elements.has(id)) this.left.delete(id);
     if (origin === "local") {
-      // The title is the file's name and no part of the history.
-      if (sameButTitle(before, doc)) return;
+      // The title is the file's name and rescuing loose letters is not an undoable user step.
+      if (sameButTitle(before, doc) || moved !== undefined) return;
       this.undos.push({ before, after: doc, at: this.clock });
       this.redos = [];
       return;

@@ -12,8 +12,10 @@ import { workBegan } from "@/lib/draft-writes";
 import { KEPT } from "@/lib/field-marks";
 import { newElementId } from "@/lib/keeperbook/format";
 import { TEXT_SIZES } from "@/lib/keeperbook/page-style";
+import { htmlTokens, sanitizeHtml } from "@/lib/keeperbook/sanitize";
 import { ELEMENT_ATTRIBUTE, type PageView } from "@/lib/keeperbook/tools";
 import { BAND_HEIGHT, type PageModel, type TextElement } from "@/lib/keeperbook/types";
+import { diffTokens } from "@/lib/keeperbook/words";
 import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
 import { FloatingBar } from "./floating-bar";
@@ -69,6 +71,98 @@ function caretAtPoint(root: HTMLElement, x: number, y: number): boolean {
   return true;
 }
 
+interface RemovedContext {
+  readonly prefix: string;
+  readonly suffix: string;
+}
+
+/**
+ * Prefix and suffix of a removed box still sitting in the DOM while composition continues into
+ * the replacement box holding `movedInner`.
+ */
+function removedContext(
+  beforeInner: string,
+  shownInner: string,
+  movedInner: string,
+): RemovedContext {
+  let editStart: number;
+  let editEnd: number;
+  if (beforeInner !== shownInner) {
+    let head = 0;
+    while (
+      head < beforeInner.length &&
+      head < shownInner.length &&
+      beforeInner[head] === shownInner[head]
+    ) {
+      head += 1;
+    }
+    let tail = 0;
+    while (
+      tail < beforeInner.length - head &&
+      tail < shownInner.length - head &&
+      beforeInner[beforeInner.length - 1 - tail] === shownInner[shownInner.length - 1 - tail]
+    ) {
+      tail += 1;
+    }
+    editStart = head;
+    editEnd = shownInner.length - tail;
+    const edited = shownInner.slice(editStart, editEnd);
+    if (movedInner.endsWith(edited)) {
+      const extraLeft = movedInner.slice(0, movedInner.length - edited.length);
+      if (extraLeft !== "" && shownInner.slice(0, editStart).endsWith(extraLeft)) {
+        editStart -= extraLeft.length;
+      }
+    } else if (movedInner.startsWith(edited)) {
+      const extraRight = movedInner.slice(edited.length);
+      if (extraRight !== "" && shownInner.slice(editEnd).startsWith(extraRight)) {
+        editEnd += extraRight.length;
+      }
+    }
+  } else {
+    const at = movedInner === "" ? -1 : shownInner.lastIndexOf(movedInner);
+    if (at >= 0) {
+      editStart = at;
+      editEnd = at + movedInner.length;
+    } else {
+      editStart = shownInner.length;
+      editEnd = shownInner.length;
+    }
+  }
+  return { prefix: shownInner.slice(0, editStart), suffix: shownInner.slice(editEnd) };
+}
+
+function stripRemoved(words: BoxWords, removed: RemovedContext | null): BoxWords {
+  if (removed === null) return words;
+  const { inner } = words;
+  const { prefix, suffix } = removed;
+  if (
+    inner.startsWith(prefix) &&
+    inner.endsWith(suffix) &&
+    inner.length >= prefix.length + suffix.length
+  ) {
+    return { ...words, inner: inner.slice(prefix.length, inner.length - suffix.length) };
+  }
+  let front = 0;
+  while (front < prefix.length && front < inner.length && inner[front] === prefix[front]) {
+    front += 1;
+  }
+  let back = 0;
+  while (
+    back < suffix.length &&
+    back < inner.length - front &&
+    inner[inner.length - 1 - back] === suffix[suffix.length - 1 - back]
+  ) {
+    back += 1;
+  }
+  return { ...words, inner: inner.slice(front, inner.length - back) };
+}
+
+function addedInner(before: string, now: string): string {
+  return diffTokens(htmlTokens(before), htmlTokens(now))
+    .flatMap(({ insert }) => insert)
+    .join("");
+}
+
 export interface TextEditorProps {
   readonly box: EditedBox;
   readonly model: PageModel;
@@ -108,6 +202,8 @@ export function TextEditor(props: TextEditorProps) {
     /** The words when the keyboard began to compose, and whether somebody took the box away since. */
     before: null as BoxWords | null,
     gone: false,
+    /** Prefix and suffix of a removed box still in the DOM until composition ends. */
+    removed: null as RemovedContext | null,
     /** Where the caret stood when the keyboard went to the bar. */
     caret: null as CaretRange | null,
     ended: false,
@@ -149,7 +245,9 @@ export function TextEditor(props: TextEditorProps) {
     const { model: page, history: steps, onTouch, onHeight } = state.props;
     const now = page.doc.elements.get(state.element.id);
     if (state.onPage && now?.type === "text") {
-      const merged = mergeWords(state.shown, mine, splitWords(now.html));
+      const base = stripRemoved(state.shown, state.removed);
+      const curr = stripRemoved(mine, state.removed);
+      const merged = mergeWords(base, curr, splitWords(now.html));
       const html = joinWords(merged);
       state.shown = mine;
       if (html !== now.html) {
@@ -159,29 +257,58 @@ export function TextEditor(props: TextEditorProps) {
         );
         onTouch(now.id);
       }
-      if (!sameWords(merged, mine) && !state.composing) draw(merged);
+      if (!state.composing) {
+        state.removed = null;
+        if (!sameWords(merged, mine)) draw(merged);
+      }
     } else if (state.onPage && sameWords(mine, (state.gone ? state.before : null) ?? state.shown)) {
       // Somebody took the box away and nothing was written since: it stays away.
+      state.removed = null;
       state.ended = true;
       state.props.onDone();
       return;
-    } else if (mine.inner !== "") {
-      // The first letter makes the box. One that somebody took away meanwhile comes back under a new id.
-      const id = state.onPage ? newElementId() : state.element.id;
-      const made: TextElement = { ...state.element, id, rev: 1, html: joinWords(mine) };
-      const bottom = topOf(page.doc, made) + root.offsetHeight;
-      steps.typed(id, () =>
-        page.apply([{ kind: "add", elements: [made] }, ...growthFor(page.doc, bottom)]),
-      );
-      if (id !== state.element.id) state.props.onId(id);
-      state.element = made;
-      state.onPage = true;
-      state.gone = false;
-      state.shown = mine;
-      setElement(made);
-      onTouch(id);
     } else {
-      state.shown = mine;
+      const fresh: BoxWords =
+        state.removed === null
+          ? mine
+          : {
+              ...mine,
+              inner: sanitizeHtml(
+                addedInner(
+                  stripRemoved(state.before ?? state.shown, state.removed).inner,
+                  stripRemoved(mine, state.removed).inner,
+                ),
+              ),
+            };
+      if (fresh.inner !== "") {
+        // The first letter makes the box. One that somebody took away meanwhile comes back under a new id.
+        const oldId = state.element.id;
+        const id = state.onPage ? newElementId() : oldId;
+        const made: TextElement = { ...state.element, id, rev: 1, html: joinWords(fresh) };
+        const bottom = topOf(page.doc, made) + root.offsetHeight;
+        steps.typed(id, () =>
+          page.apply([{ kind: "add", elements: [made] }, ...growthFor(page.doc, bottom)]),
+        );
+        if (id !== oldId) {
+          onHeight(oldId, null);
+          state.props.onId(id);
+        }
+        state.element = made;
+        state.onPage = true;
+        state.gone = false;
+        state.removed = null;
+        state.shown = fresh;
+        setElement(made);
+        if (!sameWords(fresh, mine) && !state.composing) draw(fresh);
+        onTouch(id);
+      } else if (state.onPage) {
+        state.removed = null;
+        state.ended = true;
+        state.props.onDone();
+        return;
+      } else {
+        state.shown = mine;
+      }
     }
     onHeight(state.element.id, root.offsetHeight);
   }, [draw]);
@@ -247,20 +374,30 @@ export function TextEditor(props: TextEditorProps) {
         if (state.ended || !state.onPage) return;
         if (change.origin === "local") {
           // Sent letters of this box went into a box of their own while a word was being composed: follow into it.
-          const movedTo = state.composing ? change.taken?.get(state.element.id) : undefined;
+          const oldId = state.element.id;
+          const movedTo = state.composing ? change.taken?.get(oldId) : undefined;
           const next = movedTo === undefined ? undefined : change.doc.elements.get(movedTo);
           if (next?.type !== "text") return;
+          state.removed = removedContext(
+            state.before?.inner ?? state.shown.inner,
+            state.shown.inner,
+            splitWords(next.html).inner,
+          );
           state.element = next;
           state.gone = false;
           state.before = state.shown;
           setElement(next);
+          state.props.onHeight(oldId, null);
           state.props.onId(next.id);
           return;
         }
         const now = change.doc.elements.get(state.element.id);
         // Taken back, or taken away by somebody. A word that is being composed is still written, in a new box.
-        if (now === undefined && state.composing) state.gone = true;
-        else if (now === undefined) {
+        if (now === undefined && state.composing) {
+          if (!state.gone && state.removed !== null) state.before = state.shown;
+          state.gone = true;
+        } else if (now === undefined) {
+          state.removed = null;
           state.ended = true;
           state.props.onDone();
         }
@@ -330,6 +467,7 @@ export function TextEditor(props: TextEditorProps) {
         // The word is the keyboard's until it is done: nobody else can tell keeper of it.
         workBegan();
         live.current.composing = true;
+        live.current.removed = null;
         live.current.before = { ...live.current.style, inner: readWords(root) };
       }),
       on("compositionend", () => {
