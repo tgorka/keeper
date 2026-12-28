@@ -1072,7 +1072,7 @@ mod tests {
         let mut large = sized(1024 * 1024 + 4);
         // A waiting new file is not dropped for another of its name, whoever made it.
         let taken = call("files.put", large.clone()).await.unwrap_err();
-        assert_eq!(taken.reason, "files.exists", "{taken:?}");
+        assert_eq!(taken.reason.as_deref(), Some("files.exists"), "{taken:?}");
         large["path"] = json!("large.txt");
         let big = call("files.put", large).await.unwrap();
         assert_eq!(big["outcome"], "queued", "{big}");
