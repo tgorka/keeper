@@ -240,9 +240,10 @@ export interface PageFiles {
   list(at: { drive: string; path: string }): Promise<FileEntry[] | null>;
   /**
    * Refused with `changed` or `exists` rather than written over anything the caller has not read, and with `outdated`
-   * by a core that cannot tell: never sent without that condition.
+   * by a core that cannot tell: never sent without that condition. `written: false` where the text is not the
+   * person's own hand, as a saved panel's is not.
    */
-  put(at: PutPlace, bytes: Uint8Array): Promise<PutResult>;
+  put(at: PutPlace, bytes: Uint8Array, by?: { readonly written: boolean }): Promise<PutResult>;
   /** Makes the folder, and every one above it that is missing. */
   folder(drive: string, path: string): Promise<string>;
   move(entryId: string, drive: string, to: string): Promise<void>;
@@ -375,9 +376,9 @@ export function pageFiles(
       }
       return found;
     },
-    async put(at, bytes) {
+    async put(at, bytes, by = { written: true }) {
       // Keeper's own editor, at the person's hand: the file keeps the mark that its text is theirs.
-      const written = { content: toBase64(bytes), written: true };
+      const written = { content: toBase64(bytes), ...(by.written && { written: true }) };
       const place = "entry" in at ? { entry: at.entry } : { drive: at.drive, path: at.path };
       const only = "entry" in at ? { expected_revision: at.expected } : { create: true };
       try {
