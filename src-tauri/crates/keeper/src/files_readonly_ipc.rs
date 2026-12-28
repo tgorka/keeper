@@ -227,10 +227,8 @@ pub(crate) fn open_here(hq: &Hq, domain: &str) -> Result<Files, String> {
         .sources()
         .into_iter()
         .find(|s| s.database == domain)
-        .ok_or_else(|| format!("This device holds no copy of {domain}."))?;
-    let (server, state_dir) = hq
-        .files_state(domain)
-        .ok_or_else(|| format!("This device holds no copy of {domain}."))?;
+        .ok_or_else(|| hq.no_copy(domain))?;
+    let (server, state_dir) = hq.files_state(domain).ok_or_else(|| hq.no_copy(domain))?;
     Files::new(&server, source, None, &Layout::under(&state_dir)).map_err(|error| error.to_string())
 }
 
@@ -273,7 +271,7 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         } else if hq.removed() {
             keeper_files_api::local::UNKNOWN_DEVICE_SENTENCE.to_owned()
         } else {
-            format!("This device holds no copy of {domain}.")
+            hq.no_copy(domain)
         });
     };
     let files = files_of(&link, transfer)?;

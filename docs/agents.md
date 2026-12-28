@@ -247,6 +247,16 @@ each with its own socket at `<base>/<database>/…`. Writes made while no server
 `hq/local/local.sqlite`. The whole `hq/` tree is kept out of device backup
 (`hq/databases.rs:1-33`). A replica links only once this run's discovery says its database is
 open; a refused one is retried on a growing backoff (`hq/mod.rs:15-23`).
+Each copy opens for itself. One that does not (a power cut, a full disk) closes its own drive alone:
+it is named in *Agents server* and in the Sync view, and tried again after a second and then ever
+less often, with the server or without it. keeper leaves it as it is, for changes that were not sent
+may be in it and nowhere else: it neither deletes nor fetches it anew, and trying it changes nothing
+of it. That holds when the person leaves the drive too: the copy stays, with the saves of files that
+wait beside it, and opens if they are added again. Only the settings that waited there are then
+dropped, as for every drive somebody was away from. What else goes by a copy that does not open
+takes it for unknown, not for empty: the search keeps to what was left out before, and Home says the
+organisation's settings could not be read. A copy with a damaged page further in still opens, and
+fails only where that page is read.
 
 **Devices.** The *Devices* list shows the person's devices from every replica's `clients` rows.
 **Remove** revokes one on every database (`POST /clients/{id}/revoke`, `hq/mod.rs:1174`). A

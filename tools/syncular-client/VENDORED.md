@@ -1,7 +1,7 @@
 # syncular-client — keeper's vendored copy
 
 This directory is `syncular-client` **0.97.0**, the Rust client of the Syncular
-sync engine, exactly as crates.io serves it, plus two changes. keeper uses it
+sync engine, exactly as crates.io serves it, plus three changes. keeper uses it
 through `[patch.crates-io]` in `src-tauri/Cargo.toml` (story 115.6).
 
 - upstream: <https://github.com/syncular/syncular> (`rust/crates/client`)
@@ -52,9 +52,24 @@ disk that is not encrypted.
 Test: `keeperd/tests/closed_stores/image.rs`, which proves a read-only directory blocks file
 creation while both closed and plain replicas apply bootstrap images cleanly in memory.
 
+## The third change: a replica that does not open is not changed by the try
+
+In `src/client.rs`, each part marked `keeper:`.
+
+- `open_replica` refuses a database file that is empty or missing while its `-wal` is not. SQLite
+  takes such a file for a new database and deletes the `-wal`, with every commit that is only there.
+- `open_path_with_identity_journal` sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` until startup succeeded.
+  Otherwise the refused connection, as the last one to close, writes the `-wal` into the damaged
+  database and deletes it.
+
+Why: after a power cut the `-wal` may hold a person's last unsent writes. Upstream's own contract
+says that a refused open leaves the replica as it was (§7.4.2).
+
+Test: `keeper-replica/tests/integration/damaged.rs`.
+
 ## Removal
 
 Delete this directory and its `[patch.crates-io]` entry, then run
 `cargo update -p syncular-client`, as soon as a Syncular release names the
-closure's error type (or otherwise compiles in keeper's graph) and lets a host keep the image
-off the disk.
+closure's error type (or otherwise compiles in keeper's graph), lets a host keep the image
+off the disk and leaves a replica it refused to open as it was.
