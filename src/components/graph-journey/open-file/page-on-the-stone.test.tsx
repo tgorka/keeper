@@ -11,7 +11,7 @@ import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/req
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
-import { settle } from "@/test/river-map-rig";
+import { back, forward, settle } from "@/test/river-map-rig";
 import { LeafViewer } from "../leaf-viewer";
 import {
   atBook,
@@ -471,6 +471,31 @@ describe("a page beside what else there is", () => {
     expect(await screen.findByRole("menuitem", { name: /^Rename/ })).toBeInTheDocument();
     resetRequestedPlaceForTest();
   }, 30_000);
+
+  it("is a step of Back and Forward where the map has no node for it", async () => {
+    await atBook({ nodeOfEntry: async () => null });
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const path = `wiki/notebooks/${book()}/North ridge.page.html`;
+    act(() => {
+      landOnRiverNodeNow("", {
+        open: true,
+        bare: { domain: "neuradrive", entryId: idOf("north"), path },
+      });
+    });
+    const isThere = () => screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+    await isThere();
+    draw(1);
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull(), { timeout: 8000 });
+    await settle(200);
+    fireEvent.click(forward());
+    await isThere();
+    // With what was drawn on it.
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
+    resetRequestedPlaceForTest();
+  }, 40_000);
 
   it("leaves whoever left it while its new page was made, without a connection too", async () => {
     const { goToView } = await import("@/lib/go-to-view");

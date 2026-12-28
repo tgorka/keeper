@@ -655,8 +655,9 @@ describe("a note's place in its drive", () => {
   const open = () => leafDraftsStore.getState().openLeaf;
 
   it("is known from the start where its drive has it", async () => {
-    // The node is not on the map yet, and only the listing knows of the entry.
-    ipc.list.mockResolvedValue({
+    // The node is not on the map yet. The drive is asked once, and slow from then on.
+    ipc.list.mockReset().mockImplementation(() => new Promise(() => {}));
+    ipc.list.mockResolvedValueOnce({
       path: "notes",
       collection: null,
       entries: [{ id: "e-old", path: "notes/old-1.md", kind: "file", node: null }],
