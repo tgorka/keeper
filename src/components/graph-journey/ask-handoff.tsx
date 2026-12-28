@@ -636,10 +636,52 @@ export function restoreInspector(live: AskLiveContext, restore: AskRestoreHost):
   restore.setInspectIn(token.driveKey);
   restore.setInspectorFull(token.expanded);
   restore.setInspectorOpen(true);
-  restore.setFocusAfter(token.focusSelector ?? restore.inspectorFoldSelector);
+  const selector = token.focusSelector ?? restore.inspectorFoldSelector;
+  if (live.viewEl === null) restore.setFocusAfter(selector);
+  else bringFocusBack(live.viewEl, selector);
+}
+
+/** How often it is looked for, for how long at most, and how many looks in a row it has to have the focus. */
+const LOOK_EVERY_MS = 50;
+const COMES_WITHIN_MS = 5_000;
+const HELD_LOOKS = 6;
+let stopBringing: (() => void) | null = null;
+
+/**
+ * Gives the focus to what `selector` names in `view`, once that has come. The map comes back in steps: its
+ * stone takes the focus, then the row it stood on, and the Inspector's section is loaded after both. Each of
+ * them would be the last word otherwise. The person's own next step is: a key or a press ends it.
+ */
+function bringFocusBack(view: HTMLElement, selector: string): void {
+  stopBringing?.();
+  const until = Date.now() + COMES_WITHIN_MS;
+  let held = 0;
+  const timer = setInterval(() => {
+    if (!view.isConnected || Date.now() > until) return stop();
+    const target = view.querySelector<HTMLElement>(selector);
+    if (target === null) return;
+    if (document.activeElement !== target) {
+      held = 0;
+      target.focus();
+    } else if (++held >= HELD_LOOKS) stop();
+  }, LOOK_EVERY_MS);
+  const onAct = (event: Event) => {
+    // The key that led here may still be down.
+    if (!(event instanceof KeyboardEvent && event.repeat)) stop();
+  };
+  const stop = () => {
+    clearInterval(timer);
+    removeEventListener("keydown", onAct, true);
+    removeEventListener("pointerdown", onAct, true);
+    stopBringing = null;
+  };
+  addEventListener("keydown", onAct, true);
+  addEventListener("pointerdown", onAct, true);
+  stopBringing = stop;
 }
 
 export function resetAskHandoffForTest(): void {
+  stopBringing?.();
   returnToken = null;
   fileApproval = null;
   askTaken = false;
