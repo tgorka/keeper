@@ -108,7 +108,7 @@ pub(crate) struct Knobs {
 }
 
 impl Knobs {
-    fn desktop() -> Self {
+    pub(crate) fn desktop() -> Self {
         Self {
             now: Arc::new(AtomicI64::new(T0)),
             unknown: Arc::new(AtomicBool::new(false)),

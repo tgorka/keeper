@@ -546,7 +546,7 @@ mod tests {
         drives.note(Pass::WriteBack, "alpha", Ok(()));
         assert_eq!(drives.unsent("alpha"), Some(0));
         let line = |problem: WriteBackProblem| WriteBackProblemVm {
-            path: "a.txt".to_owned(),
+            path: format!("{problem:?}.txt"),
             escaped: None,
             problem,
             sentence: problem.sentence().to_owned(),
@@ -580,6 +580,14 @@ mod tests {
         );
         put("own", own.clone());
         assert_eq!(drives.unsent("alpha"), Some(3));
+        // It waits behind another version of itself, which has a line of its own.
+        let mut behind = card(&[WriteBackProblem::AfterASave, WriteBackProblem::Failed], 0);
+        for line in &mut behind.problems {
+            line.path = "plan.md".to_owned();
+        }
+        put("own", behind);
+        assert_eq!(drives.unsent("alpha"), Some(1));
+        put("own", own.clone());
         assert_eq!(drives.unsent("beta"), None);
         put(
             "own",

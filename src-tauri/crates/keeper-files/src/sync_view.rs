@@ -566,6 +566,7 @@ mod tests {
             membership: None,
             ambiguous_owner: false,
             again: None,
+            typed: false,
         }
     }
 
