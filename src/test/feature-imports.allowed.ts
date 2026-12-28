@@ -13,15 +13,15 @@
  * or a public entry.
  */
 export const ALLOWED: readonly string[] = [
+  // The two that `layout/account-footer.tsx` had, moved with its dialogs (all-in-river story 4.2): the shell draws them once.
+  "account/account-dialogs.tsx -> auth/beeper-coverage-disclosure",
+  "account/account-dialogs.tsx -> settings/settings-dialog",
   "account/account-setup-sheet.tsx -> auth/sign-in-link",
   "agents/identity.tsx -> notes/space-icons",
   "chat/composer.tsx -> agents/mention",
   "command-palette/actions.ts -> voice/listening-toggle",
   "files/files-phone-pane.tsx -> layout/files-pane",
   "files/files-phone-pane.tsx -> layout/sidebar-pane",
-  "layout/account-footer.tsx -> account/account-share-sheet",
-  "layout/account-footer.tsx -> auth/beeper-coverage-disclosure",
-  "layout/account-footer.tsx -> settings/settings-dialog",
   "layout/app-shell.tsx -> chat/new-chat-dialog",
   "layout/app-shell.tsx -> cheat-sheet/cheat-sheet-overlay",
   "layout/app-shell.tsx -> command-palette/command-palette",

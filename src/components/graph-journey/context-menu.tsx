@@ -2,7 +2,8 @@
  * What opens a River context menu, and what one holds. It is drawn by `river-menu.tsx`, which comes with
  * the first one opened. The browser's own menus stay on editable fields and when text is selected.
  */
-import type { ReactNode } from "react";
+import type { ComponentType, ReactNode } from "react";
+import type { PressedPart } from "./pressed";
 
 export type RiverMenuEntry =
   | {
@@ -35,7 +36,16 @@ export type RiverMenuEntry =
       id: string;
     }
   /** What has to be asked first: its entries stand here once they are known. */
-  | { kind: "later"; id: string; load(): Promise<RiverMenuEntry[]> };
+  | { kind: "later"; id: string; load(): Promise<RiverMenuEntry[]> }
+  /** Items that another part of keeper draws among these, as `.journey-context-item`s: they may change and unfold while the menu is open. */
+  | { kind: "part"; id: string; Part: ComponentType<MenuPartProps> }
+  /** What the menu does not stand without, for coming in later it would move the rest under the pointer: the entry it is once it is here. */
+  | { kind: "awaited"; id: string; part: PressedPart<RiverMenuEntry> };
+
+export interface MenuPartProps {
+  /** Closes the menu, gives the focus back to what had it, and then does `then`: what that opens returns the focus there. */
+  leave(then: () => void): void;
+}
 
 export interface RiverMenuState {
   /** The toggle button, if any, handles its own second click. */

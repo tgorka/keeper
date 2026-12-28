@@ -8,6 +8,9 @@
  * window entries, read from the TypeScript syntax tree (the idiom of
  * `no-silent-catch.test.ts`), and fails if any reaches the registry store or
  * the component map.
+ *
+ * A node's own window does reach both, and the map with them. What it must not is what signs the
+ * person out: it has no dialog that would ask first (all-in-river E04-REQ-03).
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -29,6 +32,15 @@ const WINDOW_ENTRIES = [
 function forbidden(rel: string): boolean {
   return rel === "lib/stores/shell-registry.ts" || rel.startsWith("lib/contributions/");
 }
+
+/** The person's accounts, their acts and the questions before them: the app window's alone. */
+const ACCOUNTS: ReadonlySet<string> = new Set([
+  "components/account/account-dialogs.tsx",
+  "lib/account-acts.ts",
+  "lib/contributions/accounts-in-options.tsx",
+  "lib/stores/account-dialogs.ts",
+]);
+const ofAccounts = (rel: string) => ACCOUNTS.has(rel);
 
 /** The module specifiers a file imports, statically or with `import()`. */
 function importsOf(file: string, text: string): string[] {
@@ -80,7 +92,7 @@ function resolveImport(from: string, specifier: string): string | null {
 }
 
 /** Every path from `entry` to a forbidden module, as `a → b → …`. */
-function forbiddenPaths(entry: string): string[] {
+function forbiddenPaths(entry: string, isForbidden = forbidden): string[] {
   const seen = new Set<string>();
   const paths: string[] = [];
   const walk = (file: string, trail: string[]) => {
@@ -89,7 +101,7 @@ function forbiddenPaths(entry: string): string[] {
     }
     seen.add(file);
     const rel = relative(SRC, file).split("\\").join("/");
-    if (forbidden(rel)) {
+    if (isForbidden(rel)) {
       paths.push([...trail, rel].join(" → "));
       return;
     }
@@ -122,6 +134,13 @@ describe("no separate window reaches the shell registry (124.2-AC6)", () => {
     expect(forbidden(map)).toBe(true);
     expect(forbiddenPaths(host).some((path) => path.endsWith(map))).toBe(true);
   });
+
+  // The whole map hangs on this entry: a thousand files, which take their time on a loaded machine.
+  it("lets a node's own window reach nothing of the person's accounts, and sees them from the app window", () => {
+    for (const file of ACCOUNTS) expect(existsSync(join(SRC, file)), file).toBe(true);
+    expect(forbiddenPaths("journey-main.tsx", ofAccounts)).toEqual([]);
+    expect(forbiddenPaths("lib/contributions/ground.tsx", ofAccounts)).not.toEqual([]);
+  }, 40_000);
 
   it("reads static, re-exported and dynamic imports", () => {
     const text = [

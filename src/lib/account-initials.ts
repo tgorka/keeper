@@ -15,3 +15,13 @@ export function initials(userId: string): string {
   const first = stripped.trim().charAt(0);
   return first ? first.toUpperCase() : "?";
 }
+
+/** The homeserver host for a resolved homeserver URL, or the raw string when it
+ * cannot be parsed as a URL. */
+export function homeserverLabel(homeserverUrl: string): string {
+  try {
+    return new URL(homeserverUrl).host;
+  } catch {
+    return homeserverUrl;
+  }
+}
