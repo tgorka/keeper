@@ -30,7 +30,10 @@ import { listedDrives, NOT_READ, type SyncRead, type VersionThere } from "./sync
 import {
   ANOTHER_VERSION,
   CHANGED,
+  DELETED_ALREADY,
   LAST_LEFT,
+  NO_SERVER,
+  NOT_ANSWERED,
   NOT_LOOKED,
   UNSENT,
   versionFrom,
@@ -233,8 +236,8 @@ describe("a version that is no more what its row says", () => {
 
 describe("what can be done with a copy", () => {
   const read = readOf([HERE], [there(PLAN), there(HERE)]);
-  const fileOf = (of: SyncRead): FileToDelete => {
-    const target = act(rowsOf(of)[1], "delete")?.target;
+  const fileOf = (of: SyncRead, row = 1): FileToDelete => {
+    const target = act(rowsOf(of)[row], "delete")?.target;
     if (target?.to !== "delete" || target.request.file === undefined) throw new Error("no file");
     return target.request.file;
   };
@@ -298,7 +301,70 @@ describe("what can be done with a copy", () => {
     lies(HERE, "plans/week 2.md");
     expect(await fileOf(read).check()).toEqual({ refusal: LAST_LEFT });
     vi.mocked(filesReadonlyList).mockRejectedValue(new Error("offline"));
-    await expect(fileOf(read).check()).rejects.toThrow("offline");
+    await expect(fileOf(read).check()).rejects.toThrow(NOT_LOOKED);
+  });
+
+  it("counts none that stays whose delete was sent, answered or not, and offers nothing of it", async () => {
+    // The file itself is gone, and two copies are left.
+    const two = readOf([HERE, THERE], [there(HERE), there(THERE)]);
+    lies(HERE, THERE);
+    const [here, other] = [fileOf(two, 2), fileOf(two, 1)];
+    expect(await other.check()).toEqual({ stays: "“The version from this device” stays." });
+    for (const is of ["asked", "deleted"] as const) {
+      here.sent(is);
+      // The listing has both still, also as the question of the other one stands.
+      expect(await other.check()).toEqual({ refusal: LAST_LEFT });
+      expect(await here.check()).toEqual({
+        refusal: is === "asked" ? NOT_ANSWERED : DELETED_ALREADY,
+      });
+      const rows = rowsOf(two);
+      expect(rows[2]).toMatchObject({ title: "The version from this device", icon: "clock" });
+      expect(rows[2].detail).toMatch(is === "asked" ? /no answer yet/ : /^Deleted/);
+      expect([rows[2].target, rows[2].acts]).toEqual([undefined, undefined]);
+      expect(act(rows[1], "delete")).toBeUndefined();
+      expect(rows[1].target).toBeDefined();
+    }
+    // It was refused: both are versions again.
+    here.sent("refused");
+    expect(await other.check()).toEqual({ stays: "“The version from this device” stays." });
+    expect(rowsOf(two)[2].acts?.map(({ id }) => id)).toEqual(["delete"]);
+    // The delete was of the version it had. Another one was written since, so this one was not deleted by it.
+    here.sent("asked");
+    const [kept, newer] = [there(THERE), versionThere(HERE, { revision: "4" })];
+    const later = rowsOf(readOf([HERE, THERE], [newer, kept]));
+    expect(later[2].acts?.map(({ id }) => id)).toEqual(["delete"]);
+    here.sent("refused");
+  });
+
+  it("is looked for anew where its folder has another name, and is not told to try again", async () => {
+    const gone = (...folders: string[]) =>
+      vi.mocked(filesReadonlyList).mockImplementation(async (_domain, _drive, folder) => {
+        if (folder !== "" && !folders.includes(folder)) throw new Error(`not found: ${folder}`);
+        const entries = folders.map((path) => versionThere(path, { kind: "folder" }).entry);
+        return { entries: folder === "" ? entries : [] } as never;
+      });
+    gone("plans of the week");
+    expect(await fileOf(read).check()).toEqual({ refusal: WENT });
+    // Nobody answers for the drive at all: that is no word of the folder.
+    vi.mocked(filesReadonlyList).mockRejectedValue(new Error("not found: plans"));
+    await expect(fileOf(read).check()).rejects.toThrow(NOT_LOOKED);
+    // The folder is there, and could not be read.
+    vi.mocked(filesReadonlyList).mockImplementation(async (_domain, _drive, folder) => {
+      if (folder !== "") throw new Error("storage: busy");
+      return { entries: [versionThere("plans", { kind: "folder" }).entry] } as never;
+    });
+    await expect(fileOf(read).check()).rejects.toThrow(NOT_LOOKED);
+  });
+
+  it("is off while its server cannot be reached", () => {
+    const away = readOf([HERE], [there(PLAN), there(HERE)]);
+    const vm = overviewFixture(
+      domainFixture("alpha", {
+        link: "offline",
+        drives: [driveFixture("main", { conflicts: [HERE] })],
+      }),
+    );
+    expect(act(rowsOf({ ...away, vm })[1], "delete")?.off).toBe(NO_SERVER);
   });
 
   it("says which of the others stay", async () => {

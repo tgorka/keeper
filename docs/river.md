@@ -135,11 +135,14 @@ its place on the map: they come by themselves as soon as the map has the file, a
 aside beside it. On the stone of Sync the file is a row, and under it is each copy with what is known of it: *The version from this device*,
 *from* another one by its name, or *Another version* where the drive does not say whose. The newest three files stand there; the account of
 their drive has them all. A press opens a version over the stone. `Compare` shows both texts line by line, who changed each and when. Nothing
-is fetched for that: where a version is not on this device, or its newest text has not come yet, or not all that was written here is sent,
-the row says so and there is no comparison. `Delete…` is the map's own question, for one copy at a time: it says which of the others stays.
-keeper deletes the very copy that the row showed, and never the last version it knows of. Two devices that answer in the same moment can
-still delete one each; the drive's history keeps what was deleted. What has changed or gone since its row was read is neither opened nor
-deleted: the stone says so and has read it again.
+is fetched for that: where a version is not on this device, or its newest text has not come yet, or not all that was written into it in keeper
+here is sent, the row says so and there is no comparison. `Delete…` is the map's own question, for one copy at a time: it says which of the
+others stays. keeper deletes the very copy that the row showed, and never the last version it knows of, nor one that has something here which
+was not sent. What another program wrote into the drive's folder is found only as the copy would be deleted, and the row tells nothing of it
+before. While the answer to a delete is owed, the row says that, nothing is offered of the copy, and it counts as none that stays; after a
+minute keeper asks the server what became of it. Two devices that answer in the same moment can still delete one each; the drive's history
+keeps what was deleted. What has changed or gone since its row was read is neither opened nor deleted: the stone says so and has read it
+again.
 
 **New notes and today's journal open here too.** `New Note`, `Today's Journal` and a recent note, from the menu, the palette, a shortcut or
 the tray, open over the stone you stand on with the cursor in the text, also without a connection. A note that the map has already opens over

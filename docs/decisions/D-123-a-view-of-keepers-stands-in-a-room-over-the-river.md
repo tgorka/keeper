@@ -158,7 +158,10 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   revision (`expected_revision`): what an agent or the live editor writes has no time of its own and may be as long as what was there, and a
   node may stand for another file by now. A press on a version asks the folder first as well (`sure`). Versions are files: a folder of that
   name is none, nor is a file without the copy's ending. Two versions are compared by the comparison of D-95 (`TwoTexts`), between the newest
-  contents of their entries, and only where this device has those (`behind`, `unsent`). Refused: settling a conflict in one press, which would
+  contents of their entries, and only where this device has those (`behind`, `unsent`). A delete that was sent is remembered by its entry and
+  revision until the listing has heard of it (`owed-deletes.ts`), also after its receipt, which may come before the row goes; without an
+  answer the server's history says what became of it. `files.delete` with a revision says `offline` only where nothing left the device.
+  A person reads the words of `organise::sentence` (`files-refusal.ts`), and both sides hold them against one file. Refused: settling a conflict in one press, which would
   choose for the person which words are lost; one press for several files; and a promise that the last version stays whoever deletes at the
   same moment, for the server knows of files and not of versions of one.
 - **Drafts that wait open whole on a stone (all-in-river Epic 3, Story 3.2: E03-REQ-04).** The place `drafts` lists what programs on

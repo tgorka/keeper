@@ -80,6 +80,16 @@ describe("a version of a file", () => {
     expect(versionsWith([]).lead(now, listedDrives(now))).toBe(SYNC_CONFLICT_LEAD_LEFT);
   });
 
+  it("is not another file whose name is the beginning of its own", async () => {
+    // The ending is a day, which looks like the end of a device's id.
+    const copy = `${copyOf("nine/backup")}.20261228`;
+    overview(copy);
+    lies(entry("nine/backup"), entry(copy));
+    const [file, only] = rowsOf(await read());
+    expect(file).toMatchObject({ title: "backup.20261228", detail: "Not here any more, in nine" });
+    expect(only.acts).toEqual([]);
+  });
+
   it("is known by its entry: what took the name of the one that went does not count", async () => {
     const copy = `${copyOf("four/week 1")}.md`;
     overview(copy);

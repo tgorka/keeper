@@ -66,18 +66,26 @@ export const folderOf = (path: string): string => path.slice(0, Math.max(path.la
 const COPY_MARK = ".sync-conflict-";
 
 /**
+ * Whether `rest`, a copy's name from its stamp on, ends with the id of a device: `ana.1a2b3c4d`, with `-2` for a second copy, and cut
+ * where the whole is longer than 32.
+ */
+function endsWithId(rest: string): boolean {
+  const [, id, second = ""] = /\.([\da-f]+)(-\d+)?$/.exec(rest) ?? [];
+  return id !== undefined && (id.length === 8 || rest.length - second.length === 48);
+}
+
+/**
  * The path the conflict copy at `path` was copied from: its name without the mark (`keeper_paths::conflict`), or `null` where it is no
- * copy. What stands behind its last dot is the file's ending, unless that is the end of a device's id (`ana.1a2b3c4d`, with `-2` for a
- * second copy, and cut where the whole is longer than 32): then the file has none. It is only looked for in a listing, never used to
- * reach a file.
+ * copy. What stands behind its last dot is the file's ending, unless the id of the device ends there: then the file has none. One id
+ * stands in a name, so what follows it is an ending, whatever it looks like. It is only looked for in a listing, never used to reach a
+ * file.
  */
 export function originalOf(path: string): string | null {
   const at = path.indexOf(COPY_MARK, path.lastIndexOf("/") + 1);
   if (at <= path.lastIndexOf("/") + 1) return null;
   const rest = path.slice(at + COPY_MARK.length);
   const [ending = ""] = /\.[^.]+$/.exec(rest) ?? [];
-  const id = /^\.([\da-f]+)(-\d+)?$/.exec(ending);
-  const isId = id !== null && (id[1].length === 8 || rest.length - (id[2] ?? "").length === 48);
+  const isId = endsWithId(rest) && !endsWithId(rest.slice(0, rest.length - ending.length));
   return path.slice(0, at) + (isId ? "" : ending);
 }
 

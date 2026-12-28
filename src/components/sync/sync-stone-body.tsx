@@ -15,6 +15,7 @@ import { DomainSync, FOLDED } from "@/components/sync/drives-sync-panel";
 import { Button } from "@/components/ui/button";
 import { formatRoomTimestamp } from "@/lib/format-time";
 import { myDevicesSignal } from "@/lib/places/devices-signal";
+import { owedStore } from "@/lib/places/owed-deletes";
 import { lookUpAll, readSyncAgain, syncAnswers, syncSignal, useSignal } from "@/lib/places/signals";
 import { type SyncAt, syncDrill } from "@/lib/places/sync";
 import { conflictsOf, listedDrives } from "@/lib/places/sync-state";
@@ -29,6 +30,8 @@ export function SyncStoneBody({ bodyKey, onTarget }: PlaceBodyProps) {
   const answers = useStore(syncAnswers, ({ count }) => count);
   const shown = useStore(syncDrill.store, ({ at }) => at) ?? undefined;
   const mine = useSignal(myDevicesSignal).value;
+  // The rows say which of them a delete was sent of.
+  useStore(owedStore);
   const found = read.vm?.domains.find(({ domain }) => domain === bodyKey);
   // Another value for each answer, as the view has with each of its own: the line of the graph's edits
   // is read again by it, and may change while the overview says the same.

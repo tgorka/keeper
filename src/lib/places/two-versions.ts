@@ -21,6 +21,7 @@ import { asking, openInFiles } from "@/lib/open-entry";
 import { platformStore } from "@/lib/stores/platform";
 import { followedStore, SAID_MS, type VersionsOf } from "./followed";
 import { leadTo } from "./leads";
+import { owe, owedOf } from "./owed-deletes";
 import { landOnRiverNodeNow } from "./requested-place";
 import { lookAgain } from "./signals";
 import {
@@ -47,6 +48,10 @@ export const UNSENT =
   "What was written into this version on this device is not sent yet, so it stays. Try again once it is.";
 export const NOT_LOOKED =
   "keeper could not look whether this version is still as it was listed. Try again.";
+export const NOT_ANSWERED =
+  "This version was asked to be deleted, and the server's answer has not come yet. Nothing more is sent until it has.";
+export const DELETED_ALREADY = "This version was deleted, and goes from this list in a moment.";
+export const NO_SERVER = "The server cannot be reached, so nothing can be deleted now.";
 export const LAST_LEFT = "This is the only version of this file that is left, so it stays.";
 export const ANOTHER_VERSION = "Another version";
 
@@ -112,12 +117,33 @@ const isSame = (one: ReadOnlyEntryVm, other: ReadOnlyEntryVm): boolean =>
 const isAsListed = (now: ReadOnlyEntryVm, was: ReadOnlyEntryVm): boolean =>
   isSame(now, was) && now.revision === was.revision;
 
+/** Whether the drive has no folder at `path` any more, though it answers: it, or one above it, has another name or is gone. */
+async function isGone(domain: string, drive: string, path: string): Promise<boolean> {
+  if (path === "") return false;
+  try {
+    const { entries } = await filesReadonlyListAll(domain, drive, folderOf(path));
+    return !entries.some((entry) => entry.path === path && entry.kind === "folder");
+  } catch {
+    return isGone(domain, drive, folderOf(path));
+  }
+}
+
+/** What `folder` has this moment; nothing where the drive has no such folder any more. */
+async function entriesNow(domain: string, drive: string, folder: string) {
+  try {
+    return (await filesReadonlyListAll(domain, drive, folder)).entries;
+  } catch (raw: unknown) {
+    if (await isGone(domain, drive, folder)) return [];
+    throw raw;
+  }
+}
+
 /**
  * What the folder has this moment, and whether `version` still is what its row says: nothing is opened or
  * deleted by what stood on the screen before. If it is not, the file is looked up anew.
  */
 async function lookNow({ domain, drive, key }: Conflict, { entry: was }: VersionThere) {
-  const { entries } = await filesReadonlyListAll(domain, drive, folderOf(was.path));
+  const entries = await entriesNow(domain, drive, folderOf(was.path));
   const now = entries.find(({ path }) => path === was.path);
   const why = now === undefined ? WENT : isAsListed(now, was) ? null : CHANGED;
   if (why !== null) void lookAgain(key);
@@ -204,28 +230,41 @@ function deletes(
   const { node } = bareLeaf({ domain: domain.domain, entryId, path }, at);
   const id = (copy.link === null ? undefined : parseKeeperLink(copy.link)?.node) ?? node.id;
   const others = versions.filter((one) => one !== copy).map(({ entry }) => entry);
+  const again = () => void lookAgain(key);
+  const sent = { ...at, entry: { id: entryId, revision } };
   const file: FileToDelete = {
     entryId,
     drive,
     path,
     name,
-    revision,
+    revision: revision ?? "",
     bare: copy.link === null,
     question: `Delete ${spoken(path, names)} of “${fileName(conflict.path)}”?`,
     async check() {
-      const { entries, now, why } = await lookNow(conflict, copy);
+      const { entries, now, why } = await lookNow(conflict, copy).catch((raw: unknown) => {
+        logFailure("places.versions.look")(raw);
+        throw new Error(NOT_LOOKED);
+      });
       if (why !== null) return { refusal: why };
+      const owed = owedOf(domain.domain, copy.entry);
+      if (owed !== null) return { refusal: owed === "asked" ? NOT_ANSWERED : DELETED_ALREADY };
       if (now?.unsent) return { refusal: UNSENT };
-      const left = others.filter((one) => entries.some((entry) => isSame(entry, one)));
-      if (left.length < others.length) void lookAgain(key);
+      // One whose delete was sent may be listed still, and counts as none that stays.
+      const left = others.filter(
+        (one) => owedOf(domain.domain, one) === null && entries.some((entry) => isSame(entry, one)),
+      );
+      if (left.length < others.length) again();
       return left.length === 0 ? { refusal: LAST_LEFT } : { stays: staysWords(left, names) };
     },
-    lookAgain: () => void lookAgain(key),
+    sent(is) {
+      owe(sent, is === "refused" ? null : is, again);
+      if (is !== "asked") again();
+    },
   };
   return {
     id: "delete",
     label: DELETE_LABEL,
-    off: domain.writable ? null : domain.writesSentence,
+    off: domain.writable ? (domain.link === "offline" ? NO_SERVER : null) : domain.writesSentence,
     target: {
       to: "delete",
       request: { kind: "delete", node: { ...node, id }, places: [{ drive: at, id }], file },
@@ -233,6 +272,11 @@ function deletes(
     run: () => null,
   };
 }
+
+const OWED_WORDS = {
+  asked: "Asked to be deleted, no answer yet",
+  deleted: "Deleted, and goes from this list in a moment",
+} as const;
 
 /** What is to be known of the text of a version before it is opened or compared. */
 const textWords = ({ behind, unsent }: ReadOnlyEntryVm): string => {
@@ -266,6 +310,7 @@ export function versionRows(
   const mayDelete = platformStore.getState().disclosure === null;
   const newest = [...copies].sort((a, b) => (copiedAtMs(b) ?? 0) - (copiedAtMs(a) ?? 0));
   const names = namesOf(newest, conflict.path, devices);
+  const left = (there ?? []).filter(({ entry }) => owedOf(domain, entry) === null);
   return [
     {
       ...look,
@@ -282,6 +327,12 @@ export function versionRows(
     ...newest.map((path): PlaceRow => {
       const { name, aside } = names.get(path) ?? { name: ANOTHER_VERSION, aside: null };
       const copy = there?.find(({ entry }) => entry.path === path);
+      const owed = copy === undefined ? null : owedOf(domain, copy.entry);
+      const row = { ...look, inset: 2, id: `${id}/${fileName(path)}`, title: name } as const;
+      // Nobody knows whether it is still there: nothing is offered of it.
+      if (owed !== null) {
+        return { ...row, detail: OWED_WORDS[owed], icon: "clock", atMs: copiedAtMs(path) };
+      }
       const acts: PlaceAct[] = [];
       // What lies in a page's file is no matter of the person's.
       if (copy !== undefined && kept !== undefined && !isPageName(kept.entry.path)) {
@@ -296,14 +347,11 @@ export function versionRows(
           run: () => null,
         });
       }
-      if (copy !== undefined && there !== undefined && there.length > 1 && mayDelete) {
-        acts.push(deletes(read, one, conflict, copy, there, names));
+      if (copy !== undefined && left.length > 1 && mayDelete) {
+        acts.push(deletes(read, one, conflict, copy, left, names));
       }
       return {
-        ...look,
-        inset: 2,
-        id: `${id}/${fileName(path)}`,
-        title: name,
+        ...row,
         // What tells two of them apart stands first: a narrow row cuts the end.
         detail: `${aside === null ? "Beside" : `${upper(aside)}, beside`} ${title}${copy ? textWords(copy.entry) : ""}`,
         icon: "file",

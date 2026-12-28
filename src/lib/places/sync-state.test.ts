@@ -183,6 +183,15 @@ describe("a conflict copy's name", () => {
     ["Makefile.sync-conflict-20260101-000000-ana.9f8e7d6c-2", "Makefile"],
     ["Makefile.sync-conflict-20260101-000000-01kxharborofaverylongname.5e6f7a", "Makefile"],
     ["Makefile.sync-conflict-20260101-000000-01kxharborofaverylongname.5e6f7a-12", "Makefile"],
+    // One id stands in a name: what follows it is the file's ending, though it looks like another.
+    ["backup.sync-conflict-20261221-101500-ana.9f8e7d6c.20261228", "backup.20261228"],
+    ["backup.sync-conflict-20261221-101500-ana.9f8e7d6c-2.20261228", "backup.20261228"],
+    ["core.sync-conflict-20261221-101500-ana.9f8e7d6c.deadbeef", "core.deadbeef"],
+    [
+      "core.sync-conflict-20261221-101500-01kxharborofaverylongname.5e6f7a.deadbeef",
+      "core.deadbeef",
+    ],
+    ["harbor.sync-conflict-20261221-101500-ana.9f8e7d6c.workbook", "harbor.workbook"],
     ["plain.txt", null],
     [".sync-conflict-20260101-000000-mac.txt", null],
     ["dir/.sync-conflict-20260101-000000-mac.txt", null],

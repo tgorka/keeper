@@ -26,6 +26,7 @@ import { type CoreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
 import { directoryEntry, inboxOf, liesIn } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
+import { fileRefusal, NO_ANSWER_YET, wasRefused } from "@/lib/files-refusal";
 import { isPageName, pageTitle } from "@/lib/keeperbook/page-name";
 import { renamedPage } from "@/lib/keeperbook/page-naming";
 import { programScheme } from "@/lib/sources/program";
@@ -88,8 +89,11 @@ export interface FileToDelete extends Pick<NodeDriveTarget, "entryId" | "drive" 
    * is answered.
    */
   check(): Promise<{ refusal: string } | { stays: string }>;
-  /** The drive has it no more, or another revision of it: whoever lists it looks again. */
-  lookAgain(): void;
+  /**
+   * What is so with its delete: it goes out now, it was done, or it was refused. Between the first and the others nobody knows, for as
+   * long as no answer comes.
+   */
+  sent(is: "asked" | "deleted" | "refused"): void;
 }
 
 /** Where something new goes. */
@@ -808,6 +812,20 @@ export async function renameJourneyNode(
   };
 }
 
+/** The node of a file that is named by its entry, for what links to it. */
+async function linksOf(
+  client: CoreClient,
+  target: { server: string; domain: string },
+  node: string,
+): Promise<GraphViewNodeOutput> {
+  try {
+    return await client.call("graph.view_node", { target, node });
+  } catch (error: unknown) {
+    logDriveAction(error);
+    throw new Error("keeper could not look what links to this file. Try again.");
+  }
+}
+
 /** Build a confirmation plan before deleting a file or folder (stone). */
 export async function planDeleteJourneyNode(
   client: CoreClient,
@@ -821,14 +839,15 @@ export async function planDeleteJourneyNode(
     file === undefined
       ? await resolveNodeDriveTarget(client, domain, node.id, false)
       : {
-          view: file.bare ? null : await client.call("graph.view_node", { target, node: node.id }),
+          view: file.bare ? null : await linksOf(client, target, node.id),
           driveTarget: { ...file, kind: "file", isRoot: false },
         };
   const { driveTarget } = found;
   // What is linked to another file than the one that goes is no matter here.
   const isOtherNode = file !== undefined && found.view?.locator?.entry_id !== file.entryId;
   const view = isOtherNode ? null : found.view;
-  const checked = await file?.check();
+  // A service from before the listing told it: without a revision the file would go as it is by then.
+  const checked = file && !file.revision ? { refusal: NO_REVISION } : await file?.check();
   if (checked !== undefined && "refusal" in checked) {
     const { refusal } = checked;
     return { question: file?.question ?? "", detail: "", refusal, driveTarget };
@@ -918,12 +937,8 @@ export async function planDeleteJourneyNode(
   };
 }
 
-/** `files.delete` of an entry. Whether it was only proposed; it throws the refusal. */
-async function deleteEntry(
-  client: CoreClient,
-  asked: { target: { server: string; domain: string }; entry: string; expected_revision?: string },
-): Promise<boolean> {
-  const deleted: unknown = await client.call("files.delete", asked);
+/** Whether an answer to `files.delete` says that it was only proposed; it throws the refusal it has. */
+function proposedBy(deleted: unknown): boolean {
   const outcome =
     isRecord(deleted) && typeof deleted.outcome === "string" ? deleted.outcome : "accepted";
   if (outcome === "refused" || outcome === "dropped") {
@@ -934,29 +949,43 @@ async function deleteEntry(
   return outcome === "proposed";
 }
 
-/** The very file the person was shown: the device and the server refuse where it is at another revision, or a save of it waits here. */
+const NOT_DELETED = "keeper could not delete this file.";
+
+/**
+ * The very file the person was shown: the device and the server refuse where it is at another revision, or something of it waits here.
+ * Whatever else comes back than an answer or a refusal, it may have been done, and that is what is said.
+ */
 async function deleteAsShown(
   client: CoreClient,
   target: { server: string; domain: string },
   file: FileToDelete,
 ): Promise<boolean> {
-  // A service from before the listing told it: without one the file would go as it is by now.
-  if (!file.revision) throw new Error(NO_REVISION);
+  const { entryId: entry, revision: expected_revision } = file;
+  file.sent("asked");
+  let answer: unknown;
   try {
-    return await deleteEntry(client, {
-      target,
-      entry: file.entryId,
-      expected_revision: file.revision,
-    });
+    answer = await client.call("files.delete", { target, entry, expected_revision });
   } catch (error: unknown) {
-    if (!isCoreError(error) || error.reason !== "files.changed") throw error;
-    file.lookAgain();
-    // What the listing says of it by now, a save that waits here among it. It may not have heard of what the server has.
+    logDriveAction(error);
+    if (!wasRefused(error)) throw new Error(NO_ANSWER_YET);
+    file.sent("refused");
+    if (!isCoreError(error) || error.reason !== "files.changed") {
+      throw new Error(fileRefusal(error, NOT_DELETED));
+    }
+    // What the listing says of it by now, something that waits here among it. It may not have heard of what the server has.
     const now = await file.check().catch((raw: unknown) => {
       logDriveAction(raw);
       return {};
     });
     throw new Error("refusal" in now ? now.refusal : CHANGED_MEANWHILE);
+  }
+  try {
+    const proposed = proposedBy(answer);
+    file.sent(proposed ? "refused" : "deleted");
+    return proposed;
+  } catch (refused: unknown) {
+    file.sent("refused");
+    throw refused;
   }
 }
 
@@ -988,10 +1017,11 @@ export async function deleteJourneyNode(
     } else if (shell !== undefined && driveTarget.drive !== "" && driveTarget.path !== "") {
       await shell.delete(domain.domain, driveTarget.drive, driveTarget.path);
     } else {
-      proposed = await deleteEntry(client, { target, entry: driveTarget.entryId });
+      proposed = proposedBy(
+        await client.call("files.delete", { target, entry: driveTarget.entryId }),
+      );
     }
     if (proposed) return { proposed };
-    file?.lookAgain();
     if (plan.isOtherNode) return { proposed, isOtherNode: true };
     // The node, and for a folder everything only it holds: nothing of it stays on the map.
     const refused = await graphStep(client, target, { kind: "archive_tree", node_id: node.id });

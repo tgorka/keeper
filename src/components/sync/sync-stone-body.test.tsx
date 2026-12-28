@@ -33,8 +33,9 @@ import {
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import type { WriteBackProblemVm } from "@/lib/ipc/gen/WriteBackProblemVm";
 import { followedStore } from "@/lib/places/followed";
+import { owe } from "@/lib/places/owed-deletes";
 import { publishedStore, showPlaces } from "@/lib/places/published";
-import { CONFLICTS_LISTED, SYNC_EVERY_MS } from "@/lib/places/signals";
+import { CONFLICTS_LISTED, lookAgain, SYNC_EVERY_MS } from "@/lib/places/signals";
 import { CONFLICTS_SHOWN, SyncPlace, syncDrill } from "@/lib/places/sync";
 import { versionsWith } from "@/lib/places/two-versions";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -306,6 +307,37 @@ describe("a drive on the Sync stone", () => {
     expect(await within(drive).findByText(SYNC_CONFLICT_LEAD_LEFT)).toBeInTheDocument();
     expect(within(drive).queryByText(/delete/i)).toBeNull();
     expect(within(drive).getByText("Not here any more, in slip")).toBeInTheDocument();
+  });
+
+  it("says of a copy whose delete was sent that the answer is owed, until the drive has it no more", async () => {
+    const [plan, copy] = ["jetty/plan.md", "jetty/plan.sync-conflict-20261221-101510-mac2.md"];
+    const lies = (...paths: string[]) =>
+      vi.mocked(filesReadonlyList).mockResolvedValue({
+        entries: paths.map((path) => versionThere(path).entry),
+      } as never);
+    lies(plan, copy);
+    const vm = (...conflicts: string[]) =>
+      overviewFixture(
+        domainFixture("makidrive", {
+          displayName: "Makidrive",
+          drives: [driveFixture("main", { conflicts })],
+        }),
+      );
+    await stand(vm(copy));
+    const drive = await press("drive:makidrive/main", "Makidrive");
+    await within(drive).findByRole("button", { name: /^Delete… The version that was on mac2/ });
+    const { entry } = versionThere(copy);
+    const sent = { server: "https://hq.example.org", domain: "makidrive", entry };
+    act(() => owe(sent, "asked", () => {}));
+    expect(within(drive).getByText("Asked to be deleted, no answer yet")).toBeInTheDocument();
+    expect(within(drive).queryByRole("button", { name: /^(Delete…|Compare) / })).toBeNull();
+    // The receipt came before the row went.
+    act(() => owe(sent, "deleted", () => {}));
+    expect(within(drive).getByText(/^Deleted, and goes from this list/)).toBeInTheDocument();
+    lies(plan);
+    overview.mockResolvedValue(vm());
+    await act(() => lookAgain(`makidrive/main/${plan}`));
+    expect(within(drive).queryByText("The version that was on mac2")).toBeNull();
   });
 
   it("leads from a file in two versions where its row on the list leads", async () => {
