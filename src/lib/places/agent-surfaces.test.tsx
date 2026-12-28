@@ -832,9 +832,14 @@ describe("a press that failed", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     await act(async () => fireEvent.click(row(/^Send it/)));
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(`${UNSENT_SENTENCE} You can press it again.`);
+    expect(alert).toHaveTextContent(
+      "The last press here may not have reached the agent. Press again if it is still needed.",
+    );
     expect(alert).not.toHaveTextContent("private");
     expect(told).not.toHaveBeenCalled();
+    // Pairing changes call `invalidateAccount()` too: the sentence stays, and holds for whoever reads it.
+    await act(async () => a2uiApp().invalidateAccount());
+    expect(screen.getByRole("alert")).toHaveTextContent(UNSENT_SENTENCE);
     await act(async () => {});
     expect(sent).toHaveBeenCalledTimes(1);
     failing.mockRestore();
@@ -846,7 +851,7 @@ describe("a press that failed", () => {
 });
 
 describe("a press that fails once the person is elsewhere", () => {
-  const SAID = `${UNSENT_SENTENCE} You can press it again.`;
+  const SAID = UNSENT_SENTENCE;
   /** `Send it` is pressed, and Rust does not answer yet. */
   async function pressed(typed = "") {
     startA2uiSurfaces();

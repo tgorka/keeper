@@ -30,9 +30,11 @@ export const UNHEARD_SENTENCE = "No agent is listening to this panel.";
 
 /**
  * What a panel says after a press on it that failed. Whether the agent has it nobody can say for certain: the
- * answer alone may be lost, and then a second press is a second one.
+ * answer alone may be lost, and then a second press is a second one. Worded so it stays true if another person
+ * signs in or a redraw took the button away.
  */
-export const UNSENT_SENTENCE = "What you pressed may not have reached the agent.";
+export const UNSENT_SENTENCE =
+  "The last press here may not have reached the agent. Press again if it is still needed.";
 
 /** From this width of the stage on the list stands beside the drawing; below, it lies over it. */
 const BESIDE_FROM = 820;
@@ -213,7 +215,7 @@ export default function PanelBar({
           role="alert"
           className="shrink-0 border-b border-border px-3 py-1.5 text-sm font-medium text-destructive"
         >
-          {UNSENT_SENTENCE} You can press it again.
+          {UNSENT_SENTENCE}
         </p>
       )}
       <NoticeLine
