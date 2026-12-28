@@ -45,6 +45,7 @@ import {
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
 import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
+import { openRecording } from "@/lib/open-recording";
 import { formatSize, outsideSaid, TIME_UNCERTAIN } from "@/lib/recording-format";
 import { RECORDING_KINDS } from "@/lib/recording-kinds";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
@@ -141,6 +142,8 @@ export interface RecordingsDo {
   /** From there to the list, and away from the stone. */
   back(): void;
   leave(): void;
+  /** Where a screen, an app or a camera is chosen to record. */
+  room(): null;
   /** Lists only those of a kind, or all of them again. */
   only(kind: RecordingsOf | undefined): void;
 }
@@ -181,6 +184,8 @@ export interface RecordingsState {
   /** That archive stands on the stone; and where the list goes on after it. */
   finds?: boolean;
   returnTo?: PlaceReturn | null;
+  /** keeper has its Recording view here: this device records more than sound. */
+  films?: boolean;
   canReveal: boolean;
   nowMs: number;
   do: RecordingsDo;
@@ -569,6 +574,14 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
 
   const acts: PlaceAct[] = create === null ? [] : [create.act];
   if (failed) acts.push({ id: "dismiss", label: "Dismiss", icon: "check", run: state.do.dismiss });
+  if (state.films) {
+    acts.push({
+      id: "room",
+      label: "Screen, app or camera",
+      icon: "computer",
+      run: state.do.room,
+    });
+  }
   if (state.archive && total > 0) {
     acts.push({ id: FIND, label: "Find", icon: "search", run: state.do.find });
   }
@@ -921,7 +934,12 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   }, []);
   useEffect(
     () =>
-      recordingsHere.subscribe(({ started }, before) => {
+      recordingsHere.subscribe(({ started, awaited }, before) => {
+        // It is about to run, and the stone is to show it: the list stands, and the next poll comes soon.
+        if (awaited > before.awaited) {
+          finding.leave();
+          setPresses((n) => n + 1);
+        }
         if (started !== null && started !== before.started) settle(started);
       }),
     [settle],
@@ -975,11 +993,17 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
       },
       back: finding.back,
       leave: finding.leave,
+      room() {
+        openRecording("room");
+        return null;
+      },
       only: setOnly,
     };
   }, [settle, pausing]);
 
-  const archive = useViewsHere().has("recordings");
+  const views = useViewsHere();
+  const archive = views.has("recordings");
+  const films = views.has("recording");
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   // What time alone changes: the spoken length of one that runs, and what is no longer just saved.
   const running = live && status.clock?.runningSinceEpochMs !== null;
@@ -1006,6 +1030,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         archive,
         finds: finds !== null,
         returnTo,
+        films,
         canReveal,
         nowMs: Date.now(),
         do: act,
@@ -1029,11 +1054,15 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
       archive,
       finds,
       returnTo,
+      films,
       canReveal,
       act,
     ],
   );
-  useEffect(() => publishPlace(ID, vm), [vm]);
+  useEffect(() => {
+    publishPlace(ID, vm);
+    recordingsHere.setState({ stands: vm !== null });
+  }, [vm]);
   useEffect(() => () => publishPlace(ID, null), []);
   return null;
 }

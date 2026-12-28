@@ -82,9 +82,9 @@ import {
   searchRecordings,
 } from "@/lib/ipc/client";
 import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
+import { openRecording } from "@/lib/open-recording";
 import { foldersOf, RECORDING_KINDS } from "@/lib/recording-kinds";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import {
   filterRecordings,
   forgetRecordingsFilter,
@@ -633,11 +633,7 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
           ) : emptyKind !== null ? (
             <RecordingsEmptyState
               kind={emptyKind}
-              onAction={
-                emptyKind === "no-recordings"
-                  ? () => primaryViewStore.getState().setView("recording")
-                  : clearFilters
-              }
+              onAction={emptyKind === "no-recordings" ? () => openRecording("room") : clearFilters}
             />
           ) : (
             <ul

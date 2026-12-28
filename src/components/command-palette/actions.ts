@@ -52,7 +52,8 @@ import {
   unfavoriteRoom,
   unpinRoom,
 } from "@/lib/ipc/client";
-import { startRecordingWithCurrentSelections, stopRecording } from "@/lib/recording-control";
+import { openRecording } from "@/lib/open-recording";
+import { stopRecording } from "@/lib/recording-control";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { exportStore } from "@/lib/stores/export";
 import { newChatStore } from "@/lib/stores/new-chat";
@@ -92,7 +93,7 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   // Story 16.3: switch to the Recording view. The action is registry-gated on the
   // `recording` capability in Rust, so it only reaches this dispatch when recording
   // is available (desktop macOS ≥ 13.0).
-  "open-recording": () => primaryViewStore.getState().setView("recording"),
+  "open-recording": () => void openRecording("room"),
   // Story 45.20: the Recordings ARCHIVE (Story 42.3), which is a different
   // surface from the capture pane above and had no entry outside the sidebar —
   // so the menu bar and the palette could start a recording and not open the
@@ -110,13 +111,10 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   // `recording` capability in Rust (dropped, not disabled, when off), and
   // routed through the SAME shared recording-control module the global
   // recording hotkey uses, so palette and hotkey provably behave identically.
-  "recording-start": async () => {
-    // Land on the Recording surface first (the banner/meter renders there),
-    // then start with the CURRENT capture selections read from the
-    // module-level stores — never a silent revert to defaults.
-    primaryViewStore.getState().setView("recording");
-    await startRecordingWithCurrentSelections();
-  },
+  // It lands where the session is seen first — the Recordings stone, or the
+  // Recording view — and then starts with the CURRENT capture selections read
+  // from the module-level stores, never a silent revert to defaults.
+  "recording-start": () => void openRecording("new"),
   // Idempotent in Rust: a stop with no live session is a no-op, never an error.
   "recording-stop": () => stopRecording(),
   // Reveal the effective destination folder (or its nearest existing ancestor

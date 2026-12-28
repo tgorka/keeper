@@ -112,6 +112,7 @@ function Stone() {
       find: () => null,
       back,
       leave: () => {},
+      room: () => null,
       only: () => {},
     },
   }) as PlaceVm;

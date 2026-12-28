@@ -29,6 +29,7 @@ import {
   spokenTime,
 } from "./recordings";
 import { type NewRecordingState, newRecording, RecordingsCreate } from "./recordings-create";
+import { recordingsHere } from "./recordings-here";
 import { LIST_STANDS_MS } from "./recordings-saved";
 import { requestedPlaceStore, resetRequestedPlaceForTest } from "./requested-place";
 
@@ -149,6 +150,7 @@ const deeds = () => ({
   find: vi.fn(() => null),
   back: vi.fn(),
   leave: vi.fn(),
+  room: vi.fn(() => null),
   only: vi.fn(),
 });
 
@@ -394,6 +396,16 @@ describe("what Recordings says", () => {
     const place = here({ create: null, saved: { rows: [hit("a")], total: 1 }, archive: true });
     expect(acts(place)).toEqual(["find"]);
     expect(place.face.lead).toBeNull();
+  });
+
+  it("offers a screen, an app or a camera only where this device has the view that records them (E03-REQ-07)", () => {
+    const does = deeds();
+    const place = here({ films: true, do: does });
+    expect(acts(place)).toEqual(["new*", "room"]);
+    void place.face.acts[1].run();
+    expect(does.room).toHaveBeenCalledOnce();
+    expect(does.start).not.toHaveBeenCalled();
+    expect(acts(here({}))).toEqual(["new*"]);
   });
 
   it("puts the archive with its search in place of the list, and one that runs beside it (E03-REQ-06)", () => {
@@ -1157,7 +1169,7 @@ describe("the Recordings feed", () => {
       return () => stone.remove();
     };
 
-    it("opens on the stone, and stays while one that began elsewhere runs", async () => {
+    it("opens on the stone, stays while one that began elsewhere runs, and gives way to one asked for here", async () => {
       const gone = onItsStone();
       render(<Fills />);
       await pass(0);
@@ -1167,6 +1179,15 @@ describe("the Recordings feed", () => {
       await pass(IDLE_POLL_MS);
       expect(place()?.face.crumb).toBe("Find");
       expect(place()?.face.acts.map(({ id }) => id)).toEqual(["pause", "finish"]);
+
+      session = status({ state: "finalized", outputPath: FOLDER });
+      await pass(IDLE_POLL_MS);
+      act(() => recordingsHere.setState(({ awaited }) => ({ awaited: awaited + 1 })));
+      expect(place()?.face.crumb).toBeUndefined();
+      // Rust still begins it: the stone looks every second, not at its idle pace.
+      session = LIVE;
+      await pass(1_000);
+      expect(place()?.reading.tone).toBe("live");
       gone();
     });
 
@@ -1192,6 +1213,14 @@ describe("the Recordings feed", () => {
       expect(place()?.face.crumb).toBeUndefined();
       expect(requestedPlaceStore.getState().placeId).toBe(ID);
       resetRequestedPlaceForTest();
+    });
+
+    it("says that it stands on the map for as long as it does", async () => {
+      const { unmount } = render(<Fills />);
+      await pass(0);
+      expect(recordingsHere.getState().stands).toBe(true);
+      unmount();
+      expect(recordingsHere.getState().stands).toBe(false);
     });
   });
 
