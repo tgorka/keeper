@@ -3000,6 +3000,13 @@ impl Files {
         mut pending: PendingRow,
         report: &crate::PutReport,
     ) -> Result<(), FilesError> {
+        // It never waited, and nothing of it is anywhere but where it was.
+        if matches!(
+            report.outcome,
+            crate::PutOutcome::Dropped(crate::Dropped::SourceGone | crate::Dropped::SourceChanged)
+        ) {
+            return self.local.delete_pending(&pending.request_id);
+        }
         let accepted = report.outcome == crate::PutOutcome::Accepted;
         // A conflict copy or a re-created entry is committed too: the server
         // named its content, so its release clock may run.
