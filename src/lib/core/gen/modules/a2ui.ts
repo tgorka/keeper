@@ -4,9 +4,37 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "946288eb2cb75f9372836994e8c4ad65c2d24833f2f803d0349a379b008be0bf";
+export const MODULE_DIGEST = "e5a4c0864bb87efb81169a448e77f2b9c3e11a2213ed313aeac8d5cf8bf1cc44";
 
 export type { A2uiBatchVm };
+
+/**
+ * What was told of a panel's origin. Where nothing was, there is none.
+ */
+export type A2uiPanelOrigin = {
+  /**
+   * What the agent calls itself: always its own word, whoever told the
+   * conversation. One line of plain text, at most `a2uiOriginNameMaxBytes`.
+   */
+  agent?: string | null;
+  /**
+   * The T3 environment that holds the conversation, where that is known.
+   */
+  t3_environment?: string | null;
+  /**
+   * The conversation's id in T3; there whenever `told_by` is `t3`.
+   */
+  t3_thread?: string | null;
+  /**
+   * Who told the conversation; `agent` where there is only a name.
+   */
+  told_by: A2uiToldBy;
+};
+
+/**
+ * Who told in which conversation a panel was drawn.
+ */
+export type A2uiToldBy = "t3" | "agent";
 
 /**
  * One action, as a caller reads it: data a person's click produced, never
@@ -261,9 +289,11 @@ export type SavedPanel = {
    */
   format: number;
   /**
-   * Who drew the panel, as it was told. keeper writes none yet.
+   * Who drew the panel, as it was told; absent, that is not known. A file's
+   * is what the file says: what no origin has is left out of it as it is
+   * read.
    */
-  origin?: Record<string, unknown> | null;
+  origin?: A2uiPanelOrigin | null;
   /**
    * The panel's own id, 32 lowercase hex characters, which a copy restored
    * from this file keeps. More than one panel may have it.
@@ -499,6 +529,24 @@ export type SurfaceInput = {
 };
 
 /**
+ * What an agent says of itself as it draws a panel (`a2ui.surface_upsert`).
+ */
+export type SurfaceOriginInput = {
+  /**
+   * The name you go by, one line of at most `a2uiOriginNameMaxBytes`.
+   */
+  agent?: string | null;
+  /**
+   * The T3 environment of `t3_thread`.
+   */
+  t3_environment?: string | null;
+  /**
+   * The T3 conversation you draw it in.
+   */
+  t3_thread?: string | null;
+};
+
+/**
  * `a2ui.surface_restore`'s input: `text` or `kept_id`, and perhaps `here`.
  */
 export type SurfaceRestoreInput = {
@@ -548,6 +596,12 @@ export type SurfaceUpsertInput = {
    * `root`; components of the named catalog only.
    */
   components: Array<Record<string, unknown>>;
+  /**
+   * Who you are and in which conversation you draw it. The person reads it
+   * at the panel as what you say, never as confirmed, and it gives no right.
+   * What was told first stays: a later upsert fills only what was not said.
+   */
+  origin?: SurfaceOriginInput | null;
   /**
    * The token the create answered; needed to replace a surface.
    */

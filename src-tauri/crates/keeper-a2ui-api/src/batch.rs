@@ -9,12 +9,14 @@
 //!
 //! What is keeper's own rides on the batch, never inside a message
 //! (E03-REQ-40): the panel's `title`, `newerCatalog` on a surface drawn
-//! from a catalog this keeper does not know, and the `slot` a surface asks
-//! for (RJ/AD-7).
+//! from a catalog this keeper does not know, the `slot` a surface asks
+//! for (RJ/AD-7) and who drew it as it was told, its `origin` (A2UI/AD-19).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
+
+use crate::origin::A2uiPanelOrigin;
 
 /// One surface's step: the messages that take a renderer from the
 /// revision before to `revision`.
@@ -74,6 +76,15 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional, type = "number")]
     pub turn: Option<u64>,
+    // Who drew the surface, as it was told, on a batch that carries its
+    // definition (A2UI/AD-19): absent on such a one, that is not known; on a
+    // `/state`-only batch a renderer keeps what it last saw. For the person's
+    // own window, never delivered to an agent. Left out of the operation's
+    // schema, as `turn` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub origin: Option<A2uiPanelOrigin>,
 }
 
 /// The A2UI protocol version every message names.
@@ -248,6 +259,7 @@ mod tests {
             slot: None,
             restored: None,
             turn: None,
+            origin: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -291,6 +303,7 @@ mod tests {
             slot: None,
             restored: None,
             turn: None,
+            origin: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert!(wire.get("title").is_none());
@@ -321,6 +334,7 @@ mod tests {
             slot: None,
             restored: None,
             turn: None,
+            origin: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -373,6 +387,7 @@ mod tests {
             slot: Some("graph/journey-finder-agent/v1".to_owned()),
             restored: None,
             turn: None,
+            origin: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["slot"], json!("graph/journey-finder-agent/v1"));
@@ -404,6 +419,7 @@ mod tests {
             slot: None,
             restored: Some(true),
             turn: None,
+            origin: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["restored"], json!(true));
@@ -439,6 +455,7 @@ mod tests {
             slot: None,
             restored: None,
             turn: Some(42),
+            origin: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["turn"], json!(42));
@@ -454,6 +471,46 @@ mod tests {
         assert!(serde_json::to_value(&without_turn)
             .expect("json")
             .get("turn")
+            .is_none());
+    }
+
+    /// A2UI/AD-19: who drew a surface rides on the batch alone, and a batch
+    /// without it serializes no key for it.
+    #[test]
+    fn an_origin_rides_on_the_batch_only() {
+        let batch = A2uiBatchVm {
+            surface_id: "orders".to_owned(),
+            title: None,
+            revision: 1,
+            messages: vec![A2uiMessage::create_surface("orders", crate::CATALOG_ID)],
+            newer_catalog: None,
+            slot: None,
+            restored: None,
+            turn: None,
+            origin: Some(A2uiPanelOrigin {
+                told_by: crate::A2uiToldBy::T3,
+                agent: None,
+                t3_environment: None,
+                t3_thread: Some("thread-1".to_owned()),
+            }),
+        };
+        let wire = serde_json::to_value(&batch).expect("json");
+        assert_eq!(
+            wire["origin"],
+            json!({"told_by": "t3", "t3_thread": "thread-1"})
+        );
+        assert!(!wire["messages"].to_string().contains("thread-1"));
+        assert_eq!(
+            serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
+            batch
+        );
+        let unknown = A2uiBatchVm {
+            origin: None,
+            ..batch
+        };
+        assert!(serde_json::to_value(&unknown)
+            .expect("json")
+            .get("origin")
             .is_none());
     }
 }

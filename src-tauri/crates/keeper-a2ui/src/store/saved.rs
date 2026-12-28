@@ -37,6 +37,7 @@ use super::{
 };
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
+use crate::origin;
 use crate::validate::{self, Validators};
 
 /// The member that holds a file's own digest, and is no part of it.
@@ -499,6 +500,13 @@ impl Reading {
             .into_iter()
             .filter(|(key, _)| MEMBERS.contains(&key.as_str()))
             .collect();
+        // An `origin` is an object or it is damage; what is in it is read by its
+        // own rule, and what is none is not known.
+        let mut known = known;
+        if let Some(Value::Object(held)) = known.get("origin") {
+            let origin = origin::of_object(held).and_then(|read| serde_json::to_value(read).ok());
+            known.insert("origin".to_owned(), origin.unwrap_or(Value::Null));
+        }
         // `tags`, whenever present, must be a JSON array (`null` is not a list);
         // `typed`, whenever present, must be a JSON object (`null` is not a map).
         let tags_ok = known.get("tags").is_none_or(Value::is_array);
@@ -843,7 +851,8 @@ impl Store {
     /// `a2ui.state_export`: a live surface as the text of one `*.panel.json`
     /// file. It writes no file, and it says to an agent what
     /// `a2ui.state_snapshot` says to it, with the panel's id and slot: no
-    /// owner token, no action, and no unsent typed text unless the person
+    /// owner token, no action, who drew it as it was told of this very panel,
+    /// and no unsent typed text unless the person
     /// explicitly opts in via `include_typed: true` (secret fields are never
     /// written).
     ///
@@ -910,7 +919,10 @@ impl Store {
                 slot: definition.slot.clone(),
                 components: definition.components.clone(),
                 state: LoroCodec::state(&live.doc),
-                origin: None,
+                origin: match caller {
+                    Caller::Person => live.row.origin.clone(),
+                    Caller::Agent => live.row.origin.clone().map(origin::for_its_agent),
+                },
                 typed,
                 digest: None,
             };
@@ -1328,7 +1340,8 @@ impl Store {
     /// its kept id is what undoes this; where it cannot be kept nothing happens. A
     /// dismissed surface has none.
     ///
-    /// The surface stays what it is: its token, its marks and its slot. An agent
+    /// The surface stays what it is: its token, its marks, its slot and who drew
+    /// it, whatever the saved state says of that. An agent
     /// that has the token finds `surface_restored` in the action log, and changes
     /// nothing until it has read that ([`Live::heard`]).
     #[allow(
@@ -1494,6 +1507,8 @@ impl Store {
             panel_id: panel.panel_id,
             restored: true,
             unread_restore: 0,
+            // What the file, or the kept state, says of who drew the panel.
+            origin: panel.origin,
         };
         let restored_typed = panel
             .typed

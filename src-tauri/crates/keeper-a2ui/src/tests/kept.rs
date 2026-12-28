@@ -3752,8 +3752,8 @@ fn older_v7_db_without_raw_integrity_columns_upgrades_and_reads_safely() {
         .expect("raw undo");
     drop(store);
 
-    // Rebuild `kept_content` in the older dev v7 shape (only `seq`, `definition`, `state`)
-    // while keeping `PRAGMA user_version = 7`.
+    // Rebuild `kept_content` in the older dev v7 shape (only `seq`, `definition`, `state`).
+    crate::sqlite::back_to(7, dir.path());
     let conn = db(dir.path());
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF; \
@@ -3765,8 +3765,7 @@ fn older_v7_db_without_raw_integrity_columns_upgrades_and_reads_safely() {
          INSERT INTO kept_content_old (seq, definition, state) \
              SELECT seq, definition, state FROM kept_content; \
          DROP TABLE kept_content; \
-         ALTER TABLE kept_content_old RENAME TO kept_content; \
-         PRAGMA user_version = 7;",
+         ALTER TABLE kept_content_old RENAME TO kept_content;",
     )
     .expect("downgrade kept_content to earlier dev v7");
     drop(conn);

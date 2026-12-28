@@ -149,6 +149,14 @@ impl CompanionHost {
         let _ = self.companion.notices().drives_moved();
     }
 
+    /// The T3 environment the companion is connected to, while it knows one:
+    /// what goes with a conversation T3 named to who draws a panel (A2UI/AD-19).
+    /// It holds nothing of the companion open.
+    pub(crate) fn t3_environment(&self) -> keeper_a2ui::T3Environment {
+        let companion = Arc::downgrade(&self.companion);
+        Arc::new(move || companion.upgrade().and_then(|one| one.environment()))
+    }
+
     pub(crate) fn companion(&self) -> &Arc<Companion> {
         &self.companion
     }

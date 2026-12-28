@@ -41,13 +41,14 @@ use keeper_a2ui_api::op::{
     StateExportInput, StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput,
     SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
-use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind, OwnerProvider};
+use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind, A2uiPanelOrigin, OwnerProvider};
 use keeper_runtime_api::{
     stream_error, Bindings, BoxStream, CallContext, Caller as RuntimeCaller, Contributions, Decide,
     ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present, Read, Reply, StartContext,
 };
 
 use crate::error::{A2uiError, Code};
+use crate::origin;
 use crate::store::{Caller, Store, Watch};
 
 /// What the module adds to the interface (A2UI/AD-13, MA/AD-9): one panel
@@ -78,6 +79,10 @@ pub const NOT_OPEN_REASON: &str = "a2ui_unavailable";
 /// process will not open it. Not a store refusal either.
 pub const FAILED_REASON: &str = "a2ui_store_failed";
 
+/// The id of the T3 environment this keeper is connected to, while it knows one:
+/// what goes with a conversation T3's environment named (A2UI/AD-19).
+pub type T3Environment = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// The a2ui module, over the one store the composition root opened.
 pub struct A2uiModule {
     source: Source,
@@ -86,6 +91,8 @@ pub struct A2uiModule {
     owner: Option<OwnerProvider>,
     /// The slots the composition's modules declare, set at start.
     slots: Slots,
+    /// Where the composition root knows the T3 environment from, if it does.
+    t3_environment: Option<T3Environment>,
 }
 
 /// The slot ids a started module's composition declares: empty until
@@ -178,6 +185,7 @@ impl A2uiModule {
             source: Source::Open(store),
             owner: None,
             slots: Slots::default(),
+            t3_environment: None,
         }
     }
 
@@ -195,6 +203,7 @@ impl A2uiModule {
             source: Source::Later(StoreSlot::Static(slot), None),
             owner: None,
             slots: Slots::default(),
+            t3_environment: None,
         }
     }
 
@@ -207,6 +216,7 @@ impl A2uiModule {
             source: Source::Later(StoreSlot::Shared(slot), None),
             owner: None,
             slots: Slots::default(),
+            t3_environment: None,
         }
     }
 
@@ -220,8 +230,7 @@ impl A2uiModule {
         match self.source {
             Source::Later(slot, _) => Self {
                 source: Source::Later(slot, Some(FailFlag::Static(failed))),
-                owner: self.owner,
-                slots: self.slots,
+                ..self
             },
             Source::Open(_) => self,
         }
@@ -233,8 +242,7 @@ impl A2uiModule {
         match self.source {
             Source::Later(slot, _) => Self {
                 source: Source::Later(slot, Some(FailFlag::Shared(failed))),
-                owner: self.owner,
-                slots: self.slots,
+                ..self
             },
             Source::Open(_) => self,
         }
@@ -248,6 +256,15 @@ impl A2uiModule {
             store.set_owner_provider(Arc::clone(&owner));
         }
         self.owner = Some(owner);
+        self
+    }
+
+    /// Name the T3 environment `known` answers beside the conversation a panel
+    /// was drawn in, where T3 named that. Asked at each such upsert, and only
+    /// then.
+    #[must_use]
+    pub fn with_t3_environment(mut self, known: T3Environment) -> Self {
+        self.t3_environment = Some(known);
         self
     }
 
@@ -310,8 +327,9 @@ fn surface_upsert(
     caller: Caller,
     input: SurfaceUpsertInput,
     declared: &[&str],
+    by_t3: Option<A2uiPanelOrigin>,
 ) -> Result<keeper_a2ui_api::op::SurfaceUpsertOutput, A2uiError> {
-    store.surface_upsert_declared(caller, input, declared)
+    store.surface_upsert_told(caller, input, declared, by_t3)
 }
 
 fn surface_delete(
@@ -513,16 +531,20 @@ impl Module for A2uiModule {
         let source = self.source.clone();
         let owner = self.owner.clone();
         let slots = Arc::clone(&self.slots);
+        let t3_environment = self.t3_environment.clone();
         bindings.present(
             "a2ui.surface_upsert",
             move |context: CallContext<Present>, input: SurfaceUpsertInput| {
                 let store = source.get(owner.as_ref());
                 let declared = declared(&slots);
+                let by_t3 = origin::by_t3(context.t3_thread(), || {
+                    t3_environment.as_ref().and_then(|known| known())
+                });
                 async move {
                     let store = store?;
                     blocking(move || {
                         let who = caller(context.caller());
-                        surface_upsert(&store, context.witness(), who, input, &declared)
+                        surface_upsert(&store, context.witness(), who, input, &declared, by_t3)
                     })
                     .await
                 }

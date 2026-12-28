@@ -1837,6 +1837,49 @@ fn companion_server() -> FakeCompanionServer {
     })
 }
 
+/// A2UI/AD-19 in keeperd's own composition: the conversation a connection says
+/// comes through its listener to the panel, keeper adds the environment of the
+/// T3 it is connected to, and only the person reads that: the agent's own export
+/// of the panel names no environment, as no door does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panel_drawn_in_t3_names_keepers_own_environment() {
+    let dir = private_dir();
+    let headless = crate::test_support::keeperd_beside(
+        dir.path(),
+        Arc::new(companion_server()),
+        &[("wire.enabled", "1"), ("wire.surfaces", "on")],
+    );
+    let wire = Client::connect_from(dir.path(), "keeperd-test", Some("t1"))
+        .await
+        .expect("connects");
+    // The companion has found its server once it says so.
+    let status = wire
+        .call(keeper_companion_api::STATUS, json!({}), door(Door::Mcp))
+        .await
+        .expect("a status");
+    assert_eq!(status["connected"], true);
+    let drawn = wire
+        .call("a2ui.surface_upsert", upsert("in_t3"), door(Door::Mcp))
+        .await
+        .expect("drawn");
+    let mut shown = headless.local().watch("a2ui.state_watch", json!({}));
+    let batch = next(&mut shown).await.expect("a batch");
+    assert_eq!(
+        batch["origin"],
+        json!({"told_by": "t3", "t3_environment": "env-fake", "t3_thread": "t1"})
+    );
+    let own = json!({"surface_id": "in_t3", "owner_token": drawn["owner_token"]});
+    let file = wire
+        .call("a2ui.state_export", own, door(Door::Mcp))
+        .await
+        .expect("its own");
+    let file = file["text"].as_str().expect("a text");
+    assert!(file.contains("\"t3_thread\": \"t1\""), "{file}");
+    assert!(!file.contains("env-fake"), "{file}");
+    assert!(!file.contains(TITLE), "{file}");
+    wire.close().await;
+}
+
 /// E01-REQ-02, OKR-3 (story companion E01 S1): over keeperd's wire, beside a
 /// companion server it is connected to, every operation of the companion's
 /// catalogue through each door that is on: `companion.status` answers, with

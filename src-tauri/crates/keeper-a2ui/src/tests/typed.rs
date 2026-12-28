@@ -88,6 +88,7 @@ fn form_upsert(surface_id: &str) -> SurfaceUpsertInput {
         state: Some(object(json!({"title": "Ferry at seven"}))),
         send_data_model: None,
         slot: None,
+        origin: None,
     }
 }
 
@@ -4246,6 +4247,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: Some(Map::new()),
                 },
@@ -4274,6 +4276,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: None,
                 },
@@ -4375,6 +4378,7 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                     catalog_id: CATALOG_ID.to_owned(),
                     slot: None,
                     send_data_model: None,
+                    origin: None,
                     components: v1_components(),
                     state: None,
                 },

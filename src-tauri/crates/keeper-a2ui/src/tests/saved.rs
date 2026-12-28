@@ -385,6 +385,10 @@ fn every_saved_vector_is_answered_as_it_says() {
         let said_whole = serde_json::to_value(&said).expect("JSON");
         let tags = said_whole.pointer("/saved/tags").cloned();
         assert_eq!(tags.unwrap_or_default(), answer["tags"], "{why}");
+        if let Some(told) = answer.get("origin") {
+            let saved = said.saved.as_ref().expect("read");
+            assert_eq!(json!(saved.origin), *told, "{why}");
+        }
         match restore(&store, &text) {
             Ok(drawn) => {
                 assert!(said.drawable, "{why}");

@@ -583,6 +583,56 @@
       "kind": "query",
       "output": {
         "$defs": {
+          "A2uiPanelOrigin": {
+            "additionalProperties": false,
+            "description": "What was told of a panel's origin. Where nothing was, there is none.",
+            "properties": {
+              "agent": {
+                "description": "What the agent calls itself: always its own word, whoever told the\nconversation. One line of plain text, at most `a2uiOriginNameMaxBytes`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "t3_environment": {
+                "description": "The T3 environment that holds the conversation, where that is known.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "t3_thread": {
+                "description": "The conversation's id in T3; there whenever `told_by` is `t3`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "told_by": {
+                "$ref": "#/$defs/A2uiToldBy",
+                "description": "Who told the conversation; `agent` where there is only a name."
+              }
+            },
+            "required": [
+              "told_by"
+            ],
+            "type": "object"
+          },
+          "A2uiToldBy": {
+            "description": "Who told in which conversation a panel was drawn.",
+            "oneOf": [
+              {
+                "const": "t3",
+                "description": "T3, in the environment of the program the agent called keeper with.",
+                "type": "string"
+              },
+              {
+                "const": "agent",
+                "description": "The agent itself.",
+                "type": "string"
+              }
+            ]
+          },
           "PanelNow": {
             "additionalProperties": false,
             "description": "A panel as it is now, beside a saved state of it.",
@@ -660,12 +710,15 @@
                 "type": "integer"
               },
               "origin": {
-                "additionalProperties": true,
-                "description": "Who drew the panel, as it was told. keeper writes none yet.",
-                "type": [
-                  "object",
-                  "null"
-                ]
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/A2uiPanelOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Who drew the panel, as it was told; absent, that is not known. A file's\nis what the file says: what no origin has is left out of it as it is\nread."
               },
               "panel_id": {
                 "description": "The panel's own id, 32 lowercase hex characters, which a copy restored\nfrom this file keeps. More than one panel may have it.",
@@ -1674,6 +1727,36 @@
       "effect": "present",
       "id": "a2ui.surface_upsert",
       "input": {
+        "$defs": {
+          "SurfaceOriginInput": {
+            "additionalProperties": false,
+            "description": "What an agent says of itself as it draws a panel (`a2ui.surface_upsert`).",
+            "properties": {
+              "agent": {
+                "description": "The name you go by, one line of at most `a2uiOriginNameMaxBytes`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "t3_environment": {
+                "description": "The T3 environment of `t3_thread`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "t3_thread": {
+                "description": "The T3 conversation you draw it in.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "description": "`a2ui.surface_upsert`'s input: create the surface, or replace its\ndefinition.",
@@ -1689,6 +1772,17 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SurfaceOriginInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Who you are and in which conversation you draw it. The person reads it\nat the panel as what you say, never as confirmed, and it gives no right.\nWhat was told first stays: a later upsert fills only what was not said."
           },
           "owner_token": {
             "description": "The token the create answered; needed to replace a surface.",

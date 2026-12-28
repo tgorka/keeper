@@ -17,7 +17,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use sha2::{Digest, Sha256};
 
-use super::{from_sql, storage, to_sql};
+use super::{from_sql, origin_text, storage, to_sql, told_origin};
 
 /// Set in `meta` while pieces of a removed state may still lie in the file:
 /// [`BY_A_BOUND`] or [`BY_THE_PERSON`].
@@ -551,7 +551,7 @@ pub(super) fn whole(
     let content = conn
         .query_row(
             "SELECT definition, state, raw_has_snapshot, raw_delta_count, raw_digest, \
-             undo_epoch, undo_definition_rev, undo_revision \
+             undo_epoch, undo_definition_rev, undo_revision, origin \
              FROM kept_content WHERE seq = ?1",
             [seq],
             |row| {
@@ -572,6 +572,7 @@ pub(super) fn whole(
                         digest: opt_blob(row, 4),
                     },
                     undo_target,
+                    told_origin(row, 8),
                 ))
             },
         )
@@ -593,8 +594,8 @@ pub(super) fn whole(
             }
         }
     }
-    let (definition, state, mut state_lost, undo_target) = match content {
-        Some((definition, state, integrity, undo_target)) => {
+    let (definition, state, mut state_lost, undo_target, origin) = match content {
+        Some((definition, state, integrity, undo_target, origin)) => {
             let definition = match definition {
                 TextColumn::Text(text) => Some(text),
                 TextColumn::Null | TextColumn::Unreadable => None,
@@ -605,9 +606,9 @@ pub(super) fn whole(
                 (true, TextColumn::Null) => (None, !raw_blobs_intact(&integrity, &raw_blobs)),
                 (true, TextColumn::Text(_) | TextColumn::Unreadable) => (None, true),
             };
-            (definition, state, state_lost, undo_target)
+            (definition, state, state_lost, undo_target, origin)
         }
-        None => (None, None, true, None),
+        None => (None, None, true, None, None),
     };
     state_lost |= blob_lost;
     let blobs = raw_blobs.into_iter().map(|(_, bytes)| bytes).collect();
@@ -619,6 +620,7 @@ pub(super) fn whole(
         definition,
         state,
         blobs,
+        origin,
         typed,
         undo_target,
     }))
@@ -1100,7 +1102,11 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
             .map_err(storage)?,
         _ => state.bytes(),
     };
-    let bytes = base_bytes.saturating_add(typed_bytes);
+    let origin = origin_text(state.origin.as_ref())?;
+    let origin_bytes = origin.as_ref().map_or(0, String::len);
+    let bytes = base_bytes
+        .saturating_add(typed_bytes)
+        .saturating_add(u64::try_from(origin_bytes).unwrap_or(u64::MAX));
     if bytes > LIMITS.kept_max_bytes {
         // It would push out every other one and still not fit.
         return Err(PortError::Storage(format!(
@@ -1299,6 +1305,13 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
             }
         }
     }
+    if origin.is_some() {
+        tx.execute(
+            "UPDATE kept_content SET origin = ?2 WHERE seq = ?1",
+            params![seq, origin],
+        )
+        .map_err(storage)?;
+    }
     // Carry every owner's live unsent typed text for `surface_id` into
     // `kept_typed` in the same transaction, preserving strict owner isolation.
     tx.execute(
@@ -1448,7 +1461,8 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                  k.raw, \
                  c.raw_has_snapshot, \
                  c.raw_delta_count, \
-                 c.raw_digest \
+                 c.raw_digest, \
+                 COALESCE(length(CAST(c.origin AS BLOB)), 0) \
                  FROM kept k LEFT JOIN kept_content c ON c.seq = k.seq",
             )
             .map_err(storage)?;
@@ -1529,6 +1543,7 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
             let actual = length_at(4)
                 .saturating_add(length_at(6))
                 .saturating_add(length_at(7))
+                .saturating_add(length_at(14))
                 .saturating_add(blobs_len)
                 .saturating_add(typed_bytes.get(&seq).copied().unwrap_or(0));
             rows.push(TrimRow {
@@ -1958,6 +1973,7 @@ mod tests {
             why: KeptWhy::Evicted,
             kept_at_ms: at,
             wire_authored: true,
+            origin: None,
             content: KeptContent::Json {
                 title: None,
                 definition: TEST_DEFINITION.to_owned(),

@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::origin::SurfaceOriginInput;
 use crate::saved::{KeptWhy, SavedPanel};
 
 /// `a2ui.surface_upsert`'s input: create the surface, or replace its
@@ -44,6 +45,11 @@ pub struct SurfaceUpsertInput {
     /// the surface opens in the Panel Strip (RJ/AD-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    /// Who you are and in which conversation you draw it. The person reads it
+    /// at the panel as what you say, never as confirmed, and it gives no right.
+    /// What was told first stays: a later upsert fills only what was not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<SurfaceOriginInput>,
 }
 
 /// `a2ui.surface_upsert`'s answer.

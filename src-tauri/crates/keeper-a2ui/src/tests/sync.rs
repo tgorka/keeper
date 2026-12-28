@@ -1282,6 +1282,7 @@ fn opens_whole_from(from: usize, cut: &str, mend: &str) {
 }
 
 mod kept;
+mod origin;
 
 /// splitmix64.
 struct Rng(u64);

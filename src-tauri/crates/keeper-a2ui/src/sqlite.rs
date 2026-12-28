@@ -10,12 +10,14 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use keeper_a2ui_api::{
-    ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PeerId, PortError, RemoteCallback,
-    SnapshotRow, StateBackend, StoredSurface, SurfaceRow, TypedOwner,
+    A2uiPanelOrigin, ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PeerId, PortError,
+    RemoteCallback, SnapshotRow, StateBackend, StoredSurface, SurfaceRow, TypedOwner,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Map, Value};
+
+use crate::origin;
 
 mod kept;
 
@@ -162,6 +164,24 @@ const MIGRATIONS: &[&str] = &[
         count INTEGER NOT NULL,
         PRIMARY KEY (owner_server, owner_person)
     ) STRICT;",
+    // v9 (Story 2.2, A2UI/AD-19): who drew a panel, as it was told, as JSON; no
+    // row of before has one, and none is not known. A kept state's stands in
+    // `kept_content` ([`KEPT_CONTENT_LATER`]).
+    "ALTER TABLE surface ADD COLUMN origin TEXT;",
+];
+
+/// The columns `kept_content` got after v7's table: the first six in builds of v7
+/// itself before it was released, `origin` in v9. They are added wherever they are
+/// missing, and not by a step: a file whose `kept_content` is lost to damage has to
+/// open all the same.
+const KEPT_CONTENT_LATER: [(&str, &str); 7] = [
+    ("raw_has_snapshot", "INTEGER"),
+    ("raw_delta_count", "INTEGER"),
+    ("raw_digest", "BLOB"),
+    ("undo_epoch", "INTEGER"),
+    ("undo_definition_rev", "INTEGER"),
+    ("undo_revision", "INTEGER"),
+    ("origin", "TEXT"),
 ];
 
 /// How long a statement waits for another connection.
@@ -535,10 +555,9 @@ fn cut_the_log(conn: &Connection) -> bool {
     cut
 }
 
-/// Ensure a schema-v7 `kept_content` table created by an earlier dev build of
-/// this branch carries all optional metadata columns added before release.
-/// Skipped if `kept_content` itself is absent (damage recovery).
-fn ensure_v7_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError> {
+/// Ensure `kept_content` has every column of [`KEPT_CONTENT_LATER`]. Skipped if
+/// the table itself is absent (damage recovery).
+fn ensure_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError> {
     let existing: BTreeSet<String> = {
         let mut stmt = tx
             .prepare("PRAGMA table_info(kept_content)")
@@ -553,14 +572,7 @@ fn ensure_v7_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError>
     if existing.is_empty() {
         return Ok(());
     }
-    for (column, ddl) in [
-        ("raw_has_snapshot", "INTEGER"),
-        ("raw_delta_count", "INTEGER"),
-        ("raw_digest", "BLOB"),
-        ("undo_epoch", "INTEGER"),
-        ("undo_definition_rev", "INTEGER"),
-        ("undo_revision", "INTEGER"),
-    ] {
+    for (column, ddl) in KEPT_CONTENT_LATER {
         if !existing.contains(column) {
             tx.execute(
                 &format!("ALTER TABLE kept_content ADD COLUMN {column} {ddl}"),
@@ -586,14 +598,12 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
             MIGRATIONS.len()
         )));
     }
-    if applied >= 7 {
-        ensure_v7_kept_content_columns(&tx)?;
-    }
-    if applied == MIGRATIONS.len() {
-        return tx.commit().map_err(storage);
-    }
     for step in &MIGRATIONS[applied..] {
         tx.execute_batch(step).map_err(storage)?;
+    }
+    ensure_kept_content_columns(&tx)?;
+    if applied == MIGRATIONS.len() {
+        return tx.commit().map_err(storage);
     }
     if applied == 0 {
         tx.execute(
@@ -610,7 +620,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
 
 const SURFACE_COLUMNS: &str = "surface_id, title, definition_rev, definition, revision, \
      owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored, panel_id, restored, \
-     unread_restore";
+     unread_restore, origin";
 
 /// A text column of a surface; its bytes may be none of UTF-8, and then it reads
 /// with replacement characters and `whole` turns false.
@@ -627,6 +637,23 @@ fn text(
         }
         _ => row.get(column),
     }
+}
+
+/// Who drew a panel, as the column has it. It is not among the texts that have
+/// to be read: where it cannot be, that is not known, and the panel is drawn.
+fn told_origin(row: &rusqlite::Row<'_>, column: usize) -> Option<A2uiPanelOrigin> {
+    match row.get_ref(column) {
+        Ok(ValueRef::Text(bytes)) => std::str::from_utf8(bytes).ok().and_then(origin::of_text),
+        _ => None,
+    }
+}
+
+/// An origin as a column has it.
+fn origin_text(origin: Option<&A2uiPanelOrigin>) -> Result<Option<String>, PortError> {
+    origin
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(storage)
 }
 
 /// A surface's row, and whether every text of it could be read.
@@ -646,6 +673,7 @@ fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SurfaceRow, bool)> 
         panel_id: text(row, 10, &mut whole)?.unwrap_or_default(),
         restored: row.get::<_, i64>(11)? != 0,
         unread_restore: from_sql(row.get(12)?),
+        origin: told_origin(row, 13),
     };
     Ok((read, whole))
 }
@@ -811,9 +839,10 @@ fn apply(
 ) -> Result<bool, PortError> {
     match change {
         Change::PutSurface(row) => {
+            let origin = origin_text(row.origin.as_ref())?;
             tx.prepare_cached(&format!(
                 "INSERT INTO surface ({SURFACE_COLUMNS}, definition_arrived) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
                  ON CONFLICT (surface_id) DO UPDATE SET \
                  definition_arrived = CASE WHEN surface.definition IS excluded.definition \
                  AND surface.title IS excluded.title \
@@ -826,7 +855,7 @@ fn apply(
                  last_active_ms = excluded.last_active_ms, action_seq = excluded.action_seq, \
                  epoch = excluded.epoch, wire_authored = excluded.wire_authored, \
                  panel_id = excluded.panel_id, restored = excluded.restored, \
-                 unread_restore = excluded.unread_restore"
+                 unread_restore = excluded.unread_restore, origin = excluded.origin"
             ))
             .and_then(|mut stmt| {
                 stmt.execute(params![
@@ -843,6 +872,7 @@ fn apply(
                     row.panel_id,
                     i64::from(row.restored),
                     to_sql(row.unread_restore),
+                    origin,
                     i64::from(arrived),
                 ])
             })
@@ -1172,7 +1202,7 @@ impl StateBackend for LocalSqliteBackend {
     fn on_remote(&self, _callback: RemoteCallback) {}
 }
 
-/// Take a store's file back to schema `version` (5, 6 or 7), with everything in
+/// Take a store's file back to schema `version` (5 to 8), with everything in
 /// it: what a keeper of before left. Its columns are held against those that
 /// version's own steps make.
 #[cfg(test)]
@@ -1191,8 +1221,16 @@ pub(crate) fn back_to(version: usize, data_dir: &Path) {
         before.execute_batch(step).expect("a step");
     }
     let conn = Connection::open(data_dir.join(DIR).join(FILE)).expect("the file");
-    conn.execute_batch("DROP TABLE kept_typed_dropped; DROP TABLE kept_typed; DROP TABLE typed;")
+    conn.execute_batch(
+        "ALTER TABLE surface DROP COLUMN origin; ALTER TABLE kept_content DROP COLUMN origin;",
+    )
+    .expect("back to v8");
+    if version < 8 {
+        conn.execute_batch(
+            "DROP TABLE kept_typed_dropped; DROP TABLE kept_typed; DROP TABLE typed;",
+        )
         .expect("back to v7");
+    }
     if version < 7 {
         conn.execute_batch(
             "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept; \
@@ -1233,6 +1271,12 @@ mod tests {
             panel_id: "0123456789abcdef0123456789abcdef".to_owned(),
             restored: true,
             unread_restore: 7,
+            origin: Some(A2uiPanelOrigin {
+                told_by: keeper_a2ui_api::A2uiToldBy::T3,
+                agent: Some("Sedge".to_owned()),
+                t3_environment: None,
+                t3_thread: Some("thread-1".to_owned()),
+            }),
         }
     }
 

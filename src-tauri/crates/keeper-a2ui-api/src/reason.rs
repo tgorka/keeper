@@ -124,6 +124,11 @@ pub const TYPED_BYTES: &str = "a2ui_typed_bytes";
 /// or non-lossless value, or an agent asked to include typed text in an export.
 pub const TYPED: &str = "a2ui_typed";
 
+/// `INVALID_ARGUMENT`: an `origin` whose name is over `a2uiOriginNameMaxBytes`,
+/// whose conversation or environment is no id of T3's, or that names an
+/// environment and no conversation (A2UI/AD-19).
+pub const ORIGIN: &str = "a2ui_origin";
+
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
 /// `INVALID_ARGUMENT`.
@@ -176,6 +181,7 @@ pub const ALL: &[(&str, &str)] = &[
     (TYPED_OWNER_UNKNOWN, UNAVAILABLE),
     (TYPED_BYTES, RESOURCE_EXHAUSTED),
     (TYPED, INVALID_ARGUMENT),
+    (ORIGIN, INVALID_ARGUMENT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.
