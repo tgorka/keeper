@@ -6,13 +6,15 @@
  *
  * `?audio=live` finds a recording under way, `?audio=paused` a paused one, `?audio=mac` a machine
  * that cannot pause, `?audio=none` one that cannot record, `?audio=lost` a microphone pulled out
- * eight seconds after the start, `?audio=one` a device where the first drive takes no recording, and
- * `?audio=unplugged` one with no microphone and nothing else to hear.
+ * eight seconds after the start, `?audio=one` a device where the first drive takes no recording,
+ * `?audio=unplugged` one with no microphone and nothing else to hear, and `?audio=lid` a laptop with
+ * its lid closed.
  */
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import type {
   RecordingProfileVm,
   RecordingSessionMetaVm,
+  RecordingSourcesVm,
   RecordingStatusVm,
 } from "@/lib/ipc/client";
 import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
@@ -75,6 +77,8 @@ interface Session {
   segments: number;
   folder: string;
   warning: string | null;
+  /** The microphone sends only zeros (`?audio=silent`), until the person says that they know. */
+  alarm?: RecordingStatusVm["alarm"];
 }
 
 function refuse(message: string): never {
@@ -115,6 +119,18 @@ export function recordingMockHandlers(
         live.since = Date.now();
       }
     }, 350);
+    if (audio === "silent") {
+      setTimeout(() => {
+        if (live.since === null) return;
+        live.alarm = {
+          kind: "micSilent",
+          message:
+            "“MacBook Air Microphone” sends no sound: your voice is missing. The closed lid switches it off. Open the lid, or stop and start again with another microphone",
+          sinceEpochMs: Date.now(),
+          quiet: false,
+        };
+      }, 3_350);
+    }
     if (audio === "lost") {
       setTimeout(() => {
         if (live.since !== null) {
@@ -125,7 +141,7 @@ export function recordingMockHandlers(
     }
     return live;
   };
-  if (audio === "live" || audio === "paused") {
+  if (audio === "live" || audio === "paused" || audio === "silent") {
     const live = begin(`${HOME}/tgdrive/40-media/recordings/2026/2026-12-22 1012 Harbor call`);
     live.state = "recording";
     live.startedAt = Date.now() - 761_000;
@@ -138,7 +154,7 @@ export function recordingMockHandlers(
     if (session === null) {
       return IDLE_RECORDING_STATUS;
     }
-    const { state, recordedMs, since, segments, folder, warning, startedAt } = session;
+    const { state, recordedMs, since, segments, folder, warning, alarm, startedAt } = session;
     const run = since === null ? 0 : Date.now() - since;
     const began = state !== "preflight";
     return {
@@ -148,6 +164,7 @@ export function recordingMockHandlers(
       startedAtEpochMs: began ? startedAt : null,
       outputPath: folder,
       warning,
+      alarm,
       onDiskBytes: (recordedMs + run) * BYTES_A_MS,
       currentSegmentBytes: run * BYTES_A_MS,
       segmentCapMb: 500,
@@ -176,7 +193,26 @@ export function recordingMockHandlers(
     return session;
   };
 
+  const microphones = [
+    {
+      id: "alsa_input.pci-0000_00_1f.3.analog-stereo",
+      name: "Built-in Audio Analog Stereo",
+      isDefault: true,
+      ...(audio === "lid" && { isOff: true }),
+    },
+    { id: "alsa_input.usb-Desk", name: "Desk microphone", isDefault: false },
+  ];
+
   return {
+    // What the Recording view offers.
+    recording_list_sources: (): RecordingSourcesVm => ({
+      displays: [
+        { id: 1, width: 1728, height: 1117, pixelWidth: 3456, pixelHeight: 2234, isMain: true },
+      ],
+      applications: [],
+      microphones,
+      cameras: [],
+    }),
     recording_audio_setup: (): RecordingAudioSetupVm => {
       const available = audio !== "none";
       const hears = available && audio !== "unplugged";
@@ -186,16 +222,7 @@ export function recordingMockHandlers(
           ? null
           : "No sound server answers. keeper records through PipeWire (with its PulseAudio service) or PulseAudio.",
         systemAudio: hears,
-        sources: hears
-          ? [
-              {
-                id: "alsa_input.pci-0000_00_1f.3.analog-stereo",
-                name: "Built-in Audio Analog Stereo",
-                isDefault: true,
-              },
-              { id: "alsa_input.usb-Desk", name: "Desk microphone", isDefault: false },
-            ]
-          : [],
+        sources: hears ? microphones : [],
         destinations: open,
         lastProfileId: last,
       };
@@ -254,6 +281,10 @@ export function recordingMockHandlers(
         }, 400);
       }
       return null;
+    },
+    recording_quiet_alarm: () => {
+      if (session?.alarm !== undefined) session.alarm = { ...session.alarm, quiet: true };
+      return status();
     },
     recording_acknowledge: () => {
       if (session !== null && ["finalized", "failed"].includes(session.state)) {

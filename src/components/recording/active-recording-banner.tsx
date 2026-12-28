@@ -16,6 +16,12 @@
  * live row. It never auto-clears — the Rust snapshot owns the slot (reset only
  * when a new session starts) and this stays a pure renderer of it.
  *
+ * The alarm variant: while `status.alarm` stands and the person has not said that they know,
+ * the live row carries a filled recording-red block that says what is being lost, by its name
+ * and in the recorder's sentence, with the one press that quiets it. Amber was not seen: two
+ * talks were recorded without the person's voice under an amber line. Once they know, the
+ * amber line says it on.
+ *
  * The error variant (Story 18.4 — the in-app leg of the loud-failure triad):
  * exactly when `state === "failed" && error !== null` the banner renders a
  * **filled** recording-red variant naming the honest reason (`role="alert"` —
@@ -49,12 +55,13 @@
  * of any live region. Stop/Restart/Dismiss are explicit focusable buttons —
  * `Esc` never stops or restarts a recording (no key handler exists here).
  */
-import { TriangleAlert } from "lucide-react";
+import { MicOff, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Lamp } from "@/components/ui/lamp";
 import { isLiveRecording } from "@/hooks/use-recording-session";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import type { RecordingDurabilityVm, RecordingStatusVm } from "@/lib/ipc/client";
+import type { RecordingAlarmKind } from "@/lib/ipc/gen/RecordingAlarmKind";
 import { bytesToWholeMb, formatSize } from "@/lib/recording-format";
 import { cn } from "@/lib/utils";
 
@@ -69,6 +76,18 @@ export const BANNER_RESTART_LABEL = "Restart recording";
 
 /** The error variant's dismiss (acknowledge) label (Story 18.4). */
 export const BANNER_DISMISS_LABEL = "Dismiss";
+
+/** What an alarm is called, by what is being lost. */
+export const BANNER_ALARM_TITLES: Record<RecordingAlarmKind, string> = {
+  micSilent: "Your voice is not being recorded",
+  nothingHeard: "No sound is being recorded",
+};
+
+/** The press that says: I know, go on. */
+export const BANNER_QUIET_LABEL = "Record without microphone";
+
+/** What the amber line begins with once the person has said that. */
+export const BANNER_QUIETED = "Recording without your microphone.";
 
 /** Durability, plain folder or nothing committed yet: the bytes exist here and
  * nowhere else, and the line promises nothing further (Story 41.6). */
@@ -134,6 +153,8 @@ export interface ActiveRecordingBannerProps {
   onRestart: () => void;
   /** Acknowledge the failed session back to idle (Story 18.4 Dismiss). */
   onDismiss: () => void;
+  /** Go on without the microphone that is silent (identical to the tray's item). */
+  onQuietAlarm: () => void;
 }
 
 /**
@@ -154,6 +175,7 @@ export function ActiveRecordingBanner({
   onStop,
   onRestart,
   onDismiss,
+  onQuietAlarm,
 }: ActiveRecordingBannerProps) {
   const reducedMotion = useReducedMotion();
 
@@ -225,7 +247,13 @@ export function ActiveRecordingBanner({
   // The sticky, non-dismissible session warning (Story 19.4): amber left
   // edge + a persistent warning line. `held` is the app's amber token (the
   // same one the denied-permission captions use).
-  const warning = status.warning;
+  // What is being lost right now is red, until the person says that they know, and has a
+  // sentence of its own: another warning stands under it.
+  const alarm = status.alarm !== undefined && !status.alarm.quiet ? status.alarm : null;
+  const warnings = [
+    ...(status.alarm?.quiet === true ? [`${BANNER_QUIETED} ${status.alarm.message}`] : []),
+    ...(status.warning === null ? [] : [status.warning]),
+  ];
 
   // Story 41.6: the durability line. `status.durability` is the session's
   // never-regressing floor, computed in Rust from the ledger and the engine —
@@ -248,7 +276,7 @@ export function ActiveRecordingBanner({
       data-slot="active-recording-banner"
       className={cn(
         "shrink-0 border-l-[3px] bg-card px-6 py-3",
-        warning === null ? "border-recording-red" : "border-held",
+        warnings.length === 0 || alarm !== null ? "border-recording-red" : "border-held",
       )}
     >
       {/* Assertive announcement of state + segment only (never the per-second
@@ -282,8 +310,27 @@ export function ActiveRecordingBanner({
       {/* The persistent warning line (Story 19.4): non-dismissible (no close
           affordance), announced as an alert once when it appears, and rendered
           for as long as the snapshot carries it (i.e. the rest of the session). */}
-      {warning !== null && (
+      {alarm !== null && (
+        <div
+          data-testid="recording-alarm"
+          className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded-md border border-recording-red bg-recording-red/25 px-3 py-2"
+        >
+          <div className="flex min-w-0 flex-1 basis-64 items-start gap-3">
+            <MicOff aria-hidden="true" className="mt-0.5 size-5 shrink-0 text-recording-red" />
+            {/* Announced once: the sentence is the recorder's and stands while it repeats. */}
+            <p role="alert" className="min-w-0 text-sm">
+              <span className="block font-semibold">{BANNER_ALARM_TITLES[alarm.kind]}</span>
+              <span className="text-muted-foreground">{alarm.message}</span>
+            </p>
+          </div>
+          <Button type="button" variant="outline" onClick={onQuietAlarm}>
+            {BANNER_QUIET_LABEL}
+          </Button>
+        </div>
+      )}
+      {warnings.map((warning) => (
         <p
+          key={warning}
           role="alert"
           data-testid="recording-warning"
           className="mt-1.5 flex items-center gap-1.5 text-held text-xs"
@@ -295,7 +342,7 @@ export function ActiveRecordingBanner({
           <span className="sr-only">Warning</span>
           {warning}
         </p>
-      )}
+      ))}
 
       {/* The durability line: quiet by design — muted, small, and outside every
           live region. It changes as segments commit and push, and announcing

@@ -9,6 +9,7 @@ import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { IDLE_RECORDING_STATUS, recordedMsAt } from "@/hooks/use-recording-session";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { RecordingHitVm, RecordingStatusVm } from "@/lib/ipc/client";
+import type { RecordingAlarmKind } from "@/lib/ipc/gen/RecordingAlarmKind";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/hidden-views";
@@ -147,6 +148,7 @@ const deeds = () => ({
   resume: vi.fn(async () => null),
   finish: vi.fn(async () => null),
   dismiss: vi.fn(async () => null),
+  quiet: vi.fn(async () => null),
   reveal: vi.fn(async () => null),
   find: vi.fn(() => null),
   back: vi.fn(),
@@ -511,6 +513,33 @@ describe("what Recordings says", () => {
     expect(place.face.note).toBe("Into a folder of this device, not into a drive");
     expect(place.reading.tone).toBe("live");
     expect(place.ties).toEqual([]);
+  });
+
+  it("says a silent microphone before all else, until the person knows", () => {
+    const warning = "“USB microphone” sends no sound: your voice is missing";
+    const silent = (kind: RecordingAlarmKind, quiet: boolean) =>
+      here({
+        status: status({
+          ...LIVE,
+          alarm: { kind, message: warning, sinceEpochMs: NOW - 5_000, quiet },
+        }),
+      });
+    const place = silent("micSilent", false);
+    expect(place.reading).toMatchObject({
+      tone: "warn",
+      text: "Microphone silent",
+      icon: "warning",
+    });
+    expect(place.reading.clock).toEqual({ baseMs: 720_000, sinceMs: NOW - 41_000 });
+    expect(place.face.lead).toBe(`${warning}.`);
+    expect(acts(place)[0]).toBe("quiet");
+    expect(acts(place)).toContain("finish*");
+    expect(silent("nothingHeard", false).reading.text).toBe("No sound recorded");
+
+    const known = silent("micSilent", true);
+    expect(known.reading.tone).toBe("live");
+    expect(acts(known)).not.toContain("quiet");
+    expect(known.face.lead).toBe(`${warning}.`);
   });
 
   it("says no more of where it goes than is known", () => {

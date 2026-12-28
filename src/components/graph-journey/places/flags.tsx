@@ -199,7 +199,8 @@ const spoken = ({ text, act }: PlaceReading) =>
 function Says({ reading, roomy }: { reading: PlaceReading; roomy: boolean }) {
   const { tone, text, clock, icon } = reading;
   const running = clock !== undefined && clock.sinceMs !== null;
-  if (clock !== undefined) {
+  // One that runs and warns loses something with each second: the words come before the time.
+  if (clock !== undefined && !(running && tone === "warn")) {
     return (
       <>
         {running ? (

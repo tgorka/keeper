@@ -37,6 +37,8 @@ let package = Package(
                 // dependency. Explicit link keeps the build reproducible under
                 // stricter/explicit-linking toolchains.
                 .linkedFramework("AppKit"),
+                // Whether the lid is closed (Lid.swift).
+                .linkedFramework("IOKit"),
                 // Story 22.7: AudioToolbox provides the
                 // `kAudioUnitSubType_VoiceProcessingIO` ('vpio') echo-cancelling
                 // microphone unit; CoreAudio provides the default-output-device
@@ -78,6 +80,7 @@ let package = Package(
                 // stricter/explicit-linking toolchains too.
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("IOKit"),
             ]
         ),
     ]
