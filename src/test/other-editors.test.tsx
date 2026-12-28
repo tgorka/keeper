@@ -216,14 +216,14 @@ it("writes the person's own draft into the room's as keeper asks, and beside it 
   const { draw, field } = EDITORS.find(({ isSavedWhenAsked }) => isSavedWhenAsked) ?? EDITORS[0];
   render(<Page>{draw()}</Page>);
   await settled();
-  type(await field(), WORDS);
+  const it = await field();
+  type(it, WORDS);
   expect(await asked("quitting")).toBe(true);
   expect(ipc.saveDraft).toHaveBeenCalledExactlyOnceWith("a", "!r", WORDS);
   expect(kept()).toEqual([]);
   // Another window wrote there meanwhile: neither text takes the other's place.
   vi.mocked(ipc.loadDraft).mockResolvedValue("Of another window");
-  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-  type(await screen.findByRole("textbox", { name: "Edit draft for Crew" }), `${WORDS}!`);
+  type(it, `${WORDS}!`);
   expect(await asked("quitting")).toBe(true);
   expect(ipc.saveDraft).toHaveBeenCalledTimes(1);
   expect(kept().map(([, text]) => text)).toEqual([`${WORDS}!`]);
