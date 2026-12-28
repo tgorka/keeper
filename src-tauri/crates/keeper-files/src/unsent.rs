@@ -138,3 +138,43 @@ fn holds(file: &Path, put: &Pending, look: Look, named: bool) -> bool {
             || crate::cache::digest_file(file)
                 .is_ok_and(|(hex, _)| format!("sha256:{hex}") == put.content_id))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    fn put(request: &str, more: Value) -> Pending {
+        let mut put = json!({
+            "request_id": request, "drive": "notes", "content_id": format!("sha256:{request}"),
+            "size": 1, "mtime_ms": null, "body": null,
+            "op": {"op": "replace", "entry_id": "a", "expected_revision": "1",
+                "parent_id": "root", "name": "a.md"},
+        });
+        for (key, value) in more.as_object().expect("fields") {
+            put[key] = value.clone();
+        }
+        serde_json::from_value(put).expect("a put")
+    }
+
+    #[test]
+    fn a_copy_what_landed_and_other_files_are_not_the_newest_of_a_file() {
+        let create = json!({"op": "create", "entry_id": "a", "parent_id": "root", "name": "a.md"});
+        let mut other = put("other", json!({}));
+        if let PendingOp::Replace { entry_id, .. } = &mut other.op {
+            "b".clone_into(entry_id);
+        }
+        let waiting = [
+            put("first", json!({})),
+            put("second", json!({"refused": "why"})),
+            put("landed", json!({"landed": true})),
+            put("copy", json!({"conflict_of": "a"})),
+            put("made", json!({ "op": create })),
+            other,
+        ];
+        let found = newest(&waiting, "a").map(|put| put.request_id.as_str());
+        assert_eq!(found, Some("second"));
+        assert!(newest(&waiting[2..], "a").is_none());
+    }
+}

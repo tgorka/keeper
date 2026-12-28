@@ -353,3 +353,225 @@ fn a_programs_put_does_not_drop_the_persons_waiting_save() {
         assert!(late.is_err() || is_kept(&world, "a program's\n"), "{how:?}");
     }
 }
+
+/// A file with a save of it that waits while the server answers again: only the queue stands.
+fn waiting(world: &World, name: &str) -> (Device, String, String) {
+    let id = world.file(&world.root, name, OLD.as_bytes());
+    let dev = device(world, false);
+    assert_eq!(dev.opened(&id), OLD);
+    dev.stands(world, Stands::Away);
+    let mine = format!("{OLD}mine\n");
+    dev.saves(&id, &mine, &dev.got(&id)).expect("kept");
+    world.store.set_reachable(true);
+    dev.replica.set_online(true);
+    dev.replica.pull();
+    (dev, id, mine)
+}
+
+/// The newest of two is what is shown, and the older one goes before it.
+#[test]
+fn of_two_waiting_saves_the_newest_opens() {
+    let world = World::new();
+    let id = world.file(&world.root, "a.md", OLD.as_bytes());
+    let dev = device(&world, false);
+    dev.opened(&id);
+    dev.stands(&world, Stands::Unsent);
+    for more in ["one\n", "two\n", "three\n"] {
+        let read = dev.got(&id);
+        let text = format!("{}{more}", dev.opened(&id));
+        dev.saves(&id, &text, &read).expect("kept");
+        assert_eq!(dev.opened(&id), text);
+    }
+    dev.back(&world);
+    let all = format!("{OLD}one\ntwo\nthree\n");
+    assert_eq!(on_the_server(&world, &[&all], &id), all);
+    assert_eq!(live_files(&world), 1);
+}
+
+/// Who names a revision gets the drive's bytes at it, and the answer without one says what it is.
+#[test]
+fn a_named_revision_stays_the_drives() {
+    let world = World::new();
+    let (dev, id, mine) = waiting(&world, "a.md");
+    let revision = world.server.entry(&id).expect("the file").revision;
+    let (at, version) = dev
+        .files
+        .get_at(&entry(&id), Some(&revision), &mut |_| {})
+        .expect("the drive's");
+    assert_eq!(fs::read_to_string(at.file).expect("text"), OLD);
+    assert!(at.unsent.is_none() && version.is_none());
+    let named = dev
+        .files
+        .cached_body(DOMAIN, &id, Some(&sha(OLD.as_bytes())))
+        .expect("served");
+    assert_eq!(fs::read_to_string(named.file).expect("text"), OLD);
+    let got = dev
+        .files
+        .get(&entry(&id), &mut |_| {})
+        .expect("the drive's");
+    assert_eq!(fs::read_to_string(got.file).expect("text"), OLD);
+
+    let told = dev.got(&id);
+    let size = mine.len();
+    assert_eq!(told["entry"]["content_id"], sha(OLD.as_bytes()));
+    assert_eq!(told["entry"]["revision"], revision.as_str());
+    assert_eq!(
+        told["unsent"],
+        json!({"content_id": sha(mine.as_bytes()), "size": size})
+    );
+    dev.back(&world);
+    assert_eq!(dev.got(&id).get("unsent"), None, "it is the drive's by now");
+    assert_eq!(dev.opened(&id), mine);
+}
+
+/// Its texts by their content, as a device holds them.
+struct Held(Vec<String>);
+
+impl keeper_private::Texts for Held {
+    fn here(&self, _: keeper_private::At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+        let text = self.0.iter().find(|text| sha(text.as_bytes()) == content)?;
+        Some(text.clone().into_bytes())
+    }
+
+    fn fetch(
+        &self,
+        at: keeper_private::At<'_>,
+        content: &str,
+        _: u64,
+        most: u64,
+    ) -> Option<Vec<u8>> {
+        self.here(at, content, most)
+    }
+}
+
+/// Whoever is not the person gets what was judged for them: nobody has read what waits, which may be
+/// private by now.
+#[test]
+fn a_restricted_view_is_shown_and_told_nothing_of_it() {
+    let world = World::new();
+    let id = world.file(&world.root, "a.md", OLD.as_bytes());
+    let dev = device(&world, false);
+    dev.opened(&id);
+    dev.stands(&world, Stands::Away);
+    let mine = format!("---\ntags: [private]\n---\n{OLD}");
+    dev.saves(&id, &mine, &dev.got(&id)).expect("kept");
+    assert_eq!(dev.opened(&id), mine);
+
+    let texts = Held(vec![OLD.to_owned(), mine]);
+    let door = keeper_private::Door::new(None, Arc::new(texts));
+    door.unread_in(SERVER_URL, &dev.replica.source(DOMAIN), None)
+        .expect("read");
+    let Device { files, .. } = dev;
+    let theirs = files.behind(&door);
+    let (got, _) = theirs
+        .get_at(&entry(&id), None, &mut |_| {})
+        .expect("the drive's");
+    assert_eq!(fs::read_to_string(&got.file).expect("text"), OLD);
+    assert!(got.unsent.is_none());
+    let cached = theirs.cached_file(DOMAIN, &id).expect("served");
+    assert_eq!(fs::read_to_string(cached.file).expect("text"), OLD);
+    assert!(cached.unsent.is_none());
+}
+
+/// A file put from somewhere on this device is shown from there, whatever its size; and once that is
+/// changed or gone it is not taken for the file.
+#[test]
+fn a_source_is_shown_where_it_lies_and_only_as_it_was() {
+    let world = World::new();
+    let id = world.file(&world.root, "a.bin", OLD.as_bytes());
+    let dev = device(&world, false);
+    dev.opened(&id);
+    dev.stands(&world, Stands::Away);
+    let source = dev.state.path().join("a film.bin");
+    let film = vec![7_u8; 300_000];
+    fs::write(&source, &film).expect("a film");
+    dev.files
+        .put(&source, &entry(&id), &mut |_| {})
+        .expect("queued");
+    let (got, _) = dev
+        .files
+        .get_at(&entry(&id), None, &mut |_| {})
+        .expect("here");
+    assert_eq!(got.file, source, "and no copy of it");
+    assert_eq!(
+        dev.files.cached_file(DOMAIN, &id).expect("served").file,
+        source
+    );
+
+    fs::write(&source, vec![8_u8; 300_000]).expect("changed");
+    fs::File::options()
+        .append(true)
+        .open(&source)
+        .and_then(|file| file.set_modified(std::time::SystemTime::UNIX_EPOCH))
+        .expect("another time");
+    assert_eq!(dev.opened(&id), OLD, "changed since");
+    fs::remove_file(&source).expect("gone");
+    assert_eq!(dev.opened(&id), OLD, "gone");
+}
+
+/// Elsewhere the file was renamed: it opens by its entry with what was saved here, which goes into it.
+#[test]
+fn a_file_moved_elsewhere_opens_with_what_waits() {
+    let world = World::new();
+    let (dev, id, mine) = waiting(&world, "a.md");
+    world.server.move_entry("owner", &id, &world.root, "b.md");
+    dev.replica.pull();
+    assert_eq!(dev.opened(&id), mine);
+    assert_eq!(dev.got(&id)["entry"]["name"], "b.md");
+    dev.back(&world);
+    assert_eq!(on_the_server(&world, &[OLD, &mine], &id), mine);
+    assert_eq!(live_files(&world), 1);
+}
+
+/// Elsewhere it was deleted: it is not there, as before, and what was saved here brings it back.
+#[test]
+fn a_file_deleted_elsewhere_comes_back_with_what_waits() {
+    let world = World::new();
+    let (dev, id, mine) = waiting(&world, "a.md");
+    world.server.delete_entry("owner", &id);
+    dev.replica.pull();
+    let gone = dev.files.get_at(&entry(&id), None, &mut |_| {});
+    assert!(gone.is_err(), "{gone:?}");
+    dev.back(&world);
+    assert!(is_kept(&world, &mine));
+    assert_eq!(live_files(&world), 1);
+}
+
+/// Elsewhere it was changed: what is shown here is still what was saved here. A save on that has both of
+/// this device's, and stands beside the other's as one copy.
+#[test]
+fn a_file_changed_elsewhere_keeps_both_devices_words() {
+    let world = World::new();
+    let (dev, id, mine) = waiting(&world, "a.md");
+    let theirs = world.store.seed(b"theirs\n");
+    world.server.replace_file("owner", &id, &theirs, 7);
+    dev.replica.pull();
+    let read = dev.got(&id);
+    let both = format!("{}and more\n", dev.opened(&id));
+    assert_eq!(both, format!("{mine}and more\n"));
+    dev.saves(&id, &both, &read).expect("kept");
+    dev.back(&world);
+    let there = world.server.entry(&id).expect("the file").content_id;
+    assert_eq!(there.as_deref(), Some(theirs.as_str()), "theirs stands");
+    assert!(is_kept(&world, &both));
+    assert_eq!(live_files(&world), 2, "{:?}", world.live_copies());
+    // The copy is another file: this one shows what it has.
+    assert_eq!(dev.opened(&id), "theirs\n");
+}
+
+/// A save that names what it was made from is refused where that is not the newest here, and changes
+/// nothing; where nothing waits it is one like any other.
+#[test]
+fn a_save_made_from_other_bytes_is_refused() {
+    let world = World::new();
+    let (dev, id, mine) = waiting(&world, "a.md");
+    let from = |text: &str| json!({"unsent": {"content_id": sha(text.as_bytes())}});
+    let before = dev.files.pending().expect("queue");
+    let late = dev.saves(&id, "late\n", &from(OLD));
+    assert_eq!(late.expect_err("refused"), "files.changed");
+    assert_eq!(dev.files.pending().expect("queue"), before);
+    dev.back(&world);
+    let saved = dev.saves(&id, "after it\n", &from(&mine)).expect("saved");
+    assert_eq!(saved["outcome"], "accepted");
+    assert_eq!(on_the_server(&world, &["after it\n"], &id), "after it\n");
+}
