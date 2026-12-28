@@ -23,6 +23,7 @@ large stone, what it belongs to around it. It is now a place, `conversation`, wh
   numbers are in `src/lib/places/stone-room.ts`. The house, its light, the flags and Pins do not move.
 - **One view, three forms: stone, whole window, own window.** Between the first two only its rectangle changes. From the map a press opens
   on the stone, from anywhere else in the whole window; what the person names counts for the next press. The menu's entry is the whole window.
+  Since 2026-12-28 the whole window has no rail of keeper's beside it: `Places` and the line stand in its bar (D-123, Story 4.3).
 - **Shift+F11 goes there and back** between the whole window and the place it was opened from. The stone has `Put away`, which leads to the
   map under it, as Escape does while keeper's bar has the keyboard; F6 leads from the client to that bar. In the whole window the map keeps
   the stone where it stood, so the way back is exact.

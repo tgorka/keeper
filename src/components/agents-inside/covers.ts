@@ -19,6 +19,9 @@ const FLOATS = [
   "[data-over-view]",
 ].join(",");
 
+/** The map lies hidden under the whole window with all that stood open on it, and has its boxes still. */
+const UNSEEN = "[data-covered]";
+
 /** Said to a screen reader alone: a box of one pixel. */
 const SEEN_PX = 2;
 
@@ -38,7 +41,10 @@ export function floating(root: Element | null, slot: Element): DOMRect[] {
   const beside = [...document.body.children].filter(
     (child) => child !== root && !child.contains(root) && !child.matches(NOTHING),
   );
-  const inside = root === null ? [] : [...root.querySelectorAll(FLOATS)];
+  const inside =
+    root === null
+      ? []
+      : [...root.querySelectorAll(FLOATS)].filter((one) => one.closest(UNSEEN) === null);
   return [...beside, ...inside]
     .filter((one) => !slot.contains(one) && !one.contains(slot))
     .flatMap((one) => boxesOf(one));

@@ -2331,11 +2331,13 @@ impl Drives for HqDrives {
         let ours = server.is_some_and(|server| {
             FilesRef::new(&server, &drive.domain, &drive.drive).server == drive.server
         });
-        ours && hq
-            .sources()
-            .iter()
-            .any(|source| source.database == drive.domain)
-            && hq.domain_link(&drive.domain).is_none()
+        let is_held = || {
+            let sources = hq.sources();
+            sources.iter().any(|one| one.database == drive.domain)
+        };
+        // A copy that does not open is tried again by itself.
+        ours && (hq.unopened(&drive.domain).is_some()
+            || is_held() && hq.domain_link(&drive.domain).is_none())
     }
 
     fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {

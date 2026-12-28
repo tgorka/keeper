@@ -78,9 +78,7 @@ use keeper_core::registry;
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceStateVm, VoiceUnavailableVm, VoiceWakeVm};
 use keeper_hq_client::sessions::AgentSessionRef;
 use keeper_hq_client::spoken::{HeardMark, HEARD_MARK_WAIT};
-#[cfg(any(test, target_os = "ios"))]
-use keeper_recordings::voice::away::Screen;
-use keeper_recordings::voice::away::{Away, Moment, AWAY_TOO_LONG};
+use keeper_recordings::voice::away::{Away, Moment, Screen};
 use keeper_recordings::voice::end_of_turn::Heard;
 use keeper_recordings::voice::events::VoiceEventKind;
 use keeper_recordings::voice::speech::Sentence;
@@ -131,9 +129,18 @@ struct Voice {
     /// Whether persisted voice settings (`voice.locale`, `voice.stop_phrase`)
     /// and turn-model loading have been seeded from `data_dir` yet.
     seeded: bool,
-    /// Since when keeper is off the screen. Only an iPhone and an iPad ever say so ([`seen`]).
+    /// Since when the person is away. Only an iPhone, an iPad and a Mac ever say so ([`seen`]).
     away: Away,
+    /// How many more looks may arm the phrase again after a return ([`REARMS`]).
+    #[cfg(any(test, target_os = "ios", target_os = "macos"))]
+    rearms: u8,
 }
+
+/// The microphone may come later than the person: one on a cable or in a display wakes in its own time. That
+/// is a minute of a Mac's looks and two and a half of an iPhone's, and not for ever, as a refusal may also be
+/// here to stay.
+#[cfg(any(test, target_os = "ios", target_os = "macos"))]
+const REARMS: u8 = 30;
 
 /// Boot handles recorded during `.setup()` without touching SQLite,
 /// `platform_port()`, or `voice_availability` on the main startup path.
@@ -161,6 +168,8 @@ fn voice() -> MutexGuard<'static, Voice> {
             app: None,
             seeded: false,
             away: Away::default(),
+            #[cfg(any(test, target_os = "ios", target_os = "macos"))]
+            rearms: 0,
         })
     });
     // A poisoned lock means a transition panicked. The turn is a value the
@@ -396,6 +405,10 @@ fn transition(event: TurnEvent) {
 /// checked something under — so nothing moves the turn in between.
 fn transition_locked(mut voice: MutexGuard<'static, Voice>, event: TurnEvent) {
     ensure_seeded(&mut voice);
+    // Between two looks the screen may have been locked, and a question goes out at once.
+    if is_gone() {
+        voice.away.seen(Screen::Away, now());
+    }
     mind_away(&mut voice);
     let port = Arc::clone(&voice.port);
     let state_before = voice.turn.state().clone();
@@ -1174,20 +1187,41 @@ fn now() -> Moment {
     }
 }
 
-/// Once keeper was off the screen for too long no question is taken any more, and the microphone is let go
+/// Whether the person is seen to be away this moment, where that ends listening at once: on a Mac. A phone's
+/// limit is far longer than the time between two looks.
+#[cfg(all(target_os = "macos", not(test)))]
+fn is_gone() -> bool {
+    !crate::mac_session::is_the_persons()
+}
+
+#[cfg(not(any(test, target_os = "macos")))]
+fn is_gone() -> bool {
+    false
+}
+
+#[cfg(test)]
+use tests::is_gone;
+
+/// Why nothing is listened for now: the person is away for longer than this device allows.
+fn over(voice: &Voice) -> Option<&'static str> {
+    let limit = voice.turn.platform().away?;
+    voice.away.over(limit.after, now).then_some(limit.says)
+}
+
+/// Once the person was away for too long no question is taken any more, and the microphone is let go
 /// as soon as no turn needs it: at once, or after the answer that is being read.
 fn mind_away(voice: &mut Voice) {
-    let over = voice.away.over(now);
-    voice.turn.shut(over.then_some(AWAY_TOO_LONG));
-    if over && voice.turn.armed() && matches!(voice.turn.state(), TurnState::Idle) {
-        tracing::info!("voice: keeper is off the screen for too long; listening ends");
+    let over = over(voice);
+    voice.turn.shut(over);
+    if over.is_some() && voice.turn.armed() && matches!(voice.turn.state(), TurnState::Idle) {
+        tracing::info!("voice: the person is away for too long; listening ends");
         arm(voice, None);
     }
 }
 
-/// Whether it matters where keeper is: a phrase is armed or a turn runs, or keeper is away and is to be
-/// seen to come back.
-#[cfg(any(test, target_os = "ios"))]
+/// Whether it matters where keeper is: a phrase is armed or a turn runs, keeper is away and is to be seen to
+/// come back, or it is back and the phrase is still to be armed.
+#[cfg(any(test, target_os = "ios", target_os = "macos"))]
 pub fn watched() -> bool {
     if VOICE.get().is_none() {
         return false;
@@ -1197,13 +1231,13 @@ pub fn watched() -> bool {
         voice.turn.state(),
         TurnState::Idle | TurnState::Failed { .. }
     );
-    voice.turn.armed() || !rests || voice.away.is_open()
+    voice.turn.armed() || !rests || voice.away.is_open() || voice.rearms > 0
 }
 
 /// The system says where keeper is. Away for too long, a question that is still being heard ends here, as
 /// a room that talks on would never end it. Back again, the phrase is armed as its switch says. Voice
 /// that nobody has used yet has nothing to end.
-#[cfg(any(test, target_os = "ios"))]
+#[cfg(any(test, target_os = "ios", target_os = "macos"))]
 pub fn seen(screen: Screen) {
     told(|away| away.seen(screen, now()));
 }
@@ -1220,7 +1254,7 @@ pub fn return_is_open() -> bool {
     VOICE.get().is_some() && voice().away.is_open()
 }
 
-#[cfg(any(test, target_os = "ios"))]
+#[cfg(any(test, target_os = "ios", target_os = "macos"))]
 fn told(what: impl FnOnce(&mut Away)) {
     if VOICE.get().is_none() {
         return;
@@ -1229,19 +1263,26 @@ fn told(what: impl FnOnce(&mut Away)) {
     let (was_away, was_open) = (voice.away.is_away(), voice.away.is_open());
     what(&mut voice.away);
     mind_away(&mut voice);
-    if voice.away.over(now)
-        && matches!(
-            voice.turn.state(),
-            TurnState::Listening { .. } | TurnState::Finishing { .. }
-        )
-    {
-        transition_locked(voice, TurnEvent::Failed(AWAY_TOO_LONG.to_owned()));
+    let hears = matches!(
+        voice.turn.state(),
+        TurnState::Listening { .. } | TurnState::Finishing { .. }
+    );
+    if let Some(why) = over(&voice).filter(|_| hears) {
+        transition_locked(voice, TurnEvent::Failed(why.to_owned()));
         return;
     }
     // Twice for one return: the system may have refused the microphone at the page's word already.
     let is_back = (was_away && !voice.away.is_away()) || (was_open && !voice.away.is_open());
+    voice.rearms = if voice.away.is_away() || voice.turn.armed() {
+        0
+    } else if is_back {
+        REARMS
+    } else {
+        voice.rearms.saturating_sub(1)
+    };
+    let again = voice.rearms > 0;
     drop(voice);
-    if is_back {
+    if again {
         voice_rearm();
     }
 }
@@ -1251,8 +1292,8 @@ fn told(what: impl FnOnce(&mut Away)) {
 /// which releases whatever was half-opened; the choice itself stays
 /// recorded.
 fn arm(voice: &mut Voice, wake: Option<WakePhrase>) {
-    // Whoever asks for it: not while keeper is off the screen for too long.
-    let wake = wake.filter(|_| !voice.away.over(now));
+    // Whoever asks for it: not while the person is away for too long.
+    let wake = wake.filter(|_| over(voice).is_none());
     let effects = voice.turn.set_wake(wake);
     let port = Arc::clone(&voice.port);
     match keeper_recordings::voice::perform(&effects, port.as_ref(), voice.turn.wake(), &mut None) {
@@ -1452,8 +1493,8 @@ pub fn voice_locale_set(
 /// — and `keeper_recordings::voice::should_rearm` decides. Returns whether an arm
 /// was run; a refused arm is reported through the turn as ever.
 fn rearm_locked(voice: &mut Voice, data_dir: &Path) -> Result<bool, IpcError> {
-    if voice.away.over(now) {
-        tracing::debug!("voice: not re-arming while keeper is off the screen for too long");
+    if over(voice).is_some() {
+        tracing::debug!("voice: not re-arming while the person is away for too long");
         return Ok(false);
     }
     let intent = registry::get_voice_wake_enabled(data_dir).map_err(to_ipc_error)?;
@@ -1569,7 +1610,7 @@ pub async fn voice_authorize() -> Result<Option<VoiceUnavailableVm>, IpcError> {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use keeper_recordings::voice::away::LISTENS_AWAY;
+    use keeper_recordings::voice::away::{LISTENS_AWAY, MAC, PHONE};
     use keeper_recordings::voice::{VoicePlatform, VoiceUnavailable};
     use keeper_recordings::voice_reach::ReachAsk;
 
@@ -1586,15 +1627,47 @@ mod tests {
         spoken: Mutex<Vec<String>>,
         /// Whether it was last told to listen, or to let the microphone go.
         microphone: AtomicBool,
+        /// A Mac otherwise.
+        is_phone: bool,
+        /// How often it still answers that no microphone is there.
+        absent: AtomicUsize,
+    }
+
+    static GONE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn is_gone() -> bool {
+        GONE.load(Ordering::SeqCst)
+    }
+
+    /// Work that was begun on the runtime is done within a few seconds.
+    fn wait(done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("not done in time");
     }
 
     impl VoicePort for CountingPort {
         fn platform(&self) -> VoicePlatform {
-            VoicePlatform::MACOS
+            if self.is_phone {
+                VoicePlatform::IOS
+            } else {
+                VoicePlatform::MACOS
+            }
         }
         fn availability(&self) -> Result<(), VoiceUnavailable> {
             self.availability_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            let less = |left: usize| left.checked_sub(1);
+            let absent = self
+                .absent
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, less);
+            match absent {
+                Ok(_) => Err(VoiceUnavailable::NoMicrophone),
+                Err(_) => Ok(()),
+            }
         }
         fn locales(&self) -> locale::DeviceLocales {
             locale::DeviceLocales::default()
@@ -1765,7 +1838,10 @@ mod tests {
     /// Asked of the port, which has the microphone: that keeper calls itself idle lets nothing go.
     #[test]
     fn keeper_too_long_off_the_screen_lets_the_microphone_go_and_takes_no_question() {
-        let port = Arc::new(CountingPort::default());
+        let port = Arc::new(CountingPort {
+            is_phone: true,
+            ..CountingPort::default()
+        });
         let open = || port.microphone.load(Ordering::SeqCst);
         let phrase = || WakePhrase::parse("hey nixie").ok();
 
@@ -1796,7 +1872,7 @@ mod tests {
         transition(TurnEvent::PartialHeard("and then they said".to_owned()));
         left(LISTENS_AWAY);
         seen(Screen::Away);
-        let reason = AWAY_TOO_LONG.to_owned();
+        let reason = PHONE.says.to_owned();
         assert_eq!(voice().turn.state(), &TurnState::Failed { reason });
         assert!(!open());
 
@@ -1804,12 +1880,18 @@ mod tests {
         // word gives no more time.
         back();
         seen(Screen::Away);
-        assert!(voice().away.over(now));
+        assert!(over(&voice()).is_some());
         back();
         // Nothing is armed and no turn runs, and still it is looked for.
         assert!(return_is_open() && watched());
         seen(Screen::Front);
-        assert!(!return_is_open() && !watched());
+        assert!(!return_is_open());
+        // It is looked for a while longer, as the microphone may come late, and not for ever.
+        for _ in 0..REARMS {
+            assert!(watched());
+            seen(Screen::Front);
+        }
+        assert!(!watched());
         transition(TurnEvent::WakeMatched);
         transition(TurnEvent::FinalHeard("what time is it".to_owned()));
         assert!(matches!(voice().turn.state(), TurnState::Heard { .. }));
@@ -1822,6 +1904,80 @@ mod tests {
         transition(TurnEvent::PartialHeard("hey nixie".to_owned()));
         assert_eq!(voice().turn.state(), &TurnState::Idle);
         assert!(!open());
+    }
+
+    /// On a Mac it is the lock that counts, at once, and nothing else has to be waited for.
+    #[test]
+    fn a_locked_mac_lets_the_microphone_go_and_an_unlocked_one_may_listen() {
+        let port = Arc::new(CountingPort::default());
+        let open = || port.microphone.load(Ordering::SeqCst);
+        let phrase = || WakePhrase::parse("hey nixie").ok();
+
+        // Read to its end behind the lock, and then nothing listens, whoever asks.
+        speaking_on(Arc::clone(&port));
+        seen(Screen::Front);
+        assert!(open() && watched());
+        seen(Screen::Away);
+        assert_eq!(voice().turn.state(), &TurnState::Speaking);
+        transition(TurnEvent::Silence);
+        assert!(!open() && watched());
+        arm(&mut voice(), phrase());
+        assert!(!open());
+
+        // Unlocked, it may be armed again, and locked while it only listens it stops there and then.
+        seen(Screen::Front);
+        arm(&mut voice(), phrase());
+        assert!(open());
+        seen(Screen::Away);
+        assert_eq!(voice().turn.state(), &TurnState::Idle);
+        assert!(!open());
+
+        // A question that is being said as the screen locks is not sent, and it is told why.
+        seen(Screen::Front);
+        transition(TurnEvent::WakeMatched);
+        transition(TurnEvent::PartialHeard("what time".to_owned()));
+        seen(Screen::Away);
+        let failed = TurnState::Failed {
+            reason: MAC.says.to_owned(),
+        };
+        assert_eq!(voice().turn.state(), &failed);
+        assert!(!open());
+
+        // Nor is one whose last word comes after the lock and before the next look.
+        seen(Screen::Front);
+        transition(TurnEvent::WakeMatched);
+        GONE.store(true, Ordering::SeqCst);
+        transition(TurnEvent::FinalHeard("what time is it".to_owned()));
+        GONE.store(false, Ordering::SeqCst);
+        assert_eq!(voice().turn.state(), &failed);
+        assert!(!open());
+    }
+
+    /// By the switch and nobody's hand, and also when the microphone wakes later than the person.
+    #[test]
+    fn an_unlocked_mac_arms_its_phrase_again_once_the_microphone_is_there() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        registry::set_voice_wake_enabled(dir.path(), true).expect("enable wake");
+        registry::set_voice_wake_phrase(dir.path(), "hey nixie").expect("set wake phrase");
+        let port = Arc::new(CountingPort::default());
+        let open = || port.microphone.load(Ordering::SeqCst);
+        speaking_on(Arc::clone(&port));
+        voice().data_dir = Some(dir.path().to_path_buf());
+        seen(Screen::Away);
+        transition(TurnEvent::Silence);
+        assert!(!open());
+
+        port.absent.store(2, Ordering::SeqCst);
+        for asked in 1..=3 {
+            assert!(!open() && watched());
+            seen(Screen::Front);
+            wait(|| port.availability_calls.load(Ordering::SeqCst) >= asked);
+        }
+        wait(open);
+        assert!(voice().turn.armed());
+        // Armed, no look asks for it again.
+        seen(Screen::Front);
+        assert_eq!(voice().rearms, 0);
     }
 
     #[test]
@@ -1843,6 +1999,7 @@ mod tests {
             app: None,
             seeded: false,
             away: Away::default(),
+            rearms: 0,
         };
 
         // Lazy seed applies persisted locale once and is idempotent.

@@ -3,7 +3,7 @@
  * an agent's show, each through its own code to the real map (all-in-river Epic 3, Story 3.1 step 2: E03-REQ-01). And a
  * node's own window, which hears none of them.
  */
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { agentShowStore, resetAgentShowForTest } from "@/lib/links/agent-show";
@@ -110,6 +110,40 @@ it.each<[string, () => unknown]>([
   expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
   expect(filesTargetStore.getState().target).toBeNull();
   expect(leafDraftsStore.getState().openLeaf?.entryId).toBe("e-plan");
+});
+
+it("shows on what was pressed that it was heard, until the frame of the file stands", async () => {
+  let load = () => {};
+  let here = false;
+  const frame = OPEN_FILE.get();
+  const loaded = new Promise<void>((resolve) => {
+    load = resolve;
+  });
+  const changed = new Set<() => void>();
+  vi.spyOn(OPEN_FILE, "get").mockImplementation(() => (here ? frame : null));
+  vi.spyOn(OPEN_FILE, "load").mockReturnValue(loaded);
+  vi.spyOn(OPEN_FILE, "subscribe").mockImplementation((one) => {
+    changed.add(one);
+    return () => changed.delete(one);
+  });
+  render(<RiverView shell={shell()} />);
+  await screen.findByRole("list", { name: "All drives entries" });
+  // As the inspector's button does, which is beside the map and not on it.
+  const button = document.createElement("button");
+  document.querySelector(".journey-view")?.append(button);
+  fireEvent.pointerDown(button);
+  await act(async () => void (await openKeeperLink(`keeper://d/tgdrive/path/${encodeURI(PATH)}`)));
+  await settle(50);
+  // Where it lies is known by now, and nothing stands yet.
+  expect(leaf()).toBeNull();
+  expect(button).toHaveAttribute("data-going");
+  await act(async () => {
+    here = true;
+    for (const one of changed) one();
+    load();
+  });
+  await waitFor(() => expect(leaf()).toHaveTextContent("e-plan Week plan.md"));
+  await waitFor(() => expect(button).not.toHaveAttribute("data-going"));
 });
 
 it("opens in no window of a node, which leaves alone what the app's map has open", async () => {
