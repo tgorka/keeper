@@ -6,16 +6,17 @@
 use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
-    WireDecisionVm, WireEdgeVm, WireHandInVm, WireKindCountVm, WireNameVm, WireOperationVm,
-    WireProposalStatus, WireProposalVm, WireProposalsVm, WireValueVm,
+    wire_gate, WireDecisionVm, WireEdgeVm, WireGatedBy, WireHandInVm, WireKindCountVm, WireNameVm,
+    WireOperationVm, WireProposalStatus, WireProposalVm, WireProposalsVm, WireValueVm,
 };
 use keeper_ports::Source;
-use keeper_runtime_api::{DomainRef, ErrorCode, Reply};
+use keeper_runtime_api::{DomainRef, ErrorCode, FileAt, Gate, Reply, WireHost as _};
 use serde_json::{json, Map, Value};
 
 use crate::client::GraphClient;
 use crate::protocol::assertion;
 use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SUMMARY};
+use crate::protocol::private::is_private;
 use crate::protocol::tag::normalise;
 use crate::protocol::wire::{NodeView, ProposalRow};
 use crate::protocol::{change, proposal};
@@ -32,6 +33,13 @@ const NAME_FIELDS: &[&str] = &[
 
 /// How often a proposal is read again because the replica changed meanwhile.
 const READS_AT_MOST: usize = 3;
+
+/// The most bytes of present values (`old`) one list holds. A program that
+/// proposes little over long texts would else fill the one line the whole list
+/// travels in (`MAX_LINE_BYTES`, 4 MiB), and nothing could be decided.
+const NOW_BUDGET: usize = 512 * 1024;
+/// The most bytes of the list itself, well below that line.
+const LIST_BUDGET: usize = 3 * 1024 * 1024;
 
 /// What a node calls the revision an edge's ends are held to.
 const LIFECYCLE: &str = "lifecycle_revision";
@@ -125,13 +133,15 @@ pub fn status_of(row: &ProposalRow, now_ms: u64) -> WireProposalStatus {
 
 /// Renders a proposal's operations, per-kind operation counts, optional
 /// `event_time_ms`, recomputed proposal digest, and whether every referenced
-/// entity name resolved and the digest was computed.
+/// entity name resolved and the digest was computed. What is there now is read
+/// for an `open` one alone: beside a decided one it would tell nothing true.
 #[must_use]
 pub fn render(
     domain: &str,
     row: &ProposalRow,
     client: &GraphClient,
-    _now_ms: u64,
+    source: &Source,
+    open: bool,
 ) -> (
     Vec<WireOperationVm>,
     Vec<WireKindCountVm>,
@@ -150,10 +160,17 @@ pub fn render(
     let mut operations = Vec::with_capacity(ops.len());
     let mut counts: Vec<WireKindCountVm> = Vec::new();
     let mut all_names_resolved = true;
+    let mut places = Places::of(source);
 
     for op in ops {
-        let (rendered_op, op_resolved) =
-            render_operation(op, &created, &summary_ids, client, &mut node_cache);
+        let (mut rendered_op, op_resolved) =
+            render_operation(op, &created, &summary_ids, client, &mut node_cache, open);
+        if open {
+            texts_there(op, &created, source, &mut rendered_op);
+            mentioned(&mut rendered_op, &created, client, &mut node_cache);
+            places.say(&created, &mut rendered_op);
+            rendered_op.ends_private = places.ends_private(op, &rendered_op).then_some(true);
+        }
         if !op_resolved {
             all_names_resolved = false;
         }
@@ -215,13 +232,16 @@ pub fn wire_proposals_from(
             .and_then(|rows| rows.into_iter().find(|r| r.revision == entry.revision));
 
         let vm = if let Some(row) = row {
-            let ((mut operations, counts, event_time_ms, digest, complete), together) =
-                of_one_moment(source, || render(&entry.domain, &row, &client, now_ms));
-            if !together {
-                not_together(&mut operations);
-            }
             let status = status_of(&row, now_ms);
-            let approvable = matches!(status, WireProposalStatus::Open) && complete;
+            let open = matches!(status, WireProposalStatus::Open);
+            let (operations, counts, event_time_ms, digest, complete) =
+                of_one_moment(source, || {
+                    render(&entry.domain, &row, &client, source, open)
+                });
+            let gated_by = (entry.gated && open)
+                .then(|| graph_gate(&row.change, &operations, &*host.facts(&domain_ref)))
+                .flatten();
+            let approvable = open && complete;
             WireProposalVm {
                 module: GRAPH.to_owned(),
                 proposal_id: entry.proposal_id,
@@ -239,6 +259,8 @@ pub fn wire_proposals_from(
                 digest,
                 hand_in: None,
                 approvable,
+                gated_by,
+                left_out: None,
             }
         } else {
             unread(GRAPH, entry)
@@ -247,14 +269,95 @@ pub fn wire_proposals_from(
         entries.push(vm);
     }
 
-    WireProposalsVm { entries }
+    WireProposalsVm {
+        entries: within_budget(entries, NOW_BUDGET, LIST_BUDGET),
+        failed: None,
+    }
 }
 
-/// What `read` answers, and whether nothing in `source`'s replica changed
-/// while it read: what stands on one card is of one moment. It is read again
-/// a few times where something did. A replica that does not tell its revision
-/// is left to the revisions each operation relies on ([`moved_since`]).
-pub(crate) fn of_one_moment<T>(source: &Source, mut read: impl FnMut() -> T) -> (T, bool) {
+/// `entries` in no more than `list` bytes, `now` of them for present values,
+/// so that the list can always be read and every open change at least be
+/// rejected. The newest come first in both. What is there now is left out first,
+/// for the card has words for that; then of an open change its operations, and
+/// it can no longer be approved here; and last a decided one goes whole.
+pub(crate) fn within_budget(
+    mut entries: Vec<WireProposalVm>,
+    now: usize,
+    list: usize,
+) -> Vec<WireProposalVm> {
+    let mut left = now;
+    for value in entries
+        .iter_mut()
+        .flat_map(|entry| &mut entry.operations)
+        .flat_map(|operation| &mut operation.values)
+    {
+        match value.old.as_ref().map(String::len) {
+            Some(bytes) if bytes > left => value.old = None,
+            Some(bytes) => left -= bytes,
+            None => {}
+        }
+    }
+    let bytes = |entry: &WireProposalVm| serde_json::to_string(entry).map_or(0, |text| text.len());
+    let is_open = |entry: &WireProposalVm| matches!(entry.status, WireProposalStatus::Open);
+    let mut left = list;
+    for entry in entries.iter_mut().filter(|entry| is_open(entry)) {
+        let mut weighs = bytes(entry);
+        if weighs > left {
+            entry.operations.clear();
+            entry.approvable = false;
+            entry.left_out = Some(true);
+            weighs = bytes(entry);
+        }
+        left = left.saturating_sub(weighs);
+    }
+    entries.retain(|entry| {
+        let weighs = bytes(entry);
+        let stays = is_open(entry) || weighs <= left;
+        if stays && !is_open(entry) {
+            left -= weighs;
+        }
+        stays
+    });
+    entries
+}
+
+/// Why a graph change was gated, by the gate itself over what this device holds
+/// now. What is private is asked first, as the wire does.
+fn graph_gate(
+    change: &Value,
+    operations: &[WireOperationVm],
+    facts: &dyn keeper_runtime_api::Facts,
+) -> Option<WireGatedBy> {
+    if operations.iter().any(|op| op.ends_private == Some(true)) {
+        return Some(WireGatedBy::Private);
+    }
+    match wire_gate(change, facts) {
+        Gate::ProposeOnly(reason) if reason.starts_with("unknown_") => Some(WireGatedBy::Unknown),
+        Gate::ProposeOnly(_) => Some(WireGatedBy::Rules),
+        _ => None,
+    }
+}
+
+/// Why a file's change was gated: only what replaces a file is, by where that
+/// waits, or because it is private. The mark may stand in the file's own text,
+/// which nothing here reads: where it does not wait in the inbox, that is it.
+fn file_gate(operations: &[WireOperationVm], source: &Source) -> Option<WireGatedBy> {
+    let replaced = operations.iter().find(|op| op.kind == "replace")?;
+    let id = &replaced.names.first()?.id;
+    let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
+    match graph.waits_in_inbox(FileAt::Entry(id)) {
+        Some(true) => Some(WireGatedBy::Inbox),
+        Some(false) => Some(WireGatedBy::Private),
+        None => None,
+    }
+}
+
+/// What `read` answers, as of one moment: it is read again a few times where
+/// something in `source`'s replica changed meanwhile. A drive that goes on
+/// syncing is no reason to keep anybody from answering: whether the change still
+/// fits is told by the revisions each operation relies on ([`moved_since`]), and
+/// the list is read again in two seconds.
+pub(crate) fn of_one_moment<T>(source: &Source, mut read: impl FnMut() -> T) -> T {
     let at = || {
         source
             .replica
@@ -267,20 +370,260 @@ pub(crate) fn of_one_moment<T>(source: &Source, mut read: impl FnMut() -> T) -> 
     for turn in 1..=READS_AT_MOST {
         let after = at();
         if after == before {
-            return (answer, true);
+            break;
         }
         if turn < READS_AT_MOST {
             before = after;
             answer = read();
         }
     }
-    (answer, false)
+    answer
 }
 
-/// The card says of every operation that it may stand otherwise by now.
-fn not_together(operations: &mut [WireOperationVm]) {
-    for operation in operations {
-        operation.changed_since_proposed = true;
+/// Where the things a change names lie: the collections above each, with what
+/// is marked `private` there and the rules written for them.
+struct Places<'a> {
+    source: &'a Source,
+    /// By a node's id; `None`: this device does not hold it.
+    known: HashMap<String, Option<Place>>,
+}
+
+#[derive(Clone)]
+struct Place {
+    folder: Option<String>,
+    private: bool,
+    rules: WireRulesHere,
+}
+
+/// How far up is looked: as deep as the contract lets collections lie.
+const LEVELS: u32 = 64;
+
+/// A node and every collection above it, each with its tags and whether a rule
+/// is written for it.
+const ABOVE: &str = "WITH RECURSIVE up(id, depth) AS ( \
+      SELECT id, 0 FROM kg_nodes WHERE graph = ?1 AND id = ?2 \
+      UNION SELECT e.from_id, up.depth + 1 FROM up JOIN kg_edges e ON e.to_id = up.id \
+       WHERE e.graph = ?1 AND e.type = 'contains' AND e.lifecycle = 'active' AND up.depth < ?3) \
+    SELECT up.depth AS depth, n.title AS title, \
+      (SELECT json_group_array(t.text) FROM kg_node_tags m JOIN kg_tags t ON t.id = m.tag_id \
+        WHERE m.graph = ?1 AND m.node_id = up.id) AS tags, \
+      EXISTS (SELECT 1 FROM kg_edges g JOIN kg_nodes r ON r.id = g.from_id \
+        WHERE g.graph = ?1 AND g.to_id = up.id AND g.type = 'guidance_scope' \
+          AND g.lifecycle = 'active' AND r.kind = 'Guidance' AND r.lifecycle = 'active') AS rules \
+    FROM up JOIN kg_nodes n ON n.id = up.id";
+
+impl<'a> Places<'a> {
+    fn of(source: &'a Source) -> Self {
+        Self {
+            source,
+            known: HashMap::new(),
+        }
+    }
+
+    fn place(&mut self, id: &str) -> Option<Place> {
+        if let Some(known) = self.known.get(id) {
+            return known.clone();
+        }
+        let place = self.look(id);
+        self.known.insert(id.to_owned(), place.clone());
+        place
+    }
+
+    fn look(&self, id: &str) -> Option<Place> {
+        let params = [
+            Value::from(self.source.database.clone()),
+            Value::from(id),
+            Value::from(LEVELS),
+        ];
+        let rows = self.source.replica.query(ABOVE, &params).ok()?;
+        if rows.is_empty() {
+            return None;
+        }
+        let depth = |row: &Map<String, Value>| whole(row.get("depth")).unwrap_or(0);
+        let ruled = |row: &&Map<String, Value>| whole(row.get("rules")) == Some(1);
+        let marked = |row: &Map<String, Value>| {
+            let tags = row.get("tags").and_then(Value::as_str).unwrap_or("[]");
+            let tags: Vec<String> = serde_json::from_str(tags).unwrap_or_default();
+            tags.iter().any(|tag| is_private(tag))
+        };
+        let mut above = rows.iter().filter(|row| depth(row) == 1);
+        // Of several nobody could say which one is meant.
+        let folder = match (above.next(), above.next()) {
+            (Some(only), None) => row_text(only, "title"),
+            _ => None,
+        };
+        let rules = match rows.iter().filter(ruled).map(depth).min() {
+            Some(0) => WireRulesHere::Own,
+            Some(_) => WireRulesHere::Above,
+            None => WireRulesHere::None,
+        };
+        Some(Place {
+            folder,
+            private: rows.iter().any(marked),
+            rules,
+        })
+    }
+
+    /// Give everything `operation` names its place. What the change makes has
+    /// none yet.
+    fn say(&mut self, created: &HashMap<String, Created>, operation: &mut WireOperationVm) {
+        let ends = operation
+            .edges
+            .iter_mut()
+            .flat_map(|edge| [&mut edge.from, &mut edge.to]);
+        let names = operation.names.iter_mut().chain(&mut operation.mentions);
+        for name in names.chain(ends) {
+            if created.contains_key(&name.id) {
+                continue;
+            }
+            if let Some(place) = self.place(&name.id) {
+                name.folder = place.folder;
+                name.rules = Some(place.rules);
+            }
+        }
+    }
+
+    fn is_private(&mut self, id: &str) -> bool {
+        self.place(id).is_some_and(|place| place.private)
+    }
+
+    /// Whether `op` takes the mark away, or something out of a place with it.
+    fn ends_private(&mut self, op: &Value, operation: &WireOperationVm) -> bool {
+        match operation.kind.as_str() {
+            "remove_tag" => op
+                .get("tag")
+                .and_then(Value::as_str)
+                .is_some_and(is_private),
+            "archive_edge" => operation
+                .edges
+                .iter()
+                .any(|edge| edge.edge_type == "contains" && self.is_private(&edge.from.id)),
+            _ => false,
+        }
+    }
+
+    /// The place of a file's entry: of its own node, and of those of the folders
+    /// it lies in.
+    fn of_entry(&mut self, entry: &str) -> Option<Place> {
+        let mut found: Option<Place> = None;
+        let mut current = entry.to_owned();
+        for depth in 0..PATH_DEPTH_MAX {
+            let row = entry_row(self.source, &current)?;
+            let nodes = self.source.replica.query(
+                "SELECT node_id FROM kg_file_refs WHERE entry_id = ?1",
+                &[Value::from(current.clone())],
+            );
+            let nodes = nodes.unwrap_or_default();
+            for node in nodes.iter().filter_map(|row| row_text(row, "node_id")) {
+                let Some(place) = self.place(&node) else {
+                    continue;
+                };
+                let rules = match (depth, place.rules) {
+                    (0, rules) => rules,
+                    (_, WireRulesHere::None) => WireRulesHere::None,
+                    _ => WireRulesHere::Above,
+                };
+                let known = found.get_or_insert(Place {
+                    folder: None,
+                    private: false,
+                    rules: WireRulesHere::None,
+                });
+                known.private |= place.private;
+                if known.rules == WireRulesHere::None {
+                    known.rules = rules;
+                }
+            }
+            let parent = row_text(&row, "parent_id")?;
+            if parent == current {
+                break;
+            }
+            current = parent;
+        }
+        found
+    }
+}
+
+/// The texts that stand already on what a `create_content` adds one to, as
+/// `old` of its `body`: a list, for agents are given no rule that has two.
+/// `None` of a node this device does not hold; of one the same change makes there
+/// is none to tell.
+fn texts_there(
+    op: &Value,
+    created: &HashMap<String, Created>,
+    source: &Source,
+    operation: &mut WireOperationVm,
+) {
+    if operation.kind != "create_content" {
+        return;
+    }
+    let owner = op.get("owner_node_id").and_then(Value::as_str);
+    let Some(owner) = owner.filter(|owner| !created.contains_key(*owner)) else {
+        return;
+    };
+    let params = [
+        Value::from(source.database.clone()),
+        Value::from(owner.to_owned()),
+    ];
+    let held = "SELECT 1 AS one FROM kg_nodes WHERE graph = ?1 AND id = ?2";
+    if !matches!(source.replica.query(held, &params), Ok(rows) if !rows.is_empty()) {
+        return;
+    }
+    let texts = "SELECT body FROM kg_contents WHERE graph = ?1 AND owner_node_id = ?2 ORDER BY id";
+    let Ok(rows) = source.replica.query(texts, &params) else {
+        return;
+    };
+    let bodies: Vec<Value> = rows
+        .into_iter()
+        .filter_map(|mut row| match row.remove("body")? {
+            Value::String(text) => serde_json::from_str(&text).ok(),
+            body => Some(body),
+        })
+        .collect();
+    for value in &mut operation.values {
+        if value.field == "body" {
+            value.old = Some(Value::Array(bodies.clone()).to_string());
+        }
+    }
+}
+
+/// Name what the values of `operation` say by an id alone: the file that a text
+/// is taken from, now or then, and what a description was made from.
+fn mentioned(
+    operation: &mut WireOperationVm,
+    created: &HashMap<String, Created>,
+    client: &GraphClient,
+    node_cache: &mut HashMap<String, Option<NodeView>>,
+) {
+    let mut ids: Vec<String> = Vec::new();
+    for value in &operation.values {
+        for text in [Some(&value.new), value.old.as_ref()].into_iter().flatten() {
+            let Ok(read) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            let bodies = match (value.field.as_str(), &read) {
+                ("body", Value::Array(bodies)) => bodies.as_slice(),
+                ("body", _) => std::slice::from_ref(&read),
+                ("description_source", Value::String(id)) => {
+                    ids.push(id.clone());
+                    continue;
+                }
+                _ => continue,
+            };
+            let from = |body: &Value| {
+                let id = body.get("reference")?.get("resource_node_id")?;
+                Some(id.as_str()?.to_owned())
+            };
+            ids.extend(bodies.iter().filter_map(from));
+        }
+    }
+    for id in ids {
+        if operation.mentions.iter().all(|name| name.id != id) {
+            let mut name = resolve_name(&id, EntityKind::Node, created, client, node_cache);
+            if name.title.is_none() {
+                name.title = lookup_content_title(client, created, node_cache, &id);
+            }
+            operation.mentions.push(name);
+        }
     }
 }
 
@@ -304,6 +647,8 @@ fn unread(module: &str, entry: WireProposalRecord) -> WireProposalVm {
         digest: String::new(),
         hand_in: None,
         approvable: false,
+        gated_by: None,
+        left_out: None,
     }
 }
 
@@ -342,7 +687,7 @@ fn node_name(source: &Source, id: &str) -> WireNameVm {
         id: id.to_owned(),
         title: text("title"),
         kind: text("kind"),
-        verified: None,
+        ..WireNameVm::default()
     }
 }
 
@@ -457,7 +802,7 @@ pub(crate) fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, b
             id: id.to_owned(),
             title,
             kind: text("kind").map(str::to_owned).or_else(|| here("kind")),
-            verified: None,
+            ..WireNameVm::default()
         });
     }
     let parent = text("parent_id");
@@ -471,7 +816,7 @@ pub(crate) fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, b
             id: parent.to_owned(),
             title,
             kind: of("kind"),
-            verified: None,
+            ..WireNameVm::default()
         });
     }
     // The revision it relies on, and the one the entry is at here. Another one
@@ -536,6 +881,19 @@ pub(crate) fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, b
     )
 }
 
+/// Give what a file's operation names its place, and say whether a move takes it
+/// out of one that is private.
+fn file_places(places: &mut Places<'_>, operation: &mut WireOperationVm) {
+    let mut found = Vec::new();
+    for name in &mut operation.names {
+        let place = places.of_entry(&name.id);
+        name.rules = place.as_ref().map(|place| place.rules);
+        found.push(place.is_some_and(|place| place.private));
+    }
+    let leaves = operation.kind == "move" && matches!(found[..], [true, false]);
+    operation.ends_private = leaves.then_some(true);
+}
+
 /// A file proposal's entry (story 123.7): its revision's row in the
 /// replica's `files_proposals`, every operation of its change shown.
 /// Approve is offered while it is open, every name resolves and the change
@@ -578,19 +936,29 @@ fn file_vm(entry: WireProposalRecord, source: &Source, now_ms: u64) -> WirePropo
     let mut complete = ops.is_some_and(|ops| !ops.is_empty());
     let mut operations = Vec::new();
     let mut counts = Vec::new();
-    let (read, together) = of_one_moment(source, || {
+    let open = matches!(status, WireProposalStatus::Open);
+    let read = of_one_moment(source, || {
+        let mut places = Places::of(source);
         ops.into_iter()
             .flatten()
-            .map(|op| file_operation(op, source))
+            .map(|op| {
+                let (mut rendered, resolved) = file_operation(op, source);
+                if open {
+                    file_places(&mut places, &mut rendered);
+                } else {
+                    rendered
+                        .values
+                        .iter_mut()
+                        .for_each(|value| value.old = None);
+                }
+                (rendered, resolved)
+            })
             .collect::<Vec<_>>()
     });
     for (rendered, resolved) in read {
         complete &= resolved;
         increment_count(&mut counts, &rendered.kind);
         operations.push(rendered);
-    }
-    if !together {
-        not_together(&mut operations);
     }
     let hand_in = entry.hand_in.as_ref().map(|hand_in| WireHandInVm {
         place: hand_in.place.as_deref().map(|id| node_name(source, id)),
@@ -616,7 +984,11 @@ fn file_vm(entry: WireProposalRecord, source: &Source, now_ms: u64) -> WirePropo
         .to_owned();
     WireProposalVm {
         module: FILES.to_owned(),
-        approvable: matches!(status, WireProposalStatus::Open) && complete,
+        approvable: open && complete,
+        gated_by: (entry.gated && open)
+            .then(|| file_gate(&operations, source))
+            .flatten(),
+        left_out: None,
         proposal_id: entry.proposal_id,
         revision: entry.revision,
         server: entry.server,
@@ -795,6 +1167,7 @@ fn render_operation(
     summary_ids: &HashSet<&str>,
     client: &GraphClient,
     node_cache: &mut HashMap<String, Option<NodeView>>,
+    open: bool,
 ) -> (WireOperationVm, bool) {
     let Some(obj) = op.as_object() else {
         return (
@@ -817,8 +1190,19 @@ fn render_operation(
     let names = extract_names(kind, obj, created, client, node_cache);
     let all_resolved = names.iter().all(|name| name.title.is_some());
     let edges = edges_of(kind, obj, client);
-    let values = extract_values(kind, obj, summary_ids, edges.first(), client, node_cache);
-    let changed_since_proposed = moved_since(kind, obj, &edges, client, node_cache);
+    let mut values = extract_values(
+        kind,
+        obj,
+        summary_ids,
+        edges.first(),
+        client,
+        node_cache,
+        open,
+    );
+    if !open {
+        values.iter_mut().for_each(|value| value.old = None);
+    }
+    let changed_since_proposed = open && moved_since(kind, obj, &edges, client, node_cache);
     let edges = named_edges(kind, obj, &edges, created, client, node_cache);
 
     (
@@ -1037,6 +1421,7 @@ fn extract_values(
     edge: Option<&Map<String, Value>>,
     client: &GraphClient,
     node_cache: &mut HashMap<String, Option<NodeView>>,
+    open: bool,
 ) -> Vec<WireValueVm> {
     let mut fields: Vec<(&String, &Value)> = obj
         .iter()
@@ -1062,7 +1447,7 @@ fn extract_values(
         current_image
     };
     let body_now = |field: &str| {
-        let id = id_of(obj).filter(|_| kind == "update_content" && field == "body")?;
+        let id = id_of(obj).filter(|_| open && kind == "update_content" && field == "body")?;
         let content = client.get_content(id, true).ok()??;
         content.get(field).map(Value::to_string)
     };

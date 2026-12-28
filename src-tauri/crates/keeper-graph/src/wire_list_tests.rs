@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use keeper_files_api::wire::WireOp;
-use keeper_graph_api::{WireNameVm, WireOperationVm, WireProposalsVm};
+use keeper_graph_api::{
+    WireGatedBy, WireNameVm, WireOperationVm, WireProposalVm, WireProposalsVm, WireRulesHere,
+};
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
 use keeper_testkit::scripted::Scripted;
@@ -20,7 +22,8 @@ use crate::protocol::change::{Absorbed, Change, ChangeOp, CheckedContent, Checke
 use crate::protocol::change::{MergeEdge, NodeFields};
 use crate::protocol::tag::normalise;
 use crate::protocol::wire::ProposalRow;
-use crate::wire_list::{file_operation, of_one_moment, render};
+use crate::wire_host::{GraphWireHost, HeldDomain, WireProposalRecord};
+use crate::wire_list::{file_operation, of_one_moment, render, wire_proposals_from, within_budget};
 
 /// An id of the tests: `01JF…` and two digits.
 fn id(n: u32) -> String {
@@ -115,7 +118,8 @@ impl Rig {
             decided_by: None,
             decided_event_id: None,
         };
-        render("tgdrive", &row, &GraphClient::new(self.source.clone()), 1).0
+        let client = GraphClient::new(self.source.clone());
+        render("tgdrive", &row, &client, &self.source, true).0
     }
 
     fn one(&self, op: &Value) -> WireOperationVm {
@@ -666,12 +670,15 @@ fn a_card_is_read_again_until_nothing_changed_while_it_was_read() {
     let count = |moves| {
         rig.scripted.set_moves(moves);
         let mut reads = 0;
-        let (_, together) = of_one_moment(&rig.source, || reads += 1);
-        (reads, together)
+        of_one_moment(&rig.source, || {
+            reads += 1;
+            reads
+        })
     };
-    assert_eq!(count(0), (1, true));
-    assert_eq!(count(1), (2, true));
-    assert_eq!(count(9), (3, false));
+    assert_eq!(count(0), 1);
+    assert_eq!(count(1), 2);
+    // A drive that goes on syncing keeps nobody from an answer: the last is as good as any.
+    assert_eq!(count(9), 3);
 }
 
 /// A `keeperd` of before says none of it, and its answer is still read: nothing is known, not nothing.
@@ -690,4 +697,348 @@ fn the_answer_of_an_older_keeperd_is_read() {
     assert!(op.edges.is_empty() && op.creates.is_none());
     // And one that says nothing new says it as before.
     assert_eq!(serde_json::to_value(&read).unwrap(), older);
+}
+
+// ── What the first review asked for ─────────────────────────────────────────────────────────
+
+impl Rig {
+    /// Rows of the graph as a sync leaves them; the client's own reads find them too.
+    fn rows(&self, table: &str, rows: &[Value]) {
+        let ops = rows.iter().map(|row| {
+            let mut values = map(json!({
+                "graph": "tgdrive", "created_event_id": "e", "updated_event_id": "e",
+                "author_actor": "server", "author_client": "server",
+            }));
+            values.extend(map(row.clone()));
+            if table == "kg_node_tags" {
+                values.remove("updated_event_id");
+            }
+            RowOp::Upsert {
+                table: table.to_owned(),
+                values,
+                base_version: None,
+            }
+        });
+        self.scripted.mutate(ops.collect()).unwrap();
+    }
+
+    fn held(&self, n: u32, kind: &str, title: &str) {
+        self.node(n, kind, title, json!({}));
+        self.rows(
+            "kg_nodes",
+            &[
+                json!({"id": id(n), "kind": kind, "title": title, "description": null,
+                     "description_source_id": null, "properties": "{}", "lifecycle": "active",
+                     "merged_into_id": null, "revision": "4", "lifecycle_revision": "2"}),
+            ],
+        );
+    }
+
+    fn tie(&self, n: u32, edge_type: &str, from: u32, to: u32) {
+        self.edge(n, edge_type, from, to, json!({}));
+        self.rows(
+            "kg_edges",
+            &[
+                json!({"id": id(n), "from_id": id(from), "to_id": id(to), "type": edge_type,
+                     "properties": "{}", "lifecycle": "active", "revision": "4"}),
+            ],
+        );
+    }
+
+    fn tag(&self, n: u32, node: u32, text: &str) {
+        let tag = json!({"id": id(n), "text": text, "label": null, "revision": "1"});
+        self.rows("kg_tags", &[tag]);
+        let has = json!({"id": id(n + 100), "node_id": id(node), "tag_id": id(n)});
+        self.rows("kg_node_tags", &[has]);
+    }
+
+    /// Two folders `Notes`: one in `Archive`, one in `Home`, and `Diary` in the private `Private`.
+    fn home(&self) {
+        for (n, title) in [(2, "Notes"), (3, "Notes"), (4, "Archive"), (5, "Home")] {
+            self.held(n, "Collection", title);
+        }
+        self.held(6, "Collection", "Private");
+        self.held(7, "Resource", "Diary");
+        self.held(8, "Guidance", "Rules of Home");
+        for (n, from, to) in [(20, 4, 2), (21, 5, 3), (22, 6, 7)] {
+            self.tie(n, "contains", from, to);
+        }
+        self.tie(23, "guidance_scope", 8, 5);
+        self.tag(40, 6, "private/family");
+    }
+}
+
+impl Rig {
+    fn host(&self) -> GraphWireHost {
+        let held = HeldDomain {
+            domain: keeper_runtime_api::DomainRef::new("https://hq.example", "tgdrive"),
+            source: self.source.clone(),
+        };
+        GraphWireHost::new(
+            || keeper_runtime_api::WirePolicy::closed(keeper_runtime_api::Listener::App),
+            vec![held],
+            |_: &keeper_runtime_api::DomainRef| Ok(()),
+            self._dir.path().to_path_buf(),
+            Arc::new(|| 1),
+        )
+    }
+
+    /// Why the change of `op`, sent under `Apply as mine`, waits.
+    fn waits_by(&self, op: &Value) -> Option<WireGatedBy> {
+        let row = map(json!({
+            "id": format!("{}/1", id(90)), "proposal_id": id(90), "revision": "1", "status": "open",
+            "reason": null, "digest": "a".repeat(64), "change": {"ops": [op]}, "reviewers": ["ana"],
+            "expires_at_ms": null, "proposer_actor": "ana", "created_at_ms": 1, "decided_at_ms": null,
+            "decided_by": null, "decided_event_id": null,
+        }));
+        let key = format!("graph.proposal:{}", id(90));
+        self.scripted.set_answer(&key, vec![row]);
+        let record = json!({
+            "proposal_id": id(90), "revision": "1", "digest": "d", "server": "https://hq.example",
+            "domain": "tgdrive", "at_ms": 1, "expires_at_ms": null, "door": "mcp", "bytes": 10,
+            "gated": true,
+        });
+        let record: WireProposalRecord = serde_json::from_value(record).unwrap();
+        let list = wire_proposals_from(&self.host(), vec![record], 1);
+        list.entries[0].gated_by
+    }
+}
+
+fn archive_edge(n: u32) -> Value {
+    json!({"op": "archive_edge", "id": id(n), "expected_revision": "4",
+           "from_lifecycle_revision": "2", "to_lifecycle_revision": "2"})
+}
+
+fn merge(target: u32, absorbed: u32) -> Value {
+    json!({"op": "merge_nodes", "target_id": id(target), "target_revision": "4",
+           "absorbed": [{"id": id(absorbed), "expected_revision": "4"}], "edges": []})
+}
+
+#[test]
+fn two_of_one_name_are_told_apart_by_the_folder_each_lies_in() {
+    let rig = rig();
+    rig.home();
+    let folders = |op: &Value| -> Vec<Option<String>> {
+        let vm = rig.one(op);
+        vm.names.into_iter().map(|name| name.folder).collect()
+    };
+    let (home, archive) = (Some(text("Home")), Some(text("Archive")));
+    assert_eq!(folders(&merge(3, 2)), [home.clone(), archive.clone()]);
+    // In two of them nobody could say which is meant, and the top of a drive lies in none.
+    rig.tie(24, "contains", 5, 2);
+    assert_eq!(folders(&merge(2, 3)), [None, home]);
+    assert_eq!(folders(&merge(5, 4)), [None, None]);
+    // An end of an edge has it as well, and what the change makes has none yet.
+    let out = rig.one(&archive_edge(21));
+    assert_eq!(out.edges[0].to.folder.as_deref(), Some("Home"));
+    let made = rig.card(&json!([
+        {"op": "create_node", "id": id(2), "kind": "Collection", "title": "Notes",
+         "description": null, "properties": {}},
+        {"op": "add_tag", "node_id": id(2), "tag": "a", "expected_revision": null},
+    ]));
+    assert_eq!(
+        (&made[1].names[0].folder, made[1].names[0].rules),
+        (&None, None)
+    );
+}
+
+#[test]
+fn a_text_beside_another_says_the_ones_that_are_there() {
+    let rig = rig();
+    rig.home();
+    let add = |owner: u32| {
+        let op = json!({"op": "create_content", "id": id(33), "owner_node_id": id(owner),
+                        "body": {"inline_text": "Greet people politely."}});
+        value(&rig.one(&op), "body").old.clone()
+    };
+    assert_eq!(add(8).as_deref(), Some("[]"));
+    let body = json!({"inline_text": "Never send anything from here"});
+    let there = json!({"id": id(30), "owner_node_id": id(8), "revision": "1",
+                       "body": body.to_string()});
+    rig.rows("kg_contents", &[there]);
+    assert_eq!(json_of(add(8).as_ref()), json!([body]));
+    assert_eq!(add(99), None, "of what is not held here nothing is claimed");
+}
+
+#[test]
+fn a_file_a_text_is_taken_from_is_named_and_one_not_held_has_no_title() {
+    let rig = rig();
+    rig.home();
+    rig.content(30, 2, "Slack water at ten");
+    let from = |n: u32| {
+        rig.one(
+            &json!({"op": "update_content", "id": id(30), "owner_node_id": id(2),
+            "expected_revision": "4",
+            "body": {"reference": {"resource_node_id": id(n), "observed_revision": "4"}}}),
+        )
+    };
+    let held = from(7);
+    assert_eq!(held.mentions.len(), 1);
+    assert_eq!(held.mentions[0].title.as_deref(), Some("Diary"));
+    assert_eq!(from(99).mentions[0].title, None);
+}
+
+#[test]
+fn what_stops_being_private_says_so_by_the_contract_s_own_rule() {
+    let rig = rig();
+    rig.home();
+    let untag = |tag: &str| {
+        let op =
+            json!({"op": "remove_tag", "node_id": id(7), "tag": tag, "expected_revision": "4"});
+        rig.one(&op).ends_private
+    };
+    for tag in ["private", "Private", "private/client"] {
+        assert_eq!(untag(tag), Some(true), "{tag}");
+    }
+    for tag in ["privateer", "work/private"] {
+        assert_eq!(untag(tag), None, "{tag}");
+    }
+    assert_eq!(
+        rig.one(&archive_edge(22)).ends_private,
+        Some(true),
+        "out of a private folder"
+    );
+    assert_eq!(
+        rig.one(&archive_edge(21)).ends_private,
+        None,
+        "out of an open one"
+    );
+    // The mark may stand further up.
+    rig.held(9, "Resource", "Letter");
+    rig.tie(25, "contains", 2, 9);
+    rig.tie(26, "contains", 6, 2);
+    assert_eq!(rig.one(&archive_edge(25)).ends_private, Some(true));
+}
+
+#[test]
+fn a_change_kept_under_apply_says_which_rule_kept_it() {
+    let rig = rig();
+    rig.home();
+    let archive = |n: u32| json!({"op": "archive_node", "id": id(n), "expected_revision": "4"});
+    assert_eq!(rig.waits_by(&archive(8)), Some(WireGatedBy::Rules));
+    assert_eq!(rig.waits_by(&archive(99)), Some(WireGatedBy::Unknown));
+    assert_eq!(rig.waits_by(&archive_edge(22)), Some(WireGatedBy::Private));
+    // An ordinary one by now: nobody can say any more, and nothing is made up.
+    assert_eq!(rig.waits_by(&archive(2)), None);
+}
+
+#[test]
+fn a_place_says_whether_rules_are_written_for_it_or_above_it() {
+    let rig = rig();
+    rig.home();
+    let rules = |n: u32| {
+        let op = json!({"op": "archive_node", "id": id(n), "expected_revision": "4"});
+        rig.one(&op).names[0].rules
+    };
+    assert_eq!(rules(5), Some(WireRulesHere::Own));
+    assert_eq!(rules(3), Some(WireRulesHere::Above));
+    assert_eq!(rules(2), Some(WireRulesHere::None));
+    assert_eq!(rules(99), None);
+}
+
+/// A proposal of the list, `bytes` long in what is there now and what it would be.
+fn heavy(status: &str, now: usize, next: usize) -> WireProposalVm {
+    serde_json::from_value(json!({
+        "module": "graph", "proposalId": "p", "revision": "1", "server": "s", "domain": "tgdrive",
+        "madeAtMs": 1, "expiresAtMs": null, "door": "mcp", "status": status, "gated": false,
+        "eventTimeMs": null, "digest": "d", "approvable": status == "open", "counts": [],
+        "operations": [{"kind": "update_content", "names": [], "changedSinceProposed": false,
+            "values": [{"field": "body", "old": "o".repeat(now), "new": "n".repeat(next),
+                        "generated": false}]}],
+    }))
+    .unwrap()
+}
+
+fn weighs(entries: &[WireProposalVm]) -> usize {
+    serde_json::to_string(entries).unwrap().len()
+}
+
+#[test]
+fn a_list_at_the_edge_of_its_room_can_still_be_read_and_rejected() {
+    let now = |entries: &[WireProposalVm]| -> Vec<bool> {
+        let has = |entry: &WireProposalVm| entry.operations[0].values[0].old.is_some();
+        entries.iter().map(has).collect()
+    };
+    // What is there now goes first, from the older ones; exactly full is not too much.
+    let three = || {
+        vec![
+            heavy("open", 100, 1),
+            heavy("open", 100, 1),
+            heavy("open", 100, 1),
+        ]
+    };
+    assert_eq!(now(&within_budget(three(), 300, 9_000)), [true, true, true]);
+    assert_eq!(
+        now(&within_budget(three(), 299, 9_000)),
+        [true, true, false]
+    );
+
+    // Then a change's operations: it is not approved unread, and it can be rejected.
+    let open = || vec![heavy("open", 0, 2_000), heavy("open", 0, 2_000)];
+    let room = weighs(&open()[..1]) * 2;
+    let kept = within_budget(open(), 9_000, room);
+    assert!(kept
+        .iter()
+        .all(|entry| entry.approvable && entry.left_out.is_none()));
+    let kept = within_budget(open(), 9_000, room - 10);
+    let said = |entry: &WireProposalVm| (entry.approvable, entry.left_out, entry.operations.len());
+    assert_eq!(said(&kept[0]), (true, None, 1));
+    assert_eq!(said(&kept[1]), (false, Some(true), 0));
+    assert!(crate::wire_list::decide_input(&kept[1], true).is_err());
+    assert!(crate::wire_list::decide_input(&kept[1], false).is_ok());
+
+    // A decided one never takes the room of one that waits.
+    let mixed = vec![heavy("approved", 0, 2_000), heavy("open", 0, 2_000)];
+    let kept = within_budget(mixed, 9_000, room / 2 + 100);
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].approvable);
+}
+
+/// Thirteen small proposals over the same ten long texts (the review's own case) stay far below the
+/// one line of 4 MiB that the whole list travels in.
+#[test]
+fn small_proposals_over_long_texts_do_not_fill_the_line() {
+    let rig = rig();
+    rig.home();
+    let long = "x".repeat(32 * 1024);
+    let ops: Vec<Value> = (0..10)
+        .map(|n| {
+            rig.content(60 + n, 2, &long);
+            json!({"op": "update_content", "id": id(60 + n), "owner_node_id": id(2),
+                   "expected_revision": "4", "body": {"inline_text": "a"}})
+        })
+        .collect();
+    let records = |status: &str| -> Vec<WireProposalRecord> {
+        (0..13)
+            .map(|n| {
+                let row = map(json!({
+                    "id": format!("{}/1", id(200 + n)), "proposal_id": id(200 + n), "revision": "1",
+                    "status": status, "reason": null, "digest": "a".repeat(64),
+                    "change": {"ops": ops}, "reviewers": ["ana"], "expires_at_ms": null,
+                    "proposer_actor": "ana", "created_at_ms": 1, "decided_at_ms": null,
+                    "decided_by": null, "decided_event_id": null,
+                }));
+                let key = format!("graph.proposal:{}", id(200 + n));
+                rig.scripted.set_answer(&key, vec![row]);
+                serde_json::from_value(json!({
+                    "proposal_id": id(200 + n), "revision": "1", "digest": "d",
+                    "server": "https://hq.example", "domain": "tgdrive", "at_ms": n,
+                    "expires_at_ms": null, "door": "mcp", "bytes": 10, "gated": false,
+                }))
+                .unwrap()
+            })
+            .collect()
+    };
+    let host = rig.host();
+    let list = |status: &str| wire_proposals_from(&host, records(status), 1).entries;
+    let open = list("open");
+    assert_eq!(open.len(), 13);
+    assert!(open.iter().all(|entry| entry.left_out.is_none()));
+    assert!(weighs(&open) < 1024 * 1024, "{}", weighs(&open));
+    // And of those that are decided nothing is said of what is there now.
+    let olds = |entry: &WireProposalVm| {
+        let values = entry.operations.iter().flat_map(|op| &op.values);
+        values.filter(|value| value.old.is_some()).count()
+    };
+    assert_eq!(list("approved").iter().map(olds).sum::<usize>(), 0);
 }

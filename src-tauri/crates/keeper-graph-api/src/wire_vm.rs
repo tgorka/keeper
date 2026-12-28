@@ -43,6 +43,44 @@ pub struct WireNameVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verified: Option<bool>,
+    /// The collection it lies in, by its title, where that is one: what tells
+    /// it from another of the same title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub folder: Option<String>,
+    /// Whether rules that agents follow are written for it. `None`: not known
+    /// here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rules: Option<WireRulesHere>,
+}
+
+/// Whether rules that agents follow are written for a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WireRulesHere {
+    /// For this place itself.
+    Own,
+    /// For a collection it lies in, and so for it too.
+    Above,
+    None,
+}
+
+/// Why a change sent under `Apply as mine` waits all the same, by the gate's
+/// own rules as they answer now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WireGatedBy {
+    /// It changes a rule, the vocabulary, or where a rule counts.
+    Rules,
+    /// It touches something marked private.
+    Private,
+    /// It replaces a file that waits in the inbox.
+    Inbox,
+    /// It names something this device does not hold.
+    Unknown,
 }
 
 /// An edge an operation names, with the two things it joins.
@@ -100,6 +138,16 @@ pub struct WireOperationVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub creates: Option<String>,
+    /// What its values name by an id: the file a text is taken from, the source
+    /// of a description. Whether one resolves is not in `approvable`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<WireNameVm>>", optional)]
+    pub mentions: Vec<WireNameVm>,
+    /// It takes the mark `private` away, or takes something out of a place that
+    /// has it. A mark in a file's own text is not known here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ends_private: Option<bool>,
 }
 
 /// How many operations of one kind the change holds.
@@ -151,6 +199,15 @@ pub struct WireProposalVm {
     pub hand_in: Option<WireHandInVm>,
     /// Open, every name resolved, and the change readable.
     pub approvable: bool,
+    /// Why it was gated, where that can still be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub gated_by: Option<WireGatedBy>,
+    /// The list has no room for its operations, which are left out: it cannot
+    /// be read here, and so it is not `approvable`. It can be rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub left_out: Option<bool>,
 }
 
 /// What approving a result handed in ties its file to.
@@ -170,6 +227,11 @@ pub struct WireHandInVm {
 #[ts(export)]
 pub struct WireProposalsVm {
     pub entries: Vec<WireProposalVm>,
+    /// Why the list could not be read just now; `entries` are the last that
+    /// were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub failed: Option<String>,
 }
 
 /// One domain this device holds, as the wire's reach list offers it.

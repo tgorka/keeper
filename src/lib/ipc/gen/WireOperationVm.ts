@@ -27,4 +27,14 @@ edges?: Array<WireEdgeVm>,
 /**
  * The id of what it makes: other operations of the change name it by that.
  */
-creates?: string, };
+creates?: string, 
+/**
+ * What its values name by an id: the file a text is taken from, the source
+ * of a description. Whether one resolves is not in `approvable`.
+ */
+mentions?: Array<WireNameVm>, 
+/**
+ * It takes the mark `private` away, or takes something out of a place that
+ * has it. A mark in a file's own text is not known here.
+ */
+endsPrivate?: boolean, };

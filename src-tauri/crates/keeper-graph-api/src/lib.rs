@@ -73,9 +73,9 @@ pub use ui_vm::{
     GraphValueInput, GraphValueKind, GraphVersionEditVm,
 };
 pub use wire_vm::{
-    WireDecisionVm, WireEdgeVm, WireHandInVm, WireKindCountVm, WireNameVm, WireOperationVm,
-    WireProposalStatus, WireProposalVm, WireProposalsVm, WireReachVm, WireSettingsVm, WireValueVm,
-    WireVaultVm,
+    WireDecisionVm, WireEdgeVm, WireGatedBy, WireHandInVm, WireKindCountVm, WireNameVm,
+    WireOperationVm, WireProposalStatus, WireProposalVm, WireProposalsVm, WireReachVm,
+    WireRulesHere, WireSettingsVm, WireValueVm, WireVaultVm,
 };
 
 use keeper_runtime_api::{
