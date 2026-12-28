@@ -80,7 +80,7 @@ import {
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { type HeldFile, holdFile, keptTextsStore } from "@/lib/kept-texts";
-import { followPresses, heldSince, RIPE_MS } from "@/lib/presses";
+import { followPresses, heldSince, meantForAnother } from "@/lib/presses";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -1584,10 +1584,10 @@ export function LeafViewer({
       }
     } else {
       // The second click of two was for what led here, and may fall on `Discard`. A click without any press is a screen reader's.
-      const byPointer = (made as globalThis.MouseEvent).detail > 0;
+      const click = made as globalThis.MouseEvent;
       if (
-        byPointer
-          ? Date.now() - askedAtMs.current >= RIPE_MS
+        click.detail > 0
+          ? !meantForAnother(askedAtMs.current, click)
           : answered.current || !heldSince(askedAtMs.current)
       )
         return;

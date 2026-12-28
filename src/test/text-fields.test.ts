@@ -135,7 +135,7 @@ const NOTHING: Record<string, [number, string]> = {
   "components/graph-journey/chips.tsx": [1, SEARCH],
   "components/graph-journey/river-stone-face.tsx": [1, SEARCH],
   "components/graph-journey/search-bar.tsx": [1, SEARCH],
-  "components/layout/account-footer.tsx": [1, "typed to confirm that an account is removed"],
+  "components/account/account-dialogs.tsx": [1, "typed to confirm that an account is removed"],
   "components/layout/phone-search-surface.tsx": [1, SEARCH],
   "components/notes/attach-to-note-dialog.tsx": [1, SEARCH],
   "components/notes/editor/find-panel.tsx": [2, "a search in the note, and what replaces it"],

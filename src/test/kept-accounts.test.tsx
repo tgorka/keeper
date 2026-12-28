@@ -10,9 +10,11 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AccountDialogs } from "@/components/account/account-dialogs";
 import { ApprovalPane } from "@/components/approval/approval-pane";
 import { DraftsStoneBody } from "@/components/approval/drafts-stone-body";
 import { Composer } from "@/components/chat/composer";
@@ -21,6 +23,7 @@ import { NewGroup } from "@/components/chat/room-people/new-group";
 import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
 import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useSignOut } from "@/hooks/use-sign-out";
+import { signOutAct } from "@/lib/account-acts";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import * as ipc from "@/lib/ipc/client";
 import type { ConversationRoomVm } from "@/lib/ipc/gen/ConversationRoomVm";
@@ -245,6 +248,29 @@ describe.each(PLACES)("%s", (_, draw, field) => {
     act(() => accountsStore.getState().addAccount(account("a2", "@ana:h")));
     expect(await screen.findByRole("button", { name: "Unsaved text (1)" })).toBeVisible();
   });
+});
+
+it("goes with the archive wherever the sign-out is asked for: one dialog answers the menu and the map", async () => {
+  render(
+    <>
+      <Page>{edited()}</Page>
+      <AccountDialogs />
+    </>,
+  );
+  await settled();
+  type(message(), WORDS);
+  await pauses();
+  expect(kept()).toHaveLength(1);
+  // What a row of the menu and one of Options draw.
+  act(() => signOutAct(account("a", "@ana:h")).run());
+  const dialog = within(await screen.findByRole("alertdialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "…and delete this Account's archive" }));
+  type(dialog.getByRole("textbox", { name: "Type @ana:h to confirm deletion" }), "@ana:h");
+  fireEvent.click(dialog.getByRole("button", { name: "Sign out and delete archive" }));
+  await waitFor(() => expect(ipc.signOut).toHaveBeenCalledWith("a"));
+  await pauses(2_000);
+  expect(kept()).toEqual([]);
+  expect(list()).toBeNull();
 });
 
 it("does not stand in a program's draft for whoever signs in next", async () => {

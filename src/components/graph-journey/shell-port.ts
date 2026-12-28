@@ -23,6 +23,7 @@ import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
 import type { FileFrame } from "@/lib/viewers/file-frame";
 import type { OwnInBarProps } from "./commands/keepers-own";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
+import type { MenuPartProps } from "./context-menu";
 
 export type {
   AboutActivationToken,
@@ -296,6 +297,11 @@ export interface JourneyShell {
    * web, in a node's own window and on a phone and a tablet: no such button stands there, and Options lists the map's places.
    */
   placesList?(): Promise<ComponentType<PlacesListProps>>;
+  /**
+   * The person's accounts and their acts, a group of Options, which waits for it (E04-REQ-03). The app window alone brings it
+   * (`ground.tsx`), for its dialogs ask: the web and a node's own window load nothing of it, and a phone's and a tablet's drawer has them.
+   */
+  accounts?(): Promise<ComponentType<MenuPartProps>>;
   /** Puts what stands in the river out of reach, from the press that asks for that list until the answer is called. Given wherever the
    * list is, and not imported: what the map loads first keeps its size. */
   coverRiver?(view: Element | null): () => void;
