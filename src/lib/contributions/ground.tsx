@@ -31,6 +31,7 @@ import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { keepQuiet } from "@/lib/quiet";
+import { useComesBack } from "@/lib/room/comes-back";
 import {
   BarEnd,
   type RoomDoor,
@@ -666,6 +667,13 @@ function Whole({
   const lastIn = useRef<HTMLElement | null>(null);
   const now = useRef({ makesWay, onLeave });
   now.current = { makesWay, onLeave };
+  const focusIn = useCallback(() => {
+    const at = box.current?.contains(lastIn.current)
+      ? lastIn.current
+      : box.current?.querySelector<HTMLElement>("[data-view-home]");
+    at?.focus({ preventScroll: true });
+  }, []);
+  useComesBack(makesWay, focusIn);
   useLayoutEffect(() => {
     const mine: RoomHandle = {
       box: () => box.current,
@@ -676,14 +684,7 @@ function Whole({
         if (!now.current.makesWay) now.current.onLeave();
       },
       // Once what stood over it has gone.
-      focus: () =>
-        void requestAnimationFrame(() => {
-          const last = lastIn.current;
-          const at = box.current?.contains(last)
-            ? last
-            : box.current?.querySelector<HTMLElement>("[data-view-home]");
-          at?.focus({ preventScroll: true });
-        }),
+      focus: () => void requestAnimationFrame(focusIn),
       owns: ({ target }) =>
         !now.current.makesWay && target instanceof Node && box.current?.contains(target) === true,
     };
@@ -691,7 +692,7 @@ function Whole({
     return () => {
       if (handle.current === mine) handle.current = null;
     };
-  }, [handle]);
+  }, [handle, focusIn]);
   return (
     <div
       ref={box}

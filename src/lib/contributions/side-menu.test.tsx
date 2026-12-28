@@ -65,6 +65,7 @@ import {
   enterRow,
   list,
   onAWideMap,
+  ownBack,
   button as placesButton,
   press,
   standsOn,
@@ -582,6 +583,24 @@ describe("without the menu, by the keyboard alone", () => {
     expect(await screen.findByRole("list", { name: "Places" })).toBeInTheDocument();
     fireEvent.click(within(list() as HTMLElement).getByRole("button", { name: /^Files/ }));
     await waitFor(() => expect(primaryViewStore.getState().view).toBe("files"));
+  });
+
+  it("goes from `Places` by any other way too where no drive is, and nothing opens under the list", async () => {
+    drawShell({ drives: { domains: [] } });
+    await screen.findByText("No drive is on this device.");
+    tabTo(placesButton);
+    enterRow();
+    await screen.findByRole("list", { name: "Places" });
+    press("6", { altKey: true });
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe("notes"));
+    await waitFor(() => expect(list()).toBeNull());
+    // By the bar's own Back it is only closed.
+    fireEvent.click(placesButton());
+    await screen.findByRole("list", { name: "Places" });
+    expect(ownBack()).toHaveTextContent("Back to Notes");
+    press("ArrowLeft", { altKey: true });
+    await waitFor(() => expect(list()).toBeNull());
+    expect(primaryViewStore.getState().view).toBe("notes");
   });
 });
 

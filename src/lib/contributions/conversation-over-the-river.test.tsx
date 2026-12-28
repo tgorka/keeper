@@ -116,13 +116,14 @@ async function openHere(where: "here" | "stone" = "here") {
   });
   await waitFor(() => expect(shown()).toBe(true));
 }
-function drawConversing(asked: ShellAsked = {}) {
+function drawConversing({ domains, ...asked }: ShellAsked & { domains?: [] } = {}) {
   const companion = companionFake("on", Date.now(), threads);
   drawShell({
     can: { companionInside: true },
     drives: {
       answer: (operation, input) =>
         operation.startsWith("companion.") ? companion.call(operation, input) : undefined,
+      ...(domains && { domains }),
     },
     ...asked,
   });
@@ -448,6 +449,36 @@ describe("the keys of the conversation without the rail", () => {
     expect(back()).toHaveAccessibleName(/^Back to river/i);
     fireEvent.click(back());
     await waitFor(() => expect(view()).toBe(RIVER_VIEW));
+  });
+
+  // The focus is asked for as a browser gives it (`onAWideMap`): not to what is out of reach.
+  it.each([
+    ["Places", {}, async () => void fireEvent.click(await places())],
+    ["the search", {}, async () => void press("k", { altKey: true })],
+    ["Places where no drive is", { domains: [] }, async () => void fireEvent.click(await places())],
+  ])("has the focus on what can be used after Escape from %s, asked for with it nowhere", async (_, drives, ask) => {
+    drawConversing(drives);
+    await waitFor(() => expect(document.querySelector(".journey-topline")).not.toBeNull());
+    await openHere();
+    (document.activeElement as HTMLElement | null)?.blur();
+    await ask();
+    await waitFor(() => expect(whole()).toHaveAttribute("inert"));
+    await waitFor(() => expect(document.body).not.toHaveFocus());
+    press("Escape");
+    await waitFor(() => expect(whole()).not.toHaveAttribute("inert"));
+    await settle();
+    expect(whole()).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it("takes the focus back when the list goes by a second press on the map's own Places, which lies covered then", async () => {
+    await converse();
+    fireEvent.click(await places());
+    await screen.findByRole("list", { name: "Places" });
+    const own = document.getElementById("journey-places") as HTMLElement;
+    own.focus();
+    fireEvent.click(own);
+    await waitFor(() => expect(whole()).not.toHaveAttribute("inert"));
+    await waitFor(() => expect(whole()).toContainElement(document.activeElement as HTMLElement));
   });
 
   it("leads to a flag by its key, as from any view in full screen", async () => {

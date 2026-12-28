@@ -43,8 +43,8 @@ import type { PlaceIcon, PlaceVm } from "./contract";
 
 /** What the map gives the list that stands on it. */
 export interface ListOnMap {
-  /** The rock it stands on. */
-  rock: { left: number; top: number; width: number; height: number };
+  /** The rock it stands on; none where no drive is on this device: then it lies over the empty map. */
+  rock?: { left: number; top: number; width: number; height: number };
   Glyph: ComponentType<{ icon: PlaceIcon; className?: string }>;
   /** What scrolls the map's own lists: with their fades, their rail and the line under them that says how many there are. */
   List: typeof FaceList;
@@ -144,7 +144,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     }
     if (at >= 0) stand(at);
   };
-  const List = map?.List;
+  const List = map?.rock && map.List;
   useEffect(() => {
     if (List !== undefined || wanted === undefined) return;
     list.current?.querySelector<HTMLElement>(`[data-listed="${CSS.escape(wanted)}"]`)?.focus();
@@ -428,7 +428,7 @@ export function PlacesList({ places, map, onClose }: PlacesListProps) {
     onBlur,
     onContextMenu,
   };
-  return map === undefined ? (
+  return map?.rock === undefined ? (
     // biome-ignore lint/a11y/useSemanticElements: a list with its title, not a form's fieldset.
     <div role="group" className="places-list places-list-plain" {...own}>
       {said}

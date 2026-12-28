@@ -4962,17 +4962,15 @@ export default function RiverView({
     ) : (
       <PlacesList
         places={places.byId}
-        map={
-          rock && {
-            rock,
-            Glyph: PlaceGlyph,
-            List: FaceList,
-            room,
-            standing: onPlace,
-            turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
-            leaving: leaveList,
-          }
-        }
+        map={{
+          rock,
+          Glyph: PlaceGlyph,
+          List: FaceList,
+          room,
+          standing: onPlace,
+          turn: `${walk.ticket()} ${search.unfolded} ${room?.view}`,
+          leaving: leaveList,
+        }}
         onClose={() => setListing(false)}
       />
     );
