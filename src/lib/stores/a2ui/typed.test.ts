@@ -208,6 +208,28 @@ it("a turn that follows a refused one puts every other panel in doubt too", asyn
   expect(mirror.draft("panel_two")).toEqual({ a: "ana" });
 });
 
+it("the late answer to a forgotten question still says that keeper is locked, or that another is there", async () => {
+  for (const locked of [true, false]) {
+    const first = gate();
+    const { store, mirror } = await setup({
+      disk: { "/draft/a": "of ana" },
+      before: (operation, _panel, nth) =>
+        operation === READ && nth === 2 ? first.wait : undefined,
+    });
+    // The first question is forgotten for a second one, which is answered at once.
+    mirror.invalidateAccount();
+    mirror.invalidateAccount();
+    await tick();
+    expect(mirror.draft(ID)).toEqual({ a: "of ana" });
+    store.setOwner("ben");
+    store.seedTyped(ID, { "/draft/a": "of ben" }, "ben");
+    store.setLocked(locked);
+    first.release();
+    await tick();
+    expect(mirror.draft(ID)).toEqual(locked ? undefined : { a: "of ben" });
+  }
+});
+
 it("a panel without fields that is asked for its person comes to rest", async () => {
   const { store, mirror, asked } = await setup({ disk: { "/draft/b": "kept" } });
   // An edit that changes nothing on the disk, and then no field to show it in.
