@@ -27,7 +27,7 @@ use serde_json::Value;
 use crate::notes_open::{AllShut, OpenVaults};
 use crate::{not_found, notes_read, notes_write, unavailable};
 
-pub use crate::notes_open::{open_text, Shut};
+pub use crate::notes_open::{open_text, Shut, ShutError};
 
 /// The vaults a wire caller reaches now, by id, in the tick's order: the
 /// ticked ones (`wire.vaults`) this device holds — the very list the
@@ -39,6 +39,8 @@ pub type Reach = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub enum VaultError {
     /// No such vault or note on this device.
     NotFound,
+    /// The vault's backing drive is still fetching changes from the server.
+    StillFetching(String),
     /// The vault is held and could not be read now.
     Unavailable(String),
     /// The vault would not take the change (a name already taken, a file
@@ -68,6 +70,12 @@ pub trait NotesVaults: Send + Sync {
     /// The vault's name, as the notes view shows it; `None` when this device
     /// does not hold it.
     fn name(&self, vault: &str) -> Option<String>;
+    /// Whether `vault`'s backing drive is currently fetching changes from the
+    /// server (non-blocking). Used so multi-vault listings do not stall healthy
+    /// vaults behind one that is still fetching.
+    fn is_behind(&self, _vault: &str) -> bool {
+        false
+    }
     /// The vault's index as the view last published it: what the list, a
     /// query and the tags read (no file is read for them).
     fn index(&self, vault: &str) -> Result<Arc<IndexSnapshot>, VaultError>;
@@ -169,6 +177,7 @@ where
 pub(crate) fn vault_error(error: VaultError) -> OpError {
     match error {
         VaultError::NotFound => not_found(),
+        VaultError::StillFetching(detail) => unavailable("still_fetching", detail),
         VaultError::Unavailable(detail) => unavailable("vault_unreadable", detail),
         VaultError::Refused(detail) => OpError::new(ErrorCode::Refused, "note_refused", detail),
     }
@@ -350,7 +359,7 @@ impl Module for NotesModule {
                 let reach = Arc::clone(&reach);
                 async move {
                     blocking(by, move |by| {
-                        Ok(notes_read::vaults(by.vaults.as_ref(), &reach()))
+                        notes_read::vaults(by.vaults.as_ref(), &reach())
                     })
                     .await
                 }

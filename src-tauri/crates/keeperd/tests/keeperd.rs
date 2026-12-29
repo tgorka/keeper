@@ -939,9 +939,20 @@ fn paired(home: &Home, values: &[(&str, &str)]) -> (PathBuf, PathBuf) {
         watch_presence: None,
     })
     .unwrap();
+    opened
+        .subscribe(keeper_ports::Unit::of(keeper_ports::MARKED_BY, "tgdrive"))
+        .unwrap();
     opened.close();
     opened.join();
     let conn = rusqlite::Connection::open(&replica).unwrap();
+    conn.execute(
+        "UPDATE _syncular_units SET status = 'active', cursor = NULL, bootstrap_state = NULL \
+         WHERE json_extract(scopes, '$.kg_graph') = 'tgdrive'",
+        [],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM _syncular_meta WHERE key = 'keeperArrears'", [])
+        .unwrap();
     conn.execute(
         "INSERT INTO _syncular_units(id, scopes, status, cursor) \
          VALUES ('dir-tgdrive', '{\"dir\":\"tgdrive\"}', 'active', NULL)",
