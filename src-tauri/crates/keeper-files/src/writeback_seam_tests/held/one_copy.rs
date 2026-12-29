@@ -210,7 +210,9 @@ fn race_resolves_to_one_copy_when_different_bytes_arrive() {
     assert!(waiting[0].unseen_holder.is_some());
 
     here.dev._replica.entries_come_late(false);
-    here.pass();
+    here.dev._replica.pull();
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
 
     let copies = live_conflict_copies(&here.world);
     assert_eq!(
@@ -219,6 +221,15 @@ fn race_resolves_to_one_copy_when_different_bytes_arrive() {
         "expected exactly 1 conflict copy: {copies:?}"
     );
     let copy = &copies[0];
+    assert_eq!(
+        flushed[0].outcome,
+        PutOutcome::ConflictCopy {
+            of: holder_id.clone(),
+            entry_id: copy.id.clone(),
+            name: copy.name.clone(),
+        },
+        "conflict copy must target the live holder rather than the aborted local create"
+    );
     assert_eq!(
         copy.content_id.as_deref(),
         Some(cid(b"my local version").as_str())
