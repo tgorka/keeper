@@ -190,6 +190,7 @@ describe("the person's devices", () => {
 
   it.each([
     ["noServer", "no agents server is set"],
+    ["keyringClosed", "your desktop keyring is closed"],
     ["notPaired", "this device is not connected to your agents server"],
     ["refused", "keeper will not contact the address of your agents server"],
   ] as const)("are this one alone while %s, and it is said why (E05-REQ-08)", (phase, why) => {
