@@ -28,6 +28,7 @@
 
 pub mod assemble;
 pub mod bank;
+pub mod contacts;
 pub mod corrections;
 pub mod dictionary;
 pub mod engine;
@@ -41,9 +42,13 @@ pub mod vm;
 
 pub use assemble::{assemble, best_clip, AssembleContext, PartResult, LINK, SAME_VOICE};
 pub use bank::{
-    wav_bytes, wav_samples, Bank, BankDelete, BankError, BankPlan, BankWrite, Confirmation,
-    DictionaryTerm, EmbeddingSample, MatchResult, Naming, Person, SampleSource, Tombstone,
-    VoiceSample, AUTO_MATCH, SUGGEST,
+    execute_bank_plan, wav_bytes, wav_samples, Bank, BankDelete, BankError, BankPlan, BankStats,
+    BankWrite, Confirmation, ContactLink, DictionaryTerm, EmbeddingSample, MatchResult, Naming,
+    Person, SampleSource, Tombstone, VoiceSample, AUTO_MATCH, SUGGEST,
+};
+pub use contacts::{
+    load_contact_pages, parse_contact_page, propose_contact_matches, ContactLoadError,
+    ContactMatchKind, ContactPage, ContactProposal,
 };
 pub use corrections::{
     add_speaker, assign_speaker, edit_utterance, insert_utterance_after, merge_speakers,
