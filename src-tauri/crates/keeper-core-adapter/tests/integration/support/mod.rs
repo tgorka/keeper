@@ -344,6 +344,11 @@ impl World {
         file.execute(set, []).expect("pulled");
     }
 
+    pub fn replica_path(&self, database: &str) -> PathBuf {
+        let server = ServerUrl::parse(SERVER).expect("url").expect("some");
+        keeper_hq_client::databases::replica(self.dir.path(), &server, database, ANA)
+    }
+
     /// Session `session`'s window in `database`, subscribed and complete,
     /// as a server round leaves it: its rows (`session_settings` among them)
     /// read as arrived. Offline fixture only, as keeper-core's settings tests
@@ -629,15 +634,23 @@ impl WireHost for TestHost {
         _: &keeper_runtime_api::Addressed,
         _: &serde_json::Value,
         _: bool,
-    ) -> bool {
-        false
+    ) -> Result<bool, keeper_runtime_api::Unsettled> {
+        Ok(false)
+    }
+    fn settled(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        _: Option<&keeper_runtime_api::Settled>,
+        _: std::time::Duration,
+    ) -> Result<keeper_runtime_api::Settled, keeper_runtime_api::Unsettled> {
+        Ok(keeper_runtime_api::Settled::nothing())
     }
     fn without_private(
         &self,
         _: &keeper_runtime_api::Addressed,
         answer: serde_json::Value,
-    ) -> Option<serde_json::Value> {
-        Some(answer)
+    ) -> Result<Option<serde_json::Value>, keeper_runtime_api::Unsettled> {
+        Ok(Some(answer))
     }
     fn actor(&self, _: &DomainRef) -> Option<String> {
         Some(ANA.to_owned())
@@ -1084,7 +1097,7 @@ impl keeper_core_adapter::notes::Shut for TestShut {
         _: &str,
         _: Option<&str>,
         _: &[&str],
-    ) -> Result<std::collections::HashSet<String>, String> {
+    ) -> Result<std::collections::HashSet<String>, keeper_core_adapter::notes::ShutError> {
         Ok(std::collections::HashSet::new())
     }
 }

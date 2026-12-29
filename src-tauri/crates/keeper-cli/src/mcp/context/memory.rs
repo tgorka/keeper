@@ -1,5 +1,5 @@
 //! Only the launcher can select a producer execution. Review is local-only.
-use super::{evidence, object, ContextDoor, DomainTarget};
+use super::{evidence, object, ContextDoor, ContextError, DomainTarget};
 use keeper_files_api::memory::{decode, Acknowledgement, Proposal, ProposeInput};
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool, ToolAnnotations};
 use serde_json::{json, Value};
@@ -27,10 +27,14 @@ pub(super) fn tools() -> Vec<Tool> {
 }
 
 impl ContextDoor {
-    pub(super) async fn propose(&self, request: CallToolRequestParams) -> Option<CallToolResult> {
-        let proposal: Proposal = decode(&Value::Object(request.arguments?))?;
+    pub(super) async fn propose(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResult, ContextError> {
+        let args = request.arguments.ok_or(ContextError::Unavailable)?;
+        let proposal: Proposal = decode(&Value::Object(args)).ok_or(ContextError::Unavailable)?;
         if !proposal.valid() {
-            return None;
+            return Err(ContextError::Unavailable);
         }
         let input = ProposeInput {
             target: DomainTarget {
@@ -43,8 +47,11 @@ impl ContextDoor {
         let answer = self
             .bound_call("files.memory_propose", json!(input))
             .await?;
-        (answer == json!({"id":input.proposal.memory.id}))
-            .then(|| CallToolResult::structured(answer))
+        if answer == json!({"id":input.proposal.memory.id}) {
+            Ok(CallToolResult::structured(answer))
+        } else {
+            Err(ContextError::Unavailable)
+        }
     }
 }
 

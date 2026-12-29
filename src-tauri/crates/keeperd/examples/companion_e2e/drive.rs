@@ -98,6 +98,18 @@ pub fn seed(world: &World, server: &ServerUrl) {
     opened.close();
     opened.join();
     let rows = rusqlite::Connection::open(&path).expect("the replica");
+    for scopes in [
+        json!({"files_domain": DOMAIN}),
+        json!({"files_drive": format!("{DOMAIN}/{DRIVE}")}),
+    ] {
+        let scopes = scopes.to_string();
+        rows.execute(
+            "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+             VALUES (?1, ?1, 'active', NULL)",
+            [scopes],
+        )
+        .expect("a drive unit");
+    }
     for (id, kind, name) in [(PERSON, "person", "Ana"), (AGENT, "agent", "Scribe")] {
         rows.execute(
             "INSERT INTO actors(id, kind, display_name, dir, created_at_ms, author_actor, \

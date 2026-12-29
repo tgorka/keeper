@@ -284,6 +284,10 @@ impl Replica for Scripted {
         }
     }
 
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        self.inner.awaited(unit)
+    }
+
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         self.inner.revoked_units(base)
     }
@@ -344,6 +348,14 @@ impl Replica for Scripted {
 
     fn sync_now(&self) {
         self.inner.sync_now();
+    }
+
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        self.inner.caught_up(gives_up)
+    }
+
+    fn arrears(&self) -> keeper_ports::Arrears {
+        self.inner.arrears()
     }
 
     fn state(&self) -> ReplicaState {

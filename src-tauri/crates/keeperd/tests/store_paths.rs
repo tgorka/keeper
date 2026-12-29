@@ -200,7 +200,7 @@ fn outside(package: &str, name: &str) -> bool {
         "keeper-files" => matches!(name, "*.*.tmp" | "*.json" | "*.log" | "*.part" |
             ".keeper-*.part" | ".keeper.rm.*.tmp" | ".keeper/keeper.toml" |
             "40-media/recordings/**/manifest.json" | "Thumbs.db" | "_drive.toml" |
-            "deleted.*.json" | "deleted.*.tmp" | "folder.*.json" | "journal.*.tmp"),
+            "deleted.*.json" | "deleted.*.tmp" | "files.copy" | "folder.*.json" | "journal.*.tmp"),
         "keeper-files-api" => matches!(name, "files.copy" | ".keeper/keeper.toml" | "_drive.toml" | "manifest.json" |
             "recording.json" | "transcript.json"),
         "keeper-folder" => matches!(name, "*.part" | ".syncthing.*.tmp" | "volume.json" |
@@ -208,8 +208,8 @@ fn outside(package: &str, name: &str) -> bool {
         "keeper-graph" => matches!(name, "search.words" | "_drive.toml" | "graph.export" | "graph.search"),
         "keeper-graph-api" => matches!(name, "graph.export" | "graph.search"),
         "keeper-graph-protocol" => matches!(name, "transcript.json" | ".transcript.json"),
-        "keeper-hq-client" => matches!(name, "*-*.toml" | "keeper.toml" | "settings/keeper.toml" |
-            "tokenizer.json"),
+        "keeper-hq-client" => matches!(name, "*-*.toml" | "keeper.toml" | "marked.new" |
+            "settings/keeper.toml" | "tokenizer.json"),
         "keeper-migrate" => matches!(name, ".keeper/search.db" | "/.keeper/search.db" |
             ".keeper/agents.db" | "/.keeper/agents.db" | ".kseal.new"),
         "keeper-notes" => matches!(name, "*-*.db" | ".keeper-spaces.json" | ".keeper-templates.json" |
@@ -335,6 +335,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "*.json.tmp" if file == "keeper-files/src/queue.rs" => {
             format!("{actor}.files/files-queue.json.*.json.tmp")
         }
+        "*.copy" if file == "keeper-files/src/queue.rs" => {
+            format!("{actor}.files/live-drafts/{name}")
+        }
         "*.json" | "*-*.json" if file == "keeper-files/src/live_draft.rs" => {
             format!("{actor}.files/live-drafts/*.json")
         }
@@ -352,6 +355,11 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         }
         "*.tmp" | "*.copy" | "*.words" if file == "keeper-files/src/local/mod.rs" => {
             format!("{actor}.files/live-drafts/{name}")
+        }
+        "after-stop.json" | "*.copy" | "*.words" | "*.tmp" | "*-r*.json" | "*-r*-*.json"
+            if file == "keeper-files/src/local/laid_by.rs" =>
+        {
+            format!("{actor}.files/laid-by/")
         }
         "*.sqlite" if file == "keeper-files/src/local/mod.rs" => {
             format!("{actor}.sqlite")

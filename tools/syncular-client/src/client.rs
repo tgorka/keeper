@@ -142,6 +142,9 @@ const NOT_READ: &str = "scope resolution failed";
 const ASKED_KEY: &str = "keeperAsked";
 /// keeper: the code of a round whose answer took everything away and was not believed yet.
 pub const WITHDRAWAL_DOUBTED: &str = "client.withdrawal_doubted";
+/// keeper: present while rows of the server may be missing here, or be here in
+/// part ([`SyncClient::has_arrears`]).
+const ARREARS_KEY: &str = "keeperArrears";
 /// Persisted fail-closed quarantine marker: present while a security preflight
 /// is pending and `activateSecurity` has yet to run. Storing it in the replica
 /// keeps the gate with the data it protects, so a rebuilt host handle reopening
@@ -556,6 +559,7 @@ struct Rollback {
     schema_floor: Option<SchemaFloor>,
     lease_state: Option<LeaseState>,
     stopped: bool,
+    arrears: bool,
     upgrading: bool,
     upgrade_kept_tables: bool,
     sync_needed: bool,
@@ -683,6 +687,10 @@ pub struct SyncClient {
     /// Re-entrancy guard ensuring one outermost SQLite commit brackets
     /// `write_gen` once.
     write_commit_active: Cell<bool>,
+    /// keeper: [`SyncClient::has_arrears`].
+    arrears: bool,
+    /// keeper: called before the first row of a response is written.
+    before_rows: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// SPEC §1.4 rule 4: the frames and blocks of one response share one local
@@ -2264,6 +2272,8 @@ impl SyncClient {
             write_gen: None,
             outer_savepoint_depth: Cell::new(0),
             write_commit_active: Cell::new(false),
+            arrears: false,
+            before_rows: None,
         };
         // The row write path leans on the prepared-statement cache (two
         // insert statements per synced table, plus the bookkeeping
@@ -2315,7 +2325,9 @@ impl SyncClient {
                         .map_err(|error| Self::sqlite_failure(&client.storage_failure, error))?;
                     client.save_unit_scope_schema()?;
                 }
-                Some(_) => client.run_schema_reset()?,
+                Some(_) => {
+                    client.run_schema_reset()?;
+                }
             }
             // RFC 0005 D9: the reset sweep cannot see a container whose capture
             // committed in its OWN file while the replica's savepoint never
@@ -2746,6 +2758,68 @@ impl SyncClient {
         self.write_gen = Some(write_gen);
     }
 
+    /// keeper: whether the rows here are known not to be all that the server
+    /// had: some of them came, or were let go of, and no round has ended since
+    /// with nothing more to come. It is written with those rows, in their own
+    /// transaction, so it holds after a restart too. The host clears it
+    /// ([`SyncClient::clear_arrears`]), since it alone knows when a round was
+    /// whole.
+    /// keeper: whether the client has stopped syncing (e.g. schema floor).
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub fn has_arrears(&self) -> bool {
+        self.arrears
+    }
+
+    /// keeper: whether this replica has ever adopted a server log epoch.
+    /// Fails closed (`true`) if the metadata table cannot be read.
+    pub fn has_log_epoch(&self) -> bool {
+        !matches!(self.get_meta(LOG_EPOCH_KEY), Ok(None))
+    }
+
+    /// keeper: whether an active unit among those `of` picks has rows still to
+    /// come: it was never filled, or was emptied.
+    ///
+    /// # Errors
+    ///
+    /// The local database could not be read.
+    pub fn is_catching_up(&self, of: impl Fn(&UnitRecord) -> bool) -> Result<bool, String> {
+        let units = self.stored(load_units(&self.conn))?;
+        let mut active = units.iter().filter(|u| u.status == UnitStatus::Active);
+        Ok(active.any(|unit| unit.cursor.is_some() && of(unit)))
+    }
+
+    /// keeper: call `before` ahead of every response whose rows are written.
+    pub fn set_before_rows(&mut self, before: Arc<dyn Fn() + Send + Sync>) {
+        self.before_rows = Some(before);
+    }
+
+    /// keeper: something of the server's is known to be missing here.
+    ///
+    /// # Errors
+    ///
+    /// The local database could not be written.
+    pub fn note_arrears(&mut self) -> Result<(), String> {
+        self.arrears = true;
+        self.set_meta(ARREARS_KEY, "1")
+    }
+
+    /// keeper: a round ended with nothing more to come.
+    ///
+    /// # Errors
+    ///
+    /// The local database could not be written; then the rows still count as
+    /// not all here.
+    pub fn clear_arrears(&mut self) -> Result<(), String> {
+        if self.arrears {
+            self.delete_meta(ARREARS_KEY)?;
+            self.arrears = false;
+        }
+        Ok(())
+    }
+
     fn bracket_commit_slot<T>(
         write_gen: Option<&Arc<AtomicU64>>,
         active: &Cell<bool>,
@@ -2881,6 +2955,7 @@ impl SyncClient {
             .transpose()
             .map_err(|error| format!("invalid persisted schema floor: {error}"))?;
         self.stopped = self.schema_floor.is_some();
+        self.arrears = self.get_meta(ARREARS_KEY)?.is_some() || self.schema_floor.is_some();
         // A replica left in unactivated preflight reopens gated: the quarantine
         // decision persists with the data across handle teardown and restart.
         if self.get_meta(SECURITY_PREFLIGHT_PENDING_KEY)?.as_deref() == Some("1") {
@@ -3635,6 +3710,7 @@ impl SyncClient {
             schema_floor: self.schema_floor.clone(),
             lease_state: self.lease_state.clone(),
             stopped: self.stopped,
+            arrears: self.arrears,
             upgrading: self.upgrading,
             upgrade_kept_tables: self.upgrade_kept_tables,
             sync_needed: self.sync_needed,
@@ -3654,6 +3730,7 @@ impl SyncClient {
         self.schema_floor = rollback.schema_floor;
         self.lease_state = rollback.lease_state;
         self.stopped = rollback.stopped;
+        self.arrears = rollback.arrears;
         self.upgrading = rollback.upgrading;
         self.upgrade_kept_tables = rollback.upgrade_kept_tables;
         self.sync_needed = rollback.sync_needed;
@@ -3720,6 +3797,20 @@ impl SyncClient {
             Some(failure) => Err(failure),
             None => committed,
         }
+    }
+
+    /// keeper: roll back an open coalesced apply transaction instead of
+    /// committing partial frames on error or drop.
+    fn rollback_coalesced_apply(&mut self) {
+        if let Some(open) = self.coalesced.take() {
+            if !self.conn.is_autocommit() {
+                if let Err(rollback) = self.conn.execute_batch("ROLLBACK") {
+                    let _ = Self::sqlite_failure(&self.storage_failure, rollback);
+                }
+            }
+            self.restore(open.rollback);
+        }
+        self.coalesced_failure = None;
     }
 
     fn rollback_observation(&self, name: &str) {
@@ -4151,6 +4242,9 @@ impl SyncClient {
         self.delete_meta(SCHEMA_FLOOR_KEY)?;
         self.schema_floor = None;
         self.stopped = false;
+        // keeper: a replica that was stopped on a schema floor stays behind
+        // until a whole round confirms the server has nothing more.
+        self.note_arrears()?;
         Ok(())
     }
 
@@ -4274,6 +4368,18 @@ impl SyncClient {
         // meanwhile refuses here instead of being reset to this client's
         // older schema.
         read_local_schema_version(&self.conn, self.schema.version)?;
+        // keeper: capture prior server history before pruning/resetting so
+        // schema resets note arrears for previously synced copies (including
+        // pruned units or cleared schema floors) without locking out unlinked
+        // local-only copies.
+        let had_schema_floor = self.schema_floor.is_some();
+        let prior_units = self.stored(load_units(&self.conn))?;
+        let had_server_history = had_schema_floor
+            || self.stored(replica_cursor(&self.conn))? >= 0
+            || prior_units
+                .iter()
+                .any(|unit| unit.cursor.is_none() || unit.cursor.is_some_and(|at| at >= 0));
+        let prior_unit_count = prior_units.len();
         // §7.4.3: a schema bump keeps every table whose generation equals the
         // persisted one; the log-epoch reset keeps nothing. The previous
         // declaration evidence decides which units cover only kept tables.
@@ -4424,6 +4530,7 @@ impl SyncClient {
                 .filter(|name| is_synced_table_name(name) && !kept_objects.contains(name))
                 .collect()
         };
+        let had_virtual = !virtual_tables.is_empty();
         for name in virtual_tables {
             self.conn
                 .execute_batch(&format!(
@@ -4447,6 +4554,7 @@ impl SyncClient {
                 .filter(|name| is_synced_table_name(name) && !kept_objects.contains(name))
                 .collect()
         };
+        let dropped_any = had_virtual || !existing.is_empty();
         for name in &existing {
             if let Some(table) = name.strip_prefix("_syncular_base_") {
                 batch.table(table);
@@ -4532,6 +4640,18 @@ impl SyncClient {
         self.stopped = false;
         self.schema_floor = None;
         self.delete_meta(SCHEMA_FLOOR_KEY)?;
+        // keeper: any previously synced replica whose tables were dropped,
+        // whose units were reset or pruned, or whose schema floor was cleared
+        // stays behind until a whole round refills it.
+        let after_unit_count = self.stored(load_units(&self.conn))?.len();
+        if had_server_history
+            && (had_schema_floor
+                || dropped_any
+                || after_unit_count != prior_unit_count
+                || self.is_catching_up(|_| true)?)
+        {
+            self.note_arrears()?;
+        }
         // Rewrite the marker LAST so a crash mid-reset re-runs the reset.
         self.persist_schema_version()?;
         self.save_unit_scope_schema()?;
@@ -5857,7 +5977,10 @@ impl SyncClient {
     /// Release every explicit and window-held registration whose scope keys
     /// overlap `scope_keys`, failing closed if any matching registration
     /// survives.
-    pub fn release_units_matching_scope_keys(&mut self, scope_keys: &[String]) -> Result<bool, String> {
+    pub fn release_units_matching_scope_keys(
+        &mut self,
+        scope_keys: &[String],
+    ) -> Result<bool, String> {
         if scope_keys.is_empty() {
             return Ok(false);
         }
@@ -7602,10 +7725,14 @@ impl SyncClient {
         let rollback = self.capture();
         self.stopped = next.is_some();
         self.schema_floor = next;
+        if self.schema_floor.is_some() {
+            self.arrears = true;
+        }
         let persisted = match &self.schema_floor {
             Some(floor) => serde_json::to_string(floor)
                 .map_err(|error| error.to_string())
-                .and_then(|json| self.set_meta(SCHEMA_FLOOR_KEY, &json)),
+                .and_then(|json| self.set_meta(SCHEMA_FLOOR_KEY, &json))
+                .and_then(|()| self.set_meta(ARREARS_KEY, "1")),
             None => self.delete_meta(SCHEMA_FLOOR_KEY),
         };
         let batch = ChangeAccumulator {
@@ -9550,6 +9677,16 @@ impl SyncClient {
         match doubted {
             Ok(false) => {}
             Ok(true) => {
+                // keeper: a doubted answer leaves unknown whether newer marks exist on the
+                // server, so mark arrears until a normal whole round clears it.
+                if let Err(message) = self.note_arrears() {
+                    return SyncOutcome::Failed {
+                        details: None,
+                        error_code: "storage.failed".to_owned(),
+                        message,
+                        recommended_action: None,
+                    };
+                }
                 return SyncOutcome::Failed {
                     details: None,
                     error_code: WITHDRAWAL_DOUBTED.to_owned(),
@@ -9558,6 +9695,7 @@ impl SyncClient {
                 };
             }
             Err(message) => {
+                self.arrears = true;
                 return SyncOutcome::Failed {
                     details: None,
                     error_code: "storage.failed".to_owned(),
@@ -9615,6 +9753,23 @@ impl SyncClient {
                 _ => {}
             }
         }
+        // keeper: rows come, or go, with any of these; an idle round has none.
+        let moves_rows = response.frames.iter().any(|frame| {
+            matches!(
+                frame,
+                Frame::Commit { .. }
+                    | Frame::SubStart { .. }
+                    | Frame::RespHeader {
+                        reset_required: true,
+                        ..
+                    }
+            ) || matches!(frame, Frame::LiveStart { status, .. } if *status != LiveStatus::Active)
+        });
+        if moves_rows {
+            if let Some(before) = &self.before_rows {
+                before();
+            }
+        }
         let mut frames = response.frames.into_iter().peekable();
         match frames.next() {
             Some(Frame::RespHeader {
@@ -9650,7 +9805,8 @@ impl SyncClient {
                             recommended_action: None,
                         };
                     }
-                    match self.run_log_epoch_reset(&log_epoch) {
+                    let noted = self.note_arrears(); // keeper
+                    match noted.and_then(|()| self.run_log_epoch_reset(&log_epoch)) {
                         Ok(resets) => {
                             report.resets = resets;
                             return SyncOutcome::Ok(report);
@@ -9712,6 +9868,18 @@ impl SyncClient {
                 message,
                 recommended_action: None,
             };
+        }
+        // keeper: in the transaction of the first rows, so none is here without it.
+        if moves_rows {
+            if let Err(message) = self.note_arrears() {
+                let _ = self.finish_coalesced_apply();
+                return SyncOutcome::Failed {
+                    details: None,
+                    error_code: "storage.failed".into(),
+                    message,
+                    recommended_action: None,
+                };
+            }
         }
         let mut failure: Option<(String, String, Option<String>, Option<Value>)> = None;
         // §4.5 client application: the units whose persisted echo a live
@@ -14042,6 +14210,10 @@ impl SyncClient {
         let message = match decode_message(bytes) {
             Ok(m) if m.msg_kind == MsgKind::Response => m,
             _ => {
+                if let Some(before) = &self.before_rows {
+                    before();
+                }
+                let _ = self.note_arrears();
                 self.set_sync_needed(true, true);
                 return;
             }
@@ -14075,22 +14247,47 @@ impl SyncClient {
                 log_epoch,
                 ..
             }) if Some(log_epoch) == epoch.as_ref());
+        let has_commits = message
+            .frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Commit { .. }));
         let mut applied: Option<i64> = None;
         dropped |= self.begin_coalesced_apply().is_err();
+        let had_arrears = self.arrears;
+        let mut marked_arrears = false;
+        let mut note_arrears_failed = false;
+        if !dropped && has_commits {
+            if let Some(before) = &self.before_rows {
+                before();
+            }
+            if !had_arrears {
+                if self.note_arrears().is_err() {
+                    note_arrears_failed = true;
+                    dropped = true;
+                } else {
+                    marked_arrears = true;
+                }
+            }
+        }
         let mut receivers: Option<Vec<UnitRecord>> = None;
+        let mut saw_live_start = false;
+        let mut duplicate = false;
         for frame in message.frames {
             if dropped {
                 break;
             }
             match frame {
                 Frame::LiveStart { status, .. } => {
+                    saw_live_start = true;
                     let Ok(cursor) = self.stored(replica_cursor(&self.conn)) else {
                         dropped = true;
                         break;
                     };
                     if status != LiveStatus::Active || cursor < 0 {
                         dropped = true;
-                    } else if !through.is_some_and(|through| through <= cursor) {
+                    } else if through.is_some_and(|through| through <= cursor) {
+                        duplicate = true;
+                    } else {
                         // A catching-up unit receives no delta (§8.2).
                         receivers = self.stored(load_units(&self.conn)).ok().map(|units| {
                             units
@@ -14134,9 +14331,27 @@ impl SyncClient {
                 _ => {}
             }
         }
+        // keeper: a live delta that started (`Frame::LiveStart`) or carried
+        // commits without a closing `Frame::LiveEnd` is incomplete unless it
+        // was recognized as a duplicate (`through <= cursor`) — treat it as
+        // dropped so arrears are NOT cleared and `sync_needed` is raised.
+        if (saw_live_start || has_commits) && applied.is_none() && !duplicate {
+            dropped = true;
+        }
+        // keeper: if a clean complete delta ends here and we marked arrears for
+        // a possible mid-delta split, clear it in the final commit transaction.
+        // On any drop/error/missing LiveEnd, keep `keeperArrears` written in
+        // this transaction and commit atomically with the applied rows (only
+        // roll back if `note_arrears` itself failed before any commit ran).
+        if !dropped && marked_arrears && self.clear_arrears().is_err() {
+            dropped = true;
+        }
         // §1.4 rule 4: the ack follows the COMMIT. A failed COMMIT restored
         // the replica cursor, so the delta counts as a drop.
-        if self.finish_coalesced_apply().is_err() || dropped {
+        if note_arrears_failed {
+            self.rollback_coalesced_apply();
+            applied = None;
+        } else if self.finish_coalesced_apply().is_err() || dropped {
             applied = None;
             dropped = true;
         }
@@ -14146,6 +14361,12 @@ impl SyncClient {
             let _ = transport.realtime_send(&ack);
         }
         if dropped {
+            if !self.arrears {
+                if let Some(before) = &self.before_rows {
+                    before();
+                }
+                let _ = self.note_arrears();
+            }
             self.set_sync_needed(true, true);
         }
     }

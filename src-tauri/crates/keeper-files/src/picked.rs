@@ -657,8 +657,11 @@ impl Wanted {
             read_by(&files.queue, &mut wanted.here)?;
         }
         for state in states {
-            let queue = Queue::new(Layout::under(state).queue_file);
-            read_by(&queue, &mut wanted.anywhere)?;
+            // Also what is laid by of a domain that was left: it goes out if the person is back.
+            let laid_by = crate::local::laid_by::queues_under(state)?;
+            for file in laid_by.into_iter().chain([Layout::under(state).queue_file]) {
+                read_by(&Queue::new(file), &mut wanted.anywhere)?;
+            }
         }
         Ok(wanted)
     }
@@ -671,7 +674,7 @@ impl Wanted {
 
 /// Add what the puts in `queue` read, whosever they are.
 fn read_by(queue: &Queue, wanted: &mut HashSet<Tail>) -> Result<(), FilesError> {
-    for pending in queue.load_raw()? {
+    for pending in queue.load_raw_nofollow()? {
         if let Some(PendingBody::Source(source)) = &pending.body {
             wanted.extend(source.ancestors().map(tail));
         }

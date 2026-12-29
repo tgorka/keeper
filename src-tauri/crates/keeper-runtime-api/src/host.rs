@@ -6,6 +6,10 @@
 //! The rule itself is `keeper-runtime`'s; a host answers questions and never
 //! decides what a caller may do.
 
+use std::any::Any;
+use std::sync::Arc;
+use std::time::Duration;
+
 use crate::{Door, Facts, OpError};
 
 /// How a write through the wire is treated (`wire.writes`, MA/OQ-1).
@@ -167,6 +171,45 @@ pub struct ProposalMade<'a> {
     pub answer: &'a serde_json::Value,
 }
 
+/// What was marked private in a place at one moment, in the host's own form.
+#[derive(Clone)]
+pub struct Settled {
+    pub what: Arc<dyn Any + Send + Sync>,
+    /// Whether anything was refused since `was` for the place not being whole:
+    /// an answer from in between may have taken that for something else.
+    pub is_broken: bool,
+}
+
+impl Settled {
+    #[must_use]
+    pub fn of(what: impl Any + Send + Sync) -> Self {
+        Self {
+            what: Arc::new(what),
+            is_broken: false,
+        }
+    }
+
+    /// Of a place in which nothing can be marked, or that is not held.
+    #[must_use]
+    pub fn nothing() -> Self {
+        Self::of(())
+    }
+
+    #[must_use]
+    pub fn is_nothing(&self) -> bool {
+        self.what.is::<()>()
+    }
+}
+
+/// Why it cannot be told now what is marked private in a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsettled {
+    /// More is known to come from the server than is here.
+    Behind,
+    /// Something is marked by now that was not when the question began.
+    Moved,
+}
+
 /// The binary's side of the wire rule.
 pub trait WireHost: Send + Sync {
     /// This call's policy, read now (step 1).
@@ -211,15 +254,45 @@ pub trait WireHost: Send + Sync {
     /// `changes` also whether something of that kind lies in a folder it names.
     /// May wait for a disk, and for the server to bring one text. Every host
     /// says so itself: no answer would be right for all of them.
-    fn names_private(&self, place: &Addressed, input: &serde_json::Value, changes: bool) -> bool;
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be told yet (for example more of the drive is still to come).
+    fn names_private(
+        &self,
+        place: &Addressed,
+        input: &serde_json::Value,
+        changes: bool,
+    ) -> Result<bool, Unsettled>;
+    /// Wait for at most `patience` until this device holds all that the server has
+    /// told it of `place`, and say what is marked private there then. With `was`,
+    /// what stood there when the question began, it is an error too if anything is
+    /// marked that was not marked at that time. A place that is not known to be
+    /// whole is never said to be: whoever asks is refused, and not answered from
+    /// what may be private by now. As [`WireHost::names_private`], a host says so
+    /// itself.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be told.
+    fn settled(
+        &self,
+        place: &Addressed,
+        was: Option<&Settled>,
+        patience: Duration,
+    ) -> Result<Settled, Unsettled>;
     /// `answer` without whatever in it says something of `place` that is marked
-    /// private; `None` when the answer itself is about that. As
+    /// private; `Ok(None)` when the answer itself is about that. As
     /// [`WireHost::names_private`], a host says so itself.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be told yet (for example more of the drive is still to come).
     fn without_private(
         &self,
         place: &Addressed,
         answer: serde_json::Value,
-    ) -> Option<serde_json::Value>;
+    ) -> Result<Option<serde_json::Value>, Unsettled>;
     /// The device's person in `domain` (`Fixed::DeviceActor`).
     fn actor(&self, domain: &DomainRef) -> Option<String>;
     /// The dispatcher's clock, in Unix milliseconds (XR-9).

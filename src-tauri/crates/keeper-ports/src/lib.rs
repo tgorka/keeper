@@ -182,6 +182,28 @@ pub enum LinkState {
     Closed,
 }
 
+/// Whether the rows of a replica are all that its server has told it of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Arrears {
+    /// The server is known to have more, or rows of one change of it are here
+    /// and others of the next not yet: a mark that hides a note may be among
+    /// what is missing. A server that cannot be reached is no sign of it.
+    pub behind: bool,
+    /// The server was not heard yet since this replica was opened, so nobody
+    /// knows whether it has more. That is worth a moment's wait, and no more: a
+    /// server that does not answer is one that cannot be reached.
+    pub asking: bool,
+    /// Another number once rows of one change may have been readable before those
+    /// of the next, or something was lost: what was read across it is not of one
+    /// moment. A live change with commits also advances it while its rows are
+    /// being applied.
+    pub turn: u64,
+}
+
+/// The scope variable of a domain's graph, by whose unit the marks come that say what
+/// is private in it. What a drive lacks hides itself: a node whose file is not here is
+/// told to nobody.
+pub const MARKED_BY: &str = "kg_graph";
 /// A replica's state, as its owner last published it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaState {
@@ -528,8 +550,8 @@ pub trait Replica: Send + Sync {
     /// Whether `change`, which is in no row yet, may be told to whoever reads
     /// through this replica: always, but from one that leaves something out of
     /// the domain.
-    fn lets_out(&self, _change: &Value) -> bool {
-        true
+    fn lets_out(&self, _change: &Value) -> Result<bool, ReplicaError> {
+        Ok(true)
     }
     /// [`Replica::query`], and which of `units` of the window `base` are
     /// not complete yet (not held, or their first pull not done), read in
@@ -710,6 +732,13 @@ pub trait Replica: Send + Sync {
     /// or taking locks.
     fn source_write_gen(&self) -> u64 {
         0
+    }
+    /// Whether more is known to come than is here. It is said before the first
+    /// row of a change can be read, and taken back once all of it can be and
+    /// [`Replica::state`] tells of it. It holds across a restart. A closed replica
+    /// says it for good: another one writes the file by now, and tells of it.
+    fn arrears(&self) -> Arrears {
+        Arrears::default()
     }
     /// The state its owner last published.
     fn state(&self) -> ReplicaState;

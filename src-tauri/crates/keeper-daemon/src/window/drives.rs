@@ -69,9 +69,11 @@ pub fn are_all(hq: &Hq) -> bool {
     }
     let view = hq.domains().borrow().clone();
     match view.state {
-        // The status is said a moment before the domains: a device that is paired has some
-        // server to ask.
-        DomainsState::NotConnected => return phase != HqPhase::Paired,
+        // The status is said a moment before the domains: a device that is paired (or waiting
+        // on a closed desktop keyring) has some server to ask.
+        DomainsState::NotConnected => {
+            return !matches!(phase, HqPhase::Paired | HqPhase::KeyringClosed)
+        }
         DomainsState::Removed => return true,
         // The server never said which domains there are.
         DomainsState::Reading | DomainsState::Offline

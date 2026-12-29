@@ -219,15 +219,21 @@ struct InboundFrames {
 pub struct InboundBuffer {
     frames: Mutex<InboundFrames>,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// keeper: shown each frame before the host can drain it.
+    on_frame: Mutex<Option<OnFrame>>,
     receipts: Mutex<Option<mpsc::SyncSender<RealtimeReceipt>>>,
     dropped_receipts: AtomicU64,
 }
+
+/// keeper: [`HostTransport::set_on_frame`].
+pub type OnFrame = Arc<dyn Fn(&Inbound) + Send + Sync>;
 
 impl Default for InboundBuffer {
     fn default() -> Self {
         Self {
             frames: Mutex::new(InboundFrames::default()),
             notify: None,
+            on_frame: Mutex::new(None),
             receipts: Mutex::new(None),
             dropped_receipts: AtomicU64::new(0),
         }
@@ -239,12 +245,17 @@ impl InboundBuffer {
         Self {
             frames: Mutex::new(InboundFrames::default()),
             notify: Some(notify),
+            on_frame: Mutex::new(None),
             receipts: Mutex::new(None),
             dropped_receipts: AtomicU64::new(0),
         }
     }
 
     pub fn push(&self, frame: Inbound) {
+        let on_frame = self.on_frame.lock().expect("inbound lock").clone();
+        if let Some(on_frame) = on_frame {
+            on_frame(&frame);
+        }
         {
             let mut frames = self.frames.lock().expect("inbound lock");
             frames.bytes += match &frame {
@@ -438,6 +449,19 @@ impl HostTransport {
             #[cfg(feature = "local-authority")]
             HostTransport::Local(t) => t.remote.take_inbound(),
         }
+    }
+
+    /// keeper: call `on_frame` with every frame before it can be drained, on the
+    /// socket reader's thread. It holds for every socket of this transport.
+    pub fn set_on_frame(&mut self, on_frame: OnFrame) {
+        let inbound = match self {
+            HostTransport::Null { inbound, .. } => inbound,
+            #[cfg(feature = "native-transport")]
+            HostTransport::Native(t) => &t.inbound,
+            #[cfg(feature = "local-authority")]
+            HostTransport::Local(t) => return t.remote.set_on_frame(on_frame),
+        };
+        *inbound.on_frame.lock().expect("inbound lock") = Some(on_frame);
     }
 
     /// Observe received WebSocket messages without blocking the socket reader.

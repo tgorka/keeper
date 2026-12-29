@@ -114,7 +114,8 @@ export function SessionView({
   const backButton = useRef<HTMLButtonElement>(null);
   /** The archived session's read-only bar, folded as the composer's is (R601-01). */
   const readOnlyBar = useRef<HTMLDivElement>(null);
-  useBarFold(readOnlyBar, vm?.readOnly === true);
+  const notSent = vm?.notSent !== undefined;
+  useBarFold(readOnlyBar, vm?.archived === true);
   const { phone } = useShellLayout();
   const { database, sessionId } = target;
   const draftKey = JSON.stringify(["session", database, sessionId]);
@@ -589,6 +590,7 @@ export function SessionView({
             <span>{vm?.handle}</span>
             {vm && <span className="break-all">{vm.agentName}</span>}
             {vm?.archived && <span>Archived</span>}
+            {notSent && <span className="text-destructive">Not sent</span>}
             {vm?.untrusted && (
               <SessionUntrusted
                 untrusted={vm.untrusted}
@@ -618,8 +620,10 @@ export function SessionView({
             />
           )}
         </div>
-        {vm && <SessionPeople target={target} open={peopleOpen} onOpenChange={setPeopleOpen} />}
-        {vm && (
+        {vm && !notSent && (
+          <SessionPeople target={target} open={peopleOpen} onOpenChange={setPeopleOpen} />
+        )}
+        {vm && !notSent && (
           <Button
             variant="ghost"
             size="icon"
@@ -633,7 +637,9 @@ export function SessionView({
         )}
       </header>
       {vm?.answering && <SessionInstances answering={vm.answering} agentName={vm.agentName} />}
-      {vm && <SessionControls vm={vm} toolsOpen={toolsOpen} onToolsOpenChange={setToolsOpen} />}
+      {vm && !notSent && (
+        <SessionControls vm={vm} toolsOpen={toolsOpen} onToolsOpenChange={setToolsOpen} />
+      )}
       {error && (
         <div
           role="alert"
@@ -685,7 +691,7 @@ export function SessionView({
             Loading messages…
           </p>
         )}
-        {vm?.complete && vm.items.length === 0 && (
+        {vm?.complete && vm.items.length === 0 && !notSent && (
           <p className="text-muted-foreground text-sm">No messages in this session yet.</p>
         )}
         {vm && (
@@ -805,19 +811,27 @@ export function SessionView({
           className="shrink-0 border-border border-t px-3 py-2"
         >
           <p className="px-1 py-1 text-muted-foreground text-sm">
-            This archived session is read-only. Unarchive it to continue.
+            {notSent
+              ? "This conversation was not sent. Copy your text to start a new one."
+              : "This archived session is read-only. Unarchive it to continue."}
           </p>
-          <div
-            ref={readOnlyBar}
-            className={`${BAR_CLASS} flex min-w-0 flex-wrap items-center gap-1`}
-          >
-            <SessionSettingsPicker target={target} agent={vm.agentActor} footer={vm.footer} />
-            <div className="ml-auto shrink-0">
-              <SessionContext context={vm.context} open={contextOpen} onOpenChange={setContextOpen}>
-                <SessionContextTrigger context={vm.context} />
-              </SessionContext>
+          {!notSent && (
+            <div
+              ref={readOnlyBar}
+              className={`${BAR_CLASS} flex min-w-0 flex-wrap items-center gap-1`}
+            >
+              <SessionSettingsPicker target={target} agent={vm.agentActor} footer={vm.footer} />
+              <div className="ml-auto shrink-0">
+                <SessionContext
+                  context={vm.context}
+                  open={contextOpen}
+                  onOpenChange={setContextOpen}
+                >
+                  <SessionContextTrigger context={vm.context} />
+                </SessionContext>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       ) : (
         <div data-slot="agent-session-composer" className="shrink-0 border-border border-t p-3">

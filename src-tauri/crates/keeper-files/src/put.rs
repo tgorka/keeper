@@ -825,6 +825,9 @@ impl Files {
         allow_held: bool,
         allow_copy_of: bool,
     ) -> Result<PutReport, FilesError> {
+        if self.awaits_file_list(&drive)? {
+            return Err(self.no_file_list(&drive));
+        }
         let copy_of = match (&op, allow_copy_of) {
             (PendingOp::Create { .. }, true) => conflict_of.as_deref(),
             _ => None,
@@ -1008,6 +1011,9 @@ impl Files {
         let _queue_guard = self.lock_queue();
         // Again, in the step that writes it, serialized under the queue file lock.
         let coalesced = self.queue.mutate(|waiting| {
+            if self.awaits_file_list(&pending.drive)? {
+                return Err(self.no_file_list(&pending.drive));
+            }
             self.still_relied_with(&pending.op, relies, waiting)?;
             if let (
                 Relies::Bytes(content_id),
@@ -1088,9 +1094,11 @@ impl Files {
             other => other,
         };
         let report = self.commit(pending, may_go, relies);
-        let is_kept = report
-            .as_ref()
-            .is_ok_and(|report| !matches!(report.outcome, PutOutcome::Dropped(_)));
+        let is_kept = match &report {
+            Ok(report) => !matches!(report.outcome, PutOutcome::Dropped(_)),
+            Err(FilesError::NoFileList(_)) => true,
+            Err(_) => false,
+        };
         for earlier in &coalesced {
             if is_kept {
                 self.local.delete_pending(&earlier.request_id)?;
@@ -1165,10 +1173,21 @@ impl Files {
         let mut trouble = None;
         for pending in self.queue.load()? {
             let pending = self.as_it_waits(pending)?;
+            if self.awaits_file_list(&pending.drive)? {
+                let mut report = waits(&pending);
+                report.held = true;
+                reports.push(report);
+                continue;
+            }
             let before = pending.clone();
             let is_copy = before.conflict_of.is_some();
             let report = match self.commit(pending, false, Relies::Nothing) {
                 Ok(report) => report,
+                Err(FilesError::NoFileList(_)) => {
+                    let mut report = waits(&before);
+                    report.held = true;
+                    report
+                }
                 Err(error) => {
                     // This device's own: its disk is full, its queue is not to be read. The next
                     // put would meet the same. Only a copy the person never asked for holds up
@@ -1340,10 +1359,20 @@ impl Files {
         {
             return Ok(());
         }
+        // Read `laid-by/` BEFORE active `files-queue.json`: `give_back` writes active
+        // `files-queue.json` before unlinking `laid-by/<hash>/files-queue.json`, so reading
+        // `laid-by/` first guarantees a put moving back into the active queue is seen by at
+        // least one of the two reads.
+        let laid = crate::local::laid_by::LaidBy::of_store(&self.layout, &self.local);
+        let laid_waiting = laid.load_laid_queue();
         let waiting = self.queue.load_raw()?;
-        for copy in &last_copies {
-            if !waiting.iter().any(|put| put.as_copy() == *copy) {
-                self.local.forget_last_copy(copy)?;
+        if let Ok(laid_waiting) = laid_waiting {
+            for copy in &last_copies {
+                if !waiting.iter().any(|put| put.as_copy() == *copy)
+                    && !laid_waiting.iter().any(|put| put.as_copy() == *copy)
+                {
+                    self.local.forget_last_copy(copy)?;
+                }
             }
         }
         let is_in = |id: &str| waiting.iter().any(|put| put.request_id == id);
@@ -1358,10 +1387,27 @@ impl Files {
             if let (Some(id), Some(parent), None) =
                 (&row.entry_id, &row.parent_id, &row.base_revision)
             {
+                let parent_entry = self.entry(parent)?;
+                let awaiting = match &parent_entry {
+                    Some(entry) => self.awaits_file_list_key(&entry.drive_key)?,
+                    None => {
+                        let drive = match self.local.seen(id)? {
+                            Some(seen) => Some(seen.drive),
+                            None => self.local.row(id)?.map(|row| row.drive),
+                        };
+                        match drive {
+                            Some(drive) => self.awaits_file_list(&drive)?,
+                            None => false,
+                        }
+                    }
+                };
+                if awaiting {
+                    continue;
+                }
                 let still = waiting
                     .iter()
                     .any(|put| put.entry_id() == id || put.conflict_of.as_ref() == Some(id));
-                if !still && self.entry(id)?.is_none() && self.entry(parent)?.is_some() {
+                if !still && self.entry(id)?.is_none() && parent_entry.is_some() {
                     self.local.forget_seen(id)?;
                     self.local.delete_row(id)?;
                 }
@@ -1417,7 +1463,9 @@ impl Files {
         };
         let now = self.now();
         let may_go = |put: &Pending| {
-            put.refused.is_none() && !put.again.as_ref().is_some_and(|again| again.pauses(now))
+            put.refused.is_none()
+                && !put.again.as_ref().is_some_and(|again| again.pauses(now))
+                && !self.awaits_file_list(&put.drive).unwrap_or(true)
         };
         let has_puts = self.transfer.is_some()
             && self
@@ -1499,8 +1547,15 @@ impl Files {
         let waiting = self.queue.load()?;
         for pending in waiting.into_iter().filter(|put| put.entry_id() == entry_id) {
             let pending = self.as_it_waits(pending)?;
+            if self.awaits_file_list(&pending.drive)? {
+                continue;
+            }
             let before = pending.clone();
-            let report = self.commit(pending, false, Relies::Nothing)?;
+            let report = match self.commit(pending, false, Relies::Nothing) {
+                Ok(report) => report,
+                Err(FilesError::NoFileList(_)) => continue,
+                Err(error) => return Err(error),
+            };
             self.record_flushed(&before, &report)?;
             if matches!(report.outcome, PutOutcome::Queued | PutOutcome::Sent) {
                 break;
@@ -1520,6 +1575,9 @@ impl Files {
                     return Err(FilesError::NotAFile(entry.id));
                 }
                 let (drive, path) = self.path_of(&entry)?;
+                if self.awaits_file_list(&drive)? {
+                    return Err(self.no_file_list(&drive));
+                }
                 if in_temp(&path, false) {
                     return Err(FilesError::PathRefused(TEMP_SENTENCE.to_owned()));
                 }
@@ -1544,12 +1602,19 @@ impl Files {
                 if in_temp(path, false) {
                     return Err(FilesError::PathRefused(TEMP_SENTENCE.to_owned()));
                 }
+                let canonical = self.drive(drive)?;
+                if self.awaits_file_list(&canonical.name)? {
+                    return Err(self.no_file_list(&canonical.name));
+                }
                 let parent_path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
                 let parent = self.resolve_path(drive, parent_path)?;
                 if parent.kind != Kind::Dir {
                     return Err(FilesError::NotAFolder(parent.id));
                 }
                 let (drive, _) = self.path_of(&parent)?;
+                if self.awaits_file_list(&drive)? {
+                    return Err(self.no_file_list(&drive));
+                }
                 let fold = keeper_paths::names::name_fold(leaf);
                 let op = match self.child_by_fold(&parent.id, &fold)? {
                     Some(existing) if existing.kind == Kind::Dir => {
@@ -1576,6 +1641,9 @@ impl Files {
     /// holds its place now: the folder may have been renamed or moved since
     /// the put was planned. A place whose rows make no path is not known to.
     pub(crate) fn goes_into_temp(&self, pending: &Pending) -> Result<bool, FilesError> {
+        if self.awaits_file_list(&pending.drive)? {
+            return Err(self.no_file_list(&pending.drive));
+        }
         let (parent_id, name) = pending.place();
         let written = match &pending.op {
             PendingOp::Replace { entry_id, .. } => self.entry(entry_id)?,
@@ -1623,13 +1691,13 @@ impl Files {
                                 }
                                 Ok(false) => {
                                     if matches!(self.membership.is_held(), Ok(false)) {
-                                        let _ = crate::queue::Queue::release_handoff(&handoff);
+                                        self.let_go_of_handoff(&handoff);
                                     }
                                     return Ok(Recovered::Held);
                                 }
                                 Err(error) => {
                                     if matches!(self.membership.is_held(), Ok(false)) {
-                                        let _ = crate::queue::Queue::release_handoff(&handoff);
+                                        self.let_go_of_handoff(&handoff);
                                     }
                                     return Err(error);
                                 }
@@ -1650,13 +1718,13 @@ impl Files {
                     Ok(true) => {}
                     Ok(false) => {
                         if matches!(self.membership.is_held(), Ok(false)) {
-                            let _ = crate::queue::Queue::release_handoff(&handoff);
+                            self.let_go_of_handoff(&handoff);
                         }
                         return Ok(Recovered::Held);
                     }
                     Err(error) => {
                         if matches!(self.membership.is_held(), Ok(false)) {
-                            let _ = crate::queue::Queue::release_handoff(&handoff);
+                            self.let_go_of_handoff(&handoff);
                         }
                         return Err(error);
                     }
@@ -1678,6 +1746,38 @@ impl Files {
         }
     }
 
+    /// The domain was left: the handoff goes with the put it is of. One whose put still waits in the
+    /// queue is that put's, and is laid by with it or was given back with it; one whose put was
+    /// already laid by goes beside it there; nobody needs another.
+    fn let_go_of_handoff(&self, handoff: &Path) {
+        let Ok(_lock) = crate::queue::lock_queue_file(&self.layout.queue_file) else {
+            return;
+        };
+        let queue = crate::queue::Queue::new(self.layout.queue_file.clone());
+        let Ok(waiting) = queue.load_raw() else {
+            return;
+        };
+        let handoff_abs = crate::local::laid_by::abs_or_self(handoff);
+        let is_its = |put: &Pending| {
+            crate::local::laid_by::abs_or_self(&queue.handoff(&put.request_id)) == handoff_abs
+        };
+        if waiting.iter().any(is_its) {
+            return;
+        }
+        let laid_by =
+            crate::local::laid_by::LaidBy::of_store(&self.layout, self.membership.local());
+        match laid_by.has_put_for_handoff(handoff) {
+            Ok(true) => {
+                let _ = self.membership.local().clear_ended_whole();
+                let _ = laid_by.take_handoff(handoff);
+            }
+            Ok(false) => {
+                let _ = crate::queue::Queue::release_handoff(handoff);
+            }
+            Err(_) => {}
+        }
+    }
+
     /// Verify `self.membership` is still held at its original generation. If the domain departed
     /// (`Ok(false)`), clean up both `handoff` and `req_lock` and fail closed; if the membership
     /// check itself fails transiently (`Err`), fail closed without deleting `handoff`.
@@ -1689,7 +1789,7 @@ impl Files {
         match self.membership.is_held() {
             Ok(true) => Ok(req_lock),
             Ok(false) => {
-                let _ = crate::queue::Queue::release_handoff(handoff);
+                self.let_go_of_handoff(handoff);
                 req_lock.remove();
                 Err(FilesError::Storage("the domain was left".into()))
             }
@@ -1700,7 +1800,7 @@ impl Files {
     /// Clean up both `handoff` and `req_lock` when the domain has confirmed departure.
     fn cleanup_if_departed(&self, handoff: &Path, req_lock: crate::queue::RequestLock) {
         if matches!(self.membership.is_held(), Ok(false)) {
-            let _ = crate::queue::Queue::release_handoff(handoff);
+            self.let_go_of_handoff(handoff);
             req_lock.remove();
         }
     }
@@ -1863,6 +1963,19 @@ impl Files {
                         self.cleanup_if_departed(&handoff, req_lock);
                         return Err(error);
                     }
+                }
+            }
+
+            // Do not judge or upload a queued put while its drive's list is missing or partial.
+            match self.awaits_file_list(&pending.drive) {
+                Ok(true) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(self.no_file_list(&pending.drive));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
                 }
             }
 
@@ -2329,6 +2442,17 @@ impl Files {
                     return Err(error);
                 }
             }
+            match self.awaits_file_list(&pending.drive) {
+                Ok(true) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(self.no_file_list(&pending.drive));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
+                }
+            }
             let sent = match self.send(&pending) {
                 Ok(Sent::Answer(receipt)) => Sent::Answer(self.as_it_is(&pending, receipt)),
                 Ok(sent) => sent,
@@ -2572,6 +2696,9 @@ impl Files {
         pending: &Pending,
         queued: &[Pending],
     ) -> Result<Pending, FilesError> {
+        if self.awaits_file_list(&pending.drive)? {
+            return Err(self.no_file_list(&pending.drive));
+        }
         let (planned_parent, planned_name) = pending.place();
         let original_id = pending
             .conflict_of
@@ -3143,10 +3270,15 @@ impl Files {
         // manifest holds it — a file there with the copy's bytes is the copy's.
         let (drive, rel) = match self.local.seen(of)? {
             Some(seen) => (seen.drive, seen.path),
-            None => match self.entry(of)?.map(|entry| self.path_of(&entry)) {
-                Some(Ok(place)) => place,
-                _ => return Ok(()),
-            },
+            None => {
+                if self.awaits_file_list(&pending.drive)? {
+                    return Ok(());
+                }
+                match self.entry(of)?.map(|entry| self.path_of(&entry)) {
+                    Some(Ok(place)) => place,
+                    _ => return Ok(()),
+                }
+            }
         };
         let Some(folder) = self.local.drive(&drive)?.and_then(|row| row.folder) else {
             return Ok(());
@@ -3212,13 +3344,17 @@ impl Files {
             }
             return Ok(());
         }
-        let copy_rel = match self.entry(copy_id)? {
-            Some(copy) => self
-                .path_of(&copy)
-                .ok()
-                .filter(|(on, _)| *on == drive)
-                .map(|(_, path)| path),
-            None => None,
+        let copy_rel = if self.awaits_file_list(&drive)? {
+            None
+        } else {
+            match self.entry(copy_id)? {
+                Some(copy) => self
+                    .path_of(&copy)
+                    .ok()
+                    .filter(|(on, _)| *on == drive)
+                    .map(|(_, path)| path),
+                None => None,
+            }
         }
         .unwrap_or_else(|| {
             let name = pending.place().1;
@@ -3285,14 +3421,16 @@ impl Files {
         // (keeper's own absence is never the person's delete), and a file
         // saved there since is never overwritten by the fetch.
         self.local.forget_seen(of)?;
-        let fetched = self
-            .resolve(&Target::Entry(of.to_owned()))
-            .and_then(|entry| {
-                let listed = self.listed(&entry)?;
-                self.materialize_recovered(&entry, listed, &mut |_| {})
-            });
-        if let Err(error) = fetched {
-            tracing::warn!(%error, "files: the accepted revision did not arrive yet");
+        if !self.awaits_file_list(&drive)? {
+            let fetched = self
+                .resolve(&Target::Entry(of.to_owned()))
+                .and_then(|entry| {
+                    let listed = self.listed(&entry)?;
+                    self.materialize_recovered(&entry, listed, &mut |_| {})
+                });
+            if let Err(error) = fetched {
+                tracing::warn!(%error, "files: the accepted revision did not arrive yet");
+            }
         }
         Ok(())
     }

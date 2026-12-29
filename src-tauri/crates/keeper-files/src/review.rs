@@ -242,10 +242,18 @@ impl Files {
                 if entry.kind == Kind::Dir
                     && !entry.is_root()
                     && entry.drive_key != parent.drive_key
-                    && (self.cross_charge(&entry)? > CHANGE_LIMIT
-                        || self.local_store().split_target(&entry.id)?.is_some())
                 {
-                    return self.move_across(&entry, &parent, &leaf, change_set_id);
+                    if self.awaits_file_list_key(&entry.drive_key)? {
+                        return Err(self.no_file_list_key(&entry.drive_key));
+                    }
+                    if self.awaits_file_list_key(&parent.drive_key)? {
+                        return Err(self.no_file_list_key(&parent.drive_key));
+                    }
+                    if self.cross_charge(&entry)? > CHANGE_LIMIT
+                        || self.local_store().split_target(&entry.id)?.is_some()
+                    {
+                        return self.move_across(&entry, &parent, &leaf, change_set_id);
+                    }
                 }
                 (
                     "files.move",

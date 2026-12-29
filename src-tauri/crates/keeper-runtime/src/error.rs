@@ -67,6 +67,12 @@ pub enum StartError {
         id: String,
         pointer: String,
     },
+    /// A `Scope::App` operation declared `Private::LeavesOut` or `Private::Proposes`
+    /// without an explicit multi-place settlement handler in `WireDispatcher`.
+    UnresolvedAppScope {
+        module: String,
+        id: String,
+    },
     MissingRequired {
         module: String,
         lacks: String,
@@ -159,6 +165,7 @@ impl StartError {
             Self::ReservedOutput { .. } => "reserved_output",
             Self::BadProposalForm { .. } => "bad_proposal_form",
             Self::BadWireRule { .. } => "bad_wire_rule",
+            Self::UnresolvedAppScope { .. } => "unresolved_app_scope",
             Self::MissingRequired { .. } => "missing_required",
             Self::RequirementCycle { .. } => "requirement_cycle",
             Self::StartFailed { .. } => "start_failed",
@@ -226,6 +233,10 @@ impl fmt::Display for StartError {
             Self::BadProposalForm { module, id, reason } => {
                 write!(f, "module '{module}' operation '{id}' has invalid proposal form: {reason}")
             }
+            Self::UnresolvedAppScope { module, id } => write!(
+                f,
+                "module '{module}' operation '{id}' is Scope::App with private filtering but has no multi-place settlement handler"
+            ),
             Self::BadWireRule {
                 module,
                 id,

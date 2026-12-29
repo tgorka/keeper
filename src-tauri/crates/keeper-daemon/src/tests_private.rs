@@ -23,7 +23,7 @@ use keeper_rooms::module::{RoomsBinding, RoomsModule};
 use keeper_runtime::{AppInfo, Runtime, WireDispatcher};
 use keeper_runtime_api::{
     DomainRef, Door, Effect, ErrorCode, Listener, Module, OperationSpec, Private, ProposalForm,
-    Reply, WirePolicy, WriteMode,
+    Reply, Scope, Settled, Unsettled, WirePolicy, WriteMode,
 };
 use keeper_testkit::tables::Tables;
 use serde_json::{json, Value};
@@ -832,6 +832,97 @@ async fn whatever_leaves_private_notes_out_says_nothing_of_them() {
     );
 }
 
+/// While more is known to come than is here, a mark may be among it: every operation that leaves
+/// private notes out of a domain says that it is still being fetched, and none that there is
+/// nothing. The person is answered as ever, and everybody once the rest is here.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_told_of_a_domain_of_which_more_is_to_come() {
+    let world = Arc::new(World::new());
+    let of_a_domain: Vec<&str> = all()
+        .iter()
+        .filter(|spec| matches!(spec.scope, Scope::Domain(_) | Scope::Vault(_)))
+        .map(|spec| spec.id)
+        .collect();
+    let ask = || async {
+        let mut asked = tokio::task::JoinSet::new();
+        for (operation, how) in leaves_out() {
+            let (How::Rows(input) | How::Server(input)) = how else {
+                continue;
+            };
+            if of_a_domain.contains(&operation) {
+                let world = Arc::clone(&world);
+                asked.spawn(async move { (operation, world.call(operation, input()).await) });
+            }
+        }
+        asked.join_all().await
+    };
+    let query = "MATCH (n) RETURN n.title";
+    let cypher = || of(json!({"query": query}));
+    // A graph from before is kept, and is not told from either.
+    let known = world.call("graph.cypher", cypher()).await;
+    assert!(known.expect("whole").to_string().contains("title-open"));
+
+    world.tables.is_behind.store(true, Ordering::SeqCst);
+    let own = world.local.call("graph.cypher", cypher()).await;
+    assert!(own
+        .expect("the person's")
+        .to_string()
+        .contains("title-node"));
+    let answers = ask().await;
+    assert!(answers.len() > 15, "{}", answers.len());
+    for (operation, answer) in answers {
+        let error = answer.expect_err(operation);
+        assert_eq!(
+            (error.reason.as_str(), error.retryable),
+            ("still_fetching", true),
+            "{operation}: {error}"
+        );
+    }
+
+    // What follows the graph says nothing meanwhile, and goes on afterwards.
+    let mut watch = world.wire.watch(Door::Cli, "graph.watch", of(json!({})));
+    let quiet_for = std::time::Duration::from_millis(400);
+    let next = std::future::poll_fn(|cx| watch.as_mut().poll_next(cx));
+    let early = tokio::time::timeout(quiet_for, next).await;
+    assert!(early.is_err(), "{early:?}");
+
+    world.tables.is_behind.store(false, Ordering::SeqCst);
+    let next = std::future::poll_fn(|cx| watch.as_mut().poll_next(cx));
+    let event = tokio::time::timeout(std::time::Duration::from_secs(10), next)
+        .await
+        .expect("an event in time")
+        .expect("it goes on")
+        .expect("an event");
+    assert_eq!(
+        event["more"], true,
+        "what changed meanwhile is not known: {event}"
+    );
+    for (operation, answer) in ask().await {
+        if let Err(error) = answer {
+            assert_ne!(error.reason, "still_fetching", "{operation}");
+        }
+    }
+    let known = world.call("graph.cypher", cypher()).await;
+    assert!(known.expect("whole").to_string().contains("title-open"));
+
+    // What is marked while a question is answered makes its answer none.
+    let domain = DomainRef {
+        server: URL.to_owned(),
+        domain: DOMAIN.to_owned(),
+    };
+    let moment = std::time::Duration::from_millis(50);
+    let settled = |was: Option<&Settled>| world.wire.settled_in(&domain, was, moment);
+    let was = settled(None).expect("whole");
+    assert!(settled(Some(&was)).is_ok());
+    world.tables.run(&format!(
+        "UPDATE kg_nodes SET description = 'kept #private' WHERE id = '{}'",
+        node("open")
+    ));
+    assert_eq!(settled(Some(&was)).err(), Some(Unsettled::Moved));
+    let known = world.call("graph.cypher", cypher()).await;
+    assert!(!known.expect("whole").to_string().contains("title-open"));
+}
+
 /// Who asks for one by its path, entry or node hears one sentence, whichever way it is
 /// private; the person hears everything.
 #[tokio::test(flavor = "multi_thread")]
@@ -1485,4 +1576,521 @@ async fn mixed_evidence_snapshot_assembles_open_items_without_private_references
     ] {
         assert!(!said.contains(forbidden), "forbidden {forbidden}: {said}");
     }
+}
+
+/// Synthesize a valid wire input object for `spec` from its JSON Schema so
+/// catalogue-wide tests reach step 6 (`settled`) without tripping `wire_forbid`
+/// or `wire_refuse`.
+fn synthesize_input(spec: &OperationSpec) -> Value {
+    fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+        let Some(reference) = schema.get("$ref").and_then(Value::as_str) else {
+            return schema;
+        };
+        let pointer = reference.strip_prefix('#').unwrap_or(reference);
+        root.pointer(pointer).unwrap_or(schema)
+    }
+
+    fn synth_value(
+        root: &Value,
+        schema: &Value,
+        name: Option<&str>,
+        pointer: &str,
+        forbid: &[&str],
+        depth: usize,
+    ) -> Value {
+        if depth > 6 {
+            return json!({});
+        }
+        let schema = resolve(root, schema);
+        if let Some(one) = schema.get("const") {
+            return one.clone();
+        }
+        if let Some(first) = schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            return first.clone();
+        }
+        if let Some(any_of) = schema
+            .get("anyOf")
+            .or_else(|| schema.get("oneOf"))
+            .and_then(Value::as_array)
+        {
+            for branch in any_of {
+                let resolved = resolve(root, branch);
+                if resolved.get("type").and_then(Value::as_str) != Some("null") {
+                    return synth_value(root, resolved, name, pointer, forbid, depth + 1);
+                }
+            }
+        }
+        match name {
+            Some("target") => return json!({"server": URL, "domain": DOMAIN}),
+            Some("vault") => return json!(vault()),
+            Some("drive") => return json!("notes"),
+            Some("path" | "from" | "to" | "dest") => return json!("folder/open.md"),
+            Some("node") => return json!(node("open")),
+            Some("entry" | "entry_id") => return json!(id("open")),
+            Some("include_private" | "enabled") => return json!(false),
+            _ => {}
+        }
+        let ty = schema.get("type").and_then(|t| match t {
+            Value::String(s) => Some(s.as_str()),
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).find(|s| *s != "null"),
+            _ => None,
+        });
+        match ty {
+            Some("object") | None if schema.get("properties").is_some() => {
+                let mut map = serde_json::Map::new();
+                let required: BTreeSet<&str> = schema
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                    for (key, prop_schema) in props {
+                        if !required.contains(key.as_str()) {
+                            continue;
+                        }
+                        let child_ptr = format!("{pointer}/{key}");
+                        if forbid.contains(&child_ptr.as_str()) {
+                            continue;
+                        }
+                        map.insert(
+                            key.clone(),
+                            synth_value(
+                                root,
+                                prop_schema,
+                                Some(key.as_str()),
+                                &child_ptr,
+                                forbid,
+                                depth + 1,
+                            ),
+                        );
+                    }
+                }
+                Value::Object(map)
+            }
+            Some("array") => json!([]),
+            Some("boolean") => json!(false),
+            Some("integer" | "number") => json!(1),
+            Some("string") => json!("open"),
+            _ => json!({}),
+        }
+    }
+
+    match spec.id {
+        "window.show" => {
+            return json!({"target": {"server": URL, "domain": DOMAIN}, "node": node("open")})
+        }
+        "sessions.settings" => {
+            return json!({"target": {"server": URL, "domain": DOMAIN}, "session": "s1", "model": "default"})
+        }
+        _ => {}
+    }
+
+    let root = (spec.input)().to_value();
+    let mut input = synth_value(&root, &root, None, "", spec.wire_forbid, 0);
+    if !input.is_object() {
+        input = json!({});
+    }
+    if let Some(obj) = input.as_object_mut() {
+        match spec.scope {
+            Scope::Domain(pointer) => {
+                if let Some(key) = pointer.strip_prefix('/') {
+                    if !key.contains('/') {
+                        obj.insert(key.to_owned(), json!({"server": URL, "domain": DOMAIN}));
+                    }
+                }
+            }
+            Scope::Vault(pointer) => {
+                if let Some(key) = pointer.strip_prefix('/') {
+                    if !key.contains('/') {
+                        obj.insert(key.to_owned(), json!(vault()));
+                    }
+                }
+            }
+            Scope::App => {}
+        }
+    }
+    input
+}
+
+/// Static startup invariant: `Runtime::build` refuses any `Scope::App` operation
+/// declaring private filtering unless it has an explicit multi-place handler.
+#[test]
+fn runtime_refuses_unresolved_app_scope_with_private_filtering() {
+    use keeper_runtime_api::{Bindings, CliHint, Contributions, Kind, Manifest};
+
+    fn empty_schema() -> keeper_runtime_api::Schema {
+        (keeper_app_api::OPERATIONS[0].output)()
+    }
+
+    static ROGUE: &[OperationSpec] = &[OperationSpec {
+        id: "rogue.list",
+        kind: Kind::Query,
+        effect: Effect::Read,
+        summary: "fixture",
+        scope: Scope::App,
+        private: Private::LeavesOut,
+        proposal: ProposalForm::None,
+        input: empty_schema,
+        output: empty_schema,
+        concise: &[],
+        page: None,
+        cli: CliHint {
+            words: &[],
+            positional: &[],
+        },
+        wire_forbid: &[],
+        wire_fix: &[],
+        to_proposal: None,
+        wire_refuse: None,
+        wire_gate: None,
+        vectors: &[],
+    }];
+
+    struct Rogue;
+    impl Module for Rogue {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                id: "rogue",
+                requires: &[],
+                operations: ROGUE,
+                contributions: &Contributions::NONE,
+            }
+        }
+        fn bind(&self, bindings: &mut Bindings) {
+            bindings.read("rogue.list", |_, _: Value| async { Ok(json!({})) });
+        }
+    }
+
+    let info = AppInfo {
+        version: "test".to_owned(),
+        build: "test".to_owned(),
+        snapshot_digest: String::new(),
+        module_digests: BTreeMap::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let err = match Runtime::build(info, vec![Arc::new(Rogue)]) {
+        Ok(_) => panic!("unresolved Scope::App private op must fail startup"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), "unresolved_app_scope");
+}
+
+/// Exhaustive 17-module catalogue test: auto-discovers every operation across
+/// all 17 modules (no hand-maintained op list) and proves that while a drive is
+/// behind, every domain/vault op (including all replica-reading `CarriesNone`
+/// ops, `graph.query`, `window.show`, `notes.vaults`, `files.copy`/`restore`,
+/// and streams) refuses with `still_fetching` (or stays silent with zero
+/// handler invocations for streams) — with zero `InvalidArgument` vacuity.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_catalogue_operation_is_gated_while_behind() {
+    use keeper_runtime_api::{Bindings, Contributions, Handler, Kind, Manifest};
+
+    struct TripwireModule {
+        id: &'static str,
+        operations: &'static [OperationSpec],
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Module for TripwireModule {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                id: self.id,
+                requires: &[],
+                operations: self.operations,
+                contributions: &Contributions::NONE,
+            }
+        }
+        fn bind(&self, bindings: &mut Bindings) {
+            for spec in self.operations {
+                let hits = Arc::clone(&self.hits);
+                let handler = if spec.kind == Kind::Stream {
+                    Handler::Stream(Arc::new(move |_, _| {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        keeper_runtime_api::stream_error(keeper_runtime_api::OpError::new(
+                            ErrorCode::Internal,
+                            "tripwire",
+                            "stream handler opened while behind",
+                        ))
+                    }))
+                } else {
+                    match spec.effect {
+                        Effect::Read => Handler::Read(Arc::new(move |_, _| {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { Ok(json!({"ok": true})) })
+                        })),
+                        Effect::Present => Handler::Present(Arc::new(move |_, _| {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { Ok(json!({"ok": true})) })
+                        })),
+                        Effect::Write => Handler::Write(Arc::new(move |_, _| {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { Ok(json!({"ok": true})) })
+                        })),
+                        Effect::Decide => Handler::Decide(Arc::new(move |_, _| {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { Ok(json!({"ok": true})) })
+                        })),
+                        Effect::Secret => Handler::Secret(Arc::new(move |_, _| {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Box::pin(async { Ok(json!({"ok": true})) })
+                        })),
+                    }
+                };
+                bindings.bind(spec.id, handler);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a directory");
+    let tables = Arc::new(five());
+    tables.is_behind.store(true, Ordering::SeqCst);
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: Arc::clone(&tables) as _,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let layout = Layout::under(&dir.path().join("files"));
+    let open = {
+        let (source, layout) = (source.clone(), layout.clone());
+        move || Files::new(URL, source.clone(), None, &layout).map_err(|e| e.to_string())
+    };
+    let files = FilesModule::new(vec![FilesBinding {
+        server: URL.to_owned(),
+        domain: DOMAIN.to_owned(),
+        open: Arc::new(open),
+    }])
+    .text_access(Arc::new(|_, _| TextAccess::Own))
+    .with_evidence(keeper_notes::evidence::assemble);
+    let door = files.door(Some(&dir.path().join("private.db")));
+    let files = files.behind(door.clone());
+    let graph = GraphModule::composed(
+        GraphConfig {
+            state: dir.path().to_path_buf(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        },
+        vec![DomainBinding {
+            server: URL.to_owned(),
+            database: DOMAIN.to_owned(),
+            actor: "ana".to_owned(),
+            client: "device".to_owned(),
+            source: Ok(source.clone()),
+        }],
+        None,
+        Some(Arc::new(ReadsAll)),
+        Some(files.texts()),
+    )
+    .behind(door.clone());
+    let jobs = JobsModule::new(vec![JobsBinding {
+        server: URL.to_owned(),
+        jobs: keeper_jobs::Jobs::new(source.clone(), &dir.path().join("jobs")),
+    }])
+    .behind(&door);
+    let rooms = RoomsModule::new(vec![RoomsBinding {
+        server: URL.to_owned(),
+        rooms: Arc::new(keeper_rooms::Rooms::new(source.clone())),
+    }])
+    .behind(&door);
+    let reach = Arc::new(|| vec![vault()]);
+    let shut = Arc::new(NotesDoor {
+        door: door.clone(),
+        server: URL.to_owned(),
+        sources: vec![source.clone()],
+        role_subfolder: None,
+    });
+    let notes = NotesModule::new(Arc::new(Vault), reach).behind(shut);
+
+    let tripwire = Arc::new(AtomicUsize::new(0));
+    let mut modules: Vec<Arc<dyn Module>> = vec![
+        Arc::new(graph),
+        Arc::new(files),
+        Arc::new(jobs),
+        Arc::new(rooms),
+        Arc::new(notes),
+    ];
+    for id in [
+        "accounts",
+        "calendar",
+        "sessions",
+        "agents",
+        "hq",
+        "link",
+        "companion",
+        "messages",
+        "window",
+    ] {
+        modules.push(Arc::new(TripwireModule {
+            id,
+            operations: crate::headless::catalogue(id).expect("catalogue module"),
+            hits: Arc::clone(&tripwire),
+        }));
+    }
+    modules.push(Arc::new(TripwireModule {
+        id: "app",
+        operations: keeper_app_api::OPERATIONS,
+        hits: Arc::clone(&tripwire),
+    }));
+    modules.push(Arc::new(TripwireModule {
+        id: "a2ui",
+        operations: keeper_a2ui_api::catalogue::OPERATIONS,
+        hits: Arc::clone(&tripwire),
+    }));
+    modules.push(Arc::new(TripwireModule {
+        id: "wire",
+        operations: keeper_daemon_api::catalogue::OPERATIONS,
+        hits: Arc::clone(&tripwire),
+    }));
+
+    let domain = DomainRef::new(URL, DOMAIN);
+    let policy = WirePolicy {
+        domains: vec![domain.clone()],
+        writes: WriteMode::Apply,
+        surfaces: true,
+        web: true,
+        ..WirePolicy::closed(Listener::App)
+    };
+    let host = GraphWireHost::new(
+        move || policy.clone(),
+        vec![HeldDomain {
+            domain: domain.clone(),
+            source,
+        }],
+        |_| Ok(()),
+        dir.path().to_path_buf(),
+        Arc::new(keeper_runtime::system_now_ms),
+    )
+    .with_vaults(|| vec![vault()])
+    .with_drives(move |_| {
+        Some(VaultPlace {
+            domain: domain.clone(),
+            drive: "notes".to_owned(),
+            subfolder: String::new(),
+            default_template: None,
+        })
+    })
+    .behind(door);
+
+    let info = AppInfo {
+        version: "test".to_owned(),
+        build: "test".to_owned(),
+        snapshot_digest: String::new(),
+        module_digests: BTreeMap::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let (runtime, _local) = Runtime::build(info, modules).expect("all 17 modules start");
+    let wire = runtime
+        .wire_dispatcher(Arc::new(host))
+        .with_patience(std::time::Duration::from_millis(50));
+
+    let specs = all();
+    assert_eq!(
+        runtime.catalogue().len(),
+        specs.len(),
+        "test runtime must bind every operation in the 17-module catalogue"
+    );
+
+    let mut checked_behind_ops = 0usize;
+    let mut checked_streams = 0usize;
+    let mut call_seq = 0usize;
+
+    for spec in &specs {
+        let input = synthesize_input(spec);
+        if matches!(spec.effect, Effect::Decide | Effect::Secret) {
+            call_seq += 1;
+            let err = wire
+                .call(Door::Cli, &call_seq.to_string(), spec.id, input)
+                .await
+                .expect_err(spec.id);
+            assert_eq!(err.code, ErrorCode::NotFound, "{}", spec.id);
+            continue;
+        }
+        if spec.id == "accounts.domains" {
+            call_seq += 1;
+            wire.call(Door::Cli, &call_seq.to_string(), spec.id, input)
+                .await
+                .expect("disk-only accounts.domains still answers while behind");
+            continue;
+        }
+        if spec.id == "notes.vaults" {
+            call_seq += 1;
+            let err = wire
+                .call(Door::Cli, &call_seq.to_string(), spec.id, input)
+                .await
+                .expect_err("notes.vaults while behind");
+            assert_eq!(
+                (err.code, err.reason.as_str(), err.retryable),
+                (ErrorCode::Unavailable, "still_fetching", true),
+                "notes.vaults: {err}"
+            );
+            checked_behind_ops += 1;
+            continue;
+        }
+        if matches!(spec.scope, Scope::App) {
+            continue;
+        }
+
+        let hits_before = tripwire.load(Ordering::SeqCst);
+        if spec.kind == Kind::Stream {
+            let mut stream = wire.watch(Door::Cli, spec.id, input);
+            let next = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx));
+            let early = tokio::time::timeout(std::time::Duration::from_millis(250), next).await;
+            assert!(
+                early.is_err(),
+                "stream {} must stay silent while behind, got {:?}",
+                spec.id,
+                early
+            );
+            assert_eq!(
+                tripwire.load(Ordering::SeqCst),
+                hits_before,
+                "stream {} opened its handler while behind",
+                spec.id
+            );
+            checked_streams += 1;
+        } else {
+            call_seq += 1;
+            let door_for_op = if spec.id.starts_with("files.view_") {
+                Door::Mcp
+            } else {
+                Door::Cli
+            };
+            let err = wire
+                .call(door_for_op, &call_seq.to_string(), spec.id, input)
+                .await
+                .expect_err(spec.id);
+            assert_eq!(
+                (err.code, err.reason.as_str(), err.retryable),
+                (ErrorCode::Unavailable, "still_fetching", true),
+                "behind op {} returned wrong error: {err}",
+                spec.id
+            );
+            assert_eq!(
+                tripwire.load(Ordering::SeqCst),
+                hits_before,
+                "op {} entered handler while behind",
+                spec.id
+            );
+            checked_behind_ops += 1;
+        }
+    }
+
+    assert!(
+        checked_behind_ops >= 80,
+        "expected >= 80 gated domain/vault ops, checked {checked_behind_ops}"
+    );
+    assert!(
+        checked_streams >= 4,
+        "expected >= 4 gated streams, checked {checked_streams}"
+    );
 }
