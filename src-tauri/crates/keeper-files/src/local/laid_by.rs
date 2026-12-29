@@ -254,6 +254,9 @@ impl<'l> LaidBy<'l> {
                     }
                 }
                 snap.unwalked = unwalked.into_iter().collect();
+                // Durably persist `unwalked` in SQLite before quarantining `after-stop.json` so
+                // a crash before writing the replacement snapshot never drops the bound drives.
+                store.mark_bound_drives_unwalked()?;
                 self.quarantine_after_stop()?;
             }
         }
@@ -589,7 +592,10 @@ impl<'l> LaidBy<'l> {
     pub(crate) fn path_exists(&self) -> bool {
         let laid_root = self.from_state.join(LAID_BY);
         match std::fs::symlink_metadata(&laid_root) {
-            Ok(meta) if meta.file_type().is_dir() => std::fs::symlink_metadata(&self.dir).is_ok(),
+            Ok(meta) if meta.file_type().is_dir() => !matches!(
+                std::fs::symlink_metadata(&self.dir),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
             Ok(_) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => true,

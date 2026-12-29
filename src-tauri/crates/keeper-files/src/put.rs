@@ -1359,9 +1359,14 @@ impl Files {
         {
             return Ok(());
         }
-        let waiting = self.queue.load_raw()?;
+        // Read `laid-by/` BEFORE active `files-queue.json`: `give_back` writes active
+        // `files-queue.json` before unlinking `laid-by/<hash>/files-queue.json`, so reading
+        // `laid-by/` first guarantees a put moving back into the active queue is seen by at
+        // least one of the two reads.
         let laid = crate::local::laid_by::LaidBy::of_store(&self.layout, &self.local);
-        if let Ok(laid_waiting) = laid.load_laid_queue() {
+        let laid_waiting = laid.load_laid_queue();
+        let waiting = self.queue.load_raw()?;
+        if let Ok(laid_waiting) = laid_waiting {
             for copy in &last_copies {
                 if !waiting.iter().any(|put| put.as_copy() == *copy)
                     && !laid_waiting.iter().any(|put| put.as_copy() == *copy)
