@@ -28,6 +28,10 @@ use tokio::sync::watch;
 use super::*;
 use crate::phone::{roles, transfer, Knobs, World, DRIVE, SETTLE};
 
+/// The last words of a process that was killed (keeperbook 1.4).
+#[path = "last_words.rs"]
+mod last_words;
+
 const PAGE: &str = "01J0000000000000000000KB01";
 const TEXT: &str = "<p id=a>one</p>\n<p id=b>two</p>\n<p id=c>three</p>\n";
 /// The same in a page that says of itself that it is one.

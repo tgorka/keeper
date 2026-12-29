@@ -139,6 +139,29 @@ pub fn files_state(data_dir: &Path, server: &ServerUrl, database: &str, actor: &
     replica(data_dir, server, database, actor).with_extension("files")
 }
 
+/// Whose files state lies beside a replica, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesBeside {
+    /// The server as its settings name it.
+    pub server: String,
+    pub actor: String,
+    pub state: PathBuf,
+}
+
+/// What [`replica`] and [`files_state`] put together, read from a linked `spec` of theirs. `None`:
+/// it is no such spec.
+#[must_use]
+pub fn files_beside(spec: &keeper_ports::ReplicaSpec) -> Option<FilesBeside> {
+    let base = &spec.link.as_ref()?.base_url;
+    let server = base.strip_suffix(&spec.database)?.strip_suffix('/')?;
+    let actor = spec.path.file_name()?.to_str()?.strip_suffix(".sqlite")?;
+    Some(FilesBeside {
+        server: server.to_owned(),
+        actor: actor.to_owned(),
+        state: spec.path.with_extension("files"),
+    })
+}
+
 /// Every [`files_state`] on this device, whichever server, database and actor it is of, also of those
 /// it is not signed in to now. Links are not followed.
 ///
@@ -1201,6 +1224,34 @@ mod tests {
 
     fn server(raw: &str) -> ServerUrl {
         ServerUrl::parse(raw).expect("parses").expect("an address")
+    }
+
+    #[test]
+    fn a_linked_spec_says_whose_files_lie_beside_it() {
+        let data = Path::new("/data");
+        for raw in ["http://100.64.0.7:8790", "https://hq.example.org/keeper"] {
+            let at = server(raw);
+            for actor in ["ana", "ana.b", "01J0000000000000000000KB01"] {
+                let mut spec = keeper_ports::ReplicaSpec {
+                    database: "alpha".to_owned(),
+                    path: replica(data, &at, "alpha", actor),
+                    client_id: Some("ana.dev".to_owned()),
+                    link: Some(keeper_ports::Link {
+                        base_url: at.mount("alpha"),
+                        token: String::new(),
+                        store: keeper_ports::StoreSlot::default(),
+                    }),
+                    units: Vec::new(),
+                    watch_presence: None,
+                };
+                let beside = files_beside(&spec).expect("known");
+                assert_eq!(beside.server, at.as_str());
+                assert_eq!(beside.actor, actor);
+                assert_eq!(beside.state, files_state(data, &at, "alpha", actor));
+                spec.link = None;
+                assert_eq!(files_beside(&spec), None);
+            }
+        }
     }
 
     #[test]

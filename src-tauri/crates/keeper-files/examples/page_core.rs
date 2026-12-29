@@ -12,7 +12,8 @@
 //!   does when it opens a domain anew. The open pages and their drafts stay.
 //!
 //! As keeper does in the background, it brings home what an earlier process still owed its live pages,
-//! unless `KEEPERBOOK_SETTLE=0`.
+//! unless `KEEPERBOOK_SETTLE=0`. And as keeper does before a replica is linked, it gives the last words
+//! that only the outbox has their draft, unless `KEEPERBOOK_LOOK=0`.
 //!
 //! The first line it writes is `{"ready": true}`. It ends when its input ends. Nothing of keeper is
 //! replaced: whoever kills this process kills a core.
@@ -31,12 +32,13 @@ use std::time::Duration;
 
 use futures_core::Stream as _;
 use keeper_files::live_draft::any_kept;
+use keeper_files::live_waiting::keep_what_waits;
 use keeper_files::module::{FilesBinding, FilesModule, LiveRegistry, Opener};
 use keeper_files::{units, Files, Layout};
 use keeper_ports::transfer::{ScopedFileTransfer, StoreSlot};
-use keeper_ports::{Link, LinkState, Replica, ReplicaSpec, Source};
+use keeper_ports::{BeforeLink, Link, LinkState, Opener as _, Replica, ReplicaSpec, Source};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
-use keeper_replica::SyncularReplica;
+use keeper_replica::{SyncularOpener, SyncularReplica, UnitExclusionPolicy};
 use keeper_runtime::{LocalDispatcher, Runtime};
 use keeper_runtime_api::{OpError, Reply};
 use serde_json::{json, Value};
@@ -49,6 +51,39 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The least time between two looks for unsent work of live pages, as in keeper-daemon.
 const DRAFTS_EVERY: Duration = Duration::from_secs(2);
+
+/// What keeper-daemon has done before a replica is linked (`before_link.rs` there).
+struct LastWords {
+    server: String,
+    layout: Layout,
+    actor: String,
+}
+
+impl BeforeLink for LastWords {
+    fn look(&self, spec: &ReplicaSpec, replica: &Arc<dyn Replica>, still: &dyn Fn() -> bool) {
+        let source = Source {
+            database: spec.database.clone(),
+            replica: Arc::clone(replica),
+            actor: self.actor.clone(),
+            client: spec.client_id.clone().unwrap_or_default(),
+        };
+        let kept = keep_what_waits(&self.server, &source, &self.layout, still);
+        eprintln!("last words that got a draft: {kept:?}");
+    }
+}
+
+/// This core syncs whatever it is given.
+struct Everything;
+
+impl UnitExclusionPolicy for Everything {
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    fn excluded_scope_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
 
 /// The replica this core is over, and how to have another in its place.
 struct Held {
@@ -174,9 +209,17 @@ fn open(args: &[String]) -> Result<Core, Failure> {
         units: units(domain, actor, client),
         watch_presence: None,
     };
+    let mut opener = SyncularOpener::with_exclusion_policy(Arc::new(Everything));
+    if std::env::var_os("KEEPERBOOK_LOOK").is_none_or(|look| look != "0") {
+        opener = opener.before_link(Arc::new(LastWords {
+            server: server.clone(),
+            layout: layout.clone(),
+            actor: actor.clone(),
+        }));
+    }
     let source = Source {
         database: domain.clone(),
-        replica: Arc::new(SyncularReplica::open(spec.clone())?),
+        replica: opener.open(spec.clone())?,
         actor: actor.clone(),
         client: client.clone(),
     };

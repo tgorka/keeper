@@ -38,6 +38,7 @@ use yrs::{
 
 use crate::live_draft::{ClaimedDrafts, DraftStep, LiveDraft, LiveDrafts, OwnedDraft, SavedDraft};
 use crate::page_lines::{bounded, is_page_name, page_ops, with_arrived, without_removed};
+use crate::FilesError;
 
 /// Default coalescing interval for rapid local edits before pushing a Yjs delta to Syncular.
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(250);
@@ -1543,6 +1544,80 @@ pub(crate) fn less_what_arrived(
             }
         })
         .map(Some)
+}
+
+/// What waits of a live file in the outbox of a replica that nobody edits it over.
+pub(crate) enum Waits {
+    Nothing,
+    /// It leans on another opening than the one this device has, and finds no place in it: no text
+    /// can be made of it.
+    NoPlace,
+    /// The draft its session would have written of it.
+    Draft(Box<LiveDraft>),
+}
+
+/// The draft of the edits of `entry_id` that no draft names and the outbox alone has. The ground is
+/// the document as the server sent it last, which has none of them. `before`: a draft of the same
+/// opening from earlier, whose letters go along.
+pub(crate) fn draft_of_what_waits(
+    replica: &dyn Replica,
+    entry_id: &str,
+    actor: &str,
+    before: Option<&LiveDraft>,
+) -> Result<Waits, FilesError> {
+    let Some(row) = read_live_row(replica, entry_id)? else {
+        return Ok(Waits::NoPlace);
+    };
+    if row.waiting.is_empty() {
+        return Ok(Waits::Nothing);
+    }
+    let unreadable = |_| FilesError::Row("a live file's document cannot be read".to_owned());
+    let served = LiveCrdtDoc::from_crdt_bytes(&row.crdt).map_err(unreadable)?;
+    let synced_text = served.text();
+    let Some((mut document, sent)) = served.with(&row.waiting) else {
+        return Ok(Waits::NoPlace);
+    };
+    let mut commits: Vec<String> = row.waiting.into_iter().map(|edit| edit.commit).collect();
+    let before = before.filter(|before| {
+        before.opened_at_ms == row.opened_at_ms && before.opened_by_actor == row.opened_by_actor
+    });
+    if let Some(before) = before {
+        let whole = before.document().map(|before| before.encode_full_state());
+        document
+            .apply_remote_update(&whole.unwrap_or_default())
+            .map_err(unreadable)?;
+        let more = before.commits.iter().filter(|one| !commits.contains(one));
+        let more: Vec<String> = more.cloned().collect();
+        commits.extend(more);
+    }
+    Ok(Waits::Draft(Box::new(LiveDraft {
+        entry_id: entry_id.to_owned(),
+        actor: actor.to_owned(),
+        opened_at_ms: row.opened_at_ms,
+        opened_by_actor: row.opened_by_actor,
+        sent: LiveDraft::steps_of(&synced_text, &sent),
+        synced_text,
+        ground_is_sure: true,
+        text: document.text(),
+        crdt: hex::encode(document.encode_full_state()),
+        commits,
+        domain: None,
+        membership: None,
+        membership_unverified: false,
+        ambiguous_owner: false,
+    })))
+}
+
+impl LiveDraft {
+    /// Whether `other` is of the same opening, and every letter of it is in this one too.
+    pub(crate) fn has_all_of(&self, other: &Self) -> bool {
+        self.opened_at_ms == other.opened_at_ms
+            && self.opened_by_actor == other.opened_by_actor
+            && match (self.letters(), other.letters()) {
+                (Some(mine), Some(theirs)) => mine.has(&theirs),
+                _ => false,
+            }
+    }
 }
 
 fn read_entry_size_and_revision(

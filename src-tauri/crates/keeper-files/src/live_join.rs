@@ -138,6 +138,8 @@ impl Files {
             return (answer, None);
         };
         self.flush_into(entry_id);
+        // Whoever has the file before them sees what is in it.
+        self.seen(entry_id);
         let answer = session
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -251,6 +253,12 @@ impl Files {
         let mut seen_entries = std::collections::HashSet::new();
         for found in drafts.all() {
             if found.actor != *actor || !seen_entries.insert(found.entry_id.clone()) {
+                continue;
+            }
+            // A save of the file that is on its way goes first. It was made over the version the
+            // file still has; behind what this brings it would become a copy beside the file.
+            if self.has_put_under_way(&found.entry_id)? {
+                waiting += 1;
                 continue;
             }
             // Held until this has left: a page that opens meanwhile waits for it, and finds the
@@ -441,6 +449,18 @@ impl Files {
             .take_in(&base, &mine);
         self.leave_live(entry_id, &session, LEAVE_WAIT);
         taken
+    }
+
+    /// Whether a save of `entry_id` is on its way: whoever opens the file is shown it meanwhile, and
+    /// no live edit joins ([`crate::unsent`]). One that the server refused, or that is never sent
+    /// any more, is no reason to wait: it may stand here for good.
+    fn has_put_under_way(&self, entry_id: &str) -> Result<bool, FilesError> {
+        let waiting = self.queue.load()?;
+        let Some(put) = self.newest_left(&waiting, entry_id)? else {
+            return Ok(false);
+        };
+        let is_refused = put.refused.is_some() || put.is_refused_for_good();
+        Ok(!is_refused)
     }
 
     fn live_elsewhere(&self, entry_id: &str) -> bool {
