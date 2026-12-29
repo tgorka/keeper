@@ -3643,6 +3643,7 @@ fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
         .contains(&("notes/sub/d.md".to_owned(), WriteBackProblem::OpenUnknown)));
 
     // 3. Definitively Open is still refused even on explicit user override.
+    b.knobs.unknown.store(false, Ordering::SeqCst);
     b.knobs.open.store(true, Ordering::SeqCst);
     assert!(
         matches!(
@@ -3653,6 +3654,7 @@ fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
     );
     assert!(b.path("notes/sub/d.md").exists(), "open file stays on disk");
     b.knobs.open.store(false, Ordering::SeqCst);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
 
     // 4. Explicit override under OpenUnknown removes the file, prunes deleted empty
     // parent folders, and `clear_open_unknown` clears the cached card immediately.
