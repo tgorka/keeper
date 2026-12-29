@@ -14,6 +14,7 @@ import type { ChangeSet } from "@codemirror/state";
 import type { LiveFileState, RawLiveJoinAnswer } from "@/components/viewers/live/live-file";
 import type { LiveFileSession } from "@/components/viewers/live/live-session";
 import type { CoreClient } from "@/lib/core";
+import { onDomainsMoved } from "@/lib/domains-moved";
 import { workBegan } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, type Stood, together, withoutErased } from "../acts";
@@ -67,6 +68,8 @@ export const TIMES = {
   settle: 600,
   /** A page that is not live asks this often what became of its file, and of the live service. */
   look: 15_000,
+  /** At most this long between checks while a page's file seems gone. */
+  goneMax: 5 * 60_000,
   /** What the live file has let go is seen to be in the page's own file at the latest this long after the last time. */
   file: 30_000,
   /** A live file that has not taken in a newer version of the page's file after this long will not. */
@@ -246,7 +249,9 @@ export class Page {
   private wasOffline = false;
   /** Whether this device is linked with the page's server, as keeper says; `null` while nobody knows. */
   private linked: Link = null;
+  private sawLink = false;
   private unfollow: (() => void) | null = null;
+  private stopDomains: (() => void) | null = null;
   private linkGone: ReturnType<typeof setTimeout> | null = null;
   private overLive = false;
   /** Whether the server has live files for this page, as far as it was asked. */
@@ -255,7 +260,13 @@ export class Page {
   private busy = false;
   private saving: Promise<void> | null = null;
   private settling: Promise<void> | null = null;
+  private dropping: Promise<void> | null = null;
+  private lookingGone: Promise<void> | null = null;
+  private lookGoneAgain = false;
+  private goneTries = 0;
+  private closing = false;
   private closed = false;
+  private discarded = false;
   /** When this window last wrote on it or was sent somebody's writing; 0 for never. */
   editedMs = 0;
   private picturesWait = false;
@@ -352,7 +363,9 @@ export class Page {
       const { file } = opening;
       if (file !== null) this.confirmFrom(file.text, file.contentId, this.ahead);
     }
+    this.stopDomains = onDomainsMoved(this.onDomains);
     document.addEventListener("visibilitychange", this.onVisibility);
+    window.addEventListener("focus", this.onFocus);
     window.addEventListener("pagehide", this.onHidden);
     window.addEventListener("online", this.onOnline);
     void this.start();
@@ -664,10 +677,11 @@ export class Page {
       this.entryId,
       handed.flatMap((one) => contentOf(one) ?? []),
     );
+    if (this.closed || this.discarded || (this.trouble === "gone" && this.closing)) return false;
     if (landed === null && givesWords(journal.head, journal.unsent)) {
       this.untold += 1;
       this.stillWaits();
-      if (this.untold >= UNTOLD) this.trouble = "failed";
+      if (this.untold >= UNTOLD && this.trouble !== "gone") this.trouble = "failed";
       return false;
     }
     if (this.untold > 0 && this.trouble === "failed") this.trouble = null;
@@ -693,9 +707,11 @@ export class Page {
     // Bytes that wait, or may have arrived, would come to the live file a second time as somebody else's.
     const waits = this.journal.head.unborn || this.isOut;
     this.joinLater = waits;
-    if (over || waits || this.live !== null || this.joining || this.closed) return;
+    if (over || waits || this.live !== null || this.joining || this.closed || this.closing) return;
     this.joining = true;
     try {
+      if (this.dropping !== null) await this.dropping;
+      if (this.closed || this.closing || this.discarded) return;
       if (!(await this.isToldOfWords())) {
         this.joinLater = true;
         return;
@@ -914,7 +930,7 @@ export class Page {
     if (state.roleLost) {
       this.trouble = "lost";
       void this.dropLive(live);
-    } else if (state.refusedCode === "files_live.entry_deleted") {
+    } else if (isEntryGone(state.refusedCode)) {
       void this.dropLive(live);
       this.isGone();
     } else if (state.refusedPending && state.refusedCode === "files_live.too_large") {
@@ -1100,10 +1116,20 @@ export class Page {
     this.ahead = true;
     this.withOthers = 0;
     this.journal.leftLive();
-    if (live.state.closed) return live.session.abandon();
-    // Its last word takes this window's name out of the live text, if nobody will ask for its acts any more.
-    live.session.holding(this.journal.holds(true));
-    await atMost(live.session.leave(true));
+    const leave =
+      live.state.closed || isEntryGone(live.state.refusedCode)
+        ? atMost(live.session.abandon())
+        : (() => {
+            // Its last word takes this window's name out of the live text, if nobody will ask for its acts any more.
+            live.session.holding(this.journal.holds(true));
+            return atMost(live.session.leave(true));
+          })();
+    const previous = this.dropping;
+    const dropping = (previous === null ? leave : previous.then(() => leave)).finally(() => {
+      if (this.dropping === dropping) this.dropping = null;
+    });
+    this.dropping = dropping;
+    await dropping;
   }
 
   private async afterClosing(): Promise<void> {
@@ -1123,9 +1149,15 @@ export class Page {
 
   /** The file is gone: the page as it is here is all there is of it. */
   private isGone(): void {
+    if (this.discarded) return;
+    const wasGone = this.trouble === "gone";
     this.trouble = "gone";
+    if (!wasGone) this.goneTries = 0;
     this.journal.update({ gone: true, unborn: false });
-    void this.journal.keepText(this.stand(this.inner.text));
+    if (!wasGone) {
+      void this.journal.keepText(this.stand(this.inner.text));
+      this.lookLater();
+    }
     this.tell();
   }
 
@@ -1446,23 +1478,150 @@ export class Page {
   // ---- Looking after it --------------------------------------------------
 
   private lookLater(): void {
-    if (this.closed) return;
+    if (this.closed || this.closing || this.discarded) return;
     if (this.lookTimer !== null) clearTimeout(this.lookTimer);
+    const wait =
+      this.trouble === "gone"
+        ? Math.min(TIMES.goneMax, TIMES.look * 2 ** this.goneTries)
+        : TIMES.look;
     this.lookTimer = setTimeout(() => {
+      this.lookTimer = null;
       void this.look().finally(() => this.lookLater());
-    }, TIMES.look);
+    }, wait);
+  }
+
+  /** Looks right away when something outside changed, resetting backoff if the file seemed gone. */
+  private lookAgain(): void {
+    if (this.closed || this.closing || this.discarded) return;
+    if (this.trouble === "gone") {
+      this.goneTries = 0;
+      if (this.lookingGone !== null) {
+        this.lookGoneAgain = true;
+        return;
+      }
+      if (this.lookTimer !== null) {
+        clearTimeout(this.lookTimer);
+        this.lookTimer = null;
+      }
+      void this.look().finally(() => this.lookLater());
+      return;
+    }
+    void this.look();
+  }
+
+  /** Checks whether a file that seemed gone is back, and if so reconciles and resumes live or solo save. */
+  private recoverFromGone(): Promise<void> {
+    if (this.lookingGone !== null) return this.lookingGone;
+    const work = this.runRecoverFromGone().finally(() => {
+      if (this.lookingGone === work) this.lookingGone = null;
+    });
+    this.lookingGone = work;
+    return work;
+  }
+
+  private async runRecoverFromGone(): Promise<void> {
+    const returned = await this.probeGone();
+    if (!returned || this.closed || this.closing || this.discarded) return;
+    await this.sendPictures();
+    await this.adoptLate().catch(logPage);
+    if (this.closed || this.closing || this.discarded) return;
+    if (this.live === null) {
+      if (!this.overLive || this.bytes < LIVE_MAX_BYTES) await this.join();
+      if (this.live === null && !this.closed && !this.closing && !this.discarded) {
+        await this.save();
+      }
+    }
+    if (this.closed || this.closing || this.discarded) return;
+    await this.dropStrays().catch(logPage);
+    this.tell();
+  }
+
+  private async probeGone(): Promise<boolean> {
+    const stopped = () => this.closed || this.closing || this.discarded || this.trouble !== "gone";
+    for (;;) {
+      this.lookGoneAgain = false;
+      if (stopped()) return false;
+      let now: FileEntry;
+      let text: string;
+      try {
+        now = await this.files.stat(this.entryId);
+        if (stopped()) return false;
+        await this.files.bring(this.entryId).catch(logPage);
+        if (stopped()) return false;
+        text = await this.files.text(this.entryId);
+      } catch (error: unknown) {
+        logPage(error);
+        if (stopped()) return false;
+        if (this.lookGoneAgain) continue;
+        this.goneTries += 1;
+        return false;
+      }
+      if (stopped()) return false;
+      const file = { revision: now.revision, contentId: now.contentId, text };
+      const gone = await goneSince(this.files, this.entryId, file, [this.stand("")]);
+      if (stopped()) return false;
+      if (!(await this.confirmLanded(now.contentId))) {
+        if (stopped()) return false;
+        if (this.lookGoneAgain) continue;
+        this.goneTries += 1;
+        return false;
+      }
+      if (stopped()) return false;
+      this.reconcileReturned(now, text, gone);
+      return true;
+    }
+  }
+
+  /** Brings a returned file together with what was kept on this device and exits `gone`. */
+  private reconcileReturned(now: FileEntry, text: string, gone: Erased): void {
+    this.lies(now);
+    this.offline = false;
+    this.trouble = null;
+    this.goneTries = 0;
+    this.resting = false;
+    this.stuck = false;
+    this.behindSince = null;
+    this.met = null;
+    this.joinFails = 0;
+    this.saveFails = 0;
+    this.unheard = 0;
+    this.rejoins = 0;
+    const fileIsOlder = this.revision !== null && isLater(this.revision, now.revision);
+    const ahead = this.ahead || fileIsOlder;
+    this.journal.update({ gone: false });
+    this.confirmFrom(text, now.contentId, ahead);
+    const { journal } = this;
+    // Bytes that waited and are not what is there now may come up beside the file yet.
+    for (const { how, contentId } of journal.head.handed) {
+      if (how === "waiting" && contentId !== null) journal.stray(contentId);
+    }
+    const { doc } = this.inner;
+    const known = this.again(text);
+    const erased = { ...this.erased, ...gone };
+    const next = ahead ? together(known, this.inner.text, erased, true) : known;
+    this.ahead = ahead && next !== known;
+    this.revision = now.revision;
+    if (this.writable) this.aside = [];
+    if (next !== this.inner.text) this.othersMs = performance.now();
+    this.accept(next);
+    this.mend(doc);
+    this.tell();
   }
 
   /** A page that is not live, or has something waiting, asks again. */
   private async look(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.closing || this.discarded) return;
     // The drive may be bound a while after the window came.
     if (this.still) {
       this.still = (await this.files.stat(this.entryId).catch(orNull(logPage))) === null;
       if (this.still) return;
     }
     if (this.journal.owes) await this.journal.again(this.stand(this.inner.text));
-    if (this.trouble === "lost" || this.trouble === "gone") return;
+    if (this.trouble === "lost") return;
+    if (this.trouble === "gone") {
+      await this.recoverFromGone();
+      return;
+    }
     await this.sendPictures();
     await this.adoptLate().catch(logPage);
     if (this.live === null) {
@@ -1537,15 +1696,20 @@ export class Page {
   }
 
   private hearLink(now: Link): void {
-    if (now === this.linked || this.closed) return;
+    if (this.closed) return;
+    const hadLink = this.sawLink;
+    this.sawLink = true;
+    if (now === this.linked) return;
     const was = this.linked;
     // The server answers again, or all of the drive is here now.
     const back =
-      (now === true && was !== null) || (now === "reading" && (was === false || was === "apart"));
+      (now === true && (was !== null || (hadLink && this.trouble === "gone"))) ||
+      (now === "reading" &&
+        (was === false || was === "apart" || (hadLink && this.trouble === "gone")));
     this.linked = now;
     if (now === false && this.hasUnsent) this.wasOffline = true;
     this.tell();
-    if (back) void this.look();
+    if (back) this.lookAgain();
   }
 
   /** Whether the page is with this device alone for now, whatever the reason. */
@@ -1559,12 +1723,21 @@ export class Page {
     return this.linked === "reading" || this.linked === "apart";
   }
 
+  private readonly onDomains = (): void => {
+    if (this.trouble === "gone" || this.trouble === "not_held" || this.still) this.lookAgain();
+  };
+
   private readonly onOnline = (): void => {
-    void this.look();
+    this.lookAgain();
+  };
+
+  private readonly onFocus = (): void => {
+    if (this.trouble === "gone") this.lookAgain();
   };
 
   private readonly onVisibility = (): void => {
     if (document.visibilityState === "hidden") this.onHidden();
+    else if (this.trouble === "gone") this.lookAgain();
   };
 
   private readonly onHidden = (): void => {
@@ -1667,6 +1840,11 @@ export class Page {
   }
 
   async discard(): Promise<void> {
+    this.discarded = true;
+    if (this.lookTimer !== null) {
+      clearTimeout(this.lookTimer);
+      this.lookTimer = null;
+    }
     if (this.saving !== null) await this.saving;
     this.trouble = "gone";
     const forgotten = this.journal.forget();
@@ -1680,10 +1858,16 @@ export class Page {
   }
 
   async retry(): Promise<void> {
+    if (this.closed || this.closing || this.discarded) return;
     if (this.trouble !== "gone" && this.trouble !== "lost") this.trouble = null;
+    if (this.trouble === "gone") {
+      this.goneTries = 0;
+      if (this.lookingGone !== null) this.lookGoneAgain = true;
+    }
     this.unheard = 0;
     this.proposed = -1;
     await this.look();
+    if (!this.closed && !this.closing && !this.discarded) this.lookLater();
   }
 
   /**
@@ -1692,6 +1876,11 @@ export class Page {
    */
   async close(): Promise<boolean> {
     if (this.closed) return true;
+    this.closing = true;
+    if (this.lookTimer !== null) {
+      clearTimeout(this.lookTimer);
+      this.lookTimer = null;
+    }
     // The journal has it: a core that does not answer keeps nobody from opening the page again.
     await Promise.all([this.journal.settled(), atMost(this.settle())]);
     if (this.live !== null) {
@@ -1709,6 +1898,8 @@ export class Page {
     await this.journal.again(this.stand(this.inner.text));
     await this.journal.settled();
     if (!this.journal.kept) {
+      this.closing = false;
+      this.lookLater();
       this.tell();
       return false;
     }
@@ -1777,12 +1968,19 @@ export class Page {
 
   private end(): void {
     this.closed = true;
+    this.closing = true;
     for (const timer of [this.saveTimer, this.settleTimer, this.lookTimer]) {
       if (timer !== null) clearTimeout(timer);
     }
+    this.saveTimer = null;
+    this.settleTimer = null;
+    this.lookTimer = null;
     document.removeEventListener("visibilitychange", this.onVisibility);
+    window.removeEventListener("focus", this.onFocus);
     window.removeEventListener("pagehide", this.onHidden);
     window.removeEventListener("online", this.onOnline);
+    this.stopDomains?.();
+    this.stopDomains = null;
     this.unfollow?.();
     if (this.linkGone !== null) clearTimeout(this.linkGone);
     this.pictures.close();
@@ -1791,6 +1989,9 @@ export class Page {
     void this.journal.settled().then(() => this.letGo());
   }
 }
+
+const isEntryGone = (code: string | null): boolean =>
+  code === "files_live.entry_deleted" || code === "files_live.entry_not_found";
 
 /** Whether `text` has letters left of an element that it has no more: of its id, or of a stretch of its line. */
 function hasPieces(text: string, element: PageElement): boolean {
