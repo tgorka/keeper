@@ -79,7 +79,8 @@ export function shared<T>(first: T, start: (say: (next: T) => void) => () => voi
       if (stop === null) {
         let on = true;
         const end = start((next) => {
-          if (!on || JSON.stringify(next) === JSON.stringify(value)) return;
+          if (!on || Object.is(next, value) || JSON.stringify(next) === JSON.stringify(value))
+            return;
           value = next;
           for (const each of [...heard]) each.changed();
         });
@@ -180,12 +181,14 @@ export function polled(
   let asked = false;
   let asking = false;
   let timer: ReturnType<typeof setInterval> | null = null;
-  /** Its turn came while it was quiet. */
+  /** Its turn came while it was quiet or unfocused. */
   let missed = false;
+  /** Unfocused on a Wayland/X11 workspace where `visibilityState` stays `"visible"`. */
+  let blurred = false;
   let askedAt = Number.NEGATIVE_INFINITY;
+  const isSlow = () => isQuiet() || blurred;
   const tick = () => {
-    missed =
-      waits && isQuiet() && performance.now() - askedAt < Math.max(QUIET_AT_MOST_MS, everyMs);
+    missed = waits && isSlow() && performance.now() - askedAt < Math.max(QUIET_AT_MOST_MS, everyMs);
     if (missed) return;
     if (asking) {
       late();
@@ -214,21 +217,33 @@ export function polled(
   const leave = showingStore.subscribe(follow);
   const turn = (turns++ % TURNS) * TURN_MS;
   let after: ReturnType<typeof setTimeout> | undefined;
-  const leaveQuiet = onQuiet(() => {
+  const wakeIfMissed = () => {
     clearTimeout(after);
-    if (!isQuiet() && missed) {
+    if (!isSlow() && missed) {
       after = setTimeout(() => {
         if (missed && timer !== null) tick();
       }, turn);
     }
-  });
+  };
+  const leaveQuiet = onQuiet(wakeIfMissed);
+  const onBlur = () => {
+    blurred = true;
+  };
+  const onFocus = () => {
+    blurred = false;
+    wakeIfMissed();
+  };
   document.addEventListener("visibilitychange", follow);
+  window.addEventListener("blur", onBlur);
+  window.addEventListener("focus", onFocus);
   follow();
   return () => {
     leave();
     leaveQuiet();
     clearTimeout(after);
     document.removeEventListener("visibilitychange", follow);
+    window.removeEventListener("blur", onBlur);
+    window.removeEventListener("focus", onFocus);
     if (timer !== null) clearInterval(timer);
   };
 }
