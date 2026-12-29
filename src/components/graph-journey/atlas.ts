@@ -66,8 +66,6 @@ const MOST_CHILDREN = 5;
 export const PAGE = 100;
 /** The most source stones drawn for the selected row's incoming links. */
 const MOST_SOURCES = 3;
-/** The most things `graph.search` counts in one drive (its `MOST`): one more says there are more. */
-export const MOST_COUNTED = 1_000;
 /** Between the ids of a merged stone; no node id holds it. */
 export const JOIN = "+";
 
@@ -294,7 +292,7 @@ export interface AskedOf {
 /** Told what some drives found while others are still searched. */
 export type SoFar<T> = (found: T) => void;
 
-/** The tops of the drives, for answers that are laid with them ({@link Atlas.topFor}). */
+/** The tops of the drives, for answers that are laid with them (`topFor` in `atlas-search.ts`). */
 export interface Tops {
   /** `answer`, of `drive`, once its top is read too. */
   beside<T>(drive: DomainVm, answer: Promise<T>): Promise<T>;
@@ -503,8 +501,6 @@ export async function each<I extends { drive: DomainVm }, T>(
 /** How long all drives are waited for from the asking, before what some of them found is shown. */
 export const TOGETHER_MS = 300;
 
-export const later = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
 /**
  * While some of `asked` take longer than `moment`: `tell` what the others answered by now and which
  * are on their way, by their places, and again whenever one more is done. Never once all are: the
@@ -707,7 +703,7 @@ export class Atlas {
   /**
    * Drop what was read of `drive`, or of every drive, and which folders are one stone: those are
    * listed again. But at the top what other drives alone share stands, for nobody waits for a slow
-   * drive to say it of them ({@link topFor}), and the top is listed first whatever is asked.
+   * drive to say it of them (`topFor` in `atlas-search.ts`), and the top is listed first whatever is asked.
    */
   forget(drive?: DomainVm): void {
     if (drive === undefined) {
@@ -802,7 +798,7 @@ export class Atlas {
   }
 
   /** The member collections of `id`, in `sort`'s order, defaulting to `updated` so sort-agnostic
-   *  callers (`readTop`, `ownTop`, `locate`, `trunkFrom`, `topFolder`) share cache entries with `seen`. */
+   *  callers (`readTop`, `readOwnTop`, `locate`, `trunkFrom`, `topFolder`) share cache entries with `seen`. */
   private childrenOf(
     drive: DomainVm,
     id: string,
@@ -1710,8 +1706,8 @@ export class Atlas {
    * says how far each drive was taken, by the ids given of the page it is on: whatever order a drive
    * counts its hits in, none is lost or given twice. A drive's own root and folder are no hit. One
    * that refuses a page is named on every page after it, and asked again from the start alone.
+   * @internal
    */
-  /** @internal */
   async merge<H, I extends { collection?: string | null }>(
     asks: readonly Part<I>[],
     page: { limit?: number; after?: string | null },
@@ -1948,7 +1944,13 @@ export class Atlas {
   hasLost(id: string): Promise<boolean> {
     return searchMod !== null
       ? searchMod.hasLost(this, id)
-      : bySearch().then((mod) => mod.hasLost(this, id));
+      : bySearch().then(
+          (mod) => mod.hasLost(this, id),
+          (error: unknown) => {
+            logPart(error);
+            return false;
+          },
+        );
   }
 
   /**
@@ -1998,7 +2000,13 @@ export class Atlas {
     if (!this.queries) return Promise.resolve([]);
     return searchMod !== null
       ? searchMod.tags(this, hidden, drives)
-      : bySearch().then((mod) => mod.tags(this, hidden, drives));
+      : bySearch().then(
+          (mod) => mod.tags(this, hidden, drives),
+          (error: unknown) => {
+            logPart(error);
+            return [];
+          },
+        );
   }
 
   /** The hit a node of a query's answer is. */

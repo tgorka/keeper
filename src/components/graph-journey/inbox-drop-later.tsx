@@ -7,8 +7,8 @@ import { logFailure } from "@/lib/failure";
 import type { InboxDropHostProps } from "./inbox-drop-host";
 import { pressedPart } from "./pressed";
 
-/** Fast check for a pasted URI scheme so opening the map never bundles `sources/program.ts`; `use-inbox-drop.ts` validates with `oneAddress`. */
-const LOOKS_LIKE_ADDRESS = /^[a-z][a-z0-9+.-]*:/i;
+/** Fast check for a pasted URI scheme (`scheme://`) so opening the map never bundles `sources/program.ts`; `use-inbox-drop.ts` validates with `oneAddress`. */
+const LOOKS_LIKE_ADDRESS = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 export const INBOX_DROP = pressedPart("Inbox drop", () =>
   import("./inbox-drop-host").then((module) => module.InboxDropHost),

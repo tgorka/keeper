@@ -19,9 +19,7 @@ import {
   driveKey,
   isGone,
   JOIN,
-  later,
   logPart,
-  MOST_COUNTED,
   type NamedUnder,
   notHere,
   PAGE,
@@ -39,7 +37,10 @@ import type { AnswerPage, Asked } from "./use-search";
 
 /** Hits a page holds: `graphFindPage`. */
 const SEARCH_PAGE = 100;
+/** The most things `graph.search` counts in one drive (its `MOST`): one more says there are more. */
+const MOST_COUNTED = 1_000;
 const NONE: readonly never[] = [];
+const later = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** The drives on the map that are on this device. */
 export function readable(atlas: Atlas, hidden: readonly string[]): DomainVm[] {
