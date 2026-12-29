@@ -329,34 +329,249 @@ enum SilentUnlock {
     Skipped,
 }
 
+/// Bounded wait for a `login`-backed silent auto-unlock prompt to emit
+/// `org.freedesktop.Secret.Prompt.Completed`. Real auto-unlock from an
+/// unlocked `login` keyring completes in ~1–2 ms; if a stale saved password
+/// ever fell back toward an interactive prompt, we dismiss it after this short
+/// cap rather than hanging.
+const AUTO_UNLOCK_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Decode a GNOME Keyring D-Bus collection identifier segment (`_XX` hex
+/// escapes, matching `gkd-secret-util.c:decode_object_identifier`, e.g.
+/// `Default_5fkeyring` -> `Default_keyring`).
+fn decode_collection_identifier(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'_'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hi = char::from(bytes[i + 1]).to_digit(16)?;
+            let lo = char::from(bytes[i + 2]).to_digit(16)?;
+            out.push(u8::try_from((hi << 4) | lo).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Map a Secret Service collection or item D-Bus object path (e.g.
+/// `/org/freedesktop/secrets/collection/Default_5fkeyring` or
+/// `/org/freedesktop/secrets/collection/Default_5fkeyring/1`) to the `keyring`
+/// lookup attribute GNOME Keyring's `gkm-wrap-prompt` stores in the `login`
+/// collection (`LOCAL:/keyrings/<id>.keyring`).
+///
+/// Returns `None` for `login`, `session`, or non-collection paths (fail-closed:
+/// those must never trigger `Prompt.Prompt` from a quiet read).
+fn auto_unlock_keyring_location(object_path: &str) -> Option<String> {
+    let rest = object_path.strip_prefix("/org/freedesktop/secrets/collection/")?;
+    let encoded_id = rest.split('/').next()?;
+    if encoded_id.is_empty() {
+        return None;
+    }
+    let decoded_id = decode_collection_identifier(encoded_id)?;
+    if decoded_id.is_empty()
+        || decoded_id == "login"
+        || decoded_id == "session"
+        || decoded_id.contains('/')
+        || decoded_id.contains('\0')
+    {
+        return None;
+    }
+    Some(format!("LOCAL:/keyrings/{decoded_id}.keyring"))
+}
+
 /// Core silent-unlock protocol:
 /// - Calls `unlock()` -> `(unlocked_paths, prompt_path)`.
-/// - When `prompt != "/"`, immediately calls `dismiss(&prompt)` (best-effort,
-///   never calls `Prompt.Prompt`) and returns [`SilentUnlock::PromptRequired`].
 /// - When `prompt == "/"` and `!unlocked.is_empty()`, returns
-///   [`SilentUnlock::Unlocked`].
-/// - Otherwise returns [`SilentUnlock::PromptRequired`].
+///   [`SilentUnlock::Unlocked`] (already unlocked with zero prompt).
+/// - When `prompt != "/"`, checks `can_auto_unlock()` (true ONLY when `login`
+///   is unlocked and holds the saved auto-unlock entry for every secondary
+///   target collection, so GNOME Keyring's `gkm-wrap-prompt` unlocks it
+///   silently without contacting `SystemPrompter`):
+///   - if `true`, calls `complete_prompt(&prompt)`;
+///   - if `false`, immediately calls `dismiss(&prompt)` (never calling
+///     `Prompt.Prompt`) and returns [`SilentUnlock::PromptRequired`].
 fn run_silent_unlock<E>(
     unlock: impl FnOnce() -> Result<(Vec<String>, String), E>,
+    can_auto_unlock: impl FnOnce() -> bool,
+    complete_prompt: impl FnOnce(&str) -> Result<SilentUnlock, E>,
     dismiss: impl FnOnce(&str),
 ) -> Result<SilentUnlock, E> {
     let (unlocked, prompt) = unlock()?;
-    if prompt != "/" {
-        dismiss(&prompt);
-        return Ok(SilentUnlock::PromptRequired);
+    if prompt == "/" {
+        return if !unlocked.is_empty() {
+            Ok(SilentUnlock::Unlocked)
+        } else {
+            Ok(SilentUnlock::PromptRequired)
+        };
     }
-    if !unlocked.is_empty() {
-        Ok(SilentUnlock::Unlocked)
-    } else {
-        Ok(SilentUnlock::PromptRequired)
+    if can_auto_unlock() {
+        return complete_prompt(&prompt);
+    }
+    dismiss(&prompt);
+    Ok(SilentUnlock::PromptRequired)
+}
+
+fn dismiss_prompt(conn: &dbus::blocking::Connection, prompt_path: &str) {
+    if let Ok(path) = dbus::Path::new(prompt_path) {
+        let prompt_proxy =
+            dbus::blocking::Proxy::new(SECRET_SERVICE_BUS_NAME, path, BUS_PROBE_TIMEOUT, conn);
+        let _: Result<(), dbus::Error> =
+            prompt_proxy.method_call("org.freedesktop.Secret.Prompt", "Dismiss", ());
+    }
+}
+
+/// Check (read-only, zero prompts) whether the `login` collection is currently
+/// unlocked AND contains a saved `keyring=LOCAL:/keyrings/<id>.keyring`
+/// auto-unlock item for EVERY distinct target collection in `targets`.
+///
+/// Fails closed (`false`) if `targets` is empty, if any target is `login`
+/// itself or cannot be resolved to a secondary collection, if `login` is
+/// locked/missing, or if any D-Bus check fails.
+fn login_holds_auto_unlock_keys(
+    conn: &dbus::blocking::Connection,
+    targets: &[dbus::Path<'static>],
+) -> bool {
+    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties as _;
+
+    if targets.is_empty() {
+        return false;
+    }
+    let mut locations = BTreeSet::new();
+    for target in targets {
+        let Some(location) = auto_unlock_keyring_location(target) else {
+            return false;
+        };
+        locations.insert(location);
+    }
+
+    let login = dbus::blocking::Proxy::new(
+        SECRET_SERVICE_BUS_NAME,
+        "/org/freedesktop/secrets/collection/login",
+        BUS_PROBE_TIMEOUT,
+        conn,
+    );
+    let Ok(login_locked) = login.get::<bool>("org.freedesktop.Secret.Collection", "Locked") else {
+        return false;
+    };
+    if login_locked {
+        return false;
+    }
+
+    for location in &locations {
+        let attrs = HashMap::from([("keyring", location.as_str())]);
+        let found: Result<(Vec<dbus::Path<'static>>,), dbus::Error> =
+            login.method_call("org.freedesktop.Secret.Collection", "SearchItems", (attrs,));
+        match found {
+            Ok((items,)) if !items.is_empty() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Drive a prompt object created by `Service.Unlock` ONLY after
+/// [`login_holds_auto_unlock_keys`] confirmed `login` holds the saved unlock
+/// secret. Waits briefly for `Prompt.Completed` on the same D-Bus connection,
+/// always cleans up the match rule, and calls `Prompt.Dismiss` if it does not
+/// finish within [`AUTO_UNLOCK_PROMPT_TIMEOUT`].
+fn complete_auto_unlock_prompt(
+    conn: &dbus::blocking::Connection,
+    prompt_path: &str,
+) -> Result<SilentUnlock, dbus::Error> {
+    use dbus::arg::RefArg as _;
+    use std::sync::mpsc::{self, TryRecvError};
+    use std::time::{Duration, Instant};
+
+    let Ok(path) = dbus::Path::new(prompt_path) else {
+        return Ok(SilentUnlock::PromptRequired);
+    };
+    let path_static = path.into_static();
+
+    let (tx, rx) = mpsc::channel::<(bool, bool)>();
+    let rule = dbus::message::MatchRule::new_signal("org.freedesktop.Secret.Prompt", "Completed")
+        .with_path(path_static.clone())
+        .static_clone();
+    let token = conn.add_match(
+        rule,
+        move |(dismissed, result): (bool, dbus::arg::Variant<Box<dyn dbus::arg::RefArg>>), _, _| {
+            let has_unlocked = result
+                .0
+                .as_iter()
+                .is_some_and(|mut iter| iter.next().is_some());
+            let _ = tx.send((dismissed, has_unlocked));
+            false
+        },
+    )?;
+
+    let prompt_proxy = dbus::blocking::Proxy::new(
+        SECRET_SERVICE_BUS_NAME,
+        path_static,
+        BUS_PROBE_TIMEOUT,
+        conn,
+    );
+    if let Err(err) =
+        prompt_proxy.method_call::<(), _, _, _>("org.freedesktop.Secret.Prompt", "Prompt", ("",))
+    {
+        let _ = conn.remove_match(token);
+        dismiss_prompt(conn, prompt_path);
+        return Err(err);
+    }
+
+    let deadline = Instant::now() + AUTO_UNLOCK_PROMPT_TIMEOUT;
+    let mut completed = None;
+    while Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(outcome) => {
+                completed = Some(outcome);
+                break;
+            }
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Err(err) = conn.process(remaining.min(Duration::from_millis(100))) {
+            let _ = conn.remove_match(token);
+            dismiss_prompt(conn, prompt_path);
+            return Err(err);
+        }
+    }
+    let completed = completed.or_else(|| rx.try_recv().ok());
+    let _ = conn.remove_match(token);
+
+    match completed {
+        Some((false, true)) => Ok(SilentUnlock::Unlocked),
+        Some(_) => Ok(SilentUnlock::PromptRequired),
+        None => {
+            dismiss_prompt(conn, prompt_path);
+            Ok(SilentUnlock::PromptRequired)
+        }
     }
 }
 
 /// Call `org.freedesktop.Secret.Service.Unlock` directly on our persistent
-/// D-Bus connection (zero `OpenSession`), immediately calling
-/// `org.freedesktop.Secret.Prompt.Dismiss` on the same connection if a prompt
-/// object (`prompt != "/"`) is created so no dialog is ever shown and no
-/// prompt object leaks in `gnome-keyring-daemon`.
+/// D-Bus connection (zero `OpenSession`).
+///
+/// - If `prompt == "/"`, returns [`SilentUnlock::Unlocked`] when `unlocked` is
+///   non-empty.
+/// - If `prompt != "/"` and `login` is unlocked and holds the saved
+///   `keyring=LOCAL:/keyrings/<id>.keyring` auto-unlock entry for every target
+///   collection, completes the prompt silently via
+///   [`complete_auto_unlock_prompt`] (GNOME Keyring's `gkm-wrap-prompt` unlocks
+///   the secondary keyring directly from `login` without contacting
+///   `SystemPrompter`).
+/// - Otherwise immediately calls `org.freedesktop.Secret.Prompt.Dismiss` on the
+///   same connection so no dialog is ever shown and no prompt object leaks.
 fn dbus_silent_unlock(targets: &[dbus::Path<'static>]) -> Result<SilentUnlock, dbus::Error> {
     BUS_PROBE.with_retry(
         dbus::blocking::Connection::new_session,
@@ -382,21 +597,9 @@ fn dbus_silent_unlock(targets: &[dbus::Path<'static>]) -> Result<SilentUnlock, d
                         prompt.to_string(),
                     ))
                 },
-                |prompt_path| {
-                    if let Ok(path) = dbus::Path::new(prompt_path) {
-                        let prompt_proxy = dbus::blocking::Proxy::new(
-                            SECRET_SERVICE_BUS_NAME,
-                            path,
-                            BUS_PROBE_TIMEOUT,
-                            conn,
-                        );
-                        let _: Result<(), dbus::Error> = prompt_proxy.method_call(
-                            "org.freedesktop.Secret.Prompt",
-                            "Dismiss",
-                            (),
-                        );
-                    }
-                },
+                || login_holds_auto_unlock_keys(conn, targets),
+                |prompt_path| complete_auto_unlock_prompt(conn, prompt_path),
+                |prompt_path| dismiss_prompt(conn, prompt_path),
             )
         },
     )
@@ -2980,34 +3183,95 @@ mod tests {
     }
 
     #[test]
+    fn collection_identifier_decoder_and_auto_unlock_location_match_gnome_keyring() {
+        assert_eq!(
+            decode_collection_identifier("Default_5fkeyring").as_deref(),
+            Some("Default_keyring")
+        );
+        assert_eq!(
+            decode_collection_identifier("my_2dwork_20ring").as_deref(),
+            Some("my-work ring")
+        );
+        assert_eq!(
+            decode_collection_identifier("plain_name").as_deref(),
+            Some("plain_name")
+        );
+        assert_eq!(
+            decode_collection_identifier("trailing_").as_deref(),
+            Some("trailing_")
+        );
+
+        assert_eq!(
+            auto_unlock_keyring_location("/org/freedesktop/secrets/collection/Default_5fkeyring")
+                .as_deref(),
+            Some("LOCAL:/keyrings/Default_keyring.keyring")
+        );
+        assert_eq!(
+            auto_unlock_keyring_location("/org/freedesktop/secrets/collection/Default_5fkeyring/1")
+                .as_deref(),
+            Some("LOCAL:/keyrings/Default_keyring.keyring")
+        );
+        // `login`, `session`, and non-collection paths must fail closed.
+        assert_eq!(
+            auto_unlock_keyring_location("/org/freedesktop/secrets/collection/login"),
+            None
+        );
+        assert_eq!(
+            auto_unlock_keyring_location("/org/freedesktop/secrets/collection/login/1"),
+            None
+        );
+        assert_eq!(
+            auto_unlock_keyring_location("/org/freedesktop/secrets/collection/session"),
+            None
+        );
+        assert_eq!(
+            auto_unlock_keyring_location("/org/freedesktop/secrets/aliases/default"),
+            None
+        );
+    }
+
+    #[test]
     fn silent_unlock_protocol_unlocks_without_prompt_and_dismisses_when_prompt_needed() {
         use std::cell::RefCell;
 
         // Case A: prompt == "/" and unlocked non-empty -> SilentUnlock::Unlocked,
-        // dismiss is never called, and PromptGate stays untouched.
+        // neither complete_prompt nor dismiss is called, and PromptGate stays untouched.
         let gate = PromptGate::new();
         let dismissed = RefCell::new(Vec::<String>::new());
+        let completed = RefCell::new(Vec::<String>::new());
         let outcome = run_silent_unlock(
             || {
                 Ok::<_, ()>((
-                    vec!["/org/freedesktop/secrets/collection/Default_keyring".to_owned()],
+                    vec!["/org/freedesktop/secrets/collection/Default_5fkeyring".to_owned()],
                     "/".to_owned(),
                 ))
+            },
+            || false,
+            |path| {
+                completed.borrow_mut().push(path.to_owned());
+                Ok(SilentUnlock::Unlocked)
             },
             |path| dismissed.borrow_mut().push(path.to_owned()),
         )
         .expect("silent unlock");
         assert_eq!(outcome, SilentUnlock::Unlocked);
         assert!(dismissed.borrow().is_empty());
+        assert!(completed.borrow().is_empty());
         assert!(
             !gate.is_prompted(),
             "silent unlock must never consume PromptGate"
         );
 
-        // Case B: prompt != "/" -> Prompt.Dismiss is called immediately with
-        // the prompt path (never Prompt.Prompt), returning PromptRequired.
+        // Case B: prompt != "/" and login cannot auto-unlock -> Prompt.Dismiss
+        // is called immediately with the prompt path (never Prompt.Prompt),
+        // returning PromptRequired.
         let outcome = run_silent_unlock(
             || Ok::<_, ()>((Vec::new(), "/org/freedesktop/secrets/prompt/p42".to_owned())),
+            || false,
+            |path| {
+                completed.borrow_mut().push(path.to_owned());
+                Ok(SilentUnlock::Unlocked)
+            },
             |path| dismissed.borrow_mut().push(path.to_owned()),
         )
         .expect("prompt required");
@@ -3016,11 +3280,35 @@ mod tests {
             *dismissed.borrow(),
             vec!["/org/freedesktop/secrets/prompt/p42".to_owned()]
         );
+        assert!(completed.borrow().is_empty());
         assert!(!gate.is_prompted());
 
-        // Case C: prompt == "/" with empty unlocked list -> PromptRequired.
+        // Case C: prompt != "/" and login holds the saved auto-unlock password
+        // -> completes prompt silently without dismissing or consuming PromptGate.
+        dismissed.borrow_mut().clear();
+        let outcome = run_silent_unlock(
+            || Ok::<_, ()>((Vec::new(), "/org/freedesktop/secrets/prompt/u7".to_owned())),
+            || true,
+            |path| {
+                completed.borrow_mut().push(path.to_owned());
+                Ok(SilentUnlock::Unlocked)
+            },
+            |path| dismissed.borrow_mut().push(path.to_owned()),
+        )
+        .expect("auto-unlock via login");
+        assert_eq!(outcome, SilentUnlock::Unlocked);
+        assert_eq!(
+            *completed.borrow(),
+            vec!["/org/freedesktop/secrets/prompt/u7".to_owned()]
+        );
+        assert!(dismissed.borrow().is_empty());
+        assert!(!gate.is_prompted());
+
+        // Case D: prompt == "/" with empty unlocked list -> PromptRequired.
         let outcome = run_silent_unlock(
             || Ok::<_, ()>((Vec::new(), "/".to_owned())),
+            || true,
+            |_| Ok(SilentUnlock::Unlocked),
             |path| dismissed.borrow_mut().push(path.to_owned()),
         )
         .expect("empty unlocked");
@@ -3157,19 +3445,29 @@ mod tests {
                 .expect("KEEPER_TEST_LOGIN_UNLOCK_SECRET must be set");
             let label = std::env::var("KEEPER_TEST_LOGIN_UNLOCK_LABEL")
                 .unwrap_or_else(|_| "Unlock password for: Default keyring".to_owned());
-            let unique = format!("keyring:{target}");
+            let keyring_location = format!("LOCAL:/keyrings/{target}.keyring");
             let ss = SecretService::connect(EncryptionType::Plain)
                 .expect("connect to isolated Secret Service");
             let login_path = dbus::Path::new("/org/freedesktop/secrets/collection/login")
                 .expect("valid collection path");
             let login = dbus_secret_service::Collection::new(&ss, login_path);
-            let attrs = HashMap::from([
-                ("unique", unique.as_str()),
-                ("xdg:schema", "org.gnome.keyring.Note"),
-            ]);
+            let attrs = HashMap::from([("keyring", keyring_location.as_str())]);
             login
                 .create_item(&label, attrs, secret.as_bytes(), true, "text/plain")
                 .expect("seed unlock password item in login collection");
+            return;
+        }
+
+        if std::env::var_os("KEEPER_TEST_EXPECT_LOCKED_ONLY").is_some() {
+            for attempt in 0..3 {
+                let err = get_quiet(&key).expect_err(
+                    "locked secondary keyring with no saved login password must fail closed",
+                );
+                assert_eq!(
+                    err, LOCKED,
+                    "attempt {attempt}: expected exact LOCKED, got {err}"
+                );
+            }
             return;
         }
 
