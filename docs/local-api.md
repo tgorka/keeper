@@ -15,7 +15,7 @@ The `wire/` directory is mode `0700` and the socket mode `0600`. On every connec
 
 The setting `wire.enabled` is `0`. It is session state on this device only: no config file, no synced settings file and no other device can switch it on.
 
-The app's socket is switched on in Settings › Agents › Local socket, on macOS and Linux; `keeper-cli serve` is switched on at a terminal; a debug build also serves with `KEEPER_WIRE_DEBUG_ON=1` (a release build ignores the variable). Agents draw panels only while the same section's second switch, "Let agents on this computer draw panels in keeper" (`wire.surfaces`), is on too.
+The app's socket is switched on in Settings › Agents › Local socket, on macOS and Linux; `keeper-cli serve` is switched on at a terminal; a debug build also serves with `KEEPER_WIRE_DEBUG_ON=1` (a release build ignores the variable). Agents draw panels only while the same section's second switch, "Let agents on this computer draw panels and show things in keeper" (`wire.surfaces`), is on too.
 
 ## What it serves
 
@@ -752,7 +752,7 @@ replica or credential of its own. The app itself never speaks MCP.
 
 Switch keeper's wire on first (Settings › Agents › Local socket, on macOS and Linux), list the
 domains an agent may reach, and choose how writes are treated. For an agent to draw panels, also
-turn on "Let agents on this computer draw panels in keeper". Then add the program to Claude Code:
+turn on "Let agents on this computer draw panels and show things in keeper". Then add the program to Claude Code:
 
 ```sh
 claude mcp add --transport stdio keeper -- keeper-cli mcp
@@ -1056,7 +1056,7 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   them is gone, not which one or how. A text with a hidden or a direction character is made plain before you see it.
 - **Agent panels (`present`, A2UI/AD-8).** `a2ui.surface_upsert`, `a2ui.surface_delete`,
   `a2ui.state_patch` and `a2ui.save_ask` run at once, never as a proposal and whatever `wire.writes` says, but only
-  while the person switched "Let agents on this computer draw panels in keeper" on and keeper's own
+  while the person switched "Let agents on this computer draw panels and show things in keeper" on and keeper's own
   app listens; otherwise `REFUSED` (`surfaces_refused`). `keeper-cli serve` lists no `a2ui`
   module. They count against `a2uiPresentMaxPerMinute` (`syncular/limits.json`) per device, both
   doors together, never against the write burst or the proposal caps; past it

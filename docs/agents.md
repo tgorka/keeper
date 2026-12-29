@@ -1370,7 +1370,7 @@ give you its result. It calls `files.hand_in` once with the file, the place it i
 that is one proposal, and after your approval the file waits in `inbox/review`
 ([local-api.md](local-api.md), *Handing in a result*; D-80).
 
-With "Let agents on this computer draw panels in keeper" switched on, a local agent can also draw interactive panels in
+With "Let agents on this computer draw panels and show things in keeper" switched on, a local agent can also draw interactive panels in
 keeper (`a2ui.*`) and ask you to save them (`a2ui.save_ask`); saved states become immutable `*.panel.json` files marked
 as outside content so another agent can read them without receiving the first agent's token
 ([river.md](river.md#for-whoever-uses-it), [local-api.md](local-api.md#who-can-reach-the-socket),

@@ -14,6 +14,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -124,20 +125,29 @@ function subjectOf(drives: readonly DriveGroup[]): PanelSubject | null {
  */
 export default function PanelBar(props: PanelBarProps) {
   const who = useSyncExternalStore(onPrincipal, principalNow);
+  const barInstance = useId();
   const previous = useRef(who);
   const refocusBar = useRef(false);
   if (previous.current !== who) {
     previous.current = who;
-    // If focus stood inside the old bar or its open pane, keep it on the new bar rather than
-    // dropping it to `document.body` when the subtree remounts for the new person.
+    // If focus stood inside this bar instance (buttons, save ask, notice) or its open pane,
+    // keep it on the new bar rather than dropping it to `document.body` on remount.
     const active = typeof document === "undefined" ? null : document.activeElement;
     const inBar =
       active instanceof Element &&
-      active.closest("[data-panel-bar]")?.getAttribute("data-panel-bar") === props.surfaceId;
+      active.closest("[data-panel-bar-instance]")?.getAttribute("data-panel-bar-instance") ===
+        barInstance;
     const inPane = active !== null && (props.stage?.contains(active) ?? false);
     refocusBar.current = inBar || inPane;
   }
-  return <PanelBarForPerson key={who ?? ""} {...props} refocusBar={refocusBar} />;
+  return (
+    <PanelBarForPerson
+      key={who ?? ""}
+      {...props}
+      barInstance={barInstance}
+      refocusBar={refocusBar}
+    />
+  );
 }
 
 function PanelBarForPerson({
@@ -147,8 +157,12 @@ function PanelBarForPerson({
   stage,
   onCover,
   dismiss,
+  barInstance,
   refocusBar,
-}: PanelBarProps & { readonly refocusBar: RefObject<boolean> }) {
+}: PanelBarProps & {
+  readonly barInstance: string;
+  readonly refocusBar: RefObject<boolean>;
+}) {
   const app = a2uiApp();
   const entry = useA2uiSurfaceEntry(app, surfaceId);
   const [view, setView] = useState<SavedView | null>(null);
@@ -324,6 +338,7 @@ function PanelBarForPerson({
         ref={bar}
         tabIndex={-1}
         data-panel-bar={surfaceId}
+        data-panel-bar-instance={barInstance}
         className={cn(
           BAR_CLASS,
           "min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
@@ -383,6 +398,7 @@ function PanelBarForPerson({
           ref={askBox}
           data-save-ask=""
           data-panel-bar={surfaceId}
+          data-panel-bar-instance={barInstance}
           onFocusCapture={() => {
             askHadFocus.current = true;
           }}
@@ -421,6 +437,7 @@ function PanelBarForPerson({
       <NoticeLine
         notice={notice}
         gate={gate}
+        barInstance={barInstance}
         onUndone={() =>
           // What was pressed is gone. An open list takes the focus as it is read again; without one its button does.
           requestAnimationFrame(() => {

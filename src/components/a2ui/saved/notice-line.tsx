@@ -36,17 +36,21 @@ export function NoticeLine({
   notice,
   gate,
   onUndone,
+  barInstance,
 }: {
   notice: Notice | null;
   gate: Gate;
   /** After the way back was gone, whatever came of it. */
   onUndone?: () => void;
+  /** Identifies the enclosing `PanelBar` instance for focus retention across principal switches. */
+  barInstance?: string;
 }) {
   const [undoing, setUndoing] = useState(false);
   const undo = notice?.undo;
   return (
     <div
       role="status"
+      data-panel-bar-instance={barInstance}
       className={cn(
         "flex shrink-0 flex-wrap items-center gap-2 px-3 text-sm",
         notice !== null && "border-b border-border py-1.5",

@@ -4574,9 +4574,18 @@ fn story_33_walk_compare_kept_states_and_restore_across_reopen() {
     assert!(dismissed.has_typed);
     assert!(list.iter().any(|one| one.kept_id == k1 && one.has_typed));
 
-    // Step 3a: restore k1 beside after restart -> unheard copy + typed text intact.
+    // Step 3a: restore k1 beside after restart -> restored copy refuses actions + typed text intact.
     let beside = restore(&store, &k1, None).expect("restore beside");
     assert_ne!(beside.surface_id, "orders");
+    let refused = store.action_emit(ActionEmitInput {
+        surface_id: beside.surface_id.clone(),
+        action_id: "01J00000000000000000000991".to_owned(),
+        source_component_id: "send".to_owned(),
+        event: "send".to_owned(),
+        context: Map::new(),
+        turn: None,
+    });
+    assert_eq!(why_not(refused), Some(reason::RESTORED));
     assert_eq!(
         state(&store, &beside.surface_id),
         json!({

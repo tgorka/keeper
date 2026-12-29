@@ -128,12 +128,21 @@ function pressEscape(target: EventTarget, composing = false) {
   });
 }
 
-function assertAllDescribedByIdsExist(element: HTMLElement) {
+function assertDescribedByMatchesMounted(
+  element: HTMLElement,
+  expectedSuffixes: readonly string[] = [],
+) {
   const raw = element.getAttribute("aria-describedby") ?? "";
   const ids = raw.split(/\s+/).filter((one) => one.length > 0);
   expect(ids.length).toBeGreaterThan(0);
   for (const id of ids) {
     expect(document.getElementById(id), `dangling aria-describedby id: ${id}`).not.toBeNull();
+  }
+  for (const suffix of expectedSuffixes) {
+    expect(
+      ids.some((id) => id.endsWith(suffix)),
+      `missing expected aria-describedby suffix ${suffix} in [${ids.join(", ")}]`,
+    ).toBe(true);
   }
 }
 
@@ -279,7 +288,15 @@ describe("Story 3.3 walk — parity, origin, keyboard, ARIA, IME and focus", () 
     const dialog = await screen.findByRole("dialog", { name: "Saved states of agent surfaces" });
     const deleteBtn = await within(dialog).findByRole("button", { name: "Delete Too big panel…" });
 
-    // 1) Open AskFirst, Escape from Cancel closes ONLY AskFirst and restores focus to Delete….
+    // 1) Open BOTH a kept row's More menu AND LeftPanels' AskFirst: Escape from Cancel must
+    // close LeftPanels' AskFirst first (via LeftPanels' own handler, even though Radix already
+    // prevented Escape in capture phase), keep the kept row's More open, and return focus to Delete….
+    const keptMore = await within(dialog).findByRole("button", {
+      name: /^More for When you dismissed it/,
+    });
+    await act(async () => fireEvent.click(keptMore));
+    expect(await within(dialog).findByRole("button", { name: "Delete local copy…" })).toBeVisible();
+
     await act(async () => fireEvent.click(deleteBtn));
     const cancelBtn = await within(dialog).findByRole("button", { name: "Cancel" });
     await waitFor(() => expect(cancelBtn).toHaveFocus());
@@ -291,6 +308,14 @@ describe("Story 3.3 walk — parity, origin, keyboard, ARIA, IME and focus", () 
       screen.getByRole("dialog", { name: "Saved states of agent surfaces" }),
     ).toBeInTheDocument();
     expect(deleteBtn).toHaveFocus();
+    expect(within(dialog).getByRole("button", { name: "Delete local copy…" })).toBeVisible();
+
+    // Next Escape unwinds the kept row's More menu and returns focus to its More button.
+    pressEscape(deleteBtn);
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("button", { name: "Delete local copy…" })).toBeNull(),
+    );
+    expect(keptMore).toHaveFocus();
 
     // 2) Open AskFirst again, move focus onto a saved row above LeftPanels, Escape STILL closes AskFirst (no trap) and keeps the dialog open.
     await act(async () => fireEvent.click(deleteBtn));
@@ -361,18 +386,19 @@ describe("Story 3.3 walk — parity, origin, keyboard, ARIA, IME and focus", () 
     });
     const sharedSelect = within(sharedForm).getByLabelText<HTMLSelectElement>("Place");
     expect(sharedSelect.value).toBe("");
-    assertAllDescribedByIdsExist(sharedSelect);
+    assertDescribedByMatchesMounted(sharedSelect, ["-question", "-readers"]);
 
     choosePlace(sharedSelect, "This device only");
-    assertAllDescribedByIdsExist(sharedSelect);
+    assertDescribedByMatchesMounted(sharedSelect, ["-question", "-readers"]);
 
     choosePlace(sharedSelect, "Marsh watch");
-    assertAllDescribedByIdsExist(sharedSelect);
+    assertDescribedByMatchesMounted(sharedSelect, ["-question", "-readers", "-graph"]);
 
     // 2) Own drive with graph + resolved named node -> origin, graph, and nodes descriptions all exist.
     cleanup();
     resetA2uiAppForTest();
     resetPanelsStoreForTest();
+    store = createMemoryA2uiTransport();
     const harborGraph: MemoryDomain = { ...FIXTURE_HARBOR, hasGraph: true };
     const memDrive = createMemoryDrive([harborGraph, MARSH]);
     const graph = createMemoryGraph(memDrive, harborGraph.name);
@@ -407,10 +433,16 @@ describe("Story 3.3 walk — parity, origin, keyboard, ARIA, IME and focus", () 
     });
     const ownSelect = within(ownForm).getByLabelText<HTMLSelectElement>("Place");
     await within(ownForm).findByText("Harbor walk");
-    assertAllDescribedByIdsExist(ownSelect);
+    assertDescribedByMatchesMounted(ownSelect, [
+      "-question",
+      "-readers",
+      "-origin",
+      "-graph",
+      "-nodes",
+    ]);
 
     choosePlace(ownSelect, "Marsh watch");
-    assertAllDescribedByIdsExist(ownSelect);
+    assertDescribedByMatchesMounted(ownSelect, ["-question", "-readers", "-origin", "-graph"]);
   });
 
   it("step 8 (stone-body fix): River open-surfaces list sets explicit role=list", async () => {
@@ -471,11 +503,34 @@ describe("Story 3.3 walk — parity, origin, keyboard, ARIA, IME and focus", () 
       expect(bar).toHaveFocus();
     });
 
-    // 3) Focus outside the bar/pane -> switch principal -> outside control keeps focus.
+    // 3) Focus on NoticeLine's Undo button -> switch principal -> focus lands on the new bar fieldset.
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save state" })));
+    const saveForm = await screen.findByRole("form", {
+      name: "Where should keeper save this state?",
+    });
+    fireEvent.change(within(saveForm).getByLabelText("State name"), { target: { value: "Noon" } });
+    await act(async () =>
+      fireEvent.click(within(saveForm).getByRole("button", { name: "Save state" })),
+    );
+    const moreNoon = await screen.findByRole("button", { name: /^More for Noon/ });
+    await act(async () => fireEvent.click(moreNoon));
+    const deleteNoon = await screen.findByRole("button", { name: "Delete" });
+    await act(async () => fireEvent.click(deleteNoon));
+    const undoBtn = await screen.findByRole("button", { name: "Undo" });
+    undoBtn.focus();
+    expect(undoBtn).toHaveFocus();
+    act(() => setPrincipalForTest("dan@harbor.test"));
+    await waitFor(() => {
+      const bar = document.querySelector<HTMLElement>(`[data-panel-bar="${BIRDS_ID}"]`);
+      expect(bar).not.toBeNull();
+      expect(bar).toHaveFocus();
+    });
+
+    // 4) Focus outside the bar/pane -> switch principal -> outside control keeps focus.
     const outside = screen.getByRole("button", { name: "Outside control" });
     outside.focus();
     expect(outside).toHaveFocus();
-    act(() => setPrincipalForTest("dan@harbor.test"));
+    act(() => setPrincipalForTest("eli@harbor.test"));
     await waitFor(() => expect(outside).toHaveFocus());
   });
 
@@ -511,13 +566,36 @@ describe("Story 3.3 walk — parity, origin, keyboard, ARIA, IME and focus", () 
       expect(nameInput.selectionEnd).toBe("Morning tide".length);
     });
 
-    // Cancel save form, let focus return to Save state, then press Not now by keyboard (detail: 0).
-    await act(async () => fireEvent.click(within(form).getByRole("button", { name: "Cancel" })));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Save state" })).toHaveFocus());
-    const notNow = await screen.findByRole("button", { name: "Not now" });
-    notNow.focus();
-    await act(async () => fireEvent.click(notNow, { detail: 0 }));
-    await waitFor(() => expect(document.querySelector("[data-save-ask]")).toBeNull());
-    expect(document.querySelector(`[data-panel-bar="${BIRDS_ID}"]`)).toHaveFocus();
+    // Cancel save form and press Not now BEFORE close()'s queued animation frame runs:
+    // Not now must cancel that pending focus frame so flushing frames never steals focus from the bar.
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 1;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const id = nextFrame;
+      nextFrame += 1;
+      frames.set(id, cb);
+      return id;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      frames.delete(id);
+    });
+    try {
+      await act(async () => fireEvent.click(within(form).getByRole("button", { name: "Cancel" })));
+      expect(frames.size).toBeGreaterThan(0);
+      const notNow = await screen.findByRole("button", { name: "Not now" });
+      notNow.focus();
+      await act(async () => fireEvent.click(notNow, { detail: 0 }));
+      await waitFor(() => expect(document.querySelector("[data-save-ask]")).toBeNull());
+      // Flush any frame that was NOT cancelled: if clearAsk forgot cancelAnimationFrame,
+      // close()'s frame would steal focus onto the Save state button.
+      act(() => {
+        for (const cb of [...frames.values()]) cb(performance.now());
+        frames.clear();
+      });
+      expect(document.querySelector(`[data-panel-bar="${BIRDS_ID}"]`)).toHaveFocus();
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
   });
 });

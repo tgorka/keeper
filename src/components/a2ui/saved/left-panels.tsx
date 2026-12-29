@@ -2,7 +2,15 @@
  * The panels that can neither be drawn nor kept (`a2ui.kept_list`'s `left`), at the end of every panel's
  * list (D-125). All that can be done with one is to delete it, and that is asked first.
  */
-import { type RefObject, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
 import type { LeftPanel, LeftWhy } from "@/lib/core/gen/modules/a2ui";
 import { formatFileSize } from "@/lib/file-size";
@@ -46,6 +54,9 @@ export function LeftPanels({
   const shown = left.filter((panel) => !gone.includes(panel.surface_id));
   const askedOpen =
     asked !== null && shown.some((panel) => panel.surface_id === asked) ? asked : null;
+  useEffect(() => {
+    if (asked !== null && askedOpen === null) setAsked(null);
+  }, [asked, askedOpen]);
   /** A question stands open, and can say why it was not done. */
   const stands = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -96,12 +107,9 @@ export function LeftPanels({
       aria-labelledby={`${id}-heading`}
       className="flex flex-col pb-3"
       onKeyDown={(event) => {
-        if (
-          event.key !== "Escape" ||
-          askedOpen === null ||
-          event.defaultPrevented ||
-          event.nativeEvent.isComposing
-        ) {
+        // Radix `DismissableLayer` prevents Escape in capture phase while `[data-saved-part]` is
+        // mounted, so do not bail on `event.defaultPrevented` here (matching `SavedList`).
+        if (event.key !== "Escape" || askedOpen === null || event.nativeEvent.isComposing) {
           return;
         }
         event.preventDefault();
