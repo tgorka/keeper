@@ -1149,7 +1149,7 @@ describe("LeafViewer live co-editing integration", () => {
         if (op === "files.live_presence") return { ok: true };
         return {};
       },
-      watch: () => () => {},
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
       describe: async () => ({}),
     } as unknown as CoreClient;
     resetCoreClientForTest(client);
