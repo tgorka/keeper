@@ -1297,7 +1297,9 @@ fn verdict(
         return Ok(Verdict::Skip);
     }
     let rel = join(prefix, name);
-    if excludes.skips(&rel, kind == ItemKind::Dir) || dir.is_lost_and_found(OsStr::new(name)) {
+    if excludes.skips(&rel, kind == ItemKind::Dir)
+        || (kind == ItemKind::Dir && dir.is_lost_and_found(OsStr::new(name)))
+    {
         return Ok(Verdict::Skip);
     }
     // The spelling the manifest already names keeps its place; every other
@@ -2192,7 +2194,7 @@ impl Files {
         let now = self.now();
         let waiting = self.waiting_places()?;
         let mut scans: Vec<Scan<'_>> = Vec::new();
-        let mut paused: Vec<(String, PathBuf, Unbound)> = Vec::new();
+        let mut paused: Vec<(String, Unbound)> = Vec::new();
         // Drives whose files are still looked at after a stop: nothing is planned for them.
         let mut looked_at: Vec<(String, Option<String>)> = Vec::new();
         let mut held_list: Vec<(String, FileListState)> = Vec::new();
@@ -2224,7 +2226,7 @@ impl Files {
                     if why == Unbound::Shut {
                         active_shut.insert(row.drive.clone(), folder.display().to_string());
                     }
-                    paused.push((row.drive, folder, why));
+                    paused.push((row.drive, why));
                     continue;
                 }
             };
@@ -2575,7 +2577,7 @@ impl Files {
                 ..DriveWriteBack::default()
             });
         }
-        for (drive, _, why) in paused {
+        for (drive, why) in paused {
             let mut card = WriteBackVm::empty(&self.at.domain, &drive);
             card.warning = Some(
                 match why {
@@ -5486,6 +5488,17 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    struct RestoreMode(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
     /// Both `000` (unopenable) and `444` (readable but unsearchable, so `statat`
     /// fails with `EACCES`) subfolders are named `Unlistable` on the walk while
     /// readable siblings still walk cleanly.
@@ -5494,23 +5507,19 @@ mod tests {
     fn walk_names_unreadable_and_unsearchable_subfolders_unlistable() {
         use std::os::unix::fs::PermissionsExt as _;
         let folder = tempfile::TempDir::new().expect("folder");
-        std::fs::create_dir_all(folder.path().join("Locked")).expect("locked");
-        std::fs::write(folder.path().join("Locked/a.txt"), b"a").expect("a");
-        std::fs::create_dir_all(folder.path().join("NoExec")).expect("noexec");
-        std::fs::write(folder.path().join("NoExec/b.txt"), b"b").expect("b");
+        let locked = folder.path().join("Locked");
+        let noexec = folder.path().join("NoExec");
+        let _restore_locked = RestoreMode(locked.clone());
+        let _restore_noexec = RestoreMode(noexec.clone());
+        std::fs::create_dir_all(&locked).expect("locked");
+        std::fs::write(locked.join("a.txt"), b"a").expect("a");
+        std::fs::create_dir_all(&noexec).expect("noexec");
+        std::fs::write(noexec.join("b.txt"), b"b").expect("b");
         std::fs::create_dir_all(folder.path().join("Open")).expect("open");
         std::fs::write(folder.path().join("Open/c.txt"), b"c").expect("c");
 
-        std::fs::set_permissions(
-            folder.path().join("Locked"),
-            std::fs::Permissions::from_mode(0o000),
-        )
-        .expect("lock");
-        std::fs::set_permissions(
-            folder.path().join("NoExec"),
-            std::fs::Permissions::from_mode(0o444),
-        )
-        .expect("noexec");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        std::fs::set_permissions(&noexec, std::fs::Permissions::from_mode(0o444)).expect("noexec");
 
         let empty = Manifest::empty();
         let tree = empty.tree();
@@ -5521,16 +5530,9 @@ mod tests {
             &tree,
         );
 
-        std::fs::set_permissions(
-            folder.path().join("Locked"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .expect("unlock");
-        std::fs::set_permissions(
-            folder.path().join("NoExec"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .expect("restore noexec");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        std::fs::set_permissions(&noexec, std::fs::Permissions::from_mode(0o755))
+            .expect("restore noexec");
 
         let disk = walked.expect("walk");
         assert!(disk.incomplete);

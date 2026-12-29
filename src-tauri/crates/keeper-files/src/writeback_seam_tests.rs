@@ -23,10 +23,9 @@ use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 use crate::local::Probes;
-use crate::writeback::{
-    unmarkable_disk_warning, Hook, WriteBack, WriteBackProblem, UNLISTABLE_SENTENCE,
-    UNMARKABLE_DISK_SENTENCE,
-};
+use crate::writeback::{unmarkable_disk_warning, Hook, WriteBack, WriteBackProblem};
+#[cfg(unix)]
+use crate::writeback::{UNLISTABLE_SENTENCE, UNMARKABLE_DISK_SENTENCE};
 use crate::{Change, Files, FilesError, Layout, Target};
 
 mod held;
@@ -2757,6 +2756,17 @@ impl tracing::Subscriber for SeamWarnCapture {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
+#[cfg(unix)]
+struct RestoreMode(PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
 /// Story 0.8 (E00-REQ-16): a disk keeper cannot mark (e.g. a read-only stick
 /// root) is named on the drive card and logged once, holds deletions while
 /// changed files still upload, and once markable clears the warning and sends
@@ -2767,6 +2777,7 @@ fn an_unmarkable_disk_is_named_logged_holds_deletions_sends_edits_and_recovers()
     use std::os::unix::fs::PermissionsExt as _;
     let world = World::new();
     let disk = TempDir::new().expect("disk");
+    let _restore_disk = RestoreMode(disk.path().to_path_buf());
     let folder = disk.path().join("Drive");
     let mut dev = device(&world, &folder);
     dev.files.seam.mount_root = Some(disk.path().to_path_buf());
@@ -2860,12 +2871,14 @@ fn an_unlistable_subfolder_and_unmarkable_disk_are_both_named_until_each_recover
     use std::os::unix::fs::PermissionsExt as _;
     let world = World::new();
     let disk = TempDir::new().expect("disk");
+    let _restore_disk = RestoreMode(disk.path().to_path_buf());
     let folder = disk.path().join("Drive");
     let mut dev = device(&world, &folder);
     dev.files.seam.mount_root = Some(disk.path().to_path_buf());
     fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o555)).expect("read-only");
     let (a, _) = two_files(&world, &dev);
     let locked = folder.join("Private");
+    let _restore_locked = RestoreMode(locked.clone());
     fs::create_dir(&locked).expect("private");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
     fs::remove_file(folder.join("a.txt")).expect("delete a");

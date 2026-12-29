@@ -6012,6 +6012,17 @@ impl tracing::Subscriber for IntegrationWarnCapture {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
+#[cfg(unix)]
+struct RestoreMode(PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
 /// Story 0.8 (E00-REQ-16): an unlistable subfolder (`000`) is named on the
 /// drive card and in `sync_view`, logged once (no spam on steady passes, re-warns
 /// after recovery), holds a sibling deletion while changed files still upload,
@@ -6034,6 +6045,7 @@ fn an_unlistable_subfolder_is_named_logged_holds_deletions_sends_edits_and_recov
     let _guard = tracing::subscriber::set_default(IntegrationWarnCapture(Arc::clone(&captured)));
 
     let locked = a.path("Docs/Inner");
+    let _restore_locked = RestoreMode(locked.clone());
     chmod(&locked, 0o000);
     fs::remove_file(a.path("sibling.txt")).expect("delete sibling");
     fs::write(a.path("edited.txt"), b"after").expect("edit sibling");
@@ -6163,6 +6175,7 @@ fn an_unsearchable_subfolder_0444_is_named_unlistable_and_recovers() {
     let _ = settle(&a, &mut wb);
 
     let dir = a.path("NoExec");
+    let _restore_dir = RestoreMode(dir.clone());
     chmod(&dir, 0o444);
     fs::remove_file(a.path("sibling.txt")).expect("delete sibling");
     let _ = settle(&a, &mut wb);
@@ -6191,27 +6204,54 @@ fn an_unsearchable_subfolder_0444_is_named_unlistable_and_recovers() {
 
 /// The drive's own bound folder without open/search rights (`000` and `444`)
 /// reports `SHUT_SENTENCE` (not `PAUSED_SENTENCE` or `FOREIGN_SENTENCE`), logs
-/// once, recovers cleanly, and unbinding removes its card.
+/// once per shut episode, recovers cleanly, and unbinding removes its card.
 #[cfg(unix)]
 #[test]
 fn a_drive_root_without_permission_says_shut_and_unbind_drops_its_card() {
     let world = World::new();
     let _ = world.file(&world.root, "a.txt", b"alpha");
     let a = device(&world);
+    let _restore_root = RestoreMode(a.folder.path().to_path_buf());
     a.files.pin(&at(""), &mut |_| {}).expect("pin");
     let mut wb = wb();
     let _ = settle(&a, &mut wb);
 
-    for mode in [0o000, 0o444] {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(IntegrationWarnCapture(Arc::clone(&captured)));
+    let root_str = a.folder.path().display().to_string();
+
+    for (index, mode) in [0o000, 0o444].into_iter().enumerate() {
         chmod(a.folder.path(), mode);
-        let ran = a.files.write_back(&mut wb);
+        let first = a.files.write_back(&mut wb);
+        let second = a.files.write_back(&mut wb);
         let card = wb.card(DRIVE).expect("card");
         chmod(a.folder.path(), 0o755);
-        ran.expect("pass runs");
+        first.expect("first pass runs");
+        second.expect("second pass runs");
         assert_eq!(
             card.warning.as_deref(),
             Some(SHUT_SENTENCE),
             "mode {mode:o} must report SHUT_SENTENCE"
+        );
+        let warns: Vec<String> = captured
+            .lock()
+            .expect("logs")
+            .iter()
+            .filter(|(level, line)| {
+                *level == tracing::Level::WARN && line.contains("drive folder could not be opened")
+            })
+            .map(|(_, line)| line.clone())
+            .collect();
+        assert_eq!(
+            warns.len(),
+            index + 1,
+            "mode {mode:o} must log once across steady shut passes: {warns:?}"
+        );
+        assert!(
+            warns[index].contains(&format!("drive={DRIVE}"))
+                && warns[index].contains(&format!("folder={root_str}")),
+            "unexpected shut warn payload: {}",
+            warns[index]
         );
         let _ = settle(&a, &mut wb);
         assert_eq!(wb.card(DRIVE).expect("recovered").warning, None);
