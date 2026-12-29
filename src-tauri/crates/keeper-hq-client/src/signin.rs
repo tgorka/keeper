@@ -359,6 +359,7 @@ impl SignIn for OrgAccount {
             Err(error @ AccountError::Internal(_)) => {
                 if let Some((held_key, held_account)) = &cache.last_signed_in {
                     if held_key == &key {
+                        let state = AccountState::SignedIn(held_account.clone());
                         if !cache.warned_closed {
                             cache.warned_closed = true;
                             tracing::info!(
@@ -366,7 +367,6 @@ impl SignIn for OrgAccount {
                                 "the secret store did not answer; keeping the signed-in account in memory"
                             );
                         }
-                        let state = AccountState::SignedIn(held_account.clone());
                         if unchanged {
                             cache.descriptor_key = Some(key);
                             cache.session_gen = session_gen;
