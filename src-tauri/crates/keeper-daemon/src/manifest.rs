@@ -143,6 +143,13 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
               app does; the window in daemon mode builds none: keeperd/tests/shell_e2e.rs \
               `the_shell_attaches_and_opens_no_daemon_store`",
     },
+    Allowance {
+        file: "files_phone_tests.rs",
+        store: HQ_REPLICA,
+        why: "its tests build an `Hq` of their own over a temporary directory; no code path of \
+              keeper's window in daemon mode reaches it: keeperd/tests/shell_e2e.rs \
+              `the_shell_attaches_and_opens_no_daemon_store`",
+    },
 ];
 
 /// Shell code that reaches a `daemon` store.

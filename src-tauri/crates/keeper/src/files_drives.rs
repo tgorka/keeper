@@ -287,21 +287,27 @@ pub(crate) fn held_now() -> HeldNow {
 /// nothing to read, and a domain that was left is not among the domains.
 pub(crate) fn held_now_of(hq: &keeper_hq_client::Hq) -> HeldNow {
     use keeper_accounts::DomainsState;
-    use keeper_hq_client::vm::HqHolderVm;
+    use keeper_hq_client::vm::{HqHolderVm, HqPhase};
 
-    let (nobody, who) = match &hq.status().borrow().holder {
-        None | Some(HqHolderVm::Failed) => (false, None),
-        Some(HqHolderVm::Nobody) => (true, None),
-        Some(HqHolderVm::Person {
-            server, actor_id, ..
-        }) => (false, Some((server.clone(), actor_id.clone()))),
+    let (nobody, who, phase) = {
+        let status = hq.status();
+        let status = status.borrow();
+        let (nobody, who) = match &status.holder {
+            None | Some(HqHolderVm::Failed) => (false, None),
+            Some(HqHolderVm::Nobody) => (true, None),
+            Some(HqHolderVm::Person {
+                server, actor_id, ..
+            }) => (false, Some((server.clone(), actor_id.clone()))),
+        };
+        (nobody, who, status.phase)
     };
     let view = hq.domains().borrow().clone();
     // A removed device opens nothing, and neither does one with no server: that is known.
-    let opens = !matches!(
-        view.state,
-        DomainsState::NotConnected | DomainsState::Removed
-    );
+    // The status is said a moment before the domains: a paired device (or one waiting on a
+    // closed desktop keyring) still has a server to ask even while domains says NotConnected.
+    let opens = !matches!(view.state, DomainsState::Removed)
+        && (view.state != DomainsState::NotConnected
+            || matches!(phase, HqPhase::Paired | HqPhase::KeyringClosed));
     let mut now = HeldNow {
         drives: Vec::new(),
         // Of one paired this moment the server has not said yet which domains there are.
