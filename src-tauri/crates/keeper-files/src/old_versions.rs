@@ -169,6 +169,7 @@ impl Files {
                 "{START_REMOVAL}: replica is not syncing"
             ))),
             // The server may have heard it and not been heard.
+            Delivered::Looking(why) => Err(why),
             Delivered::Unreached | Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
             Delivered::Receipt(receipt) => match receipt.outcome {
                 Outcome::Accepted => Ok(Started::Started),

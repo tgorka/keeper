@@ -90,6 +90,15 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
             "keeper's browser door is off: switch it on in keeper's Settings"
         }
         (Code::Unavailable, "window_closed") => "keeper's window is not open",
+        // Never "nothing found": whoever asks must not take it for an answer.
+        (Code::Unavailable, "still_fetching") => {
+            "keeper is still fetching changes of this drive from the server, so it cannot tell yet \
+             what is private in it. This is no answer about what the drive holds: ask again in a \
+             moment."
+        }
+        (Code::Unavailable, "marks_moved") => {
+            "What is private in this drive changed while this was answered. Ask again."
+        }
         (Code::Unavailable, "window_unstarted") => {
             "keeper's background service cannot open keeper's window in this build"
         }

@@ -23,6 +23,8 @@ pub(crate) struct ReceiptRow {
 
 /// How a `files.*` command delivery ended.
 pub(crate) enum Delivered {
+    /// Not sent: the files here of the drive it names are looked at first.
+    Looking(FilesError),
     /// Refused locally before any network dispatch (`NotSyncing` / `Closed`):
     /// guaranteed never to have reached the server.
     NotSent,
@@ -138,14 +140,18 @@ impl Files {
 
     /// [`Files::deliver`], where an answer of the server that decides nothing
     /// about the command, in no word of the files contract, is the inner error.
-    /// Every command goes out here, puts among them: what must keep one on this
-    /// device is asked here, not in [`Files::deliver`].
+    /// Every command goes out here, puts among them, and nothing that changes a
+    /// drive leaves this device another way: what must not leave yet is kept
+    /// here ([`Files::still_looked_at`]), not in [`Files::deliver`].
     pub(crate) fn ask(
         &self,
         descriptor: &str,
         request_id: &str,
         payload: Value,
     ) -> Result<Result<Delivered, ReplicaError>, FilesError> {
+        if let Some(looking) = self.still_looked_at(&payload)? {
+            return Ok(Ok(Delivered::Looking(looking)));
+        }
         let params = json!({
             "version": 1,
             "request_id": request_id,
@@ -216,7 +222,12 @@ impl Files {
         let rows = match self.source.replica.remote_query(operation, params) {
             Ok(rows) => rows,
             // The server is there: this device has not read enough yet to tell.
-            Err(error) if matches!(&error, ReplicaError::Remote { code, .. } if code == keeper_private::UNREAD) =>
+            Err(error)
+                if matches!(
+                    &error,
+                    ReplicaError::Remote { code, .. }
+                        if code == keeper_private::UNREAD || code == keeper_private::BEHIND
+                ) =>
             {
                 return Err(error.into());
             }

@@ -17,6 +17,7 @@
  *
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
+import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import { handsOver, typedOn } from "@/lib/hand-over";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
@@ -37,7 +38,7 @@ import {
   logA2uiPaint,
 } from "@/lib/stores/a2ui-mirror";
 import { isHostedSlot } from "@/lib/stores/a2ui-slots";
-import { A2UI_PANEL_KIND, type A2uiTransport } from "@/lib/stores/a2ui-transport";
+import { A2UI_PANEL_KIND, type A2uiCalls, type A2uiTransport } from "@/lib/stores/a2ui-transport";
 import { accountStore } from "@/lib/stores/account";
 import { panelsStore } from "@/lib/stores/panels";
 import { workBegan, workLost, writesWhenAsked } from "@/lib/work-at-close";
@@ -103,6 +104,14 @@ function hqOwnerKey(vm: HqStatusVm): string {
 function appTransport(): A2uiTransport {
   transport ??= createCoreA2uiTransport();
   return transport;
+}
+
+/** One `a2ui.*` operation as the person, over the transport the mirror has (keeper's bar at a panel). */
+export function a2uiCall<K extends keyof A2uiCalls>(
+  operation: K,
+  input: A2uiCalls[K]["input"],
+): Promise<A2uiCalls[K]["output"]> {
+  return appTransport().call(operation, input);
 }
 
 /** The document's one A2UI mirror, created on first use; it subscribes only once started. */
@@ -194,7 +203,8 @@ export function startA2uiSurfaces(): void {
           hqSubscriptionId = sid;
         }
       },
-      () => undefined,
+      // Another person is not heard of here then: Rust alone refuses what this window still sends for the former one.
+      logFailure("a2ui.hq_status"),
     );
   } catch {
     // Ignore when running outside the shell IPC runtime (e.g., unit tests).
@@ -212,6 +222,26 @@ export function startA2uiSurfaces(): void {
   }
   mirrorStarted = true;
   app.start();
+}
+
+/**
+ * The slots in which a panel stands that names none: one the person restored beside a slot's own, where
+ * no panel strip is seen (D-125). By surface; for as long as this window is open.
+ */
+export const heldBeside = createStore<{ readonly slots: Readonly<Record<string, string>> }>(() => ({
+  slots: {},
+}));
+
+/** `surfaceId` is shown in `slot` from now on, and in no panel of the strip. */
+export function holdBeside(surfaceId: string, slot: string): void {
+  heldBeside.setState(({ slots }) => ({ slots: { ...slots, [surfaceId]: slot } }));
+  panelsStore.getState().closeTarget({ kind: A2UI_PANEL_KIND, surfaceId });
+}
+
+/** The slot a view of keeper's draws `surfaceId` in; `null` for one that stands in the strip. */
+export function slotOfSurface(surfaceId: string): string | null {
+  const own = a2uiApp().store.getState().surfaces[surfaceId]?.slot ?? null;
+  return isHostedSlot(own) ? own : (heldBeside.getState().slots[surfaceId] ?? null);
 }
 
 /** What a definition is, for the opener: a change to any of these is a new definition. */
@@ -262,7 +292,8 @@ export function watchA2uiOpenings(
         seen.set(entry.surfaceId, next);
         // A hosted slot's surface is drawn by the view that hosts it, never in the Panel Strip.
         const target: PanelTargetVm = { kind: A2UI_PANEL_KIND, surfaceId: entry.surfaceId };
-        if (isHostedSlot(entry.slot)) {
+        const held = heldBeside.getState().slots[entry.surfaceId] !== undefined;
+        if (isHostedSlot(entry.slot) || held) {
           close(target);
         } else {
           present(target);
@@ -340,4 +371,5 @@ export function resetA2uiAppForTest(next?: A2uiTransport): void {
   mirror = null;
   transport = next ?? null;
   started = false;
+  heldBeside.setState({ slots: {} });
 }

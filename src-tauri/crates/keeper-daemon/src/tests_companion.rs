@@ -679,6 +679,17 @@ async fn no_server_is_not_available_whatever_the_switch_says() {
 /// directory, and one drive, `files`, with nothing in it.
 fn seed_work(path: &Path) {
     let conn = rusqlite::Connection::open(path).expect("the replica");
+    for scopes in [
+        r#"{"files_domain":"work"}"#,
+        r#"{"files_drive":"work/files"}"#,
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+             VALUES (?1, ?1, 'active', NULL)",
+            [scopes],
+        )
+        .expect("a drive unit");
+    }
     for (id, kind, name) in [("ana", "person", "Ana"), ("scribe", "agent", "Scribe")] {
         conn.execute(
             "INSERT INTO actors(id, kind, display_name, dir, created_at_ms, author_actor, \
@@ -1126,6 +1137,12 @@ fn seed_kg_file_ref(
 fn seed_work_neighbours(path: &Path) {
     seed_work(path);
     let conn = rusqlite::Connection::open(path).expect("the replica");
+    conn.execute(
+        "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+         VALUES (?1, ?1, 'active', NULL)",
+        [r#"{"files_drive":"work/second"}"#],
+    )
+    .expect("second drive unit");
     let drives_json = serde_json::json!([
         {"name": "files", "root_id": "root1"},
         {"name": "second", "root_id": "root2"},
@@ -7511,6 +7528,18 @@ impl AskedAbout {
             path, &ids[0], &ids[1], &ids[2], &ids[3], &ids[4], &ids[5],
         );
         let conn = rusqlite::Connection::open(path).expect("the replica");
+        for scopes in [
+            r#"{"files_domain":"work"}"#,
+            r#"{"files_drive":"work/files"}"#,
+            r#"{"files_drive":"work/second"}"#,
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+                 VALUES (?1, ?1, 'active', NULL)",
+                [scopes],
+            )
+            .expect("a drive unit");
+        }
         let second = about_ulid(771);
         conn.execute(
             "UPDATE files_head SET drives = ?1 WHERE id = 'work'",
@@ -15196,6 +15225,17 @@ mod story_3_4_dual_recipient_harness {
         edge_id: &str,
     ) {
         let conn = rusqlite::Connection::open(path).expect("replica");
+        for scopes in [
+            r#"{"files_domain":"work"}"#,
+            r#"{"files_drive":"work/files"}"#,
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+                 VALUES (?1, ?1, 'active', NULL)",
+                [scopes],
+            )
+            .expect("a drive unit");
+        }
         let drives_json = json!([{"name": "files", "root_id": root1}]).to_string();
         conn.execute(
             "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, \

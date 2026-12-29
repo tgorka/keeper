@@ -1,14 +1,18 @@
 /** What is typed before the search, a filter or the list of places is there is no key of the map's (`lib/typed-ahead.ts`). */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { type ComponentType, useLayoutEffect } from "react";
+import { type ComponentType, useLayoutEffect, useSyncExternalStore } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { chooseRoomSize } from "@/lib/room/rooms";
-import { awaitField } from "@/lib/typed-ahead";
+import { awaitField, OPENS_MS, OVERTAKEN_MS } from "@/lib/typed-ahead";
+import { freeFor, itsTurn } from "@/test/letter-turn";
 import { button, list, onAWideMap, press, standsOn } from "@/test/places-list-rig";
 import { goToView, inTheShell, leaveRoom, roomBox } from "@/test/river-in-the-shell-rig";
-import { crumbs, gate, river, settle } from "@/test/river-map-rig";
+import { answer, crumbs, gate, rig, river, settle, shellWith } from "@/test/river-map-rig";
 import { RIVER_IDS } from "../../../dev/river-fixture";
+import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
 import { PlacesList, type PlacesListProps } from "./places/places-list";
+import { WATER_INSPECTOR } from "./pressed";
+import RiverView from "./river-view";
 import { Mounted } from "./search-bar";
 
 vi.mock("@/lib/contributions/journey-shell", async () => ({
@@ -29,6 +33,9 @@ const late = (event: Event, ago: number, on: Element = document.activeElement ??
 };
 const key = (which: string) =>
   new KeyboardEvent("keydown", { key: which, bubbles: true, cancelable: true });
+
+/** Longer than a late letter waits, for its press and for what that opens. */
+const itsTime = () => freeFor(OVERTAKEN_MS + OPENS_MS);
 
 const nowhere = () => act(() => (document.activeElement as HTMLElement | null)?.blur());
 
@@ -53,6 +60,108 @@ describe("a letter that overtook the press on the search", () => {
     expect(port.changes).toEqual([]);
     // It is asked for whole.
     await waitFor(() => expect(JSON.stringify(asked[asked.length - 1])).toContain('"proba"'));
+  });
+
+  it("is the first in the field even when it came in time, and pins nothing", async () => {
+    const { port } = await inTheShell();
+    await inNotes();
+    nowhere();
+    late(key("p"), 20);
+    late(new MouseEvent("pointerdown", { bubbles: true }), 120, bar());
+    act(() => bar().focus());
+    fireEvent.click(bar());
+    await waitFor(() => expect(bar()).toHaveValue("p"));
+    await itsTurn();
+    expect(port.changes).toEqual([]);
+  });
+
+  it("keeps an I typed on a search answer row out of the inspector when a press arrives within the wait", async () => {
+    await WATER_INSPECTOR.load();
+    await inTheShell();
+    fireEvent.change(bar(), { target: { value: "harbor" } });
+    const row = await waitFor(() => {
+      const el = answer()?.querySelector<HTMLElement>("[data-row]") ?? null;
+      if (el === null) throw new Error("no answer row yet");
+      return el;
+    });
+    act(() => row.focus());
+    late(key("i"), 10, row);
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    late(new MouseEvent("pointerdown", { bubbles: true }), 100, bar());
+    act(() => bar().focus());
+    fireEvent.click(bar());
+    await waitFor(() => expect(bar().value).toContain("i"));
+    await itsTurn();
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+  });
+
+  it("does not fire a delayed Mac Option flag when the shell covers the map or a room asks meanwhile", async () => {
+    let isCovered = false;
+    const listeners = new Set<() => void>();
+    const setCovered = (next: boolean) => {
+      isCovered = next;
+      for (const fn of listeners) fn();
+    };
+    const useCovered = () =>
+      useSyncExternalStore(
+        (fn) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        () => isCovered,
+      );
+    let roomAsks = false;
+    const asks = vi.fn(() => roomAsks);
+    const pressSpy = vi.fn();
+    rig();
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages"
+        ? { ...place, reading: { ...place.reading, press: pressSpy } }
+        : place,
+    );
+    const port = placesPort(places, docFixture(0));
+    render(
+      <RiverView
+        shell={{ ...shellWith(port), useCovered }}
+        rooms={{
+          isHere: () => true,
+          mayLeave: (commit) => commit(),
+          show: () => {},
+          placeOf: () => undefined,
+          asks,
+          connect: () => {},
+        }}
+      />,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+    const optionTwo = () =>
+      new KeyboardEvent("keydown", {
+        key: "™",
+        code: "Digit2",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+
+    late(optionTwo(), 10);
+    expect(pressSpy).not.toHaveBeenCalled();
+    act(() => setCovered(true));
+    await itsTurn();
+    expect(pressSpy).not.toHaveBeenCalled();
+    act(() => setCovered(false));
+
+    late(optionTwo(), 10);
+    expect(pressSpy).not.toHaveBeenCalled();
+    roomAsks = true;
+    await itsTurn();
+    expect(asks).toHaveBeenCalled();
+    expect(pressSpy).not.toHaveBeenCalled();
+    roomAsks = false;
+
+    late(optionTwo(), 10);
+    expect(pressSpy).not.toHaveBeenCalled();
+    await itsTurn();
+    expect(pressSpy).toHaveBeenCalledTimes(1);
   });
 
   it("pins as ever where no press was before it", async () => {
@@ -84,7 +193,8 @@ describe("a letter that overtook the press on the search", () => {
       attributeFilter: ["data-light"],
       attributeOldValue: true,
     });
-    await settle(200);
+    await waitFor(() => expect(lights).toHaveLength(2));
+    await itsTime();
     seen.disconnect();
     expect(lights).toHaveLength(2);
     expect(new Set([...lights, light()]).size).toBe(3);
@@ -115,8 +225,20 @@ describe("a letter that overtook the press on the search", () => {
     late(new MouseEvent("pointerdown", { bubbles: true }), 1_900, document.body);
     goToView("files");
     await waitFor(() => expect(roomBox()?.dataset.size).toBe("full"));
-    await settle(600);
+    await itsTime();
     expect(light()).toBe(before);
+  });
+
+  it("does nothing any more where the map is gone, for a view in its place", async () => {
+    const { port } = await inTheShell();
+    await inNotes();
+    nowhere();
+    late(key("p"), 900);
+    late(new MouseEvent("pointerdown", { bubbles: true }), 1_900, document.body);
+    goToView("keeperbook");
+    expect(document.querySelector(".journey-view")).toBeNull();
+    await itsTime();
+    expect(port.changes).toEqual([]);
   });
 
   it("does nothing in a dialog's place, and touches none of a dialog's keys", async () => {
@@ -136,7 +258,7 @@ describe("a letter that overtook the press on the search", () => {
       late(event, 900, yes);
       expect(event.defaultPrevented).toBe(false);
     }
-    await settle(500);
+    await itsTime();
     dialog.remove();
     expect(port.changes).toEqual([]);
   });
@@ -211,7 +333,7 @@ describe("what is typed right after a press", () => {
     act(() => (document.activeElement as HTMLElement | null)?.blur());
     river().querySelector<HTMLElement>("[data-stone-button]")?.focus();
     press("l");
-    expect(light()).not.toBe(before);
+    await waitFor(() => expect(light()).not.toBe(before));
   });
 
   it("chooses a row of the list of places, and pins nothing", async () => {

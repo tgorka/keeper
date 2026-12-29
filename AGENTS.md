@@ -78,7 +78,8 @@ Keeper is an open-source, Beeper-style Matrix messenger client (Apache-2.0). It 
   and listed in the audit inventory in docs/constraints-and-limitations.md. (Coordinator
   policy amendment, 2026-07-11, story 14.7.) The iPhone notification extension's crate
   `keeper-nse` may carry the same for its two C-ABI exports and nothing else (Epic 98,
-  rung `agents-98-nse`).
+  rung `agents-98-nse`), and `keeper-daemon` for the eight helpers of `macos_open_probe.rs`, which
+  the window and `keeperd` share, and nothing else (D-42).
 - `keeper-keyed` gives every database below the data directory its key (D-118) and may carry the
   twelve allowances K01–K12 of the same inventory and no other. A program that opens databases calls
   `keeper_keyed::begin()` first and tells how the data stands; no `ATTACH`, no `temp_store` but

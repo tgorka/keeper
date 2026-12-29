@@ -7,6 +7,7 @@ import { homeStore } from "@/lib/stores/hidden-views";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { forgetRecordingsFilter } from "@/lib/stores/recordings-filter";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { typedAhead } from "@/lib/typed-ahead";
 import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 
 // The shell registry, as `App` would have fetched it before mounting the shell
@@ -14,6 +15,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 // component rendered alone sees the registry the real composition answers. The
 // home is settled with none, as on a device in no organisation.
 beforeEach(() => {
+  typedAhead();
   resetLeafDraftsForTest();
   forgetRecordingsFilter();
   riverFailureStore.getState().setFailed(false);
@@ -22,6 +24,7 @@ beforeEach(() => {
   shellRegistryStore.setState({
     registry: SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm,
     failed: false,
+    hadRiver: false,
   });
 });
 

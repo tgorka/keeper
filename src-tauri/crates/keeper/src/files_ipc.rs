@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_files::after_stop::HeldChoice;
 use keeper_files::local::{DriveRelease, Materialized, Pinned};
 use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
 use keeper_files::{Files, Listed, Target};
@@ -60,7 +61,7 @@ impl WriteBackSignal {
         self.ready.notify_all();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, desktop))]
     fn stop(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.stopping = true;
@@ -117,6 +118,24 @@ pub(crate) fn wake_write_back(domain: Option<&str>) {
     match domain {
         Some(domain) => WRITE_BACK_SIGNAL.wake(domain),
         None => WRITE_BACK_SIGNAL.nudge(),
+    }
+}
+
+/// keeper ends, and runs the drives itself: what it wrote goes to the disks, and that is
+/// noted, bounded ([`Files::end_whole`]).
+#[cfg(desktop)]
+pub(crate) fn end_whole_for_quit() {
+    const WITHIN: Duration = Duration::from_secs(3);
+    let Some(hq) = crate::hq_ipc::service().filter(|_| !crate::hq_ipc::in_daemon_mode()) else {
+        return;
+    };
+    WRITE_BACK_SIGNAL.stop();
+    let until = Instant::now() + WITHIN;
+    let domains = hq.domains().borrow().domains.clone();
+    for domain in domains {
+        if let Ok(files) = crate::files_readonly_ipc::open(&hq, &domain.name, false) {
+            files.end_whole(until.saturating_duration_since(Instant::now()));
+        }
     }
 }
 
@@ -309,6 +328,15 @@ async fn held_moved() -> Result<(), IpcError> {
         })
 }
 
+/// Whether the drives held `now` are others than at the look `before`. At the first look any
+/// are: they came after what reads them had started.
+fn are_others(
+    before: Option<&[crate::files_drives::HeldDrive]>,
+    now: &[crate::files_drives::HeldDrive],
+) -> bool {
+    before.unwrap_or_default() != now
+}
+
 /// What [`spawn_round_driver`] calls when the held drives are others than
 /// before, a role that followed its folder among them (D-100).
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -326,6 +354,7 @@ fn roles_changed(app: &tauri::AppHandle) {
         crate::files_phone::rounds_from_now("roles");
     }
     crate::sessions_root::refresh(app);
+    crate::ipc::recordings_drives_changed(app);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     crate::shell_mode::notify_report();
     wake_write_back(None);
@@ -397,6 +426,34 @@ pub async fn files_dehydrate(
     with_files(domain, true, move |files| files.dehydrate(&at(drive, path)))
         .await
         .map(Relayed::Here)
+}
+
+/// Do as a person chose with what is to check of `drive` since the system stopped: with the
+/// file at `path`, or with all of them while the offered set matches `token`. How many it was.
+#[tauri::command]
+pub async fn files_held_choose(
+    domain: String,
+    drive: String,
+    path: Option<String>,
+    choice: HeldChoice,
+    token: Option<String>,
+) -> Result<Relayed<u32>, IpcError> {
+    relayed!(
+        "files_held_choose",
+        serde_json::json!({
+            "domain": domain, "drive": drive, "path": path, "choice": choice, "token": token
+        })
+    );
+    let of = domain.clone();
+    let done = with_files(domain, true, move |files| {
+        files.choose_held(&drive, path.as_deref(), choice, token.as_deref())
+    })
+    .await?;
+    wake_write_back(Some(&of));
+    // A phone has no driver of its own: a round now, and one when a file has settled.
+    #[cfg(not(desktop))]
+    crate::files_phone::arm_after_save();
+    Ok(Relayed::Here(done))
 }
 
 /// *Release now*: one pass over every drive of `domain` with a folder.
@@ -481,7 +538,7 @@ pub fn spawn_round_driver(changed: impl Fn() + Send + 'static) -> bool {
             // does when the background service names other drives.
             let now = tauri::async_runtime::spawn_blocking(crate::files_drives::held).await;
             if let Ok(now) = now {
-                if held.as_ref().is_some_and(|before| *before != now) {
+                if are_others(held.as_deref(), &now) {
                     changed();
                 }
                 held = Some(now);
@@ -594,6 +651,9 @@ fn next_write_back_wait(
         }
         let sweep_due = last.map_or(Duration::ZERO, |at| sweep.saturating_sub(at.elapsed()));
         wait = wait.min(sweep_due);
+        if wb.awaits_the_server() {
+            wait = wait.min(Duration::from_secs(1));
+        }
     }
     Some(wait)
 }
@@ -621,8 +681,16 @@ fn write_back_domain(
         (wb, None)
     });
     let now_ms = now_epoch_ms();
+    let link = hq.domain_link(domain);
+    let there = link.is_some_and(|link| link.source.replica.state().link == LinkState::Connected);
+    // The look after a stop needs more: an up-to-date list of the drive.
+    let there = there
+        && (!wb.is_looking()
+            || crate::files_readonly_ipc::open(hq, domain, true)
+                .is_ok_and(|files| files.may_look_on().unwrap_or(false)));
     // *Sync now* asked for a pass (`files_sync_ipc` or `wake_write_back`); the ask is spent here.
-    let due = signal.take_wake(domain)
+    let due = wb.note_the_server(there)
+        || signal.take_wake(domain)
         || crate::files_sync_ipc::take_wake(domain)
         || wb.wait(Duration::ZERO)
         || wb.next_settle_ms(now_ms).is_some_and(|at| at <= now_ms)

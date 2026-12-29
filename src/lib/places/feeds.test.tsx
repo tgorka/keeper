@@ -8,7 +8,13 @@ import { platformStore } from "@/lib/stores/platform";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import { homeVm } from "@/test/home-vm";
 import { draftsFake } from "../../../dev/messenger/drafts";
-import { LateCompanionPlace, LateDraftsPlace, LateMessagesPlace, LateWindowsPlace } from "./feeds";
+import {
+  LateChangesPlace,
+  LateCompanionPlace,
+  LateDraftsPlace,
+  LateMessagesPlace,
+  LateWindowsPlace,
+} from "./feeds";
 import { drawnStore, publishedStore, showPlaces } from "./published";
 
 const seen = vi.hoisted(() => ({
@@ -16,6 +22,7 @@ const seen = vi.hoisted(() => ({
   windows: 0,
   messages: 0,
   drafts: 0,
+  changes: 0,
   pending: vi.fn(async (): Promise<unknown[]> => []),
   look: vi.fn(async () => {}),
 }));
@@ -34,6 +41,10 @@ vi.mock("./messages", () => {
 vi.mock("./drafts", () => {
   seen.drafts += 1;
   return { DraftsPlace: () => null };
+});
+vi.mock("./changes", () => {
+  seen.changes += 1;
+  return { ChangesPlace: () => null };
 });
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
@@ -161,5 +172,31 @@ describe("Drafts on the map", () => {
       resetDraftedForTest();
       resetCoreClientForTest();
     }
+  });
+});
+
+describe("Changes on the map", () => {
+  it("never say that they load, for most people have none, and are not asked for on a phone", async () => {
+    const drew = async () => {
+      act(() => showPlaces([]));
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    };
+    const heading = { heading: "On this iPhone", lines: [], docsUrl: "", docsLabel: "" };
+    platformStore.setState({ disclosure: heading });
+    render(<LateChangesPlace />);
+    await drew();
+    expect(seen.changes).toBe(0);
+    cleanup();
+
+    platformStore.setState({ disclosure: null });
+    drawnStore.setState({ drawn: false });
+    const said: unknown[] = [];
+    const stop = publishedStore.subscribe(() => said.push(place("changes")?.reading.text));
+    render(<LateChangesPlace />);
+    expect(seen.changes).toBe(0);
+    await drew();
+    await vi.waitFor(() => expect(seen.changes).toBe(1));
+    stop();
+    expect(said.filter((text) => text !== undefined)).toEqual([]);
   });
 });

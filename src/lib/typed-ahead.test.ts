@@ -1,6 +1,17 @@
 /** Letters that come before the field they were typed for (`typed-ahead.ts`). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { awaitField, LATE_MS, OPENS_MS, OVERTAKEN_MS, onceSure, typedAhead } from "./typed-ahead";
+import {
+  awaitField,
+  BUSY_MS,
+  IN_TIME_MS,
+  LATE_MS,
+  LONGEST_MS,
+  OPENS_MS,
+  OVERTAKEN_MS,
+  onceSure,
+  STEP_MS,
+  typedAhead,
+} from "./typed-ahead";
 
 /** What the map did, in its order. */
 const did: string[] = [];
@@ -19,7 +30,12 @@ let field: HTMLInputElement;
 let elsewhere: HTMLButtonElement;
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+  const timers = performance.now.bind(performance);
+  stood = 0;
+  slept = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => timers() + stood);
+  vi.spyOn(Date, "now").mockImplementation(() => 1_800_000_000_000 + timers() + stood + slept);
   field = document.createElement("input");
   elsewhere = document.createElement("button");
   document.body.append(field, elsewhere);
@@ -35,6 +51,18 @@ afterEach(() => {
   document.body.replaceChildren();
   vi.useRealTimers();
 });
+
+let stood = 0;
+/** The page stands still for `ms`, and the step it waits in ends then, late: right after the task, before anything the webview hands on. */
+const busy = (ms: number) => {
+  stood += ms - STEP_MS;
+  vi.advanceTimersToNextTimer();
+};
+let slept = 0;
+/** The machine sleeps for `ms`, or its clock is set: the page's own does not hear of it. */
+const asleep = (ms: number) => {
+  slept += ms;
+};
 
 let clock = 0;
 /** An event that the hand made `ago` ms before the page hears it. */
@@ -68,14 +96,20 @@ const written = () => vi.advanceTimersByTime(0);
 describe("nobody else's key", () => {
   it("is listened for while nothing waits", () => {
     const added = vi.spyOn(window, "addEventListener");
-    type("p");
+    type("Escape");
     type("x", 900);
     expect(added).not.toHaveBeenCalled();
-    type("p", 900);
-    expect(added.mock.calls.map(([name]) => name)).toEqual(["keydown", "pointerdown", "focusin"]);
-    const gone = vi.spyOn(window, "removeEventListener");
-    vi.advanceTimersByTime(OVERTAKEN_MS);
-    expect(gone.mock.calls.map(([name]) => name)).toEqual(["keydown", "pointerdown", "focusin"]);
+    for (const [ago, free] of [
+      [900, OVERTAKEN_MS],
+      [0, IN_TIME_MS],
+    ]) {
+      added.mockClear();
+      type("p", ago);
+      expect(added.mock.calls.map(([name]) => name)).toEqual(["keydown", "pointerdown", "focusin"]);
+      const gone = vi.spyOn(window, "removeEventListener").mockClear();
+      vi.advanceTimersByTime(free);
+      expect(gone.mock.calls.map(([name]) => name)).toEqual(["keydown", "pointerdown", "focusin"]);
+    }
     vi.restoreAllMocks();
   });
 
@@ -291,7 +325,7 @@ describe("a letter of the map's that comes late", () => {
     press(elsewhere, 1_800);
     vi.advanceTimersByTime(10);
     type("i", 700);
-    vi.advanceTimersByTime(OVERTAKEN_MS * 3);
+    vi.advanceTimersByTime(OPENS_MS - 20);
     expect(did).toEqual([]);
     field.focus();
     written();
@@ -326,10 +360,218 @@ describe("a letter of the map's that comes late", () => {
     expect(did).toEqual([]);
   });
 
-  it("does not wait in time, nor by another clock", () => {
-    type("p", LATE_MS - 20);
-    type("p", 1_000_000);
-    expect(did).toEqual(["p", "p"]);
+  it("waits for its press by the time the page is free, and so for what that opens", () => {
+    type("p", 900);
+    // One long task after the other, each with a step.
+    for (let task = 0; task < 12; task += 1) busy(300);
+    vi.advanceTimersByTime(OVERTAKEN_MS - STEP_MS);
+    expect(did).toEqual([]);
+    press(elsewhere, 6_000);
+    for (let task = 0; task < 17; task += 1) busy(200);
+    vi.advanceTimersByTime(OPENS_MS - STEP_MS);
+    field.focus();
+    written();
+    expect(field.value).toBe("p");
+    expect(did).toEqual([]);
+  });
+
+  describe.each([
+    ["the press", OVERTAKEN_MS, () => {}],
+    ["what the press opens", OPENS_MS, () => press(elsewhere, 2_000)],
+  ])("waiting for %s", (_, free, come) => {
+    beforeEach(() => {
+      type("p", 900);
+      come();
+    });
+
+    it("has a page that only stutters for a free one", () => {
+      for (let step = 1; step < free / STEP_MS; step += 1) busy(BUSY_MS);
+      expect(did).toEqual([]);
+      busy(BUSY_MS);
+      expect(did).toEqual(["p"]);
+    });
+
+    it("counts no step in which the page was busy a little longer", () => {
+      for (let step = 0; step < (free / STEP_MS) * 2; step += 1) busy(BUSY_MS + 1);
+      expect(did).toEqual([]);
+    });
+
+    it("adds up the free time before a long task and after it", () => {
+      vi.advanceTimersByTime(free - STEP_MS);
+      busy(2_000);
+      expect(did).toEqual([]);
+      vi.advanceTimersByTime(STEP_MS - 1);
+      expect(did).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(did).toEqual(["p"]);
+    });
+
+    it("ends by the clock where the page is never free, or its timers run once a second", () => {
+      for (let second = 0; second < LONGEST_MS / 1_000; second += 1) busy(1_000);
+      expect(did).toEqual([]);
+      busy(1_000);
+      expect(did).toEqual(["p"]);
+    });
+
+    it.each<[string, () => void]>([
+      ["the machine slept meanwhile", () => asleep(3_600_000)],
+      ["the clock was set back", () => asleep(-3_600_000)],
+      ["the page's timers run once a minute", () => busy(60_000)],
+      ["nobody sees the page", () => vi.spyOn(document, "hidden", "get").mockReturnValue(true)],
+    ])("forgets it where %s", (_, happens) => {
+      happens();
+      vi.advanceTimersByTime(free);
+      expect(did).toEqual([]);
+      vi.restoreAllMocks();
+      // The next one is the map's again.
+      type("i");
+      vi.advanceTimersByTime(IN_TIME_MS);
+      expect(did).toEqual(["i"]);
+    });
+  });
+
+  it("is forgotten also where another key comes before its time is up", () => {
+    type("p", 900);
+    asleep(3_600_000);
+    type("Escape");
+    expect(did).toEqual(["Escape"]);
+  });
+
+  it("waits no longer in all, though its press comes in between, and another letter", () => {
+    type("p", 900);
+    for (let task = 0; task < 4; task += 1) busy(1_000);
+    type("i", 900);
+    press(elsewhere, 6_000);
+    for (let task = 0; task < 4; task += 1) busy(1_000);
+    expect(did).toEqual([]);
+    busy(1_000);
+    expect(did).toEqual(["p", "i"]);
+    did.length = 0;
+    type("p", 900);
+    for (let task = 0; task < 7; task += 1) busy(1_000);
+    type("i", 900);
+    busy(1_000);
+    expect(did).toEqual([]);
+    busy(1_000);
+    expect(did).toEqual(["p", "i"]);
+  });
+
+  it.each([LATE_MS + 1, 63, 78, 100])("is one that comes after %i ms", async (ago) => {
+    type("p", ago);
+    expect(did).toEqual([]);
+    await pressInto(field, 0, ago + 100);
+    written();
+    expect(field.value).toBe("p");
+  });
+
+  it.each([
+    ["in time", LATE_MS - 1],
+    ["by another clock", 1_000_000],
+  ])("is none that comes %s, and waits so much less", (_, ago) => {
+    type("p", ago);
+    vi.advanceTimersByTime(IN_TIME_MS - 1);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(did).toEqual(["p"]);
+  });
+});
+
+describe("a letter of the map's that comes in time", () => {
+  it("has done its work within a tenth of a second on a page at rest, also where another is struck with it", () => {
+    type("p");
+    // Its press may be on its way in the first free step.
+    vi.advanceTimersByTime(STEP_MS);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(99 - STEP_MS);
+    expect(did).toEqual(["p"]);
+    type("p");
+    vi.advanceTimersByTime(IN_TIME_MS - 10);
+    type("i");
+    vi.advanceTimersByTime(IN_TIME_MS - 1);
+    expect(did).toEqual(["p"]);
+    vi.advanceTimersByTime(1);
+    expect(did).toEqual(["p", "p", "i"]);
+  });
+
+  it.each<[string, string, KeyboardEventInit]>([
+    ["a dead key", "Dead", {}],
+    ["AltGraph", "AltGraph", { modifierAltGraph: true, ctrlKey: true, altKey: true }],
+    ["Process", "Process", {}],
+    ["a composing key", "a", { isComposing: true }],
+  ])("waits again when %s comes after it, so it does not fire mid-diacritic", async (_, key, how) => {
+    type("p");
+    vi.advanceTimersByTime(IN_TIME_MS - 10);
+    type(key, 0, how);
+    vi.advanceTimersByTime(IN_TIME_MS - 1);
+    expect(did).toEqual([]);
+    // Holding a modifier down does not keep pushing the wait out.
+    type(key, 0, { ...how, repeat: true });
+    vi.advanceTimersByTime(1);
+    expect(did).toEqual(["p"]);
+    did.length = 0;
+
+    type("p");
+    vi.advanceTimersByTime(IN_TIME_MS - 10);
+    type(key, 0, how);
+    vi.advanceTimersByTime(IN_TIME_MS - 10);
+    type("ó", 0, { modifierAltGraph: true });
+    await pressInto(field, 0, 200);
+    written();
+    expect(field.value).toBe("pó");
+    expect(did).toEqual([]);
+  });
+
+  it.each([
+    2, 15, 38,
+  ])("is the field's where it overtook its press and is %i ms old", async (ago) => {
+    type("p", ago);
+    // What stood before the press in the webview's line keeps the page busy once more.
+    busy(300);
+    busy(900);
+    expect(did).toEqual([]);
+    await pressInto(field, 0, 1_400);
+    written();
+    expect(field.value).toBe("p");
+    expect(did).toEqual([]);
+  });
+
+  it.each([
+    ["after", 0, 900],
+    ["before", 900, 0],
+  ])("waits with a late one that came %s it as long as that", (_, first, second) => {
+    type("p", first);
+    type("i", second);
+    vi.advanceTimersByTime(OVERTAKEN_MS - 1);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(did).toEqual(["p", "i"]);
+  });
+
+  const asked = (key: string, how: KeyboardEventInit) =>
+    onceSure(made(new KeyboardEvent("keydown", { key, ...how }), 0), () => did.push(key));
+
+  it.each<[string, string, KeyboardEventInit]>([
+    ["an arrow", "ArrowDown", {}],
+    ["Enter", "Enter", {}],
+    ["Escape", "Escape", {}],
+    ["Home", "Home", {}],
+    ["a flag's chord", "1", { altKey: true }],
+    ["another chord", "p", { ctrlKey: true }],
+    ["one that is held down", "p", { repeat: true }],
+  ])("is not %s, which acts at once", (_, key, how) => {
+    asked(key, how);
+    expect(did).toEqual([key]);
+  });
+
+  it.each<[string, string, KeyboardEventInit]>([
+    ["with Caps Lock", "P", {}],
+    ["for a step back", "[", {}],
+    ["with a Mac's Option, for a flag", "¡", { altKey: true, code: "Digit1" }],
+  ])("may be one that is written %s", (_, key, how) => {
+    asked(key, how);
+    expect(did).toEqual([]);
+    vi.advanceTimersByTime(IN_TIME_MS);
+    expect(did).toEqual([key]);
   });
 });
 
@@ -402,6 +644,7 @@ describe("a field that is on its way", () => {
     stop(over);
     did.length = 0;
     type("p");
+    vi.advanceTimersByTime(IN_TIME_MS);
     expect(did).toEqual(["p"]);
     field.focus();
     written();
@@ -444,6 +687,21 @@ describe("a field that is on its way", () => {
     expect(did).toEqual([]);
   });
 
+  it("is the next one to have the focus, also where another had it a moment before", () => {
+    const before = document.createElement("input");
+    document.body.append(before);
+    type("p", 900);
+    press(elsewhere, 1_800);
+    before.focus();
+    awaitField();
+    written();
+    type("l", 0, {}, document.body);
+    field.focus();
+    written();
+    expect(before.value).toBe("");
+    expect(field.value).toBe("pl");
+  });
+
   it("gets a letter that the map heard first, once", () => {
     const first = (event: KeyboardEvent) => {
       event.preventDefault();
@@ -469,6 +727,7 @@ describe("a field that is on its way", () => {
     expect(typedAhead()).toEqual(["f", "i", "Enter"]);
     expect(typedAhead()).toEqual([]);
     type("p");
+    vi.advanceTimersByTime(IN_TIME_MS);
     expect(did).toEqual(["p"]);
   });
 });

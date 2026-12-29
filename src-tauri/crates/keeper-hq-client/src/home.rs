@@ -67,7 +67,7 @@ impl Hq {
     /// being reopened, or the server was never yet heard on which domains the
     /// person has. Blocking: it reads replica files.
     pub fn home(&self, class: DeviceClass) -> Option<HomeVm> {
-        let (generation, held, personal_info) = {
+        let (generation, held, personal_info, closed) = {
             let inner = lock(&self.inner);
             let connected = match inner.local_open {
                 LocalOpen::Opening => return None,
@@ -83,6 +83,15 @@ impl Hq {
                 return None;
             }
             let listed = inner.domains.domains.iter().filter(|_| connected);
+            // What the documents in a copy that does not open say is not known.
+            let closed: Vec<_> = listed
+                .clone()
+                .filter_map(|domain| {
+                    let why = inner.unopened.get(&domain.name)?.said;
+                    let name = (domain.name.clone(), domain.display_name.clone());
+                    Some((name, kind(domain.kind), why))
+                })
+                .collect();
             let held: Vec<Held> = listed
                 .filter_map(|domain| {
                     let db = inner.dbs.iter().find(|db| db.name == domain.name)?;
@@ -118,10 +127,17 @@ impl Hq {
             } else {
                 None
             };
-            (inner.generation, held, personal_info)
+            (inner.generation, held, personal_info, closed)
+        };
+        let with_closed = |home: HomeVm| {
+            closed
+                .iter()
+                .fold(home, |home, ((domain, name), kind, why)| {
+                    home.with_closed(domain, name, *kind, why)
+                })
         };
         if held.is_empty() {
-            return Some(built_in());
+            return Some(with_closed(built_in()));
         }
         let sources: Vec<DomainSource<'_>> = held
             .iter()
@@ -169,7 +185,7 @@ impl Hq {
         // A restart that began during the read has its own answer.
         let inner = lock(&self.inner);
         (inner.generation == generation && !matches!(inner.local_open, LocalOpen::Opening))
-            .then_some(home)
+            .then(|| with_closed(home))
     }
 
     /// This device as the documents may name it. An id that does not read
@@ -218,6 +234,13 @@ pub async fn follow(hq: Arc<Hq>, class: DeviceClass, mut send: impl FnMut(&HomeV
                 None
             });
         let unread = read.as_ref().is_some_and(HomeVm::organisation_unread);
+        // A copy that does not open is told in a tick once it does.
+        let is_closed = read.as_ref().is_some_and(|home| {
+            let mut drives = home.drives.iter();
+            drives.any(|drive| {
+                drive.kind == DomainKind::General && hq.unopened(&drive.domain).is_some()
+            })
+        });
         let news = |home: &HomeVm| shown.as_ref() != Some(home) && !(unread && shown.is_some());
         if let Some(home) = read.filter(news) {
             if !send(&home) {
@@ -227,7 +250,7 @@ pub async fn follow(hq: Arc<Hq>, class: DeviceClass, mut send: impl FnMut(&HomeV
         }
         tokio::select! {
             changed = changes.changed() => if changed.is_err() { return },
-            () = tokio::time::sleep(RETRY), if unread => continue,
+            () = tokio::time::sleep(RETRY), if unread && !is_closed => continue,
         }
         if shown.is_some() {
             tokio::time::sleep(SETTLE).await;

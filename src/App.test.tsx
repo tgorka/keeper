@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AccountVm, HomeVm, HqStatusVm } from "@/lib/ipc/client";
+import type { AccountVm, HomeVm, HqStatusVm, ShellRegistryVm, StartView } from "@/lib/ipc/client";
 
 // Mount `App` runs `useSessionRestore`; override just `sessionRestore` with a
 // never-resolving stub so the boot hook never mutates the store (each test drives
@@ -34,7 +34,7 @@ const mockCoreWatch = vi.hoisted(() =>
 );
 // The agents server's status: `offer` names the server of a pairing link that waits.
 const mockHqStatusSubscribe = vi.hoisted(() => vi.fn());
-const mockStartViewGet = vi.hoisted(() => vi.fn(async () => "journey" as const));
+const mockStartViewGet = vi.hoisted(() => vi.fn<() => Promise<StartView>>(async () => "journey"));
 const mockWindowFullscreenGet = vi.hoisted(() => vi.fn(async () => false));
 const mockLockStateGet = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -88,6 +88,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 });
 
 import { CHOICE_TITLE } from "@/components/settings/at-rest-encryption-choice";
+import { JOURNEY_LOADING_SENTENCE } from "@/lib/contributions/journey-view";
 import { firstRunSetupSkippedSet } from "@/lib/ipc/client";
 import { openedLinkStore, openLinkTarget } from "@/lib/links/open-link";
 import { readersStore } from "@/lib/people/readers";
@@ -99,8 +100,10 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { homeStore } from "@/lib/stores/home";
 import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { LONG_WAIT_MS, MAP_COMES_MS, sideMenuStore } from "@/lib/stores/side-menu";
 import { wizardStore } from "@/lib/stores/wizard";
 import { homeVm } from "@/test/home-vm";
 import App from "./App";
@@ -166,6 +169,8 @@ describe("App", () => {
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
     primaryViewStore.getState().setView("inbox");
     leadingDrawerStore.getState().close();
+    // The shell is told by its menu here.
+    sideMenuStore.setState({ shown: true });
   });
 
   afterEach(() => {
@@ -635,7 +640,11 @@ describe("App", () => {
     resetA2uiAppForTest();
   });
 
-  it("lands on the river on a first desktop start (C1-REQ-08, C1-REQ-10)", async () => {
+  it.each([
+    ["beside the side menu", true],
+    ["and without the side menu, as nobody has asked for it", false],
+  ])("lands on the river on a first desktop start (C1-REQ-08, C1-REQ-10), %s", async (_, shown) => {
+    sideMenuStore.setState({ shown });
     mockCapabilities.mockResolvedValue({ ...DEFAULT_CAPABILITIES, trayIcon: true });
     mockStartViewGet.mockResolvedValue("journey");
     accountsStore.getState().addAccount(account);
@@ -643,7 +652,190 @@ describe("App", () => {
     render(<App />);
 
     await waitFor(() => expect(primaryViewStore.getState().view).toBe("journey"));
-    expect(screen.getByRole("button", { name: "River" })).toHaveAttribute("aria-current", "page");
+    if (shown)
+      expect(screen.getByRole("button", { name: "River" })).toHaveAttribute("aria-current", "page");
+    else expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
+    expect(document.querySelector("[data-river-state]")).not.toBeNull();
+  });
+
+  describe("while the River has not joined the registry yet", () => {
+    let whole: ShellRegistryVm;
+    beforeEach(() => {
+      whole = shellRegistryStore.getState().registry as ShellRegistryVm;
+      // Rust's first answer, from before the drives are bound.
+      shellRegistryStore
+        .getState()
+        .applyRegistry({ ...whole, views: whole.views.filter(({ id }) => id !== RIVER_VIEW) });
+      sideMenuStore.setState({ shown: false, said: "" });
+      mockCapabilities.mockResolvedValue({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+      mockStartViewGet.mockResolvedValue("journey");
+      accountsStore.getState().addAccount(account);
+      accountsStore.getState().markHydrated();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      homeStore.getState().reset();
+      act(() => shellRegistryStore.getState().applyRegistry(whole));
+    });
+    const opening = () => screen.queryByText(JOURNEY_LOADING_SENTENCE);
+    const chats = () => screen.queryByLabelText("Loading conversations");
+    const nav = () => screen.queryByRole("navigation", { name: "Views" });
+    const joins = () => act(() => shellRegistryStore.getState().applyRegistry(whole));
+    const answered = () => act(async () => {});
+
+    it("says from the first moment what it opens, and draws no Chats on the way", async () => {
+      const drawn: string[] = [];
+      const watch = new MutationObserver(() => {
+        if (chats() !== null) drawn.push("chats");
+      });
+      watch.observe(document.body, { childList: true, subtree: true });
+      render(<App />);
+      await waitFor(() => expect(opening()).toBeInTheDocument());
+      expect(nav()).toBeNull();
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      await answered();
+      watch.disconnect();
+      expect(drawn).toEqual([]);
+    });
+
+    const keys = () => document.querySelector("[data-slot='menu-meanwhile']");
+    /** What whoever hears the screen is told of the keys, of all that is told. */
+    const told = () =>
+      screen
+        .getAllByRole("status")
+        .map(({ textContent }) => textContent)
+        .filter((text) => text === "⌘⇧B shows the menu");
+
+    it("says after two seconds which keys show the menu, once, and moves nothing for it", async () => {
+      vi.useFakeTimers();
+      render(<App />);
+      await answered();
+      const sentence = opening();
+      act(() => void vi.advanceTimersByTime(LONG_WAIT_MS - 1));
+      expect(keys()).toBeNull();
+      expect(told()).toEqual([]);
+      act(() => void vi.advanceTimersByTime(1));
+      expect(keys()).toHaveTextContent("⌘⇧B shows the menu");
+      // It hangs under the sentence, which is the same one and in the same place.
+      expect(opening()).toBe(sentence);
+      expect(sentence).toContainElement(keys() as HTMLElement);
+      expect(keys()).toHaveClass("absolute", "top-full");
+      expect(keys()?.closest("[role=status], [aria-live]")).toBeNull();
+      expect(told()).toHaveLength(1);
+      // The River has joined, and its map is still loading: the line is drawn anew, and not said again.
+      const voice = screen.getAllByRole("status").find((one) => one.textContent === told()[0]);
+      const changes = vi.fn();
+      const heard = new MutationObserver(changes);
+      heard.observe(voice as HTMLElement, { childList: true, characterData: true, subtree: true });
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(voice).toBeInTheDocument();
+      // A map that was loaded already has its bar by now, and there is nothing to say any more.
+      if (voice?.textContent !== "") expect(heard.takeRecords()).toEqual([]);
+      expect(changes).not.toHaveBeenCalled();
+      heard.disconnect();
+    });
+
+    it("shows the menu by its chord at any moment of the wait, and goes on waiting beside it", async () => {
+      vi.useFakeTimers();
+      render(<App />);
+      await answered();
+      act(() => void vi.advanceTimersByTime(LONG_WAIT_MS));
+      expect(keys()).not.toBeNull();
+      fireEvent.keyDown(document.body, { key: "B", code: "KeyB", metaKey: true, shiftKey: true });
+      expect(nav()).toBeInTheDocument();
+      expect(opening()).toBeInTheDocument();
+      expect(chats()).toBeNull();
+      // What it said is done.
+      expect(keys()).toBeNull();
+      expect(told()).toEqual([]);
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(nav()).toBeInTheDocument();
+    });
+
+    it("draws neither Chats nor the menu before a River that joins after three seconds", async () => {
+      vi.useFakeTimers();
+      render(<App />);
+      await answered();
+      act(() => void vi.advanceTimersByTime(3_200));
+      expect(opening()).toBeInTheDocument();
+      expect([chats(), nav()]).toEqual([null, null]);
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(nav()).toBeNull();
+    });
+
+    it("shows Chats and the menu once the wait is over, and the River whenever it comes", async () => {
+      vi.useFakeTimers();
+      render(<App />);
+      await answered();
+      act(() => void vi.advanceTimersByTime(MAP_COMES_MS - 1));
+      expect(opening()).toBeInTheDocument();
+      expect(nav()).toBeNull();
+      act(() => void vi.advanceTimersByTime(1));
+      expect(opening()).toBeNull();
+      expect(chats()).toBeInTheDocument();
+      expect(nav()).toBeInTheDocument();
+      joins();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(chats()).toBeNull();
+    });
+
+    it("says the keys to everybody also while it is not known yet what the device starts on", async () => {
+      vi.useFakeTimers();
+      mockStartViewGet.mockReturnValue(new Promise(() => {}));
+      render(<App />);
+      await answered();
+      act(() => void vi.advanceTimersByTime(LONG_WAIT_MS));
+      expect(keys()).toHaveTextContent("⌘⇧B shows the menu");
+      expect(told()).toHaveLength(1);
+      expect(opening()).toBeNull();
+      expect(screen.queryByRole("region", { name: "River" })).toBeNull();
+    });
+
+    it("shows Chats at once to whoever asks for them meanwhile, and leaves them there", async () => {
+      render(<App />);
+      await waitFor(() => expect(opening()).toBeInTheDocument());
+      act(() => primaryViewStore.getState().setView("inbox"));
+      expect(opening()).toBeNull();
+      expect(chats()).toBeInTheDocument();
+      joins();
+      await answered();
+      expect(primaryViewStore.getState().view).toBe("inbox");
+    });
+
+    it("shows Chats at once to whoever starts there, and nothing before that is known", async () => {
+      let answer: (view: StartView) => void = () => {};
+      mockStartViewGet.mockReturnValue(new Promise((done) => (answer = done)));
+      render(<App />);
+      await waitFor(() => expect(document.querySelector("[data-river-state]")).not.toBeNull());
+      expect(opening()).toBeNull();
+      expect(chats()).toBeNull();
+      await act(async () => answer("inbox"));
+      expect(opening()).toBeNull();
+      expect(chats()).toBeInTheDocument();
+    });
+
+    it("shows Chats at once where this device's home hides the River", async () => {
+      render(<App />);
+      await waitFor(() => expect(opening()).toBeInTheDocument());
+      act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] })));
+      expect(opening()).toBeNull();
+      expect(chats()).toBeInTheDocument();
+    });
+
+    it("goes where a link or a notice leads meanwhile, and stays there", async () => {
+      render(<App />);
+      await waitFor(() => expect(opening()).toBeInTheDocument());
+      act(() => primaryViewStore.getState().setView("settings"));
+      expect(opening()).toBeNull();
+      expect(await screen.findByRole("region", { name: "Settings" })).toBeInTheDocument();
+      joins();
+      await answered();
+      expect(primaryViewStore.getState().view).toBe("settings");
+    });
   });
 
   it("keeps closed-at-boot dialogs unmounted until opened and lazy-mounts them on demand", async () => {

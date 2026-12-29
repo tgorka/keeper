@@ -9,9 +9,12 @@
  */
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type {
+  PlaceFace,
   PlaceIcon,
   PlaceReturn,
   PlaceRow,
+  PlaceSaid,
+  PlaceTarget,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
 import type { HomeVm } from "@/lib/ipc/client";
@@ -118,12 +121,18 @@ export const HOME_CHOICES_TITLE = "Channel & features";
 const hasHomeChoices = (home: SettingsState["home"]): boolean =>
   home !== null && home.organisation !== null;
 
+function drillTarget(onFolder: boolean, open: () => void): PlaceTarget {
+  return onFolder
+    ? { to: "place", id: ID, own: true, first: open }
+    : { to: "elsewhere", run: open };
+}
+
 /**
  * One row per non-empty category on the top-level Settings stone. Single-section room-only
  * categories (`shortcuts`, `advanced`) open the Settings room directly; every other category
  * drills in on the Settings stone.
  */
-function categoryRow(category: RegistryCategoryVm, go: SettingsGo): PlaceRow {
+function categoryRow(category: RegistryCategoryVm, go: SettingsGo, onFolder = false): PlaceRow {
   const { id, title, sections } = category;
   const names = sections.map((section) => SECTION_NAME[section.id as SettingsSectionId]);
   // `Shortcuts` in `Shortcuts` says nothing more.
@@ -136,13 +145,10 @@ function categoryRow(category: RegistryCategoryVm, go: SettingsGo): PlaceRow {
     detail: said ? null : names.join(", "),
     icon: CATEGORY_ICON[id as SettingsCategoryId] ?? "gear",
     opens: true,
-    target: {
-      to: "elsewhere",
-      run: () =>
-        direct && roomFirst !== undefined
-          ? go.section(roomFirst)
-          : go.category(id as SettingsCategoryId),
-    },
+    target:
+      direct && roomFirst !== undefined
+        ? { to: "elsewhere", run: () => go.section(roomFirst) }
+        : drillTarget(onFolder, () => go.category(id as SettingsCategoryId)),
   };
 }
 
@@ -195,6 +201,54 @@ export function settingsVm({
         } as const)
       : ({ tone: "quiet", text: "This device", icon: "gear" } as const);
 
+  /** Top-level face: on an org settings folder, stone-drilled categories route to Settings' own stone. */
+  const topFace = (onFolder: boolean): PlaceFace => {
+    const broken = faults.map(({ domain, key, sentence }): PlaceRow => {
+      const link = settingsFolder(domain);
+      // One document can have several faults, told apart by what they say.
+      const id = `fault:${domain}/${key}/${sentence}`;
+      return {
+        id,
+        title: domain,
+        detail: sentence,
+        icon: "warning",
+        tone: "warn",
+        drive: { domain },
+        target:
+          link !== null
+            ? { to: "node", link }
+            : hasHomeChoices(home)
+              ? drillTarget(onFolder, () => go.category(HOME_CHOICES, id))
+              : undefined,
+      };
+    });
+
+    const choices: PlaceRow[] = hasHomeChoices(home)
+      ? [
+          {
+            id: `category:${HOME_CHOICES}`,
+            title: HOME_CHOICES_TITLE,
+            detail: null,
+            icon: "window",
+            opens: true,
+            target: drillTarget(onFolder, () => go.category(HOME_CHOICES)),
+          },
+        ]
+      : [];
+
+    return {
+      lead: faults.length > 0 ? faultsLead(faults) : "Your choices apply here.",
+      acts: [],
+      rows: [...broken, ...nonEmpty.map((entry) => categoryRow(entry, go, onFolder)), ...choices],
+      empty: "keeper has no settings to show here.",
+      links: [],
+      returnTo,
+      onLeave: go.leave,
+    };
+  };
+
+  const within = (): PlaceSaid => ({ reading, face: topFace(true), more: false });
+
   /** This place while one of its categories is open on the stone. */
   const drilled = (
     id: SettingsStoneCategory,
@@ -223,6 +277,7 @@ export function settingsVm({
         onLeave: go.leave,
       },
       ties: [],
+      within,
     };
   };
 
@@ -240,39 +295,6 @@ export function settingsVm({
     );
   }
 
-  const broken = faults.map(({ domain, key, sentence }): PlaceRow => {
-    const link = settingsFolder(domain);
-    // One document can have several faults, told apart by what they say.
-    const id = `fault:${domain}/${key}/${sentence}`;
-    return {
-      id,
-      title: domain,
-      detail: sentence,
-      icon: "warning",
-      tone: "warn",
-      drive: { domain },
-      target:
-        link !== null
-          ? { to: "node", link }
-          : hasHomeChoices(home)
-            ? { to: "elsewhere", run: () => go.category(HOME_CHOICES, id) }
-            : undefined,
-    };
-  });
-
-  const choices: PlaceRow[] = hasHomeChoices(home)
-    ? [
-        {
-          id: `category:${HOME_CHOICES}`,
-          title: HOME_CHOICES_TITLE,
-          detail: null,
-          icon: "window",
-          opens: true,
-          target: { to: "elsewhere", run: () => go.category(HOME_CHOICES) },
-        },
-      ]
-    : [];
-
   return {
     id: ID,
     title: "Settings",
@@ -280,16 +302,9 @@ export function settingsVm({
     cloth: "green",
     folders: folders.flatMap(({ link }) => (link === null ? [] : [link])),
     reading,
-    face: {
-      lead: faults.length > 0 ? faultsLead(faults) : "Your choices apply here.",
-      acts: [],
-      rows: [...broken, ...nonEmpty.map((entry) => categoryRow(entry, go)), ...choices],
-      empty: "keeper has no settings to show here.",
-      links: [],
-      returnTo,
-      onLeave: go.leave,
-    },
+    face: topFace(false),
     ties: [],
+    within,
   };
 }
 

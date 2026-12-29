@@ -25,6 +25,7 @@ import {
 import { useStore } from "zustand";
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
 import { keepQuiet } from "@/lib/quiet";
+import { useComesBack } from "@/lib/room/comes-back";
 import { PaneWidthProvider } from "@/lib/room/pane-width";
 import {
   type EntryRef,
@@ -309,21 +310,8 @@ export default function RoomOverRiver(props: RoomProps) {
     if (isNowhere(activeElement) || activeElement === null || activeElement === backButton.current)
       (size === "stone" ? fullButton : backButton).current?.focus({ preventScroll: true });
   }, [size]);
-  // Whoever folds the search again goes on where they were.
   const hidden = makesWay;
-  const wasHidden = useRef(hidden);
-  useEffect(() => {
-    if (wasHidden.current === hidden) return;
-    wasHidden.current = hidden;
-    if (hidden) return;
-    // Once the map has given it, and the browser has taken it from what is out of reach.
-    const frame = requestAnimationFrame(() => {
-      const { activeElement } = document;
-      const elsewhere = activeElement !== null && !isNowhere(activeElement);
-      if (!elsewhere || activeElement.closest("[inert]") !== null) focusIn();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [hidden, focusIn]);
+  useComesBack(hidden, focusIn);
 
   // ── Whoever types is not to wait for the map ──
 

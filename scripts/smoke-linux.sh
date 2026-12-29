@@ -29,26 +29,39 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A number nobody has, from 90 up. Left to choose, Xvfb takes :0 from a Wayland
+# desktop whose Xwayland has no abstract socket, and the desktop's X11 programs
+# go to this screen. Another run may be quicker: then the next number.
 DISPLAY_FILE="$WORK/display"
-: >"$DISPLAY_FILE"
-exec 3>"$DISPLAY_FILE"
-Xvfb -displayfd 3 -screen 0 1280x720x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
-XVFB=$!
-exec 3>&-
-
 RAW_DISPLAY=""
-for _ in $(seq 1 50); do
-  if [ -s "$DISPLAY_FILE" ]; then
-    IFS= read -r RAW_DISPLAY <"$DISPLAY_FILE" || true
-    RAW_DISPLAY="${RAW_DISPLAY//$'\r'/}"
-    if [ -n "$RAW_DISPLAY" ]; then
+NUMBER=89
+for _ in 1 2 3 4 5; do
+  NUMBER=$((NUMBER + 1))
+  while [ -e "/tmp/.X$NUMBER-lock" ] || [ -e "/tmp/.X11-unix/X$NUMBER" ]; do
+    NUMBER=$((NUMBER + 1))
+  done
+  : >"$DISPLAY_FILE"
+  exec 3>"$DISPLAY_FILE"
+  Xvfb ":$NUMBER" -displayfd 3 -screen 0 1280x720x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
+  XVFB=$!
+  exec 3>&-
+
+  for _ in $(seq 1 50); do
+    if [ -s "$DISPLAY_FILE" ]; then
+      IFS= read -r RAW_DISPLAY <"$DISPLAY_FILE" || true
+      RAW_DISPLAY="${RAW_DISPLAY//$'\r'/}"
+      if [ -n "$RAW_DISPLAY" ]; then
+        break 2
+      fi
+    fi
+    if ! kill -0 "$XVFB" 2>/dev/null; then
       break
     fi
-  fi
-  if ! kill -0 "$XVFB" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
+    sleep 0.1
+  done
+  kill "$XVFB" 2>/dev/null || true
+  wait "$XVFB" 2>/dev/null || true
+  XVFB=""
 done
 if [ -z "$RAW_DISPLAY" ]; then
   echo "error: Xvfb failed to report an allocated display via -displayfd" >&2

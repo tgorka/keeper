@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/accounts.json` these types were generated from. */
-export const MODULE_DIGEST = "3130f226a4d2bc5dbf625a17142e9bb2d018ca6d1982c2d2c157b2f7ec94acc3";
+export const MODULE_DIGEST = "65d5bbfb3dce54573b420896afe81ae92feb1a1aa2a2d2b63db3865f8a1db836";
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -39,6 +39,11 @@ export type DomainAnswer = {
    * The git repository the domain replaces; never a drive already cut over.
    */
   replacedRepository?: string | null;
+  /**
+   * Whether its server knows a saved panel for outside content; absent for no,
+   * and then no panel is saved to its drive.
+   */
+  savedPanelsOutside?: boolean;
 };
 
 /**
@@ -110,7 +115,15 @@ export type LeftDomainAnswer = {
   kind: DomainKind;
   leftAtMs: number;
   name: string;
+  /**
+   * Its copy did not open when it was left; absent for no.
+   */
+  unopened?: boolean;
   unsent: number;
+  /**
+   * Changes to files, notes and pages laid by on this device; absent for none.
+   */
+  unsentFiles?: number;
 };
 
 /** Every `accounts.*` operation of the catalogue, by id: its kind, effect, input and output. */

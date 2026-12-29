@@ -38,8 +38,8 @@ pub use contribution::{
 };
 pub use error::{ErrorCode, OpError};
 pub use host::{
-    Addressed, DomainRef, Listener, OpenProposals, ProposalMade, Standing, WireHost, WirePolicy,
-    WriteMode,
+    Addressed, DomainRef, Listener, OpenProposals, ProposalMade, Settled, Standing, Unsettled,
+    WireHost, WirePolicy, WriteMode,
 };
 pub use module::{
     stream_error, Bindings, BoxFuture, BoxStream, Handler, HandlerFn, Hosted, Manifest, Module,

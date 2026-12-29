@@ -434,9 +434,7 @@ pub(crate) mod linked {
     async fn list() -> Result<WireProposalsVm, IpcError> {
         let records = records().await?;
         if records.is_empty() {
-            return Ok(WireProposalsVm {
-                entries: Vec::new(),
-            });
+            return Ok(WireProposalsVm::default());
         }
         // Daemon mode (story E05 S2): the statuses are read from keeperd's
         // replicas; this window holds none.
@@ -456,20 +454,31 @@ pub(crate) mod linked {
         .map_err(|e| internal(e.to_string()))?
     }
 
+    /// What the stream says of one reading. One that failed says why, beside the
+    /// entries last read: a list that silently stands still would tell a person
+    /// that nothing waits.
+    pub(crate) fn said(
+        read: Result<WireProposalsVm, IpcError>,
+        last: Option<&WireProposalsVm>,
+    ) -> WireProposalsVm {
+        read.unwrap_or_else(|error| WireProposalsVm {
+            entries: last.map_or_else(Vec::new, |last| last.entries.clone()),
+            failed: Some(error.message),
+        })
+    }
+
     pub fn subscribe(channel: Channel<WireProposalsVm>) -> Result<String, IpcError> {
         let id = ulid::Ulid::new().to_string();
         let task = tauri::async_runtime::spawn(async move {
             let mut last: Option<WireProposalsVm> = None;
             loop {
-                let mut idle = false;
-                if let Ok(current) = list().await {
-                    idle = current.entries.is_empty();
-                    if last.as_ref() != Some(&current) {
-                        if channel.send(current.clone()).is_err() {
-                            return;
-                        }
-                        last = Some(current);
+                let current = said(list().await, last.as_ref());
+                let idle = current.failed.is_none() && current.entries.is_empty();
+                if last.as_ref() != Some(&current) {
+                    if channel.send(current.clone()).is_err() {
+                        return;
                     }
+                    last = Some(current);
                 }
                 let wait = if idle { IDLE_LIST_EVERY } else { LIST_EVERY };
                 tokio::time::sleep(wait).await;
@@ -640,6 +649,30 @@ pub async fn wire_proposal_decide(
 
 #[cfg(test)]
 mod tests {
+    /// Story 4.5: a list that cannot be read is told, with what was read last;
+    /// the next that can be says nothing of it any more.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_list_that_cannot_be_read_is_told() {
+        use super::linked::said;
+        use keeper_core::vm::IpcErrorCode;
+        use keeper_graph_api::WireProposalsVm;
+
+        let broken = || Err(super::failure(IpcErrorCode::Internal, "too_large"));
+        let first = said(broken(), None);
+        assert_eq!(first.failed.as_deref(), Some("too_large"));
+        assert!(first.entries.is_empty());
+        let read = serde_json::json!({"entries": [{
+            "module": "graph", "proposalId": "p", "revision": "1", "server": "s", "domain": "d",
+            "madeAtMs": 1, "expiresAtMs": null, "door": "mcp", "status": "open", "gated": false,
+            "eventTimeMs": null, "digest": "d", "approvable": true, "counts": [], "operations": [],
+        }]});
+        let read: WireProposalsVm = serde_json::from_value(read).expect("a list");
+        let after = said(broken(), Some(&read));
+        assert_eq!((after.entries.len(), after.failed.is_some()), (1, true));
+        assert_eq!(said(Ok(read.clone()), Some(&after)), read);
+    }
+
     /// Security review MED 4: only keeper's app window reaches Settings ›
     /// Local socket; a print, voice or quick-capture window is refused with
     /// the Core API's own sentence.

@@ -533,8 +533,14 @@ fn a_second_start_migrates_nothing_again() {
     let home = Home::new();
     home.keeper_db(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
     let mut first = Keeperd::start(&home);
+    assert_eq!(first.terminate().code(), Some(0));
+    // A replica that opens asks `wire/state.db` what it may hold, read-only and at a moment
+    // of its own, before the end of the start or after it: only the first opening is counted.
+    let mut opened = home.stores_opened();
+    let mut is_state_open = false;
+    opened.retain(|name| name != "wire/state.db" || !std::mem::replace(&mut is_state_open, true));
     assert_eq!(
-        home.stores_opened(),
+        opened,
         [
             "keeper.db",
             "wire/state.db",
@@ -544,9 +550,10 @@ fn a_second_start_migrates_nothing_again() {
         ],
         "the mode, then the session state and the agents server's keys, each copied once"
     );
-    assert_eq!(first.terminate().code(), Some(0));
     std::fs::remove_file(home.store_log()).unwrap();
     let mut second = Keeperd::start(&home);
+    assert!(second.line("daemon.ready").contains("catalogue"));
+    assert_eq!(second.terminate().code(), Some(0));
     let opened = home.stores_opened();
     assert!(opened.contains(&"wire/state.db".to_owned()), "{opened:?}");
     // Story E05 S2 (D-3): the agents server's keys live in `wire/state.db`
@@ -555,8 +562,6 @@ fn a_second_start_migrates_nothing_again() {
         !opened.contains(&"keeper.db".to_owned()),
         "state.db alone: {opened:?}"
     );
-    assert!(second.line("daemon.ready").contains("catalogue"));
-    assert_eq!(second.terminate().code(), Some(0));
 }
 
 /// The service manager's end of `$NOTIFY_SOCKET` (Linux): a datagram
@@ -806,7 +811,13 @@ fn present_with_no_window_is_stored_and_starts_nothing() {
 /// anything else. An agent is told that it is not available, and the file stays as it is.
 #[test]
 fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
-    for newer in [true, false] {
+    // Damaged behind its first bytes, and from the first one on, as where its first page never
+    // reached the disk. Beside a plain `keeper.db` neither is taken for an encrypted one.
+    let behind = [
+        b"SQLite format 3\0".to_vec(),
+        b"and nothing of a database after that".repeat(60),
+    ];
+    for damaged in [None, Some(behind.concat()), Some(vec![0; 8192])] {
         let home = Home::new();
         home.keeper_db(&[
             ("daemon.mode", "daemon"),
@@ -816,17 +827,13 @@ fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
         let folder = home.data().join("a2ui");
         std::fs::create_dir(&folder).unwrap();
         let file = folder.join("a2ui.db");
-        if newer {
+        if let Some(damaged) = &damaged {
+            std::fs::write(&file, damaged).unwrap();
+        } else {
             let conn = rusqlite::Connection::open(&file).unwrap();
             conn.execute_batch("CREATE TABLE of_later(x); INSERT INTO of_later VALUES (7);")
                 .unwrap();
             conn.pragma_update(None, "user_version", 99).unwrap();
-        } else {
-            // Damaged behind its first bytes: without those it is taken for an encrypted one
-            // (`keeper-keyed`, D-118), and keeper starts closed.
-            let mut damaged = b"SQLite format 3\0".to_vec();
-            damaged.extend(b"and nothing of a database after that".repeat(60));
-            std::fs::write(&file, damaged).unwrap();
         }
         let keeperd = Keeperd::start(&home);
         assert!(keeperd.said("the surfaces store did not open"));
@@ -852,15 +859,14 @@ fn a_store_of_panels_that_does_not_open_stops_nothing_else() {
         drop(mcp);
         drop(keeperd);
 
-        if newer {
+        if let Some(damaged) = damaged {
+            assert_eq!(std::fs::read(&file).unwrap(), damaged);
+        } else {
             let conn = rusqlite::Connection::open(&file).unwrap();
             let held: i64 = conn
                 .query_row("SELECT x FROM of_later", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(held, 7);
-        } else {
-            let left = std::fs::read(&file).unwrap();
-            assert!(left.ends_with(b"nothing of a database after that"));
         }
         let beside = std::fs::read_dir(&folder).unwrap().flatten();
         let names: Vec<_> = beside.map(|entry| entry.file_name()).collect();
@@ -933,9 +939,20 @@ fn paired(home: &Home, values: &[(&str, &str)]) -> (PathBuf, PathBuf) {
         watch_presence: None,
     })
     .unwrap();
+    opened
+        .subscribe(keeper_ports::Unit::of(keeper_ports::MARKED_BY, "tgdrive"))
+        .unwrap();
     opened.close();
     opened.join();
     let conn = rusqlite::Connection::open(&replica).unwrap();
+    conn.execute(
+        "UPDATE _syncular_units SET status = 'active', cursor = NULL, bootstrap_state = NULL \
+         WHERE json_extract(scopes, '$.kg_graph') = 'tgdrive'",
+        [],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM _syncular_meta WHERE key = 'keeperArrears'", [])
+        .unwrap();
     conn.execute(
         "INSERT INTO _syncular_units(id, scopes, status, cursor) \
          VALUES ('dir-tgdrive', '{\"dir\":\"tgdrive\"}', 'active', NULL)",

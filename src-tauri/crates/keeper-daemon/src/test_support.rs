@@ -196,6 +196,39 @@ pub(crate) async fn holding_opened(
     holding_opened_with_subject(at, data_dir, domain, seed, routes, opener, sign_in, None).await
 }
 
+/// Mark `kg_graph:<domain>` as already pulled in the offline test replica at
+/// `replica`, using Syncular's real unit id so later subscriptions reuse the
+/// settled unit instead of adding a pending duplicate.
+#[cfg(test)]
+pub(crate) fn graph_synced(replica: &Path, domain: &str) {
+    use keeper_ports::Replica as _;
+    let opened = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+        database: domain.to_owned(),
+        path: replica.to_path_buf(),
+        client_id: Some("dev1".to_owned()),
+        link: None,
+        units: Vec::new(),
+        watch_presence: None,
+    })
+    .expect("opens replica to register graph unit");
+    opened
+        .subscribe(keeper_ports::Unit::of(keeper_ports::MARKED_BY, domain))
+        .expect("registers graph unit");
+    opened.close();
+    opened.join();
+    let db = rusqlite::Connection::open(replica).expect("the replica");
+    let updated = db
+        .execute(
+            "UPDATE _syncular_units SET status = 'active', cursor = NULL, bootstrap_state = NULL \
+             WHERE json_extract(scopes, '$.kg_graph') = ?1",
+            [domain],
+        )
+        .expect("the graph's unit");
+    assert_eq!(updated, 1);
+    db.execute("DELETE FROM _syncular_meta WHERE key = 'keeperArrears'", [])
+        .expect("clears initial arrears");
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn holding_opened_with_subject(
     at: (&str, &str),
@@ -301,9 +334,8 @@ pub async fn holding_opened_with_pairing_actor(
     .expect("opens");
     replica.close();
     replica.join();
-    seed(&keeper_hq_client::databases::replica(
-        data_dir, &server, domain, actor,
-    ));
+    let replica = keeper_hq_client::databases::replica(data_dir, &server, domain, actor);
+    seed(&replica);
     let mut item = json!({"token": at.1, "actorId": actor, "clientId": "dev1", "name": "x"});
     if bound {
         item["bound"] = json!({"attestedAtMs": 1, "windowMs": 86_400_000});
@@ -453,6 +485,17 @@ pub fn seed_an_actor(path: &Path, domain: &str, id: &str, kind: &str, name: &str
 /// device).
 pub fn seed_a_drive(path: &Path) {
     let conn = rusqlite::Connection::open(path).expect("the replica");
+    for scopes in [
+        r#"{"files_domain":"tgdrive"}"#,
+        r#"{"files_drive":"tgdrive/tg"}"#,
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+             VALUES (?1, ?1, 'active', NULL)",
+            [scopes],
+        )
+        .expect("a drive unit");
+    }
     conn.execute(
         "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
          author_client, _syncular_version) VALUES ('tgdrive', 'tgdrive', '1', 'e1', 'd1', \
@@ -651,6 +694,12 @@ impl Discovers {
     /// From the next discovery on, nobody answers: a laptop opened on a train.
     pub fn fall_silent(&self) {
         self.silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// It answers again.
+    pub fn speak_again(&self) {
+        self.silent
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// From the next discovery on, the domain's files are kept at `origin`.

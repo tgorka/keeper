@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use keeper_files_api::ids::EMPTY_CONTENT_ID;
 use keeper_files_api::rows::{Entry, Kind};
 use keeper_folder::platform::OpenFileState;
-use keeper_ports::transfer::{DownloadReference, Progress};
+use keeper_ports::transfer::{DownloadReference, Downloaded, Progress, ScopedFileTransfer};
 use keeper_ports::ReplicaError;
 use serde_json::json;
 
@@ -93,7 +93,23 @@ impl Files {
     /// [`Files::obtain`] for a content the live file `entry` holds or held. An
     /// older one is asked for, handed out and refused like the file's own, but it
     /// is no use of the file: no pin keeps it, and nobody hears that it came.
+    ///
+    /// Room is made and a body is written in directories that are made where there are none, so
+    /// whatever came of it, of a domain that was left meanwhile nothing stays.
     pub(crate) fn obtain_body(
+        &self,
+        entry: &Entry,
+        content_id: &str,
+        size: u64,
+        progress: &mut dyn FnMut(Progress),
+        taken: &dyn Fn(&str),
+    ) -> Result<Fetched, FilesError> {
+        let got = self.here_or_fetched(entry, content_id, size, progress, taken);
+        self.refuse_late_body(content_id)?;
+        got
+    }
+
+    fn here_or_fetched(
         &self,
         entry: &Entry,
         content_id: &str,
@@ -357,16 +373,27 @@ impl Files {
             .transfer
             .as_ref()
             .ok_or_else(|| FilesError::Offline(format!("{content_id} is not cached")))?;
+        let reference = DownloadReference::Approval {
+            approval_id: approval,
+        };
+        self.download(&**transfer, content_id, reference, size, &mut |_| {})??;
+        self.cache.path(content_id)
+    }
+
+    /// Download `content_id` to where the cache keeps it. Whether that ended well or not, of a
+    /// domain that was left meanwhile nothing stays, as in [`Files::obtain_body`].
+    pub(crate) fn download(
+        &self,
+        transfer: &dyn ScopedFileTransfer,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+        size: u64,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Result<Downloaded, ReplicaError>, FilesError> {
+        self.guard_left()?;
         let file = self.cache.path(content_id)?;
-        transfer.download_file(
-            content_id,
-            DownloadReference::Approval {
-                approval_id: approval,
-            },
-            size,
-            &file,
-            &mut |_| {},
-        )?;
-        Ok(file)
+        let downloaded = transfer.download_file(content_id, reference, size, &file, progress);
+        self.refuse_late_body(content_id)?;
+        Ok(downloaded)
     }
 }

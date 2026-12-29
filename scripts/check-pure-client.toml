@@ -333,6 +333,7 @@ S4 = [
 
 [stays]
 "account_ipc::ThenResync::drop" = "Starts the sync a change already asked for while its caller held the gate: the one `account_sync` starts, whose reaches are listed under S4, and nothing when no change is owed."
+"files_ipc::end_whole_for_quit" = "Embedded mode alone: it returns first in daemon mode, where keeperd runs the drives and notes their end itself."
 "account_preview:hq" = "Asks whether the settings go with the account here already, which is so only where this process holds the Hq; in daemon mode there is none and the answer is no."
 "account_preview_set:hq" = "Asks whether the settings go with the account here already, which is so only where this process holds the Hq; in daemon mode there is none and the answer is no."
 "files_ipc::held_differ" = "Embedded mode alone: what `spawn_round_driver` calls, which answers before it takes it in daemon mode (keeperd names the held drives there, `keeperds::on_change`)."
@@ -393,6 +394,12 @@ S4 = [
 "fn:hq_ipc::focus_of:notes" = "embedded side: `agent_note_drive`, `agent_session_for_note` and the `agent_send` family answer in daemon mode before calling it (their own reaches are listed for S2)"
 "fn:hq_ipc::follow_home:hq" = "embedded side of `home_subscribe`, which relays first (`relayed_stream!`): in daemon mode keeperd streams the home"
 "fn:hq_ipc::follow_home:refuses" = "embedded side of `home_subscribe`, which relays first (`relayed_stream!`): in daemon mode keeperd streams the home"
+"fn:hq_ipc::hq_pair_offer_accept_embedded:account" = "embedded side of `hq_pair_offer_accept`; daemon mode refuses it before calling it"
+"fn:hq_ipc::hq_pair_offer_accept_embedded:hq" = "embedded side of `hq_pair_offer_accept`; daemon mode refuses it before calling it"
+"fn:hq_ipc::hq_pair_redeem_embedded:account" = "embedded side of `hq_pair_redeem`; daemon mode refuses it before calling it"
+"fn:hq_ipc::hq_pair_redeem_embedded:hq" = "embedded side of `hq_pair_redeem`; daemon mode refuses it before calling it"
+"fn:hq_ipc::hq_server_forget_embedded:account" = "embedded side of `hq_server_forget`; daemon mode forgets through keeperd and returns before calling it"
+"fn:hq_ipc::hq_server_forget_embedded:hq" = "embedded side of `hq_server_forget`; daemon mode forgets through keeperd and returns before calling it"
 "fn:hq_ipc::note_drive:drives" = "embedded side: `agent_note_drive`, `agent_session_for_note` and the `agent_send` family answer in daemon mode before calling it (their own reaches are listed for S2)"
 "fn:hq_ipc::note_drive:notes" = "embedded side: `agent_note_drive`, `agent_session_for_note` and the `agent_send` family answer in daemon mode before calling it (their own reaches are listed for S2)"
 "fn:notes_ipc::seed_default_spaces:notes" = "called only by `notes_vault`'s refresh: a sink, listed with every caller (S2)"

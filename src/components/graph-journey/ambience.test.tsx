@@ -25,6 +25,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { writeCookie } from "@/components/ui/cookie-writer";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import { keepQuiet } from "@/lib/quiet";
+import { itsTurn } from "@/test/letter-turn";
 import { RIVER_IDS } from "../../../dev/river-fixture";
 import { type RiverTransport, riverTransport } from "../../../dev/river-transport";
 import { AMBIENCE_COOKIE, insideWater, MAX_LEAVES, SCENES } from "./ambience.ts";
@@ -99,6 +100,11 @@ async function nextFrame() {
 
 function key(target: HTMLElement, k: string) {
   fireEvent.keyDown(target, { key: k });
+}
+/** A letter has its turn a moment after its press. */
+async function letter(target: HTMLElement, k: string) {
+  key(target, k);
+  await itsTurn();
 }
 
 async function axeSerious(root: Element) {
@@ -189,14 +195,14 @@ describe("light (E02-REQ-36)", () => {
     expect(lightButton()).toHaveTextContent("Light: Soft shade");
     const seen: (string | null)[] = [];
     for (let i = 0; i < 3; i += 1) {
-      key(button(RIVER_IDS.root), "l");
+      await letter(button(RIVER_IDS.root), "l");
       seen.push(view().getAttribute("data-light"));
     }
     expect(seen).toEqual(["original", "dusk", "soft-shade"]);
     fireEvent.click(lightButton());
     expect(lightButton()).toHaveTextContent("Light: Original");
     key(window.document.body, "Escape");
-    key(button(RIVER_IDS.root), "L");
+    await letter(button(RIVER_IDS.root), "L");
     expect(lightButton()).toHaveTextContent("Light: Dusk");
     unmount();
     resetCoreClientForTest();
@@ -224,8 +230,8 @@ describe("light (E02-REQ-36)", () => {
     });
     Object.defineProperty(document, "cookie", { configurable: true, get: () => "", set() {} });
     const { unmount } = await opened();
-    key(button(RIVER_IDS.root), "l");
-    key(button(RIVER_IDS.root), "m");
+    await letter(button(RIVER_IDS.root), "l");
+    await letter(button(RIVER_IDS.root), "m");
     unmount();
     resetCoreClientForTest();
     await opened();
@@ -255,10 +261,10 @@ describe("light (E02-REQ-36)", () => {
   it("rests with only the light shown, and no overlay in Original", async () => {
     await opened();
     expect(tints()).toEqual({ soft: "lit" });
-    key(view(), "l");
+    await letter(view(), "l");
     expect(view()).toHaveAttribute("data-light", "original");
     await waitFor(() => expect(backdrop().querySelector(".journey-light")).toBeNull());
-    key(view(), "l");
+    await letter(view(), "l");
     expect(view()).toHaveAttribute("data-light", "dusk");
     expect(tints()).toEqual({ dusk: "lit" });
   });
@@ -298,24 +304,24 @@ describe("light (E02-REQ-36)", () => {
 
   it("dissolves each light into the next, Original too: the old one sinks while the new one rises", async () => {
     await opened();
-    key(view(), "l");
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({ soft: "sinking" });
-    key(view(), "l");
+    fireEvent.click(lightButton());
     // Pressed again before the first was gone: all of them are on their way.
     expect(tints()).toEqual({ soft: "sinking", dusk: "lit" });
-    key(view(), "l");
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({ soft: "lit", dusk: "sinking" });
     await waitFor(() => expect(tints()).toEqual({ soft: "lit" }));
   });
 
   it("changes the light at once while Motion is off", async () => {
     await opened();
-    key(view(), "m");
-    key(view(), "l");
+    fireEvent.click(motionButton());
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({});
-    key(view(), "l");
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({ dusk: "lit" });
-    key(view(), "l");
+    fireEvent.click(lightButton());
     expect(tints()).toEqual({ soft: "lit" });
   });
 
@@ -702,7 +708,7 @@ describe("the Motion toggle (E02-REQ-43)", () => {
   it("M stops ambience and transitions, and the next mount keeps it off", async () => {
     const { unmount } = await opened();
     expect(view()).toHaveAttribute("data-motion", "full");
-    key(button(RIVER_IDS.root), "m");
+    await letter(button(RIVER_IDS.root), "m");
     expect(view()).toHaveAttribute("data-motion", "reduce");
     expect(view()).toHaveAttribute("data-ambient", "off");
     expect(all(".journey-water")).toHaveLength(0);
@@ -713,7 +719,7 @@ describe("the Motion toggle (E02-REQ-43)", () => {
     await opened();
     expect(view()).toHaveAttribute("data-motion", "reduce");
     expect(motionButton()).toHaveAttribute("aria-checked", "false");
-    key(button(RIVER_IDS.root), "M");
+    await letter(button(RIVER_IDS.root), "M");
     expect(view()).toHaveAttribute("data-motion", "full");
     expect(all(".journey-water")).toHaveLength(1);
   });
@@ -721,8 +727,8 @@ describe("the Motion toggle (E02-REQ-43)", () => {
   it("ignores L and M typed in the search field", async () => {
     await opened();
     const field = screen.getByRole("searchbox");
-    key(field, "m");
-    key(field, "l");
+    await letter(field, "m");
+    await letter(field, "l");
     expect(view()).toHaveAttribute("data-motion", "full");
     expect(view()).toHaveAttribute("data-light", "soft-shade");
   });

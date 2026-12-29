@@ -109,6 +109,10 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
             return EXIT_CONFIG;
         }
     };
+    if let Err(refused) = super::rejoin(args, &token) {
+        answer(&refused);
+        return super::exit_code(&refused);
+    }
     // keep pulls only: its replica is opened to pull only, refused when it
     // holds anything waiting to be sent, and never sends anything.
     let source = match open_pull_only(args, &token, &[Unit::of(SOURCES_VARIABLE, &args.database)]) {
@@ -216,27 +220,45 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
             };
             settle_on(&source, &current, args.opening.wait, &held);
             // A pass goes over the kept drive: its unlabelled texts are read first.
-            if let Err(error) = door.read_drive(url, &source, &rule.drive, READS) {
-                tracing::warn!(%error, "files keep: which files are private is not known");
-            }
-            let pass = match current.keep(&rule) {
-                Ok(report) => {
-                    let mut value = json!(report);
-                    value["ok"] = json!(true);
-                    value
+            let output = match door.read_drive(url, &source, &rule.drive, READS) {
+                Err(keeper_ports::ReplicaError::Remote { code, message, .. })
+                    if code == keeper_private::BEHIND =>
+                {
+                    failure(&code, &message)
                 }
-                Err(error) => files_failure(&error),
+                read_result => {
+                    if let Err(error) = read_result {
+                        tracing::warn!(%error, "files keep: which files are private is not known");
+                    }
+                    let pass = match current.keep(&rule) {
+                        Ok(report) => {
+                            let mut value = json!(report);
+                            value["ok"] = json!(true);
+                            value
+                        }
+                        Err(error) => files_failure(&error),
+                    };
+                    // A file it kept may have become private since the last pass.
+                    // When the keep pass already succeeded, seal rather than
+                    // falsely refusing a completed pass.
+                    let succeeded = pass.get("ok").and_then(Value::as_bool) == Some(true);
+                    match door.without(url, &source, pass.clone()) {
+                        Ok(told) => told.unwrap_or_else(|| json!({"ok": pass["ok"]})),
+                        Err(_) if succeeded => json!({"ok": true}),
+                        Err(keeper_ports::ReplicaError::Remote { code, message, .. })
+                            if code == keeper_private::BEHIND =>
+                        {
+                            failure(&code, &message)
+                        }
+                        Err(error) => failure("replica", &error.to_string()),
+                    }
+                }
             };
-            // A file it kept may have become private since the last pass.
-            let told = door.without(url, &source, pass.clone());
-            match told {
-                Ok(told) => answer(&told.unwrap_or_else(|| json!({"ok": pass["ok"]}))),
-                Err(error) => answer(&failure("replica", &error.to_string())),
-            }
+            answer(&output);
             if keep.once {
-                return if pass["ok"] != true {
-                    super::exit_code(&pass)
-                } else if pass["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+                return if output["ok"] != true {
+                    super::exit_code(&output)
+                } else if output["failed"].as_array().is_some_and(|f| !f.is_empty()) {
                     EXIT_FAILURE
                 } else {
                     EXIT_OK

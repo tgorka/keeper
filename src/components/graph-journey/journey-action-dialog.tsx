@@ -26,13 +26,16 @@ import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { dialogEscape } from "@/lib/dialog-keys";
 import { logFailure } from "@/lib/failure";
 import { splitEnding } from "@/lib/keeperbook/page-naming";
+import { type Click, followPresses, meantForAnother } from "@/lib/presses";
 import { keptAddress, programScheme } from "@/lib/sources/program";
 import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
 import type { Place } from "./atlas";
 import {
   type AddedPage,
+  AsksAnew,
   actionErrorSentence,
   addDriveFiles,
   addWebPage,
@@ -43,6 +46,7 @@ import {
   deleteJourneyNode,
   destinationOf,
   driveNameOf,
+  type FileToDelete,
   makeVariant,
   planDeleteJourneyNode,
   planVariant,
@@ -72,7 +76,8 @@ export type JourneyActionRequest = InDrives &
     /** `address` is one that was pasted on the place. */
     | { kind: "add-page"; parentId: string; parentTitle: string; address?: string }
     | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
-    | { kind: "delete"; node: GraphRiverNodeVm }
+    /** With `file` the drive's file is named too, and the map may have no node for it. */
+    | { kind: "delete"; node: GraphRiverNodeVm; file?: FileToDelete }
     /** A file of its own that starts as this one is, kept beside its main file (D-90). */
     | { kind: "variant"; node: GraphRiverNodeVm }
     // Other dialogs' (`LeaveOutDialog`, `RulesDialog`, `BundleDialog`, `PromoteDialog`, `ConversationChatDialog`), which stand in this one's place.
@@ -94,6 +99,9 @@ export type JourneyActionRequest = InDrives &
         title: string;
       }
   );
+
+/** What asks before a file goes, for whoever leads to it from elsewhere. */
+export type DeleteRequest = Extract<JourneyActionRequest, { kind: "delete" }>;
 
 export type JourneyActionOutcome =
   | {
@@ -166,6 +174,7 @@ export function JourneyActionDialog({
   const descId = useId();
   const inputId = useId();
   const pageTitleId = useId();
+  const dialog = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const pageTitleRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -184,6 +193,15 @@ export function JourneyActionDialog({
   const [notice, setNotice] = useState<string | null>(null);
   const [deletePlan, setDeletePlan] = useState<DeleteNodePlan | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
+  /** The question on the screen holds no more: the next press asks it anew, and `turn` counts how often it was. */
+  const [asksAnew, setAsksAnew] = useState(false);
+  const [turn, setTurn] = useState(0);
+  const askedTurn = useRef(turn);
+  /** When `Delete` could first be pressed: a press begun before that, or the second of two, was for what stood there. */
+  const deletableAt = useRef(0);
+  /** The click that sends the form, which says itself when it was made. */
+  const clicked = useRef<Click | undefined>(undefined);
+  useEffect(followPresses, []);
   const [files, setFiles] = useState<readonly File[]>([]);
   /** Absolute paths chosen via the desktop OS picker (files or folders, streamed by path). */
   const [sourcePaths, setSourcePaths] = useState<readonly string[]>([]);
@@ -220,6 +238,7 @@ export function JourneyActionDialog({
     setNotice(null);
     setDeletePlan(null);
     setPlanningDelete(false);
+    setAsksAnew(false);
     if (request.kind === "variant") {
       const typed = () => inputRef.current !== null && inputRef.current.value !== filled.current;
       setBeside(null);
@@ -294,10 +313,15 @@ export function JourneyActionDialog({
     // and ask Rust for the exact delete plan.
     let live = true;
     setPlanningDelete(true);
-    if (!again) requestAnimationFrame(() => cancelRef.current?.focus());
-    void planDeleteJourneyNode(client, domain, { ...request.node, id: target }, filesShell).then(
+    // Also when it is asked anew: the button that did it would answer the new question.
+    if (!again || askedTurn.current !== turn)
+      requestAnimationFrame(() => cancelRef.current?.focus());
+    askedTurn.current = turn;
+    const { node, file } = request;
+    void planDeleteJourneyNode(client, domain, { ...node, id: target }, filesShell, file).then(
       (plan) => {
         if (!live) return;
+        deletableAt.current = Date.now();
         setDeletePlan(plan);
         setPlanningDelete(false);
       },
@@ -310,7 +334,7 @@ export function JourneyActionDialog({
     return () => {
       live = false;
     };
-  }, [request, client, domain, target, filesShell]);
+  }, [request, client, domain, target, filesShell, turn]);
 
   const adds = request?.kind === "create-file" || request?.kind === "add-files";
   useEffect(() => {
@@ -346,14 +370,11 @@ export function JourneyActionDialog({
   // is loading or when the Delete button is disabled by a refusal.
   useEffect(() => {
     if (request === null) return;
-    const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busyRef.current) return;
-      event.preventDefault();
-      event.stopPropagation();
+    return dialogEscape(dialog, () => {
+      if (busyRef.current) return false;
       restoreFocusAndClose();
-    };
-    window.addEventListener("keydown", onWindowKeyDown, true);
-    return () => window.removeEventListener("keydown", onWindowKeyDown, true);
+      return true;
+    });
   }, [request, restoreFocusAndClose]);
 
   if (request === null || isElsewhere(request)) return null;
@@ -371,13 +392,22 @@ export function JourneyActionDialog({
               ? `Rename “${request.currentName}”`
               : request.kind === "variant"
                 ? `Make a variant of ${request.node.title}`
-                : deletePlan?.question || `Delete “${request.node.title}”?`;
+                : deletePlan?.question ||
+                  request.file?.question ||
+                  `Delete “${request.node.title}”?`;
 
   const submit = async (now: boolean) => {
     if (busyRef.current || notice !== null) return;
+    if (asksAnew) {
+      setTurn((count) => count + 1);
+      return;
+    }
     if (
       request.kind === "delete" &&
-      (planningDelete || deletePlan === null || deletePlan.refusal !== null)
+      (planningDelete ||
+        deletePlan === null ||
+        deletePlan.refusal !== null ||
+        meantForAnother(deletableAt.current, clicked.current))
     ) {
       return;
     }
@@ -543,15 +573,20 @@ export function JourneyActionDialog({
         { ...request.node, id: target },
         deletePlan as DeleteNodePlan,
         filesShell,
+        request.file,
       );
-      onComplete({
-        kind: "deleted",
-        nodeId: request.node.id,
-        isCollection: request.node.kind === "Collection",
-        proposed: deleted.proposed,
-      });
+      // What the node stands for is still there: the map goes on as it is.
+      if (deleted.isOtherNode !== true || request.file?.bare) {
+        onComplete({
+          kind: "deleted",
+          nodeId: request.node.id,
+          isCollection: request.node.kind === "Collection",
+          proposed: deleted.proposed,
+        });
+      }
       finish(deleted.notice);
     } catch (err: unknown) {
+      setAsksAnew(err instanceof AsksAnew);
       setError(
         actionErrorSentence(
           err,
@@ -588,6 +623,7 @@ export function JourneyActionDialog({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -622,7 +658,13 @@ export function JourneyActionDialog({
           </button>
         </header>
 
-        <form onSubmit={onSubmit} className="journey-action-form">
+        <form
+          onSubmit={onSubmit}
+          onClickCapture={(event) => {
+            clicked.current = event;
+          }}
+          className="journey-action-form"
+        >
           {places.length > 1 && notice === null && (
             <fieldset className="journey-action-drives" disabled={busy}>
               <legend className="journey-action-label">Drive</legend>
@@ -897,7 +939,9 @@ export function JourneyActionDialog({
             >
               {busy && <Loader2 className="size-3.5 journey-spin" aria-hidden />}
               {request.kind === "delete"
-                ? "Delete"
+                ? asksAnew
+                  ? "Ask once more"
+                  : "Delete"
                 : request.kind === "rename"
                   ? "Rename"
                   : request.kind === "add-files" || adding

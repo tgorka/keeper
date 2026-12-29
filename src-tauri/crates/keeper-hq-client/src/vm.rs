@@ -17,6 +17,10 @@ pub enum HqPhase {
     NoServer,
     /// The stored address is one keeper will not contact.
     Refused,
+    /// The desktop keyring is locked or did not answer, so this device's
+    /// pairing cannot be read yet. Nothing is deleted and no pairing is
+    /// offered; keeper connects by itself once the keyring answers.
+    KeyringClosed,
     /// An address, and no pairing for it on this device.
     NotPaired,
     /// Paired; the databases carry their own state.
@@ -41,6 +45,8 @@ pub enum HqDatabaseState {
     /// No server address is set: the replica stays readable and written to,
     /// and what is written waits in its outbox.
     NoServer,
+    /// The copy on this device does not open. It is left as it is.
+    Unopened,
 }
 
 /// One database the device holds a replica of.
@@ -316,6 +322,56 @@ pub fn database_vm(
     }
 }
 
+/// A drive whose copy on this device does not open. keeper cannot look into it, so it says no
+/// number of what waits there, and never sets it aside or fetches it anew by itself.
+const UNOPENED_SENTENCE: &str = "This device's copy of this drive does not open, so the drive is \
+     closed here. keeper left it as it is, because changes not sent yet may be in it, and keeps \
+     trying. If a restart does not help, do not remove keeper from this device: those changes \
+     would go with it. On a computer, copy keeper's data folder first.";
+
+/// The same, where the disk has no room.
+const FULL_SENTENCE: &str = "This device's disk is full, so its copy of this drive does not open \
+     and the drive is closed here. Make some room: keeper then opens it by itself, with what \
+     waits in it.";
+
+/// The same, of a copy a newer keeper wrote.
+const NEWER_SENTENCE: &str = "A newer keeper wrote this device's copy of this drive, so this one \
+     does not open it and the drive is closed here. keeper left the copy as it is, for changes \
+     that were not sent yet may be in it. Update keeper.";
+
+/// The same, of a copy made while this device was connected as another one.
+const ANOTHERS_SENTENCE: &str = "This device's copy of this drive was made before the device was \
+     connected anew, and opens only as it was connected then, so the drive is closed here. keeper \
+     left the copy as it is, for changes that were not sent yet may be in it.";
+
+/// What was written here before the device was paired, where its copy does not open.
+pub(crate) const LOCAL_UNOPENED_SENTENCE: &str = "What was written here before this device was \
+     connected does not open. keeper left it as it is, and tries again by itself.";
+
+/// What is said of a copy that does not open because of `why`, the opener's own words.
+pub(crate) fn unopened_said(why: &str) -> &'static str {
+    let has = |words: &[&str]| words.iter().any(|word| why.contains(word));
+    if has(&["client.storage_full", "disk is full", "No space left"]) {
+        FULL_SENTENCE
+    } else if has(&["client.schema_downgrade"]) {
+        NEWER_SENTENCE
+    } else if has(&["client.identity_mismatch"]) {
+        ANOTHERS_SENTENCE
+    } else {
+        UNOPENED_SENTENCE
+    }
+}
+
+/// The line of a database whose copy does not open, of which `said` is said.
+pub(crate) fn unopened_vm(name: &str, said: &str) -> HqDatabaseVm {
+    HqDatabaseVm {
+        name: name.to_owned(),
+        state: HqDatabaseState::Unopened,
+        waiting: 0,
+        sentence: said.to_owned(),
+    }
+}
+
 /// What removing a server's copies costs. No number: saves of files wait in a queue of their
 /// own, which the count of a replica's outbox does not know.
 pub(crate) const GOES_WITH_THE_COPIES: &str =
@@ -323,6 +379,7 @@ pub(crate) const GOES_WITH_THE_COPIES: &str =
 
 /// The server row's line for a phase. `host` is the server's host and port.
 pub fn phase_sentence(phase: HqPhase, host: Option<&str>, waiting_here: u32) -> String {
+    let raw_host = host;
     let host = host.unwrap_or("the server");
     match phase {
         HqPhase::NoServer => format!(
@@ -330,6 +387,18 @@ pub fn phase_sentence(phase: HqPhase, host: Option<&str>, waiting_here: u32) -> 
             waiting_clause(waiting_here)
         ),
         HqPhase::Refused => "keeper will not contact this address.".to_owned(),
+        HqPhase::KeyringClosed => match raw_host {
+            Some(host) => format!(
+                "Your desktop keyring is closed, so keeper cannot read this device's pairing for \
+                 {host}. Unlock it and keeper will connect by itself.{}",
+                waiting_clause(waiting_here)
+            ),
+            None => format!(
+                "Your desktop keyring is closed, so keeper cannot read this device's pairing. \
+                 Unlock it and keeper will connect by itself.{}",
+                waiting_clause(waiting_here)
+            ),
+        },
         HqPhase::NotPaired => format!(
             "This device is not paired with {host}. Type the code a paired device shows under \
              Add a device.{}",
@@ -417,5 +486,12 @@ mod tests {
             phase_sentence(HqPhase::Paired, Some("hq.example.org"), 0)
                 == "Paired with hq.example.org."
         );
+        assert_eq!(
+            phase_sentence(HqPhase::KeyringClosed, Some("hq.example.org"), 0),
+            "Your desktop keyring is closed, so keeper cannot read this device's pairing for \
+             hq.example.org. Unlock it and keeper will connect by itself."
+        );
+        assert!(phase_sentence(HqPhase::KeyringClosed, None, 1)
+            .ends_with("1 change waits on this device."));
     }
 }

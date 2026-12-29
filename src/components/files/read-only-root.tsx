@@ -632,6 +632,7 @@ export function ReadOnlyRootBrowser({
           card={listing.card}
           busy={busy}
           folded={phone}
+          onChanged={() => setReload((n) => n + 1)}
           onReleaseNow={() => void act("files.releaseNow", () => filesReleaseNow(root.domain))}
         />
       )}

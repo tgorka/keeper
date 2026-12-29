@@ -14,6 +14,7 @@
  */
 import type { ComponentType } from "react";
 import type { FieldMark } from "@/lib/field-marks";
+import type { DeleteRequest } from "../journey-action-dialog";
 import type { SearchQuestion } from "../search-question";
 
 // ── What keeper keeps for the person on this device ──────────────────────────────────────────
@@ -136,6 +137,7 @@ export type PlaceIcon =
   | "moon"
   | "motion"
   | "pause"
+  | "pencil"
   | "person"
   | "pin"
   | "play"
@@ -166,17 +168,22 @@ export interface Opened {
 export type PlaceTarget =
   /** A folder or a file on the map: the map travels there, and Back returns. */
   | { to: "node"; link: string }
-  /** The file itself, as its own press opens it: over the map, in its own window, or in the browser. */
-  | { to: "file"; link: string }
+  /**
+   * The file itself, as its own press opens it: over the map, in its own window, or in the browser. `sure` is asked
+   * first: `false`, and it stays shut, which whoever gave the target has said.
+   */
+  | { to: "file"; link: string; sure?(): Promise<boolean> }
   /** `own`: its own stone, though it lives in a folder. `first` is said to it before that. */
   | { to: "place"; id: string; own?: boolean; first?(): void }
   | { to: "search"; id: string }
   /** Keeper's own viewer over the map, which stays as it is under it. */
   | { to: "open"; what: Opened }
+  /** The map's own question before it deletes a file (D-95): the one act there is for it. */
+  | { to: "delete"; request: DeleteRequest }
   /** Off this stone to the map under it, as Escape leads. */
   | { to: "under" }
-  /** Somewhere the map does not draw: a chat, a settings section, another window. */
-  | { to: "elsewhere"; run(): void };
+  /** Somewhere the map does not draw: a chat, a settings section, another window. `row`: the one it was pressed on. */
+  | { to: "elsewhere"; run(row?: string | null): void };
 
 /** Something a stone can do. */
 export interface PlaceAct {
@@ -238,8 +245,8 @@ export interface PlaceRow {
   atMs?: number | null;
   /** New since the person last looked. */
   fresh?: boolean;
-  /** It belongs to the row above it that is not inset: a file under its drive. */
-  inset?: boolean;
+  /** It belongs to the row above it that is not inset: a file under its drive; `2`: to the one that is inset once. */
+  inset?: boolean | 2;
   /** The id of a feature that is part of this one: the strip on its folder has this row too. */
   part?: string;
   target?: PlaceTarget;
@@ -460,10 +467,15 @@ export interface PlaceVm {
    * drive's to say, or each row says whose it is.
    */
   within?(domains: readonly string[]): PlaceSaid | null;
+  /** Whether the feature has more on its own stone than belongs to the folder's drives. */
+  more?: boolean;
 }
 
 /** What a place says somewhere. */
-export type PlaceSaid = Pick<PlaceVm, "reading" | "face">;
+export type PlaceSaid = Pick<PlaceVm, "reading" | "face"> & {
+  /** Whether the feature has more on its own stone than belongs to these drives. */
+  more?: boolean;
+};
 
 // ── What keeper's shell gives the map ────────────────────────────────────────────────────────
 

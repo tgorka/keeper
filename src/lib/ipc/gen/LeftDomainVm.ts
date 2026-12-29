@@ -19,6 +19,16 @@ unsent: number,
  */
 graphIntents: number, 
 /**
+ * Changes to files, notes and pages that were not sent when it was left.
+ * They are laid by on this device, whether or not the copy is kept.
+ */
+unsentFiles?: number, 
+/**
  * The copy, with those writes, is still on this device.
  */
-kept: boolean, leftAtMs: number, };
+kept: boolean, 
+/**
+ * Its copy did not open when it was left, so nobody knows what waits in
+ * it: it is kept, and nothing beside it is deleted either.
+ */
+unopened?: boolean, leftAtMs: number, };

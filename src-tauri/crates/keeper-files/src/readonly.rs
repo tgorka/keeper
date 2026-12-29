@@ -463,6 +463,8 @@ pub struct ReadOnlyEntryVm {
     pub name: String,
     /// Path of the entry within its drive.
     pub path: String,
+    /// The revision it is at: what a change that relies on this listing names.
+    pub revision: String,
     /// High-level entry kind for icon and preview selection.
     pub kind: ReadOnlyKind,
     /// File size in bytes when known.
@@ -484,6 +486,16 @@ pub struct ReadOnlyEntryVm {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub outside: Option<String>,
+    /// The revision whose bytes this device has, where they are not the newest
+    /// one's: those are not here yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub behind: Option<String>,
+    /// What was saved or typed into it on this device still waits here to be
+    /// sent, so neither its revision nor its size tells of that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub unsent: bool,
 }
 
 /// Default page size for paginated read-only folder listings in the webview.
@@ -700,6 +712,13 @@ impl Files {
         };
         let page = self.list_page(&target, after, limit)?;
         let listing = page.listing;
+        let into_drive: Vec<crate::queue::Pending> = self
+            .pending()?
+            .into_iter()
+            .filter(|pending| pending.drive == drive)
+            .collect();
+        let waiting = self.waiting()?;
+        let waiting = waiting.for_many();
         let entries: Vec<ReadOnlyEntryVm> = listing
             .entries
             .into_iter()
@@ -708,9 +727,15 @@ impl Files {
                 let entry = listed.entry;
                 let kind = entry_kind(entry.kind, entry.media_type.as_deref());
                 ReadOnlyEntryVm {
+                    unsent: waiting.holds(
+                        &entry.id,
+                        &entry.parent_id,
+                        &keeper_files_api::names::fold(&entry.name),
+                    ),
                     id: entry.id,
                     name: entry.name,
                     path: listed.path,
+                    revision: entry.revision,
                     kind,
                     size: entry.size,
                     media_type: entry.media_type,
@@ -719,15 +744,11 @@ impl Files {
                     node: listed.node,
                     tags: listed.tags,
                     outside: listed.outside,
+                    behind: listed.behind,
                 }
             })
             .collect();
         let folder_id = listing.folder.entry.id.clone();
-        let into_drive: Vec<crate::queue::Pending> = self
-            .pending()?
-            .into_iter()
-            .filter(|pending| pending.drive == drive)
-            .collect();
         let waiting: Vec<String> = into_drive
             .iter()
             .filter_map(|pending| {
@@ -867,7 +888,7 @@ impl Files {
             _ => Waits::Nothing,
         };
         let not_shown = waits.not_shown().map(|why| why.word().to_owned());
-        if let Waits::Here(unsent, file) = waits {
+        if let Waits::Here(unsent, file, _) = waits {
             self.lets_read(&entry, &self.listed(&entry)?.path)?;
             return Ok(CachedFile {
                 file,

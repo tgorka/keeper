@@ -22,7 +22,9 @@ use keeper_agents::bots::chat::Effort;
 use keeper_hq_client::approvals::{self, Refusals};
 use keeper_hq_client::sessions::{self, AgentSessionRef};
 use keeper_hq_client::settings::{AgentSettingsChange, AgentSettingsPick};
-use keeper_hq_client::timeline::{self, AgentMessageVm, AgentSessionViewVm, Opened, SessionRow};
+use keeper_hq_client::timeline::{
+    self, AgentMessageStateVm, AgentMessageVm, AgentSessionViewVm, Opened, SessionRow,
+};
 use keeper_hq_client::{drives, members, mention, usage, Hq};
 use keeper_runtime_api::{
     Bindings, BoxStream, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read,
@@ -236,7 +238,10 @@ impl Sessions {
             .into_iter()
             .find(|source| source.database == target.domain)
             .ok_or_else(not_found)?;
-        let (view, _) = timeline::view(
+        if timeline::session_row(&source, id).is_none() {
+            return Err(not_found());
+        }
+        let (mut view, _) = timeline::view(
             &source,
             id,
             &Opened::default(),
@@ -244,6 +249,10 @@ impl Sessions {
             sessions::now_ms(),
         )
         .map_err(|_| not_found())?;
+        // MessageAnswer carries no refusal state; never present a refused local
+        // write as a sent message over the local API or CLI.
+        view.messages
+            .retain(|m| m.state != Some(AgentMessageStateVm::Refused));
         let rows = source
             .replica
             .query(TICKED, &[Value::from(id)])
@@ -266,6 +275,9 @@ impl Sessions {
         let rows = sessions::list(std::slice::from_ref(&source), sessions::now_ms());
         let mut answers = Vec::with_capacity(rows.len());
         for row in rows {
+            if row.not_sent.is_some() {
+                continue;
+            }
             let ticked = source
                 .replica
                 .query(TICKED, &[Value::from(row.session_id.as_str())])

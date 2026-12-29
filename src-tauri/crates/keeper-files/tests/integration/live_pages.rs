@@ -2853,6 +2853,13 @@ impl Replica for Both {
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         self.files.granted(table, variable)
     }
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        if unit.scopes.contains_key("files_live") {
+            self.live.awaited(unit)
+        } else {
+            self.files.awaited(unit)
+        }
+    }
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         if *base == WindowBase::along("files_live") {
             self.live.revoked_units(base)
@@ -4195,6 +4202,40 @@ fn a_draft_over_an_unknown_ground_goes_beside_the_file() {
     );
 }
 
+/// Words that only a draft has are in no revision and in no queue: the listing says that something waits, and
+/// a delete by revision leaves the file until they are sent.
+#[test]
+fn words_that_only_a_draft_has_are_told_of_and_keep_their_file() {
+    let drive = Drive::new();
+    let listed = || {
+        let page = drive.files.read_only_listing(
+            Some(keeper_files::readonly::Writes::Open),
+            DRIVE,
+            "notes",
+        );
+        let entries = page.expect("a listing").entries;
+        let page = entries.into_iter().find(|one| one.id == drive.page);
+        page.expect("the page")
+    };
+    let before = listed();
+    assert!(!before.unsent);
+    drive.left_in_a_draft("<p id=d>NEVER SENT</p>");
+    assert!(drive.files.pending().expect("the queue").is_empty());
+    let now = listed();
+    assert!(now.unsent);
+    assert_eq!(now.revision, before.revision);
+    let target = keeper_files::Target::Entry(drive.page.clone());
+    let error = drive.files.delete_at(&target, &now.revision, None);
+    let error = error.expect_err("it stays");
+    assert!(
+        matches!(
+            error,
+            keeper_files::FilesError::Changed { waiting: true, .. }
+        ),
+        "{error:?}"
+    );
+}
+
 /// What lies where a file's draft belongs may be another person's, or not be readable now: it stays
 /// as it is, and what this person owes is kept beside it. Can it be read again, there are two of one
 /// person: the last goes on, and the first goes beside the file.
@@ -4743,7 +4784,9 @@ fn words_wait_until_the_queue_can_be_written() {
     );
 }
 
-/// Left, joined again and written in: only what was there before the leaving is over.
+/// Left, joined again and written in: while left nothing stays in `live-drafts/`; on rejoin the
+/// unsent pre-departure draft comes back under a new generation-1 name while the departed session
+/// writes nothing more, and a fresh session writes new drafts cleanly.
 #[test]
 fn a_domain_that_is_joined_again_has_drafts_again() {
     let server = world();
@@ -4757,21 +4800,38 @@ fn a_domain_that_is_joined_again_has_drafts_again() {
     replica.close();
     replica.join();
     files.leave().expect("leave");
+    assert!(!tablet.keeps_a_draft(), "laid by while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        1
+    );
     keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("clear");
+    assert_eq!(
+        tablet.drafts("json").len(),
+        1,
+        "pre-departure unsent draft returns under generation 1"
+    );
     session.end();
-    assert!(!tablet.keeps_a_draft());
+    assert_eq!(
+        tablet.drafts("json").len(),
+        1,
+        "departed session writes nothing more"
+    );
     drop(session);
     drop(page);
     drop(files);
     server.set_offline(&tablet.token, false);
     let files = tablet.start(&server);
     let page = open(&files);
+    assert!(text(&page).contains("FIRST"));
     away(&server, &tablet, &page);
     append(&page, "SECOND");
     assert!(tablet.keeps_a_draft());
 }
 
-/// The person leaves the domain while a copy is put into the queue, in which another file waits.
+/// The person leaves the domain while a copy is put into the queue, in which another file waits:
+/// nothing is sent while left (and `pending` is empty), and once the server lists the domain again
+/// what waited is given back and arrives once.
 #[test]
 fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     let mut drive = Drive::new();
@@ -4815,6 +4875,18 @@ fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     drive.files.settle_live_drafts().expect("settle");
     assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
     let queue = drive.files.pending().expect("pending");
+    assert!(queue.is_empty(), "nothing in queue while left: {queue:?}");
+    assert!(
+        !drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "another.txt"),
+        "nothing sent while left"
+    );
+    assert!(keeper_files::local::waiting_of_left(&layout, SERVER, "alpha") >= 1);
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
         drive.replica.source("alpha"),
@@ -4823,14 +4895,16 @@ fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     )
     .expect("rejoin");
     let reports = fresh.flush().expect("flush");
-    assert!(
-        !drive
-            .world
-            .server
-            .entries()
-            .iter()
-            .any(|entry| entry.name == "another.txt"),
-        "left queue {queue:?}, sent after rejoin {reports:?}"
+    let arrived = drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .filter(|entry| entry.name == "another.txt")
+        .count();
+    assert_eq!(
+        arrived, 1,
+        "what waited before leaving arrives once on rejoin: {reports:?}"
     );
 }
 
@@ -5045,14 +5119,7 @@ fn another_process_may_leave_while_copies_are_put_in_the_queue() {
     let settled = drive.files.settle_live_drafts();
     assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
     let queue = drive.files.pending().expect("pending");
-    let fresh = Files::new(
-        SERVER,
-        drive.replica.source("alpha"),
-        Some(transfer(&drive.world, drive.state.path())),
-        &layout,
-    )
-    .expect("rejoin");
-    let reports = fresh.flush();
+    assert!(queue.is_empty(), "settled {settled:?}, queue {queue:?}");
     assert!(
         !drive
             .world
@@ -5060,6 +5127,26 @@ fn another_process_may_leave_while_copies_are_put_in_the_queue() {
             .entries()
             .iter()
             .any(|entry| entry.name == "review.txt"),
+        "nothing sent while left"
+    );
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
+    let fresh = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(transfer(&drive.world, drive.state.path())),
+        &layout,
+    )
+    .expect("rejoin");
+    let reports = fresh.flush().expect("flush");
+    let arrived = drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .filter(|entry| entry.name == "review.txt")
+        .count();
+    assert_eq!(
+        arrived, 1,
         "settled {settled:?}, queue {queue:?}, reports {reports:?}"
     );
 }
@@ -5258,9 +5345,10 @@ fn a_copy_nobody_can_say_anything_of_holds_up_nobody() {
     assert_eq!(drive.copies().len(), 1);
 }
 
-/// Blocker 1: Process A has unsent edits, Process B leaves, and the store's membership table is
-/// unreadable when A closes. Even if A's fallback recreates a draft file on disk, it carries
-/// generation 0 and is rejected and purged on rejoin — never recovered or sent.
+/// Process A has unsent edits, Process B leaves, and the store's membership table is
+/// unreadable when A closes. Even if A's fallback recreates a draft file on disk with
+/// generation 0, sweeping while left lays it aside (nothing reaches the server) and
+/// rejoin gives the unsent pre-departure edits back cleanly at generation 1.
 #[test]
 fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     let server = world();
@@ -5294,29 +5382,40 @@ fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     conn.execute_batch("ALTER TABLE away RENAME TO meta")
         .expect("restore meta");
     drop(conn);
-    // Rejoin at generation 1: departed words must be purged and never sent or recovered.
-    server.set_offline(&tablet.token, false);
-    let fresh = tablet.start(&server);
+    // While left, sweeping lays the late generation-0 unsent draft aside and nothing reaches the server.
+    keeper_files::local::sweep(&tablet.layout(), SERVER, "alpha").expect("swept");
     assert!(
         !tablet.keeps_a_draft(),
-        "stale generation-0 draft not purged on rejoin"
+        "late generation-0 draft is laid by while left"
     );
-    assert_eq!(fresh.settle_live_drafts().expect("settle"), 0);
-    assert!(fresh.flush().expect("flush").is_empty());
-    let reopened = open(&fresh);
-    assert!(!text(&reopened).contains("DEPARTED_SECRET"));
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        1
+    );
     assert!(
         server
             .live_text(PAGE)
             .is_none_or(|t| !t.contains("DEPARTED_SECRET")),
-        "departed words reached server"
+        "nothing sent while left"
+    );
+    // Rejoin at generation 1: the unsent pre-departure words are given back cleanly.
+    server.set_offline(&tablet.token, false);
+    keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("joined again");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        0
+    );
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    assert!(
+        text(&reopened).contains("DEPARTED_SECRET"),
+        "unsent pre-departure edits survive rejoin"
     );
 }
 
-/// Blocker 2: Departure commits `mark_left` and increments `departures`, then the process is
-/// killed before deleting `files-queue.json` or `live-drafts/` (or filesystem cleanup fails).
-/// Legacy unstamped files and generation-0 files surviving on disk are all purged on rejoin
-/// and never replayed.
+/// Departure commits `mark_left` and increments `departures`, then the process is killed
+/// before filesystem cleanup runs. Sweeping lays both legacy unstamped and generation-0
+/// unsent queue/draft entries aside while left, and rejoin restores and delivers each once.
 #[test]
 fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let drive = Drive::new();
@@ -5350,8 +5449,8 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let mut raw_q: Vec<Value> =
         serde_json::from_slice(&std::fs::read(&layout.queue_file).expect("queue")).expect("json");
     let mut legacy_q = raw_q[0].clone();
-    legacy_q["request_id"] = json!("01LEGACY000000000000000000");
-    legacy_q["op"]["entry_id"] = json!("01LEGACYENTRY0000000000000");
+    legacy_q["request_id"] = json!("01J00000000000000000000001");
+    legacy_q["op"]["entry_id"] = json!("01J00000000000000000000002");
     legacy_q["op"]["name"] = json!("legacy-stale.txt");
     legacy_q.as_object_mut().expect("obj").remove("membership");
     raw_q.push(legacy_q);
@@ -5369,7 +5468,64 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         .expect("mark_left");
     assert!(layout.queue_file.exists());
     assert!(!drive.drafts("json").is_empty());
-    // 5. Rejoin directly via `Files::new` (generation 1): all stale queue & drafts are purged.
+    // While still left, sweeping finishes the interrupted departure: queue and drafts are laid by
+    // out of sight and nothing is sent.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("swept");
+    assert!(!layout.queue_file.exists());
+    assert!(drive.drafts("json").is_empty());
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        4
+    );
+    // 5. The server lists it again (generation 1): what waited is given back stamped for gen 1 and
+    //    sent once.
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        0
+    );
+    let returned_drafts: Vec<Value> = drive
+        .drafts("json")
+        .into_iter()
+        .map(|p| serde_json::from_slice(&std::fs::read(p).expect("read")).expect("json"))
+        .collect();
+    assert_eq!(
+        returned_drafts.len(),
+        2,
+        "both gen-0 and legacy drafts return stamped for gen 1"
+    );
+    assert!(returned_drafts.iter().all(|d| d["membership"] == json!(1)));
+    assert!(returned_drafts.iter().any(|d| d["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("STALE_DRAFT"))));
+    assert!(returned_drafts.iter().any(|d| d["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("LEGACY_DRAFT"))));
+    let rejoined_files = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(transfer(&drive.world, drive.state.path())),
+        &layout,
+    )
+    .expect("rejoin files")
+    .with_receipt_wait(Duration::from_millis(500));
+    assert_eq!(rejoined_files.pending().expect("pending").len(), 2);
+    rejoined_files.flush().expect("flush");
+    assert!(rejoined_files
+        .pending()
+        .expect("pending after flush")
+        .is_empty());
+    let entries = drive.world.server.entries();
+    assert_eq!(entries.iter().filter(|e| e.name == "stale.txt").count(), 1);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.name == "legacy-stale.txt")
+            .count(),
+        1
+    );
+    drop(rejoined_files);
+
     let token = drive
         .live
         .add_actor("ana", "tab-2", "person", "owner", "Ana");
@@ -5390,21 +5546,63 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         Some(transfer(&drive.world, drive.state.path())),
         &layout,
     )
-    .expect("rejoin");
-    assert!(fresh.pending().expect("pending").is_empty());
-    assert_eq!(fresh.settle_live_drafts().expect("settle"), 0);
-    assert!(fresh.flush().expect("flush").is_empty());
-    assert!(drive.drafts("json").is_empty());
+    .expect("rejoin live");
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
-    assert!(!text(&page).contains("STALE_DRAFT"));
-    assert!(!text(&page).contains("LEGACY_DRAFT"));
-    assert!(drive
-        .world
-        .server
-        .entries()
-        .iter()
-        .all(|entry| entry.name != "stale.txt" && entry.name != "legacy-stale.txt"));
+    assert!(text(&page).contains("STALE_DRAFT"));
+}
+
+/// Regression test for B2: an open `LiveSession` calling `suspend()` or `end()` in the window
+/// AFTER `mark_left_and_purge()` committed in SQLite and BEFORE `purge_domain_drafts()` ran
+/// must release its lock without unlinking the unsent draft, so departure lays it by and rejoin
+/// recovers every unsent word.
+#[test]
+fn open_live_session_closing_mid_leave_never_deletes_unsent_draft() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "MID_LEAVE_WORDS");
+    // Flush the unsent draft onto disk while still a member (holding `self.draft_place`).
+    page.lock().expect("session").suspend();
+    assert!(tablet.keeps_a_draft(), "unsent draft written before leave");
+    // Simulate `leave()` having committed `mark_left()` in SQLite BEFORE `purge_domain_drafts()`
+    // has moved the draft into `laid-by/`.
+    let layout = tablet.layout();
+    keeper_files::local::LocalStore::open(&layout.local_db, SERVER, "alpha")
+        .expect("store")
+        .mark_left()
+        .expect("mark_left");
+    // Active session observes departure during `suspend()` and `end()`: MUST NOT delete draft!
+    page.lock().expect("session").suspend();
+    assert!(
+        tablet.keeps_a_draft(),
+        "close_departed on suspend must not delete an unsent draft before leave lays it by"
+    );
+    page.lock().expect("session").end();
+    assert!(
+        tablet.keeps_a_draft(),
+        "close_departed on end must not delete an unsent draft before leave lays it by"
+    );
+    drop(page);
+    drop(files);
+    // Completing the interrupted departure lays the draft by out of sight.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("sweep");
+    assert!(!tablet.keeps_a_draft(), "laid by while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        1
+    );
+    // Rejoin gives the unsent draft back intact.
+    server.set_offline(&tablet.token, false);
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("rejoin");
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    assert!(
+        text(&reopened).contains("MID_LEAVE_WORDS"),
+        "unsent draft survived open session closing mid-leave"
+    );
 }
 
 /// Blocker 3A: Two writers open the same entry over the same folder before either has a draft,
@@ -5719,7 +5917,7 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
     .expect("set legacy left");
     drop(conn);
 
-    // 3. Open via `Files::new`: must upgrade legacy left -> bump departures >= 1, purge all state,
+    // 3. Rejoin: must upgrade legacy left -> bump departures >= 1, purge all state,
     //    and never replay the unstamped queue or draft.
     let token = drive
         .live
@@ -5728,6 +5926,7 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
     let live_source = drive
         .live
         .open_sqlite_client(&fresh_dir, "ana", "tab-legacy", &token);
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
         Source {
@@ -5744,26 +5943,29 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
     .expect("reopen after legacy left");
 
     assert!(!keeper_files::local::has_left(&layout, SERVER, "alpha"));
-    assert!(!layout.queue_file.exists(), "legacy queue was not purged");
     assert!(
         stale_plan.exists(),
         "legacy domain-scoped upgrade preserves shared plans/"
     );
-    assert!(
-        drive.drafts("json").is_empty(),
-        "legacy draft was not purged"
+    // Story 1.7: legacy unsent queue and draft are restamped to generation 1 on rejoin (never lost).
+    let pending = fresh.pending().expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].membership, Some(1));
+    assert_eq!(drive.drafts("json").len(), 1);
+    fresh.flush().expect("flush");
+    assert_eq!(
+        drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .filter(|entry| entry.name == "legacy-put.txt")
+            .count(),
+        1
     );
-    assert!(fresh.pending().expect("pending").is_empty());
-    assert!(fresh.flush().expect("flush").is_empty());
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
-    assert!(!text(&page).contains("LEGACY_DRAFT_WORDS"));
-    assert!(drive
-        .world
-        .server
-        .entries()
-        .iter()
-        .all(|entry| entry.name != "legacy-put.txt"));
+    assert!(text(&page).contains("LEGACY_DRAFT_WORDS"));
     // Verify `departures` was bumped to >= 1 in SQLite so any late unstamped file stays rejected.
     let conn = rusqlite::Connection::open(&layout.local_db).expect("db check");
     let dep: String = conn
@@ -5936,6 +6138,14 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
         source0.replica.close();
         source0.replica.join();
         reg_files.leave().expect("leave");
+        assert!(
+            tablet.drafts("json").is_empty(),
+            "draft is laid by while left"
+        );
+        assert_eq!(
+            keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+            1
+        );
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
         }
@@ -5943,9 +6153,12 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
     });
     server.set_offline(&tablet.token, false);
 
+    // Pre-departure unsent draft came back under generation 1.
+    let drafts_after_rejoin = tablet.drafts("json");
+    assert_eq!(drafts_after_rejoin.len(), 1);
+
     // Now `LiveRegistry::hold` rebinds the same actor onto a fresh replica for generation 1:
-    // the pre-departure session MUST close and be evicted rather than stamping departed in-memory
-    // edits as verified generation-1 work!
+    // the pre-departure session MUST close and be evicted rather than writing a second draft!
     let source1 = tablet.source(&server);
     tokio::task::block_in_place(|| {
         live.hold(SERVER, std::slice::from_ref(&source1));
@@ -5956,9 +6169,10 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
         "pre-departure session must be evicted from LiveRegistry after leave+rejoin"
     );
     tokio::task::block_in_place(|| live.suspend());
-    assert!(
-        tablet.drafts("json").is_empty(),
-        "departed session must not write a generation-1 draft"
+    assert_eq!(
+        tablet.drafts("json"),
+        drafts_after_rejoin,
+        "departed session must not write a new generation-1 draft"
     );
     drop(follow);
     drop(reg_files);
@@ -5966,10 +6180,7 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
     tokio::task::block_in_place(|| {
         let fresh = tablet.over(source1);
         let reopened = open(&fresh);
-        assert!(!text(&reopened).contains("DEPARTED_IN_MEMORY"));
-        assert!(server
-            .live_text(PAGE)
-            .is_none_or(|t| !t.contains("DEPARTED_IN_MEMORY")));
+        assert!(text(&reopened).contains("DEPARTED_IN_MEMORY"));
     });
 }
 
@@ -5994,7 +6205,7 @@ fn two_concurrent_flushers_produce_only_one_conflict_copy() {
     drive.replica.pull();
 
     let orig = drive.files.pending().expect("pending").remove(0);
-    // By the time Flusher 1 hits `Outcome::Conflict` -> `conflict_copy`, `orig.body` is `None`.
+    // By the time Flusher 1 hits `Outcome::Conflict` -> `conflict_copy`, `orig.body` is cleared.
     let mut expected_at_conflict = orig.clone();
     expected_at_conflict.body = None;
     let mut winner = orig.clone();
@@ -6233,10 +6444,20 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
     struct PauseAfterStage {
         inner: Arc<dyn ScopedFileTransfer>,
         after_stage_barrier: Arc<Barrier>,
+        b_has_read: Arc<AtomicBool>,
         fail_after_stage: AtomicBool,
     }
 
     impl ScopedFileTransfer for PauseAfterStage {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -6248,10 +6469,12 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
             let staged = self
                 .inner
                 .stage_put(file, media_type, target, handoff, progress)?;
-            // Wait until Flusher B has deleted the local source and is about to race `flush()`,
+            // Wait until the local source is deleted and Flusher B has read `Source` in the queue,
             // while Flusher A still holds `RequestLock` and `files-queue.json` still says `Source`!
             self.after_stage_barrier.wait();
-            std::thread::sleep(Duration::from_millis(60));
+            until("flusher B has read the queue", || {
+                self.b_has_read.load(Ordering::SeqCst)
+            });
             if self.fail_after_stage.swap(false, Ordering::SeqCst) {
                 // Simulate Flusher A stopping right after writing the completed handoff and BEFORE
                 // settling `files-queue.json` to `Placement`/`None`.
@@ -6373,12 +6596,14 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
     drop(offline);
 
     let barrier = Arc::new(Barrier::new(2));
+    let b_has_read = Arc::new(AtomicBool::new(false));
     let flusher_a = Files::new(
         SERVER,
         drive.replica.source("alpha"),
         Some(Arc::new(PauseAfterStage {
             inner: transfer(&drive.world, drive.state.path()),
             after_stage_barrier: Arc::clone(&barrier),
+            b_has_read: Arc::clone(&b_has_read),
             fail_after_stage: AtomicBool::new(true),
         })),
         &layout_a,
@@ -6397,9 +6622,13 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
         // Wait until Flusher A has completed `stage_put` (handoff written on disk, queue still
         // says `Source`, Flusher A still holds `RequestLock`).
         barrier.wait();
-        // Now delete the local source file and start Flusher B concurrently!
+        // Now delete the local source file and start Flusher B concurrently! Only once it has read
+        // the queue does Flusher A go on.
         std::fs::remove_file(&big).expect("delete source");
+        let stop = QueueStop::for_the_next(&layout_a);
         let hb = scope.spawn(|| flusher_b.flush().expect("flusher B"));
+        stop.met("flusher B reads the queue").go_on();
+        b_has_read.store(true, Ordering::SeqCst);
         (ha.join().expect("join A"), hb.join().expect("join B"))
     });
 
@@ -6745,6 +6974,16 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     );
     std::fs::remove_dir(&layout.queue_file).expect("unblock");
     std::fs::rename(saved, &layout.queue_file).expect("restore");
+    // While still left, sweeping finishes the pending fence and lays `departed.txt` by cleanly;
+    // the user's file stays in place and nothing is sent.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("finish fence while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        1
+    );
+    assert!(path.is_file(), "source file beside state stays in place");
+    // On rejoin, the waiting upload is returned and arrives once (never Dropped(SourceGone)).
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let rejoined = Files::new(
         SERVER,
         drive.replica.source("alpha"),
@@ -6753,26 +6992,121 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     )
     .expect("rejoin");
     let reports = rejoined.flush().expect("flush");
+    assert_eq!(reports.len(), 1, "expected 1 accepted put: {reports:?}");
     assert!(
-        reports.is_empty(),
-        "fence failure allowed departed upload: {reports:?}"
+        matches!(reports[0].outcome, PutOutcome::Accepted),
+        "rejoined upload must succeed: {reports:?}"
+    );
+    assert_eq!(
+        drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .filter(|e| e.name == "departed.txt")
+            .count(),
+        1
     );
 }
 
-/// Blocker 4 (re-check #4): While `beta`'s delayed departure purge is removing a large `plans/`
-/// tree (having initially seen no other domain), `alpha` publishes its first stamped draft into
-/// `live-drafts/`. `beta`'s purge MUST use domain-scoped cleanup and NEVER delete `alpha`'s newly
-/// stamped draft.
+/// `files-queue.json` as a place where the next to read it stops until the test lets them go on: a
+/// pipe lies there, and whoever opens it to read waits for one who writes. Each stop has a pipe of
+/// its own, so nobody runs into the next one with the last.
 #[cfg(unix)]
-#[test]
-fn delayed_purge_never_deletes_concurrently_stamped_sibling_draft() {
+struct QueueStop {
+    file: PathBuf,
+    /// What the queue holds: what is read of it after the stop, and by everybody else.
+    queue: Vec<u8>,
+}
+
+/// Somebody who stands in a [`QueueStop`].
+#[cfg(unix)]
+struct Stopped {
+    pipe: std::fs::File,
+    queue: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl QueueStop {
+    fn for_the_next(layout: &Layout) -> Self {
+        let file = layout.queue_file.clone();
+        let queue = match std::fs::read(&file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => b"[]".to_vec(),
+            read => read.expect("the queue"),
+        };
+        let pipe = file.with_added_extension("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo").success());
+        std::fs::rename(pipe, &file).expect("the pipe in its place");
+        Self { file, queue }
+    }
+
+    /// Only where a reader stands is there one to write to.
+    fn reader(&self) -> Option<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut options = std::fs::File::options();
+        options.write(true);
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+        options.open(&self.file).ok()
+    }
+
+    fn put_back(&self) {
+        let whole = self.file.with_added_extension("whole");
+        std::fs::write(&whole, &self.queue).expect("the queue as it was");
+        std::fs::rename(whole, &self.file).expect("back in its place");
+    }
+
+    /// Waits until somebody stands here, for `what`. Everybody after them finds the queue as it was.
+    fn met(self, what: &str) -> Stopped {
+        let mut pipe = None;
+        until(what, || {
+            pipe = self.reader();
+            pipe.is_some()
+        });
+        self.put_back();
+        Stopped {
+            pipe: pipe.expect("met"),
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+/// Nobody is left standing where a test failed before they came.
+#[cfg(unix)]
+impl Drop for QueueStop {
+    fn drop(&mut self) {
+        use std::os::unix::fs::FileTypeExt as _;
+        if std::fs::symlink_metadata(&self.file).is_ok_and(|at| at.file_type().is_fifo()) {
+            let late = self.reader();
+            self.put_back();
+            drop(late);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Stopped {
+    /// They read the queue, and go on.
+    fn go_on(mut self) {
+        use std::io::Write as _;
+        self.pipe.write_all(&self.queue).expect("they read it");
+    }
+}
+
+/// `beta`'s purge after its departure looks whether another domain is here, lays waiting puts by
+/// while `cache/` is still there, removes `cache/` and `plans/` where nobody else is here, looks
+/// once more, and then goes through the queue and the drafts. `alpha` publishes its first stamped
+/// draft when so many of those `looks` have found nobody, and before any draft is removed: the
+/// purge reads the queue in each look, once to lay waiting puts by, and once more behind them, and
+/// is stopped there. It keeps `alpha`'s draft.
+#[cfg(unix)]
+fn purge_meets_a_first_draft_after(looks: usize) {
     use std::os::unix::fs::PermissionsExt as _;
     let server = world();
     let tablet = Tablet::new(&server, "person-a", "tab-1");
     let l = tablet.layout();
     std::fs::create_dir_all(&l.plans_dir).expect("plans");
-    let item = l.plans_dir.join("a");
-    std::fs::write(&item, b"x").expect("plan");
+    std::fs::write(l.plans_dir.join("a"), b"x").expect("plan");
     std::fs::set_permissions(&l.plans_dir, std::fs::Permissions::from_mode(0o500)).expect("block");
     assert!(keeper_files::local::leave(&l, SERVER, "beta").is_err());
     std::fs::set_permissions(&l.plans_dir, std::fs::Permissions::from_mode(0o700))
@@ -6782,27 +7116,62 @@ fn delayed_purge_never_deletes_concurrently_stamped_sibling_draft() {
     away(&server, &tablet, &session);
     assert!(tablet.drafts("json").is_empty());
     std::fs::create_dir_all(&l.cache_dir).expect("cache");
-    for i in 0..6000 {
-        std::fs::hard_link(&item, l.plans_dir.join(i.to_string())).expect("delay");
-    }
-    let path = std::thread::scope(|scope| {
-        let h =
-            scope.spawn(|| keeper_files::local::clear_left(&l, SERVER, "beta").expect("rejoin"));
-        while l.cache_dir.exists() && !h.is_finished() {
-            std::thread::yield_now();
-        }
-        assert!(!h.is_finished(), "no purge race");
+    let published = || {
         append(&session, "alpha initial offline words");
         session.lock().expect("page").suspend();
         let path = tablet.drafts("json").pop().expect("saved");
-        let saved: Value =
-            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        let bytes = std::fs::read(&path).expect("read");
+        let saved: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(saved["domain"], json!("alpha"));
-        assert!(l.plans_dir.exists(), "missed race");
-        h.join().expect("finished");
-        path
+        (path, bytes)
+    };
+    let (path, bytes) = std::thread::scope(|scope| {
+        let stop = QueueStop::for_the_next(&l);
+        let purge = scope.spawn(|| keeper_files::local::clear_left(&l, SERVER, "beta"));
+        let mut purging = stop.met("the purge is in its first look");
+        // Before removing `cache/` and `plans/`, the purge reads the queue to lay waiting puts by.
+        let stop = QueueStop::for_the_next(&l);
+        purging.go_on();
+        purging = stop.met("the purge lays waiting puts by");
+        let mut draft = None;
+        for (look, next) in ["is in its second look", "goes through the queue"]
+            .into_iter()
+            .enumerate()
+        {
+            let stop = QueueStop::for_the_next(&l);
+            purging.go_on();
+            purging = stop.met(&format!("the purge {next}"));
+            // The first look found nobody, or these would be here.
+            assert!(!l.cache_dir.exists() && !l.plans_dir.exists());
+            if look + 1 == looks {
+                draft = Some(published());
+            }
+        }
+        purging.go_on();
+        purge.join().expect("the purge").expect("rejoin");
+        draft.expect("published")
     });
-    assert!(path.exists(), "beta rejoin deleted alpha stamped draft");
+    assert!(!keeper_files::local::has_left(&l, SERVER, "beta"));
+    let kept = std::fs::read(&path).expect("beta rejoin deleted alpha stamped draft");
+    assert_eq!(kept, bytes);
+}
+
+/// Blocker 4 (re-check #4): While `beta`'s delayed departure purge is on its way (having initially
+/// seen no other domain, and with `cache/` and `plans/` gone for that), `alpha` publishes its first
+/// stamped draft into `live-drafts/`. `beta`'s purge MUST use domain-scoped cleanup and NEVER delete
+/// `alpha`'s newly stamped draft.
+#[cfg(unix)]
+#[test]
+fn delayed_purge_never_deletes_concurrently_stamped_sibling_draft() {
+    purge_meets_a_first_draft_after(1);
+}
+
+/// The same draft, published when both looks were over: nothing but the scope of the cleanup keeps
+/// it then.
+#[cfg(unix)]
+#[test]
+fn purge_never_deletes_a_sibling_draft_stamped_after_its_last_look() {
+    purge_meets_a_first_draft_after(2);
 }
 
 /// Blocker 5 (re-check #4): While Flusher A is actively staging a single-PUT upload (holding
@@ -6825,6 +7194,15 @@ fn same_target_enqueue_during_single_upload_never_orphans_handoff() {
     }
 
     impl ScopedFileTransfer for PauseAfterPut {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -7160,6 +7538,15 @@ fn upload_completed_after_leave_cleans_up_orphaned_handoff() {
     }
 
     impl ScopedFileTransfer for PauseBeforeHandoff {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -7450,6 +7837,15 @@ fn recovered_handoff_after_leave_cleans_up_request_lock() {
     }
 
     impl ScopedFileTransfer for PauseDuringRecover {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -7663,6 +8059,15 @@ fn departed_recover_put_outcomes_never_start_stage_put_and_clean_locks() {
     }
 
     impl ScopedFileTransfer for ControlledRecover {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -7874,6 +8279,15 @@ fn sibling_quarantine_during_recover_put_prevents_stage_put() {
     }
 
     impl ScopedFileTransfer for PauseRecoverNone {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -8072,6 +8486,15 @@ fn confirm_put_probe_change_preserves_settlement_storage_error() {
     }
 
     impl ScopedFileTransfer for ProbeChangeAndBreakQueue {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,

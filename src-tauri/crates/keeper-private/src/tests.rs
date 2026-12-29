@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use keeper_ports::{Replica as _, Source};
+use keeper_ports::{Replica as _, ReplicaError, Source};
 use keeper_testkit::tables::Tables;
 use serde_json::{json, Map, Value};
 
@@ -520,6 +520,49 @@ fn a_text_the_map_holds_and_a_nodes_own_words_carry_the_mark_too() {
     assert_eq!(world.ids("kg_contents"), [id("copen")]);
 }
 
+/// While more is known to come than is here, a mark may be among it: nothing of the domain is told,
+/// and whoever asks hears that, not that there is nothing.
+#[test]
+fn nothing_is_told_of_a_domain_of_which_more_is_to_come() {
+    let world = World::new();
+    world.node("open", "Note", json!({}));
+    let lesser = world.lesser();
+    let ask = || lesser.replica.query("SELECT id FROM kg_nodes", &[]);
+    let left_out = |patience| world.door.left_out(SERVER, &world.source, patience);
+    let moment = Duration::from_millis(50);
+    assert_eq!(ask().expect("rows").len(), 1);
+    let before = left_out(moment).expect("read").expect("whole");
+
+    let is_behind = |now| world.tables.is_behind.store(now, Ordering::SeqCst);
+    is_behind(true);
+    let Err(ReplicaError::Remote {
+        code, retryable, ..
+    }) = ask()
+    else {
+        panic!("it is told");
+    };
+    assert_eq!((code.as_str(), retryable), (crate::BEHIND, true));
+    assert!(left_out(moment).expect("read").is_none());
+    // The person's own replica is not asked for leave.
+    let own = world.source.replica.query("SELECT id FROM kg_nodes", &[]);
+    assert_eq!(own.expect("rows").len(), 1);
+
+    // The rest comes while somebody waits, and a mark with it.
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| left_out(Duration::from_secs(9)).expect("read"));
+        std::thread::sleep(moment);
+        world.tables.put(
+            "kg_contents",
+            json!({"id": id("cone"), "graph": DOMAIN, "owner_node_id": id("nopen"),
+                "body": {"inline_text": "kept #private"}}),
+        );
+        is_behind(false);
+        let after = waits.join().expect("ends").expect("whole");
+        assert!(!before.covers(&after), "something is private now");
+        assert!(after.covers(&before) && after.covers(&after));
+    });
+    assert!(ask().expect("rows").is_empty());
+}
 #[test]
 fn an_older_version_is_shown_once_it_was_judged_open_itself() {
     let world = World::new();
@@ -2706,6 +2749,9 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         pages: Mutex<std::collections::VecDeque<Vec<Map<String, Value>>>>,
     }
     impl keeper_ports::Replica for QueueReplica {
+        fn caught_up(&self, _: &dyn Fn() -> bool) -> Result<bool, keeper_ports::ReplicaError> {
+            Ok(true)
+        }
         fn mutate(
             &self,
             ops: Vec<keeper_ports::RowOp>,
@@ -4313,6 +4359,204 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
         .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
         .expect("deadline guard must be popped on panic");
     assert_eq!(rows.len(), 10);
+}
+
+#[test]
+fn lesser_forwards_is_behind_from_inner_replica() {
+    use std::sync::atomic::AtomicBool;
+
+    struct BehindReplica {
+        inner: Arc<Tables>,
+        behind: Arc<AtomicBool>,
+    }
+
+    impl keeper_ports::Replica for BehindReplica {
+        fn mutate(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Row>, keeper_ports::ReplicaError> {
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, keeper_ports::ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, keeper_ports::ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(
+            &self,
+            scope_key: &str,
+            doc: Option<Value>,
+        ) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(
+            &self,
+            scope_key: &str,
+        ) -> Result<Vec<keeper_ports::Peer>, keeper_ports::ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn commit_with_blobs_superseding(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner
+                .commit_with_blobs_superseding(blobs, ops, earlier)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(
+            &self,
+            commit_id: &str,
+        ) -> Result<keeper_ports::Delivery, keeper_ports::ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, keeper_ports::ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn row_unheard(
+            &self,
+            table: &str,
+            row_id: &str,
+        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+            self.inner.row_unheard(table, row_id)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, keeper_ports::ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(
+            &self,
+            table: &str,
+            variable: &str,
+        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn awaited(&self, unit: &keeper_ports::Unit) -> Result<bool, keeper_ports::ReplicaError> {
+            self.inner.awaited(unit)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn is_behind(&self) -> bool {
+            self.behind.load(Ordering::SeqCst)
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, keeper_ports::ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Row>, keeper_ports::ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, keeper_ports::ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now();
+        }
+        fn state(&self) -> keeper_ports::ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close();
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let tables = Arc::new(Tables::new());
+    let behind = Arc::new(AtomicBool::new(true));
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: Arc::new(BehindReplica {
+            inner: tables,
+            behind: Arc::clone(&behind),
+        }),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let door = Door::new(None, Arc::new(Shelf::default()));
+    let lesser = door.source(SERVER, &source);
+    assert!(
+        lesser.replica.is_behind(),
+        "Lesser must forward is_behind() == true from inner replica"
+    );
+    behind.store(false, Ordering::SeqCst);
+    assert!(
+        !lesser.replica.is_behind(),
+        "Lesser must forward is_behind() == false from inner replica"
+    );
 }
 
 #[test]
@@ -6121,4 +6365,176 @@ fn what_was_just_sent_is_told_only_where_it_is_known_to_be_open() {
     let told = world.door.without(SERVER, &world.source, away);
     let expected = json!({"flushed": [{"outcome": "accepted"}]});
     assert_eq!(told.expect("the rows are read"), Some(expected));
+}
+
+#[test]
+fn every_door_and_lesser_read_refuses_while_behind() {
+    use std::sync::atomic::Ordering;
+    let world = World::new();
+    world.named("dopen", "open.md", "root", "Words.\n", true);
+    let lesser = world.door.source(SERVER, &world.source);
+    let is_behind = |err: ReplicaError| match err {
+        ReplicaError::Remote {
+            code,
+            message,
+            retryable,
+        } => {
+            assert_eq!(code, crate::BEHIND);
+            assert!(retryable);
+            assert_eq!(message, crate::BEHIND_SENTENCE);
+        }
+        other => panic!("expected still_fetching, got {other:?}"),
+    };
+
+    world.tables.is_behind.store(true, Ordering::SeqCst);
+
+    is_behind(
+        world
+            .door
+            .names(SERVER, &world.source, &json!({"path": "open.md"}), false)
+            .expect_err("names"),
+    );
+    is_behind(
+        world
+            .door
+            .without(SERVER, &world.source, json!({"ok": true}))
+            .expect_err("without"),
+    );
+    is_behind(
+        world
+            .door
+            .names_note(
+                SERVER,
+                &world.source,
+                crate::NoteVault {
+                    drive: "notes",
+                    subfolder: "",
+                    default_template: None,
+                },
+                &json!({"path": "open.md"}),
+                false,
+            )
+            .expect_err("names_note"),
+    );
+    is_behind(
+        world
+            .door
+            .without_notes(SERVER, &world.source, "notes", "", json!({"rows": []}))
+            .expect_err("without_notes"),
+    );
+    is_behind(
+        world
+            .door
+            .notes_left_out(SERVER, &world.source, "notes", "", &["open.md"])
+            .expect_err("notes_left_out"),
+    );
+    is_behind(
+        world
+            .door
+            .leaves_out_nothing(SERVER, &world.source)
+            .expect_err("leaves_out_nothing"),
+    );
+    is_behind(
+        world
+            .door
+            .unread_in(SERVER, &world.source, None)
+            .expect_err("unread_in"),
+    );
+    is_behind(
+        world
+            .door
+            .ensure_settled(SERVER, &world.source)
+            .expect_err("ensure_settled"),
+    );
+    // Lesser blocks every read method, including non-graph SQL and empty remote queries.
+    is_behind(
+        lesser
+            .replica
+            .query("SELECT 1 AS one", &[])
+            .expect_err("non-graph query"),
+    );
+    is_behind(
+        lesser
+            .replica
+            .remote_query("files.history", json!({"version": 1}))
+            .expect_err("empty remote_query"),
+    );
+    is_behind(
+        lesser
+            .replica
+            .fetch_blob("sha256:00")
+            .expect_err("fetch_blob"),
+    );
+    is_behind(
+        lesser
+            .replica
+            .cached_blob("sha256:00")
+            .expect_err("cached_blob"),
+    );
+    is_behind(lesser.replica.presence("dir:alpha").expect_err("presence"));
+    is_behind(
+        lesser
+            .replica
+            .refused_commits("config_values")
+            .expect_err("refused_commits"),
+    );
+    is_behind(
+        lesser
+            .replica
+            .lets_out(&json!({"ok": true}))
+            .expect_err("lets_out must refuse with BEHIND while behind"),
+    );
+
+    // Once settled again, reads resume immediately.
+    world.tables.is_behind.store(false, Ordering::SeqCst);
+    assert!(!world
+        .door
+        .names(SERVER, &world.source, &json!({"path": "open.md"}), false)
+        .expect("names once settled"));
+    assert!(lesser
+        .replica
+        .lets_out(&json!({"ok": true}))
+        .expect("lets_out once settled"));
+}
+
+#[test]
+fn zero_patience_does_not_bypass_startup_asking_and_without_notes_drops_private_tags() {
+    let world = World::new();
+    world.tables.is_asking.store(true, Ordering::SeqCst);
+    assert!(
+        world
+            .door
+            .left_out(SERVER, &world.source, Duration::ZERO)
+            .expect("zero probe")
+            .is_none(),
+        "Duration::ZERO probe must not bypass startup asking == true"
+    );
+    assert!(
+        world
+            .door
+            .left_out(SERVER, &world.source, Duration::from_millis(25))
+            .expect("bounded wait")
+            .is_some(),
+        "non-zero patience falls back when !behind and server did not answer"
+    );
+    world.tables.is_asking.store(false, Ordering::SeqCst);
+
+    let tags = json!({
+        "vault": "v1",
+        "tags": [
+            {"path": "work", "count": 3},
+            {"path": "private", "count": 2},
+            {"path": "private/journal", "count": 1}
+        ]
+    });
+    let filtered = world
+        .door
+        .without_notes(SERVER, &world.source, "notes", "", tags)
+        .expect("without_notes")
+        .expect("filtered tags");
+    assert_eq!(
+        filtered["tags"],
+        json!([{"path": "work", "count": 3}]),
+        "private tag entries must be stripped from notes.tags answers: {filtered}"
+    );
 }

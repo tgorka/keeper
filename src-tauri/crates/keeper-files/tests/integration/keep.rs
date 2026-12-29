@@ -1350,3 +1350,94 @@ fn a_file_no_longer_selected_stays_in_temp() {
         small
     );
 }
+
+/// `keep` skips a drive whose list is revoked or arriving in parts without
+/// aborting on path-prefixed pin rules and without dropping in-flight resumable
+/// downloads (`fetch_tmp`).
+#[test]
+fn keep_skips_drive_and_preserves_in_flight_download_while_list_is_revoked_or_partial() {
+    use keeper_files::local::Row;
+
+    let world = World::new();
+    let cid = world.file("partial.bin", &pattern(500, 31));
+    let entry_id = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.name == "partial.bin")
+        .expect("entry")
+        .id;
+
+    let mut server = device(&world, "srv", "srv.1", Role::Reviewer);
+    server.files = server.files.with_probes(open_probe(OpenFileState::Closed));
+    let folder = TempDir::new().expect("folder");
+    let rule = KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: folder.path().to_path_buf(),
+        below: None,
+        pins: vec!["Docs/**".to_owned()],
+    };
+    server.files.hold_drive(DRIVE).expect("hold");
+    server.replica.pull();
+    server.files.keep(&rule).expect("initial pass");
+
+    // Simulate an interrupted resumable download in flight.
+    let tmp_name = ".keeper.inflight.tmp";
+    let tmp_path = folder.path().join("Docs").join(tmp_name);
+    fs::create_dir_all(folder.path().join("Docs")).expect("docs");
+    fs::write(&tmp_path, b"partial download bytes").expect("write tmp");
+    server
+        .files
+        .local_store()
+        .upsert(&Row {
+            entry_id: entry_id.clone(),
+            drive: DRIVE.to_owned(),
+            content_id: cid,
+            revision: "1".to_owned(),
+            at_ms: 1,
+            last_used_ms: None,
+            synced_at_ms: Some(1),
+            local_origin: false,
+            pinned: true,
+            release_at_ms: None,
+            size_bytes: Some(500),
+            fetch_tmp: Some(tmp_name.to_owned()),
+            fetch_done: Some(22),
+        })
+        .expect("upsert in-flight row");
+
+    let unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    // 1. Revoked list: must not abort on `Docs/**` or call `drop_flight`.
+    server.replica.revoke(unit.clone());
+    server.replica.alter("DELETE FROM files_entries");
+    let report = server.files.keep(&rule).expect("keep skips revoked drive");
+    assert!(report.removed.is_empty());
+    assert!(tmp_path.is_file(), "in-flight tmp preserved while revoked");
+    assert!(
+        server
+            .files
+            .local_store()
+            .row(&entry_id)
+            .expect("row")
+            .is_some(),
+        "in-flight ledger row preserved while revoked"
+    );
+
+    // 2. Partial list: also preserved.
+    server.replica.come_in_parts(&unit, false);
+    let report = server.files.keep(&rule).expect("keep skips partial drive");
+    assert!(report.removed.is_empty());
+    assert!(tmp_path.is_file(), "in-flight tmp preserved while partial");
+    assert!(
+        server
+            .files
+            .local_store()
+            .row(&entry_id)
+            .expect("row")
+            .is_some(),
+        "in-flight ledger row preserved while partial"
+    );
+}

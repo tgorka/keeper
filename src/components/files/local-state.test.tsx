@@ -479,4 +479,34 @@ describe("the drive card on a phone", () => {
     expect(screen.getByText("It releases nothing until keeper is updated.")).toBeVisible();
     expect(screen.getByText("The disk that holds this folder is not here.")).toBeVisible();
   });
+
+  it("shows an ongoing look and counts held states even while folded", () => {
+    const looking = "keeper looks at the files here first.";
+    const { unmount } = render(
+      <DriveCard
+        folded
+        onChanged={() => {}}
+        card={{
+          ...card,
+          held: {
+            toCheck: 1,
+            coming: 1,
+            missing: 2,
+            back: 3,
+            unread: 1,
+            lines: [],
+            looking,
+            choiceToken: "sha256:test",
+          },
+        }}
+        busy={false}
+        onReleaseNow={() => {}}
+      />,
+    );
+    expect(screen.getByText(looking)).toBeVisible();
+    expect(screen.getByText("5 need attention")).toBeVisible();
+    fireEvent.click(screen.getByText(COUNT));
+    expect(screen.getAllByText(looking)).toHaveLength(1);
+    unmount();
+  });
 });

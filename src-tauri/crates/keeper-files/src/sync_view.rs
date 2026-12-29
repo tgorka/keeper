@@ -12,7 +12,7 @@ use ts_rs::TS;
 use crate::local::DriveCardVm;
 use crate::readonly::Writes;
 use crate::writeback::WriteBackVm;
-use crate::{Files, FilesError, PutOutcome, PutReport};
+use crate::{Files, FilesError, Layout, PutOutcome, PutReport};
 
 /// The view's empty state: no held domain has a drive on this device.
 pub const NO_DRIVE_SENTENCE: &str = "This device holds no drive yet.";
@@ -282,6 +282,19 @@ impl Files {
     ///
     /// Any error of the flush (a domain the person left, an unreadable queue).
     pub fn sync_now(&self, write_back: bool) -> Result<SyncNowVm, FilesError> {
+        let mut rearmed = false;
+        for drive in self.person_drives()? {
+            if self.file_list_state(&drive.name)? == crate::tree::FileListState::Unavailable {
+                let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
+                self.source
+                    .replica
+                    .subscribe(keeper_ports::Unit::of(crate::DRIVE_VARIABLE, &key))?;
+                rearmed = true;
+            }
+        }
+        if rearmed {
+            self.source.replica.sync_now();
+        }
         let reports = self.flush_for_sync(true)?;
         let tally = tally(&reports);
         let state = self.source.replica.state();
@@ -320,18 +333,99 @@ impl Files {
     ) -> Result<DomainSyncVm, FilesError> {
         let drives = self.person_drives()?;
         let arriving = self.drives_pending(&drives)?;
+        let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
+        let window = self.source.replica.window_state(&base)?;
+        let revoked = self.source.replica.revoked_units(&base)?;
         let queue = queue_vm(&self.pending()?);
         let mut out = Vec::with_capacity(drives.len());
         for drive in &drives {
             let mut card = self.drive_card(&drive.name)?;
             card.write_back = write_back(&drive.name);
-            out.push(drive_vm(card, arriving.contains(&drive.name)));
+            let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
+            let is_list_warning = |warning: Option<&str>| {
+                matches!(
+                    warning,
+                    Some(
+                        crate::writeback::LIST_ARRIVING_SENTENCE
+                            | crate::writeback::LIST_UNAVAILABLE_SENTENCE
+                    )
+                )
+            };
+            let is_arriving = match self.file_list_state(&drive.name)? {
+                crate::tree::FileListState::Whole => {
+                    if let Some(wb) = card.write_back.as_mut() {
+                        if is_list_warning(wb.warning.as_deref()) {
+                            wb.warning = None;
+                        }
+                    }
+                    false
+                }
+                crate::tree::FileListState::Arriving => {
+                    if let Some(wb) = card.write_back.as_mut() {
+                        if is_list_warning(wb.warning.as_deref()) {
+                            wb.warning = None;
+                        }
+                    }
+                    true
+                }
+                crate::tree::FileListState::Unavailable => {
+                    let wb_unavailable = card
+                        .write_back
+                        .as_ref()
+                        .and_then(|wb| wb.warning.as_deref())
+                        == Some(crate::writeback::LIST_UNAVAILABLE_SENTENCE);
+                    let not_subscribed_yet = !wb_unavailable
+                        && window.units.is_empty()
+                        && !revoked.iter().any(|unit| unit == &key)
+                        && arriving.contains(&drive.name);
+                    if not_subscribed_yet {
+                        if let Some(wb) = card.write_back.as_mut() {
+                            if is_list_warning(wb.warning.as_deref()) {
+                                wb.warning = None;
+                            }
+                        }
+                        true
+                    } else {
+                        if let Some(wb) = card.write_back.as_mut() {
+                            if wb.warning.as_deref()
+                                == Some(crate::writeback::LIST_ARRIVING_SENTENCE)
+                            {
+                                wb.warning = None;
+                            }
+                        }
+                        if card.warning.is_none()
+                            && card
+                                .write_back
+                                .as_ref()
+                                .is_none_or(|wb| wb.warning.is_none())
+                        {
+                            card.warning =
+                                Some(crate::writeback::LIST_UNAVAILABLE_SENTENCE.to_owned());
+                        }
+                        false
+                    }
+                }
+            };
+            out.push(drive_vm(card, is_arriving));
         }
         let mut vm = domain_vm(&self.at.domain, display_name, writes, link, None);
         vm.no_drive = out.is_empty().then(|| DOMAIN_NO_DRIVE_SENTENCE.to_owned());
         vm.queue = queue;
         vm.drives = out;
         Ok(vm)
+    }
+}
+
+/// What is told of a domain whose copy does not open: why (`said`), and the saves of files that
+/// wait beside the copy in `layout`'s own queue, which reads without it. A queue that does not
+/// read is never told as an empty one.
+#[must_use]
+pub fn unopened_sentence(said: &str, layout: &Layout) -> String {
+    match crate::queue::Queue::new(layout.queue_file.clone()).load() {
+        Ok(waiting) if waiting.is_empty() => said.to_owned(),
+        Ok(waiting) if waiting.len() == 1 => format!("{said} 1 save of a file waits beside it."),
+        Ok(waiting) => format!("{said} {} saves of files wait beside it.", waiting.len()),
+        Err(_) => format!("{said} What waits beside it does not read either."),
     }
 }
 
@@ -583,6 +677,7 @@ mod tests {
             warning: None,
             error: None,
             write_back: None,
+            held: None,
         }
     }
 
@@ -701,6 +796,27 @@ mod tests {
         assert_eq!(none.outbox, 2);
     }
 
+    /// Beside a copy that does not open the queue of saves still reads: it says how many, and one
+    /// that does not read is no empty one.
+    #[test]
+    fn a_copy_that_does_not_open_still_says_what_waits_beside_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(dir.path());
+        let told = || unopened_sentence("Closed.", &layout);
+        assert_eq!(told(), "Closed.");
+        let one = pending("a.md", 1, None, None);
+        let write = |all: &[&Pending]| {
+            let all = serde_json::to_vec(all).expect("json");
+            std::fs::write(&layout.queue_file, all).expect("written");
+        };
+        write(&[&one]);
+        assert_eq!(told(), "Closed. 1 save of a file waits beside it.");
+        write(&[&one, &one]);
+        assert_eq!(told(), "Closed. 2 saves of files wait beside it.");
+        std::fs::write(&layout.queue_file, b"{").expect("written");
+        assert_eq!(told(), "Closed. What waits beside it does not read either.");
+    }
+
     #[test]
     fn sync_now_says_what_each_step_did() {
         assert_eq!(
@@ -737,6 +853,7 @@ mod tests {
     fn a_flush_is_tallied_by_outcome() {
         let report = |outcome| PutReport {
             request_id: String::new(),
+            waited_as: String::new(),
             entry_id: String::new(),
             content_id: String::new(),
             size: 0,

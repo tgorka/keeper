@@ -5696,7 +5696,7 @@ pub async fn account_preview_set(
 
 #[cfg(test)]
 #[path = "account_sync_tests.rs"]
-mod sync_tests;
+pub(crate) mod sync_tests;
 
 #[cfg(test)]
 mod tests {

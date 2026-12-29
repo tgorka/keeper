@@ -249,7 +249,10 @@ impl GraphFacade {
                     Err(GraphClientError::Replica(
                         keeper_ports::ReplicaError::Rejected { code, message }
                         | keeper_ports::ReplicaError::Remote { code, message, .. },
-                    )) if code == keeper_private::CODE || code == keeper_private::UNREAD => {
+                    )) if code == keeper_private::CODE
+                        || code == keeper_private::UNREAD
+                        || code == keeper_private::BEHIND =>
+                    {
                         fail(&code, &message)
                     }
                     Err(e) => fail("refused", &e.to_string()),
@@ -276,7 +279,10 @@ impl GraphFacade {
                     Err(GraphClientError::Replica(
                         keeper_ports::ReplicaError::Rejected { code, message }
                         | keeper_ports::ReplicaError::Remote { code, message, .. },
-                    )) if code == keeper_private::CODE || code == keeper_private::UNREAD => {
+                    )) if code == keeper_private::CODE
+                        || code == keeper_private::UNREAD
+                        || code == keeper_private::BEHIND =>
+                    {
                         return fail(&code, &message)
                     }
                     Err(e) => return fail("refused", &e.to_string()),

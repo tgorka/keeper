@@ -33,12 +33,10 @@ import {
   keptOf,
   keptReading,
   lookedAt,
-  nameOf,
-  newSearch,
-  readOnStone,
   UNREAD,
   useKeptSearches,
 } from "./kept-search";
+import { nameOf, newSearch, readOnStone } from "./kept-search-stone";
 
 const MINUTE = 60_000;
 const [TG, NEURA] = [RIVER_DOMAIN, TEAM_DOMAIN];

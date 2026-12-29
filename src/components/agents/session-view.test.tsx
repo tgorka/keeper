@@ -1400,3 +1400,76 @@ describe("a thread started here, inline (109.24)", () => {
     ).toBeInTheDocument();
   });
 });
+
+describe("refused new conversation", () => {
+  it("shows the refused message to copy without archived or write controls", async () => {
+    const sentence =
+      "Not sent. The agents server could not tell at that moment whether you may write here. Copy the text to send it again.";
+    render(
+      <TooltipProvider>
+        <SessionView target={{ database: "beta", sessionId: "refused.1" }} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(mock.view).not.toBeNull());
+    act(() =>
+      mock.view?.({
+        ...vm,
+        sessionId: "refused.1",
+        readOnly: true,
+        archived: false,
+        notSent: sentence,
+        messages: [
+          {
+            id: "m-1",
+            role: "person",
+            authorActor: "ana",
+            mine: true,
+            authorName: "Ana",
+            body: "keep my text to copy",
+            createdAtMs: 1780000000000,
+            state: "refused",
+            note: sentence,
+          },
+        ],
+        items: [{ kind: "message", messageId: "m-1" }],
+      }),
+    );
+    expect(within(screen.getByRole("banner")).getByText("Not sent")).toBeInTheDocument();
+    expect(screen.getByText("keep my text to copy")).toBeInTheDocument();
+    expect(screen.getByText("refused")).toBeInTheDocument();
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+    expect(
+      screen.getByText("This conversation was not sent. Copy your text to start a new one."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/archived session/i)).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Archive session" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /People/i })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Model and effort" })).toBeNull();
+  });
+
+  it("shows the refusal note without the empty-session placeholder when no message was written", async () => {
+    const sentence = "Not sent. The agents server refused it: hq.v3.not_allowed: denied.";
+    render(
+      <TooltipProvider>
+        <SessionView target={{ database: "beta", sessionId: "refused.2" }} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(mock.view).not.toBeNull());
+    act(() =>
+      mock.view?.({
+        ...vm,
+        sessionId: "refused.2",
+        readOnly: true,
+        archived: false,
+        complete: true,
+        notSent: sentence,
+        note: sentence,
+        messages: [],
+        items: [],
+      }),
+    );
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+    expect(screen.queryByText("No messages in this session yet.")).toBeNull();
+  });
+});

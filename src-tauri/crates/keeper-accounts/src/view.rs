@@ -78,6 +78,11 @@ pub struct DomainVm {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub program_locators: bool,
+    /// Whether the domain's server knows the text of a saved panel for outside
+    /// content (D-125); one that does not say so gets none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub saved_panels_outside: bool,
     /// The people in it, from its own directory; `null` until that directory
     /// is on this device.
     pub members: Option<Vec<DomainMemberVm>>,
@@ -114,11 +119,27 @@ pub struct LeftDomainVm {
     /// Graph changes asked for here the server has not resolved.
     #[serde(default)]
     pub graph_intents: u32,
+    /// Changes to files, notes and pages that were not sent when it was left.
+    /// They are laid by on this device, whether or not the copy is kept.
+    #[serde(default, skip_serializing_if = "is_none_of_them")]
+    #[ts(optional, as = "Option<u32>")]
+    pub unsent_files: u32,
     /// The copy, with those writes, is still on this device.
     #[serde(default)]
     pub kept: bool,
+    /// Its copy did not open when it was left, so nobody knows what waits in
+    /// it: it is kept, and nothing beside it is deleted either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub unopened: bool,
     #[ts(type = "number")]
     pub left_at_ms: i64,
+}
+
+// serde hands every field over by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_none_of_them(count: &u32) -> bool {
+    *count == 0
 }
 
 /// What a left domain's copy holds that only this device has.
@@ -156,6 +177,7 @@ impl DomainVm {
             files_writes: entry.files_writes,
             graph_root: entry.graph_root.clone(),
             program_locators: entry.program_locators,
+            saved_panels_outside: entry.saved_panels_outside,
             members: None,
         }
     }
@@ -194,8 +216,22 @@ impl DomainsVm {
 
     /// The person left `name` at `at_ms` and its copy held `unsent`: kept
     /// with it when [`Unsent::keeps_copy`], else deleted. A name discovery
-    /// never described is shown as itself.
+    /// never described is shown as itself. Preserves any prior `unsent_files`
+    /// count for `name` unless updated via [`Self::leave_with_files`] or
+    /// [`Self::count_unsent_files`].
     pub fn leave(&mut self, name: &str, unsent: Unsent, at_ms: i64) {
+        let prior_unsent_files = self
+            .left
+            .iter()
+            .find(|left| left.name == name)
+            .map_or(0, |left| left.unsent_files);
+        self.leave_with_files(name, unsent, prior_unsent_files, at_ms);
+    }
+
+    /// Like [`Self::leave`], recording `unsent_files` laid by for `name` before
+    /// applying the [`LEFT_KEPT`] retention cap so domains with laid-by files
+    /// are never evicted in a batch departure.
+    pub fn leave_with_files(&mut self, name: &str, unsent: Unsent, unsent_files: u32, at_ms: i64) {
         let known = self.domains.iter().position(|domain| domain.name == name);
         let (display_name, kind) = match known {
             Some(at) => {
@@ -210,6 +246,8 @@ impl DomainsVm {
                     (left.display_name.clone(), left.kind)
                 }),
         };
+        // One that did not open is no better known when its leaving is told again.
+        let unopened = self.is_left_unopened(name);
         self.left.retain(|left| left.name != name);
         self.left.insert(
             0,
@@ -219,18 +257,51 @@ impl DomainsVm {
                 kind,
                 unsent: unsent.outbox,
                 graph_intents: unsent.graph_intents,
-                kept: unsent.keeps_copy(),
+                unsent_files,
+                kept: unopened || unsent.keeps_copy(),
+                unopened,
                 left_at_ms: at_ms,
             },
         );
         let mut deleted = 0;
         self.left.retain(|left| {
-            if left.kept {
+            if left.kept || left.unsent_files > 0 {
                 return true;
             }
             deleted += 1;
             deleted <= LEFT_KEPT
         });
+    }
+
+    /// The person left `name` at `at_ms`, and its copy does not open.
+    pub fn leave_unopened(&mut self, name: &str, at_ms: i64) {
+        let unknown = Unsent {
+            unreadable: true,
+            ..Unsent::default()
+        };
+        self.leave(name, unknown, at_ms);
+        for left in self.left.iter_mut().filter(|left| left.name == name) {
+            left.unopened = true;
+        }
+    }
+
+    /// Say of each left domain how many changes to files it has laid by, as
+    /// `count` finds them now; one that it cannot look at keeps the last
+    /// number. Whether that is news.
+    pub fn count_unsent_files(&mut self, count: impl Fn(&str) -> Option<u32>) -> bool {
+        let mut news = false;
+        for left in &mut self.left {
+            let found = count(&left.name).unwrap_or(left.unsent_files);
+            news |= found != left.unsent_files;
+            left.unsent_files = found;
+        }
+        news
+    }
+
+    /// Whether `name` was left with a copy that did not open.
+    pub fn is_left_unopened(&self, name: &str) -> bool {
+        let mut left = self.left.iter();
+        left.any(|left| left.name == name && left.unopened)
     }
 
     /// Whether this device keeps `name`'s copy of a domain the person left:
@@ -314,6 +385,7 @@ mod tests {
             store: None,
             delegated_keys: None,
             program_locators: false,
+            saved_panels_outside: false,
         }
     }
 
@@ -456,7 +528,9 @@ mod tests {
                 kind: DomainKind::Group,
                 unsent: 3,
                 graph_intents: 1,
+                unsent_files: 0,
                 kept: true,
+                unopened: false,
                 left_at_ms: 2,
             }]
         );
@@ -486,10 +560,86 @@ mod tests {
         assert_eq!(vm.left.len(), LEFT_KEPT + 1);
     }
 
+    /// A domain whose copy is gone stays in the list as long as changes to its files are laid by.
+    #[test]
+    fn a_left_domain_with_changes_laid_by_stays_in_the_list() {
+        let mut vm = DomainsVm::default();
+        vm.discovered(&[entry("crew", DomainKind::Group)], 1);
+        vm.leave("crew", Unsent::default(), 2);
+        assert!(!vm.count_unsent_files(|_| Some(0)));
+        assert!(vm.count_unsent_files(|name| (name == "crew").then_some(3)));
+        assert!(!vm.count_unsent_files(|_| None), "the last number stays");
+        for at in 0..(LEFT_KEPT as i64 + 5) {
+            vm.leave(&format!("gone{at}"), Unsent::default(), 10 + at);
+        }
+        let kept = serde_json::to_string(&vm).expect("json");
+        let mut vm: DomainsVm = serde_json::from_str(&kept).expect("reads");
+        let crew = vm.left.iter().find(|left| left.name == "crew");
+        assert_eq!(
+            crew.map(|left| (left.unsent_files, left.kept)),
+            Some((3, false))
+        );
+        assert!(
+            !kept.contains("\"unsentFiles\":0"),
+            "as before where nothing waits"
+        );
+        vm.discovered(&[entry("crew", DomainKind::Group)], 30);
+        assert!(vm.left.iter().all(|left| left.name != "crew"));
+    }
+
+    /// Re-recording a departure on a domain preserves its laid-by file count,
+    /// and leaving more than `LEFT_KEPT` domains with laid-by files in one
+    /// batch evicts none of them.
+    #[test]
+    fn batch_leave_with_unsent_files_evicts_none_and_re_leave_preserves_count() {
+        let mut vm = DomainsVm::default();
+        for at in 0..(LEFT_KEPT as i64 + 5) {
+            vm.leave_with_files(&format!("laid{at}"), Unsent::default(), 2, 10 + at);
+        }
+        assert_eq!(vm.left.len(), LEFT_KEPT + 5);
+        assert!(vm.left.iter().all(|left| left.unsent_files == 2));
+
+        // Re-leaving an already-left domain preserves its unsent_files count.
+        vm.leave("laid0", Unsent::default(), 99);
+        assert_eq!(
+            vm.left
+                .iter()
+                .find(|left| left.name == "laid0")
+                .map(|left| left.unsent_files),
+            Some(2)
+        );
+        vm.leave_unopened("laid1", 100);
+        assert_eq!(
+            vm.left
+                .iter()
+                .find(|left| left.name == "laid1")
+                .map(|left| (left.unsent_files, left.unopened, left.kept)),
+            Some((2, true, true))
+        );
+    }
+
+    /// A copy that did not open when its domain was left stays known as one,
+    /// however often its leaving is told, until the domain is joined again.
+    #[test]
+    fn a_domain_left_with_a_copy_that_does_not_open_is_remembered_as_that() {
+        let mut vm = DomainsVm::default();
+        vm.discovered(&[entry("crew", DomainKind::Group)], 1);
+        vm.leave_unopened("crew", 2);
+        vm.leave("crew", Unsent::default(), 3);
+        assert!(vm.is_kept("crew") && vm.is_left_unopened("crew"));
+        let kept = serde_json::to_string(&vm).expect("json");
+        let vm: DomainsVm = serde_json::from_str(&kept).expect("reads");
+        assert!(vm.is_left_unopened("crew"));
+        let mut vm = vm;
+        vm.discovered(&[entry("crew", DomainKind::Group)], 4);
+        vm.leave("crew", Unsent::default(), 5);
+        assert!(!vm.is_kept("crew") && !vm.is_left_unopened("crew"));
+    }
+
     /// 114.5-AC9 over the contract's vectors: `replaced_repository`,
-    /// `files_writes`, `graph_root` and `program_locators` are carried when
-    /// discovery gives them and absent otherwise, the last one for every value
-    /// but `true`; an entry discovery skips is nowhere.
+    /// `files_writes`, `graph_root`, `program_locators` and `saved_panels_outside`
+    /// are carried when discovery gives them and absent otherwise, the last two for
+    /// every value but `true`; an entry discovery skips is nowhere.
     #[test]
     fn the_optional_entry_fields_are_carried_exactly_as_discovery_gives_them() {
         let corpus: Value = serde_json::from_str(CORPUS).expect("corpus");
@@ -512,6 +662,7 @@ mod tests {
                     ("filesWrites", "files_writes"),
                     ("graphRoot", "graph_root"),
                     ("programLocators", "program_locators"),
+                    ("savedPanelsOutside", "saved_panels_outside"),
                 ] {
                     assert_eq!(
                         domain.get(field),

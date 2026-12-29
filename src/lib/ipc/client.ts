@@ -56,6 +56,7 @@ import type { GraphPendingVm } from "./gen/GraphPendingVm";
 import type { GraphSuggestField } from "./gen/GraphSuggestField";
 import type { GraphSuggestionsVm } from "./gen/GraphSuggestionsVm";
 import type { GraphSyncLineVm } from "./gen/GraphSyncLineVm";
+import type { HeldChoice } from "./gen/HeldChoice";
 import type { IpcError } from "./gen/IpcError";
 import type { JobsPlacementVm } from "./gen/JobsPlacementVm";
 import type { JobsVm } from "./gen/JobsVm";
@@ -5389,6 +5390,20 @@ export async function filesMaterialize(domain: string, drive: string, path: stri
 /** Let one file go from this device now (119.1). */
 export async function filesDehydrate(domain: string, drive: string, path: string): Promise<void> {
   await invoke<unknown>("files_dehydrate", { domain, drive, path });
+}
+
+/**
+ * Do as the person chose with what is to check of a drive since the computer stopped: with the
+ * file at `path`, or with all of them while the offered set matches `token`. How many it was.
+ */
+export async function filesHeldChoose(
+  domain: string,
+  drive: string,
+  path: string | null,
+  choice: HeldChoice,
+  token: string | null,
+): Promise<number> {
+  return await invoke<number>("files_held_choose", { domain, drive, path, choice, token });
 }
 
 /** *Release now*: one release pass over every drive of the domain with a folder (119.1). */

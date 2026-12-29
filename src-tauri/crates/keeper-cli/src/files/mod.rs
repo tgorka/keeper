@@ -49,8 +49,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{ArgMatches, FromArgMatches as _};
-use keeper_files::module::{failure_answer as files_failure, put_answer, FilesBinding, Opener};
-use keeper_files::{Files, FilesError, Layout, Target};
+use keeper_files::after_stop::HeldChoice;
+use keeper_files::module::{
+    failure_answer as files_failure, put_answer, read_what_waits, restricted_command_failure,
+    restricted_maintenance_failure, FilesBinding, Opener,
+};
+use keeper_files::{Files, FilesError, Layout, PutReport, Target};
 use keeper_files_api::catalogue::MODULE;
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -237,6 +241,18 @@ pub(crate) enum Command {
     /// A release pass now, as *Release now* runs it (every drive with a
     /// folder, under its mode).
     Release,
+    /// What a drive's folder has to check since the computer stopped without warning:
+    /// nothing of it is sent before you choose, for one file (`--path`) or for all.
+    Check {
+        #[arg(long)]
+        drive: String,
+        #[arg(long)]
+        path: Option<String>,
+        /// `theirs`: use the drive's version; yours is kept beside it as a copy, unless the
+        /// drive has it already. `mine`: send mine. `read`: what was fetched again is read.
+        #[arg(long, value_enum)]
+        choose: Option<CheckArg>,
+    },
     /// Set a drive's release mode (`--drive ""` for every drive of the
     /// domain) and its window.
     ReleaseMode {
@@ -278,6 +294,14 @@ pub(crate) enum Command {
     /// shows. What anybody changed afterwards stays as it is.
     #[command(after_help = undo_burst::EXITS)]
     UndoBurst(undo_burst::UndoArgs),
+}
+
+/// What to do with what is to check, as typed.
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum CheckArg {
+    Theirs,
+    Mine,
+    Read,
 }
 
 /// A release mode as typed.
@@ -592,6 +616,24 @@ fn leave_domain(args: &Args) -> Result<(), Value> {
     Ok(())
 }
 
+/// Take the mark of a departure off if the server lists the domain to this credential again, for a
+/// verb that goes on without the server otherwise: it is asked only where there is a mark.
+pub(crate) fn rejoin(args: &Args, token: &str) -> Result<(), Value> {
+    let server = args.url.trim_end_matches('/');
+    let layout = Layout::under(&args.state);
+    if (keeper_files::local::has_left(&layout, server, &args.database)
+        || keeper_files::local::waiting_of_left(&layout, server, &args.database) > 0)
+        && matches!(
+            membership(server, &args.database, token),
+            Membership::Listed(_)
+        )
+    {
+        keeper_files::local::clear_left(&layout, server, &args.database)
+            .map_err(|e| failure("storage", &e.to_string()))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn admit(
     args: &Args,
     token: &str,
@@ -601,7 +643,9 @@ pub(crate) fn admit(
     let replica_file = replica_path(args);
     match membership(server, &args.database, token) {
         Membership::Listed(store) => {
-            if keeper_files::local::has_left(&layout, server, &args.database) {
+            if keeper_files::local::has_left(&layout, server, &args.database)
+                || keeper_files::local::waiting_of_left(&layout, server, &args.database) > 0
+            {
                 keeper_files::local::clear_left(&layout, server, &args.database)
                     .map_err(|e| failure("storage", &e.to_string()))?;
             }
@@ -761,6 +805,7 @@ pub(crate) fn files_over(
     let files = Files::new(url, source.clone(), transfer.cloned(), layout)
         .map_err(|e| files_failure(&e))?
         .with_marks(Arc::new(marks))
+        .without_passes()
         .without_logs();
     let files = match cache_bytes {
         Some(bytes) => files.with_cache_ceiling(bytes),
@@ -957,12 +1002,25 @@ pub(crate) fn arrived(
 }
 
 /// Run one verb against an already-opened [`Files`] handle.
+#[cfg(test)]
 pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
+    answer_with(files, files, command, files_failure, files_failure)
+}
+
+/// Run one verb using `files` for full-store maintenance and `view` for
+/// caller-scoped reads and held-file choices.
+fn answer_with(
+    files: &Files,
+    view: &Files,
+    command: &Command,
+    on_command_error: fn(&FilesError) -> Value,
+    on_maintenance_error: fn(&FilesError) -> Value,
+) -> Result<Value, Value> {
+    let cmd_err = |e: FilesError| on_command_error(&e);
+    let maint_err = |e: FilesError| on_maintenance_error(&e);
     match command {
         Command::Folder { drive, folder } => {
-            files
-                .set_folder(drive, folder)
-                .map_err(|e| files_failure(&e))?;
+            files.set_folder(drive, folder).map_err(cmd_err)?;
             Ok(json!({ "drive": drive, "folder": folder }))
         }
         Command::Pin { at, rule } if !rule.is_empty() => {
@@ -970,25 +1028,25 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                 .drive
                 .clone()
                 .ok_or_else(|| failure("usage", "--rule needs --drive"))?;
-            files
-                .set_pin_rules(&drive, rule)
-                .map_err(|e| files_failure(&e))?;
+            files.set_pin_rules(&drive, rule).map_err(cmd_err)?;
             Ok(json!({ "drive": drive, "rules": rule }))
         }
         Command::Pin { at, .. } => {
-            let pinned = files
-                .pin(&at.target()?, &mut |_| {})
-                .map_err(|e| files_failure(&e))?;
+            let pinned = files.pin(&at.target()?, &mut |_| {}).map_err(cmd_err)?;
+            let pinned = view
+                .filter_pinned(pinned)
+                .map_err(cmd_err)?
+                .ok_or_else(|| files_failure(&FilesError::Private))?;
             Ok(json!({ "pinned": pinned }))
         }
         Command::Unpin { at } => {
-            let was = files.unpin(&at.target()?).map_err(|e| files_failure(&e))?;
+            let was = files.unpin(&at.target()?).map_err(cmd_err)?;
             Ok(json!({ "unpinned": was }))
         }
         Command::Materialize { at } => {
             let done = files
                 .materialize(&at.target()?, &mut |_| {})
-                .map_err(|e| files_failure(&e))?;
+                .map_err(cmd_err)?;
             Ok(json!({ "materialized": done }))
         }
         Command::Dehydrate { at } => match files.dehydrate(&at.target()?) {
@@ -1000,13 +1058,15 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                 "refusal": refusal,
                 "sentence": refusal.sentence(),
             })),
-            Err(e) => Err(files_failure(&e)),
+            Err(e) => Err(cmd_err(e)),
         },
         Command::Release => {
-            let passes = files
-                .release(Trigger::Request)
-                .map_err(|e| files_failure(&e))?;
-            Ok(json!({ "release": passes }))
+            let passes = files.release(Trigger::Request).map_err(maint_err)?;
+            let mut filtered = Vec::with_capacity(passes.len());
+            for pass in passes {
+                filtered.push(view.filter_drive_release(pass).map_err(cmd_err)?);
+            }
+            Ok(json!({ "release": filtered }))
         }
         Command::ReleaseMode {
             drive,
@@ -1028,14 +1088,12 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                 };
                 files
                     .set_release_mode(drive, mode.as_ref())
-                    .map_err(|e| files_failure(&e))?;
+                    .map_err(cmd_err)?;
             }
             if let Some(ttl_ms) = ttl_ms {
-                files
-                    .set_release_ttl(drive, *ttl_ms)
-                    .map_err(|e| files_failure(&e))?;
+                files.set_release_ttl(drive, *ttl_ms).map_err(cmd_err)?;
             }
-            let mut card = json!(files.drive_card(drive).map_err(|e| files_failure(&e))?);
+            let mut card = json!(view.drive_card(drive).map_err(cmd_err)?);
             // How much of the drive is here counts files that a program is told nothing of.
             if let Some(card) = card.as_object_mut() {
                 for counted in ["materialized", "materializedBytes", "pinned"] {
@@ -1044,14 +1102,34 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
             }
             Ok(json!({ "drive": drive, "card": card }))
         }
+        Command::Check {
+            drive,
+            path,
+            choose,
+        } => {
+            let choice = choose.map(|choose| match choose {
+                CheckArg::Theirs => HeldChoice::Theirs,
+                CheckArg::Mine => HeldChoice::Mine,
+                CheckArg::Read => HeldChoice::Read,
+            });
+            let mut chosen = 0;
+            if let Some(choice) = choice {
+                chosen = view
+                    .choose_held(drive, path.as_deref(), choice, None)
+                    .map_err(cmd_err)?;
+                files.on_round().map_err(maint_err)?;
+            } else if let Some(path) = path.as_deref() {
+                view.check_held_path_visible(drive, path).map_err(cmd_err)?;
+            }
+            let held = view.held_files(drive).map_err(cmd_err)?;
+            Ok(json!({ "drive": drive, "chosen": chosen, "held": held }))
+        }
         Command::Releases { after, limit } => {
-            let page = files
-                .releases(after, *limit)
-                .map_err(|e| files_failure(&e))?;
+            let page = files.releases(after, *limit).map_err(cmd_err)?;
             Ok(releases_answer(&page, &|actor| files.actor_name(actor)))
         }
         Command::Keep(keep) => {
-            let report = files.keep(&keep.rule()).map_err(|e| files_failure(&e))?;
+            let report = files.keep(&keep.rule()).map_err(cmd_err)?;
             Ok(json!({ "keep": report }))
         }
         // It holds its state's lock and reads its list first ([`mirror::run`]).
@@ -1084,6 +1162,48 @@ fn releases_answer(
     json!({ "releases": releases, "scanned_through": page.scanned_through })
 }
 
+/// The door over `args`' domain for a verb not on the catalogue yet, with the files as this verb
+/// holds them: what it just put is read where it lies.
+fn open_door(
+    args: &Args,
+    url: &str,
+    source: &Source,
+    transfer: Option<Arc<dyn ScopedFileTransfer>>,
+) -> keeper_private::Door {
+    let binding = FilesBinding {
+        server: url.to_owned(),
+        domain: args.database.clone(),
+        open: opener(
+            url.to_owned(),
+            source.clone(),
+            transfer,
+            Layout::under(&args.state),
+            args.state.clone(),
+            args.opening.cache_bytes,
+        ),
+    };
+    shut::door(&args.state, vec![binding])
+}
+
+/// What place `command` asks about, and whether it changes it.
+fn command_place(command: &Command) -> (Value, bool) {
+    match command {
+        Command::Pin { at, .. }
+        | Command::Unpin { at }
+        | Command::Materialize { at }
+        | Command::Dehydrate { at } => (
+            json!({"drive": at.drive, "entry": at.entry, "path": at.path}),
+            false,
+        ),
+        Command::Check {
+            drive,
+            path: Some(path),
+            choose,
+        } => (json!({"drive": drive, "path": path}), choose.is_some()),
+        _ => (Value::Null, false),
+    }
+}
+
 /// `answer` of a verb not on the catalogue yet, as a caller on the socket would
 /// have it: refused where `command` is about something marked private, and without
 /// what says something of that.
@@ -1094,35 +1214,149 @@ fn through(
     command: &Command,
     answer: impl FnOnce() -> Result<Value, Value>,
 ) -> Result<Value, Value> {
+    let url = args.url.trim_end_matches('/');
     let refused = |error: OpError| failure(&error.reason, &error.detail);
-    let unknown = |error: ReplicaError| failure("replica", &error.to_string());
-    let place = match command {
-        Command::Pin { at, .. }
-        | Command::Unpin { at }
-        | Command::Materialize { at }
-        | Command::Dehydrate { at } => {
-            json!({"drive": at.drive, "entry": at.entry, "path": at.path})
+    let unknown = |error: ReplicaError| match &error {
+        ReplicaError::Remote { code, message, .. } if code == keeper_private::BEHIND => {
+            failure(code, message)
         }
-        _ => Value::Null,
+        _ => failure("replica", &error.to_string()),
     };
-    if door
-        .names(&args.url, source, &place, false)
-        .map_err(unknown)?
-    {
+    let whole = |was| shut::whole(door, url, source, was).map_err(refused);
+    let was = whole(None)?;
+    let (place, changes) = command_place(command);
+    if door.names(url, source, &place, changes).map_err(unknown)? {
         return Err(refused(shut::refused()));
     }
+    let reads = matches!(
+        command,
+        Command::Releases { .. }
+            | Command::ReleaseMode {
+                mode: None,
+                ttl_ms: None,
+                ..
+            }
+            | Command::Check { choose: None, .. }
+    );
     // Why it did not go may name a file as well as an answer does.
     let (answer, is_done) = match answer() {
         Ok(answer) => (answer, true),
         Err(why) => (why, false),
     };
-    let told = door.without(&args.url, source, answer).map_err(unknown)?;
+    if !reads && is_done {
+        // A mutation already committed: return the filtered answer when
+        // settled, or seal it rather than falsely refusing a completed write.
+        let settled = door
+            .left_out(url, source, Duration::ZERO)
+            .ok()
+            .flatten()
+            .filter(|now| was.covers(now) && was.is_unbroken(now));
+        if settled.is_some() {
+            if let Ok(Some(told)) = door.without(url, source, answer) {
+                return Ok(told);
+            }
+        }
+        return Ok(json!({"ok": true}));
+    }
+    let now = whole(Some(&was))?;
+    if !was.is_unbroken(&now) {
+        return Err(failure(
+            keeper_private::BEHIND,
+            keeper_private::BEHIND_SENTENCE,
+        ));
+    }
+    let told = door.without(url, source, answer).map_err(unknown)?;
     let told = told.ok_or_else(|| refused(shut::refused()))?;
     if is_done {
         Ok(told)
     } else {
         Err(told)
     }
+}
+
+/// Execute one hand-written `files` verb through the door over an already-opened
+/// domain handle, sanitizing maintenance and command errors so restricted views
+/// never observe raw storage/row messages or hidden identifiers.
+pub(crate) fn run_opened(
+    args: &Args,
+    url: &str,
+    source: &Source,
+    transfer: Option<Arc<dyn ScopedFileTransfer>>,
+    files: &Files,
+    command: &Command,
+) -> Result<Value, Value> {
+    let door = open_door(args, url, source, transfer);
+    let unknown = |error: ReplicaError| match &error {
+        ReplicaError::Remote { code, message, .. } if code == keeper_private::BEHIND => {
+            failure(code, message)
+        }
+        _ => failure("replica", &error.to_string()),
+    };
+    shut::whole(&door, url, source, None).map_err(|error| failure(&error.reason, &error.detail))?;
+    let view = files.view_behind(&door);
+    read_what_waits(files, &view);
+    let visible_put_ids: std::collections::HashSet<String> = view
+        .pending()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|put| put.request_id)
+        .collect();
+    let mut saves = serde_json::Map::new();
+    let mut flushed = Vec::new();
+    match files.flush() {
+        Ok(reports) => {
+            let seen = |report: &&PutReport| visible_put_ids.contains(&report.waited_as);
+            let told: Vec<Value> = reports.iter().filter(seen).map(put_answer).collect();
+            // Nobody has read yet what was just sent, a conflict copy above all.
+            let sent = json!({ "flushed": told });
+            door.read_sent(url, source, &sent).map_err(unknown)?;
+            for answer in told {
+                flushed.extend(door.without(url, source, answer).map_err(unknown)?);
+            }
+        }
+        Err(e) => {
+            saves.insert("flush_error".to_owned(), restricted_maintenance_failure(&e));
+        }
+    }
+    saves.insert("flushed".to_owned(), json!(flushed));
+    let at = json!(files.at());
+    // The success edge (119.1): the round `settle` waited for completed.
+    // Pinned files arrive, and what is due is released under each
+    // drive's mode; never on the verbs that set what governs it.
+    let round = match command {
+        Command::Folder { .. }
+        | Command::ReleaseMode { .. }
+        | Command::Release
+        | Command::Releases { .. } => None,
+        _ => files.on_round().err(),
+    };
+    // What the round did is about files nobody asked for here, and a number tells of them, too.
+    if let Some(e) = round {
+        saves.insert("round_error".to_owned(), restricted_maintenance_failure(&e));
+    }
+    // What became of the saves that waited is said once, so with a refusal as well.
+    let said = |mut answer: Value| {
+        if let Some(answer) = answer.as_object_mut() {
+            answer.extend(saves);
+        }
+        answer
+    };
+    let answered = through(args, source, &door, command, || {
+        answer_with(
+            files,
+            &view,
+            command,
+            restricted_command_failure,
+            restricted_maintenance_failure,
+        )
+    });
+    let mut answer = match answered {
+        Ok(answer) => said(answer),
+        Err(why) => return Err(said(why)),
+    };
+    answer["ok"] = json!(true);
+    answer["at"] = at;
+    Ok(answer)
 }
 
 /// A verb not on the catalogue yet, on its own opened domain, as 116.4's
@@ -1159,60 +1393,7 @@ fn run(args: &Args, command: &Command) -> Value {
             args.opening.cache_bytes,
         )?;
         settle(&source, &files, args.opening.wait);
-        let (flushed, flush_error) = match files.flush() {
-            Ok(reports) => (reports.iter().map(put_answer).collect::<Vec<_>>(), None),
-            Err(e) => (Vec::new(), Some(files_failure(&e))),
-        };
-        let at = json!(files.at());
-        // The success edge (119.1): the round `settle` waited for completed.
-        // Pinned files arrive, and what is due is released under each
-        // drive's mode; never on the verbs that set what governs it.
-        let round = match command {
-            Command::Folder { .. }
-            | Command::ReleaseMode { .. }
-            | Command::Release
-            | Command::Releases { .. } => None,
-            _ => Some(files.on_round().map_err(|e| files_failure(&e))),
-        };
-        // The files as this verb holds them: what it just put is read where it lies.
-        let judged = FilesBinding {
-            server: args.url.clone(),
-            domain: args.database.clone(),
-            open: opener(
-                url.to_owned(),
-                source.clone(),
-                transfer.clone(),
-                Layout::under(&args.state),
-                args.state.clone(),
-                args.opening.cache_bytes,
-            ),
-        };
-        let door = shut::door(&args.state, vec![judged]);
-        let mut saves = json!({"flushed": flushed});
-        if let Some(flush_error) = flush_error {
-            saves["flush_error"] = flush_error;
-        }
-        // What the round did is about files nobody asked for here, and a number tells of them, too.
-        if let Some(Err(round_error)) = round {
-            saves["round_error"] = round_error;
-        }
-        let unknown = |error: ReplicaError| failure("replica", &error.to_string());
-        let saves = door.without(&args.url, &source, saves).map_err(unknown)?;
-        let saves = saves.and_then(|saves| saves.as_object().cloned());
-        // What became of the saves that waited is said once, so with a refusal as well.
-        let said = |mut answer: Value| {
-            if let (Some(answer), Some(saves)) = (answer.as_object_mut(), saves) {
-                answer.extend(saves);
-            }
-            answer
-        };
-        let mut answer = match through(args, &source, &door, command, || answer(&files, command)) {
-            Ok(answer) => said(answer),
-            Err(why) => return Err(said(why)),
-        };
-        answer["ok"] = json!(true);
-        answer["at"] = at;
-        Ok::<Value, Value>(answer)
+        run_opened(args, url, &source, transfer, &files, command)
     })()
     .unwrap_or_else(|answer| answer);
     source.replica.close();
@@ -1379,9 +1560,43 @@ fn sentence_with_actors(
             answer["seq"].as_str().unwrap_or("-")
         );
     }
+    if answer.get("chosen").is_some() {
+        return held_lines(answer);
+    }
     // `get`: the cached file's path alone, so a shell reads it as `lfs-object`
     // printed the store's (119.6); `fetched` says whether it travelled.
     answer["file"].as_str().unwrap_or_default().to_owned()
+}
+
+/// Said with every answer, whatever there is: this command is not told whether something is
+/// left out of it.
+const HELD_ELSEWHERE: &str = "Private files, and files whose version on the drive this computer has not read, are named on the drive's card in keeper's window alone.";
+
+/// What a drive's folder has to check, for a person: how many, then each with its sentence.
+fn held_lines(answer: &Value) -> String {
+    let (held, count) = (&answer["held"], |key: &str| answer["held"][key].as_u64());
+    let mut lines = vec![match held.is_null() {
+        true => "Nothing to check that this command may show.".to_owned(),
+        false => format!(
+            "{} to check, {} on the way, {} missing, {} fetched again, {} that cannot be read",
+            count("toCheck").unwrap_or_default(),
+            count("coming").unwrap_or_default(),
+            count("missing").unwrap_or_default(),
+            count("back").unwrap_or_default(),
+            count("unread").unwrap_or_default()
+        ),
+    }];
+    lines.extend(held["looking"].as_str().map(str::to_owned));
+    for line in held["lines"].as_array().into_iter().flatten() {
+        // A name may hold what a terminal takes for a command.
+        let path = line["path"].as_str().unwrap_or_default();
+        lines.push(format!(
+            "{path:?}: {}",
+            line["sentence"].as_str().unwrap_or_default()
+        ));
+    }
+    lines.push(HELD_ELSEWHERE.to_owned());
+    lines.join("\n")
 }
 
 /// A page of `files.text` for a person: how to take it, then the text or why there
@@ -1802,7 +2017,9 @@ async fn dispatch(
         source.replica.state().link,
         LinkState::Connected | LinkState::Connecting
     );
-    if half && (online || answer["code"] == "not_found") {
+    let code = answer.get("code").and_then(Value::as_str);
+    let is_behind_answer = matches!(code, Some(keeper_private::BEHIND | "marks_moved"));
+    if half && !is_behind_answer && (online || code == Some("not_found")) {
         return Err(not_here_yet());
     }
     Ok(answer)

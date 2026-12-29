@@ -357,6 +357,12 @@ fn sha256_of(file: &Map<String, Value>) -> String {
     hex::encode(Sha256::digest(sorted(&Value::Object(rest)).as_bytes()))
 }
 
+/// `file` as whoever can write it makes it pass for keeper's: its digest anew.
+pub(super) fn sealed_as_keeper_does(mut file: Map<String, Value>) -> String {
+    file.insert("digest".to_owned(), json!(sha256_of(&file)));
+    Value::Object(file).to_string()
+}
+
 /// Every case of the shared vectors: the check's answer, and the restore that
 /// draws exactly what the check calls drawable and changes nothing otherwise.
 #[test]
@@ -385,6 +391,10 @@ fn every_saved_vector_is_answered_as_it_says() {
         let said_whole = serde_json::to_value(&said).expect("JSON");
         let tags = said_whole.pointer("/saved/tags").cloned();
         assert_eq!(tags.unwrap_or_default(), answer["tags"], "{why}");
+        if let Some(told) = answer.get("origin") {
+            let saved = said.saved.as_ref().expect("read");
+            assert_eq!(json!(saved.origin), *told, "{why}");
+        }
         match restore(&store, &text) {
             Ok(drawn) => {
                 assert!(said.drawable, "{why}");

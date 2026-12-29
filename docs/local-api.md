@@ -41,6 +41,8 @@ One JSON object per line, ended by `\n`. Each side's first line is `hello`:
 {"type":"hello","wire":"keeper.wire.v1","app_version":"0.12.0","catalogue_digest":"…","max_line_bytes":4194304,"max_in_flight":64}
 ```
 
+A client that T3 started in a conversation may say so with `"t3_thread":"<its id>"` in its `hello` (at most 512 ASCII letters, digits and `-._~:%`, a letter or a digit first). keeper shows it at a panel drawn over that connection as what T3 told, and nothing else reads it: it proves nothing, no answer depends on it, and one of another shape is passed over. `keeper-cli mcp` reads it from `T3CODE_THREAD_ID`, the one variable of T3's that passes when the program clears its environment, and only where it has that shape.
+
 Then the client sends `call`, `watch`, `describe` or `cancel`, each naming its call by a `call_id` (a ULID, upper case), many at once on one connection:
 
 ```json
@@ -147,7 +149,7 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   `keeperd` has no key yet, it inspects protection before opening any database, replica, or network connection. It
   still takes `keeper.lock` and binds `wire.sock` as a small closed service with no catalogue: `hello` carries
   `"state": "locked"` (healthy protection awaiting unlock) or `"state": "recovery"` (damaged, unreadable, rolled-back,
-  or incomplete protection files, or any surviving encrypted store without an envelope; never falls back to plain) and
+  or incomplete protection files, or any surviving encrypted store without an envelope; never falls back to plain; a store other than `keeper.db` and `wire/state.db` that is no SQLite is damaged, not encrypted, where one of these two stands plain and the other is plain or not there, and does not count) and
   an empty `catalogue_digest`. Every `call`, `watch` and `describe` is answered `UNAVAILABLE` with reason `"locked"`
   (`retryable: true`, "keeper is locked: open keeper to unlock this device") or `"recovery"` (`retryable: false`,
   "keeper's data on this device needs recovery before it can open"), and `open_window` answers cleanly on the same
@@ -620,6 +622,14 @@ same, and so is `keeper-cli --state`, which runs in its own process. keeper's wi
   there; a folder that is listed, a file or a version that is asked for has a few more brought from
   the server. `files.ls` says in `unread` how many files of the folder it does not list for that,
   never which.
+- **A drive that is still being fetched is not told from.** While keeper knows that the server has
+  more of a domain than is on this device, it cannot tell which notes are marked. A call waits for the
+  rest for a few seconds and then answers `UNAVAILABLE` (`still_fetching`, retryable), which is no
+  answer about what the drive holds. It holds for that one domain, and across a restart in the middle
+  of a download. Where something is marked while a call is answered, it says `UNAVAILABLE`
+  (`marks_moved`). A server that cannot be reached is no sign of more: what was whole before is
+  answered from as ever. A stream says nothing meanwhile and goes on afterwards. keeper's window
+  waits for none of this.
 - **A change that touches a private note** (writing, moving, merging, untagging, deleting, restoring
   a private historical revision, creating a note inside a private vault role folder or destination
   folder or from a private explicit or default template, or moving a folder it lies in) is a
@@ -1065,16 +1075,27 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   device share one rate: one looping agent can hold the others back for a minute.
   An agent may read its own panel as the text of one saved state (`a2ui.state_export`, with the panel's owner token, as for
   `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
-  person typed and has not sent (the door refuses `/tags` and `/include_typed`). It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
-  again (`a2ui.surface_restore`), the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
+  person typed and has not sent (the door refuses `/tags`, `/include_typed` and `/include_conversation_id`). It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
+  again (`a2ui.surface_restore`), keeping its present state on this device (`a2ui.state_keep`), the states kept there, by the
+  person or by keeper itself before a panel goes (`a2ui.kept_list`, which names one panel's by the surface that shows it,
   `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
   and retries until both succeed), and the person's unsent typed text on live panels (`a2ui.typed_keep`, `a2ui.typed_get`,
   stored locally in `a2ui.db` partitioned by the daemon's authoritative signed-in account with a required Rust-issued `turn`
   token bound to account and panel document epoch, never replicated and never holding secret-marked fields) are the person's
   alone, in keeper's window: to every door they are unknown operations.
+  You may say who you are with `origin` of `a2ui.surface_upsert`: `agent`, the name you go by (at most `a2uiOriginNameMaxBytes`), and the T3 conversation
+  you draw in, `t3_thread` with its `t3_environment`, by their ids. The person reads it at the panel as what you say, never as confirmed. Where your connection
+  was started by T3 its conversation counts and yours does not. What was told first stays, and a later upsert fills only what nobody said. It gives no right and
+  no answer of keeper's depends on it; one that names nothing is refused with `INVALID_ARGUMENT` (`a2ui_origin`), and so is a name that holds
+  your conversation's id, for the name goes into files the id is kept out of: say a name, the conversation is known. It stays on that computer, but for
+  a file the person saves: that has your name, and on a drive nobody else reads the conversation's id. No batch you follow carries it, and of another panel you never read it. In the text of your own panel stands the name you
+  gave, and no conversation: a file is read by whoever reads its drive, and an id may hold words of a task. Where the person put a saved state in its place it has none of it until you draw it anew with a `state` of your own: what that says is not yours.
   A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
   (`a2uiKeptTtlMs`), for the person alone.
-  A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.
+  A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused
+  (`a2ui_restored`). So is a click on a panel that came from another device (`a2ui_unheard`): its agent polls the store there,
+  and no click travels to it. The window is told of both with the panel's definition (`unheard` on the batch) and rests its
+  buttons.
   When the person restores an earlier state in the place of your panel, here or on another of their devices, your token stays good, but `a2ui.state_patch`,
   `a2ui.surface_upsert` and `a2ui.surface_delete` of it answer `CONFLICT` (`a2ui_restored_since`, not retryable) until you have
   polled `a2ui.action_poll` up to the event `surface_restored`, or to the end of the log. Read the panel then and go on from what it

@@ -49,7 +49,7 @@ function counted(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-export function leftNote(left: LeftDomainVm): string {
+function copyNote(left: LeftDomainVm): string {
   if (!left.kept) {
     return (
       "Its copy was deleted from this device. " +
@@ -65,6 +65,13 @@ export function leftNote(left: LeftDomainVm): string {
       ? "Its copy is kept on this device: its unsent changes could not be counted."
       : `Its copy is kept on this device with ${held.join(" and ")} not yet sent.`;
   return `${what} They stay on this device and are sent if you are added to it again.`;
+}
+
+export function leftNote(left: LeftDomainVm): string {
+  const files = left.unsentFiles ?? 0;
+  if (files === 0) return copyNote(left);
+  const waiting = counted(files, "change to its files was", "changes to its files were");
+  return `${copyNote(left)} ${waiting} not sent: put aside on this device, sent if you are added to it again.`;
 }
 
 function people(domain: DomainVm): string {

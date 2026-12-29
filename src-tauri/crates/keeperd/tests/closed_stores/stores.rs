@@ -171,6 +171,7 @@ fn index(home: &Home, replica: &Arc<dyn Replica>) -> Arc<Indexes> {
             server: home.server.as_str().to_owned(),
             source: source(replica),
             default: None,
+            is_default_away: false,
             file: home.search(),
             texts: Arc::new(Held(held.collect())),
             embedder: None,
@@ -227,6 +228,7 @@ fn surface(n: u32) -> Change {
         panel_id: format!("{n:032x}"),
         restored: false,
         unread_restore: 0,
+        origins: Default::default(),
     })
 }
 

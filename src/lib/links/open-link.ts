@@ -29,6 +29,7 @@ import {
   type PrimaryView,
   primaryViewStore,
   RIVER_VIEW,
+  viewAsked,
 } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
@@ -89,12 +90,12 @@ function show(target: LinkTargetVm): boolean {
   // When a standing room holds `viewDoor`, `Ground` wraps the actual commit in `leaveKeepingDrafts`
   // once `beforeLeave` approves — calling it outside `setView` would blur the active editor before
   // the user even answers the unsaved-work prompt.
-  if (primaryViewStore.getState().view !== view.id) {
-    if (hasViewDoor()) {
-      primaryViewStore.getState().setView(view.id as PrimaryView);
-    } else {
-      leaveKeepingDrafts(() => primaryViewStore.getState().setView(view.id as PrimaryView));
-    }
+  if (primaryViewStore.getState().view === view.id) {
+    viewAsked();
+  } else if (hasViewDoor()) {
+    primaryViewStore.getState().setView(view.id as PrimaryView);
+  } else {
+    leaveKeepingDrafts(() => primaryViewStore.getState().setView(view.id as PrimaryView));
   }
   return true;
 }

@@ -31,6 +31,7 @@ import {
 } from "@/lib/stores/proposed-texts";
 import { settingsStoneStore } from "@/lib/stores/settings-stone";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { itsTurn } from "@/test/letter-turn";
 import {
   back,
   crumbs,
@@ -288,7 +289,7 @@ describe("what leads somewhere asks the room first", () => {
     await waitFor(() => expect(door.leave).toHaveBeenCalled());
     await settle();
     expect(document.querySelector("[data-place-stone]")).toBeNull();
-    act(() => door.leave.mock.lastCall?.[0]());
+    act(() => door.leave.mock.lastCall?.[0]?.());
     await waitFor(() => expect(document.querySelector("[data-place-stone]")).not.toBeNull());
   });
 
@@ -300,6 +301,7 @@ describe("what leads somewhere asks the room first", () => {
     // All drives was visited before Sync opened, so Back names it and goes through door.leave.
     expect(back()).toHaveAccessibleName("Back to All drives");
     fireEvent.keyDown(document.body, { key: "[" });
+    await itsTurn();
     expect(door.leave).toHaveBeenCalledOnce();
     const flag = within(flags()).getAllByRole("button")[0];
     fireEvent.keyDown(flag, { key: "Escape" });
@@ -326,7 +328,9 @@ describe("what leads somewhere asks the room first", () => {
     await screen.findByRole("list", { name: "All drives entries" });
     expect(back()).toHaveAccessibleName("Back to river");
     fireEvent.click(back());
-    expect(held.back).toHaveBeenCalledOnce();
+    // It leads to the river, as it says, and is no step inside the view.
+    expect(held.leave).toHaveBeenCalledOnce();
+    expect(held.back).not.toHaveBeenCalled();
   });
 });
 
@@ -351,7 +355,7 @@ describe("what is asked for from outside, or once more", () => {
     await settle();
     expect(door.leave).toHaveBeenCalledOnce();
     expect(asked()).toBe(before);
-    act(() => door.leave.mock.lastCall?.[0]());
+    act(() => door.leave.mock.lastCall?.[0]?.());
     await waitFor(() => expect(asked()).toBeGreaterThan(before));
   });
 
@@ -405,7 +409,7 @@ describe("what is asked for from outside, or once more", () => {
     fireEvent.keyDown(bar(), { key: "ArrowDown" });
     expect(door.leave).toHaveBeenCalledOnce();
     tell(null);
-    act(() => door.leave.mock.lastCall?.[0]());
+    act(() => door.leave.mock.lastCall?.[0]?.());
     expect(document.activeElement?.closest("[data-search-answer]")).not.toBeNull();
   });
 
@@ -416,7 +420,7 @@ describe("what is asked for from outside, or once more", () => {
     expect(door.leave).toHaveBeenCalledOnce();
     expect(document.querySelector("[data-filter-field]")).toBeNull();
     tell(null);
-    act(() => door.leave.mock.lastCall?.[0]());
+    act(() => door.leave.mock.lastCall?.[0]?.());
     await waitFor(() => expect(document.querySelector("[data-filter-field]")).toHaveFocus());
     expect(crumbs()).not.toMatch(/Sync/);
   });
@@ -441,11 +445,14 @@ describe("whose a key is", () => {
     const change = vi.spyOn(port, "change");
     const keys = ["p", "[", "]", "Home"];
     fireEvent.keyDown(document.body, { key: "p" });
+    await itsTurn();
     door.owns.mockReturnValue(true);
     for (const key of keys) fireEvent.keyDown(document.body, { key });
+    await itsTurn();
     door.owns.mockReturnValue(false);
     tell({ ...room, covered: true });
     for (const key of keys) fireEvent.keyDown(document.body, { key });
+    await itsTurn();
     await settle();
     expect(change).not.toHaveBeenCalled();
     expect(door.leave).not.toHaveBeenCalled();
@@ -654,7 +661,7 @@ function renderGroundHarness(
         leave: (go, stays) =>
           passGuard(() => {
             setActive(null);
-            queueMicrotask(go);
+            queueMicrotask(() => go?.());
           }, stays),
         open: (target, stays) => passGuard(() => setActive(target as RoomView), stays),
         within: () => roomHandle.current?.within() ?? false,

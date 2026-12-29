@@ -96,6 +96,9 @@ pub(crate) mod keeperds {
     type OnChange = Arc<dyn Fn() + Send + Sync>;
 
     static HELD: Mutex<Option<Held>> = Mutex::new(None);
+    /// Whether keeperd said that its list names every drive there is here, and the drives kept
+    /// here were read after that.
+    static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static ON_CHANGE: Mutex<Option<OnChange>> = Mutex::new(None);
 
     fn lock() -> std::sync::MutexGuard<'static, Option<Held>> {
@@ -113,6 +116,16 @@ pub(crate) mod keeperds {
             .as_ref()
             .map(|held| held.drives.clone())
             .unwrap_or_default()
+    }
+
+    /// Whether [`drives`] are all there are: before that, that a drive is not among them
+    /// says nothing.
+    pub(crate) fn are_listed() -> bool {
+        SETTLED.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn settle(are_all: bool) {
+        SETTLED.store(are_all, std::sync::atomic::Ordering::Release);
     }
 
     /// `domain`'s `files_writes` as keeperd last said it.
@@ -193,6 +206,7 @@ pub(crate) async fn refresh_held() -> Result<bool, keeper_core::vm::IpcError> {
 /// keep each list `files_held` streams ([`keeperds::keep`] runs the change
 /// hook when it differs).
 pub(crate) fn follow_held() {
+    tauri::async_runtime::spawn(follow_all_held());
     tauri::async_runtime::spawn(async move {
         loop {
             let followed = crate::relay::run("files_held", serde_json::json!({}), move |item| {
@@ -226,4 +240,38 @@ pub(crate) fn inline_names(held: &HeldDrive, query: &str) -> Result<(Vec<String>
     )
     .map_err(|error| error.message)?;
     Ok((found.paths, found.capped))
+}
+
+/// Follow whether keeperd's list names every drive there is here, for as long as the window
+/// is attached. The drives are read once more before that is said
+/// ([`keeperds::are_listed`]).
+async fn follow_all_held() {
+    let (told, mut said) = tokio::sync::watch::channel(false);
+    let hear = async move {
+        loop {
+            let told = told.clone();
+            let _ = crate::relay::run("files_held_all", serde_json::json!({}), move |item| {
+                told.send_replace(item.as_bool() == Some(true));
+                true
+            })
+            .await;
+            if crate::shell_mode::channel().is_none_or(|channel| channel.is_closed()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    };
+    let keep = async move {
+        while said.changed().await.is_ok() {
+            let are_all = *said.borrow_and_update();
+            while are_all && refresh_held().await.is_err() {
+                if crate::shell_mode::channel().is_none_or(|channel| channel.is_closed()) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            keeperds::settle(are_all);
+        }
+    };
+    tokio::join!(hear, keep);
 }

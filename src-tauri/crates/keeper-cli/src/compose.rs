@@ -283,7 +283,9 @@ pub fn build_files_cli(
     door: &Door,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
     let home = crate::home::provider(&config.state, server, opened(&domains));
-    let files = files_module(&config.state, files, Some(door)).flush_on_read();
+    let files = files_module(&config.state, files, Some(door))
+        .flush_on_read()
+        .restrict_maintenance();
     Runtime::build(
         info(&domains),
         modules(
@@ -1146,6 +1148,9 @@ mod tests {
         assert_eq!(
             action_ids,
             [
+                // The two of saved panels (D-125).
+                keeper_a2ui::SAVE_STATE_ACTION,
+                keeper_a2ui::SAVED_STATES_ACTION,
                 "open-home",
                 "open-agents",
                 "open-sync",

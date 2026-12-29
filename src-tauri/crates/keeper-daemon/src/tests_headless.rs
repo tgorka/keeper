@@ -614,6 +614,8 @@ async fn the_settings_operations_are_local_only() {
             "wire.settings_set",
             "wire.proposals",
             "wire.proposal_decide",
+            // The window's alone: what a proposal changes, and what is there now.
+            "proposal_statuses",
         ] {
             let refused = wire
                 .call(id, json!({"enabled": false}), door(d))
@@ -1018,6 +1020,30 @@ async fn a_proposal_is_decided_through_its_modules_decide() {
     let ledger = local.call("wire.proposals", json!({})).await.unwrap();
     assert_eq!(ledger["entries"][0]["module"], "graph");
     assert_eq!(ledger["entries"][0]["proposal_id"], "p1");
+    // The ledger says that a proposal was made, and nothing of what it changes.
+    let said: Vec<&str> = ledger["entries"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let of_the_record = [
+        "bytes",
+        "digest",
+        "domain",
+        "door",
+        "expires_at_ms",
+        "gated",
+        "made_at_ms",
+        "module",
+        "proposal_id",
+        "revision",
+        "server",
+    ];
+    assert!(
+        said.iter().all(|key| of_the_record.contains(key)),
+        "{said:?}"
+    );
     let unknown = local
         .call(
             "wire.proposal_decide",
@@ -1836,6 +1862,50 @@ fn companion_server() -> FakeCompanionServer {
         }],
         ..Script::connected()
     })
+}
+
+/// A2UI/AD-19 in keeperd's own composition: the conversation a connection says
+/// comes through its listener to the panel, keeper adds the environment of the
+/// T3 it is connected to, and only the person reads that: the agent's own export
+/// of the panel names neither, for nobody knows where the agent puts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panel_drawn_in_t3_names_keepers_own_environment() {
+    let dir = private_dir();
+    let headless = crate::test_support::keeperd_beside(
+        dir.path(),
+        Arc::new(companion_server()),
+        &[("wire.enabled", "1"), ("wire.surfaces", "on")],
+    );
+    let wire = Client::connect_from(dir.path(), "keeperd-test", Some("t1"))
+        .await
+        .expect("connects");
+    // The companion has found its server once it says so.
+    let status = wire
+        .call(keeper_companion_api::STATUS, json!({}), door(Door::Mcp))
+        .await
+        .expect("a status");
+    assert_eq!(status["connected"], true);
+    let drawn = wire
+        .call("a2ui.surface_upsert", upsert("in_t3"), door(Door::Mcp))
+        .await
+        .expect("drawn");
+    let mut shown = headless.local().watch("a2ui.state_watch", json!({}));
+    let batch = next(&mut shown).await.expect("a batch");
+    assert_eq!(
+        batch["origin"],
+        json!({"told_by": "t3", "t3_environment": "env-fake", "t3_thread": "t1"})
+    );
+    let own = json!({"surface_id": "in_t3", "owner_token": drawn["owner_token"]});
+    let file = wire
+        .call("a2ui.state_export", own, door(Door::Mcp))
+        .await
+        .expect("its own");
+    let file = file["text"].as_str().expect("a text");
+    for word in ["t3_thread", "\"t1\"", "env-fake"] {
+        assert!(!file.contains(word), "{word} in {file}");
+    }
+    assert!(!file.contains(TITLE), "{file}");
+    wire.close().await;
 }
 
 /// E01-REQ-02, OKR-3 (story companion E01 S1): over keeperd's wire, beside a

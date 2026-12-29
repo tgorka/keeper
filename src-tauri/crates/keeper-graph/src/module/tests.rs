@@ -1226,6 +1226,9 @@ mod served {
         fn join(&self) -> bool {
             self.inner.join()
         }
+        fn arrears(&self) -> keeper_ports::Arrears {
+            self.inner.arrears()
+        }
     }
 }
 
@@ -1349,6 +1352,49 @@ async fn context_reads_withhold_the_page_on_any_failed_or_malformed_decision() {
             .expect_err("withheld");
         assert_eq!(denied, context_unavailable());
     }
+}
+
+/// `Caller::Local` graph context reads keep working while a drive is behind;
+/// wire callers receive `still_fetching`.
+#[tokio::test]
+async fn local_context_check_succeeds_while_behind_and_wire_is_refused() {
+    use keeper_runtime::Relayed;
+    use keeper_runtime_api::Door as WireDoor;
+    use keeper_testkit::tables::Tables;
+    use std::sync::atomic::Ordering;
+
+    let state = tempfile::tempdir().expect("state");
+    let tables = Arc::new(Tables::new());
+    tables.is_behind.store(true, Ordering::SeqCst);
+    let source = Source {
+        database: "work".to_owned(),
+        replica: Arc::new(Served {
+            inner: Arc::clone(&tables) as _,
+            answer: Box::new(|id, _| match id {
+                "graph.context_check" => Some(json!([{"allowed": true}])),
+                _ => None,
+            }),
+        }),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let dispatcher = dispatcher(module_over(state.path(), Ok(source)));
+    let input = json!({
+        "target": work(),
+        "execution_id": "run",
+        "revision": CONTEXT_REVISION,
+    });
+    let ok = dispatcher
+        .call("graph.context_check", input.clone())
+        .await
+        .expect("Caller::Local context_check must not be blocked while behind");
+    assert_eq!(ok, json!({"allowed": true}));
+    let err = dispatcher
+        .relayed(Relayed::Wire(WireDoor::Cli), "graph.context_check", input)
+        .await
+        .expect_err("Caller::Wire context_check must refuse while behind");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(err.reason, keeper_private::BEHIND);
 }
 
 /// Review M1 closure, AC16 through the real path: a describe change

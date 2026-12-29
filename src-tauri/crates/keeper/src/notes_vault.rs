@@ -2504,7 +2504,9 @@ pub(crate) fn vault_fs_error(
     use keeper_core_adapter::notes::VaultError;
     match error {
         VaultError::NotFound => NotesError::NotFound(rel.to_owned()),
-        VaultError::Unavailable(detail) | VaultError::Refused(detail) => NotesError::Name(detail),
+        VaultError::Unavailable(detail)
+        | VaultError::StillFetching(detail)
+        | VaultError::Refused(detail) => NotesError::Name(detail),
     }
 }
 
