@@ -106,8 +106,6 @@ mod jobs_ipc;
 // What a drive leaves out of the search (D-60): every target.
 mod left_out_ipc;
 mod lifecycle;
-#[cfg(target_os = "macos")]
-mod macos_open_probe;
 mod macos_version;
 mod media_protocol;
 #[cfg(desktop)]

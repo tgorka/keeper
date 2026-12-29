@@ -8,9 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use keeper_files_api::history::{HistoryFilter, HistoryPage, HistoryParams, LIMIT_MAX};
 use keeper_files_api::ids::EMPTY_CONTENT_ID;
+use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::refusal::Code;
 use keeper_files_api::reversal::{Preview, PreviewStatus};
 use keeper_files_api::review::{
@@ -271,10 +273,16 @@ impl Files {
 
     /// [`Files::change_now`] of a delete that relies on `expected`, the
     /// revision its caller read: checked with the queue's lock held until the
-    /// server answered, which is asked to delete that very revision.
+    /// server answered, which is asked to delete that very revision. Nothing is
+    /// deleted while this device has something of the file that the server
+    /// never had ([`Files::holds_unsent`]).
     ///
     /// # Errors
-    /// [`FilesError::Changed`], and as [`Files::change_now`].
+    /// [`FilesError::Changed`] where it is at another revision or a save or a
+    /// draft of it waits here, [`FilesError::Local`] (`modified`) where the file
+    /// in the drive's folder is none of its versions, [`FilesError::NotFound`]
+    /// where it is gone, [`FilesError::Offline`] only where nothing was sent,
+    /// and [`FilesError::Unanswered`] wherever it may have been done.
     pub fn delete_at(
         &self,
         target: &Target,
@@ -282,9 +290,15 @@ impl Files {
         change_set_id: Option<&str>,
     ) -> Result<Committed, FilesError> {
         self.guard_left()?;
+        // The file in the folder is read whole, so nobody waits for the queue meanwhile.
+        let entry = self.resolve(target)?;
+        if self.folder_has_another(&entry)? {
+            let (_, path) = self.path_of(&entry)?;
+            return Err(FilesError::Local(LocalRefusal::Modified { path }));
+        }
         let _queue_guard = self.lock_queue();
         let entry = self.resolve(target)?;
-        self.still_at(&entry.id, expected)?;
+        self.still_at(&entry, expected)?;
         self.refuse_held(&entry)?;
         // The revision the caller read, and not the one the row has by now:
         // the replica is not held by the queue's lock.
@@ -297,12 +311,36 @@ impl Files {
             map.insert("change_set_id".to_owned(), json!(change_set_id));
         }
         let request_id = ulid::Ulid::new().to_string();
-        match self.expect_committed("files.delete", request_id, payload) {
+        let delivered = self.deliver("files.delete", &request_id, payload)?;
+        match committed("files.delete", request_id, delivered) {
             Err(FilesError::Refused {
                 code: Code::Conflict,
                 detail,
-            }) => Err(self.changed_there(&entry.id, expected, detail.as_ref())),
+            }) => Err(self.changed_or_gone(&entry.id, expected, detail.as_ref())),
             done => done,
+        }
+    }
+
+    /// The server had not `expected`: whether the entry is at another revision
+    /// or gone is told once this device has heard of it, or as the server's
+    /// refusal has it where that takes too long.
+    fn changed_or_gone(
+        &self,
+        entry_id: &str,
+        expected: &str,
+        detail: Option<&Value>,
+    ) -> FilesError {
+        const STEP: Duration = Duration::from_millis(50);
+        let started = Instant::now();
+        let most = self.receipt_wait.min(Duration::from_secs(2));
+        loop {
+            match self.revision_of(entry_id) {
+                Ok(None) => return FilesError::NotFound(entry_id.to_owned()),
+                Ok(Some(now)) if now == expected && started.elapsed() < most => {}
+                _ => return self.changed_there(entry_id, expected, detail),
+            }
+            self.source.replica.sync_now();
+            std::thread::sleep(STEP.min(most));
         }
     }
 
@@ -988,26 +1026,41 @@ impl Files {
         payload: Value,
     ) -> Result<Committed, FilesError> {
         match self.deliver(descriptor, &request_id, payload)? {
-            Delivered::Looking(why) => Err(why),
-            Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(format!(
-                "{descriptor} could not reach server"
-            ))),
-            Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
-            Delivered::Receipt(row) => match row.outcome {
-                Outcome::Accepted => Ok(Committed {
-                    request_id,
-                    event_id: row.event_id,
-                    seq: row.seq,
-                }),
-                Outcome::Conflict => Err(FilesError::Refused {
-                    code: Code::Conflict,
-                    detail: row.detail,
-                }),
-                Outcome::Rejected => Err(refusal(row.reason.as_deref(), row.detail)),
-                Outcome::Proposed => Err(FilesError::Row(format!(
-                    "{descriptor} receipt outcome proposed"
-                ))),
-            },
+            Delivered::Unreached => Err(not_reached(descriptor)),
+            delivered => committed(descriptor, request_id, delivered),
         }
+    }
+}
+
+fn not_reached(descriptor: &str) -> FilesError {
+    FilesError::Offline(format!("{descriptor} could not reach server"))
+}
+
+/// What became of the command `request_id`, for whoever has to know whether it
+/// may have been done: only one that never left this device was certainly not.
+fn committed(
+    descriptor: &str,
+    request_id: String,
+    delivered: Delivered,
+) -> Result<Committed, FilesError> {
+    match delivered {
+        Delivered::Looking(why) => Err(why),
+        Delivered::NotSent => Err(not_reached(descriptor)),
+        Delivered::Unreached | Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
+        Delivered::Receipt(row) => match row.outcome {
+            Outcome::Accepted => Ok(Committed {
+                request_id,
+                event_id: row.event_id,
+                seq: row.seq,
+            }),
+            Outcome::Conflict => Err(FilesError::Refused {
+                code: Code::Conflict,
+                detail: row.detail,
+            }),
+            Outcome::Rejected => Err(refusal(row.reason.as_deref(), row.detail)),
+            Outcome::Proposed => Err(FilesError::Row(format!(
+                "{descriptor} receipt outcome proposed"
+            ))),
+        },
     }
 }

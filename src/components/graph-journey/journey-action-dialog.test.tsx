@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { ripe } from "@/test/ripe";
 import * as actions from "./drive-actions";
 import * as inboxDropActions from "./inbox-drop-actions";
 import { JourneyActionDialog, type JourneyActionRequest } from "./journey-action-dialog";
@@ -17,6 +18,8 @@ vi.mock("./drive-actions", async (original) => ({
   driveNameOf: vi.fn(),
   createDriveFile: vi.fn(),
   addDriveFiles: vi.fn(),
+  planDeleteJourneyNode: vi.fn(),
+  deleteJourneyNode: vi.fn(),
 }));
 vi.mock("./inbox-drop-actions", async (original) => ({
   ...(await original<typeof inboxDropActions>()),
@@ -82,6 +85,34 @@ describe("a page of Keeperbook", () => {
         "North ridge",
       ),
     );
+  });
+});
+
+describe("a file that was named by its entry", () => {
+  const node = { id: "n-2", title: "week 1", kind: "Resource" } as GraphRiverNodeVm;
+  const plan = { question: "Delete it?", detail: "", refusal: null, driveTarget: null };
+  const file = { question: "Delete it?", bare: false } as actions.FileToDelete;
+  it.each([
+    ["tells the map to leave its node", false, 1],
+    ["leaves the map as it is where the node stands for another file", true, 0],
+  ])("%s once it is deleted", async (_, isOtherNode, told) => {
+    vi.mocked(actions.planDeleteJourneyNode).mockResolvedValue(plan);
+    vi.mocked(actions.deleteJourneyNode).mockResolvedValue({ proposed: false, isOtherNode });
+    const [onClose, onComplete] = [vi.fn(), vi.fn()];
+    render(
+      <JourneyActionDialog
+        request={{ kind: "delete", node, file }}
+        client={client}
+        domain={DOMAIN}
+        onClose={onClose}
+        onComplete={onComplete}
+      />,
+    );
+    await waitFor(() => expect(button("Delete")).toBeEnabled());
+    await ripe();
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(onComplete).toHaveBeenCalledTimes(told);
   });
 });
 

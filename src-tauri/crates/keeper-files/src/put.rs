@@ -29,7 +29,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use keeper_files_api::drive_file::is_an_inbox;
-use keeper_files_api::rows::{Kind, Lifecycle, Outcome};
+use keeper_files_api::rows::{Entry, Kind, Lifecycle, Outcome};
 use keeper_folder::conflict::{resolve, ChangeKind, Resolution};
 use keeper_folder::stability::FileSample;
 use keeper_ports::transfer::Progress;
@@ -593,26 +593,22 @@ impl Files {
         }
     }
 
-    /// [`FilesError::Changed`] unless the live file `entry_id` is at
-    /// `expected` here and no put of it waits. Asked with the queue's lock held.
-    pub(crate) fn still_at(&self, entry_id: &str, expected: &str) -> Result<(), FilesError> {
-        let revision = self.revision_of(entry_id)?;
-        let waiting = self
-            .queue
-            .load()?
-            .iter()
-            .any(|earlier| earlier.entry_id() == entry_id);
-        if waiting || revision.as_deref() != Some(expected) {
+    /// [`FilesError::Changed`] unless the live file `entry` is at `expected`
+    /// here and neither a put nor a draft of it waits. Asked with the queue's
+    /// lock held.
+    pub(crate) fn still_at(&self, entry: &Entry, expected: &str) -> Result<(), FilesError> {
+        let waiting = self.waiting()?.holds(entry);
+        if waiting || entry.revision != expected {
             return Err(FilesError::Changed {
-                entry_id: entry_id.to_owned(),
-                revision,
+                entry_id: entry.id.clone(),
+                revision: Some(entry.revision.clone()),
                 waiting,
             });
         }
         Ok(())
     }
 
-    fn revision_of(&self, entry_id: &str) -> Result<Option<String>, FilesError> {
+    pub(crate) fn revision_of(&self, entry_id: &str) -> Result<Option<String>, FilesError> {
         Ok(self
             .entry(entry_id)?
             .filter(|entry| entry.lifecycle == Lifecycle::Live)

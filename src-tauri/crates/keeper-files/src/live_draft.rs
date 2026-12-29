@@ -1150,6 +1150,9 @@ impl LiveDrafts {
     /// Whether `index` contains any `.json` draft file belonging to `entry_id` (session-unique
     /// `<entry_hex>-<ulid>.json`, legacy `<entry_hex>.json`, or legacy `<actor_hex>-<n>.json`).
     pub(crate) fn has_entry_in(index: &DraftIndex, entry_id: &str) -> bool {
+        if index.names.is_empty() {
+            return false;
+        }
         if index.entry_ids.contains(entry_id) {
             return true;
         }

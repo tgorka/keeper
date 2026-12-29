@@ -2968,3 +2968,128 @@ mod operations {
         }
     }
 }
+
+/// `error` as an operation gives it on and as a person is told it, beside what `refused_deletes.json` has of
+/// `case`: the window's own table is held against the same file (`files-refusal.test.ts`).
+#[cfg(feature = "module")]
+fn told(case: &str, id: &str, error: &FilesError) {
+    let all: Value = serde_json::from_str(include_str!("refused_deletes.json")).expect("the file");
+    let op = keeper_files::module::op_error(error);
+    let message = match error {
+        FilesError::Unanswered(request) => op.detail.replace(request.as_str(), "<id>"),
+        _ => op.detail.replace(id, "<id>"),
+    };
+    let is = json!({
+        "code": op.code.as_str(),
+        "reason": op.reason,
+        "message": message,
+        "retryable": op.retryable,
+        "sentence": keeper_files::organise::sentence(error),
+    });
+    assert_eq!(is, all[case], "{case}");
+}
+
+/// A delete by revision ends in one of these, and says that nothing was sent only where nothing was.
+#[cfg(feature = "module")]
+#[test]
+fn a_delete_that_was_not_done_says_why() {
+    let answered = |answer: fn() -> ReplicaError| {
+        let world = World::new();
+        let id = world.file("Plan.md", &[b"one"]);
+        let marks = Arc::new(Marks(MarkStays::Waiting, AtomicBool::new(false)));
+        let (files, _state) = files_with_override(
+            &world,
+            marks as Arc<dyn WrittenMarks>,
+            |_, _| None,
+            move |op, _, _| (op == "files.delete").then(|| Err(answer())),
+        );
+        let error = files.delete_at(&at(&id), "1", None).expect_err("not done");
+        (id, error)
+    };
+    let (id, error) = answered(|| ReplicaError::NotSyncing);
+    told("offline", &id, &error);
+    // It left this device, and the connection was lost before anything came back.
+    let (id, error) = answered(|| ReplicaError::Unheard {
+        code: "transport.failed".to_owned(),
+        message: "offline".to_owned(),
+        retryable: true,
+    });
+    told("unanswered", &id, &error);
+    let (id, error) = answered(|| ReplicaError::Rejected {
+        code: "forbidden".to_owned(),
+        message: "forbidden".to_owned(),
+    });
+    told("forbidden", &id, &error);
+    let (id, error) = answered(|| ReplicaError::Rejected {
+        code: "propose_required".to_owned(),
+        message: "propose_required".to_owned(),
+    });
+    told("under review", &id, &error);
+}
+
+/// The server did it, and this device is not told: it does not say that nothing was done.
+#[cfg(feature = "module")]
+#[test]
+fn a_delete_whose_receipt_does_not_come_may_have_been_done() {
+    let world = World::new();
+    let id = world.file("Plan.md", &[b"one"]);
+    let mut dev = device(&world);
+    dev.files = dev.files.with_receipt_wait(Duration::from_millis(60));
+    dev.replica.step_rounds();
+    let error = dev.files.delete_at(&at(&id), "1", None);
+    told("unanswered", &id, &error.expect_err("no receipt"));
+    let there = world.server.entry(&id).expect("its row").lifecycle;
+    assert_ne!(there, keeper_files_api::rows::Lifecycle::Live);
+}
+
+/// The server had another revision: whether the file is at a newer one or gone is told apart, though this
+/// device had heard of neither.
+#[cfg(feature = "module")]
+#[test]
+fn a_file_that_another_device_deleted_is_not_said_to_have_changed() {
+    let world = World::new();
+    let [newer, gone] = ["Newer.md", "Gone.md"].map(|name| world.file(name, &[b"one"]));
+    let dev = device(&world);
+    world.save("bea", &newer, b"two");
+    world.server.delete_entry("bea", &gone);
+    let error = |id: &str| {
+        let done = dev.files.delete_at(&at(id), "1", None);
+        done.expect_err("not done")
+    };
+    told("gone", &gone, &error(&gone));
+    told("a newer revision", &newer, &error(&newer));
+    // And this device has heard of both by then.
+    assert!(matches!(error(&gone), FilesError::NotFound(_)));
+    dev.files
+        .delete_at(&at(&newer), "2", None)
+        .expect("as it is now");
+}
+
+/// A file somebody changed in the drive's folder, which write-back has not seen yet, is not deleted for the one
+/// the drive has; with the bytes of any of its versions it is.
+#[cfg(feature = "module")]
+#[test]
+fn a_file_changed_in_the_drives_folder_is_not_deleted() {
+    let world = World::new();
+    let id = world.file("Plan.md", &[b"one", b"two"]);
+    let dev = device(&world);
+    let folder = dev.folder.path();
+    dev.files.set_folder(DRIVE, folder).expect("a folder");
+    let by_path = Target::Path {
+        drive: DRIVE.to_owned(),
+        path: "Plan.md".to_owned(),
+    };
+    dev.files
+        .materialize(&by_path, &mut |_| {})
+        .expect("it is here");
+    fs::write(folder.join("Plan.md"), b"three, typed in another program").expect("written");
+    let error = dev.files.delete_at(&at(&id), "2", None);
+    told(
+        "changed in the drive's folder",
+        &id,
+        &error.expect_err("it stays"),
+    );
+    assert_eq!(world.holds(&id), b"two");
+    fs::write(folder.join("Plan.md"), b"one").expect("written");
+    dev.files.delete_at(&at(&id), "2", None).expect("deleted");
+}

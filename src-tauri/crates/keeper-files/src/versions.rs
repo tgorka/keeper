@@ -777,18 +777,27 @@ impl Files {
         let entry = self
             .entry(entry_id)?
             .ok_or_else(|| FilesError::NotFound(entry_id.to_owned()))?;
-        if waiting.holds(&entry) {
-            return Ok(true);
-        }
+        Ok(waiting.holds(&entry) || self.folder_has_another(&entry)?)
+    }
+
+    /// Whether the file in the drive's folder where `entry` stands is none of
+    /// its versions. It is read whole, and the history is asked only where it
+    /// is not the newest one.
+    pub(crate) fn folder_has_another(&self, entry: &Entry) -> Result<bool, FilesError> {
         if entry.kind != Kind::File {
             return Ok(false);
         }
-        let Some(file) = self.in_folder(&entry)?.filter(|file| file.is_file()) else {
+        let Some(file) = self.in_folder(entry)?.filter(|file| file.is_file()) else {
             return Ok(false);
         };
-        let past = self.past(entry_id)?;
-        Ok(crate::local::content_at(&file)?
-            .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
+        let Some(content) = crate::local::content_at(&file)? else {
+            return Ok(false);
+        };
+        if entry.content_id.as_ref() == Some(&content) {
+            return Ok(false);
+        }
+        let past = self.past(&entry.id)?;
+        Ok(!past.versions.iter().any(|one| one.content_id == content))
     }
 
     /// Take the mark that its text is its person's own off file `entry_id`, for
@@ -1171,14 +1180,45 @@ impl Waiting {
     /// Whether a put or a draft of `entry`, or a put for the name it has, waits.
     #[must_use]
     pub fn holds(&self, entry: &Entry) -> bool {
-        let put = self.puts.iter().any(|put| {
+        self.for_many()
+            .holds(&entry.id, &entry.parent_id, &entry.name_fold)
+    }
+
+    /// The same, for whoever asks of a whole folder: each put is read once.
+    pub(crate) fn for_many(&self) -> WaitingOf<'_> {
+        let mut puts = WaitingOf {
+            entries: HashSet::new(),
+            places: HashMap::new(),
+            #[cfg(feature = "module")]
+            drafts: &self.drafts,
+        };
+        for put in &self.puts {
             let (parent_id, name) = put.place();
-            put.entry_id() == entry.id
-                || (parent_id == entry.parent_id
-                    && keeper_files_api::names::fold(name) == entry.name_fold)
-        });
+            puts.entries.insert(put.entry_id());
+            let names = puts.places.entry(parent_id).or_default();
+            names.insert(keeper_files_api::names::fold(name));
+        }
+        puts
+    }
+}
+
+/// [`Waiting`], by what it waits for.
+pub(crate) struct WaitingOf<'a> {
+    entries: HashSet<&'a str>,
+    places: HashMap<&'a str, HashSet<String>>,
+    #[cfg(feature = "module")]
+    drafts: &'a crate::live_draft::DraftIndex,
+}
+
+impl WaitingOf<'_> {
+    pub(crate) fn holds(&self, id: &str, parent_id: &str, name_fold: &str) -> bool {
+        let put = self.entries.contains(id)
+            || self
+                .places
+                .get(parent_id)
+                .is_some_and(|names| names.contains(name_fold));
         #[cfg(feature = "module")]
-        let put = put || LiveDrafts::has_entry_in(&self.drafts, &entry.id);
+        let put = put || LiveDrafts::has_entry_in(self.drafts, id);
         put
     }
 }

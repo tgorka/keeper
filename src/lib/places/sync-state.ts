@@ -13,9 +13,17 @@ import { countLabel } from "@/lib/count-label";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
+import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { WriteBackProblem } from "@/lib/ipc/gen/WriteBackProblem";
 import { type DriveHere, driveName } from "./drive-name";
 import type { Lead } from "./leads";
+
+/** A version of a file as its folder listed it: the one that kept its name, or a conflict copy. */
+export interface VersionThere {
+  entry: ReadOnlyEntryVm;
+  /** Its node's link; `null` while it has none. */
+  link: string | null;
+}
 
 /** Where the original of a conflict is, once it was looked up. */
 export interface Original {
@@ -27,6 +35,8 @@ export interface Original {
   folderLink: string | null;
   /** What Files can show of it: the original, or its copy where the original is gone. */
   entry: { folder: string; entryId: string } | null;
+  /** The versions that are there, the one that kept its name first. */
+  there?: readonly VersionThere[];
 }
 
 /** The overview as the feeds share it (`signals.ts`). */
@@ -56,21 +66,27 @@ export const folderOf = (path: string): string => path.slice(0, Math.max(path.la
 const COPY_MARK = ".sync-conflict-";
 
 /**
- * The paths the conflict copy at `path` may have been copied from, as `keeper_paths::conflict`'s
- * `originals_of` answers them: with its extension and without, because a device's name may hold a
- * dot. They are only ever looked for in a listing, never used to reach a file.
+ * Whether `rest`, a copy's name from its stamp on, ends with the id of a device: `ana.1a2b3c4d`, with `-2` for a second copy, and cut
+ * where the whole is longer than 32.
  */
-export function originalsOf(path: string): string[] {
-  const folder = folderOf(path);
-  const name = fileName(path);
-  const at = name.indexOf(COPY_MARK);
-  if (at <= 0) return [];
-  const stem = name.slice(0, at);
-  const rest = name.slice(at + COPY_MARK.length);
-  const dot = rest.lastIndexOf(".");
-  const extension = dot < 0 ? "" : rest.slice(dot + 1);
-  const names = extension === "" ? [stem] : [`${stem}.${extension}`, stem];
-  return names.map((one) => (folder === "" ? one : `${folder}/${one}`));
+function endsWithId(rest: string): boolean {
+  const [, id, second = ""] = /\.([\da-f]+)(-\d+)?$/.exec(rest) ?? [];
+  return id !== undefined && (id.length === 8 || rest.length - second.length === 48);
+}
+
+/**
+ * The path the conflict copy at `path` was copied from: its name without the mark (`keeper_paths::conflict`), or `null` where it is no
+ * copy. What stands behind its last dot is the file's ending, unless the id of the device ends there: then the file has none. One id
+ * stands in a name, so what follows it is an ending, whatever it looks like. It is only looked for in a listing, never used to reach a
+ * file.
+ */
+export function originalOf(path: string): string | null {
+  const at = path.indexOf(COPY_MARK, path.lastIndexOf("/") + 1);
+  if (at <= path.lastIndexOf("/") + 1) return null;
+  const rest = path.slice(at + COPY_MARK.length);
+  const [ending = ""] = /\.[^.]+$/.exec(rest) ?? [];
+  const isId = endsWithId(rest) && !endsWithId(rest.slice(0, rest.length - ending.length));
+  return path.slice(0, at) + (isId ? "" : ending);
 }
 
 /** When a conflict copy was made: the UTC stamp in its name. */
@@ -86,7 +102,7 @@ export interface Conflict {
   key: string;
   domain: string;
   drive: string;
-  /** Where the original most likely is; {@link Original} says where it was found. */
+  /** Where the one that kept its name lies, if it is there. */
   path: string;
   /** Its conflict copies. */
   copies: string[];
@@ -98,7 +114,7 @@ export interface Conflict {
 export function conflictsOf(domain: string, drive: DriveSyncVm): Conflict[] {
   const byPath = new Map<string, Conflict>();
   for (const copy of drive.card.writeBack?.conflicts ?? []) {
-    const path = originalsOf(copy)[0] ?? copy;
+    const path = originalOf(copy) ?? copy;
     const atMs = copiedAtMs(copy);
     const known = byPath.get(path);
     if (known === undefined) {

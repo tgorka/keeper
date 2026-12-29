@@ -85,7 +85,7 @@ impl OpenFileReport {
 ///
 /// On Linux the answer comes from [`open_file_state_under_proc`]. Everywhere
 /// else `keeper-folder` returns [`OpenFileState::Unknown`] so business-logic
-/// crates stay 100% `unsafe`-free; on macOS the `keeper` shell crate supplies
+/// crates stay 100% `unsafe`-free; on macOS `keeper-daemon` supplies
 /// the audited `libproc` probe behind `keeper_files::local::Probes` (story
 /// 119.1, decision 2 (R2), D-42). Phones and Windows keep `Unknown`.
 #[cfg(target_os = "linux")]
@@ -122,7 +122,7 @@ pub fn snapshot_open_probe() -> std::sync::Arc<dyn Fn(&Path) -> OpenFileState + 
 ///
 /// Not a stub: `Unknown` **refuses** (AD-125), keeping non-Linux callers
 /// fail-closed unless a shell crate supplies a platform probe (such as the
-/// macOS `libproc` probe in `keeper::macos_open_probe`). See the Linux arm and
+/// macOS `libproc` probe in `keeper_daemon::macos_open_probe`). See the Linux arm and
 /// `keeper_sync::platform::SyncPlatform::open_file_state`.
 #[cfg(not(target_os = "linux"))]
 pub fn probe_open_file_state(path: &Path) -> OpenFileState {
