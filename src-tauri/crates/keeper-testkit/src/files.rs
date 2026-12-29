@@ -2369,6 +2369,14 @@ impl Replica for FilesReplica {
         }
     }
 
+    /// One round, where the server can be reached.
+    fn caught_up(&self, _gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        let is_online = self.online.load(Ordering::SeqCst);
+        if is_online {
+            self.pull();
+        }
+        Ok(is_online)
+    }
     fn sync_now(&self) {
         if !self.ask_round() {
             self.pull();
