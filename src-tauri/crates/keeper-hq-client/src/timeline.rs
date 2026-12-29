@@ -31,8 +31,8 @@ use crate::live::{
 };
 use crate::mention::{self, AgentChildSessionVm};
 use crate::sessions::{
-    earlier_months, int, is_ask, is_heard, json, mark, month, newest_months, opt_text, page_key,
-    previous_month, read, reads_trace, text, truthy, window,
+    earlier_months, int, is_ask, is_heard, is_stop, json, mark, month, newest_months, opt_text,
+    page_key, previous_month, read, reads_trace, text, truthy, window, RefusedSession,
 };
 use keeper_ports::ReplicaError;
 use keeper_ports::Source;
@@ -427,6 +427,11 @@ pub struct AgentSessionViewVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub label: Option<crate::session_label::AgentSessionLabelVm>,
+    /// The server refused this new conversation; absent for every session the
+    /// replica holds. Carries the refusal sentence as the person reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub not_sent: Option<String>,
 }
 
 impl AgentSessionViewVm {
@@ -562,6 +567,9 @@ pub fn view(
     now_ms: i64,
 ) -> Result<(AgentSessionViewVm, Option<i64>), String> {
     let Some(session) = session_row(source, session_id) else {
+        if let Some(refused) = crate::sessions::refused_session(source, session_id, now_ms) {
+            return Ok((refused_session_view(source, &refused, opened, now_ms), None));
+        }
         return Err("This conversation is not on this device.".to_owned());
     };
     let directory = crate::sessions::directory(source);
@@ -652,7 +660,15 @@ pub fn view(
         message.attachments = chips.remove(&message.id).unwrap_or_default();
     }
     if !session.archived {
-        refused(source, session_id, &directory, &mut messages);
+        refused(
+            source,
+            session_id,
+            &directory,
+            &mut messages,
+            now_ms,
+            false,
+            Some(session.created_ms),
+        );
     }
     let newest_ms = messages.last().map(|m| m.created_at_ms);
     let approvals = approvals::of_session(source, session_id, &directory, refusals, now_ms);
@@ -741,9 +757,90 @@ pub fn view(
             settings: bar.picker,
             agent_actor: session.agent_actor,
             label: None,
+            not_sent: None,
         },
         newest_ms,
     ))
+}
+
+/// The read-only view of a new conversation whose creation the server refused:
+/// its refused message(s) (with their text to copy and refusal sentence), or
+/// the refusal sentence itself when no message was written.
+fn refused_session_view(
+    source: &Source,
+    session: &RefusedSession,
+    opened: &Opened,
+    now_ms: i64,
+) -> AgentSessionViewVm {
+    let directory = crate::sessions::directory(source);
+    let agent_name = directory
+        .get(&session.agent_actor)
+        .cloned()
+        .unwrap_or_else(|| session.agent_actor.clone());
+    let (display_name, handle) = crate::sessions::SessionNames::read(source).presentation(
+        &session.id,
+        &session.agent_actor,
+        &session.title,
+    );
+    let mut messages = Vec::new();
+    refused(
+        source,
+        &session.id,
+        &directory,
+        &mut messages,
+        now_ms,
+        true,
+        Some(session.created_at_ms),
+    );
+    let items = messages
+        .iter()
+        .map(|message| AgentTimelineItemVm::Message {
+            message_id: message.id.clone(),
+        })
+        .collect();
+    let sentence = attachments::message_refusal_sentence(&session.rejection);
+    let bar = crate::settings::bar(source, &session.id, &session.agent_actor, true);
+    AgentSessionViewVm {
+        database: source.database.clone(),
+        session_id: session.id.clone(),
+        title: session.title.clone(),
+        display_name,
+        handle,
+        agent_mark: mark(&agent_name),
+        agent_name,
+        archived: false,
+        read_only: true,
+        note: messages.is_empty().then(|| sentence.clone()),
+        messages,
+        items,
+        folds: Vec::new(),
+        children: Vec::new(),
+        children_note: None,
+        approvals: Vec::new(),
+        banner: None,
+        has_earlier: false,
+        loading_earlier: false,
+        complete: true,
+        reads_trace: false,
+        untrusted: None,
+        live: Vec::new(),
+        tools: Vec::new(),
+        prefs: opened.prefs,
+        answering: None,
+        context: super::context::latest(
+            &[],
+            super::context::Next {
+                model: &bar.footer.model,
+                chosen_at_ms: None,
+            },
+        ),
+        drives: None,
+        footer: bar.footer,
+        settings: None,
+        agent_actor: session.agent_actor.clone(),
+        label: None,
+        not_sent: Some(sentence),
+    }
 }
 
 /// Each request outside the banner read in its turn's fold: a decided one in
@@ -786,7 +883,7 @@ fn stopping(source: &Source, session_id: &str, rows: &[Map<String, Value>]) -> H
         .filter(|row| text(row, "role") == "person" && people.contains(text(row, "author_actor")))
         .filter_map(|row| {
             let metadata = json(row, "metadata");
-            (metadata.get("kind").and_then(Value::as_str) == Some("stop"))
+            is_stop(&metadata)
                 .then(|| {
                     metadata
                         .get("turn")
@@ -1017,21 +1114,47 @@ pub(crate) fn latest_turn(
     }
 }
 
-/// This device's messages whose files the server refused, among the others
-/// by time: the replica no longer holds them, their outcome journal does.
+/// Whether the replica already holds a message with `id` (even in an earlier
+/// month outside the shown window).
+fn held_message(source: &Source, id: &str) -> bool {
+    read(
+        source,
+        "SELECT id FROM messages WHERE id = ?1 LIMIT 1",
+        &[Value::from(id)],
+    )
+    .iter()
+    .any(|row| text(row, "id") == id)
+}
+
+/// This device's messages whose commit the server refused (plain messages and
+/// messages with files), among the others by time: the replica no longer holds
+/// them, their outcome journal does.
 fn refused(
     source: &Source,
     session_id: &str,
     directory: &HashMap<String, String>,
     messages: &mut Vec<AgentMessageVm>,
+    now_ms: i64,
+    include_creations: bool,
+    min_created_at_ms: Option<i64>,
 ) {
-    for refused in attachments::refused_messages(source, session_id) {
+    for refused in attachments::refused_messages_for(
+        source,
+        session_id,
+        now_ms,
+        include_creations,
+        min_created_at_ms,
+    ) {
         let Some(id) = opt_text(&refused.values, "id") else {
             continue;
         };
-        if messages.iter().any(|message| message.id == id) {
+        if messages.iter().any(|message| message.id == id) || held_message(source, &id) {
             continue;
         }
+        let note = refused
+            .attachments
+            .is_empty()
+            .then(|| attachments::message_refusal_sentence(&refused.rejection));
         let message = AgentMessageVm {
             id,
             role: AgentMessageRoleVm::Person,
@@ -1047,7 +1170,7 @@ fn refused(
             ask: None,
             details: None,
             attachments: refused.attachments,
-            note: None,
+            note,
         };
         let at = messages.partition_point(|shown| {
             (shown.created_at_ms, shown.id.as_str()) <= (message.created_at_ms, message.id.as_str())

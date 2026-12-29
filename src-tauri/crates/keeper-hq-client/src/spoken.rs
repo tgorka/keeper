@@ -124,7 +124,7 @@ pub fn main_session(
         .find(|choice| choice.agent_actor == agent)?;
     if let Some(row) = sessions::list(sources, now)
         .into_iter()
-        .find(|row| row.agent_actor == agent && !row.archived)
+        .find(|row| row.agent_actor == agent && !row.archived && row.not_sent.is_none())
     {
         return Some(MainSession::Existing(AgentSessionRef {
             database: row.database,
