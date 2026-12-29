@@ -235,6 +235,68 @@ impl<'a> Run<'a> {
                     let all = having.nodes().iter().copied();
                     self.scan(hunt, k, row, unsure, (*node, kinds), all)
                 }
+                By::In(key, list_expr) => {
+                    let list_val = self.eval(list_expr, row)?;
+                    match list_val {
+                        Value::Null => Ok(true),
+                        Value::List(list) => {
+                            self.meter.walk(list.items().len(), hunt.span)?;
+                            let all_told = list
+                                .items()
+                                .iter()
+                                .all(|item| item.is_null() || self.graph.tells(*key, item));
+                            if !all_told {
+                                let graph = self.graph;
+                                let Some(mask) = kinds else {
+                                    return self.scan(
+                                        hunt,
+                                        k,
+                                        row,
+                                        unsure,
+                                        (*node, kinds),
+                                        graph.all(),
+                                    );
+                                };
+                                let some = (0..).zip(mask.iter()).filter(|(_, wanted)| **wanted);
+                                let all = some.flat_map(|(kind, _)| graph.of_kind(kind)).copied();
+                                return self.scan(hunt, k, row, unsure, (*node, kinds), all);
+                            }
+                            let mut matched: Vec<NodeId> = Vec::new();
+                            for item in list.items() {
+                                if item.is_null() {
+                                    continue;
+                                }
+                                self.meter.walk(item.reading(), hunt.span)?;
+                                let having = self.lookups.nodes(
+                                    self.graph,
+                                    (*key, item),
+                                    &mut self.meter,
+                                    hunt.span,
+                                )?;
+                                matched.extend_from_slice(having.nodes());
+                            }
+                            matched.sort_unstable();
+                            matched.dedup();
+                            self.scan(hunt, k, row, unsure, (*node, kinds), matched.into_iter())
+                        }
+                        _ => {
+                            let graph = self.graph;
+                            let Some(mask) = kinds else {
+                                return self.scan(
+                                    hunt,
+                                    k,
+                                    row,
+                                    unsure,
+                                    (*node, kinds),
+                                    graph.all(),
+                                );
+                            };
+                            let some = (0..).zip(mask.iter()).filter(|(_, wanted)| **wanted);
+                            let all = some.flat_map(|(kind, _)| graph.of_kind(kind)).copied();
+                            self.scan(hunt, k, row, unsure, (*node, kinds), all)
+                        }
+                    }
+                }
             },
             Act::Hop { .. } => self.hop(hunt, k, row, unsure),
             Act::Far(way) => {

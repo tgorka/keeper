@@ -180,3 +180,174 @@ pub fn run(
     let mut run = eval::Run::new(graph, procedures, (meter, lookups));
     run::answer(&mut run, &checked)
 }
+
+/// Whether `text` can touch graph nodes, relations, procedures, or graph-defined
+/// vocabulary. Returns `false` only for syntactically complete queries composed
+/// solely of graphless clauses (`RETURN`, `WITH`, `UNWIND`) and pure expressions
+/// (such as `"RETURN 1"`), allowing callers to evaluate them without loading a
+/// full graph snapshot into memory.
+#[must_use]
+pub fn needs_graph(text: &str) -> bool {
+    if text.len() > LONGEST {
+        return true;
+    }
+    let Ok((query, half)) = parser::parse(text) else {
+        return true;
+    };
+    if half {
+        return true;
+    }
+    query_needs_graph(&query)
+}
+
+fn query_needs_graph(query: &ast::Query) -> bool {
+    query.parts.iter().any(|part| {
+        part.iter().any(|clause| match clause {
+            ast::Clause::Match { .. } | ast::Clause::Call(_) | ast::Clause::Sub { .. } => true,
+            ast::Clause::Unwind { list, .. } => expr_needs_graph(list),
+            ast::Clause::Project(proj) => {
+                proj.items.iter().any(|item| expr_needs_graph(&item.expr))
+                    || proj.order.iter().any(|(e, _)| expr_needs_graph(e))
+                    || proj.skip.as_ref().is_some_and(expr_needs_graph)
+                    || proj.limit.as_ref().is_some_and(expr_needs_graph)
+                    || proj.filter.as_ref().is_some_and(expr_needs_graph)
+            }
+        })
+    })
+}
+
+fn expr_needs_graph(expr: &ast::Expr) -> bool {
+    use ast::Kind;
+    match &expr.kind {
+        Kind::Null
+        | Kind::Bool(_)
+        | Kind::Int(_)
+        | Kind::Float(_)
+        | Kind::Text(_)
+        | Kind::Param(_)
+        | Kind::Var(_)
+        | Kind::CountStar => false,
+        Kind::Missing
+        | Kind::Prop(_, _)
+        | Kind::Is(_, _)
+        | Kind::Pattern(_)
+        | Kind::Sub(_, _)
+        | Kind::Projected { .. } => true,
+        Kind::List(items) | Kind::And(items) | Kind::Or(items) | Kind::Xor(items) => {
+            items.iter().any(expr_needs_graph)
+        }
+        Kind::Map(pairs) => pairs.iter().any(|(_, e)| expr_needs_graph(e)),
+        Kind::Not(e) | Kind::Neg(e) | Kind::IsNull(e, _) => expr_needs_graph(e),
+        Kind::Index(a, b) | Kind::TextOp(_, a, b) | Kind::In(a, b) => {
+            expr_needs_graph(a) || expr_needs_graph(b)
+        }
+        Kind::Slice(of, from, to) => {
+            expr_needs_graph(of)
+                || from.as_deref().is_some_and(expr_needs_graph)
+                || to.as_deref().is_some_and(expr_needs_graph)
+        }
+        Kind::Compare(first, rest) => {
+            expr_needs_graph(first) || rest.iter().any(|(_, e)| expr_needs_graph(e))
+        }
+        Kind::Arith(first, rest) => {
+            expr_needs_graph(first) || rest.iter().any(|(_, e)| expr_needs_graph(e))
+        }
+        Kind::Case { of, arms, other } => {
+            of.as_deref().is_some_and(expr_needs_graph)
+                || arms
+                    .iter()
+                    .any(|(w, t)| expr_needs_graph(w) || expr_needs_graph(t))
+                || other.as_deref().is_some_and(expr_needs_graph)
+        }
+        Kind::Call { args, .. } => args.iter().any(expr_needs_graph),
+        Kind::ListOf {
+            list, filter, map, ..
+        } => {
+            expr_needs_graph(list)
+                || filter.as_deref().is_some_and(expr_needs_graph)
+                || map.as_deref().is_some_and(expr_needs_graph)
+        }
+        Kind::Quant { list, filter, .. } => expr_needs_graph(list) || expr_needs_graph(filter),
+        Kind::Reduce {
+            init, list, step, ..
+        } => expr_needs_graph(init) || expr_needs_graph(list) || expr_needs_graph(step),
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn needs_graph_distinguishes_constant_and_graph_queries() {
+        assert!(!needs_graph("RETURN 1"));
+        assert!(!needs_graph("RETURN 1 + 2 AS n"));
+        assert!(!needs_graph("UNWIND $ids AS x RETURN x"));
+        assert!(needs_graph("MATCH (n) RETURN n"));
+        assert!(needs_graph("RETURN EXISTS { MATCH (n) }"));
+        assert!(needs_graph(
+            "CALL search.words('hi') YIELD node RETURN node"
+        ));
+        assert!(needs_graph("MATCH (n"));
+    }
+
+    #[test]
+    fn in_index_lookup_matches_deduped_nodes_within_tight_step_budget() {
+        let mut builder = Graph::builder()
+            .knows_kind("File")
+            .knows_relation("links_to")
+            .knows_node_key("id");
+        let ids: Vec<NodeId> = (0..2_000u32)
+            .map(|i| builder.node("File", [("id", Value::from(format!("n{i:04}")))]))
+            .collect();
+        for (i, &from) in ids.iter().enumerate() {
+            for hop in 1..=5 {
+                let to = ids[(i + hop) % ids.len()];
+                builder.relation("links_to", from, to, []);
+            }
+        }
+        let graph = builder.build();
+        let params = Params::from([(
+            "ids".to_owned(),
+            Value::from(vec![
+                Value::from("n0010"),
+                Value::from("n1500"),
+                Value::from("n0010"),
+                Value::Null,
+                Value::from("missing"),
+            ]),
+        )]);
+        // A full scan of 2,000 nodes x 10 incident relations would exceed 20,000 steps;
+        // `By::In` pays only the 2,000-step index charge plus the 2 matched nodes.
+        let budget = Budget {
+            steps: 3_500,
+            rows: 100,
+            bytes: 4 << 20,
+            answers: 100,
+            printed: 1 << 20,
+            hops: 4,
+            deadline: Duration::from_secs(5),
+            clock: &|| Duration::ZERO,
+            cancelled: None,
+            now_ms: 0,
+            seed: 0,
+        };
+        let table = run(
+            "MATCH (n:File)-[r]-() WHERE n.id IN $ids RETURN n.id AS id, count(DISTINCT r) AS links ORDER BY id",
+            &graph,
+            &params,
+            &NoProcedures,
+            &budget,
+        )
+        .expect("index-backed IN query fits tight step budget");
+        let got: Vec<(&str, i64)> = table
+            .rows
+            .iter()
+            .filter_map(|row| match (&row[0], &row[1]) {
+                (Value::Text(t), Value::Int(c)) => Some((&**t, *c)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, vec![("n0010", 10), ("n1500", 10)]);
+    }
+}

@@ -951,7 +951,7 @@ fn a_graph_slowly_read_says_its_own_time() {
         ..w.source()
     };
     let (log, _guard) = Log::begin();
-    let input = json!({"target": target(), "query": "RETURN 1 AS x"});
+    let input = json!({"target": target(), "query": "MATCH (n) RETURN count(n) AS x"});
     let input = serde_json::from_value(input).expect("an input");
     let (begun, off) = (Instant::now(), Arc::default());
     cypher(&source, &Call { begun, off }, &input, None).expect("an answer");
@@ -960,6 +960,34 @@ fn a_graph_slowly_read_says_its_own_time() {
     assert!(lines.len() == 2 && lines[0].contains(&said), "{lines:?}");
     assert!(
         lines[0].contains("read=true") && lines[1].contains("a slow query"),
+        "{lines:?}"
+    );
+}
+
+/// Graphless constant queries (such as `"RETURN 1"` used to read a domain's
+/// revision) never load the domain's graph rows into memory.
+#[test]
+fn graphless_return_1_does_not_read_graph_into_memory() {
+    let w = World::of(harbour());
+    let rec = Recording::new(Arc::clone(&w.replica), LinkState::Connected);
+    let source = Source {
+        replica: Arc::new(rec),
+        ..w.source()
+    };
+    let (log, _guard) = Log::begin();
+    for check in [true, false] {
+        let input = json!({"target": target(), "query": "RETURN 1 AS x", "check": check});
+        let input = serde_json::from_value(input).expect("an input");
+        let (begun, off) = (Instant::now(), Arc::default());
+        let vm = cypher(&source, &Call { begun, off }, &input, None).expect("an answer");
+        assert_eq!(vm.problem, None);
+        if !check {
+            assert_eq!(vm.rows.len(), 1);
+        }
+    }
+    let lines = log.lines();
+    assert!(
+        !lines.iter().any(|l| l.contains("a graph slowly read")),
         "{lines:?}"
     );
 }
