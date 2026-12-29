@@ -449,7 +449,7 @@ export class Page {
     if (this.unread) return "device_unread";
     if (this.still) return "still";
     // First of the two: a deleted page counts as unsent, and whoever only reads it lost no right.
-    if (this.trouble === "gone") return "deleted";
+    if (this.discarded || this.trouble === "gone") return "deleted";
     if (unsent && (this.trouble === "lost" || this.reads)) return "role_lost";
     if (this.tooLarge) return "too_large";
     if (this.trouble === "not_held") return unsent ? "not_held" : null;
@@ -1274,7 +1274,7 @@ export class Page {
   private async saveNow(send: boolean): Promise<void> {
     for (let round = 0; round < MERGES; round += 1) {
       if (this.journal.head.unborn && !(await this.isMade())) {
-        if (!send || !(await this.bear())) return;
+        if (this.closed || this.discarded || !send || !(await this.bear())) return;
         continue;
       }
       if ((await this.takeOthers()) === "untold") return;
@@ -1332,6 +1332,7 @@ export class Page {
       if (kind === "changed" || kind === "exists") return "refused";
       throw error;
     }
+    if (this.closed || this.discarded) return result;
     const { contentId } = result;
     this.offline = result.kind === "waiting" && result.queued;
     if (this.offline) this.wasOffline = true;
@@ -1363,6 +1364,7 @@ export class Page {
       if (refusalOf(error).kind === "gone") return false;
       throw error;
     }
+    if (this.closed || this.discarded) return false;
     this.isBorn();
     return true;
   }
@@ -1382,6 +1384,7 @@ export class Page {
    * now: another took the name and this page has the next one, or its file was there though the answer was lost.
    */
   private async bear(): Promise<boolean> {
+    if (this.closed || this.discarded) return false;
     const { place, mark } = this.journal.head;
     if (place === null) throw new FileRefusal("other", "nobody knows where this page is to be");
     const { drive, path } = place;
@@ -1389,8 +1392,10 @@ export class Page {
     const name = path.slice(folder.length + 1);
     // The first page of a notebook brings its folder with it.
     if ((await this.files.list({ drive, path: folder })) === null) {
+      if (this.closed || this.discarded) return false;
       await this.files.folder(drive, folder);
     }
+    if (this.closed || this.discarded) return false;
     const { text } = this.inner;
     const g = this.journal.latest;
     const bytes = bytesOf(text);
@@ -1398,15 +1403,26 @@ export class Page {
     if (this.tooLarge || this.proposed === g) return false;
     const given = this.journal.head.handed.length > 0;
     const put = await this.give(g, bytes, () => this.files.put(place, bytes));
+    if (this.closed || this.discarded) {
+      // Keep the newly created entry id so `shelf.remove` can delete the file that just landed.
+      if (put !== "refused" && put.kind !== "copy" && put.entryId !== "") {
+        this.entryId = put.entryId;
+      }
+      return false;
+    }
     if (put === "refused" || put.kind === "copy") {
       const beside = (await this.files.list({ drive, path: folder })) ?? [];
+      if (this.closed || this.discarded) return false;
       const there = beside.find((one) => foldName(one.name) === foldName(name));
       if (there !== undefined && !there.dir) {
         await this.files.bring(there.id);
+        if (this.closed || this.discarded) return false;
         const theirs = await this.files.text(there.id).catch(orNull(logPage));
+        if (this.closed || this.discarded) return false;
         // An earlier try landed though its answer was lost: that file is ours.
         if (theirs !== null && mark !== null && parsePage(theirs).bands[0].id === mark) {
           await this.isNow(there.id);
+          if (this.closed || this.discarded) return false;
           this.isBorn();
           return true;
         }
@@ -1424,6 +1440,7 @@ export class Page {
     }
     this.trouble = null;
     await this.isNow(put.entryId);
+    if (this.closed || this.discarded) return false;
     if (put.kind === "waiting") {
       return false;
     }
@@ -1667,6 +1684,7 @@ export class Page {
       if (this.still) return;
     }
     if (this.journal.owes) await this.journal.again(this.stand(this.inner.text));
+    if (this.closed || this.closing || this.discarded) return;
     if (this.trouble === "lost") return;
     if (this.trouble === "gone") {
       await this.recoverFromGone();
@@ -1908,6 +1926,8 @@ export class Page {
   async discard(): Promise<void> {
     this.discarded = true;
     this.trouble = "gone";
+    const { live } = this;
+    this.live = null;
     for (const timer of [this.saveTimer, this.settleTimer, this.lookTimer]) {
       if (timer !== null) clearTimeout(timer);
     }
@@ -1916,9 +1936,8 @@ export class Page {
     this.lookTimer = null;
     this.tell();
     if (this.saving !== null) await this.saving;
+    this.trouble = "gone";
     const forgotten = this.journal.forget();
-    const { live } = this;
-    this.live = null;
     if (live !== null) await live.session.abandon();
     await Promise.all([forgotten, this.pictures.forget().catch(logPage)]);
     this.picturesWait = false;

@@ -983,4 +983,78 @@ describe("an open page whose file seems gone looks again when the row is back (K
     expect(onDrive()).toContain(stroke("mine"));
     expect(device.disk.work).toBe(0);
   });
+
+  it("keeps deleted notice and created entryId when discard() runs during unborn bear()", async () => {
+    drive.graph = true;
+    const localId = "new-unborn-1";
+    const owner = ownerOf("me", TARGET.server, TARGET.domain, localId);
+    const journalId = `${owner}\nseed-writer`;
+    const newPath = `${FOLDER}/Brand new.page.html`;
+    await device.disk.write({
+      heads: [
+        {
+          id: journalId,
+          owner,
+          principal: "me",
+          server: TARGET.server,
+          domain: TARGET.domain,
+          entryId: localId,
+          writer: "seed-writer",
+          title: "Brand new",
+          place: { drive: "main", path: newPath },
+          unborn: true,
+          gone: false,
+          mark: pid("b1"),
+          handed: [],
+          live: 0,
+          within: 0,
+          erased: {},
+          strays: [],
+          changedMs: Date.now(),
+        },
+      ],
+      texts: [{ id: journalId, text: first, revision: null, ahead: false, erased: {} }],
+    });
+
+    const releasePut = drive.hold("files.put");
+    const session = await window.open(localId);
+    await pass(50);
+    expect(drive.count("files.put")).toBe(1);
+    expect(session.entryId).toBe(localId);
+
+    const getsBefore = drive.count("files.get");
+    const graphEditsBefore = drive.count("graph.edit");
+    const states: PageSessionState[] = [];
+    session.subscribe((s) => states.push(s));
+
+    const discarding = session.discard();
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+
+    releasePut();
+    await discarding;
+    await pass(TIMES.look + 1_000);
+
+    // Caller (`shelf.remove`) needs the newly created entryId to delete the file that landed.
+    expect(session.entryId).toMatch(/^made-/);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+    expect(states.length).toBeGreaterThan(0);
+    expect(states.every((s) => s.notice === "deleted" && !s.writable && !s.live)).toBe(true);
+    expect(drive.count("graph.edit")).toBe(graphEditsBefore);
+    expect(drive.count("files.get")).toBe(getsBefore);
+    expect(device.disk.work).toBe(0);
+    expect(device.disk.kept).toEqual([]);
+  });
+
+  it("detaches an active live session before emitting deleted on discard()", async () => {
+    const session = await window.open();
+    await pass(0);
+    expect(session.state).toMatchObject({ live: true, writable: true, notice: null });
+
+    const states: PageSessionState[] = [];
+    session.subscribe((s) => states.push(s));
+
+    await session.discard();
+    expect(states.some((s) => s.notice === "deleted" && s.live)).toBe(false);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+  });
 });
