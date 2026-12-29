@@ -552,6 +552,43 @@ mod linux_tests {
     }
 
     #[test]
+    fn non_owned_regular_file_and_unsupported_fd_fall_back_to_proc() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        // 1. Real kernel `EINVAL` inside `probe_write_lease_fd`: a directory
+        // descriptor always fails `F_SETLEASE(F_WRLCK)` with `EINVAL` (even as
+        // root) and must return `Fallback`, never `Closed`.
+        let dir = TempDir::new().expect("temp dir");
+        assert!(ensure_sigio_ignored());
+        let dir_fd = File::open(dir.path()).expect("open temp dir");
+        assert_eq!(
+            probe_write_lease_fd(dir_fd.as_fd(), || {}),
+            LeaseOutcome::Fallback
+        );
+        drop(dir_fd);
+
+        // 2. Real kernel `EACCES` through `probe_by_lease`: a readable regular file
+        // owned by another UID (such as `/etc/hosts` when running unprivileged)
+        // passes `symlink_metadata`, `open`, and `is_file`, fails `F_SETLEASE` with
+        // `EACCES`, returns `Fallback`, and delegates to `/proc` instead of
+        // claiming `Closed`.
+        let own_uid = fs::metadata(dir.path()).expect("dir meta").uid();
+        let hosts = Path::new("/etc/hosts");
+        if let Ok(meta) = fs::symlink_metadata(hosts) {
+            if meta.file_type().is_file() && meta.uid() != own_uid && File::open(hosts).is_ok() {
+                assert_eq!(probe_by_lease(hosts), LeaseOutcome::Fallback);
+                let fallbacks = AtomicUsize::new(0);
+                let state = probe_open_file_state_with(hosts, probe_by_lease, |_| {
+                    fallbacks.fetch_add(1, Ordering::SeqCst);
+                    OpenFileState::Unknown
+                });
+                assert_eq!(state, OpenFileState::Unknown);
+                assert_eq!(fallbacks.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[test]
     fn sigio_ignored_under_concurrent_open() {
         let dir = TempDir::new().expect("temp dir");
         let target = dir.path().join("concurrent.bin");

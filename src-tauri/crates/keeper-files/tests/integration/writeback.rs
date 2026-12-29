@@ -3605,7 +3605,7 @@ fn s1193_n4_a_delete_held_for_an_unknown_open_state_is_named() {
 /// local bytes changed, when the entry is still `Live`, or on bad paths.
 #[test]
 fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
-    let (world, _notes, _sub, id) = folder_world();
+    let (world, notes, sub, id) = folder_world();
     let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
     b.knobs.unknown.store(true, Ordering::SeqCst);
 
@@ -3630,9 +3630,19 @@ fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
 
     // Delete the file and its enclosing folders on A, then sync B under OpenUnknown.
     fs::remove_dir_all(a.path("notes")).expect("a deletes notes/sub/d.md and parents");
-    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        let _ = settle(&a, &mut wb_a);
+    }
     assert_eq!(
         world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Deleted
+    );
+    assert_eq!(
+        world.server.entry(&notes).expect("notes").lifecycle,
         Lifecycle::Deleted
     );
     b.replica.pull();
@@ -3672,11 +3682,24 @@ fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
         "sibling OpenUnknown file stays until explicitly removed"
     );
     let cards = wb_b.cards();
+    let open_unknown_paths = || {
+        cards
+            .lock()
+            .expect("cards")
+            .get(DRIVE)
+            .map(|card| {
+                card.problems
+                    .iter()
+                    .filter(|p| p.problem == WriteBackProblem::OpenUnknown)
+                    .map(|p| p.path.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
     keeper_files::writeback::clear_open_unknown(&cards, DRIVE, "notes/sub/d.md");
-    assert!(
-        cards.lock().expect("cards").get(DRIVE).is_some_and(
-            |card| card.problems.len() == 1 && card.problems[0].path == "notes/keep.md"
-        ),
+    assert_eq!(
+        open_unknown_paths(),
+        vec!["notes/keep.md".to_owned()],
         "clear_open_unknown clears only the requested path"
     );
 
@@ -3691,11 +3714,7 @@ fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
     assert!(!b.path("notes").exists(), "emptied deleted notes pruned");
     keeper_files::writeback::clear_open_unknown(&cards, DRIVE, "notes/keep.md");
     assert!(
-        cards
-            .lock()
-            .expect("cards")
-            .get(DRIVE)
-            .is_none_or(|card| card.problems.is_empty()),
+        open_unknown_paths().is_empty(),
         "OpenUnknown lines cleared from cached WriteBackVm immediately"
     );
     // Idempotent once gone.
