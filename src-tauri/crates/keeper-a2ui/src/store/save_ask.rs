@@ -63,19 +63,42 @@ fn is_name_char(c: char) -> bool {
             | '\u{00ab}'
             | '\u{00b4}'
             | '\u{00bb}'
+            | '\u{02b9}'..='\u{02bd}'
+            | '\u{02ca}'
+            | '\u{02cb}'
+            | '\u{02dd}'
+            | '\u{02ee}'
+            | '\u{02f4}'..='\u{02f6}'
+            | '\u{055a}'
+            | '\u{05f3}'
+            | '\u{05f4}'
             | '\u{2018}'..='\u{201f}'
             | '\u{2024}'..='\u{2026}'
             | '\u{2032}'..='\u{2037}'
             | '\u{2039}'
             | '\u{203a}'
+            | '\u{2057}'
+            | '\u{275b}'..='\u{2760}'
+            | '\u{2e42}'
             | '\u{3001}'..='\u{3003}'
             | '\u{300c}'..='\u{300f}'
+            | '\u{301d}'..='\u{301f}'
+            | '\u{309b}'
+            | '\u{a78b}'
+            | '\u{a78c}'
+            | '\u{fe41}'..='\u{fe44}'
             | '\u{ff01}'
+            | '\u{ff02}'
+            | '\u{ff07}'
             | '\u{ff0e}'
             | '\u{ff1a}'
             | '\u{ff1b}'
             | '\u{ff1f}'
             | '\u{ff40}'
+            | '\u{ff62}'
+            | '\u{ff63}'
+            | '\u{ff9e}'
+            | '\u{1f676}'..='\u{1f678}'
     )
 }
 
@@ -175,15 +198,18 @@ impl Store {
             live.heard(caller)?;
             let revision = live.row.revision;
             if !inner.is_save_ask_muted(id) {
-                inner.save_ask_seq = inner.save_ask_seq.saturating_add(1);
-                let ask = A2uiSaveAsk {
-                    seq: inner.save_ask_seq,
-                    name,
-                };
-                if let Some(live) = inner.surfaces.get_mut(id) {
-                    live.save_ask = Some(ask.clone());
+                let same = live.save_ask.as_ref().is_some_and(|a| a.name == name);
+                if !same {
+                    inner.save_ask_seq = inner.save_ask_seq.saturating_add(1);
+                    let ask = A2uiSaveAsk {
+                        seq: inner.save_ask_seq,
+                        name,
+                    };
+                    if let Some(live) = inner.surfaces.get_mut(id) {
+                        live.save_ask = Some(ask.clone());
+                    }
+                    self.emit_person(&save_ask_batch(id, revision, Some(ask)));
                 }
-                self.emit_person(&save_ask_batch(id, revision, Some(ask)));
             }
             Ok((
                 SaveAskOutput {

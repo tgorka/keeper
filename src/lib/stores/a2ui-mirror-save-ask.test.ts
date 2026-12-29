@@ -505,6 +505,78 @@ describe("empty-messages saveAsk batches never touch draft, revision, renderer, 
     expect(mirror.draft(ID)).toEqual({ note: "typed before resync fails" });
     expect(onTypedLost).not.toHaveBeenCalled();
   });
+
+  it("resyncFailed keeps the last buffered empty saveAsk batch for the next resync", async () => {
+    const manual = manualTransport();
+    const mirror = createA2uiMirror(manual.transport, { report: vi.fn(), now: () => 1_000 });
+    mirror.start();
+
+    manual.emit(createBatch(ID, 1, { turn: 5 }), { opening: true, openingId: 1 });
+    manual.finishOpening(1);
+    manual.answer("a2ui.typed_get", { surface_id: ID, typed: {}, turn: 5 });
+    await flush();
+
+    // First resync buffers two empty asks, then fails.
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      turn: 5,
+      messages: [
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state/status", value: "r3" } },
+      ],
+    });
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      messages: [],
+      saveAsk: { seq: 1, name: "First" },
+    });
+    mirror.receive({ surfaceId: ID, revision: 3, messages: [], saveAsk: { seq: 2, name: "Last" } });
+    manual.fail("a2ui.state_get", new Error("temporary outage"));
+    await flush();
+    expect(mirror.store.getState().surfaces[ID]?.resyncing).toBe(false);
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toBeNull();
+
+    // Next gap triggers another resync that succeeds: the last buffered ask applies!
+    mirror.receive({
+      surfaceId: ID,
+      revision: 4,
+      turn: 5,
+      messages: [
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state/status", value: "r4" } },
+      ],
+    });
+    manual.answer("a2ui.state_get", { surface_id: ID, revision: 4, value: { status: "r4" } });
+    await flush();
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(4);
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toEqual({ seq: 2, name: "Last" });
+
+    // A clear buffered during a failed resync also survives and clears on the next resync.
+    mirror.receive({
+      surfaceId: ID,
+      revision: 6,
+      turn: 5,
+      messages: [
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state/status", value: "r6" } },
+      ],
+    });
+    mirror.receive({ surfaceId: ID, revision: 6, messages: [] });
+    manual.fail("a2ui.state_get", new Error("second outage"));
+    await flush();
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toEqual({ seq: 2, name: "Last" });
+
+    mirror.receive({
+      surfaceId: ID,
+      revision: 7,
+      turn: 5,
+      messages: [
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state/status", value: "r7" } },
+      ],
+    });
+    manual.answer("a2ui.state_get", { surface_id: ID, revision: 7, value: { status: "r7" } });
+    await flush();
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toBeNull();
+  });
 });
 
 describe("memory transport saveAsk strictness (mirrors Rust)", () => {
@@ -525,6 +597,11 @@ describe("memory transport saveAsk strictness (mirrors Rust)", () => {
       "\u200b\u202e",
       "../..",
       "---",
+      "\u{275b}\u{275c}",
+      "\u{1f676}\u{1f677}",
+      "\u{fe41}\u{fe42}",
+      "\u{2e42}",
+      "\u{02b9}",
       "a".repeat(61),
       "\u{1f426}".repeat(57),
     ]) {
@@ -537,10 +614,14 @@ describe("memory transport saveAsk strictness (mirrors Rust)", () => {
       expect(caught?.reason, JSON.stringify(invalid)).toBe("a2ui_save_ask_name");
     }
 
-    // Valid name is cleaned and returned identically.
+    // Valid name is cleaned and returned identically; repeating the same name emits nothing new.
     const first = mem.agent.saveAsk(ID, "  \u202eBefore\n\tthe\u200b review\u{202c}  ");
     expect(first).toEqual({ surface_id: ID, status: "asked" });
-    expect(mirror.store.getState().surfaces[ID]?.saveAsk?.name).toBe("Before the review");
+    const firstAsk = mirror.store.getState().surfaces[ID]?.saveAsk;
+    expect(firstAsk?.name).toBe("Before the review");
+    const repeat = mem.agent.saveAsk(ID, "Before the review");
+    expect(repeat).toEqual(first);
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toEqual(firstAsk);
 
     // `a2ui.state_keep` clears standing ask and allows a later one.
     await mem.transport.call("a2ui.state_keep", { surface_id: ID });

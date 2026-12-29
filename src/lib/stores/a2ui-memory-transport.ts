@@ -60,7 +60,7 @@ const SAVE_ASK_NAME_MAX_BYTES = 224;
 const SAVE_ASK_NOT_NOW_CAP = 256;
 const SAVE_ASK_HIDDEN = /[\p{Default_Ignorable_Code_Point}\u2028-\u202e\ufff9-\ufffb]/gu;
 const SAVE_ASK_NON_NAME =
-  /^[\s\p{C}\p{Default_Ignorable_Code_Point}\u2800/\\()[\]{}<>:"'`|?*#%^&=,;.\-!\u00ab\u00b4\u00bb\u2018-\u201f\u2024-\u2026\u2032-\u2037\u2039\u203a\u3001-\u3003\u300c-\u300f\uff01\uff0e\uff1a\uff1b\uff1f\uff40]+$/u;
+  /^[\s\p{C}\p{Default_Ignorable_Code_Point}\p{Quotation_Mark}\u2800/\\()[\]{}<>:"'`|?*#%^&=,;.\-!\u00b4\u02b9-\u02bd\u02ca\u02cb\u02dd\u02ee\u02f4-\u02f6\u055a\u05f3\u05f4\u2024-\u2026\u2032-\u2037\u2057\u275b-\u2760\u3001-\u3003\u309b\ua78b\ua78c\uff01\uff0e\uff1a\uff1b\uff1f\uff40\uff9e\u{1f676}-\u{1f678}]+$/u;
 
 function validateSaveAskName(raw: string): string {
   const utf8Bytes = new TextEncoder().encode(raw).byteLength;
@@ -465,18 +465,21 @@ export function createMemoryA2uiTransport(
         throw notFound();
       }
       if (!saveAskNotNow.includes(surfaceId)) {
-        saveAskSeq += 1;
-        const ask: A2uiSaveAsk = {
-          seq: saveAskSeq,
-          ...(cleaned === undefined ? {} : { name: cleaned }),
-        };
-        surface.saveAsk = ask;
-        produce({
-          surfaceId,
-          revision: surface.revision,
-          messages: [],
-          saveAsk: { ...ask },
-        });
+        const same = surface.saveAsk !== undefined && surface.saveAsk.name === cleaned;
+        if (!same) {
+          saveAskSeq += 1;
+          const ask: A2uiSaveAsk = {
+            seq: saveAskSeq,
+            ...(cleaned === undefined ? {} : { name: cleaned }),
+          };
+          surface.saveAsk = ask;
+          produce({
+            surfaceId,
+            revision: surface.revision,
+            messages: [],
+            saveAsk: { ...ask },
+          });
+        }
       }
       return { surface_id: surfaceId, status: "asked" };
     },

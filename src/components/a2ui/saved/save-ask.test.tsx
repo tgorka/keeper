@@ -85,7 +85,7 @@ async function mountStrip() {
   resetA2uiAppForTest(store.transport);
   startA2uiSurfaces();
   panelsStore.getState().presentPanel({ kind: "a2ui", surfaceId: BIRDS_ID });
-  render(
+  const mounted = render(
     <>
       <PanelStrip />
       <Toaster />
@@ -93,6 +93,7 @@ async function mountStrip() {
   );
   await screen.findByText("North hide");
   await screen.findByRole("button", { name: /^Saved states \d/ });
+  return mounted;
 }
 
 async function mountSlotted() {
@@ -174,6 +175,40 @@ describe("quiet save ask sign at the panel", () => {
     act(() => setPrincipalForTest("ben@harbor.test"));
     await waitFor(() => expect(askBanner()).not.toBeNull());
     expect(askBanner()).toHaveTextContent(SAVE_ASK_SENTENCE);
+    expect(srStatus()?.textContent).toBe("");
+  });
+
+  it("announces politely when an ask was cleared and asked anew while the bar was away", async () => {
+    const firstMount = await mountStrip();
+    act(() => {
+      store.agent.saveAsk(BIRDS_ID, "First ask");
+    });
+    await waitFor(() => expect(srStatus()?.textContent).toBe(SAVE_ASK_SENTENCE));
+
+    // Leave the panel while the ask still stands, clear it while away, then ask anew.
+    firstMount.unmount();
+    await store.transport.call("a2ui.save_ask_clear", { surface_id: BIRDS_ID, not_now: false });
+    store.agent.saveAsk(BIRDS_ID, "Fresh ask while away");
+
+    // Returning to the panel announces the fresh ask politely.
+    const secondMount = render(
+      <>
+        <PanelStrip />
+        <Toaster />
+      </>,
+    );
+    await waitFor(() => expect(askBanner()).not.toBeNull());
+    await waitFor(() => expect(srStatus()?.textContent).toBe(SAVE_ASK_SENTENCE));
+
+    // Leaving and returning while that same ask STILL stands does not re-announce.
+    secondMount.unmount();
+    render(
+      <>
+        <PanelStrip />
+        <Toaster />
+      </>,
+    );
+    await waitFor(() => expect(askBanner()).not.toBeNull());
     expect(srStatus()?.textContent).toBe("");
   });
 
@@ -262,10 +297,11 @@ describe("proposed name in 1.5's save form and clearing on save", () => {
     expect(nameInput.value).toMatch(/^Saved at \d{2}\.\d{2}$/);
     const defaultName = nameInput.value;
 
-    // Agent's proposal stands beside it in quotes inside <bdi> with Use this name.
+    // Agent's proposal stands beside it in quotes inside <bdi> with overflow-hidden and Use this name.
     expect(within(openedForm).getByText(/The agent suggests/)).toBeInTheDocument();
     const bdi = openedForm.querySelector("bdi.italic");
     expect(bdi?.textContent).toBe("Dawn count");
+    expect(bdi?.parentElement).toHaveClass("overflow-hidden");
 
     // Agent tries to bait-and-switch the proposed name while the form is open: frozen to Dawn count!
     act(() => {

@@ -744,7 +744,11 @@ export function createA2uiMirror(
       }
     }
     if (deleted < 0) {
-      const kept = buffered.filter(definesSurface);
+      const lastEmpty = buffered.reduce(
+        (found, batch, index) => (batch.messages.length === 0 ? index : found),
+        -1,
+      );
+      const kept = buffered.filter((batch, index) => definesSurface(batch) || index === lastEmpty);
       if (kept.length > 0 && entry !== undefined) {
         buffers.set(surfaceId, kept);
       }

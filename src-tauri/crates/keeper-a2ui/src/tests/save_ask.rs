@@ -225,6 +225,13 @@ fn proposed_name_bounds_and_cleaning() {
         "...",
         "'''",
         "\u{201c}\u{201d}",
+        "\u{275b}\u{275c}",
+        "\u{275d}\u{275e}\u{275f}\u{2760}",
+        "\u{1f676}\u{1f677}\u{1f678}",
+        "\u{fe41}\u{fe42}\u{fe43}\u{fe44}",
+        "\u{301d}\u{301e}\u{301f}",
+        "\u{2e42}",
+        "\u{02b9}\u{02ba}\u{055a}\u{05f3}\u{a78b}\u{ff02}\u{ff62}\u{ff9e}",
         "!?:",
         &too_many_chars,
         &too_many_with_hidden,
@@ -960,4 +967,166 @@ fn save_ask_survives_patch_and_live_upsert_and_goes_with_panel() {
     draw(&store, "orders", Some(&token));
     let redrawn = drain(&mut watch).remove(0);
     assert_eq!(redrawn.save_ask, None);
+}
+
+/// Repeating `a2ui.save_ask` with the exact same name (or both `None`) tells
+/// nobody anew, and an open `agent_watch` sees nothing across `save_ask`,
+/// `state_keep`, and `save_ask_clear` (`not_now: false` and `true`).
+#[test]
+fn same_ask_is_silent_and_agent_watch_stays_silent_across_keep_and_clear() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let token = draw(&store, "orders", None).expect("token");
+
+    let mut person_watch = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("person watch");
+    let mut agent_watch = store
+        .watch(
+            Caller::Agent,
+            StateWatchInput {
+                surface_id: Some("orders".to_owned()),
+                owner_token: Some(token.clone()),
+            },
+        )
+        .expect("agent watch");
+    let _ = drain(&mut person_watch);
+    let _ = drain(&mut agent_watch);
+
+    let patch_control = |label: &str| {
+        store
+            .state_patch(
+                Caller::Agent,
+                StatePatchInput {
+                    surface_id: "orders".to_owned(),
+                    owner_token: Some(token.clone()),
+                    patches: vec![StatePatch {
+                        path: "/state/title".to_owned(),
+                        value: json!(label),
+                    }],
+                },
+            )
+            .expect("control patch");
+    };
+
+    // 1. Ask with `None`, then repeat `None`: second call emits nothing even to person.
+    let a1 = store
+        .save_ask(Caller::Agent, ask(&store, "orders", Some(&token), None))
+        .expect("first none");
+    let first_batches = drain(&mut person_watch);
+    assert_eq!(first_batches.len(), 1);
+    let first_seq = first_batches[0].save_ask.as_ref().expect("ask").seq;
+    let a2 = store
+        .save_ask(Caller::Agent, ask(&store, "orders", Some(&token), None))
+        .expect("repeat none");
+    assert_eq!(a2, a1);
+    assert!(drain(&mut person_watch).is_empty());
+    assert!(drain(&mut agent_watch).is_empty());
+
+    // 2. Ask with a name, then repeat with an equivalent raw string that cleans to the same name.
+    store
+        .save_ask(
+            Caller::Agent,
+            ask(&store, "orders", Some(&token), Some("Dawn count")),
+        )
+        .expect("named ask");
+    let named_batches = drain(&mut person_watch);
+    assert_eq!(named_batches.len(), 1);
+    let named_seq = named_batches[0].save_ask.as_ref().expect("named").seq;
+    assert_eq!(named_seq, first_seq + 1);
+    let a3 = store
+        .save_ask(
+            Caller::Agent,
+            ask(
+                &store,
+                "orders",
+                Some(&token),
+                Some("  \u{200b}Dawn\tcount  "),
+            ),
+        )
+        .expect("repeat same cleaned name");
+    assert_eq!(a3, a1);
+    assert!(drain(&mut person_watch).is_empty());
+    assert!(drain(&mut agent_watch).is_empty());
+
+    // Positive control: a different name DOES notify person (and still not agent).
+    store
+        .save_ask(
+            Caller::Agent,
+            ask(&store, "orders", Some(&token), Some("Evening count")),
+        )
+        .expect("new name");
+    let changed_batches = drain(&mut person_watch);
+    assert_eq!(changed_batches.len(), 1);
+    assert_eq!(
+        changed_batches[0]
+            .save_ask
+            .as_ref()
+            .and_then(|a| a.name.as_deref()),
+        Some("Evening count")
+    );
+    assert!(drain(&mut agent_watch).is_empty());
+
+    // 3. `state_keep`: person sees clear batch, open `agent_watch` sees nothing until control patch.
+    store
+        .state_keep(&StateKeepInput {
+            surface_id: "orders".to_owned(),
+        })
+        .expect("state_keep");
+    let kept_person = drain(&mut person_watch);
+    assert_eq!(kept_person.len(), 1);
+    assert!(kept_person[0].messages.is_empty());
+    assert_eq!(kept_person[0].save_ask, None);
+    assert!(drain(&mut agent_watch).is_empty());
+    patch_control("after-keep");
+    let _ = drain(&mut person_watch);
+    let agent_after_keep = drain(&mut agent_watch);
+    assert_eq!(agent_after_keep.len(), 1);
+    assert!(!agent_after_keep[0].messages.is_empty());
+    assert_eq!(agent_after_keep[0].save_ask, None);
+
+    // 4. `save_ask_clear { not_now: false }`: person sees clear batch, open `agent_watch` sees nothing.
+    store
+        .save_ask(
+            Caller::Agent,
+            ask(&store, "orders", Some(&token), Some("Before drive save")),
+        )
+        .expect("ask before clear false");
+    let _ = drain(&mut person_watch);
+    store
+        .save_ask_clear(clear("orders", false))
+        .expect("clear false");
+    let clear_false_person = drain(&mut person_watch);
+    assert_eq!(clear_false_person.len(), 1);
+    assert!(clear_false_person[0].messages.is_empty());
+    assert_eq!(clear_false_person[0].save_ask, None);
+    assert!(drain(&mut agent_watch).is_empty());
+    patch_control("after-clear-false");
+    let _ = drain(&mut person_watch);
+    let agent_after_false = drain(&mut agent_watch);
+    assert_eq!(agent_after_false.len(), 1);
+    assert!(!agent_after_false[0].messages.is_empty());
+
+    // 5. `save_ask_clear { not_now: true }`: person sees clear batch, open `agent_watch` sees nothing.
+    store
+        .save_ask(
+            Caller::Agent,
+            ask(&store, "orders", Some(&token), Some("Before not now")),
+        )
+        .expect("ask before clear true");
+    let _ = drain(&mut person_watch);
+    store
+        .save_ask_clear(clear("orders", true))
+        .expect("clear true");
+    let clear_true_person = drain(&mut person_watch);
+    assert_eq!(clear_true_person.len(), 1);
+    assert!(clear_true_person[0].messages.is_empty());
+    assert_eq!(clear_true_person[0].save_ask, None);
+    assert!(drain(&mut agent_watch).is_empty());
+    patch_control("after-clear-true");
+    let _ = drain(&mut person_watch);
+    let agent_after_true = drain(&mut agent_watch);
+    assert_eq!(agent_after_true.len(), 1);
+    assert!(!agent_after_true[0].messages.is_empty());
 }

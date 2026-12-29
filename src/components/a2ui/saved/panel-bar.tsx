@@ -29,7 +29,7 @@ import { shownName } from "@/lib/stores/a2ui/saved-names";
 import { logSaved, savedIn, whyNot } from "@/lib/stores/a2ui/saved-states";
 import { unsentOf } from "@/lib/stores/a2ui/unsent";
 import { a2uiApp, a2uiCall } from "@/lib/stores/a2ui-app";
-import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
+import { type A2uiMirror, useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { type PanelSubject, tellSubject } from "@/lib/stores/a2ui-stone";
 import { cn } from "@/lib/utils";
 import { useGate } from "./gate";
@@ -45,13 +45,23 @@ export const UNHEARD_SENTENCE = "No agent is listening to this panel.";
 export const SAVE_ASK_SENTENCE = "The agent asks to save this panel.";
 
 /** Surface ids whose standing save ask was already announced politely, scoped to each mirror store. */
-const announcedAsksByStore = new WeakMap<object, Set<string>>();
+const announcedAsksByStore = new WeakMap<A2uiMirror["store"], Set<string>>();
 
-function announcedAsksFor(store: object): Set<string> {
+function announcedAsksFor(store: A2uiMirror["store"]): Set<string> {
   let set = announcedAsksByStore.get(store);
   if (set === undefined) {
     set = new Set();
     announcedAsksByStore.set(store, set);
+    const tracked = set;
+    // Clear the announcement mark as soon as an ask ends in the store, even while the bar is unmounted.
+    store.subscribe(({ surfaces }) => {
+      for (const id of [...tracked]) {
+        const entry = surfaces[id];
+        if (entry === undefined || entry.unheard || entry.saveAsk === null) {
+          tracked.delete(id);
+        }
+      }
+    });
   }
   return set;
 }
@@ -179,16 +189,6 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
       setAnnouncedAsk(true);
     }
   }, [app.store, hasAsk, surfaceId]);
-  useEffect(
-    () => () => {
-      // Keep the announcement marker across a principal-switch remount while the ask still stands,
-      // but clear it when the panel or its ask is gone so a later ask announces again.
-      if (app.store.getState().surfaces[surfaceId]?.saveAsk == null) {
-        announcedAsksFor(app.store).delete(surfaceId);
-      }
-    },
-    [app.store, surfaceId],
-  );
 
   const kind = view?.kind ?? null;
   const beside = layout === "panel" && width >= BESIDE_FROM;

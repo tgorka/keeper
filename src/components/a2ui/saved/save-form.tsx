@@ -736,7 +736,7 @@ export function SaveForm({
               />
               {suggestedName !== null && (
                 <div className="flex flex-wrap items-center gap-2 text-meta text-muted-foreground">
-                  <span className="min-w-0 break-words">
+                  <span className="min-w-0 overflow-hidden break-words">
                     The agent suggests “<bdi className="font-normal italic">{suggestedName}</bdi>”.
                   </span>
                   <Button
