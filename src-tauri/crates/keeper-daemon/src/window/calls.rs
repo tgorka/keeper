@@ -2277,7 +2277,8 @@ fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSy
         Vec<(String, String, Option<Writes>)>,
         HashMap<String, String>,
     ) = {
-        let domains_vm = hq.domains().borrow();
+        let domains_rx = hq.domains();
+        let domains_vm = domains_rx.borrow();
         let held = domains_vm
             .domains
             .iter()
