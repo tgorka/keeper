@@ -59,6 +59,11 @@ fn surface<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Surface, D::Error>
 #[cfg(test)]
 type Script = std::sync::Mutex<std::collections::VecDeque<(&'static str, Value, Value)>>;
 
+pub(super) enum ContextError {
+    Unavailable,
+    Fetching(String),
+}
+
 pub(super) struct ContextDoor {
     #[cfg(test)]
     script: Option<Script>,
@@ -133,8 +138,8 @@ impl ContextDoor {
         (!self.closed.load(Ordering::Acquire)).then_some(())
     }
 
-    async fn bound_call(&self, operation: &str, input: Value) -> Option<Value> {
-        self.current()?;
+    async fn bound_call(&self, operation: &str, input: Value) -> Result<Value, ContextError> {
+        self.current().ok_or(ContextError::Unavailable)?;
         #[cfg(test)]
         if let Some(script) = &self.script {
             let (name, request, row) = script
@@ -144,19 +149,38 @@ impl ContextDoor {
                 .expect("unexpected call");
             assert_eq!(operation, name);
             assert_eq!(input, request);
-            self.current()?;
-            return Some(row);
+            self.current().ok_or(ContextError::Unavailable)?;
+            return Ok(row);
         }
         let result = self.door.call(operation, input, Detail::Full).await;
-        self.current()?;
-        result.ok()
+        self.current().ok_or(ContextError::Unavailable)?;
+        match result {
+            Ok(value) => Ok(value),
+            Err(error)
+                if matches!(
+                    error.reason.as_deref(),
+                    Some(keeper_private::BEHIND | "marks_moved")
+                ) =>
+            {
+                Err(ContextError::Fetching(error.message))
+            }
+            Err(_) => Err(ContextError::Unavailable),
+        }
     }
 
+    #[cfg(test)]
     async fn read(&self, request: CallToolRequestParams) -> Option<CallToolResult> {
+        self.read_checked(request).await.ok()
+    }
+
+    async fn read_checked(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResult, ContextError> {
         if super::surface::ensure_declared(request.name.as_ref()).is_err() {
-            return None;
+            return Err(ContextError::Unavailable);
         }
-        self.current()?;
+        self.current().ok_or(ContextError::Unavailable)?;
         match self.binding.surface {
             Surface::Graph => return self.graph(request).await,
             Surface::View => return self.view(request).await,
@@ -166,13 +190,16 @@ impl ContextDoor {
             Surface::Evidence | Surface::Memory => return self.evidence(request).await,
             Surface::File => {}
         }
-        let args = request.arguments?;
+        let args = request.arguments.ok_or(ContextError::Unavailable)?;
         if request.name != "context_read" || args.len() != 1 {
-            return None;
+            return Err(ContextError::Unavailable);
         }
-        let entry = args.get("entry_id")?.as_str()?;
+        let entry = args
+            .get("entry_id")
+            .and_then(Value::as_str)
+            .ok_or(ContextError::Unavailable)?;
         if !valid_id(entry) {
-            return None;
+            return Err(ContextError::Unavailable);
         }
         let input = ContextReadInput {
             target: DomainTarget {
@@ -183,9 +210,10 @@ impl ContextDoor {
             entry_id: entry.to_owned(),
         };
         let row = self.bound_call("files.context_read", json!(input)).await?;
-        let answer: ContextReadAnswer = serde_json::from_value(row).ok()?;
+        let answer: ContextReadAnswer =
+            serde_json::from_value(row).map_err(|_| ContextError::Unavailable)?;
         if !answer.matches(&input) {
-            return None;
+            return Err(ContextError::Unavailable);
         }
         // Hold the verified result locally. Only the original source identity
         // goes back to the daemon, never any excerpt or caller-supplied revision.
@@ -197,7 +225,11 @@ impl ContextDoor {
             content_id: answer.citation.content_id.clone(),
         };
         let decision = self.bound_call("files.context_check", json!(check)).await?;
-        ContextCheckAnswer::positive(&decision).then(|| CallToolResult::structured(json!(answer)))
+        if ContextCheckAnswer::positive(&decision) {
+            Ok(CallToolResult::structured(json!(answer)))
+        } else {
+            Err(ContextError::Unavailable)
+        }
     }
 }
 
@@ -259,12 +291,15 @@ impl ServerHandler for ContextDoor {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        Ok(self
-            .read(request)
-            .await
-            .unwrap_or_else(|| {
+        let result = match self.read_checked(request).await {
+            Ok(result) => result,
+            Err(ContextError::Fetching(message)) => {
+                CallToolResult::error(vec![ContentBlock::text(message)])
+            }
+            Err(ContextError::Unavailable) => {
                 CallToolResult::error(vec![ContentBlock::text("Context unavailable")])
-            })
-            .into())
+            }
+        };
+        Ok(result.into())
     }
 }

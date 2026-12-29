@@ -122,20 +122,30 @@ fn bring(args: &Args, mirror: &MirrorArgs) -> Result<Value, Value> {
         arrived(&source, &files, &mirror.drive, wait)?;
         // The server took this client id for the token's. Whoever pairs a device gets one that
         // begins with their own name, and a runner's name alone begins so.
-        if !args.client.starts_with(RUNNER) {
+        let (files, gated) = if !args.client.starts_with(RUNNER) {
             let door = shut::door_over(
                 &args.state,
                 &args.url,
                 std::slice::from_ref(&source),
                 Some(&token),
             );
-            let unknown = |e: keeper_ports::ReplicaError| failure("replica", &e.to_string());
+            let unknown = |e: keeper_ports::ReplicaError| match &e {
+                keeper_ports::ReplicaError::Remote { code, message, .. }
+                    if code == keeper_private::BEHIND =>
+                {
+                    failure(code, message)
+                }
+                _ => failure("replica", &e.to_string()),
+            };
+            let was = shut::whole(&door, &args.url, &source, None)
+                .map_err(|e| failure(&e.reason, &e.detail))?;
             door.read_drive(&args.url, &source, &mirror.drive, READS)
                 .map_err(unknown)?;
+            let behind = files.behind(&door);
             // By its path: under its id a file that was deleted there would count as well.
-            let (drive, path) = files
+            let (drive, path) = behind
                 .resolve(&keeper_files::Target::Entry(mirror.to.clone()))
-                .and_then(|folder| files.path_of(&folder))
+                .and_then(|folder| behind.path_of(&folder))
                 .map_err(|e| files_failure(&e))?;
             let folder = json!({"drive": drive, "path": path});
             if door
@@ -145,12 +155,32 @@ fn bring(args: &Args, mirror: &MirrorArgs) -> Result<Value, Value> {
                 let refused = shut::refused();
                 return Err(failure(&refused.reason, &refused.detail));
             }
-        }
+            (behind, Some((door, was)))
+        } else {
+            (files, None)
+        };
         let report = files
             .mirror(&mirror.drive, &mirror.to, &list, &beside)
             .map_err(|e| files_failure(&e))?;
         let mut answer = json!(report);
         answer["ok"] = json!(true);
+        if let Some((door, was)) = gated {
+            // Mirror already committed: return the filtered report when
+            // settled, or seal it rather than falsely refusing a completed write.
+            let settled = door
+                .left_out(&args.url, &source, std::time::Duration::ZERO)
+                .ok()
+                .flatten()
+                .filter(|now| was.covers(now) && was.is_unbroken(now));
+            answer = if settled.is_some() {
+                door.without(&args.url, &source, answer)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({"ok": true}))
+            } else {
+                json!({"ok": true})
+            };
+        }
         Ok(answer)
     })();
     source.replica.close();
