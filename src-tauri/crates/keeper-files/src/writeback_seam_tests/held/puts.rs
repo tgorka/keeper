@@ -1140,7 +1140,7 @@ fn a_power_cut_while_waiting_in_laid_by_holds_and_protects_last_copy_on_rejoin()
         assert_eq!(here.to_check(), ["a.md"], "torn file held after walk");
         assert_eq!(
             here.dev.files.local.last_copies().unwrap(),
-            vec![(a.clone(), cid(MINE))],
+            std::collections::HashSet::from([(a.clone(), cid(MINE))]),
             "restored Replace put protected as last_copy despite wiped seen table"
         );
 

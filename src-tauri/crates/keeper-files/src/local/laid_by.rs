@@ -2198,7 +2198,7 @@ mod tests {
         );
         assert_eq!(
             reopened.last_copies().expect("last_copies"),
-            vec![("e-last".to_owned(), "sha256:last".to_owned())]
+            HashSet::from([("e-last".to_owned(), "sha256:last".to_owned())])
         );
         let remembered = reopened.remembered_holds().expect("remembered");
         assert_eq!(remembered.len(), 1);
