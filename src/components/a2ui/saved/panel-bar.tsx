@@ -129,6 +129,10 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
   const bar = useRef<HTMLFieldSetElement>(null);
   const save = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLButtonElement>(null);
+  const askBox = useRef<HTMLDivElement>(null);
+  const notNowBtn = useRef<HTMLButtonElement>(null);
+  const askHadFocus = useRef(false);
+  const restoreNotNow = useRef(false);
   const alive = useRef(false);
   useLayoutEffect(() => {
     alive.current = true;
@@ -147,8 +151,22 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
     if (hasAsk && !wasAsking.current) {
       askShownAt.current = Date.now();
     }
+    if (!hasAsk && wasAsking.current && askHadFocus.current) {
+      askHadFocus.current = false;
+      if (document.activeElement === document.body) {
+        bar.current?.focus({ preventScroll: true });
+      }
+    }
     wasAsking.current = hasAsk;
   }, [hasAsk]);
+  useLayoutEffect(() => {
+    if (clearingAsk || !restoreNotNow.current) return;
+    restoreNotNow.current = false;
+    const active = document.activeElement;
+    if (active === bar.current || active === document.body) {
+      notNowBtn.current?.focus({ preventScroll: true });
+    }
+  }, [clearingAsk]);
   useEffect(() => {
     const announced = announcedAsksFor(app.store);
     if (!hasAsk) {
@@ -229,18 +247,19 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
   const clearAsk = async (event: ReactMouseEvent<HTMLButtonElement>) => {
     if (meantForAnother(askShownAt.current, event) || clearingAsk) return;
     const byKeyboard = event.detail === 0;
+    const hadAskFocus = askBox.current?.contains(document.activeElement) === true || byKeyboard;
+    if (hadAskFocus) {
+      // Move focus off `Save…`/`Not now` before both disable on commit so Chromium/WebKit never blur to body.
+      bar.current?.focus({ preventScroll: true });
+    }
     setClearingAsk(true);
     try {
       await a2uiCall("a2ui.save_ask_clear", { surface_id: surfaceId, not_now: true });
-      if (alive.current && byKeyboard) {
-        requestAnimationFrame(() => {
-          if (document.activeElement === document.body) bar.current?.focus({ preventScroll: true });
-        });
-      }
     } catch (error: unknown) {
       logSaved("a2ui.save_ask_clear", error);
       if (alive.current) {
         say({ text: whyNot(error, "keeper could not dismiss that request.") });
+        if (hadAskFocus) restoreNotNow.current = true;
       }
     } finally {
       if (alive.current) setClearingAsk(false);
@@ -330,7 +349,16 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
       </span>
       {hasAsk && (
         <div
+          ref={askBox}
           data-save-ask=""
+          onFocusCapture={() => {
+            askHadFocus.current = true;
+          }}
+          onBlurCapture={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+              askHadFocus.current = false;
+            }
+          }}
           className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-1.5 text-sm text-muted-foreground"
         >
           <span className="min-w-0 flex-1 break-words">{SAVE_ASK_SENTENCE}</span>
@@ -345,6 +373,7 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
               Save…
             </Button>
             <Button
+              ref={notNowBtn}
               type="button"
               variant="ghost"
               size="sm"

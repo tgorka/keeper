@@ -300,13 +300,24 @@ describe("proposed name in 1.5's save form and clearing on save", () => {
     const nameInput2 = within(form2).getByLabelText<HTMLInputElement>("State name");
     expect(nameInput2.value).toMatch(/^Saved at \d{2}\.\d{2}$/);
     const useBtn = within(form2).getByRole("button", { name: "Use this name" });
+    useBtn.focus();
+    expect(document.activeElement).toBe(useBtn);
     await act(async () => {
-      fireEvent.click(useBtn);
+      fireEvent.click(useBtn, { detail: 0 });
     });
-    // Copies into field without submitting the form.
+    // Copies into field without submitting, moves focus off the now-disabled button to the input with caret at the end.
     expect(nameInput2.value).toBe("After sunrise");
     expect(useBtn).toBeDisabled();
+    expect(document.activeElement).toBe(nameInput2);
+    expect(nameInput2.selectionStart).toBe("After sunrise".length);
+    expect(nameInput2.selectionEnd).toBe("After sunrise".length);
     expect(within(form2).getByRole("button", { name: "Save state" })).toBeEnabled();
+
+    // Direct focus into State name still selects all (1.5 behavior preserved).
+    nameInput2.blur();
+    fireEvent.focus(nameInput2);
+    expect(nameInput2.selectionStart).toBe(0);
+    expect(nameInput2.selectionEnd).toBe("After sunrise".length);
 
     await act(async () => {
       fireEvent.click(within(form2).getByRole("button", { name: "Save state" }));
@@ -450,11 +461,99 @@ describe("Not now, failures, unheard panels, and silence in River and Places", (
       store.agent.saveAsk(BIRDS_ID, "Before adopt");
     });
     await waitFor(() => expect(askBanner()).not.toBeNull());
+    // Ask disappears while focus sits on Save… (adopted from another device): focus moves to bar instead of body.
+    const saveAskBtn = within(askBanner() as HTMLElement).getByRole("button", { name: "Save…" });
+    saveAskBtn.focus();
+    expect(document.activeElement).toBe(saveAskBtn);
     act(() => {
       store.agent.adopt(BIRDS_ID);
     });
     await screen.findByText(UNHEARD_SENTENCE);
     expect(askBanner()).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("group", { name: "This panel’s state" }));
+  });
+
+  it("moves focus off disabled Save… and Not now while clearing runs, restores Not now on failure, and respects user focus move", async () => {
+    await mountStrip();
+    act(() => {
+      store.agent.saveAsk(BIRDS_ID, "Focus guard");
+    });
+    const banner = await waitFor(() => {
+      const found = askBanner();
+      if (found === null) throw new Error("no banner");
+      return found;
+    });
+    const bar = screen.getByRole("group", { name: "This panel’s state" });
+    const saveAskBtn = within(banner).getByRole("button", { name: "Save…" });
+    const notNowBtn = within(banner).getByRole("button", { name: "Not now" });
+    const field = screen.getByLabelText("Field note");
+
+    const realCall = store.transport.call;
+    let releaseClear: ((err?: Error) => void) | null = null;
+    store.transport.call = (op, input) => {
+      if (op === "a2ui.save_ask_clear") {
+        return new Promise((resolve, reject) => {
+          releaseClear = (err?: Error) => {
+            if (err) reject(err);
+            else void realCall(op, input).then(resolve, reject);
+          };
+        });
+      }
+      return realCall(op, input);
+    };
+
+    nowMs += RIPE_MS + 50;
+
+    // 1. Keyboard press on Not now -> while clearing runs, both buttons disable and focus is on bar (not disabled button).
+    notNowBtn.focus();
+    expect(document.activeElement).toBe(notNowBtn);
+    act(() => {
+      fireEvent.click(notNowBtn, { detail: 0 });
+    });
+    expect(saveAskBtn).toBeDisabled();
+    expect(notNowBtn).toBeDisabled();
+    expect(document.activeElement).toBe(bar);
+
+    // Failure re-enables both buttons and returns focus to Not now so the person can retry or leave.
+    await act(async () => {
+      releaseClear?.(new Error("boom"));
+      await Promise.resolve();
+    });
+    await screen.findByText("keeper could not dismiss that request.");
+    expect(saveAskBtn).toBeEnabled();
+    expect(notNowBtn).toBeEnabled();
+    expect(document.activeElement).toBe(notNowBtn);
+
+    // 2. If the user moves focus elsewhere while clearing is in flight, a failure does NOT steal focus back.
+    act(() => {
+      fireEvent.click(notNowBtn, { detail: 0 });
+    });
+    expect(document.activeElement).toBe(bar);
+    field.focus();
+    expect(document.activeElement).toBe(field);
+    await act(async () => {
+      releaseClear?.(new Error("boom again"));
+      await Promise.resolve();
+    });
+    expect(notNowBtn).toBeEnabled();
+    expect(document.activeElement).toBe(field);
+
+    // 3. Focus sits on Save… when Not now runs -> focus moves off Save… before it disables, and stays on bar on success.
+    saveAskBtn.focus();
+    expect(document.activeElement).toBe(saveAskBtn);
+    act(() => {
+      fireEvent.click(notNowBtn, { detail: 1 });
+    });
+    expect(saveAskBtn).toBeDisabled();
+    expect(notNowBtn).toBeDisabled();
+    expect(document.activeElement).toBe(bar);
+
+    await act(async () => {
+      releaseClear?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(askBanner()).toBeNull());
+    expect(document.activeElement).toBe(bar);
   });
 
   it("says nothing of save_ask in River's open surfaces stone or Places", async () => {

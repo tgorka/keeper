@@ -195,6 +195,8 @@ export function SaveForm({
   const origin = useStore(a2uiApp().store, ({ surfaces }) => surfaces[surfaceId]?.origin ?? null);
   const first = useRef<HTMLSelectElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const caretAtEnd = useRef(false);
   const id = useId();
   const { reload, panelId } = states;
 
@@ -205,6 +207,15 @@ export function SaveForm({
       alive.current = false;
     };
   }, []);
+  useLayoutEffect(() => {
+    if (!caretAtEnd.current) return;
+    caretAtEnd.current = false;
+    const input = nameInput.current;
+    if (input === null) return;
+    input.focus();
+    const end = name.length;
+    input.setSelectionRange(end, end);
+  }, [name]);
   const show = (next: Asked, choice = "") => {
     setAsked(next);
     setChosen(choice);
@@ -714,10 +725,13 @@ export function SaveForm({
             <div className="flex flex-col gap-1.5">
               <Label htmlFor={`${id}-name`}>State name</Label>
               <Input
+                ref={nameInput}
                 id={`${id}-name`}
                 value={name}
                 maxLength={60}
-                onFocus={(event) => event.target.select()}
+                onFocus={(event) => {
+                  if (!caretAtEnd.current) event.target.select();
+                }}
                 onChange={(event) => changed(setName)(event.target.value)}
               />
               {suggestedName !== null && (
@@ -730,7 +744,12 @@ export function SaveForm({
                     variant="outline"
                     size="sm"
                     disabled={saving || name === suggestedName}
-                    onClick={() => changed(setName)(suggestedName)}
+                    onClick={() => {
+                      caretAtEnd.current = true;
+                      // Move focus off `Use this name` before React disables it on commit so Chromium/WebKit never blur to body.
+                      nameInput.current?.focus();
+                      changed(setName)(suggestedName);
+                    }}
                   >
                     Use this name
                   </Button>
