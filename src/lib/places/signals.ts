@@ -474,7 +474,7 @@ async function findDriveFolders(vm: DrivesSyncVm): Promise<boolean> {
   for (const { domain, drives } of vm.domains) {
     for (const drive of drives) {
       if (deletedStillHereOf(domain, drive).length > 0) {
-        active.set(driveFolderKey(domain, drive), { domain, drive: drive.drive });
+        active.set(driveFolderKey(domain, drive.drive), { domain, drive: drive.drive });
       }
     }
   }
