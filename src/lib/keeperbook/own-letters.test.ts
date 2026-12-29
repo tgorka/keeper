@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { actBetween, type PageAct, replay } from "./acts";
 import { parsePage } from "./format";
+import { ownAmong, typedOn } from "./own-letters";
 import { createPageModel } from "./page-model";
 import { plainWords } from "./sanitize";
 import type { KeptJournal } from "./session/journal-store";
