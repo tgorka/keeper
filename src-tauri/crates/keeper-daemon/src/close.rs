@@ -71,7 +71,7 @@ fn counts(domain: DomainQueues, window: &Window) -> WaitingChanges {
     let files = queued
         .as_ref()
         .and_then(|queued| u32::try_from(queued.len()).ok());
-    let requests: BTreeSet<String> = queued.unwrap_or_default();
+    let requests: BTreeSet<String> = queued.into_iter().flatten().collect();
     // What was written here for no server is in no drive.
     let folders = domain
         .name

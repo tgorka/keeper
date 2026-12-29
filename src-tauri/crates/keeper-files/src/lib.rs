@@ -341,20 +341,28 @@ impl Layout {
 
     /// Request ids of puts waiting to be sent in this domain's state directory, including any still
     /// laid by from an interrupted rejoin. Reads `laid-by/` before the active queue so a put moving
-    /// back in `LaidBy::give_back` is never missed or double-counted. Read-only: creates no file
-    /// and takes no lock.
-    pub fn waiting_file_requests(&self) -> Result<std::collections::BTreeSet<String>, FilesError> {
-        let mut ids = std::collections::BTreeSet::new();
-        if let Some(state) = self.queue_file.parent() {
-            ids.extend(local::laid_by::waiting_requests_under(state)?);
+    /// back in `LaidBy::give_back` is never missed or double-counted, without collapsing entries in
+    /// the active queue. Read-only: creates no file and takes no lock.
+    pub fn waiting_file_requests(&self) -> Result<Vec<String>, FilesError> {
+        let laid = match self.queue_file.parent() {
+            Some(state) => local::laid_by::waiting_requests_under(state)?,
+            None => Vec::new(),
+        };
+        let mut active: Vec<String> = queue::Queue::new(self.queue_file.clone())
+            .load()?
+            .into_iter()
+            .filter(|put| !put.landed)
+            .map(|put| put.request_id)
+            .collect();
+        if !laid.is_empty() {
+            let active_ids: HashSet<String> = active.iter().cloned().collect();
+            for id in laid {
+                if !active_ids.contains(&id) {
+                    active.push(id);
+                }
+            }
         }
-        let puts = queue::Queue::new(self.queue_file.clone()).load()?;
-        ids.extend(
-            puts.into_iter()
-                .filter(|put| !put.landed)
-                .map(|put| put.request_id),
-        );
-        Ok(ids)
+        Ok(active)
     }
 
     /// [`Self::live_draft_count`], plus any live drafts still laid by under this domain's state
