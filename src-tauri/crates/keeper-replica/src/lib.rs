@@ -41,7 +41,7 @@ use syncular_client::native_transport::{HostTransport, Inbound};
 use syncular_client::{
     BlobDownload, BlobUploadGrant, ClientLimits, FileQuerySnapshotReader, Mutation, RealtimeState,
     RemoteClientError, SegmentRequest, SyncClient, SyncIntent, SyncOutcome, SyncRemoteClient,
-    Transport, TransportError, UnitScopes, UnitStatus,
+    Transport, TransportError, UnitScopes,
 };
 use tokio::sync::watch;
 
@@ -1593,10 +1593,13 @@ impl Owner {
                     "this device's protected store is locked".to_owned(),
                 ));
             }
-            let _ = self
+            let removed = self
                 .client
                 .release_units_matching_scope_keys(&excluded)
                 .map_err(ReplicaError::Client)?;
+            if removed {
+                self.prune_withdrawn();
+            }
             if !policy.may_work_now() {
                 return Err(ReplicaError::Client(
                     "this device's protected store is locked".to_owned(),
@@ -1859,6 +1862,7 @@ impl Owner {
                         .map_err(ReplicaError::Client)?;
                     if removed {
                         self.dirty = true;
+                        self.prune_withdrawn();
                     }
                     Ok(())
                 })();
@@ -2470,10 +2474,10 @@ impl Owner {
             self.schedule.refused = true;
             return false;
         }
-        self.ask_again(Instant::now());
         // Reconcile persisted (explicit + window-held) units against the live
-        // consent policy BEFORE any network pull runs; fail closed on error
-        // and schedule backoff so locked replicas never spin in a tight loop.
+        // consent policy BEFORE any re-subscription or network pull runs; fail
+        // closed on error and schedule backoff so locked replicas never spin in
+        // a tight loop or re-arm excluded units.
         if let Err(error) = self.reconcile_excluded_units() {
             let now = Instant::now();
             if self
@@ -2499,6 +2503,7 @@ impl Owner {
             self.dirty = true;
             return false;
         }
+        self.ask_again(Instant::now());
         self.dirty = false;
         self.transport.refused_uploads.clear();
         let mark = self
@@ -2558,8 +2563,10 @@ impl Owner {
                 self.note_arrears();
             }
         }
+        let now = Instant::now();
+        self.note_withdrawn(now);
         let verdict = verdict(&outcome);
-        self.schedule.round_done(&verdict, Instant::now());
+        self.schedule.round_done(&verdict, now);
         for (blob, refusal) in std::mem::take(&mut self.transport.refused_uploads) {
             tracing::warn!(database = %self.database, code = %refusal.code, %blob, "the agents server refused an upload; the commits that reference it go without it");
             self.resolve_refused_upload(&blob, &refusal, mark);
@@ -2601,6 +2608,53 @@ impl Owner {
         is_whole
     }
 
+    /// Drops entries in `self.withdrawn` for units that are no longer registered.
+    fn prune_withdrawn(&mut self) {
+        if self.withdrawn.is_empty() {
+            return;
+        }
+        if let Ok(units) = self.client.units() {
+            self.withdrawn
+                .retain(|id, _| units.iter().any(|unit| unit.id == *id));
+        }
+    }
+
+    /// Records newly withdrawn explicit units (so their first retry waits
+    /// [`ASK_AGAIN_FIRST`] from this round rather than a second heartbeat
+    /// later), refreshes any stale deadline after an outage so an immediate
+    /// follow-up round does not ask twice, and clears units that are now
+    /// served, failed, or no longer explicit.
+    fn note_withdrawn(&mut self, now: Instant) {
+        let units = match self.client.units() {
+            Ok(units) => units,
+            Err(error) => {
+                tracing::warn!(database = %self.database, %error, "the replica's units could not be read");
+                return;
+            }
+        };
+        self.withdrawn
+            .retain(|id, _| units.iter().any(|unit| unit.id == *id));
+        for unit in units {
+            if !unit.explicit
+                || unit.status == UnitStatus::Failed
+                || (unit.status == UnitStatus::Active && unit.echo.is_some())
+            {
+                self.withdrawn.remove(&unit.id);
+            } else if unit.status == UnitStatus::Revoked {
+                match self.withdrawn.get_mut(&unit.id) {
+                    None => {
+                        self.withdrawn
+                            .insert(unit.id, (now + ASK_AGAIN_FIRST, ASK_AGAIN_FIRST));
+                    }
+                    Some((at, waited)) if *at <= now => {
+                        *at = now + *waited;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
     /// Asks the server again about the units keeper registered itself and the server withdrew: the client never
     /// asks about one again, and a server that was wrong for a moment would be believed until a restart. A
     /// window's are not among them: they come back when its owner lets go of them and sets them anew, as the
@@ -2617,29 +2671,38 @@ impl Owner {
         };
         self.withdrawn
             .retain(|id, _| units.iter().any(|unit| unit.id == *id));
-        let mut again: Vec<UnitScopes> = Vec::new();
+        let mut due: Vec<(String, UnitScopes)> = Vec::new();
         for unit in units {
-            if !unit.explicit || (unit.status == UnitStatus::Active && unit.echo.is_some()) {
-                // Served, or no longer keeper's own: the next withdrawal counts from the beginning.
+            if !unit.explicit
+                || unit.status == UnitStatus::Failed
+                || (unit.status == UnitStatus::Active && unit.echo.is_some())
+            {
+                // Served, failed, or no longer keeper's own: the next withdrawal counts from the beginning.
                 self.withdrawn.remove(&unit.id);
             } else if unit.status == UnitStatus::Revoked {
-                let (at, waited) = self
+                let (at, _) = self
                     .withdrawn
-                    .entry(unit.id)
+                    .entry(unit.id.clone())
                     .or_insert((now + ASK_AGAIN_FIRST, ASK_AGAIN_FIRST));
                 if now >= *at {
-                    *waited = (*waited * 4).min(ASK_AGAIN_LATEST);
-                    *at = now + *waited;
-                    again.push(unit.scopes);
+                    due.push((unit.id, unit.scopes));
                 }
             }
         }
-        if again.is_empty() {
+        if due.is_empty() {
             return;
         }
-        tracing::info!(database = %self.database, units = again.len(), "the server is asked again for what it withdrew");
-        if let Err(error) = self.client.subscribe_many(again) {
+        let scopes: Vec<UnitScopes> = due.iter().map(|(_, scopes)| scopes.clone()).collect();
+        if let Err(error) = self.client.subscribe_many(scopes) {
             tracing::warn!(database = %self.database, %error, "withdrawn units could not be asked for again");
+            return;
+        }
+        tracing::info!(database = %self.database, units = due.len(), "the server is asked again for what it withdrew");
+        for (id, _) in due {
+            if let Some((at, waited)) = self.withdrawn.get_mut(&id) {
+                *waited = (*waited * 4).min(ASK_AGAIN_LATEST);
+                *at = now + *waited;
+            }
         }
     }
 

@@ -92,7 +92,7 @@ impl Server {
                 .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
                 .unwrap_or(0_usize);
             if got.len() >= at + 4 + length {
-                break got[at + 4..].to_vec();
+                break got[at + 4..at + 4 + length].to_vec();
             }
         };
         let Ok(asked) = decode_message(&body) else {
@@ -211,15 +211,17 @@ fn a_withdrawn_unit_is_asked_about_again() {
     let mut owner = owner(dir.path(), &server);
     withdraws_everything(&mut owner, &server, dir.path());
 
-    // The server is right again, but it is not asked before the time.
+    // The withdrawal round recorded both units immediately, so the first retry
+    // fires after `ASK_AGAIN_FIRST` without needing a second heartbeat first,
+    // and serving them again clears `withdrawn` on that very same round.
+    assert_eq!(owner.withdrawn.len(), 2);
     server.says(RIGHT);
     owner.round();
     assert_eq!(revoked(&owner), ["dir", "member"]);
 
-    owner.ask_again(Instant::now() + ASK_AGAIN_FIRST);
+    owner.ask_again(Instant::now() + ASK_AGAIN_FIRST + Duration::from_secs(1));
     owner.round();
     assert!(revoked(&owner).is_empty(), "asked again, and served");
-    owner.round();
     assert!(owner.withdrawn.is_empty(), "and it counts no more");
     owner.stop();
 }
@@ -234,10 +236,11 @@ fn a_unit_withdrawn_long_ago_does_not_keep_another_waiting() {
     let mut now = Instant::now();
     owner.ask_again(now);
     for minutes in [1, 4, 16, 60, 60] {
-        now += Duration::from_secs(minutes * 60);
-        owner.ask_again(now - Duration::from_secs(1));
+        let due = now + Duration::from_secs(minutes * 60);
+        owner.ask_again(due - Duration::from_secs(1));
         assert_eq!(revoked(&owner), ["member"], "not before the time");
-        owner.ask_again(now + Duration::from_secs(1));
+        now = due + Duration::from_secs(1);
+        owner.ask_again(now);
         assert!(revoked(&owner).is_empty(), "asked after {minutes} minutes");
         owner.round();
         assert_eq!(revoked(&owner), ["member"], "withdrawn again");
@@ -245,8 +248,14 @@ fn a_unit_withdrawn_long_ago_does_not_keep_another_waiting() {
 
     withdraws_everything(&mut owner, &server, dir.path());
     server.says(NO_MEMBER);
-    owner.ask_again(now);
-    owner.ask_again(now + ASK_AGAIN_FIRST + Duration::from_secs(1));
+    let withdrawn_at = Instant::now();
+    owner.ask_again(withdrawn_at + ASK_AGAIN_FIRST - Duration::from_secs(1));
+    assert_eq!(
+        revoked(&owner),
+        ["dir", "member"],
+        "not before the directory's first wait"
+    );
+    owner.ask_again(withdrawn_at + ASK_AGAIN_FIRST + Duration::from_secs(1));
     owner.round();
     assert_eq!(revoked(&owner), ["member"], "the directory is back");
     owner.stop();
@@ -260,13 +269,24 @@ fn a_unit_let_go_of_leaves_no_wait_behind() {
     let mut owner = owner(dir.path(), &server);
     server.says(NO_MEMBER);
     owner.round();
-    let now = Instant::now();
-    owner.ask_again(now);
-    assert_eq!(owner.withdrawn.len(), 1);
     let member = server.units.lock().expect("the units").member.clone();
-    owner.client.unsubscribe(&member).expect("let go of");
-    owner.ask_again(now);
+    assert_eq!(owner.withdrawn.len(), 1);
+    // Unsubscribing via `Command::Unsubscribe` and re-subscribing before any
+    // round runs must drop the escalated wait rather than inheriting it.
+    owner.withdrawn.get_mut(&member).expect("tracked").1 = ASK_AGAIN_LATEST;
+    let (tx, rx) = mpsc::sync_channel(1);
+    assert!(owner.handle(Command::Unsubscribe(Unit::of("member", "ana"), tx)));
+    rx.recv().expect("reply").expect("unsubscribed");
     assert!(owner.withdrawn.is_empty());
+    let (tx, rx) = mpsc::sync_channel(1);
+    assert!(owner.handle(Command::Subscribe(Unit::of("member", "ana"), tx)));
+    rx.recv().expect("reply").expect("subscribed");
+    owner.round();
+    assert_eq!(
+        owner.withdrawn.get(&member).map(|(_, waited)| *waited),
+        Some(ASK_AGAIN_FIRST),
+        "re-subscribed unit starts from the first wait again"
+    );
     owner.stop();
 }
 
@@ -295,5 +315,219 @@ fn a_window_set_anew_is_asked_about_again() {
     owner.client.set_window(&base, &window).expect("held");
     owner.round();
     assert!(!revoked(&owner).contains(&"session".to_owned()), "anew");
+    owner.stop();
+}
+
+/// A graph unit withdrawn by the server keeps the drive in arrears (`behind`);
+/// once `ask_again` re-subscribes it and the server serves it again, arrears
+/// clears rather than sticking behind forever.
+#[test]
+fn a_withdrawn_graph_unit_clears_arrears_once_served_again() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let server = Server::start();
+    let spec = ReplicaSpec {
+        database: "alpha".to_owned(),
+        path: dir.path().join("alpha.sqlite"),
+        client_id: Some("ana.1".to_owned()),
+        link: Some(Link {
+            base_url: format!("http://127.0.0.1:{}/alpha", server.port),
+            token: "t".to_owned(),
+            store: StoreSlot::default(),
+        }),
+        units: vec![
+            Unit::of("dir", "alpha"),
+            Unit::of(keeper_ports::MARKED_BY, "alpha"),
+            Unit::of("files_domain", "alpha"),
+        ],
+        watch_presence: None,
+    };
+    let (wake, _woken) = mpsc::channel();
+    let gate = Arc::new(AtomicBool::new(true));
+    let mut owner = Owner::open(&spec, gate, wake).expect("opens");
+    let graph_id = owner
+        .client
+        .units()
+        .expect("units")
+        .into_iter()
+        .find(|u| u.scopes.contains_key(keeper_ports::MARKED_BY))
+        .expect("graph registered")
+        .id;
+    // Reuse `NO_MEMBER`'s targeted-unit slot to withdraw only the graph unit.
+    server.units.lock().expect("the units").member = graph_id.clone();
+
+    // First round: graph and files served cleanly -> not in arrears.
+    owner.round();
+    owner.arrears.worked_off(owner.taken, owner.owes());
+    assert!(
+        !owner.is_filling && !owner.client.has_arrears() && !owner.arrears.now().behind,
+        "served graph unit starts caught up"
+    );
+
+    // Server withdraws the graph unit -> drive enters arrears (`behind = true`).
+    server.says(NO_MEMBER);
+    owner.round();
+    owner.arrears.worked_off(owner.taken, owner.owes());
+    assert_eq!(revoked(&owner), [keeper_ports::MARKED_BY]);
+    assert!(
+        owner.is_filling && owner.client.has_arrears() && owner.arrears.now().behind,
+        "withdrawn graph unit must keep the drive in arrears"
+    );
+
+    // Server serves the graph unit again; once due, `ask_again` re-arms it,
+    // the round bootstraps it to live, and arrears clears completely.
+    server.says(RIGHT);
+    owner.withdrawn.get_mut(&graph_id).expect("tracked").0 =
+        Instant::now() - Duration::from_secs(1);
+    owner.round();
+    owner.arrears.worked_off(owner.taken, owner.owes());
+    assert!(revoked(&owner).is_empty(), "graph unit served again");
+    assert!(
+        !owner.is_filling && !owner.client.has_arrears() && !owner.arrears.now().behind,
+        "recovered graph unit must clear arrears rather than staying behind forever"
+    );
+    assert!(owner.withdrawn.is_empty());
+    owner.stop();
+}
+
+/// `ask_again` runs strictly after `reconcile_excluded_units`: neither a locked
+/// protected store (`may_work_now() == false`) nor an opted-out unit may be
+/// re-armed as `Active` in `_syncular_units`.
+#[test]
+fn locked_or_excluded_units_are_never_rearmed_by_ask_again() {
+    use std::sync::atomic::AtomicU64;
+
+    struct TogglePolicy {
+        gen: AtomicU64,
+        may_work: AtomicBool,
+        exclude_settings: AtomicBool,
+    }
+    impl UnitExclusionPolicy for TogglePolicy {
+        fn generation(&self) -> u64 {
+            self.gen.load(Ordering::SeqCst)
+        }
+        fn excluded_scope_keys(&self) -> Vec<String> {
+            if self.exclude_settings.load(Ordering::SeqCst) {
+                vec!["settings_owner".to_owned()]
+            } else {
+                Vec::new()
+            }
+        }
+        fn may_work_now(&self) -> bool {
+            self.may_work.load(Ordering::SeqCst)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("a folder");
+    let server = Server::start();
+    let policy = Arc::new(TogglePolicy {
+        gen: AtomicU64::new(1),
+        may_work: AtomicBool::new(true),
+        exclude_settings: AtomicBool::new(false),
+    });
+    let spec = ReplicaSpec {
+        database: "alpha".to_owned(),
+        path: dir.path().join("alpha.sqlite"),
+        client_id: Some("ana.1".to_owned()),
+        link: Some(Link {
+            base_url: format!("http://127.0.0.1:{}/alpha", server.port),
+            token: "t".to_owned(),
+            store: StoreSlot::default(),
+        }),
+        units: vec![Unit::of("dir", "alpha"), Unit::of("settings_owner", "ana")],
+        watch_presence: None,
+    };
+    let (wake, _woken) = mpsc::channel();
+    let gate = Arc::new(AtomicBool::new(true));
+    let mut owner = Owner::open_with_policy(
+        &spec,
+        gate,
+        wake,
+        Some(Arc::clone(&policy) as Arc<dyn UnitExclusionPolicy>),
+    )
+    .expect("opens");
+    let settings_id = owner
+        .client
+        .units()
+        .expect("units")
+        .into_iter()
+        .find(|u| u.scopes.contains_key("settings_owner"))
+        .expect("settings_owner registered")
+        .id;
+    server.units.lock().expect("the units").member = settings_id.clone();
+
+    // Initial round serves both; second round withdraws `settings_owner`.
+    owner.round();
+    server.says(NO_MEMBER);
+    owner.round();
+    assert_eq!(revoked(&owner), ["settings_owner"]);
+
+    // Make `settings_owner` due, then lock the protected store: `run_round`
+    // must fail closed before `ask_again` and leave `settings_owner` Revoked.
+    owner.withdrawn.get_mut(&settings_id).expect("tracked").0 =
+        Instant::now() - Duration::from_secs(1);
+    policy.may_work.store(false, Ordering::SeqCst);
+    assert!(!owner.run_round());
+    assert_eq!(
+        revoked(&owner),
+        ["settings_owner"],
+        "locked store must not let ask_again re-arm a revoked unit"
+    );
+
+    // Unlock and opt out of `settings_owner`: `reconcile_excluded_units`
+    // removes it before `ask_again`, and `withdrawn` drops its stale backoff.
+    policy.exclude_settings.store(true, Ordering::SeqCst);
+    policy.gen.fetch_add(1, Ordering::SeqCst);
+    policy.may_work.store(true, Ordering::SeqCst);
+    server.says(RIGHT);
+    owner.round();
+    assert!(
+        owner
+            .client
+            .units()
+            .expect("units")
+            .iter()
+            .all(|u| !u.scopes.contains_key("settings_owner")),
+        "opted-out unit must stay absent rather than re-armed"
+    );
+    assert!(
+        !owner.withdrawn.contains_key(&settings_id),
+        "opted-out unit must drop its stale backoff"
+    );
+    owner.stop();
+}
+
+/// If a retry's deadline expired while the server was unreachable and the
+/// server withdraws the unit again upon reconnect, `note_withdrawn` refreshes
+/// the deadline forward from that round so an immediate follow-up round does
+/// not ask a second time right away.
+#[test]
+fn stale_deadline_after_outage_does_not_ask_twice_back_to_back() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let server = Server::start();
+    let mut owner = owner(dir.path(), &server);
+    server.says(NO_MEMBER);
+    owner.round();
+    let member = server.units.lock().expect("the units").member.clone();
+
+    // Simulate a retry whose backoff (`ASK_AGAIN_FIRST * 4`) elapsed during an
+    // outage before the server answered with Revoked again.
+    let escalated = ASK_AGAIN_FIRST * 4;
+    owner.withdrawn.insert(
+        member.clone(),
+        (Instant::now() - Duration::from_secs(30), escalated),
+    );
+    owner.note_withdrawn(Instant::now());
+    let (at, waited) = *owner.withdrawn.get(&member).expect("still tracked");
+    assert_eq!(waited, escalated, "wait duration preserved");
+    assert!(
+        at > Instant::now(),
+        "stale deadline refreshed into the future"
+    );
+    owner.ask_again(Instant::now());
+    assert_eq!(
+        revoked(&owner),
+        ["member"],
+        "immediate follow-up round must not ask again"
+    );
     owner.stop();
 }
