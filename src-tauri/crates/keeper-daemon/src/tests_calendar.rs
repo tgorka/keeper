@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use crate::desktop::Shell;
 use crate::test_support::{holding_tgdrive_at, keeperd_over, Discovers};
 use crate::tests_replicas::{keep_tgdrive, private_dir};
-use crate::tests_search::{a_drive, core, entry, eventually, insert, DB};
+use crate::tests_search::{a_drive_unpulled, core, entry, eventually, insert, DB};
 use crate::tests_search_fetch::Linked;
 use crate::Core;
 
@@ -104,7 +104,7 @@ fn pulled(db: &rusqlite::Connection, scopes: &Value) {
     .expect("a unit");
 }
 
-/// The drive of [`a_drive`], as `files_drive` names it.
+/// The drive of [`a_drive_unpulled`], as `files_drive` names it.
 const DRIVE: &str = "tgdrive/tg";
 
 impl World {
@@ -151,7 +151,7 @@ impl World {
             (&url, server.token()),
             dir.path(),
             |replica: &Path| {
-                a_drive(replica, &rows);
+                a_drive_unpulled(replica, &rows);
                 seed(&rusqlite::Connection::open(replica).expect("the replica"));
             },
             discovers,

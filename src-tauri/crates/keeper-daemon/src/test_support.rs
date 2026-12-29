@@ -449,6 +449,17 @@ pub fn seed_an_actor(path: &Path, domain: &str, id: &str, kind: &str, name: &str
 /// device).
 pub fn seed_a_drive(path: &Path) {
     let conn = rusqlite::Connection::open(path).expect("the replica");
+    for scopes in [
+        r#"{"files_domain":"tgdrive"}"#,
+        r#"{"files_drive":"tgdrive/tg"}"#,
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+             VALUES (?1, ?1, 'active', NULL)",
+            [scopes],
+        )
+        .expect("a drive unit");
+    }
     conn.execute(
         "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
          author_client, _syncular_version) VALUES ('tgdrive', 'tgdrive', '1', 'e1', 'd1', \

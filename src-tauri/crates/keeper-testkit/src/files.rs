@@ -1492,6 +1492,8 @@ pub struct FilesReplica {
     pulled: Mutex<BTreeSet<BTreeMap<String, String>>>,
     /// The scopes of the units the server refuses ([`FilesReplica::revoke`]).
     revoked: Mutex<BTreeSet<BTreeMap<String, String>>>,
+    /// Units whose rows are on their way and come in parts ([`FilesReplica::come_in_parts`]).
+    in_parts: Mutex<BTreeSet<BTreeMap<String, String>>>,
     db: Mutex<rusqlite::Connection>,
     state: watch::Sender<ReplicaState>,
 }
@@ -1552,6 +1554,7 @@ impl FilesReplica {
             rounds: Mutex::new(None),
             pulled: Mutex::new(BTreeSet::new()),
             revoked: Mutex::new(BTreeSet::new()),
+            in_parts: Mutex::new(BTreeSet::new()),
             db: Mutex::new(conn),
             state,
         })
@@ -1755,10 +1758,49 @@ impl FilesReplica {
     /// The server refuses `unit` from now on: no round pulls it, and a window
     /// holding its value names it revoked ([`Replica::revoked_units`]).
     pub fn revoke(&self, unit: Unit) {
+        self.pulled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&unit.scopes);
+        self.in_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&unit.scopes);
         self.revoked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(unit.scopes);
+    }
+
+    /// The server serves `unit` again after [`FilesReplica::revoke`], and its rows are on their way
+    /// until `here`: no round brings them, a window names them pending, and a test puts in what has
+    /// come so far ([`FilesReplica::alter`]). With `here` the next round brings all.
+    pub fn come_in_parts(&self, unit: &Unit, here: bool) {
+        self.revoked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&unit.scopes);
+        if here {
+            self.in_parts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&unit.scopes);
+        } else {
+            self.pulled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&unit.scopes);
+            self.in_parts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(unit.scopes.clone());
+        }
+    }
+
+    /// Runs `sql` in the replica's own file: what the server's word did to its rows.
+    pub fn alter(&self, sql: &str) {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        db.execute_batch(sql).expect("alters the replica");
     }
 
     /// The units held: those subscribed, then each window's not among them.
@@ -1814,10 +1856,10 @@ impl FilesReplica {
         }
         let units: Vec<&Unit> = {
             let revoked = self.revoked.lock().unwrap_or_else(PoisonError::into_inner);
-            units
-                .iter()
-                .filter(|unit| !revoked.contains(&unit.scopes))
-                .collect()
+            let parts = self.in_parts.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_served =
+                |unit: &&Unit| !revoked.contains(&unit.scopes) && !parts.contains(&unit.scopes);
+            units.iter().filter(is_served).collect()
         };
 
         let mut drives = BTreeSet::new();
@@ -2166,11 +2208,22 @@ impl Replica for FilesReplica {
     }
 
     fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        let already_held = self.held().contains(&unit);
         {
             let mut units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
             if !units.contains(&unit) {
-                units.push(unit);
+                units.push(unit.clone());
             }
+        }
+        // Re-subscribing an already-held unit re-arms a transient revocation,
+        // matching `SyncularReplica::subscribe`. A unit revoked before its
+        // initial subscription models a server policy refusal (e.g. a member
+        // without access to the reserved logs drive) and stays revoked.
+        if already_held {
+            self.revoked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&unit.scopes);
         }
         self.ask_round();
         Ok(())
@@ -2195,10 +2248,28 @@ impl Replica for FilesReplica {
     /// window oracle answers: a revoked unit is never pulled, so it stays.
     fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
         let units = self.window_values(base);
-        let pulled = self.pulled.lock().unwrap_or_else(PoisonError::into_inner);
+        let pulled = self
+            .pulled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let revoked = self
+            .revoked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let parts = self
+            .in_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let is_whole = |value: &str| {
+            let scopes = base.unit(value).scopes;
+            pulled.contains(&scopes) && !revoked.contains(&scopes) && !parts.contains(&scopes)
+        };
         let pending = units
             .iter()
-            .filter(|value| !pulled.contains(&base.unit(value).scopes))
+            .filter(|value| !is_whole(value))
             .cloned()
             .collect();
         Ok(WindowState { units, pending })
@@ -2247,11 +2318,51 @@ impl Replica for FilesReplica {
         if !["files_head", "files_entries", "kg_nodes"].contains(&table) {
             return Ok(Vec::new());
         }
-        let pulled = self.pulled.lock().unwrap_or_else(PoisonError::into_inner);
+        let pulled = self
+            .pulled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let revoked = self
+            .revoked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let parts = self
+            .in_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         Ok(pulled
             .iter()
+            .filter(|scopes| !revoked.contains(*scopes) && !parts.contains(*scopes))
             .filter_map(|scopes| scopes.get(variable).cloned())
             .collect())
+    }
+
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        if !self.held().contains(unit) {
+            return Ok(false);
+        }
+        let revoked = self
+            .revoked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if revoked.contains(&unit.scopes) {
+            return Ok(false);
+        }
+        let pulled = self
+            .pulled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let parts = self
+            .in_parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Ok(!pulled.contains(&unit.scopes) || parts.contains(&unit.scopes))
     }
 
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {

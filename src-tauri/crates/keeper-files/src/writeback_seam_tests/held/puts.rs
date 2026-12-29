@@ -417,17 +417,14 @@ fn is_due(here: &mut Here) -> bool {
 fn a_look_waits_for_an_up_to_date_list() {
     for during in [false, true] {
         let mut here = Here::pinned(false);
+        let behind = another_replica(&here.world);
         here.file("a.md", WHOLE);
         here.passes(2);
-        let server = Arc::clone(&here.world.server);
-        let behind = FilesReplica::new(server, "ana", "ana.1", Role::Editor);
-        for unit in crate::units(DOMAIN, "ana", "ana.1") {
-            behind.subscribe(unit).unwrap();
-        }
+        behind.set_behind(true);
         here.dev._replica = Arc::clone(&behind);
         here.stop();
-        here.dev.files.subscribe_drives().unwrap();
         let catch_up = move |files: &Files| {
+            behind.set_behind(false);
             behind.pull();
             files.subscribe_drives().unwrap();
             behind.pull();

@@ -2335,6 +2335,9 @@ impl Replica for OverrideQuery {
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         self.inner.granted(table, variable)
     }
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        self.inner.awaited(unit)
+    }
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         self.inner.revoked_units(base)
     }
