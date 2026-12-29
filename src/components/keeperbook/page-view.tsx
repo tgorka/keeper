@@ -203,7 +203,7 @@ function Page({
     <NativeInkProvider>
       <PageClipboardContext value={clipboard}>
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {fileFrame === undefined && location !== null && (
+          {location !== null && (
             <UnreadableDraftBanner domain={location.domain} entryId={location.entryId} />
           )}
           <KeeperbookPage

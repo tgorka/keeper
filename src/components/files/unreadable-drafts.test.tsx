@@ -20,6 +20,7 @@ import {
   UNREADABLE_MAIN_WINDOW_NOTE,
   UNREADABLE_SAVE_LABEL,
   UnreadableDraftBanner,
+  UnreadableDraftBannerHost,
   UnreadableDrafts,
 } from "@/components/files/unreadable-drafts";
 import {
@@ -208,5 +209,24 @@ describe("UnreadableDraftBanner", () => {
     expect(within(banner).getByText(UNREADABLE_MAIN_WINDOW_NOTE)).toBeInTheDocument();
     expect(within(banner).queryByRole("button", { name: /Save as is/ })).toBeNull();
     expect(within(banner).queryByRole("button", { name: /Delete/ })).toBeNull();
+  });
+
+  it("suppresses nested banners inside UnreadableDraftBannerHost so standalone and embedded hosts render only once", async () => {
+    listDrafts.mockResolvedValue([TRUNCATED_DRAFT]);
+
+    render(
+      <div>
+        <UnreadableDraftBanner domain="tgdrive" entryId="entry-diary" readOnlyActions />
+        <UnreadableDraftBannerHost>
+          <UnreadableDraftBanner domain="tgdrive" entryId="entry-diary" />
+        </UnreadableDraftBannerHost>
+      </div>,
+    );
+
+    const banners = await screen.findAllByRole("region", { name: UNREADABLE_DRAFTS_HEADING });
+    expect(banners).toHaveLength(1);
+    expect(listDrafts).toHaveBeenCalledTimes(1);
+    expect(within(banners[0]).getByText(UNREADABLE_MAIN_WINDOW_NOTE)).toBeInTheDocument();
+    expect(within(banners[0]).queryByRole("button", { name: /Save as is/ })).toBeNull();
   });
 });

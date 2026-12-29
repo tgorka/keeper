@@ -538,12 +538,13 @@ fn scan_folder(
         use keeper_ports::sealed::{open_folder, LinkedFolder};
         use rustix::fs::Dir;
 
+        let fail_errno = |errno: rustix::io::Errno| fail(std::io::Error::from(errno));
         let Some(dir_fd) = open_folder(dir, LinkedFolder::Refused).map_err(fail)? else {
             return Ok(());
         };
         let mut names = Vec::new();
-        for entry in Dir::read_from(&dir_fd).map_err(fail)? {
-            let entry = entry.map_err(fail)?;
+        for entry in Dir::read_from(&dir_fd).map_err(fail_errno)? {
+            let entry = entry.map_err(fail_errno)?;
             if let Ok(name) = entry.file_name().to_str() {
                 if name != "." && name != ".." {
                     names.push(name.to_owned());
@@ -882,15 +883,16 @@ pub fn save_unreadable_draft(
         use rustix::fs::{fsync, open, openat, unlinkat, AtFlags, Dir, Mode, OFlags};
         use rustix::io::Errno;
 
+        let fail_errno = |errno: Errno| fail(std::io::Error::from(errno));
         let dest_dir_fd = open(
             &canonical_dest,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|errno| fail(std::io::Error::from(errno)))?;
+        .map_err(fail_errno)?;
 
-        for entry in Dir::read_from(&dest_dir_fd).map_err(fail)? {
-            let entry = entry.map_err(fail)?;
+        for entry in Dir::read_from(&dest_dir_fd).map_err(fail_errno)? {
+            let entry = entry.map_err(fail_errno)?;
             if entry
                 .file_name()
                 .to_str()
@@ -910,7 +912,7 @@ pub fn save_unreadable_draft(
             if errno == Errno::EXIST {
                 FilesError::Exists(out_name.clone())
             } else {
-                fail(std::io::Error::from(errno))
+                fail_errno(errno)
             }
         })?;
         let mut out = std::fs::File::from(out_fd);
@@ -920,7 +922,7 @@ pub fn save_unreadable_draft(
             return Err(fail(error));
         }
         drop(out);
-        fsync(&dest_dir_fd).map_err(|errno| fail(std::io::Error::from(errno)))?;
+        fsync(&dest_dir_fd).map_err(fail_errno)?;
     }
 
     #[cfg(not(unix))]
@@ -1038,7 +1040,7 @@ fn try_lock_existing_in_dir(
         let fd = match openat(
             dir_fd,
             lock_name,
-            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
             Ok(fd) => fd,

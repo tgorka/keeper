@@ -9,7 +9,7 @@
  * two-step "Delete".
  */
 import { open as openFolder } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useState } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useState } from "react";
 
 import { FoldToggle, useFold } from "@/components/layout/list-fold";
 import { Button } from "@/components/ui/button";
@@ -247,10 +247,32 @@ export function UnreadableDrafts({
   );
 }
 
+const UnreadableDraftBannerHostedContext = createContext(false);
+
+/**
+ * Marks a subtree as already hosting an {@link UnreadableDraftBanner} (for example `LeafViewer`'s
+ * body around an embedded or standalone Keeperbook page) so nested viewers do not mount a second
+ * banner or expose main-window actions in detached windows.
+ */
+export function UnreadableDraftBannerHost({
+  hosted = true,
+  children,
+}: {
+  hosted?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <UnreadableDraftBannerHostedContext value={hosted}>
+      {children}
+    </UnreadableDraftBannerHostedContext>
+  );
+}
+
 /**
  * Non-blocking banner shown when a person opens a live file that has one or more damaged `.json`
  * drafts on this device. Checks read-only on open and never overwrites or discards the damaged
- * file; offers "Save as is…" and explicit two-step "Delete" in place.
+ * file; offers "Save as is…" and explicit two-step "Delete" in place. Automatically suppresses
+ * itself when rendered inside an {@link UnreadableDraftBannerHost}.
  */
 export function UnreadableDraftBanner({
   domain,
@@ -261,6 +283,7 @@ export function UnreadableDraftBanner({
   entryId: string;
   readOnlyActions?: boolean;
 }) {
+  const alreadyHosted = useContext(UnreadableDraftBannerHostedContext);
   const [drafts, setDrafts] = useState<UnreadableDraftVm[]>([]);
 
   const reload = useCallback(async () => {
@@ -274,6 +297,10 @@ export function UnreadableDraftBanner({
   }, [domain, entryId]);
 
   useEffect(() => {
+    if (alreadyHosted) {
+      setDrafts([]);
+      return;
+    }
     let alive = true;
     filesUnreadableDrafts(domain, entryId).then(
       (next) => {
@@ -287,9 +314,9 @@ export function UnreadableDraftBanner({
     return () => {
       alive = false;
     };
-  }, [domain, entryId]);
+  }, [alreadyHosted, domain, entryId]);
 
-  if (drafts.length === 0) return null;
+  if (alreadyHosted || drafts.length === 0) return null;
 
   return (
     <section
