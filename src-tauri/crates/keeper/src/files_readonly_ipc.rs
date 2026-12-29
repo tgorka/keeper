@@ -1269,7 +1269,10 @@ mod tests {
 
             match last_word {
                 "removed" => server.remove(),
-                "left" => server.leave(),
+                "left" => {
+                    server.leave();
+                    hq.note_self_leave("tgdrive").expect("self-leave");
+                }
                 _ => {}
             }
             hq.start().await.expect("starts");
