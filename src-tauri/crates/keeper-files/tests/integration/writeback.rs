@@ -3950,6 +3950,64 @@ fn s05_remove_deleted_here_refuses_unsure_and_held_entries() {
     assert!(!b.path("notes/sub/d.md").exists(), "file removed");
 }
 
+/// Story 0.5 + #1063: `remove_deleted_here` returns `Ok(false)` and leaves the
+/// local file untouched whenever the drive's file list is revoked or partial
+/// (`awaits_file_list == true`), and succeeds once the list is whole again.
+#[test]
+fn s05_remove_deleted_here_refuses_while_drive_file_list_is_revoked_or_partial() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    delete_on_server(&world, &id);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held under OpenUnknown");
+
+    let unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+
+    // 1. Revoked drive file list: refuse without touching disk.
+    b.replica.revoke(unit.clone());
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("revoked list returns false"),
+        "must refuse when drive file list is revoked"
+    );
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "file stays on disk while drive list is revoked"
+    );
+
+    // 2. Partial (still arriving in parts) drive file list: refuse without touching disk.
+    b.replica.come_in_parts(&unit, false);
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("partial list returns false"),
+        "must refuse when drive file list is partial"
+    );
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "file stays on disk while drive list is partial"
+    );
+
+    // 3. Positive control: once the list is whole again, removal succeeds.
+    b.replica.come_in_parts(&unit, true);
+    b.replica.pull();
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("removable once drive list is whole"),
+        "expected removal once drive list is whole again"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+}
+
 /// What Finder writes: a `.DS_Store` (`\0\0\0\x01Bud1`…), an AppleDouble
 /// (`00 05 16 07`…) and an empty folder icon `Icon\r`.
 const DS_STORE: &[u8] = b"\x00\x00\x00\x01Bud1\x00\x00\x10\x00finder";

@@ -2927,7 +2927,8 @@ impl Files {
     /// because keeper could not tell whether a program had it open
     /// ([`WriteBackProblem::OpenUnknown`], Story 0.5 / E00-REQ-12).
     ///
-    /// Re-verifies every safety invariant before touching disk: `path` is
+    /// Re-verifies every safety invariant before touching disk: the drive's
+    /// file list is whole here (`!awaits_file_list`, `#1063`); `path` is
     /// validated through `keeper-paths` and walked through `DirHandle` without
     /// following symlinks; a `seen` row exists whose remote entry is deleted
     /// with the same `content_id` and no live entry occupies `path`; no
@@ -2938,7 +2939,7 @@ impl Files {
     /// [`OpenFileState::Unknown`] proceed because the person asked to remove it).
     ///
     /// Returns `Ok(true)` when removed, `Ok(false)` when already gone, changed,
-    /// or no longer eligible.
+    /// awaiting a whole file list, or no longer eligible.
     ///
     /// # Errors
     ///
@@ -2948,6 +2949,9 @@ impl Files {
     /// [`FilesError::Local`] / [`FilesError::Storage`] / [`FilesError::Replica`].
     pub fn remove_deleted_here(&self, drive: &str, path: &str) -> Result<bool, FilesError> {
         self.guard_left()?;
+        if self.awaits_file_list(drive)? {
+            return Ok(false);
+        }
         let segments = keeper_paths::plain_segments(path)
             .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
         let names = segments
@@ -3095,7 +3099,9 @@ impl Files {
             OpenFileState::Open => return Err(FilesError::Open(seen.path.clone())),
             OpenFileState::Closed | OpenFileState::Unknown => {}
         }
-        if self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation.as_str()) {
+        if self.awaits_file_list(&seen.drive)?
+            || self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation.as_str())
+        {
             return Ok(false);
         }
         let emptied = not_live_from_below(folders, &rules.tree)?;
