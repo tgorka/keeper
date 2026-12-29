@@ -1250,3 +1250,115 @@ fn last_copy_survives_flush_while_waiting_put_remains_laid_by() {
     assert_eq!(here.queue(), Vec::new());
     assert!(here.dev.files.local.last_copies().unwrap().is_empty());
 }
+
+/// An empty, revoked, or partial drive file list makes no decision and never lays waiting work
+/// aside; a genuine departure (`leave`) lays both waiting puts and post-stop hold state aside even
+/// when the list was previously whole; and after rejoin (`clear_left`) while the fresh replica's
+/// file list is still partial, restored puts and post-stop holds keep waiting until the list is
+/// whole again.
+#[test]
+fn partial_or_revoked_list_never_lays_aside_and_holds_restored_work_until_list_is_whole() {
+    let mut here = Here::pinned(false);
+    let a = here.file("a.md", WHOLE);
+    let b = here.file("b.md", b"b");
+    here.passes(2);
+
+    let refused = here.refused("b.md", MINE);
+    here.world.server.mend_validator();
+    here.cut("a.md", Left::Half);
+
+    let layout = Layout::under(here.dev._state.path());
+    let unit = keeper_ports::Unit::of(
+        crate::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+
+    // 1. Revoked / empty file list after start: makes no decision and does NOT lay anything aside.
+    here.dev._replica.revoke(unit.clone());
+    here.dev._replica.alter("DELETE FROM files_entries");
+    here.later(MINUTE);
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert!(flushed[0].held, "put waits while drive list is revoked");
+    here.dev.files.on_round().unwrap();
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(here.sent().is_empty(), "zero ops sent while list revoked");
+    assert!(!crate::local::has_left(&layout, "http://stand-in", DOMAIN));
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        0,
+        "revoked/empty drive list must never trigger laying aside"
+    );
+    assert!(!here.dev.files.local.unsure(DRIVE).unwrap().is_empty());
+    assert!(here.dev.files.local.is_unwalked(DRIVE).unwrap());
+
+    // 2. Partial file list after start: still makes no decision and does NOT lay anything aside.
+    here.dev._replica.subscribe(unit.clone()).unwrap();
+    here.dev._replica.pull();
+    here.dev._replica.come_in_parts(&unit, false);
+    here.dev
+        ._replica
+        .alter(&format!("DELETE FROM files_entries WHERE id = '{a}'"));
+    here.dev.files.on_round().unwrap();
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(here.sent().is_empty(), "zero ops sent while list partial");
+    assert!(!crate::local::has_left(&layout, "http://stand-in", DOMAIN));
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        0,
+        "partial drive list must never trigger laying aside"
+    );
+
+    // 3. Full file list restored, followed by genuine domain departure (`leave`): lays waiting put
+    //    and post-stop hold state aside even though the list was whole before departure.
+    here.dev._replica.come_in_parts(&unit, true);
+    here.dev._replica.pull();
+    assert!(!here.dev.files.awaits_file_list(DRIVE).unwrap());
+    crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+    assert!(crate::local::has_left(&layout, "http://stand-in", DOMAIN));
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        1
+    );
+
+    // 4. Domain rejoins while the fresh replica's drive list is still partial: `clear_left`
+    //    restores the waiting put and post-stop hold state, and both wait until the list is whole.
+    here.dev._replica.come_in_parts(&unit, false);
+    here.dev
+        ._replica
+        .alter(&format!("DELETE FROM files_entries WHERE id = '{a}'"));
+    crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+    here.restart();
+    let asked = here.at_the_door();
+
+    here.later(MINUTE);
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert!(flushed[0].held, "restored put waits while list is partial");
+    here.dev.files.on_round().unwrap();
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(!here.dev.files.local.unsure(DRIVE).unwrap().is_empty());
+    assert!(here.dev.files.local.is_unwalked(DRIVE).unwrap());
+    assert!(!crate::local::has_left(&layout, "http://stand-in", DOMAIN));
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        0
+    );
+
+    // 5. Once the full list arrives, the torn file is held (`Differs`) and the restored put lands.
+    here.dev._replica.come_in_parts(&unit, true);
+    here.passes(4);
+    assert_eq!(here.to_check(), ["a.md"]);
+    assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+    assert_eq!(here.on_the_drive(&b), Some(cid(MINE)));
+    assert_eq!(here.queue(), Vec::new());
+    let sent_mine: Vec<_> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, content)| *content == cid(MINE))
+        .map(|(req, _)| req.clone())
+        .collect();
+    assert_eq!(sent_mine, [refused.request_id]);
+}
