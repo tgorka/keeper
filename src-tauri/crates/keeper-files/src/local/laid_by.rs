@@ -9,6 +9,7 @@
 //! at every moment a thing is in its old place, or here, or in both, and never in neither.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -100,18 +101,47 @@ impl<'l> LaidBy<'l> {
             for file in source.into_iter().chain(self.body_of(&put.content_id)) {
                 if cache_stays && abs_or_self(&file).starts_with(&self.from_cache) {
                     self.take_a_copy(&file)?;
+                } else if has_ending(&file, "words") {
+                    let _ = self.take_no_clobber(&file)?;
                 } else {
                     self.take(&file)?;
                 }
             }
         }
-        let mut all = laid.load_raw()?;
+        let mut all = self.load_laid_queue()?;
         let taken: HashSet<&str> = waiting.iter().map(|put| put.request_id.as_str()).collect();
         all.retain(|put| !taken.contains(put.request_id.as_str()));
         all.extend(waiting.into_iter().cloned());
         self.make()?;
         laid.write_atomic(all.iter(), None)?;
         self.sync()
+    }
+
+    /// Read `laid-by/<hash>/files-queue.json` without following symlinks at any directory or file
+    /// component below `from_state`.
+    fn load_laid_queue(&self) -> Result<Vec<Pending>, FilesError> {
+        let laid_root = self.from_state.join(LAID_BY);
+        match std::fs::symlink_metadata(&laid_root) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(FilesError::Storage(
+                    "laid by: laid-by root is not a real directory".to_owned(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(failed(error)),
+        }
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(FilesError::Storage(
+                    "laid by: domain folder is not a real directory".to_owned(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(failed(error)),
+        }
+        Queue::new(self.to.queue_file.clone()).load_raw_nofollow()
     }
 
     /// Where the cache keeps `content_id`.
@@ -121,12 +151,31 @@ impl<'l> LaidBy<'l> {
             .then(|| self.from_cache.join("sha256").join(hex))
     }
 
-    /// Lay the live draft at `path` by, or the conflict copy with its words. One whose session wrote
-    /// on after it was laid by takes the place of the earlier one: the name is the session's own.
-    pub(crate) fn take_draft(&self, path: &Path) -> Result<(), FilesError> {
-        self.take(&path.with_extension("words"))?;
-        self.take(path)?;
-        self.sync()
+    /// Lay the live draft at `path` by, or the conflict copy with its words. For `.json` drafts,
+    /// a session writing on after it was laid by replaces the earlier copy of the same session's
+    /// file; for `.copy`/`.words`, an existing laid-by file with differing bytes is never
+    /// clobbered (returning `Ok(false)` so the caller keeps the active copy in place).
+    pub(crate) fn take_draft(&self, path: &Path) -> Result<bool, FilesError> {
+        let moved = if has_ending(path, "copy") {
+            let words_ok = self.take_no_clobber(&path.with_extension("words"))?;
+            let copy_ok = self.take_no_clobber(path)?;
+            words_ok && copy_ok
+        } else {
+            let _ = self.take_no_clobber(&path.with_extension("words"))?;
+            self.take(path)?;
+            true
+        };
+        self.sync()?;
+        Ok(moved)
+    }
+
+    /// Lay a `.words` file by without overwriting a different laid-by copy. Returns `Ok(true)` if
+    /// the active path was moved or deduplicated against identical laid-by bytes, `Ok(false)` if
+    /// a differing laid-by copy exists and both were preserved.
+    pub(crate) fn take_words_no_clobber(&self, path: &Path) -> Result<bool, FilesError> {
+        let moved = self.take_no_clobber(path)?;
+        self.sync()?;
+        Ok(moved)
     }
 
     /// Lay `handoff` by beside the put it belongs to. Caller holds `files-queue.json.lock`.
@@ -137,28 +186,10 @@ impl<'l> LaidBy<'l> {
 
     /// Whether the laid-by queue holds a waiting put whose handoff path is `handoff`.
     pub(crate) fn has_put_for_handoff(&self, handoff: &Path) -> Result<bool, FilesError> {
-        let laid_root = self.from_state.join(LAID_BY);
-        match std::fs::symlink_metadata(&laid_root) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(FilesError::Storage(
-                    "laid by: laid-by root is not a real directory".to_owned(),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(failed(error)),
+        let entries = self.load_laid_queue()?;
+        if entries.is_empty() {
+            return Ok(false);
         }
-        match std::fs::symlink_metadata(&self.dir) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(FilesError::Storage(
-                    "laid by: domain folder is not a real directory".to_owned(),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(failed(error)),
-        }
-        let entries = Queue::new(self.to.queue_file.clone()).load_raw()?;
         let queue = Queue::new(self.from.queue_file.clone());
         let target = abs_or_self(handoff);
         Ok(entries
@@ -183,20 +214,45 @@ impl<'l> LaidBy<'l> {
         if std::fs::symlink_metadata(&laid_copy).is_ok() {
             return true;
         }
-        match std::fs::symlink_metadata(&self.to.queue_file) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        match self.load_laid_queue() {
             Err(_) => true,
-            Ok(_) => match Queue::new(self.to.queue_file.clone()).load_raw() {
-                Err(_) => true,
-                Ok(entries) => {
-                    let target = abs_or_self(active_words);
-                    entries.iter().any(|put| match &put.body {
-                        Some(PendingBody::Source(src)) => abs_or_self(src) == target,
-                        _ => false,
-                    })
-                }
-            },
+            Ok(entries) => {
+                let target = abs_or_self(active_words);
+                entries.iter().any(|put| match &put.body {
+                    Some(PendingBody::Source(src)) => abs_or_self(src) == target,
+                    _ => false,
+                })
+            }
         }
+    }
+
+    /// Verify that every existing parent component of `below` under `from_state` is a real
+    /// (non-symlink) directory. Returns `Ok(false)` if any parent directory does not exist.
+    fn verify_active_parents_no_symlink(&self, below: &Path) -> Result<bool, FilesError> {
+        let Some(parent) = below.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(true);
+        };
+        let mut cur = self.from_state.clone();
+        for part in parent.components() {
+            let std::path::Component::Normal(segment) = part else {
+                return Err(FilesError::Storage(
+                    "laid by: active path component is not plain".to_owned(),
+                ));
+            };
+            cur.push(segment);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(FilesError::Storage(format!(
+                        "laid by: {} is not a real directory",
+                        cur.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        Ok(true)
     }
 
     /// Move what lies at `path`, one of the domain's own places. Another's file, as one that a
@@ -205,6 +261,9 @@ impl<'l> LaidBy<'l> {
         let Some(below) = below(&self.from_state, path) else {
             return Ok(());
         };
+        if !self.verify_active_parents_no_symlink(&below)? {
+            return Ok(());
+        }
         match std::fs::symlink_metadata(path) {
             Ok(found) if found.file_type().is_file() => {}
             Ok(_) => return Ok(()),
@@ -231,12 +290,62 @@ impl<'l> LaidBy<'l> {
         std::fs::rename(path, &to).map_err(failed)
     }
 
+    /// Move a regular file at `path` into `laid-by/` without clobbering an existing laid-by file
+    /// that holds differing bytes. Returns `Ok(true)` if moved, missing, or deduplicated against
+    /// identical laid-by bytes; `Ok(false)` if an existing laid-by file holds different bytes
+    /// (preserving both untouched).
+    fn take_no_clobber(&self, path: &Path) -> Result<bool, FilesError> {
+        let Some(below) = below(&self.from_state, path) else {
+            return Ok(true);
+        };
+        if !self.verify_active_parents_no_symlink(&below)? {
+            return Ok(true);
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(found) if found.file_type().is_file() => {}
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(failed(error)),
+        }
+        if let Some(rel_parent) = below.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.make_sub(rel_parent)?;
+        } else {
+            self.make()?;
+        }
+        let to = self.dir.join(&below);
+        if rename_no_replace(path, &to)? {
+            return Ok(true);
+        }
+        match std::fs::symlink_metadata(&to) {
+            Ok(found) if found.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(FilesError::Storage(format!(
+                    "laid by: {} is not a regular file",
+                    to.display()
+                )));
+            }
+            Err(error) => return Err(failed(error)),
+        }
+        if files_have_same_bytes(path, &to)? {
+            remove_file(path)?;
+            return Ok(true);
+        }
+        tracing::warn!(
+            "files: laid-by destination {} already exists with different bytes; preserving both",
+            to.display()
+        );
+        Ok(false)
+    }
+
     /// Copy a regular file at `path` into `laid-by/` without following symlinks and without
     /// replacing an existing regular file.
     fn take_a_copy(&self, path: &Path) -> Result<(), FilesError> {
         let Some(below) = below(&self.from_state, path) else {
             return Ok(());
         };
+        if !self.verify_active_parents_no_symlink(&below)? {
+            return Ok(());
+        }
         let to = self.dir.join(&below);
         match std::fs::symlink_metadata(&to) {
             Ok(meta) if meta.file_type().is_file() => return Ok(()),
@@ -305,6 +414,7 @@ impl<'l> LaidBy<'l> {
             self.dir.parent(),
             Some(self.from_state.as_path()),
             Some(&self.to.live_drafts_dir()),
+            Some(self.to.cache_dir.as_path()),
             Some(&self.to.cache_dir.join("sha256")),
         ]
         .into_iter()
@@ -319,11 +429,14 @@ impl<'l> LaidBy<'l> {
     /// its number. The caller holds the queue's lock, and the domain's mark is still on, so that
     /// nobody reads any of it before all of it is there.
     ///
-    /// Crash-safe copy-first order: every cache body, `.words`, `.copy`, `.json`, and `.handoff` is
-    /// published into its active place and directory-synced while its original stays untouched in
-    /// `laid-by/`. Originals inside `laid-by/` are unlinked only AFTER `puts_back` durably commits
-    /// `files-queue.json`, so a crash or partial failure before `puts_back` leaves `laid-by/`
-    /// complete and safe against an intervening `sweep`/`leave` or cache eviction.
+    /// Crash-safe copy-first order:
+    /// 1. Publish queue prerequisites (`cache/sha256/*`, `.words`, `.handoff`) via copy-first
+    ///    while keeping every original in `laid-by/`.
+    /// 2. Commit queued puts via `puts_back`, then immediately retire `laid-by/`'s queue, cache,
+    ///    and `.handoff` originals (deferring `.words` originals until step 3).
+    /// 3. Publish each `.copy` and `.json` draft and immediately retire its laid-by original on
+    ///    success, so a `puts_back` error publishes zero drafts/copies and a partial draft failure
+    ///    never leaves an already-published draft un-retired in `laid-by/`.
     pub(crate) fn give_back(&self, domain: &str, departures: i64) -> Result<(), FilesError> {
         self.give_back_with_hook(domain, departures, || Ok(()))
     }
@@ -337,14 +450,14 @@ impl<'l> LaidBy<'l> {
         if !self.is_there() {
             return Ok(());
         }
-        let mut unlink_after: Vec<PathBuf> = Vec::new();
+        let mut unlink_after_puts: Vec<PathBuf> = Vec::new();
         for file in files_in(&self.to.cache_dir.join("sha256"))? {
             if has_ending(&file, "tmp") {
                 remove_file(&file)?;
                 continue;
             }
             if self.publish_cache_back(&file)? {
-                unlink_after.push(file);
+                unlink_after_puts.push(file);
             }
         }
         let (mut words_or_tmp, mut copies, mut drafts) = (Vec::new(), Vec::new(), Vec::new());
@@ -357,36 +470,73 @@ impl<'l> LaidBy<'l> {
                 words_or_tmp.push(file);
             }
         }
-        // Publish `.words` before `.copy` so a conflict copy never stands without its bytes.
+        // Publish `.words` before `puts_back` (a put's `PendingBody::Source` may point here)
+        // and before `.copy` (so a conflict copy never stands without its bytes).
+        let mut published_words: Vec<PathBuf> = Vec::new();
+        let mut blocked_word_stems: HashSet<OsString> = HashSet::new();
         for file in words_or_tmp {
             if has_ending(&file, "tmp") {
                 // Half of a draft that is still whole beside it.
                 remove_file(&file)?;
             } else if self.publish_copy_no_clobber(&file)? {
-                unlink_after.push(file);
-            }
-        }
-        for file in copies {
-            if self.publish_stamped_copy(&file, domain, departures)? {
-                unlink_after.push(file);
-            }
-        }
-        for file in drafts {
-            if self.publish_stamped_draft(&file, domain, departures)? {
-                unlink_after.push(file);
+                published_words.push(file);
+            } else if has_ending(&file, "words") {
+                if let Some(stem) = file.file_stem() {
+                    blocked_word_stems.insert(stem.to_os_string());
+                }
             }
         }
         for file in files_in(&self.dir)? {
             if has_ending(&file, "handoff") && self.publish_copy_no_clobber(&file)? {
-                unlink_after.push(file);
+                unlink_after_puts.push(file);
             }
         }
         before_puts_back()?;
         self.puts_back(domain, departures)?;
-        // Only after `files-queue.json` is durably committed do we retire the laid-by originals.
+        // Retire `files-queue.json`, cache, `.handoff`, and any standalone `.words` originals
+        // (those without a companion `.copy` in `laid-by/`) now that `puts_back` is committed.
         remove_file(&self.to.queue_file)?;
-        for orig in unlink_after {
+        for orig in unlink_after_puts {
             remove_file(&orig)?;
+        }
+        let mut waiting_words: HashSet<PathBuf> = HashSet::new();
+        for words in published_words {
+            let companion_gone = !has_ending(&words, "words")
+                || matches!(
+                    std::fs::symlink_metadata(words.with_extension("copy")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+            if companion_gone {
+                remove_file(&words)?;
+            } else {
+                waiting_words.insert(words);
+            }
+        }
+        // Publish `.copy` and `.json` only after `puts_back`, immediately unlinking each original
+        // (and its companion `.words`) once published so no retry can republish consumed files.
+        for file in copies {
+            if file
+                .file_stem()
+                .is_some_and(|stem| blocked_word_stems.contains(stem))
+            {
+                tracing::warn!(
+                    "files: keeping laid-by copy {} because active .words has different bytes",
+                    file.display()
+                );
+                continue;
+            }
+            if self.publish_stamped_copy(&file, domain, departures)? {
+                remove_file(&file)?;
+                let companion_words = file.with_extension("words");
+                if waiting_words.remove(&companion_words) {
+                    remove_file(&companion_words)?;
+                }
+            }
+        }
+        for file in drafts {
+            if self.publish_stamped_draft(&file, domain, departures)? {
+                remove_file(&file)?;
+            }
         }
         let _ = self.sync();
         // Only what is empty goes.
@@ -405,8 +555,7 @@ impl<'l> LaidBy<'l> {
     }
 
     fn puts_back(&self, domain: &str, departures: i64) -> Result<(), FilesError> {
-        let laid = Queue::new(self.to.queue_file.clone());
-        let mut back = laid.load_raw()?;
+        let mut back = self.load_laid_queue()?;
         if back.is_empty() {
             return Ok(());
         }
@@ -598,7 +747,7 @@ impl<'l> LaidBy<'l> {
 
     /// How many changes are laid by. What does not read counts as one: something is there.
     pub(crate) fn count(&self) -> u32 {
-        let puts = Queue::new(self.to.queue_file.clone()).load_raw();
+        let puts = self.load_laid_queue();
         let drafts = files_in(&self.to.live_drafts_dir());
         let mut sent_as_put_stems: HashSet<String> = HashSet::new();
         let mut sent_as_put_entries: HashSet<&str> = HashSet::new();
@@ -845,6 +994,19 @@ fn read_nofollow(path: &Path) -> Result<Vec<u8>, FilesError> {
     Ok(bytes)
 }
 
+/// Read `path` without following symlinks; returns `Ok(None)` when missing.
+pub(crate) fn read_nofollow_optional(path: &Path) -> Result<Option<Vec<u8>>, FilesError> {
+    match open_read_nofollow(path) {
+        Ok(mut file) => {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(failed)?;
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed(error)),
+    }
+}
+
 fn open_staging_new(staging: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1080,7 +1242,8 @@ mod tests {
         assert!(laid.is_there());
         assert_eq!(laid.count(), 2, "1 put (deduping copy) + 1 live draft");
 
-        // Simulate crash in `give_back` after publishing files and right before `puts_back`.
+        // Simulate crash in `give_back` after publishing queue prerequisites and right before
+        // `puts_back`. Neither `.copy` nor `.json` drafts may have been published yet.
         let crashed = laid.give_back_with_hook(DOMAIN, 1, || {
             Err(FilesError::Storage(
                 "simulated crash before puts_back".into(),
@@ -1094,13 +1257,29 @@ mod tests {
         assert!(cache_file.is_file());
         assert!(words_path.is_file());
         assert!(handoff.is_file());
+        assert!(
+            !copy_path.exists(),
+            "copy must not publish before puts_back"
+        );
+        assert!(
+            !drafts_dir.join("page-entry-01ULID-r1.json").exists(),
+            "draft must not publish before puts_back"
+        );
         assert!(!layout.queue_file.exists());
 
-        // An intervening `sweep` removes active `cache/`, and also test deleting active `.words`
-        // and `.handoff` as an aggressive restart cleanup might.
+        // An intervening `sweep` removes active `cache/`, deduplicates active `.words` and
+        // `.handoff` against `laid-by/`, and keeps the full unsent count intact.
         crate::local::sweep(&layout, SERVER, DOMAIN).expect("sweep");
         assert!(!cache_file.exists(), "sweep wiped active cache");
-        let _ = std::fs::remove_file(&handoff);
+        assert!(
+            !words_path.exists(),
+            "sweep cleaned active .words already preserved in laid-by"
+        );
+        assert!(
+            !handoff.exists(),
+            "sweep cleaned active .handoff into laid-by"
+        );
+        assert_eq!(crate::local::waiting_of_left(&layout, SERVER, DOMAIN), 2);
 
         // Next rejoin succeeds and restores every single file and queue entry.
         crate::local::clear_left(&layout, SERVER, DOMAIN).expect("rejoin");
@@ -1120,6 +1299,240 @@ mod tests {
         assert_eq!(restored_q.len(), 1);
         assert_eq!(restored_q[0].request_id, put.request_id);
         assert_eq!(restored_q[0].membership, Some(1));
+    }
+
+    /// Blocker 1 (unshared): crash/error after `give_back()` finishes and before
+    /// `clear_left_if_generation()` commits, followed by `sweep()`, must lay all gen-`departures`
+    /// puts, cache bytes, handoffs, copies, and drafts back into `laid-by/` instead of deleting
+    /// active `cache/` and stranding bodiless puts or exposed drafts.
+    #[test]
+    fn crash_after_give_back_before_clear_left_followed_by_sweep_loses_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        let hex = "b".repeat(64);
+        let content_id = format!("sha256:{hex}");
+        let cache_file = layout.cache_dir.join("sha256").join(&hex);
+        std::fs::create_dir_all(cache_file.parent().expect("parent")).expect("mkdir cache");
+        std::fs::write(&cache_file, b"only-copy-of-put-bytes").expect("write cache");
+
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("mkdir drafts");
+        let copy_path = drafts_dir.join("copy-entry.copy");
+        let words_path = drafts_dir.join("copy-entry.words");
+        let draft_path = drafts_dir.join("page-entry-01ULID.json");
+        std::fs::write(&words_path, b"conflict-copy-words").expect("write words");
+        std::fs::write(
+            &copy_path,
+            sample_draft("copy-entry", "conflict-copy-words"),
+        )
+        .expect("write copy");
+        std::fs::write(&draft_path, sample_draft("page-entry", "live-draft-words"))
+            .expect("write draft");
+
+        let queue = Queue::new(layout.queue_file.clone());
+        let put = sample_put(
+            "01REQ000000000000000000010",
+            "copy-entry",
+            &content_id,
+            Some(PendingBody::Source(abs_or_self(&words_path))),
+        );
+        let handoff = queue.handoff(&put.request_id);
+        std::fs::write(&handoff, b"handoff-state").expect("write handoff");
+        queue.save(std::slice::from_ref(&put)).expect("save queue");
+
+        crate::local::leave(&layout, SERVER, DOMAIN).expect("leave");
+        let laid = LaidBy::of_store(&layout, &store);
+        assert!(laid.is_there());
+
+        // Simulate `give_back` completing and deleting `laid-by/`, then crashing before
+        // `store.clear_left_if_generation(1)` commits (`store.left()` is still `Some`).
+        laid.give_back(DOMAIN, 1).expect("give_back");
+        assert!(!laid.is_there());
+        assert!(store.left().expect("left").is_some());
+        assert!(cache_file.is_file());
+        assert!(layout.queue_file.is_file());
+        let rejoined_draft = drafts_dir.join("page-entry-01ULID-r1.json");
+        assert!(rejoined_draft.is_file());
+
+        // Restart runs `sweep`: must lay ALL active gen-1 puts, cache bytes, handoffs, copies,
+        // and drafts back into `laid-by/` before wiping `cache/`.
+        crate::local::sweep(&layout, SERVER, DOMAIN).expect("sweep");
+        assert!(!cache_file.exists(), "active cache wiped");
+        assert!(!layout.queue_file.exists(), "active queue cleared");
+        assert!(!copy_path.exists(), "active copy hidden");
+        assert!(!words_path.exists(), "active words hidden");
+        assert!(!rejoined_draft.exists(), "active draft hidden");
+        assert!(!handoff.exists(), "active handoff hidden");
+        assert!(laid.is_there(), "work laid back by safely");
+        assert_eq!(crate::local::waiting_of_left(&layout, SERVER, DOMAIN), 2);
+
+        // Subsequent rejoin restores everything cleanly with bounded draft names.
+        crate::local::clear_left(&layout, SERVER, DOMAIN).expect("rejoin");
+        assert!(!laid.is_there());
+        assert_eq!(
+            std::fs::read(&cache_file).expect("cache"),
+            b"only-copy-of-put-bytes"
+        );
+        assert_eq!(
+            std::fs::read(&words_path).expect("words"),
+            b"conflict-copy-words"
+        );
+        assert!(copy_path.is_file());
+        assert!(rejoined_draft.is_file());
+        assert_eq!(std::fs::read(&handoff).expect("handoff"), b"handoff-state");
+        let restored_q = queue.load_raw().expect("queue");
+        assert_eq!(restored_q.len(), 1);
+        assert_eq!(restored_q[0].request_id, put.request_id);
+        assert_eq!(restored_q[0].membership, Some(1));
+    }
+
+    /// Blocker 1 (shared layout): if `give_back()` finishes before a crash prior to
+    /// `clear_left_if_generation()` in a shared layout, `sweep()` hides this left domain's gen-1
+    /// entries and drafts back into `laid-by/` while leaving sibling domains and shared `cache/`
+    /// untouched.
+    #[test]
+    fn sweep_after_interrupted_give_back_in_shared_layout_hides_left_domain_and_keeps_sibling() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store_alpha = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("alpha");
+        let _store_beta = LocalStore::open(&layout.local_db, SERVER, "beta").expect("beta");
+
+        let hex_a = "1".repeat(64);
+        let hex_b = "2".repeat(64);
+        let cache_dir = layout.cache_dir.join("sha256");
+        std::fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        let cache_a = cache_dir.join(&hex_a);
+        let cache_b = cache_dir.join(&hex_b);
+        std::fs::write(&cache_a, b"alpha-bytes").expect("write cache a");
+        std::fs::write(&cache_b, b"beta-bytes").expect("write cache b");
+
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("mkdir drafts");
+        let draft_a = drafts_dir.join("alpha-01ULID.json");
+        let draft_b = drafts_dir.join("beta-01ULID.json");
+        std::fs::write(&draft_a, sample_draft("ea", "alpha-words")).expect("write draft a");
+        let mut beta_draft: serde_json::Value =
+            serde_json::from_slice(&sample_draft("eb", "beta-words")).expect("json");
+        beta_draft["domain"] = "beta".into();
+        std::fs::write(
+            &draft_b,
+            serde_json::to_vec(&beta_draft).expect("serialize beta"),
+        )
+        .expect("write draft b");
+
+        let put_a = sample_put(
+            "01REQ000000000000000000011",
+            "ea",
+            &format!("sha256:{hex_a}"),
+            None,
+        );
+        let mut put_b = sample_put(
+            "01REQ000000000000000000012",
+            "eb",
+            &format!("sha256:{hex_b}"),
+            None,
+        );
+        put_b.domain = Some("beta".to_owned());
+        let queue = Queue::new(layout.queue_file.clone());
+        queue.save(&[put_a.clone(), put_b.clone()]).expect("save");
+
+        crate::local::leave(&layout, SERVER, DOMAIN).expect("leave alpha");
+        let laid_alpha = LaidBy::of_store(&layout, &store_alpha);
+        assert_eq!(laid_alpha.count(), 2);
+
+        // Crash after `give_back` before `clear_left_if_generation`.
+        laid_alpha.give_back(DOMAIN, 1).expect("give_back");
+        assert!(!laid_alpha.is_there());
+        assert!(drafts_dir.join("alpha-01ULID-r1.json").is_file());
+
+        // `sweep` must hide alpha's gen-1 work without touching beta or shared cache.
+        crate::local::sweep(&layout, SERVER, DOMAIN).expect("sweep");
+        assert!(laid_alpha.is_there());
+        assert_eq!(crate::local::waiting_of_left(&layout, SERVER, DOMAIN), 2);
+        assert!(!drafts_dir.join("alpha-01ULID-r1.json").exists());
+        assert!(draft_b.is_file(), "beta draft kept");
+        assert!(cache_b.is_file(), "shared cache kept");
+        let active_q = queue.load_raw().expect("queue");
+        assert_eq!(active_q.len(), 1);
+        assert_eq!(active_q[0].request_id, put_b.request_id);
+    }
+
+    /// Blocker 2: if `puts_back` fails, zero drafts or copies are published; once `give_back`
+    /// succeeds and the open domain consumes a live draft, a subsequent `give_back` call never
+    /// replays the consumed draft.
+    #[test]
+    fn puts_back_failure_publishes_no_drafts_and_consumed_draft_never_replays() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("mkdir drafts");
+        let draft_path = drafts_dir.join("note-01ULID.json");
+        std::fs::write(&draft_path, sample_draft("e1", "unsent-text")).expect("write draft");
+        let put = sample_put("01REQ000000000000000000013", "e2", "sha256:aa", None);
+        Queue::new(layout.queue_file.clone())
+            .save(std::slice::from_ref(&put))
+            .expect("save");
+
+        crate::local::leave(&layout, SERVER, DOMAIN).expect("leave");
+        let laid = LaidBy::of_store(&layout, &store);
+        assert!(laid
+            .give_back_with_hook(DOMAIN, 1, || Err(FilesError::Storage(
+                "transient puts_back error".into()
+            )))
+            .is_err());
+        assert!(
+            files_in(&drafts_dir).expect("list").is_empty(),
+            "no draft may be published when puts_back fails"
+        );
+
+        // Retry succeeds and retires the laid-by draft immediately.
+        laid.give_back(DOMAIN, 1).expect("give_back retry");
+        let active_draft = drafts_dir.join("note-01ULID-r1.json");
+        assert!(active_draft.is_file());
+        assert!(!laid.is_there());
+
+        // Open domain consumes and removes the active draft; re-running give_back never replays it.
+        std::fs::remove_file(&active_draft).expect("consume draft");
+        laid.give_back(DOMAIN, 1).expect("second give_back");
+        assert!(!active_draft.exists());
+    }
+
+    /// Blocker 3: `purge_single_domain_queue_sidecars` (invoked by departure purge and `sweep`)
+    /// moves a late `.handoff` belonging to a laid-by put into `laid-by/` rather than deleting it,
+    /// while removing unrelated stray `.handoff` sidecars.
+    #[test]
+    fn purge_single_domain_sidecars_preserves_late_handoff_for_laid_by_put() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        let queue = Queue::new(layout.queue_file.clone());
+        let put = sample_put("01REQ000000000000000000014", "e1", "sha256:aa", None);
+        queue.save(std::slice::from_ref(&put)).expect("save");
+
+        crate::local::leave(&layout, SERVER, DOMAIN).expect("leave");
+        let laid = LaidBy::of_store(&layout, &store);
+        assert!(laid.is_there());
+
+        // Simulate `stage_put` writing its `.handoff` after `files-queue.json` was already laid by,
+        // plus an unrelated stray `.handoff`, and invoke `purge_single_domain_queue_sidecars`
+        // directly (the exact `purge_for_departure_locked` path, with no `cache/` dir present).
+        let late_handoff = queue.handoff(&put.request_id);
+        let stray_handoff = queue.handoff("01STRAY0000000000000000000");
+        std::fs::write(&late_handoff, b"staged-multipart-upload").expect("write late handoff");
+        std::fs::write(&stray_handoff, b"stray-handoff").expect("write stray handoff");
+
+        crate::local::purge_single_domain_queue_sidecars(&layout, &store).expect("purge sidecars");
+        assert!(!late_handoff.exists(), "moved out of active dir");
+        assert!(!stray_handoff.exists(), "unrelated stray handoff deleted");
+
+        crate::local::clear_left(&layout, SERVER, DOMAIN).expect("rejoin");
+        assert_eq!(
+            std::fs::read(&late_handoff).expect("restored late handoff"),
+            b"staged-multipart-upload"
+        );
+        assert!(!stray_handoff.exists());
     }
 
     /// B5A: relative / unnormalized `Layout` paths still match absolute `PendingBody::Source`
@@ -1227,9 +1640,27 @@ mod tests {
             std::fs::read(&active_copy).expect("active copy"),
             existing_copy_bytes
         );
+        let preserved_laid_bytes = std::fs::read(&laid_copy).expect("laid copy");
         assert!(
             laid_copy.is_file(),
             "laid-by copy preserved instead of clobbering"
+        );
+
+        // Nit B: a subsequent `take_draft` on the colliding active `.copy` must preserve both
+        // copies instead of clobbering `laid-by/`'s preserved `.copy`.
+        assert!(
+            !laid
+                .take_draft(&active_copy)
+                .expect("take_draft no clobber"),
+            "colliding active copy must not overwrite laid-by copy"
+        );
+        assert_eq!(
+            std::fs::read(&active_copy).expect("active copy still intact"),
+            existing_copy_bytes
+        );
+        assert_eq!(
+            std::fs::read(&laid_copy).expect("laid copy still intact"),
+            preserved_laid_bytes
         );
 
         // Cycle 3 strips `-r2-<8hex>` back to `abc-01ULID` so names stay bounded.

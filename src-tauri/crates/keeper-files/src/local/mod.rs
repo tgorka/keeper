@@ -534,8 +534,12 @@ pub(crate) fn sync_dir_if_exists(dir: &Path) -> Result<(), FilesError> {
 
 /// Delete leftover staging/handoff files beside `layout.queue_file` for a confirmed single-domain
 /// departure, preserving `files-queue.json.lock` (and any active per-request `.lock` file) so
-/// cross-process `flock` inodes stay stable.
-fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError> {
+/// cross-process `flock` inodes stay stable. A late `.handoff` whose put is already in `laid-by/`
+/// is moved into `laid-by/` rather than deleted (failing closed on lookup error).
+fn purge_single_domain_queue_sidecars(
+    layout: &Layout,
+    store: &LocalStore,
+) -> Result<(), FilesError> {
     remove_file(&layout.queue_file.with_added_extension("tmp"))?;
     if let (Some(dir), Some(name)) = (
         layout.queue_file.parent(),
@@ -543,6 +547,7 @@ fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError>
     ) {
         let prefix = format!("{name}.");
         let main_lock = format!("{name}.lock");
+        let laid = laid_by::LaidBy::of_store(layout, store);
         if let Ok(read) = std::fs::read_dir(dir) {
             for item in read.flatten() {
                 let file = item.file_name();
@@ -550,10 +555,13 @@ fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError>
                 if !file.starts_with(&prefix) {
                     continue;
                 }
-                if file.ends_with(".handoff")
-                    || file.ends_with(".json.tmp")
-                    || file.ends_with(".tmp")
-                {
+                if file.ends_with(".handoff") {
+                    if laid.has_put_for_handoff(&item.path())? {
+                        laid.take_handoff(&item.path())?;
+                    } else {
+                        remove_file(&item.path())?;
+                    }
+                } else if file.ends_with(".json.tmp") || file.ends_with(".tmp") {
                     remove_file(&item.path())?;
                 } else if file.ends_with(".lock") && file != main_lock {
                     crate::queue::try_remove_unused_lock(&item.path(), &layout.queue_file);
@@ -1295,7 +1303,9 @@ fn purge_domain_drafts(
                 }
                 // What the server may not have is on no other device: it is laid by.
                 if is_copy || info.unsent {
-                    laid_by::LaidBy::of_store(layout, store).take_draft(&path)?;
+                    if !laid_by::LaidBy::of_store(layout, store).take_draft(&path)? {
+                        kept_any = true;
+                    }
                 } else {
                     remove_file(&path)?;
                 }
@@ -1328,11 +1338,14 @@ fn purge_domain_drafts(
                 .collect();
             for path in words_files {
                 let abs = laid_by::abs_or_self(&path);
-                if !path.with_extension("copy").exists()
-                    && !queued_paths.contains(&abs)
-                    && !laid_by.holds_words(&path)
-                {
-                    remove_file(&path)?;
+                if !path.with_extension("copy").exists() && !queued_paths.contains(&abs) {
+                    if laid_by.holds_words(&path) {
+                        if !laid_by.take_words_no_clobber(&path)? {
+                            kept_any = true;
+                        }
+                    } else {
+                        remove_file(&path)?;
+                    }
                 } else {
                     kept_any = true;
                 }
@@ -1368,7 +1381,8 @@ fn purge_for_departure_locked(
 ) -> Result<(), FilesError> {
     if !is_shared_layout(layout, store) {
         // The cache has the bytes of what waits to be sent.
-        crate::queue::Queue::new(layout.queue_file.clone()).lay_by_locked(store, generation)?;
+        crate::queue::Queue::new(layout.queue_file.clone())
+            .lay_by_locked(store, Some(generation))?;
         remove_tree(&layout.cache_dir)?;
         remove_tree(&layout.plans_dir)?;
     }
@@ -1393,7 +1407,7 @@ fn purge_for_departure_locked(
         !is_shared_now,
     )?;
     if !is_shared_now {
-        purge_single_domain_queue_sidecars(layout)?;
+        purge_single_domain_queue_sidecars(layout, store)?;
     }
     // Always verify directory durability for both queue and live-drafts directories before
     // dropping ownership rows (including on retries that encounter already-marked files).
@@ -1497,24 +1511,44 @@ fn sweep_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
     #[cfg(test)]
     crate::meanwhile::happens();
     let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
-    if store.left()?.is_none() || is_shared_layout(layout, store) {
+    if store.left()?.is_none() {
         return Ok(());
     }
-    lay_by_late(layout, store)?;
+    if is_shared_layout(layout, store) {
+        // Keep shared cache/plans and sibling entries untouched, while hiding any entries or
+        // drafts of this still-left domain (including gen-`departures` files left behind if a
+        // prior `give_back` crashed before `clear_left_if_generation`).
+        let queue = crate::queue::Queue::new(layout.queue_file.clone());
+        let drafts = layout.live_drafts_dir();
+        queue.purge_domain_entries_locked(store, true, None, false, false, &drafts)?;
+        if let Err(error) = purge_domain_drafts(layout, store, true, None, false, false) {
+            tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+        }
+        return Ok(());
+    }
+    // While `store.left()` is set under `files-queue.json.lock`, no active membership at
+    // `departures` exists: lay by ALL entries and drafts of this domain (including any stamped
+    // with `departures` by an interrupted `give_back`) before wiping `cache/`.
+    lay_by_late(layout, store, None)?;
+    purge_single_domain_queue_sidecars(layout, store)?;
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)
 }
 
-/// Lay by what was written into the queue or a draft by somebody who began before the departure
-/// and had not heard of it. The caller holds `files-queue.json.lock`, and the domain has `layout`
-/// to itself.
-fn lay_by_late(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
-    let generation = store.departures()?;
+/// Lay by what was written into the queue or a draft for this domain (`stale_before = None` takes
+/// all entries/drafts of `store.domain()` while the domain is still left; `Some(generation)` takes
+/// only earlier generations during rejoin). The caller holds `files-queue.json.lock`, and the
+/// domain has `layout` to itself.
+fn lay_by_late(
+    layout: &Layout,
+    store: &LocalStore,
+    stale_before: Option<i64>,
+) -> Result<(), FilesError> {
     let queue = crate::queue::Queue::new(layout.queue_file.clone());
-    queue.lay_by_locked(store, generation)?;
+    queue.lay_by_locked(store, stale_before)?;
     let drafts = layout.live_drafts_dir();
-    queue.purge_domain_entries_locked(store, false, Some(generation), false, true, &drafts)?;
-    if let Err(error) = purge_domain_drafts(layout, store, false, Some(generation), false, true) {
+    queue.purge_domain_entries_locked(store, false, stale_before, false, true, &drafts)?;
+    if let Err(error) = purge_domain_drafts(layout, store, false, stale_before, false, true) {
         // One that does not read stays where it is, and stands in nobody's way.
         tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
     }
@@ -1588,7 +1622,7 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
                 tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
             }
         } else {
-            lay_by_late(layout, store)?;
+            lay_by_late(layout, store, Some(generation))?;
         }
         laid_by.give_back(store.domain(), generation)
     })();

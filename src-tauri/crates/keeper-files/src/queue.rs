@@ -659,6 +659,24 @@ impl Queue {
         Ok(all)
     }
 
+    /// Every entry stored in the queue file without membership filtering, refusing symlinks.
+    pub(crate) fn load_raw_nofollow(&self) -> Result<Vec<Pending>, FilesError> {
+        let Some(bytes) = crate::local::laid_by::read_nofollow_optional(&self.file)? else {
+            return Ok(Vec::new());
+        };
+        let mut all: Vec<Pending> = serde_json::from_slice(&bytes)
+            .map_err(|error| FilesError::Storage(format!("queue: {error}")))?;
+        let state = self.file.parent().unwrap_or(Path::new(""));
+        for pending in &mut all {
+            if let Some(PendingBody::Source(file)) = &mut pending.body {
+                if let Some(now) = moved_with_the_app(file, state, &std::env::temp_dir()) {
+                    *file = now;
+                }
+            }
+        }
+        Ok(all)
+    }
+
     fn layout_for_check(&self) -> crate::Layout {
         let state_dir = self
             .file
@@ -747,19 +765,22 @@ impl Queue {
         Ok(self.filter_loaded(all))
     }
 
-    /// Lay by what waits of `store`'s domain from before its departure `generation`, with the bytes
-    /// in the cache, which goes next. The caller holds [`QueueLock`], and the domain has this queue
-    /// to itself. The puts themselves are taken out by [`Self::purge_domain_entries_locked`].
+    /// Lay by what waits of `store`'s domain (when `stale_before` is `Some(generation)`, only
+    /// entries from before `generation`; when `None`, every entry owned by `store.domain()` while
+    /// the domain is still marked left), with the bytes in the cache, which goes next. The caller
+    /// holds [`QueueLock`], and the domain has this queue to itself. The puts themselves are taken
+    /// out by [`Self::purge_domain_entries_locked`].
     pub(crate) fn lay_by_locked(
         &self,
         store: &crate::local::LocalStore,
-        generation: i64,
+        stale_before: Option<i64>,
     ) -> Result<(), FilesError> {
         let mut waiting = self.load_raw()?;
         waiting.retain(|put| {
             !put.ambiguous_owner
                 && put.domain.as_deref().is_none_or(|d| d == store.domain())
-                && crate::membership_is_stale(put.membership, generation)
+                && stale_before
+                    .is_none_or(|generation| crate::membership_is_stale(put.membership, generation))
         });
         LaidBy::of_store(&self.layout_for_check(), store).take_puts(&waiting, false)
     }

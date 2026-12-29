@@ -3392,7 +3392,7 @@ impl Hq {
         }
         let any_retained = drop_results.iter().any(|(_, _, exists)| *exists);
         if !left.is_empty() || crashed_domains_changed {
-            self.count_unsent_files(&data_dir, &server, &pairing.actor_id)
+            self.count_unsent_files(&data_dir, &server, &pairing.actor_id, generation)
                 .await;
         }
         let domains_saved = if !left.is_empty() || crashed_domains_changed || any_retained {
@@ -3579,7 +3579,7 @@ impl Hq {
                         }
                     }
                     news |= self
-                        .count_unsent_files(&data_dir, &server, &pairing.actor_id)
+                        .count_unsent_files(&data_dir, &server, &pairing.actor_id, generation)
                         .await;
                     if news {
                         if let Err(error) =
@@ -4088,17 +4088,24 @@ impl Hq {
         data_dir: &std::path::Path,
         server: &ServerUrl,
         actor: &str,
+        generation: u64,
     ) -> bool {
-        let states: Vec<(String, std::path::PathBuf)> = lock(&self.inner)
-            .domains
-            .left
-            .iter()
-            .filter(|left| databases::is_safe_replica_path(data_dir, server, &left.name, actor))
-            .map(|left| {
-                let state = databases::files_state(data_dir, server, &left.name, actor);
-                (left.name.clone(), state)
-            })
-            .collect();
+        let states: Vec<(String, std::path::PathBuf)> = {
+            let inner = lock(&self.inner);
+            if inner.generation != generation {
+                return false;
+            }
+            inner
+                .domains
+                .left
+                .iter()
+                .filter(|left| databases::is_safe_replica_path(data_dir, server, &left.name, actor))
+                .map(|left| {
+                    let state = databases::files_state(data_dir, server, &left.name, actor);
+                    (left.name.clone(), state)
+                })
+                .collect()
+        };
         let server_name = server.as_str().to_owned();
         let counted = tokio::task::spawn_blocking(move || {
             let count = |(name, state): (String, std::path::PathBuf)| {
@@ -4110,9 +4117,15 @@ impl Hq {
         })
         .await;
         match counted {
-            Ok(counted) => lock(&self.inner)
-                .domains
-                .count_unsent_files(|name| counted.get(name).copied()),
+            Ok(counted) => {
+                let mut inner = lock(&self.inner);
+                if inner.generation != generation {
+                    return false;
+                }
+                inner
+                    .domains
+                    .count_unsent_files(|name| counted.get(name).copied())
+            }
             Err(error) => {
                 tracing::warn!(%error, "what waits in left domains was not counted");
                 false

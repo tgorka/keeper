@@ -597,7 +597,8 @@ fn leave_domain(args: &Args) -> Result<(), Value> {
 pub(crate) fn rejoin(args: &Args, token: &str) -> Result<(), Value> {
     let server = args.url.trim_end_matches('/');
     let layout = Layout::under(&args.state);
-    if keeper_files::local::has_left(&layout, server, &args.database)
+    if (keeper_files::local::has_left(&layout, server, &args.database)
+        || keeper_files::local::waiting_of_left(&layout, server, &args.database) > 0)
         && matches!(
             membership(server, &args.database, token),
             Membership::Listed(_)
@@ -618,7 +619,9 @@ pub(crate) fn admit(
     let replica_file = replica_path(args);
     match membership(server, &args.database, token) {
         Membership::Listed(store) => {
-            if keeper_files::local::has_left(&layout, server, &args.database) {
+            if keeper_files::local::has_left(&layout, server, &args.database)
+                || keeper_files::local::waiting_of_left(&layout, server, &args.database) > 0
+            {
                 keeper_files::local::clear_left(&layout, server, &args.database)
                     .map_err(|e| failure("storage", &e.to_string()))?;
             }

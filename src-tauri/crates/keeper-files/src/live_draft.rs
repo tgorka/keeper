@@ -857,7 +857,8 @@ impl LiveDrafts {
 
     fn lay_by(&self, path: &Path) -> Result<(), FilesError> {
         let state = self.dir.parent().unwrap_or(Path::new(""));
-        LaidBy::of_store(&Layout::under(state), &self.store).take_draft(path)
+        let _ = LaidBy::of_store(&Layout::under(state), &self.store).take_draft(path)?;
+        Ok(())
     }
 
     fn draft_owned_by_us(&self, draft: &LiveDraft, domain: &str, is_shared: bool) -> bool {
