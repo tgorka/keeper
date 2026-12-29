@@ -102,6 +102,9 @@ pub const UPLOADING_SENTENCE: &str = "Uploading.";
 /// The folder's disk is not attached.
 pub const PAUSED_SENTENCE: &str =
     "The disk that holds this folder is not here. Nothing in it is sent until it is back.";
+/// The drive's own folder, where the system does not let keeper open it.
+pub const SHUT_SENTENCE: &str =
+    "keeper may not open this folder. Nothing in it is sent until it may.";
 /// A folder at the path, but not the one chosen.
 pub const FOREIGN_SENTENCE: &str =
     "This is not the folder keeper was given. Nothing in it is sent until you choose it again.";
@@ -134,6 +137,18 @@ pub const KEPT_SENTENCE: &str = "This file moved to a name or into a folder keep
 /// A folder keeper cannot list that a missing file may have been moved
 /// into.
 pub const UNLISTABLE_SENTENCE: &str = "keeper cannot look inside this folder, and a file missing from this disk may have been moved into it. Files missing from this disk are not deleted from the drive until this folder can be read, or until you delete them in keeper.";
+/// A disk keeper could not mark (for example, a read-only mount or a system
+/// mount root) or whose disk marker could not be read: deletions are held so
+/// an absent disk is never mistaken for deletions, while changed files still
+/// go.
+pub const UNMARKABLE_DISK_SENTENCE: &str = "keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.";
+
+/// The drive card's warning when the disk at `root` could not be marked or
+/// its marker could not be read.
+#[must_use]
+pub fn unmarkable_disk_warning(root: &Path) -> String {
+    format!("{}: {UNMARKABLE_DISK_SENTENCE}", root.display())
+}
 /// A file deleted on another device that stays here because keeper cannot
 /// tell whether a program has it open (as a release refuses `OpenUnknown`).
 pub const OPEN_UNKNOWN_SENTENCE: &str = "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.";
@@ -336,6 +351,93 @@ pub struct WriteBack {
     only_looks: bool,
     cards: Cards,
     holding: Holding,
+    unlooked_log: UnlookedLog,
+}
+
+/// What unlooked folders or unmarkable disks were already logged as warnings
+/// in this domain's write-back loop, so a steady condition warns once instead
+/// of every pass.
+#[derive(Default)]
+struct UnlookedLog {
+    /// Drives whose own bound folder could not be opened (`drive -> folder`).
+    shut_drives: BTreeMap<String, String>,
+    /// Unlistable folders (`(drive, rel) -> error`).
+    unlistable: BTreeMap<(String, String), String>,
+    /// Unmarkable disks (`drive -> (disk, reason)`).
+    unmarkable: BTreeMap<String, (String, String)>,
+}
+
+impl UnlookedLog {
+    fn update(
+        &mut self,
+        domain: &str,
+        shut_drives: BTreeMap<String, String>,
+        unlistable: BTreeMap<(String, String), String>,
+        unmarkable: BTreeMap<String, (String, String)>,
+    ) {
+        for (drive, folder) in &shut_drives {
+            if self.shut_drives.get(drive) != Some(folder) {
+                tracing::warn!(
+                    domain,
+                    drive = drive.as_str(),
+                    folder = folder.as_str(),
+                    "files: drive folder could not be opened; nothing is sent until it can be opened"
+                );
+            } else {
+                tracing::debug!(
+                    domain,
+                    drive = drive.as_str(),
+                    folder = folder.as_str(),
+                    "files: drive folder still cannot be opened"
+                );
+            }
+        }
+        self.shut_drives = shut_drives;
+
+        for (key, error) in &unlistable {
+            let (drive, folder) = key;
+            if self.unlistable.get(key) != Some(error) {
+                tracing::warn!(
+                    domain,
+                    drive = drive.as_str(),
+                    folder = folder.as_str(),
+                    error = error.as_str(),
+                    "files: folder could not be listed; deletions are held until it can be read"
+                );
+            } else {
+                tracing::debug!(
+                    domain,
+                    drive = drive.as_str(),
+                    folder = folder.as_str(),
+                    error = error.as_str(),
+                    "files: folder still cannot be listed; deletions remain held"
+                );
+            }
+        }
+        self.unlistable = unlistable;
+
+        for (drive, pair) in &unmarkable {
+            let (disk, reason) = pair;
+            if self.unmarkable.get(drive) != Some(pair) {
+                tracing::warn!(
+                    domain,
+                    drive = drive.as_str(),
+                    disk = disk.as_str(),
+                    reason = reason.as_str(),
+                    "files: disk could not be marked; deletions are held until it can be marked"
+                );
+            } else {
+                tracing::debug!(
+                    domain,
+                    drive = drive.as_str(),
+                    disk = disk.as_str(),
+                    reason = reason.as_str(),
+                    "files: disk still cannot be marked; deletions remain held"
+                );
+            }
+        }
+        self.unmarkable = unmarkable;
+    }
 }
 
 /// What a pass keeps for the next about the places no walk looks.
@@ -373,6 +475,7 @@ impl WriteBack {
             only_looks: false,
             cards: Arc::new(Mutex::new(BTreeMap::new())),
             holding: Holding::default(),
+            unlooked_log: UnlookedLog::default(),
         }
     }
 
@@ -639,8 +742,13 @@ pub(crate) struct Disk {
     problems: Vec<WriteBackProblemVm>,
     /// A directory could not be read: no delete may follow from absence.
     pub(crate) incomplete: bool,
+    /// The drive's own top folder could not be listed during the walk.
+    root_unlisted: bool,
     /// The folders the walk takes and could not list.
     pub(crate) unlisted: Vec<String>,
+    /// Folders whose read failed with a non-transient error during the walk,
+    /// `(rel, error)`, for structured warning logging.
+    shut_folders: Vec<(String, String)>,
     /// Folded paths of items on disk the walk did not take: a case
     /// collision, a refused name, an excluded name, keeper's own folder, a
     /// symlink or a special file. Absence there is never a delete.
@@ -825,14 +933,21 @@ impl Disk {
     ) -> Result<Below, FilesError> {
         let mut below = Below::new();
         tree.read(prefix)?;
-        let Ok((items, partial)) = dir.items() else {
-            self.incomplete = true;
-            self.unlisted.push(prefix.to_owned());
-            return Ok(below);
+        let (items, partial, fault) = match dir.items_detailed() {
+            Ok(listed) => listed,
+            Err(error) => {
+                self.shut(prefix, &error);
+                return Ok(below);
+            }
         };
         if partial {
             self.incomplete = true;
-            self.unlisted.push(prefix.to_owned());
+            if !self.unlisted.iter().any(|known| known == prefix) {
+                self.unlisted.push(prefix.to_owned());
+            }
+            if let Some(error) = fault {
+                self.shut(prefix, &error);
+            }
         }
         let mut folds: HashMap<String, usize> = HashMap::new();
         for item in &items {
@@ -872,7 +987,7 @@ impl Disk {
             };
             let rel = join(prefix, &name);
             let spellings = folds.get(&name_fold(&name)).copied().unwrap_or(1);
-            match verdict(prefix, &name, kind, spellings, excludes, tree)? {
+            match verdict(dir, prefix, &name, kind, spellings, excludes, tree)? {
                 Verdict::Take => {}
                 Verdict::Skip => {
                     self.skip(dir, &rel, &item);
@@ -898,6 +1013,31 @@ impl Disk {
             }
         }
         Ok(below)
+    }
+
+    /// The folder at `rel` did not let keeper look inside: what it holds nobody knows, and the
+    /// card names it. One that went or changed during the walk is only looked for again.
+    fn shut(&mut self, rel: &str, error: &std::io::Error) {
+        use std::io::ErrorKind::{NotFound, Other};
+        self.incomplete = true;
+        if !self.unlisted.iter().any(|known| known == rel) {
+            self.unlisted.push(rel.to_owned());
+        }
+        if !matches!(error.kind(), NotFound | Other) {
+            if rel.is_empty() {
+                self.root_unlisted = true;
+            } else if !self
+                .problems
+                .iter()
+                .any(|line| line.path == rel && line.problem == WriteBackProblem::Unlistable)
+            {
+                self.problems
+                    .push(WriteBackProblemVm::new(rel, WriteBackProblem::Unlistable));
+            }
+            if !self.shut_folders.iter().any(|(path, _)| path == rel) {
+                self.shut_folders.push((rel.to_owned(), error.to_string()));
+            }
+        }
     }
 
     /// Read the folders under a name that is not text: only their files'
@@ -1135,11 +1275,12 @@ enum Verdict {
     Named(WriteBackProblem),
 }
 
-/// The walk's one rule for the item `name` of `kind` listed in the folder at
+/// The walk's one rule for the item `name` of `kind` listed in the folder `dir` at
 /// `prefix`, where `spellings` names of that folder fold to `name`. Whatever
 /// acts on a path by what a walk would find there asks it too (119.3's local
 /// delete), so nothing is done below a place the walk leaves alone.
 fn verdict(
+    dir: &DirHandle,
     prefix: &str,
     name: &str,
     kind: ItemKind,
@@ -1156,7 +1297,7 @@ fn verdict(
         return Ok(Verdict::Skip);
     }
     let rel = join(prefix, name);
-    if excludes.skips(&rel, kind == ItemKind::Dir) {
+    if excludes.skips(&rel, kind == ItemKind::Dir) || dir.is_lost_and_found(OsStr::new(name)) {
         return Ok(Verdict::Skip);
     }
     // The spelling the manifest already names keeps its place; every other
@@ -1231,7 +1372,15 @@ impl Rules<'_> {
             .copied()
             .unwrap_or_default();
         Ok(matches!(
-            verdict(prefix, name, kind, spellings, &self.excludes, &self.tree)?,
+            verdict(
+                dir,
+                prefix,
+                name,
+                kind,
+                spellings,
+                &self.excludes,
+                &self.tree
+            )?,
             Verdict::Take
         ))
     }
@@ -1266,10 +1415,7 @@ fn walk(folder: DirHandle, excludes: &Excludes, tree: &LiveTree<'_>) -> Result<D
             match descent.next() {
                 None => break None,
                 Some((_, entered, Ok(()))) => break Some(entered),
-                Some((_, (rel, _, _), Err(_))) => {
-                    disk.incomplete = true;
-                    disk.unlisted.push(rel);
-                }
+                Some((_, (rel, _, _), Err(error))) => disk.shut(&rel, &error),
             }
         };
         let Some((rel, dev, ino)) = entered else {
@@ -1403,6 +1549,8 @@ pub(crate) struct Scan<'f> {
     /// scan records, and what must still hold before anything it found
     /// missing is removed or moved.
     pub(crate) generation: String,
+    /// Card warning when the folder sits on a disk keeper could not mark.
+    pub(crate) unmarkable_warning: Option<String>,
     pub(crate) report: DriveWriteBack,
 }
 
@@ -1511,14 +1659,14 @@ pub(crate) enum ChangeSent {
 }
 
 /// A bound folder's volume this pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Volume {
     /// The folder is on keeper's own volume, or on one bound to it whose
     /// marker is here.
     Here,
     /// On another volume keeper could not mark, or whose marker it cannot
     /// read: nothing follows from absence there — no delete, no move.
-    Unproven,
+    Unproven { root: PathBuf, reason: String },
 }
 
 /// Hooks this crate's tests reach a pass through (never in a build): the
@@ -1872,7 +2020,7 @@ fn leftover(
         if is_os_metadata(dir, item) {
             continue;
         }
-        match verdict(rel, name, item.kind, spellings, excludes, tree)? {
+        match verdict(dir, rel, name, item.kind, spellings, excludes, tree)? {
             Verdict::Take => match item.kind {
                 ItemKind::Dir => {
                     let Ok(child) = dir.child(&item.name) else {
@@ -2005,6 +2153,19 @@ fn place_no_clobber(
     }
 }
 
+/// The drive card's warning from a walked scan: an unmarkable disk, an
+/// unlistable drive root, or both.
+fn scan_warning(unmarkable: Option<String>, root_unlisted: bool) -> Option<String> {
+    let mut warnings = Vec::new();
+    if let Some(warning) = unmarkable {
+        warnings.push(warning);
+    }
+    if root_unlisted {
+        warnings.push(UNLISTABLE_SENTENCE.to_owned());
+    }
+    (!warnings.is_empty()).then(|| warnings.join(" "))
+}
+
 impl Files {
     /// One write-back pass over every drive of the domain with a folder
     /// here (see the module docs). A path's failure is named on its drive's
@@ -2031,10 +2192,13 @@ impl Files {
         let now = self.now();
         let waiting = self.waiting_places()?;
         let mut scans: Vec<Scan<'_>> = Vec::new();
-        let mut paused: Vec<(String, Unbound)> = Vec::new();
+        let mut paused: Vec<(String, PathBuf, Unbound)> = Vec::new();
         // Drives whose files are still looked at after a stop: nothing is planned for them.
-        let mut looked_at: Vec<String> = Vec::new();
+        let mut looked_at: Vec<(String, Option<String>)> = Vec::new();
         let mut held_list: Vec<(String, FileListState)> = Vec::new();
+        let mut active_shut: BTreeMap<String, String> = BTreeMap::new();
+        let mut active_unlistable: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut active_unmarkable: BTreeMap<String, (String, String)> = BTreeMap::new();
         // Every bound folder walked whole: only then does a pass learn
         // that nothing this device had is missing from a disk.
         let mut whole = true;
@@ -2057,18 +2221,31 @@ impl Files {
             let bound = match self.bound_folder(&row.drive, &folder)? {
                 Ok(bound) => bound,
                 Err(why) => {
-                    paused.push((row.drive, why));
+                    if why == Unbound::Shut {
+                        active_shut.insert(row.drive.clone(), folder.display().to_string());
+                    }
+                    paused.push((row.drive, folder, why));
                     continue;
                 }
             };
             let volume = self.volume_of(&row.drive, &folder)?;
-            if volume == Volume::Unproven && self.local.is_unwalked(&row.drive)?
+            let unmarkable_warning = match &volume {
+                Volume::Here => None,
+                Volume::Unproven { root, reason } => {
+                    active_unmarkable.insert(
+                        row.drive.clone(),
+                        (root.display().to_string(), reason.clone()),
+                    );
+                    Some(unmarkable_disk_warning(root))
+                }
+            };
+            if matches!(volume, Volume::Unproven { .. }) && self.local.is_unwalked(&row.drive)?
                 || !self.may_walk(&row.drive)?
             {
                 if self.awaits_file_list(&row.drive)? {
                     all_drives_listed = false;
                 }
-                looked_at.push(row.drive);
+                looked_at.push((row.drive, unmarkable_warning));
                 continue;
             }
             // Judged by half a list, a folder is full of new files.
@@ -2087,7 +2264,7 @@ impl Files {
                     let list_state = self.file_list_state(&row.drive)?;
                     if list_state != FileListState::Whole {
                         if self.local.is_unwalked(&row.drive)? {
-                            looked_at.push(row.drive);
+                            looked_at.push((row.drive, unmarkable_warning));
                         } else {
                             held_list.push((row.drive, list_state));
                         }
@@ -2120,7 +2297,14 @@ impl Files {
             if let Some(hook) = &self.seam.after_walk {
                 hook(self);
             }
-            walked.push((row.drive, folder, bound.generation, volume, before, disk));
+            walked.push((
+                row.drive,
+                folder,
+                bound.generation,
+                unmarkable_warning,
+                before,
+                disk,
+            ));
         }
         // Drop any drive whose list stopped being whole during the walk before
         // `follow_renamed`, `scan` (`held_here`), or `hold_strays` touches it.
@@ -2131,7 +2315,7 @@ impl Files {
                 whole = false;
                 all_drives_listed = false;
                 if self.local.is_unwalked(&item.0)? {
-                    looked_at.push(item.0);
+                    looked_at.push((item.0, item.3));
                 } else {
                     held_list.push((item.0, list_state));
                 }
@@ -2144,7 +2328,20 @@ impl Files {
         for (drive, _, _, _, _, disk) in &walked {
             self.follow_renamed(drive, disk)?;
         }
-        for (drive, folder, generation, volume, before, disk) in walked {
+        let record_shut = |active: &mut BTreeMap<(String, String), String>,
+                           drive: &str,
+                           folder: &Path,
+                           shut_folders: &[(String, String)]| {
+            for (rel, error) in shut_folders {
+                let where_ = if rel.is_empty() {
+                    folder.display().to_string()
+                } else {
+                    rel.clone()
+                };
+                active.insert((drive.to_owned(), where_), error.clone());
+            }
+        };
+        for (drive, folder, generation, unmarkable_warning, before, disk) in walked {
             let state = wb.state(&drive, &folder)?;
             let mut scan = self.scan(
                 drive,
@@ -2155,6 +2352,7 @@ impl Files {
                 &waiting,
                 &state.excludes,
             )?;
+            scan.unmarkable_warning = unmarkable_warning;
             match self.hold_strays(&scan, &mut state.judged)? {
                 Looked::Whole => {}
                 looked => {
@@ -2162,14 +2360,23 @@ impl Files {
                     if self.awaits_file_list(&scan.drive)? {
                         all_drives_listed = false;
                     }
-                    looked_at.push(scan.drive);
+                    record_shut(
+                        &mut active_unlistable,
+                        &scan.drive,
+                        &scan.folder,
+                        &scan.disk.shut_folders,
+                    );
+                    looked_at.push((
+                        scan.drive,
+                        scan_warning(scan.unmarkable_warning, scan.disk.root_unlisted),
+                    ));
                     continue;
                 }
             }
             if !scan.held.is_empty() {
                 scan.make_no_bare_folders(&self.local.seen_in(&scan.drive)?);
             }
-            if volume == Volume::Unproven {
+            if scan.unmarkable_warning.is_some() {
                 // Absence proves nothing here: no delete, and no move
                 // inferred from it.
                 scan.vanished.clear();
@@ -2343,20 +2550,37 @@ impl Files {
             self.deletes(&mut scans, &mut stirred, &mut wb.holding, whole)?;
         }
         wb.stirred |= stirred;
+        for scan in &scans {
+            record_shut(
+                &mut active_unlistable,
+                &scan.drive,
+                &scan.folder,
+                &scan.disk.shut_folders,
+            );
+        }
+        wb.unlooked_log.update(
+            &self.at.domain,
+            active_shut,
+            active_unlistable,
+            active_unmarkable,
+        );
         let mut report = WriteBackReport::default();
         let mut cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
-        for drive in looked_at {
-            cards.insert(drive.clone(), WriteBackVm::empty(&self.at.domain, &drive));
+        for (drive, warning) in looked_at {
+            let mut card = WriteBackVm::empty(&self.at.domain, &drive);
+            card.warning = warning;
+            cards.insert(drive.clone(), card);
             report.drives.push(DriveWriteBack {
                 drive,
                 ..DriveWriteBack::default()
             });
         }
-        for (drive, why) in paused {
+        for (drive, _, why) in paused {
             let mut card = WriteBackVm::empty(&self.at.domain, &drive);
             card.warning = Some(
                 match why {
-                    Unbound::Gone => PAUSED_SENTENCE,
+                    Unbound::Gone | Unbound::Unopened => PAUSED_SENTENCE,
+                    Unbound::Shut => SHUT_SENTENCE,
                     Unbound::Foreign => FOREIGN_SENTENCE,
                 }
                 .to_owned(),
@@ -2390,12 +2614,15 @@ impl Files {
             }
             scan.report.conflicts = scan.conflict_copies();
             let mut card = WriteBackVm::empty(&self.at.domain, &scan.drive);
+            card.warning = scan_warning(scan.unmarkable_warning.take(), scan.disk.root_unlisted);
             card.problems.clone_from(&scan.report.problems);
             card.settling.clone_from(&scan.report.settling);
             card.conflicts.clone_from(&scan.report.conflicts);
             cards.insert(scan.drive.clone(), card);
             report.drives.push(scan.report);
         }
+        // A drive that has no folder here any more has no card either.
+        cards.retain(|drive, _| report.drive(drive).is_some());
         Ok(report)
     }
 
@@ -3488,7 +3715,10 @@ impl Files {
     /// bound to that volume (marked) on first sight. A volume keeper cannot
     /// mark, or whose marker it finds and cannot read, is unproven.
     pub(crate) fn is_unproven(&self, drive: &str, folder: &Path) -> Result<bool, FilesError> {
-        Ok(self.volume_of(drive, folder)? == Volume::Unproven)
+        Ok(matches!(
+            self.volume_of(drive, folder)?,
+            Volume::Unproven { .. }
+        ))
     }
 
     fn volume_of(&self, drive: &str, folder: &Path) -> Result<Volume, FilesError> {
@@ -3499,9 +3729,17 @@ impl Files {
         let marker = if let Some(root) = volume::find_mount_root(folder) {
             match VolumeMarker::read(&root) {
                 Ok(Some(marker)) => marker,
-                Ok(None) | Err(_) => {
-                    tracing::warn!(root = %root.display(), "files: a volume marker cannot be read");
-                    return Ok(Volume::Unproven);
+                Ok(None) => {
+                    return Ok(Volume::Unproven {
+                        root,
+                        reason: "volume marker missing".to_owned(),
+                    });
+                }
+                Err(error) => {
+                    return Ok(Volume::Unproven {
+                        root,
+                        reason: error.to_string(),
+                    });
                 }
             }
         } else {
@@ -3512,8 +3750,10 @@ impl Files {
                     match VolumeMarker::ensure(&root, drive, &owner, self.now()) {
                         Ok(marker) => marker,
                         Err(error) => {
-                            tracing::warn!(%error, "files: a removable folder has no marker");
-                            return Ok(Volume::Unproven);
+                            return Ok(Volume::Unproven {
+                                root,
+                                reason: error.to_string(),
+                            });
                         }
                     }
                 }
@@ -3861,6 +4101,7 @@ impl Files {
             new_dirs,
             held: stop,
             generation,
+            unmarkable_warning: None,
             report,
         })
     }
@@ -4871,10 +5112,24 @@ impl Files {
             }
             maybe_inside.extend(inside);
             if let Some(scan) = scans.get_mut(*index) {
-                scan.report.problems.push(WriteBackProblemVm::new(
-                    &blind.rel,
-                    WriteBackProblem::Unlistable,
-                ));
+                if !scan.report.problems.iter().any(|line| {
+                    line.path == blind.rel && line.problem == WriteBackProblem::Unlistable
+                }) {
+                    scan.report.problems.push(WriteBackProblemVm::new(
+                        &blind.rel,
+                        WriteBackProblem::Unlistable,
+                    ));
+                }
+                if !scan
+                    .disk
+                    .shut_folders
+                    .iter()
+                    .any(|(path, _)| path == &blind.rel)
+                {
+                    scan.disk
+                        .shut_folders
+                        .push((blind.rel.clone(), "folder cannot be listed".to_owned()));
+                }
             }
         }
         let drive_keys: Vec<String> = scans
@@ -5060,7 +5315,10 @@ impl Files {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
-    use super::{os_metadata, walk, ExcludeSet, Excludes, APPLEDOUBLE_MAGIC, DS_STORE_MAGIC};
+    use super::{
+        os_metadata, walk, Disk, ExcludeSet, Excludes, WriteBackProblem, APPLEDOUBLE_MAGIC,
+        DS_STORE_MAGIC, UNLISTABLE_SENTENCE,
+    };
     use crate::folder::DirHandle;
     use crate::live_tree::tests::Manifest;
 
@@ -5187,5 +5445,104 @@ mod tests {
             .files
             .iter()
             .any(|file| file.rel.ends_with("/d/bottom.txt")));
+    }
+
+    /// A folder that disappeared or changed mid-walk (`NotFound` / `Other`)
+    /// marks the walk incomplete so deletions wait for a retry, without
+    /// falsely naming the folder unlistable on the drive card.
+    #[test]
+    fn transient_walk_errors_hold_deletions_without_naming_the_folder_unlistable() {
+        let mut disk = Disk::default();
+        disk.shut("Gone", &std::io::Error::from(std::io::ErrorKind::NotFound));
+        disk.shut(
+            "Moved",
+            &std::io::Error::other("a folder changed while it was walked"),
+        );
+        assert!(disk.incomplete);
+        assert_eq!(disk.unlisted, vec!["Gone".to_owned(), "Moved".to_owned()]);
+        assert!(disk.problems.is_empty(), "transient errors are not named");
+        assert!(
+            disk.shut_folders.is_empty(),
+            "transient errors are not warned"
+        );
+        assert!(!disk.root_unlisted);
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        disk.shut("Locked", &denied);
+        disk.shut("Locked", &denied);
+        assert_eq!(disk.problems.len(), 1);
+        assert_eq!(disk.problems[0].path, "Locked");
+        assert_eq!(disk.problems[0].problem, WriteBackProblem::Unlistable);
+        assert_eq!(disk.problems[0].sentence, UNLISTABLE_SENTENCE);
+        assert_eq!(disk.shut_folders.len(), 1);
+        assert_eq!(disk.shut_folders[0].0, "Locked");
+
+        disk.shut("", &denied);
+        assert!(disk.root_unlisted);
+        assert_eq!(
+            disk.problems.len(),
+            1,
+            "drive root uses the card warning rather than an empty-path problem"
+        );
+    }
+
+    /// Both `000` (unopenable) and `444` (readable but unsearchable, so `statat`
+    /// fails with `EACCES`) subfolders are named `Unlistable` on the walk while
+    /// readable siblings still walk cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn walk_names_unreadable_and_unsearchable_subfolders_unlistable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = tempfile::TempDir::new().expect("folder");
+        std::fs::create_dir_all(folder.path().join("Locked")).expect("locked");
+        std::fs::write(folder.path().join("Locked/a.txt"), b"a").expect("a");
+        std::fs::create_dir_all(folder.path().join("NoExec")).expect("noexec");
+        std::fs::write(folder.path().join("NoExec/b.txt"), b"b").expect("b");
+        std::fs::create_dir_all(folder.path().join("Open")).expect("open");
+        std::fs::write(folder.path().join("Open/c.txt"), b"c").expect("c");
+
+        std::fs::set_permissions(
+            folder.path().join("Locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .expect("lock");
+        std::fs::set_permissions(
+            folder.path().join("NoExec"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .expect("noexec");
+
+        let empty = Manifest::empty();
+        let tree = empty.tree();
+        let excludes = Excludes::new(ExcludeSet::new(&[]).expect("excludes"));
+        let walked = walk(
+            DirHandle::open(folder.path()).expect("open"),
+            &excludes,
+            &tree,
+        );
+
+        std::fs::set_permissions(
+            folder.path().join("Locked"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("unlock");
+        std::fs::set_permissions(
+            folder.path().join("NoExec"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore noexec");
+
+        let disk = walked.expect("walk");
+        assert!(disk.incomplete);
+        assert!(disk.files.iter().any(|file| file.rel == "Open/c.txt"));
+        for named in ["Locked", "NoExec"] {
+            let line = disk
+                .problems
+                .iter()
+                .find(|line| line.path == named)
+                .unwrap_or_else(|| panic!("{named} must be named unlistable: {:?}", disk.problems));
+            assert_eq!(line.problem, WriteBackProblem::Unlistable);
+            assert_eq!(line.sentence, UNLISTABLE_SENTENCE);
+        }
     }
 }

@@ -882,7 +882,7 @@ pub fn verified_drives_cancellable(
                     generation,
                 });
             }
-            Marker::Here { .. } | Marker::Missing | Marker::Unreadable => {
+            Marker::Here { .. } | Marker::Missing | Marker::Denied | Marker::Unreadable => {
                 incomplete = true;
             }
         }

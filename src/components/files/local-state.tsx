@@ -386,7 +386,7 @@ export function WriteBackLines({ writeBack }: { writeBack: WriteBackVm }) {
   );
 }
 
-/** What is wrong with the folder as a whole: nothing in it is sent. */
+/** What is wrong with the folder or its disk as a whole. */
 function FolderFaults({ writeBack }: { writeBack: WriteBackVm }) {
   return (
     <>
