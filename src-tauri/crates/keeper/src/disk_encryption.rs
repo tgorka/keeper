@@ -1385,12 +1385,14 @@ mod tests {
     // Stand-in Linux sysfs/mountinfo harness
     // -----------------------------------------------------------------------
 
+    type DevId = (u32, u32);
+
     struct FakeLinuxSys {
         mountinfo: Result<String, io::ErrorKind>,
         canonical: HashMap<PathBuf, PathBuf>,
-        dev_nodes: HashMap<PathBuf, (u32, u32)>,
-        blocks: HashMap<(u32, u32), BlockDeviceInfo>,
-        btrfs_siblings: HashMap<(u32, u32), SysRead<Vec<(u32, u32)>>>,
+        dev_nodes: HashMap<PathBuf, DevId>,
+        blocks: HashMap<DevId, BlockDeviceInfo>,
+        btrfs_siblings: HashMap<DevId, SysRead<Vec<DevId>>>,
     }
 
     impl Default for FakeLinuxSys {
