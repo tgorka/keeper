@@ -3038,6 +3038,7 @@ mod tests {
     #[test]
     fn a_copy_that_keeper_leaves_alone_waits_for_nothing() {
         use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
         use keeper_testkit::files::{FilesReplica, FilesServer};
 
         let dir = tempfile::tempdir().expect("dir");

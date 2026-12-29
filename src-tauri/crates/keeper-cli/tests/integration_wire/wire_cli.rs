@@ -1602,7 +1602,7 @@ async fn safe_to_close_ends_with_the_code_of_each_kind_of_work() {
     let listed = client
         .describe(keeper_wire_api::Describe {
             detail: Some(Detail::Full),
-            door: Some(Door::Cli),
+            door: Some(keeper_wire_api::Door::Cli),
             ..Default::default()
         })
         .await
