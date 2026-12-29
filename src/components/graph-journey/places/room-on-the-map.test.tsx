@@ -31,6 +31,7 @@ import {
 } from "@/lib/stores/proposed-texts";
 import { settingsStoneStore } from "@/lib/stores/settings-stone";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { itsTurn } from "@/test/letter-turn";
 import {
   back,
   crumbs,
@@ -300,6 +301,7 @@ describe("what leads somewhere asks the room first", () => {
     // All drives was visited before Sync opened, so Back names it and goes through door.leave.
     expect(back()).toHaveAccessibleName("Back to All drives");
     fireEvent.keyDown(document.body, { key: "[" });
+    await itsTurn();
     expect(door.leave).toHaveBeenCalledOnce();
     const flag = within(flags()).getAllByRole("button")[0];
     fireEvent.keyDown(flag, { key: "Escape" });
@@ -443,11 +445,14 @@ describe("whose a key is", () => {
     const change = vi.spyOn(port, "change");
     const keys = ["p", "[", "]", "Home"];
     fireEvent.keyDown(document.body, { key: "p" });
+    await itsTurn();
     door.owns.mockReturnValue(true);
     for (const key of keys) fireEvent.keyDown(document.body, { key });
+    await itsTurn();
     door.owns.mockReturnValue(false);
     tell({ ...room, covered: true });
     for (const key of keys) fireEvent.keyDown(document.body, { key });
+    await itsTurn();
     await settle();
     expect(change).not.toHaveBeenCalled();
     expect(door.leave).not.toHaveBeenCalled();

@@ -1,7 +1,8 @@
 //! macOS open-file probe for drive release (story 119.1, decision 2 (R2), D-42).
 //!
-//! Lives in the `keeper` shell crate and wires into `keeper-files` through
-//! `keeper_files::local::Probes` so business-logic crates (`keeper-folder`,
+//! Lives in the composition root, which keeper's window and `keeperd` share,
+//! and wires into `keeper-files` through `keeper_files::local::Probes`
+//! ([`crate::ports::probes`]) so business-logic crates (`keeper-folder`,
 //! `keeper-files`, `keeper-core`, `keeper-cli`) stay 100% `unsafe`-free.
 //!
 //! Every C call is isolated in its own narrow, function-level
@@ -11,7 +12,8 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
@@ -376,6 +378,40 @@ fn walk_open_vnodes(mut on_vnode: impl FnMut(u32, u64) -> VisitAction) -> Result
     Ok(false)
 }
 
+/// Whether this process can open `path` itself without following a symlink and macOS
+/// reports the matching `(dev, ino)` for that own handle via `PROC_PIDFDVNODEINFO`.
+///
+/// [`walk_open_vnodes`] passes over another process's descriptor that refuses with `EPERM`
+/// (D-42); cross-process `EPERM` on `pid != own_pid` remains a D-42 blind spot that this
+/// self-handle check cannot detect. A file is said to be closed only after this self-handle
+/// check succeeds; otherwise the probe returns [`OpenFileState::Unknown`] and the file stays.
+fn is_told_of(path: &Path, target_dev: u64, target_ino: u64) -> bool {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let mut options = std::fs::OpenOptions::new();
+    let Ok(held) = options.read(true).custom_flags(flags).open(path) else {
+        return false;
+    };
+    let Ok(own_pid) = libc::pid_t::try_from(std::process::id()) else {
+        return false;
+    };
+    let (got, expected, vst_dev, vst_ino) = proc_fd_vnode_info(own_pid, held.as_raw_fd());
+    got > 0 && got == expected && dev_ino_matches_u32(target_dev, target_ino, vst_dev, vst_ino)
+}
+
+/// `Closed` only for a regular file that passes [`is_told_of`]; directories, FIFOs,
+/// symlinks, devices, and unreadable files stay [`OpenFileState::Unknown`] without opening
+/// non-regular paths.
+fn closed_if_told(path: &Path, meta: &std::fs::Metadata) -> OpenFileState {
+    if !meta.file_type().is_file() {
+        return OpenFileState::Unknown;
+    }
+    if is_told_of(path, meta.dev(), meta.ino()) {
+        OpenFileState::Closed
+    } else {
+        OpenFileState::Unknown
+    }
+}
+
 /// Single-file open-file probe used by `dehydrate()`.
 pub(crate) fn probe_open_file_state(path: &Path) -> OpenFileState {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -391,7 +427,7 @@ pub(crate) fn probe_open_file_state(path: &Path) -> OpenFileState {
         }
     }) {
         Ok(true) => OpenFileState::Open,
-        Ok(false) => OpenFileState::Closed,
+        Ok(false) => closed_if_told(path, &meta),
         Err(()) => OpenFileState::Unknown,
     }
 }
@@ -417,7 +453,7 @@ pub(crate) fn snapshot_open_probe() -> OpenProbe {
         if open_set.contains(&(dev_u32(meta.dev()), meta.ino())) {
             OpenFileState::Open
         } else {
-            OpenFileState::Closed
+            closed_if_told(path, &meta)
         }
     })
 }
@@ -426,6 +462,7 @@ pub(crate) fn snapshot_open_probe() -> OpenProbe {
 mod macos_tests {
     use std::fs::{self, File};
     use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -496,6 +533,62 @@ mod macos_tests {
         let snap_after = snapshot_open_probe();
         assert_eq!(snap_after(&target), OpenFileState::Closed);
         assert_eq!(snap_after(&link), OpenFileState::Closed);
+    }
+
+    /// A file this process cannot open itself is not said to be closed.
+    #[test]
+    fn a_file_this_process_is_not_told_of_is_not_said_to_be_closed() {
+        if super::current_euid() == 0 {
+            return;
+        }
+        let dir = TempDir::new("not-told");
+        let target = dir.path().join("shut.bin");
+        fs::write(&target, b"shut").expect("write target");
+        assert_eq!(probe_open_file_state(&target), OpenFileState::Closed);
+
+        let mode = |mode| fs::set_permissions(&target, fs::Permissions::from_mode(mode));
+        mode(0o000).expect("shut it");
+        let snap = snapshot_open_probe();
+        assert_eq!(probe_open_file_state(&target), OpenFileState::Unknown);
+        assert_eq!(snap(&target), OpenFileState::Unknown);
+
+        mode(0o600).expect("open it again");
+        assert_eq!(snap(&target), OpenFileState::Closed);
+    }
+
+    /// Non-regular paths (directories, FIFOs, symlinks) stay `Unknown` without opening them.
+    #[test]
+    fn non_regular_paths_are_not_said_to_be_closed() {
+        let dir = TempDir::new("non-regular");
+        let regular = dir.path().join("regular.bin");
+        fs::write(&regular, b"regular").expect("write regular");
+
+        let subdir = dir.path().join("folder");
+        fs::create_dir(&subdir).expect("create subdir");
+
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+
+        let fifo = dir.path().join("pipe.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let snap = snapshot_open_probe();
+        for non_regular in [&subdir, &link, &fifo] {
+            assert_eq!(
+                probe_open_file_state(non_regular),
+                OpenFileState::Unknown,
+                "single-file probe must not say Closed for {non_regular:?}"
+            );
+            assert_eq!(
+                snap(non_regular),
+                OpenFileState::Unknown,
+                "snapshot probe must not say Closed for {non_regular:?}"
+            );
+        }
     }
 
     #[test]

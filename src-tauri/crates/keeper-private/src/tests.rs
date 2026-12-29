@@ -4316,6 +4316,201 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
 }
 
 #[test]
+fn lesser_forwards_is_behind_from_inner_replica() {
+    use std::sync::atomic::AtomicBool;
+
+    struct BehindReplica {
+        inner: Arc<Tables>,
+        behind: Arc<AtomicBool>,
+    }
+
+    impl keeper_ports::Replica for BehindReplica {
+        fn mutate(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Row>, keeper_ports::ReplicaError> {
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, keeper_ports::ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, keeper_ports::ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(
+            &self,
+            scope_key: &str,
+            doc: Option<Value>,
+        ) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(
+            &self,
+            scope_key: &str,
+        ) -> Result<Vec<keeper_ports::Peer>, keeper_ports::ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn commit_with_blobs_superseding(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner
+                .commit_with_blobs_superseding(blobs, ops, earlier)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(
+            &self,
+            commit_id: &str,
+        ) -> Result<keeper_ports::Delivery, keeper_ports::ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, keeper_ports::ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn row_unheard(
+            &self,
+            table: &str,
+            row_id: &str,
+        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+            self.inner.row_unheard(table, row_id)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, keeper_ports::ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(
+            &self,
+            table: &str,
+            variable: &str,
+        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn is_behind(&self) -> bool {
+            self.behind.load(Ordering::SeqCst)
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, keeper_ports::ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Row>, keeper_ports::ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, keeper_ports::ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now();
+        }
+        fn state(&self) -> keeper_ports::ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close();
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let tables = Arc::new(Tables::new());
+    let behind = Arc::new(AtomicBool::new(true));
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: Arc::new(BehindReplica {
+            inner: tables,
+            behind: Arc::clone(&behind),
+        }),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let door = Door::new(None, Arc::new(Shelf::default()));
+    let lesser = door.source(SERVER, &source);
+    assert!(
+        lesser.replica.is_behind(),
+        "Lesser must forward is_behind() == true from inner replica"
+    );
+    behind.store(false, Ordering::SeqCst);
+    assert!(
+        !lesser.replica.is_behind(),
+        "Lesser must forward is_behind() == false from inner replica"
+    );
+}
+
+#[test]
 fn names_a_change_warms_unread_open_files_and_refuses_private_ones() {
     let world = World::new();
     world.folder("folder", "root", "folder");

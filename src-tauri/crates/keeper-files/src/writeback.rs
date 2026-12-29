@@ -69,6 +69,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+use crate::after_stop::{HeldHere, Looked};
 use crate::command::{unreachable, word_of, Delivered};
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
 use crate::live_tree::{LiveTree, Named};
@@ -202,7 +203,7 @@ pub struct WriteBackProblemVm {
 }
 
 impl WriteBackProblemVm {
-    fn new(path: impl Into<String>, problem: WriteBackProblem) -> Self {
+    pub(crate) fn new(path: impl Into<String>, problem: WriteBackProblem) -> Self {
         Self {
             path: path.into(),
             escaped: None,
@@ -298,6 +299,8 @@ impl WriteBackReport {
 struct DriveState {
     folder: PathBuf,
     gate: StabilityGate,
+    /// The files no row speaks of that may be sent, as they were judged after a stop.
+    judged: HashMap<String, FileSample>,
     excludes: Excludes,
     /// The files that wait for their turn ([`Went::Waits`]), each as the last pass
     /// found it and with what it held: until somebody writes it there is nothing to
@@ -318,6 +321,13 @@ pub struct WriteBack {
     tx: UnboundedSender<WatchEvent>,
     rx: UnboundedReceiver<WatchEvent>,
     stirred: bool,
+    /// A drive's files are still looked at after a stop, for which the server is needed.
+    looking: bool,
+    /// Whether the server was there when it was asked last, and nothing else was in the way of
+    /// the look after a stop.
+    there: bool,
+    /// A pass only looks at the files after a stop, and carries nothing either way.
+    only_looks: bool,
     cards: Cards,
     holding: Holding,
 }
@@ -352,8 +362,19 @@ impl WriteBack {
             tx,
             rx,
             stirred: true,
+            looking: false,
+            there: false,
+            only_looks: false,
             cards: Arc::new(Mutex::new(BTreeMap::new())),
             holding: Holding::default(),
+        }
+    }
+
+    /// For [`Files::without_passes`].
+    pub(crate) fn only_looking() -> Self {
+        Self {
+            only_looks: true,
+            ..Self::new().without_watcher()
         }
     }
 
@@ -414,6 +435,28 @@ impl WriteBack {
         }
     }
 
+    /// Whether the last pass left files to be looked at after a stop.
+    #[must_use]
+    pub fn is_looking(&self) -> bool {
+        self.looking
+    }
+
+    /// Whether the last pass left files to be looked at after a stop, and the look goes on
+    /// once the server is there and [`Files::may_look_on`] says so.
+    #[must_use]
+    pub fn awaits_the_server(&self) -> bool {
+        self.looking && !self.there
+    }
+
+    /// Note whether the server is there, and while files are looked at
+    /// ([`Self::is_looking`]) [`Files::may_look_on`] too; whether a pass is due because that
+    /// has just come.
+    pub fn note_the_server(&mut self, there: bool) -> bool {
+        let came = there && self.awaits_the_server();
+        self.there = there;
+        came
+    }
+
     /// The earliest time (epoch ms) a path the gates hold may settle.
     #[must_use]
     pub fn next_settle_ms(&self, now_ms: i64) -> Option<i64> {
@@ -463,6 +506,7 @@ impl WriteBack {
                 DriveState {
                     folder: folder.to_path_buf(),
                     gate: StabilityGate::new(folder, excludes()?, self.settle_ms),
+                    judged: HashMap::new(),
                     excludes: Excludes::new(excludes()?),
                     waiting: HashMap::new(),
                     _watcher: watcher,
@@ -537,10 +581,11 @@ pub(crate) enum TakeOut {
     Unknown,
 }
 
-struct DiskFile {
-    rel: String,
-    abs: PathBuf,
-    sample: FileSample,
+pub(crate) struct DiskFile {
+    pub(crate) rel: String,
+    pub(crate) abs: PathBuf,
+    pub(crate) dev: u64,
+    pub(crate) sample: FileSample,
 }
 
 /// A file's identity across the bound folders: the device it is on, its
@@ -580,14 +625,16 @@ type Below = Vec<(std::ffi::OsString, u64, u64, String)>;
 
 /// What a walk of a drive's folder found.
 #[derive(Default)]
-struct Disk {
-    files: Vec<DiskFile>,
+pub(crate) struct Disk {
+    pub(crate) files: Vec<DiskFile>,
     dirs: Vec<String>,
     file_index: HashMap<String, usize>,
     dir_index: HashSet<String>,
     problems: Vec<WriteBackProblemVm>,
     /// A directory could not be read: no delete may follow from absence.
-    incomplete: bool,
+    pub(crate) incomplete: bool,
+    /// The folders the walk takes and could not list.
+    pub(crate) unlisted: Vec<String>,
     /// Folded paths of items on disk the walk did not take: a case
     /// collision, a refused name, an excluded name, keeper's own folder, a
     /// symlink or a special file. Absence there is never a delete.
@@ -608,7 +655,7 @@ struct Disk {
     /// judged as usual.
     skipped_files: HashSet<Identity>,
     /// The walked folder's device, and each walked directory's (folded).
-    dev: u64,
+    pub(crate) dev: u64,
     devs: HashMap<String, u64>,
     /// Each walked directory's device and inode (folded).
     dir_ids: HashMap<String, (u64, u64)>,
@@ -618,24 +665,24 @@ struct Disk {
 }
 
 impl Disk {
-    fn file_at(&self, rel: &str) -> Option<&DiskFile> {
+    pub(crate) fn file_at(&self, rel: &str) -> Option<&DiskFile> {
         self.file_index
             .get(&fold_path(rel))
             .and_then(|i| self.files.get(*i))
     }
 
     /// The device and inode of the walked directory at `rel`.
-    fn dir_id(&self, rel: &str) -> Option<(u64, u64)> {
+    pub(crate) fn dir_id(&self, rel: &str) -> Option<(u64, u64)> {
         self.dir_ids.get(&fold_path(rel)).copied()
     }
 
-    fn has_dir(&self, rel: &str) -> bool {
+    pub(crate) fn has_dir(&self, rel: &str) -> bool {
         self.dir_index.contains(&fold_path(rel))
     }
 
     /// Whether `rel` may still be on disk where the walk did not look: it,
     /// or a folder or link above it, was skipped.
-    fn is_skipped(&self, rel: &str) -> bool {
+    pub(crate) fn is_skipped(&self, rel: &str) -> bool {
         let key = fold_path(rel);
         self.skipped_folds.contains(&key) || self.skipped_dirs.iter().any(|dir| under(&key, dir))
     }
@@ -774,9 +821,13 @@ impl Disk {
         tree.read(prefix)?;
         let Ok((items, partial)) = dir.items() else {
             self.incomplete = true;
+            self.unlisted.push(prefix.to_owned());
             return Ok(below);
         };
-        self.incomplete |= partial;
+        if partial {
+            self.incomplete = true;
+            self.unlisted.push(prefix.to_owned());
+        }
         let mut folds: HashMap<String, usize> = HashMap::new();
         for item in &items {
             if let Some(name) = item.name.to_str() {
@@ -833,6 +884,7 @@ impl Disk {
                 self.files.push(DiskFile {
                     abs: dir.path().join(&item.name),
                     rel,
+                    dev: item.dev,
                     sample,
                 });
             } else {
@@ -1208,7 +1260,10 @@ fn walk(folder: DirHandle, excludes: &Excludes, tree: &LiveTree<'_>) -> Result<D
             match descent.next() {
                 None => break None,
                 Some((_, entered, Ok(()))) => break Some(entered),
-                Some((_, _, Err(_))) => disk.incomplete = true,
+                Some((_, (rel, _, _), Err(_))) => {
+                    disk.incomplete = true;
+                    disk.unlisted.push(rel);
+                }
             }
         };
         let Some((rel, dev, ino)) = entered else {
@@ -1304,41 +1359,69 @@ fn held_where_skipped(
 
 /// The tier-4 read: the content id of exactly the bytes read, or `None`
 /// when the file moved during the read or could not be read.
-fn content_of(abs: &Path, sample: &FileSample) -> Option<String> {
+pub(crate) fn content_of(abs: &Path, sample: &FileSample) -> Option<String> {
     let (hex, _) = verify_while_reading(abs).ok()?;
     let after = FileSample::of(abs).ok()??;
     (after == *sample).then(|| format!("sha256:{hex}"))
 }
 
 /// A file this device had (its `seen` row) and the disk no longer holds.
-struct Vanished {
+pub(crate) struct Vanished {
     entry: Entry,
-    seen: Seen,
+    pub(crate) seen: Seen,
 }
 
 /// One drive's comparison of disk and manifest, before anything is sent.
-struct Scan<'f> {
-    drive: String,
+pub(crate) struct Scan<'f> {
+    pub(crate) drive: String,
     folder: PathBuf,
-    tree: LiveTree<'f>,
+    pub(crate) tree: LiveTree<'f>,
     /// The conflict copies live in the drive before the walk.
     copies: Vec<String>,
-    disk: Disk,
-    vanished: Vec<Vanished>,
+    pub(crate) disk: Disk,
+    pub(crate) vanished: Vec<Vanished>,
+    /// Entries the drive has deleted whose files are not here either: their rows
+    /// would make a deletion of the next life one of them gets there.
+    over: Vec<String>,
     /// New files (no live entry at the path), by index into `disk.files`.
-    new_files: Vec<usize>,
+    pub(crate) new_files: Vec<usize>,
+    /// Files at a place a put from here waits for.
+    pub(crate) awaited: Vec<usize>,
     /// Changed files of live entries.
-    changed: Vec<(usize, Entry)>,
+    pub(crate) changed: Vec<(usize, Entry)>,
     /// New directories (no live entry at the path).
-    new_dirs: Vec<String>,
+    pub(crate) new_dirs: Vec<String>,
+    /// What a stop of the system left open here ([`crate::after_stop`]).
+    pub(crate) held: HeldHere,
     /// The generation the folder was bound at when it was walked: what this
     /// scan records, and what must still hold before anything it found
     /// missing is removed or moved.
-    generation: String,
-    report: DriveWriteBack,
+    pub(crate) generation: String,
+    pub(crate) report: DriveWriteBack,
 }
 
 impl Scan<'_> {
+    /// A folder the drive does not have is not made for what is held in it alone, nor for a
+    /// file of `rows` that only waits there for its place.
+    fn make_no_bare_folders(&mut self, rows: &[Seen]) {
+        let files = &self.disk.files;
+        let waits = |file: &DiskFile| {
+            let of = |row: &Seen| row.path == file.rel && identity_of(row, &file.sample);
+            rows.iter().any(of)
+        };
+        let new = self.new_files.iter().map(|index| &files[*index]);
+        let (waiting, goes): (Vec<_>, Vec<_>) = new.partition(|file| waits(file));
+        let place = |file: &DiskFile| fold_path(&file.rel);
+        let goes: Vec<String> = goes.into_iter().map(place).collect();
+        let mut stays: HashSet<String> = waiting.into_iter().map(place).collect();
+        stays.extend(self.held.closed.iter().cloned());
+        self.new_dirs.retain(|rel| {
+            let place = fold_path(rel);
+            let below = |found: &String| under(found, &place);
+            goes.iter().any(below) || !stays.iter().any(below)
+        });
+    }
+
     /// The conflict copies live in the drive as the pass found it, less
     /// those it deleted.
     fn conflict_copies(&self) -> Vec<String> {
@@ -1376,22 +1459,24 @@ fn conflict_copies_in(tree: &LiveTree<'_>) -> Result<Vec<String>, FilesError> {
 }
 
 /// A put the pass will make.
-struct PutItem {
-    drive: String,
+pub(crate) struct PutItem {
+    pub(crate) drive: String,
     /// The generation of the folder the file was read from.
-    generation: String,
-    rel: String,
-    abs: PathBuf,
-    sample: FileSample,
+    pub(crate) generation: String,
+    pub(crate) rel: String,
+    pub(crate) abs: PathBuf,
+    pub(crate) sample: FileSample,
     /// The live entry of a changed file; `None` for a new one.
-    entry: Option<Entry>,
+    pub(crate) entry: Option<Entry>,
+    /// Beside the file of `entry`, not over it: a person chose the drive's version.
+    pub(crate) as_copy: bool,
     /// What the file held at `sample`, where that was read already: a changed file's
     /// always, for what a program writes into a large file is not read twice.
-    content_id: Option<String>,
+    pub(crate) content_id: Option<String>,
 }
 
 /// What became of one file in a pass.
-enum Went {
+pub(crate) enum Went {
     /// The server took it.
     Accepted,
     /// It did not go. Nothing is deleted in a pass that could not send what it found.
@@ -1404,6 +1489,8 @@ enum Went {
 /// What a sent change came to.
 pub(crate) enum ChangeSent {
     Accepted,
+    /// Not sent: the drive's files here are looked at first.
+    Looking(FilesError),
     Waiting,
     Failed(String),
 }
@@ -1427,6 +1514,18 @@ enum Volume {
 pub(crate) struct Seam {
     /// The mount root `volume::detect_mount_root` would answer for a folder.
     pub(crate) mount_root: Option<PathBuf>,
+    /// Runs while keeper ends, before the disks are flushed.
+    pub(crate) ending: Option<Hook>,
+    /// Runs in the look after a stop, once each file is found and before one is read.
+    pub(crate) found: Option<Hook>,
+    /// Runs right before `note_looks` commits the batch of a look after a stop.
+    pub(crate) before_note_looks: Option<Hook>,
+    /// Runs in pull-only `keep` right after verifying pre-stop `unsure` rows, before `follow_drive`.
+    pub(crate) after_keep_unsure: Option<Hook>,
+    /// Runs in `remove_as_seen`'s `CrossesDevices` branch right after hashing and before unlink.
+    pub(crate) before_exdev_unlink: Option<Hook>,
+    /// Runs while a file that is taken away has no name of its own.
+    pub(crate) aside: Option<Hook>,
     /// Runs after a folder's binding is proven, before it is walked.
     pub(crate) after_check: Option<Hook>,
     /// Runs after a folder was walked, before what was found is compared.
@@ -1812,6 +1911,15 @@ struct AsideNote {
     /// Decimal: JSON numbers do not carry an `i128`.
     mtime_ns: String,
     inode: u64,
+    /// When moving into `.keeper-sync` crossed devices (`EXDEV`), the hidden
+    /// filename beside `path` (`.keeper.rm.<id>.tmp`) holding the isolated file
+    /// on its own volume so crashes and failed put-backs recover cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_aside: Option<String>,
+    /// Device id of the directory holding `local_aside`, so replay retains the
+    /// journal while a nested volume is unmounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_dev: Option<u64>,
 }
 
 impl AsideNote {
@@ -1828,6 +1936,8 @@ impl AsideNote {
             size: seen.size,
             mtime_ns: seen.mtime_ns.to_string(),
             inode: seen.inode,
+            local_aside: None,
+            local_dev: None,
         }
     }
 
@@ -1846,10 +1956,10 @@ impl AsideNote {
 }
 
 /// `aside` in `sync` moved to `name` in `dir`, never over anything there:
-/// a no-clobber rename, or where the volume has none, for a regular file a
-/// link or a whole copy (after which `aside` goes), and for anything else
-/// a plain rename right after a look finds `name` free — a folder or a
-/// link is never copied.
+/// a no-clobber rename, or where the volume has none, for a regular file an
+/// atomic link or whole copy via `publish_if_absent` (after which `aside` goes),
+/// and for a proven directory a directory-only rename onto a free path (never
+/// for a symlink or unknown entry).
 fn place_no_clobber(
     sync: &DirHandle,
     aside: &OsStr,
@@ -1858,14 +1968,17 @@ fn place_no_clobber(
 ) -> std::io::Result<()> {
     match sync.rename_no_clobber(aside, dir, name) {
         Err(error) if crate::folder::no_clobber_unsupported(&error) => {
-            if !matches!(sync.file(aside), Ok(Some(_))) {
-                return sync.rename_if_absent(aside, dir, name);
+            if matches!(sync.file(aside), Ok(Some(_))) {
+                sync.link_or_copy(aside, dir, name)?;
+                if let Err(error) = sync.remove_file(aside) {
+                    tracing::warn!(%error, "files: keeper's own copy of a file put back stayed");
+                }
+                return Ok(());
             }
-            sync.link_or_copy(aside, dir, name)?;
-            if let Err(error) = sync.remove_file(aside) {
-                tracing::warn!(%error, "files: keeper's own copy of a file put back stayed");
+            if matches!(sync.stamp(aside), Ok(Some(_))) {
+                return sync.rename_dir_if_absent(aside, dir, name);
             }
-            Ok(())
+            Err(error)
         }
         placed => placed,
     }
@@ -1879,15 +1992,31 @@ impl Files {
         self.guard_left()?;
         wb.drain();
         wb.stirred = false;
-        let _ = self.flush_for_sync(self.transfer.is_some())?;
-        let held = self.follow(None)?;
+        // Nothing of these is sent before the look, which comes after the flush.
+        let looked_at_first = self.local.unwalked()?;
+        let flushed = match wb.only_looks {
+            true => Ok(()),
+            false => self.flush_for_sync(self.transfer.is_some()).map(|_| ()),
+        };
+        // Whatever holds up the queue: what a stop left waits for the look, and for nothing else.
+        let in_the_way = !self.may_look_on()?;
+        let looked = self.look_after_a_stop()?;
+        wb.stirred = looked == Some(true);
+        flushed?;
+        let held = match wb.only_looks {
+            true => Vec::new(),
+            false => self.follow(None)?,
+        };
         let now = self.now();
         let waiting = self.waiting_places()?;
         let mut scans: Vec<Scan<'_>> = Vec::new();
         let mut paused: Vec<(String, Unbound)> = Vec::new();
+        // Drives whose files are still looked at after a stop: nothing is planned for them.
+        let mut looked_at: Vec<String> = Vec::new();
         // Every bound folder walked whole: only then does a pass learn
         // that nothing this device had is missing from a disk.
         let mut whole = true;
+        let mut walked = Vec::new();
         for row in self.local.drives()? {
             let Some(folder) = row.folder.clone() else {
                 continue;
@@ -1907,6 +2036,12 @@ impl Files {
                 }
             };
             let volume = self.volume_of(&row.drive, &folder)?;
+            if volume == Volume::Unproven && self.local.is_unwalked(&row.drive)?
+                || !self.may_walk(&row.drive)?
+            {
+                looked_at.push(row.drive);
+                continue;
+            }
             let tree = match self.live_tree(&row.drive) {
                 Ok(tree) => tree,
                 Err(FilesError::NotFound(_)) => {
@@ -1939,23 +2074,63 @@ impl Files {
             if let Some(hook) = &self.seam.after_walk {
                 hook(self);
             }
+            walked.push((row.drive, folder, bound.generation, volume, before, disk));
+        }
+        // Follow held files renamed across bound drives before any drive drops a vanished one.
+        for (drive, _, _, _, _, disk) in &walked {
+            self.follow_renamed(drive, disk)?;
+        }
+        for (drive, folder, generation, volume, before, disk) in walked {
+            let state = wb.state(&drive, &folder)?;
             let mut scan = self.scan(
-                row.drive,
+                drive,
                 folder,
-                bound.generation,
+                generation,
                 before,
                 disk,
                 &waiting,
                 &state.excludes,
             )?;
+            match self.hold_strays(&scan, &mut state.judged)? {
+                Looked::Whole => {}
+                looked => {
+                    wb.stirred |= looked == Looked::Again;
+                    looked_at.push(scan.drive);
+                    continue;
+                }
+            }
+            if !scan.held.is_empty() {
+                scan.make_no_bare_folders(&self.local.seen_in(&scan.drive)?);
+            }
             if volume == Volume::Unproven {
                 // Absence proves nothing here: no delete, and no move
                 // inferred from it.
                 scan.vanished.clear();
                 whole = false;
+            } else if !scan.over.is_empty() && self.still_bound(&scan)? {
+                for id in &scan.over {
+                    self.local.forget_seen(id)?;
+                    self.local.delete_row(id)?;
+                }
             }
             whole &= !scan.disk.incomplete;
             scans.push(scan);
+        }
+        // What is missing elsewhere may have been moved into one that is still looked at.
+        whole &= looked_at.is_empty();
+        wb.looking = !looked_at.is_empty();
+        // Then the next pass is due once nothing is, also if that came about during this one.
+        if wb.looking && (in_the_way || looked.is_none() || !self.may_look_on()?) {
+            wb.there = false;
+        }
+        if wb.only_looks {
+            return Ok(WriteBackReport::default());
+        }
+        // A folder that is not there was not looked at, and what waits for it goes on waiting.
+        let is_over = |drive: &String| scans.iter().any(|scan| scan.drive == *drive);
+        if looked_at_first.iter().any(is_over) && !self.queue.load()?.is_empty() {
+            // What the flush left for the look goes now that it is over.
+            wb.stirred = true;
         }
         #[cfg(test)]
         if let Some(hook) = &self.seam.before_send {
@@ -1964,6 +2139,13 @@ impl Files {
         let mut sent_ok = true;
         let mut stirred = false;
         self.structure(&mut scans, &mut sent_ok, &mut stirred)?;
+        if sent_ok && whole && paused.is_empty() {
+            for scan in &scans {
+                if !scan.disk.incomplete {
+                    self.settle_deferred_folder_holds(&scan.drive, &scan.disk)?;
+                }
+            }
+        }
         let mut puts = Vec::new();
         for scan in &mut scans {
             let state = wb.state(&scan.drive, &scan.folder)?;
@@ -2044,6 +2226,13 @@ impl Files {
         wb.stirred |= stirred;
         let mut report = WriteBackReport::default();
         let mut cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+        for drive in looked_at {
+            cards.insert(drive.clone(), WriteBackVm::empty(&self.at.domain, &drive));
+            report.drives.push(DriveWriteBack {
+                drive,
+                ..DriveWriteBack::default()
+            });
+        }
         for (drive, why) in paused {
             let mut card = WriteBackVm::empty(&self.at.domain, &drive);
             card.warning = Some(
@@ -2136,7 +2325,9 @@ impl Files {
             // What a walk of this folder would take, read once a delete needs it.
             let mut rules: Option<Rules<'_>> = None;
             // A file whose place another holds waits until that one has left,
-            // and where they wait for each other, one steps aside.
+            // and where they wait for each other, one steps aside. Files held
+            // or not looked at yet after a stop stay untouched until decided.
+            let held_entries = self.local.held_rows(&row.drive)?;
             let mut rows = self.local.seen_in(&row.drive)?;
             while !rows.is_empty() {
                 let ids: Vec<&str> = rows.iter().map(|seen| seen.entry_id.as_str()).collect();
@@ -2144,6 +2335,9 @@ impl Files {
                 let mut waiting_here: Vec<(Seen, Seen)> = Vec::new();
                 let mut any = false;
                 for seen in rows {
+                    if held_entries.contains(&seen.entry_id) {
+                        continue;
+                    }
                     let Some(entry) = entries.get(&seen.entry_id) else {
                         continue;
                     };
@@ -2616,12 +2810,82 @@ impl Files {
         match moved {
             Ok(()) => {}
             // keeper's own folder is on another volume than the file (one
-            // mounted inside the folder): removed in place, right after one
-            // more look.
+            // mounted inside the folder): persist the local isolated filename
+            // (`.keeper.rm.<id>.tmp`, excluded from sync and distinct from
+            // `after_stop::is_a_part`) in the journal BEFORE isolating the file
+            // inside `dir` on the same volume, keep the journal until either
+            // durable unlink or successful put-back, and replay it on restart.
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                forget();
-                return matches!(dir.file(leaf), Ok(Some((_, sample))) if identity_of(seen, &sample))
-                    && dir.remove_file(leaf).is_ok();
+                let local_dev = dir.id().ok().map(|(dev, _)| dev).filter(|&dev| dev != 0);
+                #[cfg(unix)]
+                if local_dev.is_none() {
+                    forget();
+                    tracing::warn!("files: exdev delete refused without known directory device id");
+                    return false;
+                }
+                let local_aside_name = format!(".keeper.rm.{id}.tmp");
+                let mut exdev_note = AsideNote::of(seen, generation);
+                exdev_note.local_aside = Some(local_aside_name.clone());
+                exdev_note.local_dev = local_dev;
+                // Stage outside the `deleted.` prefix so an interrupted replace
+                // is never mistaken for a user payload file moved aside.
+                let part_name = format!("journal.{id}.tmp");
+                let part = OsStr::new(&part_name);
+                let updated = serde_json::to_vec(&exdev_note)
+                    .map_err(std::io::Error::other)
+                    .and_then(|bytes| sync.write_new(part, &bytes))
+                    .and_then(|()| sync.rename_over(part, sync, journal))
+                    .and_then(|()| sync.sync());
+                if let Err(error) = updated {
+                    let _ = sync.remove_file(part);
+                    forget();
+                    tracing::warn!(%error, "files: exdev delete journal could not be recorded");
+                    return false;
+                }
+                let local_aside = OsStr::new(&local_aside_name);
+                if dir.rename_no_clobber(leaf, dir, local_aside).is_err() {
+                    forget();
+                    return false;
+                }
+                #[cfg(test)]
+                if let Some(hook) = &self.seam.delete_moved {
+                    hook(self);
+                }
+                #[cfg(test)]
+                if self
+                    .seam
+                    .crash_after_move
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return false;
+                }
+                let matches = matches!(dir.file(local_aside), Ok(Some((_, sample)))
+                    if identity_of(seen, &sample)
+                        && content_of(&dir.path().join(local_aside), &sample).as_deref()
+                            == Some(seen.content_id.as_str()));
+                #[cfg(test)]
+                if let Some(hook) = &self.seam.before_exdev_unlink {
+                    hook(self);
+                }
+                if matches {
+                    match dir.remove_file(local_aside).and_then(|()| dir.sync()) {
+                        Ok(()) => {
+                            forget();
+                            return true;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "files: an isolated exdev file goes back to its place"
+                            );
+                        }
+                    }
+                }
+                // Until it is durably back, its journal stays so a later pass puts it back.
+                if self.put_back(dir, local_aside, dir, leaf, true) {
+                    forget();
+                }
+                return false;
             }
             Err(error) => {
                 forget();
@@ -2643,8 +2907,12 @@ impl Files {
         {
             return false;
         }
-        if matches!(sync.file(aside), Ok(Some((_, sample))) if identity_of(seen, &sample)) {
-            match sync.remove_file(aside) {
+        if matches!(sync.file(aside), Ok(Some((_, sample)))
+            if identity_of(seen, &sample)
+                && content_of(&sync.path().join(aside), &sample).as_deref()
+                    == Some(seen.content_id.as_str()))
+        {
+            match sync.remove_file(aside).and_then(|()| sync.sync()) {
                 Ok(()) => {
                     forget();
                     return true;
@@ -2654,7 +2922,7 @@ impl Files {
                 }
             }
         }
-        // Until it is back, its note stays: a later pass puts it back.
+        // Until it is durably back, its note stays: a later pass puts it back.
         if self.put_back(sync, aside, dir, leaf, true) {
             forget();
         }
@@ -2664,7 +2932,9 @@ impl Files {
     /// Put `aside` (in keeper's folder `sync`) back at `leaf` in `dir`
     /// (`at_path`), or beside it under a conflict-copy name, never over a
     /// file there: when a save took the path meanwhile, both stay, this one
-    /// beside it, and write-back sends each. Whether it is back.
+    /// beside it, and write-back sends each. Syncs the destination (and source
+    /// when distinct) directory before reporting success so callers may remove
+    /// the recovery journal safely. Whether it is durably back.
     fn put_back(
         &self,
         sync: &DirHandle,
@@ -2674,8 +2944,21 @@ impl Files {
         at_path: bool,
     ) -> bool {
         const ATTEMPTS: usize = 8;
+        let flush_dirs = || -> bool {
+            if let Err(error) = dir.sync() {
+                tracing::warn!(%error, "files: restored file directory could not be synced");
+                return false;
+            }
+            if sync.path() != dir.path() {
+                if let Err(error) = sync.sync() {
+                    tracing::warn!(%error, "files: keeper folder could not be synced after restore");
+                    return false;
+                }
+            }
+            true
+        };
         if at_path && place_no_clobber(sync, aside, dir, leaf).is_ok() {
-            return true;
+            return flush_dirs();
         }
         let stamp = keeper_paths::conflict_stamp(self.now());
         let mut taken: Vec<String> = dir
@@ -2699,7 +2982,7 @@ impl Files {
                 break;
             };
             match place_no_clobber(sync, aside, dir, OsStr::new(&name)) {
-                Ok(()) => return true,
+                Ok(()) => return flush_dirs(),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     taken.push(keeper_files_api::names::fold(&name));
                 }
@@ -2743,14 +3026,26 @@ impl Files {
         };
         let names: HashSet<&OsStr> = items.iter().map(|item| item.name.as_os_str()).collect();
         for item in &items {
-            let Some(stem) = item
-                .name
-                .to_str()
-                .and_then(|name| name.strip_prefix("deleted."))
-            else {
+            let Some(name_str) = item.name.to_str() else {
+                continue;
+            };
+            // Clean up interrupted journal staging files without publishing them as user data.
+            if name_str.starts_with("journal.") && name_str.ends_with(".tmp") {
+                if !leaving {
+                    let _ = sync.remove_file(&item.name).and_then(|()| sync.sync());
+                }
+                continue;
+            }
+            let Some(stem) = name_str.strip_prefix("deleted.") else {
                 continue;
             };
             if let Some(id) = stem.strip_suffix(".tmp") {
+                if id.ends_with(".json") {
+                    if !leaving {
+                        let _ = sync.remove_file(&item.name).and_then(|()| sync.sync());
+                    }
+                    continue;
+                }
                 let journal = format!("deleted.{id}.json");
                 if !leaving && !names.contains(OsStr::new(&journal)) {
                     self.put_back(sync, &item.name, bound, OsStr::new(LOST_NAME), false);
@@ -2760,29 +3055,102 @@ impl Files {
             let Some(id) = stem.strip_suffix(".json") else {
                 continue;
             };
-            let aside = format!("deleted.{id}.tmp");
-            let aside = OsStr::new(&aside);
-            // `Some(None)`: something that is not a regular file moved.
-            let moved = match sync.file(aside) {
-                Ok(found) => Some(found.map(|(_, sample)| sample)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                // Not readable now: left for a later pass.
-                Err(_) => continue,
+            // Keep the journal on any read error so transient I/O faults never discard it.
+            let bytes = match sync.read_small(&item.name, AsideNote::LIMIT) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        journal = %item.name.to_string_lossy(),
+                        "files: keeping delete journal after read error"
+                    );
+                    continue;
+                }
             };
-            let note = sync
-                .read_small(&item.name, AsideNote::LIMIT)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<AsideNote>(&bytes).ok());
+            let mut note = serde_json::from_slice::<AsideNote>(&bytes).ok();
             if leaving && note.as_ref().is_none_or(|note| note.drive != drive) {
                 continue;
             }
-            let done = match (moved, note) {
-                // Nothing was moved, or it was resolved before the note went.
-                (None, _) => true,
-                (Some(_), None) => self.put_back(sync, aside, bound, OsStr::new(LOST_NAME), false),
-                (Some(sample), Some(note)) => {
-                    let foreign = leaving || note.drive != drive || note.generation != generation;
-                    self.resolve_one(bound, sync, aside, &note.seen(), sample.as_ref(), foreign)?
+            let local_name = note.as_mut().and_then(|note| note.local_aside.take());
+            let done = match (local_name, note) {
+                (Some(local_name), Some(note)) => {
+                    let parent = parent_of(&note.path);
+                    let Ok(local_dir) =
+                        bound.descend(parent.split('/').filter(|name| !name.is_empty()), false)
+                    else {
+                        // Parent directory absent or unreadable (e.g. volume not mounted):
+                        // retain the journal until the directory is reachable again.
+                        continue;
+                    };
+                    let volume_confirmed = match note.local_dev {
+                        Some(expected_dev) => match local_dir.id() {
+                            Ok((now_dev, _)) if now_dev == expected_dev => true,
+                            // Different volume device id (unmounted mountpoint) or stat failure:
+                            // retain the journal until the original volume returns.
+                            _ => continue,
+                        },
+                        // Legacy EXDEV journal without a recorded device id: on Unix an empty
+                        // unmounted mountpoint is indistinguishable from ENOENT, so keep the
+                        // journal on ENOENT while still resolving the file if present.
+                        None => cfg!(not(unix)),
+                    };
+                    let local_aside = OsStr::new(&local_name);
+                    let moved = match local_dir.file(local_aside) {
+                        Ok(found) => Some(found.map(|(_, sample)| sample)),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => continue,
+                    };
+                    match moved {
+                        None => {
+                            if !volume_confirmed || local_dir.sync().is_err() {
+                                continue;
+                            }
+                            true
+                        }
+                        Some(sample) => {
+                            let foreign =
+                                leaving || note.drive != drive || note.generation != generation;
+                            self.resolve_one(
+                                bound,
+                                &local_dir,
+                                local_aside,
+                                &note.seen(),
+                                sample.as_ref(),
+                                foreign,
+                            )?
+                        }
+                    }
+                }
+                (_, note) => {
+                    let aside = format!("deleted.{id}.tmp");
+                    let aside = OsStr::new(&aside);
+                    // `Some(None)`: something that is not a regular file moved.
+                    let moved = match sync.file(aside) {
+                        Ok(found) => Some(found.map(|(_, sample)| sample)),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        // Not readable now: left for a later pass.
+                        Err(_) => continue,
+                    };
+                    match (moved, note) {
+                        // Nothing was moved, or it was resolved before the note went.
+                        (None, _) => true,
+                        (Some(_), None) => {
+                            self.put_back(sync, aside, bound, OsStr::new(LOST_NAME), false)
+                        }
+                        (Some(sample), Some(note)) => {
+                            let foreign =
+                                leaving || note.drive != drive || note.generation != generation;
+                            self.resolve_one(
+                                bound,
+                                sync,
+                                aside,
+                                &note.seen(),
+                                sample.as_ref(),
+                                foreign,
+                            )?
+                        }
+                    }
                 }
             };
             if done {
@@ -2843,8 +3211,14 @@ impl Files {
         let deleted = entry
             .as_ref()
             .is_some_and(|entry| entry.lifecycle != Lifecycle::Live);
-        if deleted && sample.is_some_and(|sample| identity_of(seen, sample)) {
-            if sync.remove_file(aside).is_err() {
+        if deleted
+            && sample.is_some_and(|sample| {
+                identity_of(seen, sample)
+                    && content_of(&sync.path().join(aside), sample).as_deref()
+                        == Some(seen.content_id.as_str())
+            })
+        {
+            if sync.remove_file(aside).and_then(|()| sync.sync()).is_err() {
                 return Ok(false);
             }
             if self
@@ -2963,6 +3337,10 @@ impl Files {
     /// (AD-48). A folder on another volume than keeper's own state is
     /// bound to that volume (marked) on first sight. A volume keeper cannot
     /// mark, or whose marker it finds and cannot read, is unproven.
+    pub(crate) fn is_unproven(&self, drive: &str, folder: &Path) -> Result<bool, FilesError> {
+        Ok(self.volume_of(drive, folder)? == Volume::Unproven)
+    }
+
     fn volume_of(&self, drive: &str, folder: &Path) -> Result<Volume, FilesError> {
         if self.local.volume(drive)?.is_some() {
             // `bound_folder` found the bound volume's marker this pass.
@@ -3098,6 +3476,7 @@ impl Files {
     /// (`parent_id`, fold), and the entries their replaces name with base.
     fn waiting_places(&self) -> Result<Waiting, FilesError> {
         let mut waiting = Waiting::default();
+        let last_copies = self.local.last_copies()?;
         // One the server has is no base for the next change, nor waits here.
         for pending in self.queue.load()?.iter().filter(|put| !put.landed) {
             match &pending.op {
@@ -3106,8 +3485,11 @@ impl Files {
                 } => {
                     let place = (parent_id.clone(), name_fold(name));
                     if pending.is_refused_for_good() {
-                        let id = pending.entry_id().to_owned();
-                        waiting.refused.insert(place, id);
+                        // Of one that is all a stop left of its file, nothing lies here.
+                        if !last_copies.contains(&pending.as_copy()) {
+                            let id = pending.entry_id().to_owned();
+                            waiting.refused.insert(place, id);
+                        }
                     } else {
                         waiting.creates.insert(place);
                     }
@@ -3142,9 +3524,12 @@ impl Files {
             problems: std::mem::take(&mut disk.problems),
             ..DriveWriteBack::default()
         };
+        // What a stop of the system left open is no change of anybody's.
+        let stop = self.held_here(&drive, &disk, &tree)?;
         // What this device had: still here, gone, or deleted elsewhere.
         let mut vanished = Vec::new();
         let mut gone_elsewhere: HashMap<String, Seen> = HashMap::new();
+        let mut over = Vec::new();
         for seen in self.local.seen_in(&drive)? {
             let ledger = self.local.row(&seen.entry_id)?;
             if ledger.is_none() {
@@ -3153,14 +3538,26 @@ impl Files {
                 self.local.forget_seen(&seen.entry_id)?;
                 continue;
             }
-            if ledger.is_some_and(|row| row.fetch_tmp.is_some()) {
+            if ledger.is_some_and(|row| row.fetch_tmp.is_some())
+                || stop.rows.contains(&seen.entry_id)
+            {
                 continue;
             }
             let Some(entry) = self.entry(&seen.entry_id)? else {
                 continue;
             };
             let key = fold_path(&seen.path);
+            let is_absent = disk.file_at(&seen.path).is_none()
+                && !disk.incomplete
+                && !disk.is_skipped(&seen.path)
+                && !excludes.is_scratch(&seen.path, false);
             if entry.lifecycle != Lifecycle::Live {
+                if is_absent
+                    && had.get(&entry.id) == Some(&seen)
+                    && !waiting.replaces.contains_key(&entry.id)
+                {
+                    over.push(seen.entry_id.clone());
+                }
                 gone_elsewhere.insert(key, seen);
                 continue;
             }
@@ -3173,19 +3570,21 @@ impl Files {
             let here = tree
                 .path_of(&entry.id)?
                 .is_some_and(|path| fold_path(&path) == key);
-            if here
-                && disk.file_at(&seen.path).is_none()
-                && !disk.incomplete
-                && !disk.is_skipped(&seen.path)
-                && !excludes.is_scratch(&seen.path, false)
-            {
+            if here && is_absent {
                 vanished.push(Vanished { entry, seen });
             }
         }
         let mut new_files = Vec::new();
+        let mut awaited = Vec::new();
         let mut changed = Vec::new();
         for (index, file) in disk.files.iter().enumerate() {
+            if stop.closed.contains(&fold_path(&file.rel)) {
+                continue;
+            }
             if let Some(entry) = tree.at(&file.rel)? {
+                if stop.rows.contains(&entry.id) {
+                    continue;
+                }
                 if entry.kind != Kind::File {
                     report.problems.push(WriteBackProblemVm::new(
                         &file.rel,
@@ -3231,6 +3630,7 @@ impl Files {
                 None => false,
             };
             if waits {
+                awaited.push(index);
                 report.problems.push(WriteBackProblemVm::new(
                     &file.rel,
                     WriteBackProblem::WaitingForNetwork,
@@ -3304,9 +3704,12 @@ impl Files {
             copies,
             disk,
             vanished,
+            over,
             new_files,
+            awaited,
             changed,
             new_dirs,
+            held: stop,
             generation,
             report,
         })
@@ -3375,7 +3778,9 @@ impl Files {
                 outcome => {
                     *sent_ok = false;
                     let problem = match &outcome {
-                        ChangeSent::Waiting => WriteBackProblem::WaitingForNetwork,
+                        ChangeSent::Looking(_) | ChangeSent::Waiting => {
+                            WriteBackProblem::WaitingForNetwork
+                        }
                         _ => WriteBackProblem::Failed,
                     };
                     if let ChangeSent::Failed(error) = &outcome {
@@ -3716,6 +4121,7 @@ impl Files {
                         self.moved_seen(&moved, &generation)?;
                     }
                 }
+                self.drop_moved_folder_holds(&from_drive, from)?;
                 scans[*target]
                     .report
                     .moved
@@ -3886,6 +4292,7 @@ impl Files {
                 abs: file.abs.clone(),
                 sample,
                 entry,
+                as_copy: false,
                 content_id,
             });
         }
@@ -3893,7 +4300,7 @@ impl Files {
     }
 
     /// Upload and name one file; what became of it.
-    fn put_one(
+    pub(crate) fn put_one(
         &self,
         item: PutItem,
         report: &mut DriveWriteBack,
@@ -3906,10 +4313,14 @@ impl Files {
             abs,
             sample,
             entry,
+            as_copy,
             content_id,
         } = item;
         let content = content_id.as_deref();
         let planned = match &entry {
+            Some(entry) if as_copy => self
+                .conflict_copy_op(entry)
+                .map(|(op, of)| (drive.clone(), op, of)),
             Some(entry) => self
                 .over_what_waits(entry, (&drive, &rel), (&abs, content))
                 .map(|(op, of)| (drive.clone(), op, of)),
@@ -3968,7 +4379,7 @@ impl Files {
             }
         }
         let planned_copy = conflict_of.clone();
-        let written = self.is_the_editors(&op, (&drive, &rel), content)?;
+        let words = self.is_the_editors(&op, (&drive, &rel), content)?;
         // Tier 4: the bytes that went up are the file only if its identity
         // did not move between the first read and the last part.
         let still = || matches!(FileSample::of(&abs), Ok(Some(now)) if now == sample);
@@ -3984,15 +4395,27 @@ impl Files {
                 sentence: UPLOADING_SENTENCE.to_owned(),
             });
         };
-        let put = self.put_from_folder(
-            (&abs, content),
-            drive.clone(),
-            op,
-            conflict_of,
-            written,
-            &mut progress,
-            &still,
-        );
+        let put = if as_copy {
+            self.put_planned_copy(
+                &abs,
+                drive.clone(),
+                op,
+                conflict_of,
+                words.0,
+                &mut progress,
+                &still,
+            )
+        } else {
+            self.put_from_folder(
+                (&abs, content),
+                drive.clone(),
+                op,
+                conflict_of,
+                words,
+                &mut progress,
+                &still,
+            )
+        };
         let put = match put {
             Ok(put) => put,
             Err(FilesError::Changed { waiting: true, .. } | FilesError::Exists(_)) => {
@@ -4074,46 +4497,60 @@ impl Files {
         Ok(went)
     }
 
-    /// Whether keeper's own editor alone wrote what a changed file `holds`, since
-    /// this device last knew it to be what the drive has.
+    /// Whether keeper's own editor alone wrote what a changed file `holds`, since it was what
+    /// the drive has; and whether it wrote that at all, over whosever text.
     fn is_the_editors(
         &self,
         op: &PendingOp,
         (drive, rel): (&str, &str),
         holds: Option<&str>,
-    ) -> Result<bool, FilesError> {
+    ) -> Result<(bool, bool), FilesError> {
         let PendingOp::Replace {
             entry_id,
             expected_revision,
             ..
         } = op
         else {
-            return Ok(false);
+            return Ok((false, false));
         };
-        let had = match self.local.seen(entry_id)? {
-            Some(seen) => Some(seen.content_id),
-            // A save before this one was let go of unsent, and nothing says any more that the
-            // drive has it. The editor led the file on from there, or from what the drive has.
-            None => match self.local.own_save(entry_id)? {
-                Some(content_id) => Some(content_id),
-                None => (self.entry(entry_id)?)
-                    .filter(|entry| entry.revision == *expected_revision)
-                    .and_then(|entry| entry.content_id),
-            },
+        let folder = self.local.drive(drive)?.and_then(|row| row.folder);
+        let (Some(folder), Some(holds)) = (folder, holds) else {
+            return Ok((false, false));
         };
-        let (Some(had), Some(folder), Some(holds)) = (
-            had,
-            self.local.drive(drive)?.and_then(|row| row.folder),
-            holds,
-        ) else {
-            return Ok(false);
-        };
-        Ok(crate::editor::is_the_editors(&folder, rel, &had, holds))
+        let had = self.led_from(entry_id, expected_revision)?;
+        let written =
+            had.is_some_and(|had| crate::editor::is_the_editors(&folder, rel, &had, holds));
+        Ok((written, crate::editor::is_typed(&folder, rel, holds)))
+    }
+
+    /// The text from which the editor has to have led file `id` on for its words to be its
+    /// person's own, where the next put goes over revision `base` of it: what this device had
+    /// there, unless that is a save nobody accepted yet and nobody knows for the person's own;
+    /// then a save that was let go of unsent and was their own itself; then what the drive has,
+    /// while that is still `base`.
+    fn led_from(&self, id: &str, base: &str) -> Result<Option<String>, FilesError> {
+        if let Some(seen) = self.local.seen(id)? {
+            let is_unsent = self.local.row(id)?.is_some_and(|row| {
+                row.local_origin && row.synced_at_ms.is_none() && row.content_id == seen.content_id
+            });
+            // What waits behind another file is let go of by nobody: the queue itself says it.
+            let is_own = |put: &crate::queue::Pending| {
+                put.written && put.entry_id() == id && put.content_id == seen.content_id
+            };
+            if !is_unsent || self.queue.load()?.iter().any(is_own) {
+                return Ok(Some(seen.content_id));
+            }
+        }
+        if let Some(own) = self.local.own_save(id)? {
+            return Ok(Some(own));
+        }
+        let entry = self.entry(id)?.filter(|entry| entry.revision == base);
+        Ok(entry.and_then(|entry| entry.content_id))
     }
 
     /// Whether a conflict copy of the entry `of` waits here and nobody knows yet
     /// what becomes of it. One that was refused is no reason to wait.
-    fn has_copy_under_way(&self, of: &str) -> Result<bool, FilesError> {
+    pub(crate) fn has_copy_under_way(&self, of: &str) -> Result<bool, FilesError> {
         for put in self.queue.load()? {
             let is_open = put.refused.is_none() && !put.is_refused_for_good();
             if put.conflict_of.as_deref() == Some(of) && is_open && !self.is_lost(&put)? {
@@ -4136,7 +4573,7 @@ impl Files {
         let Some(content) = content else {
             return Ok(planned);
         };
-        let typed = self.is_the_editors(&planned.0, (drive, rel), Some(content))?;
+        let (_, typed) = self.is_the_editors(&planned.0, (drive, rel), Some(content))?;
         match self.set_refused_aside((drive, &planned.0), (abs, content), typed)? {
             Some(base) => self.base_of(entry, Some(base)),
             None => Ok(planned),
@@ -4178,6 +4615,11 @@ impl Files {
         if let Some(base) = aside {
             return Ok((replace(base), None));
         }
+        self.conflict_copy_op(entry)
+    }
+
+    /// The operation that makes a conflict copy beside the file of `entry`.
+    fn conflict_copy_op(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
         let taken: Vec<String> = self
             .children(&entry.parent_id)?
             .into_iter()
@@ -4366,7 +4808,7 @@ impl Files {
                             gone.extend(*id);
                         }
                     }
-                    ChangeSent::Waiting => return Ok(()),
+                    ChangeSent::Looking(_) | ChangeSent::Waiting => return Ok(()),
                     ChangeSent::Failed(error) => {
                         tracing::warn!(%error, "files: a delete was refused");
                         return Ok(());
@@ -4410,6 +4852,7 @@ impl Files {
             Err(answer) if unreachable(&answer) => ChangeSent::Waiting,
             // Whatever the server's trouble with it: the files beside it need not wait.
             Err(answer) => ChangeSent::Failed(word_of(&answer.into())),
+            Ok(Delivered::Looking(why)) => ChangeSent::Looking(why),
             Ok(Delivered::NotSent | Delivered::Unreached | Delivered::Unseen) => {
                 ChangeSent::Waiting
             }

@@ -9,6 +9,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
+import { ripe } from "@/test/ripe";
 import { RIVER_DOMAIN, RIVER_IDS } from "../../../dev/river-fixture";
 import { type RiverTransportOptions, riverTransport } from "../../../dev/river-transport";
 import { FACE_FILTER } from "./pressed";
@@ -228,6 +229,7 @@ describe("0.14.4 create file, create folder (stone), rename and delete from Rive
     const deleteDialog = await screen.findByTestId("journey-action-dialog");
     const confirmDelete = await within(deleteDialog).findByRole("button", { name: "Delete" });
     await waitFor(() => expect(confirmDelete).toBeEnabled());
+    await ripe();
     fireEvent.click(confirmDelete);
     await waitFor(() => expect(screen.queryByTestId("journey-action-dialog")).toBeNull());
     expect(edits).toContainEqual(

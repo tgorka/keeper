@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use keeper_accounts_api::Role;
 use keeper_files::local::{Probes, DEFAULT_RELEASE_TTL_MS};
+use keeper_files::readonly::Writes;
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_files_api::local::{Declined, FileState, LocalRefusal, PinSource, ReleaseMode, Trigger};
 use keeper_folder::platform::OpenFileState;
@@ -441,6 +442,42 @@ fn ac4_materialize_publishes_by_rename_refuses_foreign_bytes_and_repeats_nothing
         fs::read(dev.path("Docs/big.bin")).expect("read edited big.bin"),
         edited
     );
+}
+
+/// "On this device" says that bytes are here, not that they are the newest: a person's listing says
+/// which revision's they are until the newer ones have come.
+#[test]
+fn a_listing_says_when_the_bytes_here_are_an_older_versions() {
+    let world = World::new();
+    let (id, _) = world.file(&world.docs, "plan.md", b"first");
+    let _ = world.file(&world.docs, "away.md", b"never here");
+    let dev = device(&world);
+    let behind = |name: &str| {
+        let page = dev
+            .files
+            .read_only_listing(Some(Writes::Open), DRIVE, "Docs");
+        let entries = page.expect("a listing").entries;
+        let one = entries.into_iter().find(|entry| entry.name == name);
+        let one = one.expect("listed");
+        (one.local.state, one.behind)
+    };
+    let _ = dev
+        .files
+        .materialize(&at("Docs/plan.md"), &mut |_| {})
+        .expect("it comes");
+    assert_eq!(behind("plan.md"), (FileState::Materialized, None));
+    assert_eq!(behind("away.md"), (FileState::Virtual, None));
+
+    let first = world.server.entry(&id).expect("the entry").revision;
+    let cid = world.store.seed(b"second");
+    world.server.replace_file("owner", &id, &cid, 6);
+    dev.replica.pull();
+    assert_eq!(behind("plan.md"), (FileState::Materialized, Some(first)));
+    let _ = dev
+        .files
+        .materialize(&at("Docs/plan.md"), &mut |_| {})
+        .expect("the newer one comes");
+    assert_eq!(behind("plan.md"), (FileState::Materialized, None));
 }
 
 #[test]

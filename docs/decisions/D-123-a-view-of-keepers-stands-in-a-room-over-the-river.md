@@ -154,6 +154,21 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   on a node is offered until the graph has made one; then the open file takes it as it stands ([D-115](D-115-an-open-file-has-one-frame-and-two-rooms.md)).
   Files has the entry as before without a healthy desktop River, for a folder without a node, for a drive that is not on the map, for whoever is in Files
   already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
+- **A conflict copy is a row, and goes by the map's one question (2026-12-28).** `lib/places/two-versions.ts` makes the rows of a file in
+  two versions for the stone's list and for the drive's account alike. Whose a copy is, only its name tells: the id of its device at the
+  server, which the directory of the person's devices turns into a name, or a device's name where the notes' editor set aside what lay there.
+  What neither answers is `Another version`, never a guess. A copy often has no node, so `PlaceTarget` has `delete` with the drive's own file,
+  and the map's dialog takes it (`FileToDelete`): it looks at the folder before it asks and again as it is answered, names what stays, and
+  refuses the last version. The listing carries each file's `revision`, and `files.delete` is asked with the row's own entry and that
+  revision (`expected_revision`): what an agent or the live editor writes has no time of its own and may be as long as what was there, and a
+  node may stand for another file by now. A press on a version asks the folder first as well (`sure`). Versions are files: a folder of that
+  name is none, nor is a file without the copy's ending. Two versions are compared by the comparison of D-95 (`TwoTexts`), between the newest
+  contents of their entries, and only where this device has those (`behind`, `unsent`). A delete that was sent is remembered by its entry and
+  revision until the listing has heard of it (`owed-deletes.ts`), also after its receipt, which may come before the row goes; without an
+  answer the server's history says what became of it. `files.delete` with a revision says `offline` only where nothing left the device.
+  A person reads the words of `organise::sentence` (`files-refusal.ts`), and both sides hold them against one file. Refused: settling a conflict in one press, which would
+  choose for the person which words are lost; one press for several files; and a promise that the last version stays whoever deletes at the
+  same moment, for the server knows of files and not of versions of one.
 - **Drafts that wait open whole on a stone (all-in-river Epic 3, Story 3.2: E03-REQ-04).** The place `drafts` lists what programs on
   this computer drafted and what the person did not send, and opens one in the stone's lazy body: `DraftedCard` of Approvals for
   a program's, a card with the whole text for the person's own. **No approval is given from a place** still holds of a row, a
@@ -208,12 +223,15 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   failed map have keeper's own. The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
 - **A letter is for what was pressed before it (2026-12-28).** A webview hands keys and presses on in two lines, and a press waits in its own
   until the page has answered the last move of the pointer: on a busy page the first letter after a press on the search came before it, and `p`
-  pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): one that comes late by
-  the page's clock (50 ms) waits for the press it may have overtaken, any other key gives it its turn first, and then it does what it means,
-  with nothing pressed again. It waits until the page was free for a quarter of a second, and not by the clock (2026-12-28): a page that has
-  just started is busy for whole seconds, and the press came up to five of them after the letter. More than eight in all it never waits, for
-  the press and for what that opens, and one whose time is long over is forgotten: the machine slept, or nobody looks at the page. So is one
-  whose map is gone. Left open: a letter that comes sooner than 50 ms and overtook its press all the same is the map's.
+  pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): each waits for the
+  press it may have overtaken, any other key gives it its turn first, and then it does what it means, with nothing pressed again. It waits
+  until the page was free for a quarter of a second, and not by the clock (2026-12-28): a page that has just started is busy for whole
+  seconds, and the press came up to five of them after the letter. A letter that came in time, less than 50 ms old, waits 50 ms of free
+  time: of 22 fresh starts two lost their word by one, and nobody feels a shortcut that comes so much later. More than eight
+  seconds in all none waits, for the press and for what that opens, and one whose time is long over is forgotten: the machine slept, or
+  nobody looks at the page. So is one whose map is gone. An arrow, Enter, Escape, a key that is held and any chord that writes no character
+  act at once; one that writes a character (such as Option with a digit on a Mac for a flag) waits as a letter. Left open: a
+  press that comes later than that free time finds its letter gone to the map; and what is no letter, as Enter, may overtake a press too.
   From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
   field gets the letters once the press has set its cursor. Refused: a listener for the whole window that stands before all others. It was
   built and took keys from a rendered HTML file, from dialogs and from Keeperbook. Refused too: giving the focus in the press's own event,

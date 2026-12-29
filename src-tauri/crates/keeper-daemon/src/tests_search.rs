@@ -142,10 +142,10 @@ pub(crate) fn a_drive(replica: &Path, more: &[Value]) {
 }
 
 /// keeperd over an `Hq` holding the drive, its folder on this device.
-struct World {
-    dir: tempfile::TempDir,
-    hq: Arc<Hq>,
-    keeperd: Headless,
+pub(crate) struct World {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) hq: Arc<Hq>,
+    pub(crate) keeperd: Headless,
 }
 
 impl World {
@@ -154,7 +154,7 @@ impl World {
     }
 
     /// [`a_drive`] with `more`, whose files are in the folder too.
-    async fn with(more: &[(Value, &str)]) -> Self {
+    pub(crate) async fn with(more: &[(Value, &str)]) -> Self {
         let dir = private_dir();
         let rows: Vec<Value> = more.iter().map(|(row, _)| row.clone()).collect();
         let hq = holding(dir.path(), |replica| a_drive(replica, &rows)).await;

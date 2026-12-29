@@ -136,6 +136,151 @@ fn a_file_that_turned_up_elsewhere_is_said_to_be_there() {
     assert!(!said.contains("a/y is now"), "{said}");
 }
 
+#[test]
+fn undo_stops_before_taking_marks_or_reversing_when_drive_is_unwalked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use keeper_accounts_api::Role;
+    use keeper_files::{Files, Layout};
+    use keeper_ports::written::{MarkStays, WrittenMarks};
+    use keeper_ports::Replica as _;
+    use keeper_testkit::files::{FilesReplica, FilesServer};
+    use tempfile::TempDir;
+
+    struct CountMarks(AtomicUsize);
+    impl WrittenMarks for CountMarks {
+        fn take_away(&self, _: &str) -> Result<(), MarkStays> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let server = Arc::new(FilesServer::new("alpha"));
+    let root = server.create_drive("owner", "main");
+    let content_v1 = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    server.add_object(content_v1);
+    let entry_id = server.create_file("ana", &root, "note.md", content_v1, 10);
+    server.delete_entry("ana", &entry_id);
+    let del_ev = server.events().last().expect("delete event").0.clone();
+    let del_event = del_ev.id;
+    let del_seq: u64 = del_ev.seq.parse().expect("seq");
+
+    let replica = Arc::new(FilesReplica::new(
+        Arc::clone(&server),
+        "ana",
+        "ana.1",
+        Role::Editor,
+    ));
+    for unit in keeper_files::units("alpha", "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    replica.pull();
+
+    let state = TempDir::new().expect("state");
+    let base = TempDir::new().expect("base");
+    let bound = base.path().join("bound");
+    let hidden = base.path().join("hidden");
+    std::fs::create_dir_all(&bound).expect("bound dir");
+    let layout = Layout::under(state.path());
+    {
+        let setup = Files::new("http://stand-in", replica.source("alpha"), None, &layout)
+            .expect("setup files");
+        setup.subscribe_drives().expect("drives");
+        replica.pull();
+        setup.set_folder("main", &bound).expect("bind");
+    }
+    // Simulate unclean stop by clearing ended_whole and recording a prior boot id in meta,
+    // and move the bound folder aside so even passless mode cannot walk it.
+    {
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("open sqlite");
+        conn.execute("DELETE FROM meta WHERE key = 'ended_whole'", [])
+            .expect("clear ended_whole");
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('run', 'prior-boot-id')",
+            [],
+        )
+        .expect("set prior boot");
+    }
+    std::fs::rename(&bound, &hidden).expect("hide folder");
+
+    let marks = Arc::new(CountMarks(AtomicUsize::new(0)));
+    let files = Files::new("http://stand-in", replica.source("alpha"), None, &layout)
+        .expect("reopen files")
+        .without_passes()
+        .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    let source = replica.source("alpha");
+    let args = Args {
+        state: state.path().to_path_buf(),
+        url: "http://stand-in".to_owned(),
+        database: "alpha".to_owned(),
+        actor: "ana".to_owned(),
+        client: "ana.1".to_owned(),
+        opening: crate::files::Opening::with_file(
+            state.path().join("token"),
+            Duration::from_secs(1),
+        ),
+    };
+    let unsent = Unsent::read(&files, &args).expect("unsent");
+    let undoing = Undoing {
+        files: &files,
+        source: &source,
+        unsent: &unsent,
+    };
+    let plan = Plan {
+        device: "ana.1".to_owned(),
+        people: BTreeSet::new(),
+        span: Span::Seqs {
+            from: 1,
+            to: del_seq,
+        },
+        ends: None,
+        steps: vec![Step {
+            event: del_event,
+            seq: del_seq,
+            reverse: true,
+            items: vec![Item {
+                entity: entry_id.clone(),
+                path: "note.md".to_owned(),
+                is_dir: false,
+                did: vec![Did::Deleted],
+                ops: vec![WireOp::Restore {
+                    id: entry_id,
+                    expected_revision: "2".to_owned(),
+                    provenance: None,
+                }],
+                above: Vec::new(),
+                made: false,
+            }],
+        }],
+        left: Vec::new(),
+        kept: BTreeMap::new(),
+        back: 0,
+        marks: 0,
+        through: del_seq,
+        elsewhere: None,
+        untold: false,
+    };
+    let cmds_before = server.commands();
+    let outcome = undo(&undoing, &plan);
+    std::fs::rename(&hidden, &bound).expect("restore folder");
+
+    assert!(
+        outcome.stopped.is_some(),
+        "undo must stop while bound drive is unwalked: done={:?} left={:?}",
+        outcome.done,
+        outcome.left
+    );
+    assert!(outcome.done.is_empty(), "nothing may be undone");
+    assert_eq!(marks.0.load(Ordering::SeqCst), 0, "no mark may be taken");
+    assert_eq!(
+        server.commands(),
+        cmds_before,
+        "no reverse command may be sent while drive is unwalked"
+    );
+}
+
 /// Whoever is no person at a terminal gets the numbers and the reasons, and no name.
 #[test]
 fn a_plan_without_names_has_none_in_any_form() {

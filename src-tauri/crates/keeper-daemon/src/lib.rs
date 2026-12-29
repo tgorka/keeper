@@ -84,6 +84,8 @@ mod okf_files;
 pub mod launchd;
 #[cfg(target_os = "linux")]
 pub mod linux_secrets;
+#[cfg(target_os = "macos")]
+mod macos_open_probe;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod manifest;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -635,6 +637,8 @@ mod tests;
 mod tests_account_settings;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_addresses;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_after_stop;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_arrivals_here;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

@@ -25,6 +25,8 @@ export interface BareEntry {
   entryId: string;
   /** Its path in the drive. */
   path: string;
+  /** The row it was pressed on, which has the focus again on the way back. */
+  row?: string | null;
 }
 
 /** A note of a vault, which its own editor opens whether or not a drive or the map knows its file. */

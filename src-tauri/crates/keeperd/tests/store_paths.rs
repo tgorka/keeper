@@ -198,8 +198,9 @@ fn outside(package: &str, name: &str) -> bool {
         "keeper-core-adapter" => matches!(name, "notes.search" | "sessions.new"),
         "keeper-daemon" => matches!(name, ".*.*.tmp" | "Library/Logs/keeper/keeperd.log"),
         "keeper-files" => matches!(name, "*.*.tmp" | "*.json" | "*.log" | "*.part" |
-            ".keeper-*.part" | ".keeper/keeper.toml" | "40-media/recordings/**/manifest.json" |
-            "Thumbs.db" | "_drive.toml" | "deleted.*.json" | "deleted.*.tmp" | "folder.*.json"),
+            ".keeper-*.part" | ".keeper.rm.*.tmp" | ".keeper/keeper.toml" |
+            "40-media/recordings/**/manifest.json" | "Thumbs.db" | "_drive.toml" |
+            "deleted.*.json" | "deleted.*.tmp" | "folder.*.json" | "journal.*.tmp"),
         "keeper-files-api" => matches!(name, "files.copy" | ".keeper/keeper.toml" | "_drive.toml" | "manifest.json" |
             "recording.json" | "transcript.json"),
         "keeper-folder" => matches!(name, "*.part" | ".syncthing.*.tmp" | "volume.json" |

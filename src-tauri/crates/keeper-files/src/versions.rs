@@ -634,7 +634,7 @@ impl Files {
     ) -> Result<Restored, FilesError> {
         let entry = self.file_at(target)?;
         // The rules of any put: nothing is written into the drive's `temp`.
-        let _ = self.plan(&Target::Entry(entry.id.clone()))?;
+        let (drive, _) = self.plan(&Target::Entry(entry.id.clone()))?;
         let past = self.past(&entry.id)?;
         let wanted = past.at(revision).ok_or_else(|| no_version(revision))?;
         let (Some(newest), Some(present)) = (past.versions.last(), past.present()) else {
@@ -659,7 +659,7 @@ impl Files {
         let size = wanted
             .size
             .ok_or_else(|| FilesError::Row(format!("version {revision} has no size")))?;
-        let done = self.give_again(&entry, present, &wanted.content_id, size)?;
+        let done = self.give_again(&entry, drive, present, &wanted.content_id, size)?;
         if done == Restored::Restored && size <= AT_ONCE_MAX_BYTES && self.is_here(&entry)? {
             // What is open from the folder on this device is read again right
             // away. A larger one comes with the next round, as from any device.
@@ -777,18 +777,27 @@ impl Files {
         let entry = self
             .entry(entry_id)?
             .ok_or_else(|| FilesError::NotFound(entry_id.to_owned()))?;
-        if waiting.holds(&entry) {
-            return Ok(true);
-        }
+        Ok(waiting.holds(&entry) || self.folder_has_another(&entry)?)
+    }
+
+    /// Whether the file in the drive's folder where `entry` stands is none of
+    /// its versions. It is read whole, and the history is asked only where it
+    /// is not the newest one.
+    pub(crate) fn folder_has_another(&self, entry: &Entry) -> Result<bool, FilesError> {
         if entry.kind != Kind::File {
             return Ok(false);
         }
-        let Some(file) = self.in_folder(&entry)?.filter(|file| file.is_file()) else {
+        let Some(file) = self.in_folder(entry)?.filter(|file| file.is_file()) else {
             return Ok(false);
         };
-        let past = self.past(entry_id)?;
-        Ok(crate::local::content_at(&file)?
-            .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
+        let Some(content) = crate::local::content_at(&file)? else {
+            return Ok(false);
+        };
+        if entry.content_id.as_ref() == Some(&content) {
+            return Ok(false);
+        }
+        let past = self.past(&entry.id)?;
+        Ok(!past.versions.iter().any(|one| one.content_id == content))
     }
 
     /// Take the mark that its text is its person's own off file `entry_id`, for
@@ -800,6 +809,9 @@ impl Files {
     ///
     /// [`FilesError::Marked`]: the mark stays, so the bytes may not go.
     pub fn take_mark(&self, entry_id: &str) -> Result<bool, FilesError> {
+        if let Some(looking) = self.still_looked_at(&json!({ "id": entry_id }))? {
+            return Err(looking);
+        }
         Ok(self.unmark(entry_id)? == Unmarked::Done)
     }
     /// Where `entry` lies in its drive's folder on this device; `None` for a
@@ -853,11 +865,17 @@ impl Files {
     fn give_again(
         &self,
         entry: &Entry,
+        drive: String,
         present: &str,
         content_id: &str,
         size: u64,
     ) -> Result<Restored, FilesError> {
         let _queue_guard = self.lock_queue();
+        if self.is_looked_at(&drive)? {
+            return Err(FilesError::Local(
+                keeper_files_api::local::LocalRefusal::Looking { drive },
+            ));
+        }
         if self.unmark(&entry.id)? != Unmarked::Done {
             return Err(FilesError::Offline(
                 "files.put: the note's mark could not be asked about".to_owned(),
@@ -880,6 +898,15 @@ impl Files {
         match self.deliver("files.put", &request_id, payload)? {
             // Refused locally before any network dispatch: nothing reached the
             // server, so retire the staged obligation immediately.
+            Delivered::Looking(why) => {
+                if let Err(error) = self
+                    .local
+                    .delete_mark_cleanups(std::slice::from_ref(&obligation.id))
+                {
+                    tracing::warn!(%error, "files.put: staged cleanup retirement deferred");
+                }
+                return Err(why);
+            }
             Delivered::NotSent => {
                 if let Err(error) = self
                     .local
@@ -981,9 +1008,18 @@ impl Files {
         if obligations.is_empty() {
             return Ok(());
         }
+        let unwalked = self.looked_at_now()?;
         let mut first_err: Option<FilesError> = None;
         let mut synced = false;
         for ob in obligations {
+            match self.mark_cleanup_waits(&ob, &unwalked) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                    continue;
+                }
+            }
             if let Err(err) = self.reconcile_one_mark_cleanup(&ob, &mut synced) {
                 first_err.get_or_insert(err);
             }
@@ -992,6 +1028,25 @@ impl Files {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Whether `ob` belongs to a drive still looked at after an unclean stop
+    /// (or to an entry not yet known in this replica while any drive is still
+    /// looked at), so its mark stays until that drive's first walk ends.
+    fn mark_cleanup_waits(
+        &self,
+        ob: &MarkCleanup,
+        unwalked: &[String],
+    ) -> Result<bool, FilesError> {
+        if unwalked.is_empty() {
+            return Ok(false);
+        }
+        let Some(entry) = self.entry(&ob.entry_id)? else {
+            return Ok(true);
+        };
+        Ok(unwalked.iter().any(|drive| {
+            keeper_files_api::ids::drive_key(&self.at.domain, drive) == entry.drive_key
+        }))
     }
 
     fn reconcile_one_mark_cleanup(
@@ -1125,14 +1180,45 @@ impl Waiting {
     /// Whether a put or a draft of `entry`, or a put for the name it has, waits.
     #[must_use]
     pub fn holds(&self, entry: &Entry) -> bool {
-        let put = self.puts.iter().any(|put| {
+        self.for_many()
+            .holds(&entry.id, &entry.parent_id, &entry.name_fold)
+    }
+
+    /// The same, for whoever asks of a whole folder: each put is read once.
+    pub(crate) fn for_many(&self) -> WaitingOf<'_> {
+        let mut puts = WaitingOf {
+            entries: HashSet::new(),
+            places: HashMap::new(),
+            #[cfg(feature = "module")]
+            drafts: &self.drafts,
+        };
+        for put in &self.puts {
             let (parent_id, name) = put.place();
-            put.entry_id() == entry.id
-                || (parent_id == entry.parent_id
-                    && keeper_files_api::names::fold(name) == entry.name_fold)
-        });
+            puts.entries.insert(put.entry_id());
+            let names = puts.places.entry(parent_id).or_default();
+            names.insert(keeper_files_api::names::fold(name));
+        }
+        puts
+    }
+}
+
+/// [`Waiting`], by what it waits for.
+pub(crate) struct WaitingOf<'a> {
+    entries: HashSet<&'a str>,
+    places: HashMap<&'a str, HashSet<String>>,
+    #[cfg(feature = "module")]
+    drafts: &'a crate::live_draft::DraftIndex,
+}
+
+impl WaitingOf<'_> {
+    pub(crate) fn holds(&self, id: &str, parent_id: &str, name_fold: &str) -> bool {
+        let put = self.entries.contains(id)
+            || self
+                .places
+                .get(parent_id)
+                .is_some_and(|names| names.contains(name_fold));
         #[cfg(feature = "module")]
-        let put = put || LiveDrafts::has_entry_in(&self.drafts, &entry.id);
+        let put = put || LiveDrafts::has_entry_in(self.drafts, id);
         put
     }
 }

@@ -87,6 +87,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "slash-menu/inline-slash-list": "the inline slash list the composer uses",
   "files/outside-conflict":
     "the two texts of a file changed on two sides and the choice between them (D-95): the map's viewer shows the same as Sync",
+  "files/held-files":
+    "what a drive has to check after the computer stopped, and the choice: Sync's card shows the same as Files",
   "viewers/compared-words":
     "what the one comparison calls two texts of which neither is newer (D-95)",
   "viewers/file-versions":
@@ -290,7 +292,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(60);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(61);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

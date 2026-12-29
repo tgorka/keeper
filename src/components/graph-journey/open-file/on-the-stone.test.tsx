@@ -17,6 +17,7 @@ import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
 import type { FileFrame, FileSaid } from "@/lib/viewers/file-frame";
 import { refuseInertFocus } from "@/test/inert-focus";
+import { itsTurn } from "@/test/letter-turn";
 import { back, crumbs, forward, gate, rig, settle, shellWith } from "@/test/river-map-rig";
 import { RIVER_DOMAIN, RIVER_IDS, riverLeafText } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
@@ -413,6 +414,7 @@ describe("whose the keys are", () => {
     const parent = document.querySelector('[data-place="parent"] [data-stone-button]');
     act(() => (parent as HTMLElement).focus());
     fireEvent.keyDown(parent as Element, { key: "l" });
+    await itsTurn();
     expect(light()).not.toBe(was);
   });
 

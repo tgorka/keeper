@@ -30,6 +30,7 @@ command_domain! {
         files_ipc::files_unpin,
         files_ipc::files_materialize,
         files_ipc::files_dehydrate,
+        files_ipc::files_held_choose,
         files_ipc::files_release_now,
         files_ipc::files_set_release_mode,
         files_sync_ipc::files_sync_overview,

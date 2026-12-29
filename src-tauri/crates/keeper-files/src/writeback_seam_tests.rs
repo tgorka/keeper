@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_accounts_api::Role;
+use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::rows::{Lifecycle, Operation};
 use keeper_folder::platform::OpenFileState;
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -23,7 +24,9 @@ use tempfile::TempDir;
 
 use crate::local::Probes;
 use crate::writeback::{Hook, WriteBack, WriteBackProblem};
-use crate::{Files, Layout, Target};
+use crate::{Change, Files, FilesError, Layout, Target};
+
+mod held;
 
 const DOMAIN: &str = "alpha";
 const DRIVE: &str = "notes";
@@ -248,6 +251,7 @@ fn a_folder_chosen_again_before_a_move_batch_sends_no_move() {
     assert_eq!(world.server.entry(&a).expect("a").name, "a.txt");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_volume_keeper_cannot_mark_moves_and_deletes_nothing() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -844,9 +848,16 @@ fn a_folder_moved_aside_before_a_crash_goes_back_to_its_path() {
 /// path, never by a copy, and nothing stays in keeper's own folder.
 #[test]
 fn a_folder_moved_aside_on_a_volume_without_no_clobber_goes_back_whole() {
-    crate::folder::seam::NO_CLOBBER.with(|on| on.set(true));
-    crate::folder::seam::NO_LINK.with(|on| on.set(true));
-    let (_world, folder) = delete_elsewhere_with(folder_at, |_| {});
+    let (_world, folder) = delete_elsewhere_with(
+        |path| {
+            folder_at(path);
+            crate::folder::seam::NO_CLOBBER.with(|on| on.set(true));
+            crate::folder::seam::NO_LINK.with(|on| on.set(true));
+        },
+        |_| {},
+    );
+    crate::folder::seam::NO_CLOBBER.with(|on| on.set(false));
+    crate::folder::seam::NO_LINK.with(|on| on.set(false));
     assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
     assert_eq!(
         fs::read(folder.path().join("a.txt/inside.md")).expect("inside"),
@@ -1310,12 +1321,14 @@ fn s1196_f5_a_shared_left_out_folder_is_made_private_before_use() {
 
 /// Renames from `dev`'s folder into its state cross devices from here on,
 /// as under a unit that mounts the two apart (makistack's `ReadWritePaths`).
+#[cfg(unix)]
 fn state_apart(dev: &Device) {
     let state = dev._state.path().to_path_buf();
     crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(state));
 }
 
 /// Nothing of keeper's is in the served folder's `.keeper-sync/left-out`.
+#[cfg(unix)]
 fn nothing_left_in(folder: &Path) {
     assert!(
         !folder.join(".keeper-sync/left-out").exists(),
@@ -1324,6 +1337,7 @@ fn nothing_left_in(folder: &Path) {
 }
 
 /// Every name in `left`.
+#[cfg(unix)]
 fn names_in(left: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(left)
         .expect("left-out")

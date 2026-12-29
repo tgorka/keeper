@@ -5,8 +5,8 @@
  * It happens in two ways. A press can lead to a field that is still on its way, a folder that is read first or a part that is loaded:
  * whoever takes such a press says so ({@link awaitField}). And on a busy page a key can overtake the press made before it: a webview
  * hands keys and presses on in two lines, and a press waits in its own until the page has answered the last move of the pointer. That
- * key comes late by the page's clock, and nothing else tells. So the map asks before it acts on a letter ({@link onceSure}), and a late
- * one waits a moment for the press it may have overtaken.
+ * key mostly comes late by the page's clock, and not always: nothing tells for sure. So the map asks before it acts on a letter
+ * ({@link onceSure}), and each waits a moment for the press it may have overtaken, a late one a longer moment.
  *
  * The field gets them, in their order, once it has the focus. Where none comes, a letter of the map's does what it does, and what was
  * typed for a field that never came is forgotten, for whoever could not open it says so.
@@ -17,11 +17,16 @@
 import { flushSync } from "react-dom";
 import { underDialog } from "@/lib/chord";
 
-/** A key heard this long after it was pressed may have overtaken a press. One that comes sooner may too, and is the map's all the same. */
+/** A key heard this long after it was pressed comes from a page that is behind, and there a press may be behind it for long. */
 export const LATE_MS = 50;
 const BEHIND_MOST_MS = 10_000;
 /** So long the page is free ({@link giveBackAfter}) before a late letter is the map's: by then the webview has handed that press on. */
 export const OVERTAKEN_MS = 250;
+/**
+ * And so long before one that came in time is. It may have overtaken its press all the same: letters of 10, 29 and 38 ms did. The press
+ * is there after a free step or two, and nobody feels those in a shortcut.
+ */
+export const IN_TIME_MS = 50;
 /** And so long for what that press opens. */
 export const OPENS_MS = 400;
 /** But from the first letter on no longer than this by the clock, however busy the page is: a press was seen to come after 5.3 s. */
@@ -58,6 +63,8 @@ interface Waiting {
   keys: Kept[];
   /** A field was promised: else a letter of the map's waits, which may be meant for one after all. */
   promised: boolean;
+  /** One of them came late. */
+  late: boolean;
   /** The press that the first letter overtook has come. */
   pressed: boolean;
   /** It has the focus: it is written in as soon as the press has set its cursor. */
@@ -81,6 +88,7 @@ function begin(): Waiting {
     waiting = {
       keys: [],
       promised: false,
+      late: false,
       pressed: false,
       field: null,
       timer: undefined,
@@ -187,9 +195,10 @@ const joins = (event: KeyboardEvent): boolean =>
 
 function keep(event: KeyboardEvent, does: Kept["does"]): void {
   const { key, code } = event;
-  const { keys, pressed } = begin();
-  keys.push({ key, code, does, event });
-  if (!pressed) giveBackAfter(OVERTAKEN_MS);
+  const mine = begin();
+  mine.late ||= isLate(event);
+  mine.keys.push({ key, code, does, event });
+  if (!mine.pressed) giveBackAfter(mine.late ? OVERTAKEN_MS : IN_TIME_MS);
 }
 
 /** Heard only while something waits. */
@@ -203,8 +212,13 @@ function onKey(event: KeyboardEvent): void {
   if (!waiting.promised) {
     // The map took it first ({@link onceSure}), or it is kept here, and goes on to whoever wants it; any other comes after what waits.
     if (waiting.keys.some((one) => one.event === event)) return;
-    if (isHalf(event)) return;
     const on = event.composedPath()[0] as EventTarget | undefined;
+    if (event.isComposing || event.key === "Process" || isHalf(event)) {
+      if (!event.repeat && !waiting.pressed && !isField(on) && !underDialog()) {
+        giveBackAfter(waiting.late ? OVERTAKEN_MS : IN_TIME_MS);
+      }
+      return;
+    }
     // Space on a button presses that.
     const own = isField(on) || (event.key === " " && isButton(on)) || underDialog();
     if (!own && joins(event)) keep(event, null);
@@ -268,8 +282,9 @@ function onFocus({ target }: Event): void {
 }
 
 /**
- * The map's `event` is about to do `does`. It does so at once; only a letter that may have overtaken a press waits for that, and is the
- * field's if one opens by it. What waits already comes first. `does` reads the map as it is when it runs, for that may be later.
+ * The map's `event` is about to do `does`. A letter waits first for a press that it may have overtaken, and is the field's if one opens
+ * by that. Any other key does so at once: an arrow, a chord, one that is held down. What waits already comes first. `does` reads the map
+ * as it is when it runs, for that may be later.
  */
 export function onceSure(event: KeyboardEvent, does: () => void): void {
   const kept = waiting?.keys.find((one) => one.event === event);
@@ -279,7 +294,7 @@ export function onceSure(event: KeyboardEvent, does: () => void): void {
   }
   // One that repeats is no word.
   const letter = writes(event) && !event.repeat;
-  if (letter && (waiting === null ? isLate(event) : joins(event))) {
+  if (letter && !waiting?.promised) {
     keep(event, does);
     return;
   }

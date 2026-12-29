@@ -571,7 +571,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
       data-tone={row.tone ?? "quiet"}
       data-fresh={row.fresh ? "" : undefined}
       data-returned={returned ? "" : undefined}
-      data-inset={row.inset ? "" : undefined}
+      data-inset={row.inset || undefined}
       onClick={press}
       onDoubleClick={press}
       onPointerLeave={cancelLate}
