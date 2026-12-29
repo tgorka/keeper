@@ -3656,8 +3656,9 @@ fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
     b.knobs.open.store(false, Ordering::SeqCst);
     b.knobs.unknown.store(true, Ordering::SeqCst);
 
-    // 4. Explicit override under OpenUnknown removes the file, prunes deleted empty
-    // parent folders, and `clear_open_unknown` clears the cached card immediately.
+    // 4. Explicit override under OpenUnknown removes `notes/sub/d.md`, prunes its
+    // now-empty deleted parent `notes/sub`, leaves sibling `notes/keep.md` (also
+    // held under OpenUnknown) untouched, and clears only its own card line.
     assert!(
         b.files
             .remove_deleted_here(DRIVE, "notes/sub/d.md")
@@ -3665,19 +3666,37 @@ fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
         "expected removal"
     );
     assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+    assert!(!b.path("notes/sub").exists(), "emptied deleted sub pruned");
     assert!(
-        !b.path("notes/sub").exists() && !b.path("notes").exists(),
-        "emptied deleted parent folders pruned"
+        b.path("notes/keep.md").exists(),
+        "sibling OpenUnknown file stays until explicitly removed"
     );
     let cards = wb_b.cards();
     keeper_files::writeback::clear_open_unknown(&cards, DRIVE, "notes/sub/d.md");
+    assert!(
+        cards.lock().expect("cards").get(DRIVE).is_some_and(
+            |card| card.problems.len() == 1 && card.problems[0].path == "notes/keep.md"
+        ),
+        "clear_open_unknown clears only the requested path"
+    );
+
+    // Removing the last held sibling prunes `notes` and clears the card completely.
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/keep.md")
+            .expect("remove sibling under OpenUnknown"),
+        "expected sibling removal"
+    );
+    assert!(!b.path("notes/keep.md").exists(), "sibling removed");
+    assert!(!b.path("notes").exists(), "emptied deleted notes pruned");
+    keeper_files::writeback::clear_open_unknown(&cards, DRIVE, "notes/keep.md");
     assert!(
         cards
             .lock()
             .expect("cards")
             .get(DRIVE)
             .is_none_or(|card| card.problems.is_empty()),
-        "OpenUnknown line cleared from cached WriteBackVm immediately"
+        "OpenUnknown lines cleared from cached WriteBackVm immediately"
     );
     // Idempotent once gone.
     assert!(!b
