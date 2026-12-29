@@ -317,31 +317,20 @@ function turnOf(batch: A2uiBatchVm): number | undefined {
 /** Validate `batch.saveAsk` when present; returns `null` when absent. */
 function saveAskOf(batch: A2uiBatchVm): A2uiSaveAsk | null {
   const raw: unknown = batch.saveAsk;
-  if (raw === undefined) {
-    return null;
-  }
+  if (raw === undefined) return null;
   if (
     !isRecord(raw) ||
     typeof raw.seq !== "number" ||
     !Number.isSafeInteger(raw.seq) ||
-    raw.seq < 1
+    raw.seq < 1 ||
+    (raw.name !== undefined && typeof raw.name !== "string")
   ) {
-    throw new Refusal("BATCH_REFUSED", "saveAsk needs a positive integer seq.");
+    throw new Refusal("BATCH_REFUSED", "saveAsk is malformed.");
   }
-  const { name } = raw;
-  if (name !== undefined) {
-    if (typeof name !== "string") {
-      throw new Refusal("BATCH_REFUSED", "saveAsk.name must be a string when present.");
-    }
-    if (overlongString(name, A2UI_LIMITS.a2uiStringMaxBytes) !== null) {
-      throw new Refusal(
-        "LIMIT_EXCEEDED",
-        `A string is longer than ${A2UI_LIMITS.a2uiStringMaxBytes} UTF-8 bytes.`,
-      );
-    }
-    return { seq: raw.seq, name };
+  if (raw.name !== undefined && overlongString(raw.name, A2UI_LIMITS.a2uiStringMaxBytes) !== null) {
+    throw new Refusal("LIMIT_EXCEEDED", "saveAsk.name exceeds string byte limit.");
   }
-  return { seq: raw.seq };
+  return raw.name === undefined ? { seq: raw.seq } : { seq: raw.seq, name: raw.name };
 }
 
 /** The index of the batch's last `deleteSurface` message, or `-1`. */
@@ -483,6 +472,11 @@ export function createA2uiMirror(
 
   const pendingOf = (surfaceId: string) =>
     store.getState().surfaces[surfaceId]?.pendingActionId ?? null;
+
+  const syncAsk = (surfaceId: string, entry: A2uiSurfaceEntry, ask: A2uiSaveAsk | null) => {
+    const next = entry.unheard ? null : ask;
+    if (!sameJson(entry.saveAsk, next)) setEntry(surfaceId, { ...entry, saveAsk: next });
+  };
 
   const notify = (surfaceId: string, messages: readonly A2uiMessage[], meta: A2uiListenMeta) => {
     for (const listener of [...(listeners.get(surfaceId) ?? [])]) {
@@ -966,20 +960,13 @@ export function createA2uiMirror(
       commit(batch, receivedAt, opening);
       return;
     }
-    // An empty-messages batch carries only in-memory chrome state (`saveAsk`) at the unchanged
-    // revision (Story 3.1): update `saveAsk` without notifying renderer listeners or bumping
-    // revision; if its revision is ahead of ours, fall through to resync.
     if (batch.messages.length === 0 && batch.revision <= entry.revision) {
-      if (batch.revision < entry.revision) {
-        return;
-      }
-      if (entry.resyncing) {
-        buffers.set(surfaceId, [...(buffers.get(surfaceId) ?? []), batch]);
-        return;
-      }
-      const nextAsk = entry.unheard ? null : validAsk;
-      if (!sameJson(entry.saveAsk, nextAsk)) {
-        setEntry(surfaceId, { ...entry, saveAsk: nextAsk });
+      if (batch.revision === entry.revision) {
+        if (entry.resyncing) {
+          buffers.set(surfaceId, [...(buffers.get(surfaceId) ?? []), batch]);
+        } else {
+          syncAsk(surfaceId, entry, validAsk);
+        }
       }
       return;
     }
@@ -1001,15 +988,8 @@ export function createA2uiMirror(
         }
       } else if (same) {
         typed.drawn(surfaceId, entry, { turn, defined: false, opening });
-        if (definesSurface(batch)) {
-          const latest = store.getState().surfaces[surfaceId];
-          if (latest !== undefined) {
-            const nextAsk = latest.unheard ? null : validAsk;
-            if (!sameJson(latest.saveAsk, nextAsk)) {
-              setEntry(surfaceId, { ...latest, saveAsk: nextAsk });
-            }
-          }
-        }
+        const latest = definesSurface(batch) ? store.getState().surfaces[surfaceId] : undefined;
+        if (latest !== undefined) syncAsk(surfaceId, latest, validAsk);
       }
       return;
     }

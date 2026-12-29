@@ -64,7 +64,6 @@ const HARBOR: MemoryDomain = { ...FIXTURE_HARBOR, hasGraph: false };
 
 let store: MemoryA2uiTransport;
 let drive: MemoryDrive;
-let stopSurfaces: (() => void) | null = null;
 let nowMs = 1_700_000_000_000;
 
 const draw = (state = birds(2, 1, 8), slot?: string) =>
@@ -84,7 +83,7 @@ function drives(...domains: MemoryDomain[]) {
 async function mountStrip() {
   draw();
   resetA2uiAppForTest(store.transport);
-  stopSurfaces = startA2uiSurfaces();
+  startA2uiSurfaces();
   panelsStore.getState().presentPanel({ kind: "a2ui", surfaceId: BIRDS_ID });
   render(
     <>
@@ -99,7 +98,7 @@ async function mountStrip() {
 async function mountSlotted() {
   draw(undefined, JOURNEY_FINDER_AGENT_SLOT);
   resetA2uiAppForTest(store.transport);
-  stopSurfaces = startA2uiSurfaces();
+  startA2uiSurfaces();
   render(
     <>
       <AgentSlot slot={JOURNEY_FINDER_AGENT_SLOT} resolver={{ resolve: async () => null }} />
@@ -130,8 +129,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  stopSurfaces?.();
-  stopSurfaces = null;
+  resetA2uiAppForTest();
   resetA2uiStoneForTest();
   publishedStore.setState({ places: [] });
   resetPanelsStoreForTest();
@@ -468,13 +466,20 @@ describe("Not now, failures, unheard panels, and silence in River and Places", (
       state: birds(1, 0, 2),
     });
     resetA2uiAppForTest(store.transport);
-    stopSurfaces = startA2uiSurfaces();
+    startA2uiSurfaces();
     act(() => {
       store.agent.saveAsk(BIRDS_ID, "Hidden Suggestion");
     });
     const { container } = render(
       <>
-        <SurfacesFace title="Agent panels" kept={null} onKept={() => undefined} />
+        <SurfacesFace
+          title="Agent panels"
+          links={[]}
+          Glyph={() => null}
+          onTarget={() => undefined}
+          kept={null}
+          onKept={() => undefined}
+        />
         <AgentSurfacesPlace />
       </>,
     );
