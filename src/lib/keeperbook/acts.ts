@@ -686,7 +686,12 @@ function withoutLooseAll(
       const segText = segments[s].text;
       const merged = coalesce(items.map(({ from, to }) => [from, to] as const));
       if (merged.some(([a, b]) => splitsSpacedWord(segText, a, b))) return null;
-      if (items.some(({ short }) => short) && !coversSegment(segText, merged)) return null;
+      if (
+        items.some(({ short }) => short) &&
+        (merged.length !== 1 || !coversSegment(segText, merged))
+      ) {
+        return null;
+      }
     }
     return placed
       .map(({ seg, from, to }): Range => [segments[seg].at + from, segments[seg].at + to])

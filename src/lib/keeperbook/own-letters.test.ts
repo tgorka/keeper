@@ -589,15 +589,15 @@ describe("replaying a journal after a window dies with moved letters", () => {
       w: 420,
       ink: "ink",
       size: "body",
-      html: "a cat",
+      html: "cat scatter",
     };
-    const beforeDoc = parsePage(removeLeaving(base, "cat a"));
+    const beforeDoc = parsePage(removeLeaving(base, "scatter cat"));
     const afterModel = createPageModel(removeLeaving(base, ""));
     afterModel.apply({ kind: "add", elements: [leftBox] });
-    const act = actBetween(beforeDoc, afterModel.doc, [leftBox.id], ["a", "cat"], [BOX_ID]);
+    const act = actBetween(beforeDoc, afterModel.doc, [leftBox.id], ["cat", "scatter"], [BOX_ID]);
 
-    // Short run "a" listed before long run "cat" against loose "cat a": cuts both cleanly, not "a" inside "cat".
-    const replayed = replay(removeLeaving(base, "cat a"), [act], {
+    // Shorter run "cat" listed before longer "scatter" against "scatter cat": cuts longest-first, not "cat" inside "scatter".
+    const replayed = replay(removeLeaving(base, "scatter cat"), [act], {
       mayBeThere: () => false,
       writer: () => "w1",
     });
@@ -605,12 +605,72 @@ describe("replaying a journal after a window dies with moved letters", () => {
     expect(doc.unread.size).toBe(0);
     expect(doc.elements.get(leftBox.id)?.type).toBe("text");
 
-    // Partial match: loose has "cat bob" (missing standalone "a") -> atomic abort leaves "cat bob" intact.
-    const partial = replay(removeLeaving(base, "cat bob"), [act], {
+    // Partial match: loose has "scatter bob" (missing standalone "cat") -> atomic abort leaves "scatter bob" intact.
+    const partial = replay(removeLeaving(base, "scatter bob"), [act], {
       mayBeThere: () => false,
       writer: () => "w1",
     });
-    expect(partial).toContain("cat bob");
+    expect(partial).toContain("scatter bob");
+  });
+
+  it("does not steal another writer's short loose word across an uncovered space gap during multi-band replay", () => {
+    // b1 had a 2-line box (rescued "a" landed in b3), b2 had a 1-line box (rescued "cat" landed in b3),
+    // while Bob left " a" beside "cat" in b2. Replay must fall through `near` ({b3, b2}) to `atOrAbove` ({b1, b2, b3}),
+    // stripping Alice's "a" from b1 and "cat" from b2 while preserving Bob's " a" in b2.
+    const base = page([band("b1"), band("b2"), band("b3")]);
+    const leftCat: TextElement = {
+      type: "text",
+      id: "left-bbbbbbbbbb",
+      rev: 1,
+      band: pid("b3"),
+      x: 80,
+      y: 50,
+      w: 420,
+      ink: "ink",
+      size: "body",
+      html: "cat",
+    };
+    const leftA: TextElement = {
+      type: "text",
+      id: "left-cccccccccc",
+      rev: 1,
+      band: pid("b3"),
+      x: 80,
+      y: 90,
+      w: 420,
+      ink: "ink",
+      size: "body",
+      html: "a",
+    };
+    const withLoose = base
+      .replace(
+        `<section id="${pid("b1")}">\n</section>`,
+        `<section id="${pid("b1")}">\na\n</section>`,
+      )
+      .replace(
+        `<section id="${pid("b2")}">\n</section>`,
+        `<section id="${pid("b2")}">\ncat a\n</section>`,
+      );
+    const beforeDoc = parsePage(withLoose);
+    const afterModel = createPageModel(base);
+    afterModel.apply({ kind: "add", elements: [leftCat, leftA] });
+    const act = actBetween(
+      beforeDoc,
+      afterModel.doc,
+      [leftCat.id, leftA.id],
+      ["a", "cat"],
+      [BOX_ID],
+    );
+
+    const replayed = replay(withLoose, [act], {
+      mayBeThere: () => false,
+      writer: () => "w1",
+    });
+    expect(replayed).toContain(`<section id="${pid("b1")}">\n\n</section>`);
+    expect(replayed).toContain(`<section id="${pid("b2")}">\n a\n</section>`);
+    const doc = parsePage(replayed);
+    expect(doc.elements.get(leftCat.id)?.type).toBe("text");
+    expect(doc.elements.get(leftA.id)?.type).toBe("text");
   });
 
   it("strips loose text when recovered merges a drive file with loose words and a kept stand holding the rescued box", () => {

@@ -59,7 +59,7 @@ function charBefore(text: string, at: number): string {
 
 const BLOCK_TAG = /<(?:br|\/?ul|\/?ol|\/?li|\/?div|\/?p)\b[^<>]*>/gi;
 
-/** Strips inline tags while turning line breaks and list tags into spaces so words across them stay separated. */
+/** Strips inline tags while turning line breaks and block/list tags into spaces so words across them stay separated. */
 const visibleText = (html: string): string => html.replace(BLOCK_TAG, " ").replace(/<[^<>]*>/g, "");
 
 function firstEdgeChar(html: string): string {
