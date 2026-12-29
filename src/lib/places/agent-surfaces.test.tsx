@@ -27,16 +27,21 @@ vi.mock("@/lib/contributions/journey-companion-desktop", () => ({
 
 import { UNSENT_SENTENCE } from "@/components/a2ui/saved/panel-bar";
 import { COMING_SENTENCE, GONE_SENTENCE, sayBeside } from "@/components/a2ui/saved/say";
+import { forgetFollowUpsForTest } from "@/components/a2ui/saved/use-panel-states";
 import { LIST_LEAD, NONE_OPEN } from "@/components/a2ui/stone-body";
 import { resetAskAboutForTest } from "@/components/graph-journey/ask-about";
 import type { ThreadAt } from "@/components/graph-journey/places/contract";
 import { type KeptPlace, PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { PanelStrip } from "@/components/layout/panel-strip";
+import { writeCookie } from "@/components/ui/cookie-writer";
 import { resetCoreClientForTest } from "@/lib/core";
 import { principalNow } from "@/lib/keeperbook/session/principal";
 import { createMemoryDrive } from "@/lib/stores/a2ui/memory-drive";
-import { setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
+import { createMemoryGraph, setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
+import { forgetQueuedNodesForTest } from "@/lib/stores/a2ui/panel-nodes";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
+import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
+import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
 import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
@@ -1087,40 +1092,75 @@ describe("a press that was not sent", () => {
 
 describe("Ask about this…", () => {
   const FOLDER = "files/panels/Dawn-count";
-  beforeEach(() => setPrincipalForTest("ann"));
-  afterEach(() => setPrincipalForTest(null));
-  /** The panel `birds`, saved once on the person's own drive; `imported`: the map knows the file. */
-  async function saved(imported: boolean) {
+  beforeEach(() => {
+    setPrincipalForTest("ann");
+    forgetQueuedNodesForTest();
+    forgetFollowUpsForTest();
+    forgetSavesForTest();
+    forgetSaidForTest();
+    writeCookie("keeper_a2ui_save_place=; path=/; max-age=0");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+  });
+  afterEach(() => {
+    setPrincipalForTest(null);
+    forgetQueuedNodesForTest();
+    forgetFollowUpsForTest();
+    forgetSavesForTest();
+    forgetSaidForTest();
+    writeCookie("keeper_a2ui_save_place=; path=/; max-age=0");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+  });
+  /** The panel `birds`, saved once on the person's own drive; `settled`: the map already has its nodes. */
+  async function saved(settled: boolean) {
     const drive = createMemoryDrive([HARBOR]);
+    const graph = createMemoryGraph(drive, HARBOR.name);
     shell.drive = drive.shell;
-    resetCoreClientForTest(drive.client);
+    resetCoreClientForTest(graph.client);
     startA2uiSurfaces();
     await draws("birds", SECRET);
     const { text } = await store.transport.call("a2ui.state_export", { surface_id: "birds" });
-    drive.write("harbor", `${FOLDER}/2026-06-18-0712-First-sweep.panel.json`, text);
-    if (imported) drive.import("harbor");
+    const stateId = drive.write("harbor", `${FOLDER}/2026-06-18-0712-First-sweep.panel.json`, text);
+    const folderId = drive.idAt("harbor", FOLDER);
+    let folderNodeId: string | null = null;
+    if (settled) {
+      folderNodeId = graph.add({
+        id: "node-folder-1",
+        entry: folderId,
+        kind: "Collection",
+        title: "Dawn count",
+        properties: { "okf:integrity": "untrusted", "okf:type": "Panel" },
+      }).id;
+      graph.add({
+        id: "node-state-1",
+        entry: stateId,
+        kind: "Resource",
+        title: "First sweep",
+        properties: { "okf:integrity": "untrusted", "okf:type": "Panel state" },
+      });
+      graph.settle();
+    }
     const map = onTheMap();
     await map.stand();
     await screen.findByRole("button", { name: /^Saved states 1/ });
-    return { drive, map };
+    return { drive, graph, map, folderNodeId };
   }
   const askable = () => screen.queryByRole("button", { name: "Ask about this…" });
-  const openState = async () => {
+  const openState = async (name = /^First sweep/) => {
     await press(/^Saved states/);
-    const state = await screen.findByRole("button", { name: /^First sweep/ });
+    const state = await screen.findByRole("button", { name });
     await act(async () => fireEvent.click(state));
     await screen.findByText("Read only");
   };
 
   it("hands over the name on the drive and the link of the panel, and sends nothing", async () => {
     asked.mockResolvedValue(true);
-    await saved(true);
+    const { folderNodeId } = await saved(true);
     fireEvent.change(await noteField(), { target: { value: "a private word" } });
     await press(/^Ask about this/);
     expect(asked).toHaveBeenCalledTimes(1);
     expect(asked.mock.calls[0]?.[0]).toEqual({
       title: "Dawn count",
-      link: expect.stringMatching(/^keeper:\/\/d\/harbor\/node\/node-entry-\d+$/),
+      link: `keeper://d/harbor/node/${folderNodeId}`,
     });
     expect(JSON.stringify(asked.mock.calls)).not.toMatch(/private|Egrets/);
     expect(store.actions).toEqual([]);
@@ -1139,13 +1179,15 @@ describe("Ask about this…", () => {
   });
 
   it("is not there without a link: never saved, saved on this device, or not on the map yet", async () => {
-    const { drive } = await saved(false);
+    const { graph } = await saved(false);
     await noteField();
     expect(askable()).toBeNull();
     await openState();
     expect(askable()).toBeNull();
     await press(/^Saved states$/);
-    drive.import("harbor");
+    // 2.3's own follow-up created the nodes; settling makes them visible in files.ls.
+    await waitFor(() => expect(graph.nodeAt(FOLDER)).toBeDefined());
+    graph.settle();
     await act(
       async () => void (await store.transport.call("a2ui.state_keep", { surface_id: "birds" })),
     );
@@ -1156,6 +1198,150 @@ describe("Ask about this…", () => {
     await act(async () => fireEvent.click(kept));
     await screen.findByText("Read only");
     expect(screen.getAllByRole("button", { name: "Ask about this…" })).toHaveLength(1);
+  });
+
+  it("gains Ask about this… via 2.3 follow-up on the stone and inside an already-open SavedRead without going back", async () => {
+    asked.mockResolvedValue(true);
+    const drive = createMemoryDrive([HARBOR]);
+    const graph = createMemoryGraph(drive, HARBOR.name);
+    shell.drive = drive.shell;
+    let releaseEdit!: () => void;
+    const editGate = new Promise<void>((resolve) => {
+      releaseEdit = resolve;
+    });
+    let markEdit!: () => void;
+    const enteredEdit = new Promise<void>((resolve) => {
+      markEdit = resolve;
+    });
+    let gated = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.edit") {
+          if (!gated) {
+            gated = true;
+            markEdit();
+            await editGate;
+          }
+          const res = await orig(op as never, input as never);
+          // Online edits.rs settles accepted rows into kg_file_refs.
+          graph.settle();
+          return res;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    startA2uiSurfaces();
+    await draws("birds", SECRET);
+    const map = onTheMap();
+    await map.stand();
+    await noteField();
+
+    // Save through SaveForm on the stone while graph.edit is paused: state opens in list with link: null.
+    await press(/^Save state$/);
+    const form = await screen.findByRole("form", { name: "Where should keeper save this state?" });
+    fireEvent.change(within(form).getByLabelText("State name"), {
+      target: { value: "Dawn sweep" },
+    });
+    await act(async () =>
+      fireEvent.click(within(form).getByRole("button", { name: "Save state" })),
+    );
+    const rowButton = await screen.findByRole("button", { name: /^Dawn sweep/ });
+    await enteredEdit;
+    // Open SavedRead while panelFollows is still paused: neither stone nor open SavedRead has Ask about this… yet.
+    await act(async () => fireEvent.click(rowButton));
+    await screen.findByText("Read only");
+    const readBox = document.querySelector<HTMLElement>("[data-saved-state]") as HTMLElement;
+    expect(within(readBox).queryByRole("button", { name: "Ask about this…" })).toBeNull();
+    expect(askable()).toBeNull();
+
+    // Let panelFollows finish and trigger reload() while SavedRead stays open.
+    releaseEdit();
+    const stateAsk = await within(readBox).findByRole("button", { name: "Ask about this…" });
+    const stateNode = graph.nodes.find((one) => one.title === "Dawn sweep");
+    const folderNode = graph.nodeAt("files/panels/Egrets-at-the-north-hide");
+    expect(stateNode).toBeDefined();
+    expect(folderNode).toBeDefined();
+    await act(async () => fireEvent.click(stateAsk));
+    expect(asked.mock.calls[asked.mock.calls.length - 1]?.[0]).toEqual({
+      title: "Dawn sweep",
+      link: `keeper://d/harbor/node/${stateNode?.id}`,
+    });
+
+    // The stone header also gained Ask about this… for the panel folder created by 2.3 follow-up.
+    const stoneHeader = document.querySelector<HTMLElement>(
+      "[data-agent-surfaces] header",
+    ) as HTMLElement;
+    const stoneAsk = await within(stoneHeader).findByRole("button", { name: "Ask about this…" });
+    await act(async () => fireEvent.click(stoneAsk));
+    expect(asked.mock.calls[asked.mock.calls.length - 1]?.[0]).toEqual({
+      title: "Egrets at the north hide",
+      link: `keeper://d/harbor/node/${folderNode?.id}`,
+    });
+  });
+
+  it("tells an in-flight save once when started in the strip and reopened on the stone", async () => {
+    const drive = createMemoryDrive([HARBOR]);
+    const graph = createMemoryGraph(drive, HARBOR.name);
+    shell.drive = drive.shell;
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let markPut!: () => void;
+    const enteredPut = new Promise<void>((resolve) => {
+      markPut = resolve;
+    });
+    let gated = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" && !gated) {
+          gated = true;
+          markPut();
+          await putGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    function Room() {
+      const over = useStore(primaryViewStore, (state) => state.view !== RIVER_VIEW);
+      return over ? <PanelStrip /> : null;
+    }
+    primaryViewStore.setState({ view: "files" as never });
+    startA2uiSurfaces();
+    await draws("birds", SECRET);
+    const map = onTheMap(<Room />);
+    await noteField();
+
+    // Start the save in PanelStrip while files.put is paused.
+    await press(/^Save state$/);
+    const form = await screen.findByRole("form", { name: "Where should keeper save this state?" });
+    fireEvent.change(within(form).getByLabelText("State name"), { target: { value: "StripDawn" } });
+    await act(async () =>
+      fireEvent.click(within(form).getByRole("button", { name: "Save state" })),
+    );
+    await enteredPut;
+
+    // Move to the River stone (unmounting PanelStrip's SaveForm) and reopen Save state there.
+    await view(RIVER_VIEW);
+    await map.stand();
+    const stone = document.querySelector<HTMLElement>("[data-agent-surfaces]") as HTMLElement;
+    await act(async () =>
+      fireEvent.click(within(stone).getByRole("button", { name: "Save state" })),
+    );
+    await within(stone).findByText("Saving…");
+
+    // Release files.put: told once in the stone's bar, and zero duplicate toast from the closed strip form.
+    told.mockClear();
+    releasePut();
+    expect(await within(stone).findByText(/“StripDawn” is saved on Harbor\./)).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(told).not.toHaveBeenCalled();
   });
 
   it("is not there where nobody can be asked", async () => {

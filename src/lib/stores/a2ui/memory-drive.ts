@@ -89,8 +89,6 @@ export interface MemoryDrive {
   loseNextChange(cut?: "cut"): void;
   /** From now on this device hears of no change, though it is connected; `false`: of all of them at once. */
   setBehind(domain: string, behind: boolean): void;
-  /** Gives everything on `domain` that has none its node, as the server's daily import does; `node-<entry>`. */
-  import(domain: string): void;
   /** Moves or removes an entry as another device would. */
   change(domain: string, id: string, to: string | null): void;
   /** Where `id` lies, once the drive has it; `null` before that. */
@@ -137,7 +135,6 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
   /** What this device knows of a domain where that is not what the server has. */
   let known: { domain: string; entries: Map<string, Entry> } | null = null;
   let made = 0;
-  const nodes = new Set<string>();
   let nodeOf: (id: string) => unknown = () => undefined;
   const calls: { operation: string; input: unknown }[] = [];
   const entries = new Map<string, Map<string, Entry>>();
@@ -214,9 +211,7 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     content_id: dir ? undefined : contentOf(text),
     mtime_ms: at,
     size: text.length,
-    node: nodes.has(id)
-      ? { id: `node-${id}`, title: nameOf(path), lifecycle: "active" }
-      : nodeOf(id),
+    node: nodeOf(id),
   });
   const byId = (domain: string, id: string): Entry => {
     const found = [...of(domain).values()].find((entry) => entry.id === id);
@@ -482,9 +477,6 @@ export function createMemoryDrive(domains: readonly MemoryDomain[]): MemoryDrive
     },
     setBehind(domain, behind) {
       known = behind ? { domain, entries: new Map(of(domain)) } : null;
-    },
-    import(domain) {
-      for (const { id } of of(domain).values()) nodes.add(id);
     },
     change(domain, id, to) {
       change(domain, byId(domain, id), to);

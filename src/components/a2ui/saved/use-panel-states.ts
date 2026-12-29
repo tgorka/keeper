@@ -301,3 +301,14 @@ export function usePanelStates(
 /** A row's own key: a kept state and a file never share one. */
 export const rowKey = (row: SavedRow): string =>
   row.from === "device" ? `device:${row.id}` : `${placeKey(row.place)}:${row.id}`;
+
+/** Live node link of a drive row from the latest `states.drives` reading; `null` for device rows or while absent. */
+export function rowLink(states: Pick<PanelStates, "drives">, row: SavedRow): string | null {
+  if (row.from !== "drive" || states.drives === null) return null;
+  const key = rowKey(row);
+  for (const group of states.drives) {
+    const found = group.states.find((one) => rowKey(one) === key);
+    if (found !== undefined) return found.link;
+  }
+  return null;
+}

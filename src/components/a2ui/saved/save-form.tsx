@@ -62,6 +62,7 @@ import {
   keptInstead,
   letSaveBe,
   saveOnItsWay,
+  watchSave,
 } from "@/lib/stores/a2ui/saves-on-their-way";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { cn } from "@/lib/utils";
@@ -319,6 +320,7 @@ export function SaveForm({
     }
     const save = askAgain(filesOf(coreClient(), open.place), open, why === null);
     followSave(surfaceId, save);
+    const mine = watchSave(save);
     let end: SaveEnd;
     try {
       end = await save;
@@ -337,7 +339,7 @@ export function SaveForm({
       const entry = end.kind === "saved" ? end.state.id : end.entry;
       if (entry !== null) oweNode(entry, end.about, { principal: owner.principal });
     }
-    if (!owner.still()) return;
+    if (!owner.still() || !mine()) return;
     if (end.kind !== "unknown") return tell(end, null, owner);
     if (kept) keptInstead(surfaceId);
     if (alive.current) show({ ...end, kind: "open", kept, why });
@@ -355,12 +357,13 @@ export function SaveForm({
       const way = saveOnItsWay(surfaceId);
       if (way === null) return question(null, owner);
       if ("open" in way) return lookFor(way.open, way.kept, owner);
+      const mine = watchSave(way.save);
       const end = await way.save.catch((error: unknown) => {
         // Told already, over the window, by the form that began it.
         logSaved("a2ui.save_before", error);
         return null;
       });
-      if (!owner.still()) return;
+      if (!owner.still() || !mine()) return;
       return end === null ? question(null, owner) : tell(end, null, owner);
     })();
   }, []);
@@ -486,8 +489,9 @@ export function SaveForm({
       else if (place !== null) {
         const save = onDrive(place, asked, owner);
         followSave(surfaceId, save);
+        const mine = watchSave(save);
         const end = await save;
-        if (end !== null) await tell(end, null, owner);
+        if (end !== null && mine()) await tell(end, null, owner);
       }
     } catch (error: unknown) {
       if (!owner.still()) return;

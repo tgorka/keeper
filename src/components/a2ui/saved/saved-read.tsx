@@ -234,6 +234,7 @@ const Side = ({ value }: { value: string | null }) =>
 export function SavedRead({
   gate,
   row,
+  link,
   surfaceId,
   onBack,
   onDone,
@@ -241,6 +242,8 @@ export function SavedRead({
   /** A restore is an act as a deletion is: one at a time. */
   gate: Gate;
   row: SavedRow;
+  /** Live node link from the latest listing so an open read gains Ask about this… once the node settles. */
+  link?: string | null;
   /** The panel it is read at; `null` in the list of every panel. */
   surfaceId: string | null;
   onBack: () => void;
@@ -387,9 +390,18 @@ export function SavedRead({
           </span>
         </p>
         {/* Neither a state on this device alone nor a file the map does not know yet has a link. */}
-        {row.from === "drive" && row.link !== null && (
-          <AskAboutThis subject={{ title: row.name, link: row.link }} onRefused={setNotAsked} />
-        )}
+        {(() => {
+          const activeLink = link !== undefined ? link : row.from === "drive" ? row.link : null;
+          return (
+            row.from === "drive" &&
+            activeLink !== null && (
+              <AskAboutThis
+                subject={{ title: row.name, link: activeLink }}
+                onRefused={setNotAsked}
+              />
+            )
+          );
+        })()}
         {notAsked !== null && (
           <p role="alert" className="w-full text-sm font-medium text-destructive">
             {notAsked}

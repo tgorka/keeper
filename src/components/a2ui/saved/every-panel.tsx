@@ -11,7 +11,7 @@ import { NoticeLine, useNotice } from "./notice-line";
 import { SavedList } from "./saved-list";
 import { SavedRead } from "./saved-read";
 import { sayOver } from "./say";
-import { rowKey, type SavedRow, usePanelStates } from "./use-panel-states";
+import { rowKey, rowLink, type SavedRow, usePanelStates } from "./use-panel-states";
 
 function EveryPanel({ onGone }: { onGone: () => void }) {
   const [open, setOpen] = useState(true);
@@ -74,6 +74,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
               gate={gate}
               key={rowKey(row)}
               row={row}
+              link={rowLink(states, row)}
               surfaceId={null}
               onBack={() => setRow(null)}
               onDone={(notice) => {

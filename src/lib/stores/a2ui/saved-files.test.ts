@@ -382,4 +382,29 @@ describe("the saved states of a panel on a drive", () => {
       setPrincipalForTest(null);
     }
   });
+
+  it("omits folder and state links when the drive has no graph", async () => {
+    const { drive, files } = begin();
+    const entry = write(drive, "Dawn-bird-count", "2026-06-18-0712-First.panel.json", PANEL);
+    const folderId = drive.idAt("harbor", "files/panels/Dawn-bird-count");
+    drive.showNodes((id) => {
+      if (id === folderId) {
+        return { id: "node-folder", title: "Dawn bird count", lifecycle: "active" };
+      }
+      if (id === entry) return { id: "node-state", title: "First", lifecycle: "active" };
+      return undefined;
+    });
+
+    const withGraph = await folderOf(files, { ...PLACE, hasGraph: true }, PANEL, "Dawn bird count");
+    expect(withGraph?.link).toBe("keeper://d/harbor/node/node-folder");
+    expect(withGraph?.states[0]?.link).toBe("keeper://d/harbor/node/node-state");
+
+    const noGraph = await folderOf(files, { ...PLACE, hasGraph: false }, PANEL, "Dawn bird count");
+    expect(noGraph?.link).toBeNull();
+    expect(noGraph?.states[0]?.link).toBeNull();
+
+    const allNoGraph = await everyFolder(files, { ...PLACE, hasGraph: false });
+    expect(allNoGraph[0]?.link).toBeNull();
+    expect(allNoGraph[0]?.states[0]?.link).toBeNull();
+  });
 });

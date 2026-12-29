@@ -55,9 +55,11 @@ export interface FileState {
   readonly nodeFollows: boolean;
 }
 
-/** The link of what `entry` is on the map; `null` where it has no node there, or one that was put away. */
-const linkOf = ({ domain }: DrivePlace, { node }: Pick<FileEntry, "node">): string | null =>
-  node?.lifecycle === "active" ? nodeLink(domain, node.id) : null;
+/** The link of what `entry` is on the map; `null` where the drive has no graph, or the entry has no active node. */
+const linkOf = (
+  { domain, hasGraph }: DrivePlace,
+  { node }: Pick<FileEntry, "node">,
+): string | null => (hasGraph && node?.lifecycle === "active" ? nodeLink(domain, node.id) : null);
 
 /** Whether a listing says already that a file is too large to be a saved state: it is not fetched then. */
 export const isTooLarge = ({ size }: { readonly size: number | null }): boolean =>

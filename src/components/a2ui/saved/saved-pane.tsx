@@ -14,7 +14,7 @@ import type { Notice } from "./panel-bar";
 import { SaveForm } from "./save-form";
 import { SavedList } from "./saved-list";
 import { SavedRead } from "./saved-read";
-import { type PanelStates, rowKey, type SavedRow } from "./use-panel-states";
+import { type PanelStates, rowKey, rowLink, type SavedRow } from "./use-panel-states";
 
 export type SavedView =
   | { readonly kind: "list" }
@@ -120,6 +120,7 @@ export default function SavedPane(props: StatesProps) {
               gate={gate}
               key={rowKey(view.row)}
               row={view.row}
+              link={rowLink(states, view.row)}
               surfaceId={surfaceId}
               onBack={back}
               onDone={(notice) => {

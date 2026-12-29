@@ -923,6 +923,8 @@ describe("a saved panel in the graph, through the window", () => {
     await screen.findByText("Saving…");
     releaseSame();
     expect(await screen.findByText(/“Noon” is saved on Marsh watch\./)).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(screen.getAllByText(/“Noon” is saved on Marsh watch\./)).toHaveLength(1);
     await waitFor(() => expect(nodeOf("Noon")).toBeDefined());
     await waitFor(() => expect(graph.links).toHaveLength(2));
   });
@@ -1159,10 +1161,10 @@ describe("a saved panel in the graph, through the window", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     // Sign out before the in-flight reload() resolves: onPrincipal(null) clears FOLLOWS and bumps asked.drives.
     act(() => setPrincipalForTest(null));
-    expect(screen.queryByText(FOLLOWS)).toBeNull();
+    expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS);
     releaseCove();
     await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(screen.queryByText(FOLLOWS)).toBeNull();
+    expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS);
   });
 
   it("restarts SaveForm when identity settles at startup and when the same person re-signs in during a save", async () => {
