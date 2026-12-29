@@ -9,9 +9,11 @@
 import { ChevronDown, ChevronUp } from "lucide-react";
 import {
   lazy,
+  type MouseEvent as ReactMouseEvent,
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -22,10 +24,11 @@ import { useStore } from "zustand";
 import { BAR_CLASS, type PanelBarProps } from "@/components/a2ui/surface-host";
 import { Button } from "@/components/ui/button";
 import { onPrincipal, principalNow } from "@/lib/keeperbook/session/principal";
+import { followPresses, meantForAnother } from "@/lib/presses";
 import { shownName } from "@/lib/stores/a2ui/saved-names";
-import { savedIn } from "@/lib/stores/a2ui/saved-states";
+import { logSaved, savedIn, whyNot } from "@/lib/stores/a2ui/saved-states";
 import { unsentOf } from "@/lib/stores/a2ui/unsent";
-import { a2uiApp } from "@/lib/stores/a2ui-app";
+import { a2uiApp, a2uiCall } from "@/lib/stores/a2ui-app";
 import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import { type PanelSubject, tellSubject } from "@/lib/stores/a2ui-stone";
 import { cn } from "@/lib/utils";
@@ -37,6 +40,21 @@ import { type DriveGroup, usePanelStates } from "./use-panel-states";
 
 /** What a panel says that no agent hears of (AD-19). */
 export const UNHEARD_SENTENCE = "No agent is listening to this panel.";
+
+/** Quiet sign shown when a panel's agent asks the person to save it (Story 3.1, A2UI/AD-17). */
+export const SAVE_ASK_SENTENCE = "The agent asks to save this panel.";
+
+/** Surface ids whose standing save ask was already announced politely, scoped to each mirror store. */
+const announcedAsksByStore = new WeakMap<object, Set<string>>();
+
+function announcedAsksFor(store: object): Set<string> {
+  let set = announcedAsksByStore.get(store);
+  if (set === undefined) {
+    set = new Set();
+    announcedAsksByStore.set(store, set);
+  }
+  return set;
+}
 
 /**
  * What a panel says after a press on it that failed. Whether the agent has it nobody can say for certain: the
@@ -99,15 +117,60 @@ export default function PanelBar(props: PanelBarProps) {
 }
 
 function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }: PanelBarProps) {
-  const entry = useA2uiSurfaceEntry(a2uiApp(), surfaceId);
+  const app = a2uiApp();
+  const entry = useA2uiSurfaceEntry(app, surfaceId);
   const [view, setView] = useState<SavedView | null>(null);
   const [notice, say] = useNotice();
+  const [clearingAsk, setClearingAsk] = useState(false);
+  const [announcedAsk, setAnnouncedAsk] = useState(false);
   const states = usePanelStates(surfaceId, name, entry?.definitionRev ?? 0);
   const gate = useGate();
   const width = useWidth(stage);
   const bar = useRef<HTMLFieldSetElement>(null);
   const save = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLButtonElement>(null);
+  const alive = useRef(false);
+  useLayoutEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  useEffect(followPresses, []);
+
+  const hasAsk = entry !== null && !entry.unheard && entry.saveAsk !== null;
+  const askShownAt = useRef(0);
+  const wasAsking = useRef(false);
+  useLayoutEffect(() => {
+    // Timestamp only when the sign appears, not when an agent replaces a standing ask, so nagging
+    // cannot reset the half-second guard on `Not now`.
+    if (hasAsk && !wasAsking.current) {
+      askShownAt.current = Date.now();
+    }
+    wasAsking.current = hasAsk;
+  }, [hasAsk]);
+  useEffect(() => {
+    const announced = announcedAsksFor(app.store);
+    if (!hasAsk) {
+      announced.delete(surfaceId);
+      setAnnouncedAsk(false);
+      return;
+    }
+    if (!announced.has(surfaceId)) {
+      announced.add(surfaceId);
+      setAnnouncedAsk(true);
+    }
+  }, [app.store, hasAsk, surfaceId]);
+  useEffect(
+    () => () => {
+      // Keep the announcement marker across a principal-switch remount while the ask still stands,
+      // but clear it when the panel or its ask is gone so a later ask announces again.
+      if (app.store.getState().surfaces[surfaceId]?.saveAsk == null) {
+        announcedAsksFor(app.store).delete(surfaceId);
+      }
+    },
+    [app.store, surfaceId],
+  );
 
   const kind = view?.kind ?? null;
   const beside = layout === "panel" && width >= BESIDE_FROM;
@@ -155,8 +218,34 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
     tellSubject(surfaceId, drives === null ? null : subjectOf(drives), drivesBy, from);
   }, [surfaceId, drives, drivesBy, from]);
   useEffect(() => () => tellSubject(surfaceId, null, null, from), [surfaceId, from]);
-  const unsent = useStore(unsentOf(a2uiApp()), (all) => all[surfaceId] ?? 0);
+  const unsent = useStore(unsentOf(app), (all) => all[surfaceId] ?? 0);
   const used = () => barUsed(me);
+
+  const saveFromAsk = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (meantForAnother(askShownAt.current, event) || clearingAsk) return;
+    if (kind !== "save") open({ kind: "save" });
+  };
+
+  const clearAsk = async (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (meantForAnother(askShownAt.current, event) || clearingAsk) return;
+    const byKeyboard = event.detail === 0;
+    setClearingAsk(true);
+    try {
+      await a2uiCall("a2ui.save_ask_clear", { surface_id: surfaceId, not_now: true });
+      if (alive.current && byKeyboard) {
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body) bar.current?.focus({ preventScroll: true });
+        });
+      }
+    } catch (error: unknown) {
+      logSaved("a2ui.save_ask_clear", error);
+      if (alive.current) {
+        say({ text: whyNot(error, "keeper could not dismiss that request.") });
+      }
+    } finally {
+      if (alive.current) setClearingAsk(false);
+    }
+  };
 
   /** Closes the pane and gives the focus back to what opened it. */
   const close = useCallback(() => {
@@ -235,6 +324,38 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
         >
           {UNSENT_SENTENCE}
         </p>
+      )}
+      <span role="status" className="sr-only">
+        {announcedAsk ? SAVE_ASK_SENTENCE : ""}
+      </span>
+      {hasAsk && (
+        <div
+          data-save-ask=""
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-1.5 text-sm text-muted-foreground"
+        >
+          <span className="min-w-0 flex-1 break-words">{SAVE_ASK_SENTENCE}</span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={clearingAsk}
+              onClick={saveFromAsk}
+            >
+              Save…
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={clearingAsk}
+              aria-busy={clearingAsk}
+              onClick={(event) => void clearAsk(event)}
+            >
+              Not now
+            </Button>
+          </div>
+        </div>
       )}
       <NoticeLine
         notice={notice}

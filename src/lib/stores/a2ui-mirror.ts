@@ -20,6 +20,7 @@ import { reportFrontendError } from "@/lib/crash-report";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
+import type { A2uiSaveAsk } from "@/lib/ipc/gen/A2uiSaveAsk";
 import { createTypedText, isLocked, isTurnOver } from "@/lib/stores/a2ui/typed";
 import {
   formatPointer,
@@ -114,6 +115,11 @@ export interface A2uiSurfaceEntry {
    * what that saved state says, and T3 told nothing of it.
    */
   fromSaved: boolean;
+  /**
+   * Standing ask by this panel's agent that the person save it (Story 3.1, A2UI/AD-17, AD-20).
+   * In memory alone on this device, cleared by saving, `Not now`, restore, or dismissal.
+   */
+  saveAsk: A2uiSaveAsk | null;
   /** How many definitions (`updateComponents`) have been applied. */
   definitionRev: number;
   components: readonly Record<string, unknown>[];
@@ -308,6 +314,36 @@ function turnOf(batch: A2uiBatchVm): number | undefined {
   return typeof turn === "number" && Number.isSafeInteger(turn) && turn > 0 ? turn : undefined;
 }
 
+/** Validate `batch.saveAsk` when present; returns `null` when absent. */
+function saveAskOf(batch: A2uiBatchVm): A2uiSaveAsk | null {
+  const raw: unknown = batch.saveAsk;
+  if (raw === undefined) {
+    return null;
+  }
+  if (
+    !isRecord(raw) ||
+    typeof raw.seq !== "number" ||
+    !Number.isSafeInteger(raw.seq) ||
+    raw.seq < 1
+  ) {
+    throw new Refusal("BATCH_REFUSED", "saveAsk needs a positive integer seq.");
+  }
+  const { name } = raw;
+  if (name !== undefined) {
+    if (typeof name !== "string") {
+      throw new Refusal("BATCH_REFUSED", "saveAsk.name must be a string when present.");
+    }
+    if (overlongString(name, A2UI_LIMITS.a2uiStringMaxBytes) !== null) {
+      throw new Refusal(
+        "LIMIT_EXCEEDED",
+        `A string is longer than ${A2UI_LIMITS.a2uiStringMaxBytes} UTF-8 bytes.`,
+      );
+    }
+    return { seq: raw.seq, name };
+  }
+  return { seq: raw.seq };
+}
+
 /** The index of the batch's last `deleteSurface` message, or `-1`. */
 function lastDeletion(batch: A2uiBatchVm): number {
   const messages = batch.messages as unknown[];
@@ -468,6 +504,7 @@ export function createA2uiMirror(
     current: A2uiSurfaceEntry | null,
     definitionsOnly: boolean,
   ): { entry: A2uiSurfaceEntry | null; applied: A2uiMessage[]; catalogUnknown: boolean } => {
+    const validAsk = saveAskOf(batch);
     if (overlongString([batch.title, batch.messages], A2UI_LIMITS.a2uiStringMaxBytes) !== null) {
       throw new Refusal(
         "LIMIT_EXCEEDED",
@@ -507,6 +544,7 @@ export function createA2uiMirror(
           unheard: entry?.unheard ?? false,
           origin: entry?.origin ?? null,
           fromSaved: entry?.fromSaved ?? false,
+          saveAsk: entry?.saveAsk ?? null,
           definitionRev: entry?.definitionRev ?? 0,
           // Nothing of a surface this keeper cannot draw is kept to draw.
           components: catalogKnown ? (entry?.components ?? []) : [],
@@ -584,16 +622,19 @@ export function createA2uiMirror(
     if (entry !== null && typeof batch.title === "string") {
       entry = { ...entry, title: batch.title };
     }
-    // A batch that carries a definition says the surface's slot, whether anybody hears of it and who
-    // drew it, by their absence too; one that carries only `/state` keeps what the surface had.
+    // A batch that carries a definition says the surface's slot, whether anybody hears of it, who
+    // drew it, and any standing save ask, by their absence too; one that carries only `/state` keeps
+    // what the surface had.
     if (entry !== null && definesSurface(batch)) {
       const slot = typeof batch.slot === "string" && batch.slot !== "" ? batch.slot : null;
+      const unheard = batch.unheard === true;
       entry = {
         ...entry,
         slot,
-        unheard: batch.unheard === true,
+        unheard,
         origin: batch.origin ?? null,
         fromSaved: batch.fromSaved === true,
+        saveAsk: unheard ? null : validAsk,
       };
     }
     return { entry, applied, catalogUnknown };
@@ -755,6 +796,13 @@ export function createA2uiMirror(
     let catalogUnknown = false;
     for (const batch of buffered.filter((candidate) => candidate.revision <= covered)) {
       try {
+        if (batch.messages.length === 0) {
+          const validAsk = saveAskOf(batch);
+          if (next !== null) {
+            next = { ...next, saveAsk: next.unheard ? null : validAsk };
+          }
+          continue;
+        }
         const result = applyMessages(batch, next, true);
         next = result.entry;
         defined = defined || result.applied.length > 0;
@@ -892,10 +940,12 @@ export function createA2uiMirror(
       );
       return;
     }
+    let validAsk: A2uiSaveAsk | null;
     try {
       for (const message of batch.messages as unknown[]) {
         opOf(message, surfaceId);
       }
+      validAsk = saveAskOf(batch);
     } catch (error) {
       if (error instanceof Refusal) {
         recordError(surfaceId, error.code, error.message);
@@ -916,6 +966,23 @@ export function createA2uiMirror(
       commit(batch, receivedAt, opening);
       return;
     }
+    // An empty-messages batch carries only in-memory chrome state (`saveAsk`) at the unchanged
+    // revision (Story 3.1): update `saveAsk` without notifying renderer listeners or bumping
+    // revision; if its revision is ahead of ours, fall through to resync.
+    if (batch.messages.length === 0 && batch.revision <= entry.revision) {
+      if (batch.revision < entry.revision) {
+        return;
+      }
+      if (entry.resyncing) {
+        buffers.set(surfaceId, [...(buffers.get(surfaceId) ?? []), batch]);
+        return;
+      }
+      const nextAsk = entry.unheard ? null : validAsk;
+      if (!sameJson(entry.saveAsk, nextAsk)) {
+        setEntry(surfaceId, { ...entry, saveAsk: nextAsk });
+      }
+      return;
+    }
     const turn = turnOf(batch);
     if (batch.revision <= entry.revision) {
       if (!opening) {
@@ -934,10 +1001,19 @@ export function createA2uiMirror(
         }
       } else if (same) {
         typed.drawn(surfaceId, entry, { turn, defined: false, opening });
+        if (definesSurface(batch)) {
+          const latest = store.getState().surfaces[surfaceId];
+          if (latest !== undefined) {
+            const nextAsk = latest.unheard ? null : validAsk;
+            if (!sameJson(latest.saveAsk, nextAsk)) {
+              setEntry(surfaceId, { ...latest, saveAsk: nextAsk });
+            }
+          }
+        }
       }
       return;
     }
-    if (entry.resyncing || batch.revision > entry.revision + 1) {
+    if (entry.resyncing || batch.revision > entry.revision + 1 || batch.messages.length === 0) {
       // Whose the panel is counts at once, whatever becomes of the state.
       typed.waits(surfaceId, turn);
       // Behind any definitions a failed resync kept for this one.

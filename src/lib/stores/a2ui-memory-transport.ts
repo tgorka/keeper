@@ -14,6 +14,7 @@ import {
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
+import type { A2uiSaveAsk } from "@/lib/ipc/gen/A2uiSaveAsk";
 import {
   createMemorySaved,
   type DismissedRow,
@@ -21,7 +22,7 @@ import {
   type Origins,
   shownOrigin,
 } from "@/lib/stores/a2ui/memory-saved";
-import { newActionId } from "@/lib/stores/a2ui-mirror";
+import { A2UI_SURFACE_ID_PATTERN, newActionId } from "@/lib/stores/a2ui-mirror";
 import { getAt, parsePointer, setAt } from "@/lib/stores/a2ui-pointer";
 import {
   A2UI_CATALOG_ID,
@@ -48,8 +49,32 @@ interface MemorySurface {
   slot?: string;
   /** Who drew it, as Rust remembers it (A2UI/AD-19). */
   origins: Origins;
+  /** Standing ask by this panel's agent to save it (Story 3.1); in memory alone. */
+  saveAsk?: A2uiSaveAsk;
   components: Record<string, unknown>[];
   state: unknown;
+}
+
+const SAVE_ASK_NAME_MAX_CHARS = 60;
+const SAVE_ASK_NAME_MAX_BYTES = 224;
+const SAVE_ASK_NOT_NOW_CAP = 256;
+const SAVE_ASK_HIDDEN = /[\p{Default_Ignorable_Code_Point}\u2028-\u202e\ufff9-\ufffb]/gu;
+const SAVE_ASK_NON_NAME =
+  /^[\s\p{C}\p{Default_Ignorable_Code_Point}\u2800/\\()[\]{}<>:"'`|?*#%^&=,;.\-!\u00ab\u00b4\u00bb\u2018-\u201f\u2024-\u2026\u2032-\u2037\u2039\u203a\u3001-\u3003\u300c-\u300f\uff01\uff0e\uff1a\uff1b\uff1f\uff40]+$/u;
+
+function validateSaveAskName(raw: string): string {
+  const utf8Bytes = new TextEncoder().encode(raw).byteLength;
+  if ([...raw].length > SAVE_ASK_NAME_MAX_CHARS || utf8Bytes > SAVE_ASK_NAME_MAX_BYTES) {
+    throw refusal("INVALID_ARGUMENT", "a2ui_save_ask_name");
+  }
+  const cleaned = raw
+    .replace(SAVE_ASK_HIDDEN, "")
+    .replace(/[\s\p{Cc}\u2800]+/gu, " ")
+    .trim();
+  if (cleaned === "" || SAVE_ASK_NON_NAME.test(cleaned)) {
+    throw refusal("INVALID_ARGUMENT", "a2ui_save_ask_name");
+  }
+  return cleaned;
 }
 
 /** What a batch with the definition says of who drew it. */
@@ -93,6 +118,8 @@ export interface MemoryA2uiAgent {
   remove(surfaceId: string): void;
   /** The surface came from another device: no agent of this one hears of a click on it. */
   adopt(surfaceId: string): void;
+  /** As `a2ui.save_ask`: asks the person to save a live owned panel, with an optional name. */
+  saveAsk(surfaceId: string, name?: string): { surface_id: string; status: "asked" };
   /** The fake store's current revision and `/state`, or `null`. */
   peek(surfaceId: string): { revision: number; state: unknown } | null;
 }
@@ -261,6 +288,18 @@ export function createMemoryA2uiTransport(
   const keptTyped: { surfaceId: string; owner: string; typed: Record<string, unknown> }[] = [];
   const typedByOwner = new Map<string, Map<string, Record<string, unknown>>>();
   const issuedTurns = new Map<string, number>();
+  const saveAskNotNow: string[] = [];
+  let saveAskSeq = 0;
+
+  const muteSaveAsk = (surfaceId: string) => {
+    const existingIndex = saveAskNotNow.indexOf(surfaceId);
+    if (existingIndex >= 0) {
+      saveAskNotNow.splice(existingIndex, 1);
+    } else if (saveAskNotNow.length >= SAVE_ASK_NOT_NOW_CAP) {
+      saveAskNotNow.shift();
+    }
+    saveAskNotNow.push(surfaceId);
+  };
 
   const turnKey = (surfaceId: string, epoch: number): string =>
     `${currentOwner}\0${surfaceId}\0${epoch}`;
@@ -312,6 +351,7 @@ export function createMemoryA2uiTransport(
       ...(surface.restored ? { restored: true } : {}),
       ...(surface.unheard ? { unheard: true } : {}),
       ...toldOf(surface),
+      ...(surface.saveAsk === undefined ? {} : { saveAsk: { ...surface.saveAsk } }),
       ...(turn === undefined ? {} : { turn }),
       messages: [
         { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
@@ -354,6 +394,8 @@ export function createMemoryA2uiTransport(
                 own: own ?? definition.origin,
                 saved: definition.state === undefined ? existing?.origins.saved : undefined,
               },
+        saveAsk:
+          existing !== undefined && definition.fromSaved !== true ? existing.saveAsk : undefined,
         components: definition.components,
         state: definition.state ?? existing?.state ?? {},
       };
@@ -378,6 +420,7 @@ export function createMemoryA2uiTransport(
         ...(surface.restored ? { restored: true } : {}),
         ...(surface.unheard ? { unheard: true } : {}),
         ...toldOf(surface),
+        ...(surface.saveAsk === undefined ? {} : { saveAsk: { ...surface.saveAsk } }),
         ...(turn === undefined ? {} : { turn }),
         messages,
       });
@@ -408,8 +451,34 @@ export function createMemoryA2uiTransport(
         throw new Error(`no surface ${surfaceId}`);
       }
       surface.unheard = true;
+      surface.saveAsk = undefined;
       surface.revision += 1;
       produce(fullBatch(surfaceId, surface));
+    },
+    saveAsk(surfaceId, name) {
+      if (!A2UI_SURFACE_ID_PATTERN.test(surfaceId)) {
+        throw refusal("INVALID_ARGUMENT", "a2ui_surface_id");
+      }
+      const cleaned = name === undefined ? undefined : validateSaveAskName(name);
+      const surface = surfaces.get(surfaceId);
+      if (surface === undefined || surface.unheard) {
+        throw notFound();
+      }
+      if (!saveAskNotNow.includes(surfaceId)) {
+        saveAskSeq += 1;
+        const ask: A2uiSaveAsk = {
+          seq: saveAskSeq,
+          ...(cleaned === undefined ? {} : { name: cleaned }),
+        };
+        surface.saveAsk = ask;
+        produce({
+          surfaceId,
+          revision: surface.revision,
+          messages: [],
+          saveAsk: { ...ask },
+        });
+      }
+      return { surface_id: surfaceId, status: "asked" };
     },
     remove(surfaceId) {
       remove(surfaceId, "deleted");
@@ -478,6 +547,7 @@ export function createMemoryA2uiTransport(
             ? (panel.slot ?? undefined)
             : existing.slot,
         origins,
+        saveAsk: undefined,
         components: JSON.parse(JSON.stringify(panel.components)) as Record<string, unknown>[],
         state: JSON.parse(JSON.stringify(panel.state)) as unknown,
       };
@@ -486,6 +556,13 @@ export function createMemoryA2uiTransport(
         if (surfaces.get(surfaceId) === surface) produce(fullBatch(surfaceId, surface));
       });
       return surface.revision;
+    },
+    onKept(surfaceId) {
+      const surface = surfaces.get(surfaceId);
+      if (surface !== undefined && surface.saveAsk !== undefined) {
+        surface.saveAsk = undefined;
+        produce({ surfaceId, revision: surface.revision, messages: [] });
+      }
     },
   });
 
@@ -623,6 +700,20 @@ export function createMemoryA2uiTransport(
             : (JSON.parse(JSON.stringify(heldTyped)) as Record<string, unknown>),
         turn,
       };
+    },
+    "a2ui.save_ask_clear": async (input) => {
+      if (!A2UI_SURFACE_ID_PATTERN.test(input.surface_id)) {
+        throw refusal("INVALID_ARGUMENT", "a2ui_surface_id");
+      }
+      if (input.not_now === true) {
+        muteSaveAsk(input.surface_id);
+      }
+      const surface = surfaces.get(input.surface_id);
+      if (surface !== undefined && surface.saveAsk !== undefined) {
+        surface.saveAsk = undefined;
+        produce({ surfaceId: input.surface_id, revision: surface.revision, messages: [] });
+      }
+      return { surface_id: input.surface_id };
     },
   };
 

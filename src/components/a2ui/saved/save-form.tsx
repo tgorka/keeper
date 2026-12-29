@@ -11,6 +11,7 @@
  */
 import { type FormEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
+import { inside } from "@/components/a2ui/panel-origin";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -31,7 +32,9 @@ import {
 import {
   apart,
   folderName,
+  nameSafe,
   PANELS_FOLDER,
+  plainLine,
   proposedName,
   shownName,
 } from "@/lib/stores/a2ui/saved-names";
@@ -64,7 +67,7 @@ import {
   saveOnItsWay,
   watchSave,
 } from "@/lib/stores/a2ui/saves-on-their-way";
-import { a2uiApp } from "@/lib/stores/a2ui-app";
+import { a2uiApp, a2uiCall } from "@/lib/stores/a2ui-app";
 import { cn } from "@/lib/utils";
 import { graphSentence, NamedNodes, useNamedNodes } from "./named-nodes";
 import { mayArrive, notKnown, onItsWay, SaveOpen } from "./save-open";
@@ -76,6 +79,22 @@ const DEVICE = "device";
 
 const LOOKING = "Looking for a place…";
 const NOT_KEPT = "keeper could not keep it on this device.";
+
+/** Clears any standing agent save ask once the person has saved to a drive, so a later ask may come again. */
+function clearStandingAsk(surfaceId: string): void {
+  if (a2uiApp().store.getState().surfaces[surfaceId]?.saveAsk == null) return;
+  void a2uiCall("a2ui.save_ask_clear", { surface_id: surfaceId, not_now: false }).catch(
+    (error: unknown) => logSaved("a2ui.save_ask_clear", error),
+  );
+}
+
+/** The agent's suggested saved-state name, cleaned as one plain line inside keeper's quotation guard. */
+function cleanAskName(raw: string | null): string | null {
+  if (raw === null) return null;
+  const line = inside(plainLine(raw, 60));
+  if (line === null || nameSafe(line, 60, 224) === "") return null;
+  return line;
+}
 
 const isSaved = ({ state, place }: Extract<SaveEnd, { kind: "saved" }>): string =>
   `“${apart(state.name)}” is saved on ${place.label}.`;
@@ -152,6 +171,15 @@ export function SaveForm({
   const [chosen, setChosen] = useState("");
   const [begun] = useState(() => new Date());
   const [name, setName] = useState(() => proposedName(begun));
+  /** Snapshot of the agent's suggested name at form open, frozen so an agent cannot swap it under a click. */
+  const [initialAskName] = useState<string | null>(
+    () => a2uiApp().store.getState().surfaces[surfaceId]?.saveAsk?.name ?? null,
+  );
+  const liveAsking = useStore(
+    a2uiApp().store,
+    ({ surfaces }) => surfaces[surfaceId]?.saveAsk != null,
+  );
+  const suggestedName = liveAsking ? cleanAskName(initialAskName) : null;
   const [folder, setFolder] = useState(() => shownName(folderName(title)));
   const [withTyped, setWithTyped] = useState(false);
   const [secluded, setSecluded] = useState(false);
@@ -290,6 +318,7 @@ export function SaveForm({
   /** Looks for `open` as the form comes up, and sends nothing: the person pressed for a question. */
   const lookFor = async (open: OpenSave, kept: boolean, owner: Owner) => {
     const end = await askAgain(filesOf(coreClient(), open.place), open, false);
+    if (!kept && end.kind !== "unknown") clearStandingAsk(surfaceId);
     if (!owner.still()) return;
     if (end.kind === "unknown") {
       return alive.current ? show({ ...end, kind: "open", kept, why: null }) : undefined;
@@ -346,9 +375,12 @@ export function SaveForm({
       return;
     }
     // Record owed node under whoever initiated Send again before giving up on a principal switch.
-    if (end.kind !== "unknown" && end.place.hasGraph && !archivedAt(end.place)) {
-      const entry = end.kind === "saved" ? end.state.id : end.entry;
-      if (entry !== null) oweNode(entry, end.about, { principal: owner.principal });
+    if (end.kind !== "unknown") {
+      if (!kept) clearStandingAsk(surfaceId);
+      if (end.place.hasGraph && !archivedAt(end.place)) {
+        const entry = end.kind === "saved" ? end.state.id : end.entry;
+        if (entry !== null) oweNode(entry, end.about, { principal: owner.principal });
+      }
     }
     if (!owner.still() || !mine()) return;
     if (end.kind !== "unknown") return tell(end, null, owner);
@@ -485,9 +517,12 @@ export function SaveForm({
       about: named.map((one) => one.id).filter((nodeId) => inFile.has(nodeId)),
     });
     // Record owed node under whoever initiated the save before remembering the place.
-    if (now.same.hasGraph && !archivedAt(now.same) && save.kind !== "unknown") {
-      const entry = save.kind === "saved" ? save.state.id : save.entry;
-      if (entry !== null) oweNode(entry, save.about, { principal: owner.principal });
+    if (save.kind !== "unknown") {
+      clearStandingAsk(surfaceId);
+      if (now.same.hasGraph && !archivedAt(now.same)) {
+        const entry = save.kind === "saved" ? save.state.id : save.entry;
+        if (entry !== null) oweNode(entry, save.about, { principal: owner.principal });
+      }
     }
     if (!owner.still()) return save;
     // It was sent: what fails from here on is no failure of the save.
@@ -685,6 +720,22 @@ export function SaveForm({
                 onFocus={(event) => event.target.select()}
                 onChange={(event) => changed(setName)(event.target.value)}
               />
+              {suggestedName !== null && (
+                <div className="flex flex-wrap items-center gap-2 text-meta text-muted-foreground">
+                  <span className="min-w-0 break-words">
+                    The agent suggests “<bdi className="font-normal italic">{suggestedName}</bdi>”.
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={saving || name === suggestedName}
+                    onClick={() => changed(setName)(suggestedName)}
+                  >
+                    Use this name
+                  </Button>
+                </div>
+              )}
             </div>
             {typed && (
               <div className="flex items-center gap-2">
