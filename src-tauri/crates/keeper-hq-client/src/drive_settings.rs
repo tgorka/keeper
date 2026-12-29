@@ -45,12 +45,19 @@ const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// How long [`follow`] settles after a change before re-reading.
 const SETTLE: Duration = Duration::from_millis(150);
 
-/// How long [`follow`] waits before retrying after an unreachable / pending
-/// read when no change ticks sooner.
+/// Initial wait before [`follow`] retries after an unreachable / pending read
+/// when no change ticks sooner; doubles up to [`RETRY_MAX`] so a stalled or
+/// closed-keyring state never polls every 5 seconds indefinitely.
 #[cfg(not(test))]
 const RETRY: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const RETRY: Duration = Duration::from_millis(200);
+
+/// Longest wait between background [`follow`] retries when nothing changes.
+#[cfg(not(test))]
+const RETRY_MAX: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const RETRY_MAX: Duration = Duration::from_millis(800);
 
 /// The last good copy of `settings/keeper.toml` kept beside the device-local
 /// replicas, tied to server, organisation account, actor, and personal domain.
@@ -506,6 +513,23 @@ enum Snapshot {
 }
 
 fn snapshot(hq: &Hq) -> Snapshot {
+    // Check `Hq`'s in-memory readiness BEFORE reading `hq.sign_in.account()`
+    // so a closed keyring or still-opening startup never polls the OS keyring
+    // while `Hq` has no open pairing yet. Release `hq.inner` before calling
+    // `sign_in.account()`.
+    {
+        let inner = lock(&hq.inner);
+        if inner.keyring_closed.is_some() {
+            return Snapshot::Pending;
+        }
+        match inner.local_open {
+            LocalOpen::Opening | LocalOpen::Failed(_) => return Snapshot::Pending,
+            LocalOpen::Open => {}
+        }
+        if inner.server.is_none() || inner.pairing.is_none() {
+            return Snapshot::SignedOut;
+        }
+    }
     let account_id = match hq.sign_in.account() {
         crate::signin::AccountState::SignedOut(_) => return Snapshot::SignedOut,
         crate::signin::AccountState::Unread(_) => return Snapshot::Pending,
@@ -513,6 +537,9 @@ fn snapshot(hq: &Hq) -> Snapshot {
         crate::signin::AccountState::NoAccount => None,
     };
     let inner = lock(&hq.inner);
+    if inner.keyring_closed.is_some() {
+        return Snapshot::Pending;
+    }
     match inner.local_open {
         LocalOpen::Opening | LocalOpen::Failed(_) => return Snapshot::Pending,
         LocalOpen::Open => {}
@@ -865,6 +892,7 @@ pub async fn follow<Done: std::future::Future<Output = ()> + Send>(
     let mut changes = hq.changes();
     let mut account_moved = hq.account_moved.subscribe();
     let mut installed: Option<Option<DriveLayers>> = None;
+    let mut retry_wait = RETRY;
     loop {
         changes.borrow_and_update();
         account_moved.borrow_and_update();
@@ -896,11 +924,27 @@ pub async fn follow<Done: std::future::Future<Output = ()> + Send>(
                 retry
             }
         };
+        if !retry {
+            retry_wait = RETRY;
+        }
 
         tokio::select! {
-            changed = changes.changed() => if changed.is_err() { return },
-            changed = account_moved.changed() => if changed.is_err() { return },
-            () = tokio::time::sleep(RETRY), if retry => continue,
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                retry_wait = RETRY;
+            }
+            changed = account_moved.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                retry_wait = RETRY;
+            }
+            () = tokio::time::sleep(retry_wait), if retry => {
+                retry_wait = (retry_wait * 2).min(RETRY_MAX);
+                continue;
+            }
             () = &mut quit => return,
         }
         if installed.is_some() {

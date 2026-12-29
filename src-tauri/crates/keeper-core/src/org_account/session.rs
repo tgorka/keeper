@@ -11,9 +11,9 @@
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -439,6 +439,33 @@ const KEEP_AGAIN: [Duration; 3] = [
 /// suspends while a file in its shared container is.
 const BESIDE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
+/// Monotonic counter bumped whenever this process writes or deletes an
+/// account keychain item through [`Held::store`] or [`Held::delete`].
+static SESSION_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// The current in-process account-session change generation.
+#[must_use]
+pub fn change_generation() -> u64 {
+    SESSION_CHANGE_GEN.load(Ordering::Acquire)
+}
+
+/// Record that an account keychain item changed (written, rotated, or deleted)
+/// so in-memory caches refresh on the next read.
+pub fn note_changed() {
+    SESSION_CHANGE_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Last modification time of the cross-process lock file for `item_key`
+/// (`<data_dir>/account/<leg>.lock`), or `None` when absent or unreadable.
+/// Used by in-memory account caches to detect writes by another keeper process
+/// without polling the OS keyring.
+#[must_use]
+pub fn lock_mtime(data_dir: &Path, item_key: &str) -> Option<SystemTime> {
+    std::fs::metadata(lock_path(data_dir, item_key))
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+}
+
 /// What a process has under way with the account's items: how many
 /// refreshes, sign-ins and sign-outs, and whether it is about to end.
 struct Work {
@@ -514,7 +541,7 @@ pub struct Held {
 /// The other process's half of a hold.
 enum Beside {
     /// Kept apart from it, until the file is closed.
-    Locked(#[allow(dead_code)] File),
+    Locked(File),
     /// There is no other process, or no lock to be had here.
     Unlocked,
     /// It held the lock for as long as this one waited.
@@ -522,6 +549,15 @@ enum Beside {
 }
 
 impl Held {
+    /// Touch the cross-process lock file's modification time so another keeper
+    /// process sharing the same data directory notices a session write or
+    /// delete without polling the OS keyring.
+    fn touch_lock(&self) {
+        if let Beside::Locked(file) = &self.beside {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
+
     /// This hold, for spending a refresh token: refused while the other
     /// keeper may still be spending the same one, and once this process is
     /// about to end ([`settle`]) and might not store what it gets for it. A
@@ -550,9 +586,13 @@ impl Held {
     ) -> Result<(), AccountError> {
         let raw = serde_json::to_string(item)
             .map_err(|e| AccountError::Internal(format!("could not encode the session: {e}")))?;
-        platform
+        note_changed();
+        let stored = platform
             .keychain_set(&self.key, &raw)
-            .map_err(keychain_error)
+            .map_err(keychain_error);
+        note_changed();
+        self.touch_lock();
+        stored
     }
 
     /// [`Self::store`] for what a provider has just given for a token it
@@ -578,7 +618,11 @@ impl Held {
     /// Delete the item. Without the forge's the next interactive sign-in
     /// connects the forge again.
     pub fn delete(&self, platform: &dyn Platform) -> Result<(), AccountError> {
-        platform.keychain_delete(&self.key).map_err(keychain_error)
+        note_changed();
+        let deleted = platform.keychain_delete(&self.key).map_err(keychain_error);
+        note_changed();
+        self.touch_lock();
+        deleted
     }
 }
 

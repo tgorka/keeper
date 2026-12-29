@@ -187,6 +187,29 @@ describe("AgentsServerSection (UX-DR-E106-1)", () => {
     expect(await screen.findByRole("button", { name: FORGET_SERVER })).toBeInTheDocument();
   });
 
+  it("hides pairing form and forget button while the keyring is closed", async () => {
+    const sentence =
+      "Your desktop keyring is closed, so keeper cannot read this device's pairing for agents.example.org. Unlock it and keeper will connect by itself.";
+    vi.mocked(hqStatusSubscribe).mockImplementation((onStatus) => {
+      onStatus({
+        ...NO_SERVER,
+        server: "https://agents.example.org",
+        phase: "keyringClosed",
+        sentence,
+        holder: { kind: "failed" },
+      });
+      return Promise.resolve("sub-1");
+    });
+    render(<AgentsServerSection open />);
+    expect(await screen.findByRole("status")).toHaveTextContent(sentence);
+    expect(screen.getByLabelText(AGENTS_SERVER_LABEL)).toHaveValue("https://agents.example.org");
+    expect(screen.queryByLabelText(PAIR_CODE_LABEL)).toBeNull();
+    expect(screen.queryByRole("button", { name: PAIR_REDEEM })).toBeNull();
+    expect(screen.queryByRole("button", { name: FORGET_SERVER })).toBeNull();
+    expect(screen.queryByRole("button", { name: ADD_DEVICE })).toBeNull();
+    expect(screen.queryByRole("group", { name: OFFER_PAIR })).toBeNull();
+  });
+
   describe("sign-in enrolment (109.6)", () => {
     const NOT_CONNECTED: HqStatusVm = {
       ...NO_SERVER,
