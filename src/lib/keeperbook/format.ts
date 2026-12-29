@@ -328,6 +328,20 @@ function looseIn(text: string, from: number, to: number, remnants: Range[]): boo
   return unread || /[^\s<>"=/]/.test(words);
 }
 
+/** What stands between the elements of a line that nobody can see, but for attributes without their tag: words as a rule. */
+export function looseRanges({ text, tokens, unread, remnants }: Line): Range[] {
+  if (!unread) return [];
+  const known = [...tokens.map(({ from, to }) => [from, to] as const), ...remnants];
+  const out: Range[] = [];
+  let at = 0;
+  for (const [from, to] of known.sort((a, b) => a[0] - b[0])) {
+    if (from > at) out.push([at, from]);
+    at = Math.max(at, to);
+  }
+  if (at < text.length) out.push([at, text.length]);
+  return out;
+}
+
 /** What stays together when what stands around elements is compared: a tag, an attribute that lost its tag, a letter. */
 export function looseTokens(text: string): string[] {
   return text.split(/(<[^<>]*>)/).flatMap((part, i) => {
