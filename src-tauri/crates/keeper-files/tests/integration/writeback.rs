@@ -3717,6 +3717,196 @@ fn s05_remove_deleted_here_keeps_locally_modified_file() {
     );
 }
 
+/// Story 0.5: deleting a file and recreating a live entry at the same path on
+/// the server while the older deleted `seen` row remains must never allow
+/// `remove_deleted_here` to remove the file.
+#[test]
+fn s05_remove_deleted_here_refuses_when_recreated_on_server_while_old_seen_remains() {
+    let (world, _notes, sub, id1) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    delete_on_server(&world, &id1);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held under OpenUnknown");
+    assert!(
+        b.files.local_store().seen(&id1).expect("seen").is_some(),
+        "old deleted seen row remains"
+    );
+
+    // Server recreates a new live entry at the same path while old `seen(id1)` remains.
+    let _id2 = world.file(&sub, "d.md", b"recreated on server");
+    b.replica.pull();
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("recreated live entry returns false"),
+        "must refuse when a live entry now occupies the path"
+    );
+    assert!(b.path("notes/sub/d.md").exists(), "file stays on disk");
+}
+
+/// Story 0.5 regression: when an older deleted `seen` row (`E1`) still shares
+/// `path` with a newer deleted `seen` row (`E2`) held under `OpenUnknown`,
+/// `remove_deleted_here` must match `E2` against the disk file instead of
+/// stopping at `E1` and returning `Ok(false)`.
+#[test]
+fn s05_remove_deleted_here_picks_matching_seen_when_older_deleted_seen_shares_path() {
+    let (world, _notes, _sub, id1) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    // 1. Delete `E1` on server; `b` holds it under OpenUnknown, keeping `seen(E1)`.
+    delete_on_server(&world, &id1);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "E1 held under OpenUnknown"
+    );
+
+    // 2. Recreate at the same path by editing locally so `b` uploads `E2` and
+    // records `seen(E2)` while `seen(E1)` stays in `seen` (disk was never absent).
+    fs::write(b.path("notes/sub/d.md"), b"second incarnation at same path").expect("recreate");
+    let _ = settle(&b, &mut wb_b);
+    let id2 = live_named(&world, "d.md")
+        .into_iter()
+        .next()
+        .expect("recreated E2")
+        .id;
+    assert_ne!(id1, id2);
+    assert!(
+        b.files.local_store().seen(&id1).expect("seen E1").is_some(),
+        "older deleted seen row E1 remains at the same path"
+    );
+    assert!(
+        b.files.local_store().seen(&id2).expect("seen E2").is_some(),
+        "newer seen row E2 recorded at the same path"
+    );
+
+    // 3. Delete `E2` on server; `b` holds `E2` under OpenUnknown.
+    delete_on_server(&world, &id2);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "E2 held under OpenUnknown"
+    );
+    assert!(problems(&reports, DRIVE)
+        .contains(&("notes/sub/d.md".to_owned(), WriteBackProblem::OpenUnknown)));
+
+    // 4. `remove_deleted_here` skips stale `E1`, matches `E2`, and removes disk file.
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("remove E2 despite stale E1"),
+        "expected removal of E2 even when older deleted E1 shares the path"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        problems(&reports, DRIVE).is_empty(),
+        "no OpenUnknown problem remains after reconcile"
+    );
+}
+
+/// Story 0.5 + Story 0.1: `remove_deleted_here` refuses while an entry is still
+/// in `unsure` (post-stop unwalked) or in `held`, and succeeds once cleared.
+#[test]
+fn s05_remove_deleted_here_refuses_unsure_and_held_entries() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    delete_on_server(&world, &id);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held under OpenUnknown");
+
+    // 1. Simulate a Story 0.1 unclean stop so reopening populates `unsure` + `unwalked`.
+    let Device {
+        replica,
+        files,
+        state,
+        folder,
+        knobs,
+        client,
+    } = b;
+    drop(files);
+    let db_path = Layout::under(state.path()).local_db;
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open local db");
+        conn.execute_batch(
+            "DELETE FROM meta WHERE key IN ('ended_whole', 'ending');
+             INSERT OR REPLACE INTO meta (key, value) VALUES ('run', 'prior-boot-id');",
+        )
+        .expect("simulate unclean stop");
+    }
+    let b = open(&world, replica, state, folder, knobs, &client);
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open local db");
+        let unsure_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unsure WHERE path = 'notes/sub/d.md'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count unsure");
+        assert_eq!(unsure_count, 1, "unclean stop must populate unsure");
+    }
+
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("unsure entry returns false"),
+        "must refuse an entry still in unsure after an unclean stop"
+    );
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "unsure file stays on disk"
+    );
+
+    // 2. Clear `unsure`/`unwalked` and place a `held` row for the entry: still refused.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open local db");
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO held
+                (server, domain, drive, path, entry_id, why, content_id, size_bytes, mtime_ns, inode, failed)
+             SELECT server, domain, drive, path, entry_id, '\"differs\"', content_id, size_bytes, mtime_ns, inode, NULL
+             FROM seen WHERE path = 'notes/sub/d.md';
+             DELETE FROM unsure;
+             DELETE FROM unwalked;",
+        )
+        .expect("seed held row");
+    }
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("held entry returns false"),
+        "must refuse an entry held after a stop"
+    );
+    assert!(b.path("notes/sub/d.md").exists(), "held file stays on disk");
+
+    // 3. Positive control: once `held` is cleared, the exact same file is removable.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open local db");
+        conn.execute_batch("DELETE FROM held;")
+            .expect("clear held row");
+    }
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("removable once unsure and held are cleared"),
+        "expected removal once neither unsure nor held"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+}
+
 /// What Finder writes: a `.DS_Store` (`\0\0\0\x01Bud1`…), an AppleDouble
 /// (`00 05 16 07`…) and an empty folder icon `Icon\r`.
 const DS_STORE: &[u8] = b"\x00\x00\x00\x01Bud1\x00\x00\x10\x00finder";

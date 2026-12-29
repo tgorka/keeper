@@ -3272,11 +3272,22 @@ export default function RiverView({
   const [openSpokenKey, setOpenSpokenKey] = useState<string | null>(null);
   const [busySpokenItem, setBusySpokenItem] = useState<string | null>(null);
   const [spokenRefusal, setSpokenRefusal] = useState<{ item: string; text: string } | null>(null);
+  const spokenToggleRefs = useRef(new Map<string, HTMLButtonElement>());
   useEffect(() => {
     void focusedId;
     setOpenSpokenKey(null);
     setSpokenRefusal(null);
   }, [focusedId]);
+  useEffect(() => {
+    if (openSpokenKey === null) return;
+    const stillOpen = spoken.some(
+      (tie) => (tie.items?.length ?? 0) > 0 && `${tie.link}\0${tie.verb}` === openSpokenKey,
+    );
+    if (!stillOpen) {
+      setOpenSpokenKey(null);
+      setSpokenRefusal(null);
+    }
+  }, [openSpokenKey, spoken]);
 
   /** Waiting proposed texts on the current folder stone, matched by exact `(server, domain, id)` (E02-REQ-06). */
   const proposedFolders = useProposedTextsStone((s) => s.folders);
@@ -5427,12 +5438,21 @@ export default function RiverView({
                       {spoken.length > 0 && (
                         <div className="place-strip" data-spoken-strip="">
                           {spoken.map((tie) => {
-                            const key = `${tie.link}\0${tie.verb}\0${tie.says ?? ""}`;
                             const hasItems = (tie.items?.length ?? 0) > 0;
+                            const key = hasItems
+                              ? `${tie.link}\0${tie.verb}`
+                              : `${tie.link}\0${tie.verb}\0${tie.says ?? ""}`;
                             const expanded = hasItems && openSpokenKey === key;
                             return (
                               <div key={key} className="place-strip-spoken">
                                 <button
+                                  ref={(el) => {
+                                    if (el === null) {
+                                      spokenToggleRefs.current.delete(key);
+                                    } else {
+                                      spokenToggleRefs.current.set(key, el);
+                                    }
+                                  }}
                                   type="button"
                                   className="place-stone-act"
                                   aria-expanded={hasItems ? expanded : undefined}
@@ -5457,6 +5477,7 @@ export default function RiverView({
                                       event.preventDefault();
                                       event.stopPropagation();
                                       setOpenSpokenKey(null);
+                                      spokenToggleRefs.current.get(key)?.focus();
                                     }}
                                   >
                                     <ul

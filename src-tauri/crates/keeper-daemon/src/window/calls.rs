@@ -1231,10 +1231,7 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 files.remove_deleted_here(&drive, &path)
             })
             .await;
-            if done
-                .as_ref()
-                .is_ok_and(|value| value.as_bool() == Some(true))
-            {
+            if done.is_ok() {
                 host.drives
                     .clear_open_unknown(&domain, &drive_for_card, &path_for_card);
                 host.drives.wake(&domain);

@@ -21,10 +21,10 @@
 //! `#[allow(unsafe_code)]` helpers documented under `## Audited unsafe FFI
 //! inventory` in `docs/constraints-and-limitations.md`.
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::mem::zeroed;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::ptr;
@@ -37,12 +37,16 @@ use keeper_files::local::{
 /// Result of attempting a kernel write lease (`F_SETLEASE(F_WRLCK)`) on a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LeaseOutcome {
-    /// The kernel granted a write lease (and it was immediately released), or
-    /// the path no longer exists (`ENOENT`): no other descriptor holds it.
+    /// The kernel granted a write lease (and it was immediately released):
+    /// no other descriptor or mapping references this inode.
     Closed,
     /// `F_SETLEASE(F_WRLCK)` returned `EAGAIN` / `EWOULDBLOCK`: another open
     /// file description or mapping references the same inode.
     Open,
+    /// The path does not exist (`ENOENT`): fail closed under AD-125 without
+    /// scanning `/proc` (matching `keeper-folder::platform` and
+    /// `macos_open_probe.rs`).
+    Unknown,
     /// Leases are unavailable or inapplicable here (symlink, non-regular file,
     /// FUSE/gocryptfs/NFS, non-owned file, container policy, or `SIGIO` setup
     /// failed): fall back to `keeper-folder`'s AD-125 `/proc` walk.
@@ -93,20 +97,25 @@ fn ensure_sigio_ignored() -> bool {
 }
 
 #[allow(unsafe_code)]
-fn probe_write_lease_fd(fd: RawFd, while_held: impl FnOnce()) -> LeaseOutcome {
-    struct LeaseGuard(RawFd);
+fn probe_write_lease_fd(fd: BorrowedFd<'_>, while_held: impl FnOnce()) -> LeaseOutcome {
+    struct LeaseGuard<'a>(BorrowedFd<'a>);
 
-    impl Drop for LeaseGuard {
+    impl Drop for LeaseGuard<'_> {
         fn drop(&mut self) {
-            // SAFETY: `self.0` is an open regular-file descriptor owned by the
-            // caller's `File`, which strictly outlives this guard. Calling
+            // SAFETY: `self.0` is a `BorrowedFd<'_>` borrowing an open
+            // regular-file descriptor owned by the caller's `File`, which
+            // strictly outlives this guard by Rust's borrow checker. Calling
             // `fcntl(fd, F_SETLEASE, F_UNLCK)` passes only integer arguments
             // (`c_long` matching glibc's variadic `va_arg` width) with no
             // pointers; retrying on `EINTR` ensures the lease is released
             // promptly before returning or unwinding.
             loop {
                 let ret = unsafe {
-                    libc::fcntl(self.0, libc::F_SETLEASE, libc::c_long::from(libc::F_UNLCK))
+                    libc::fcntl(
+                        self.0.as_raw_fd(),
+                        libc::F_SETLEASE,
+                        libc::c_long::from(libc::F_UNLCK),
+                    )
                 };
                 if ret == 0 {
                     break;
@@ -119,15 +128,22 @@ fn probe_write_lease_fd(fd: RawFd, while_held: impl FnOnce()) -> LeaseOutcome {
     }
 
     loop {
-        // SAFETY: `fd` is a valid, open regular-file descriptor borrowed from
-        // the caller's `File` for the duration of this call. The caller has
-        // already verified `ensure_sigio_ignored()`, so a concurrent opener
-        // triggering a kernel `SIGIO` lease break cannot terminate the process.
-        // `F_SETLEASE` takes only integer arguments (`F_WRLCK`, passed as
-        // `c_long` to match glibc's variadic `fcntl(2)` ABI). When the kernel
-        // returns `0`, `LeaseGuard` releases the lease via `F_UNLCK`
-        // unconditionally on return or unwind before `File` is dropped.
-        let ret = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::c_long::from(libc::F_WRLCK)) };
+        // SAFETY: `fd` is a `BorrowedFd<'_>` referencing a valid, open
+        // regular-file descriptor owned by the caller's `File` for the
+        // duration of this call. The caller has already verified
+        // `ensure_sigio_ignored()`, so a concurrent opener triggering a kernel
+        // `SIGIO` lease break cannot terminate the process. `F_SETLEASE` takes
+        // only integer arguments (`F_WRLCK`, passed as `c_long` to match
+        // glibc's variadic `fcntl(2)` ABI). When the kernel returns `0`,
+        // `LeaseGuard` releases the lease via `F_UNLCK` unconditionally on
+        // return or unwind before `File` is dropped.
+        let ret = unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_SETLEASE,
+                libc::c_long::from(libc::F_WRLCK),
+            )
+        };
         if ret == 0 {
             let guard = LeaseGuard(fd);
             while_held();
@@ -153,6 +169,20 @@ pub(crate) fn probe_by_lease(path: &Path) -> LeaseOutcome {
     if !ensure_sigio_ignored() {
         return LeaseOutcome::Fallback;
     }
+    // Check file type before calling `open(2)` so FIFOs, sockets, device nodes,
+    // symlinks, and directories are never opened, and missing paths fail closed
+    // (`Unknown`) under AD-125 without scanning `/proc`.
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return LeaseOutcome::Fallback;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return LeaseOutcome::Unknown;
+        }
+        Err(_) => return LeaseOutcome::Fallback,
+    }
     let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
     let file = match OpenOptions::new().read(true).custom_flags(flags).open(path) {
         Ok(file) => file,
@@ -161,18 +191,20 @@ pub(crate) fn probe_by_lease(path: &Path) -> LeaseOutcome {
                 return LeaseOutcome::Fallback;
             }
             if error.kind() == io::ErrorKind::NotFound {
-                return LeaseOutcome::Closed;
+                return LeaseOutcome::Unknown;
             }
             return LeaseOutcome::Fallback;
         }
     };
+    // Re-verify on the opened descriptor in case `path` was replaced between
+    // `symlink_metadata` and `open` (TOCTOU).
     let Ok(meta) = file.metadata() else {
         return LeaseOutcome::Fallback;
     };
     if !meta.is_file() {
         return LeaseOutcome::Fallback;
     }
-    probe_write_lease_fd(file.as_raw_fd(), || {})
+    probe_write_lease_fd(file.as_fd(), || {})
 }
 
 fn probe_open_file_state_with(
@@ -183,6 +215,7 @@ fn probe_open_file_state_with(
     match lease(path) {
         LeaseOutcome::Closed => OpenFileState::Closed,
         LeaseOutcome::Open => OpenFileState::Open,
+        LeaseOutcome::Unknown => OpenFileState::Unknown,
         LeaseOutcome::Fallback => fallback(path),
     }
 }
@@ -201,6 +234,7 @@ fn open_pass_with(
     Arc::new(move |path: &Path| match lease(path) {
         LeaseOutcome::Closed => OpenFileState::Closed,
         LeaseOutcome::Open => OpenFileState::Open,
+        LeaseOutcome::Unknown => OpenFileState::Unknown,
         LeaseOutcome::Fallback => {
             let probe = {
                 let mut slot = proc_fallback.lock().unwrap_or_else(PoisonError::into_inner);
@@ -225,7 +259,7 @@ mod linux_tests {
 
     use std::fs::{self, File, OpenOptions};
     use std::io::Read;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -281,10 +315,12 @@ mod linux_tests {
         assert_eq!(probe_by_lease(&target), LeaseOutcome::Closed);
         assert_eq!(probe_by_lease(&link), LeaseOutcome::Closed);
         assert_eq!(probe_by_lease(&twin), LeaseOutcome::Closed);
-        assert_eq!(probe_by_lease(&missing), LeaseOutcome::Closed);
+        assert_eq!(probe_by_lease(&missing), LeaseOutcome::Unknown);
+        assert_eq!(probe_open_file_state(&missing), OpenFileState::Unknown);
         assert_eq!(probe_open_file_state(&target), OpenFileState::Closed);
 
-        // Symlinks, directories, and FIFOs never claim Closed via F_SETLEASE and never block.
+        // Symlinks, directories, and FIFOs are filtered before `open(2)`,
+        // never claim Closed via F_SETLEASE, and never block.
         assert_eq!(probe_by_lease(&symlink), LeaseOutcome::Fallback);
         assert_eq!(probe_by_lease(&subdir), LeaseOutcome::Fallback);
         assert_eq!(probe_by_lease(&fifo), LeaseOutcome::Fallback);
@@ -452,6 +488,31 @@ mod linux_tests {
     }
 
     #[test]
+    fn missing_path_fails_closed_as_unknown_without_proc_fallback() {
+        let dir = TempDir::new().expect("temp dir");
+        let missing = dir.path().join("does-not-exist.bin");
+
+        assert_eq!(probe_by_lease(&missing), LeaseOutcome::Unknown);
+
+        let single_fallbacks = AtomicUsize::new(0);
+        let state = probe_open_file_state_with(&missing, probe_by_lease, |_| {
+            single_fallbacks.fetch_add(1, Ordering::SeqCst);
+            OpenFileState::Closed
+        });
+        assert_eq!(state, OpenFileState::Unknown);
+        assert_eq!(single_fallbacks.load(Ordering::SeqCst), 0);
+
+        let snapshot_builds = Arc::new(AtomicUsize::new(0));
+        let builds = Arc::clone(&snapshot_builds);
+        let pass = open_pass_with(probe_by_lease, move || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Arc::new(|_: &Path| OpenFileState::Closed)
+        });
+        assert_eq!(pass(&missing), OpenFileState::Unknown);
+        assert_eq!(snapshot_builds.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn fallback_lazily_builds_proc_snapshot_once_per_sweep_and_never_claims_closed_blindly() {
         let dir = TempDir::new().expect("temp dir");
         let a = dir.path().join("a.txt");
@@ -519,7 +580,7 @@ mod linux_tests {
                 .custom_flags(flags)
                 .open(&target)
                 .expect("open for lease");
-            let outcome = probe_write_lease_fd(file.as_raw_fd(), || {
+            let outcome = probe_write_lease_fd(file.as_fd(), || {
                 start.wait();
                 std::thread::sleep(Duration::from_millis(25));
             });

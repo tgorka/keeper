@@ -720,10 +720,93 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
     expect(within(list).queryByRole("alert")).toBeNull();
 
-    // Pressing Escape collapses the inline list while keeping the person on the folder stone.
-    fireEvent.keyDown(list, { key: "Escape" });
+    // Pressing Escape collapses the inline list, keeps the person on the folder
+    // stone, and returns focus to the toggle button.
+    removeButton.focus();
+    fireEvent.keyDown(removeButton, { key: "Escape" });
     expect(within(river()).queryByRole("list", { name: says })).toBeNull();
     expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveFocus();
+  });
+
+  it("keeps the inline deleted-elsewhere list open across multi-item removal and clears when empty", async () => {
+    rig();
+    const reason =
+      "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.";
+    let remaining = ["notes/first.md", "notes/second.md"];
+    let publish: (next: readonly PlaceVm[]) => void = () => {};
+    const labelFor = (count: number) =>
+      count === 1
+        ? "1 file deleted elsewhere is still on this computer"
+        : `${count} files deleted elsewhere are still on this computer`;
+    const placesWith = (paths: readonly string[]): PlaceVm[] =>
+      placesFixture(0).map((place) =>
+        place.id === "sync"
+          ? {
+              ...place,
+              ties:
+                paths.length === 0
+                  ? []
+                  : [
+                      {
+                        link: NOTES,
+                        verb: "Deleted elsewhere",
+                        says: labelFor(paths.length),
+                        items: paths.map((path) => ({
+                          id: `tgdrive:main:${path}`,
+                          title: path,
+                          detail: reason,
+                          actLabel: "Remove it here",
+                          run: async () => {
+                            remaining = remaining.filter((entry) => entry !== path);
+                            publish(placesWith(remaining));
+                            return null;
+                          },
+                        })),
+                      },
+                    ],
+            }
+          : place,
+      );
+
+    const { port } = await opened({ places: placesWith(remaining), doc: NO_PINS });
+    publish = port.publish;
+    await enter("Notes");
+
+    const toggleTwo = within(river()).getByRole("button", { name: labelFor(2) });
+    fireEvent.click(toggleTwo);
+    expect(toggleTwo).toHaveAttribute("aria-expanded", "true");
+    const listTwo = within(river()).getByRole("list", { name: labelFor(2) });
+    expect(within(listTwo).getByText("notes/first.md")).toBeInTheDocument();
+    expect(within(listTwo).getByText("notes/second.md")).toBeInTheDocument();
+
+    // Removing item 1 of 2 changes the label count, yet keeps the inline list open.
+    fireEvent.click(
+      within(listTwo).getByRole("button", { name: "Remove it here: notes/first.md" }),
+    );
+    const toggleOne = await within(river()).findByRole("button", { name: labelFor(1) });
+    expect(toggleOne).toHaveAttribute("aria-expanded", "true");
+    const listOne = within(river()).getByRole("list", { name: labelFor(1) });
+    expect(within(listOne).queryByText("notes/first.md")).toBeNull();
+    expect(within(listOne).getByText("notes/second.md")).toBeInTheDocument();
+
+    // Removing item 2 of 2 removes the strip cleanly.
+    fireEvent.click(
+      within(listOne).getByRole("button", { name: "Remove it here: notes/second.md" }),
+    );
+    await waitFor(() =>
+      expect(within(river()).queryByRole("list", { name: labelFor(1) })).toBeNull(),
+    );
+    expect(within(river()).queryByRole("button", { name: /deleted elsewhere/ })).toBeNull();
+
+    // A later tie with the same (link, verb) on the same stone starts collapsed.
+    remaining = ["notes/third.md"];
+    act(() => {
+      publish(placesWith(remaining));
+    });
+    const toggleAgain = await within(river()).findByRole("button", { name: labelFor(1) });
+    expect(toggleAgain).toHaveAttribute("aria-expanded", "false");
+    expect(within(river()).queryByRole("list", { name: labelFor(1) })).toBeNull();
   });
 
   it("leaves a place's stone for the texts of a drive's own folder, which is the root here", async () => {

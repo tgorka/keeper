@@ -436,12 +436,10 @@ pub async fn files_remove_deleted_here(
         files.remove_deleted_here(&drive, &path)
     })
     .await?;
-    if removed {
-        if let Some(cards) = write_back_cards().get(&of).cloned() {
-            keeper_files::writeback::clear_open_unknown(&cards, &drive_for_card, &path_for_card);
-        }
-        wake_write_back(Some(&of));
+    if let Some(cards) = write_back_cards().get(&of).cloned() {
+        keeper_files::writeback::clear_open_unknown(&cards, &drive_for_card, &path_for_card);
     }
+    wake_write_back(Some(&of));
     Ok(Relayed::Here(removed))
 }
 

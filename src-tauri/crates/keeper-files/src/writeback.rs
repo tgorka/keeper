@@ -69,7 +69,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::after_stop::{HeldHere, Looked};
+use crate::after_stop::{HeldHere, HeldWhy, Looked};
 use crate::command::{unreachable, word_of, Delivered};
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
 use crate::live_tree::{LiveTree, Named};
@@ -2837,34 +2837,14 @@ impl Files {
         };
         let generation = bound.generation.clone();
         let held_entries = self.local.held_rows(drive)?;
-        let waiting = self.waiting_places()?;
-        let mut candidate = None;
-        for seen in self.local.seen_in(drive)? {
-            if seen.path != normalized || held_entries.contains(&seen.entry_id) {
-                continue;
-            }
-            if self
-                .local
-                .row(&seen.entry_id)?
-                .is_some_and(|row| row.fetch_tmp.is_some())
-            {
-                continue;
-            }
-            let Some(entry) = self.entry(&seen.entry_id)? else {
-                continue;
-            };
-            if entry.lifecycle == Lifecycle::Live
-                || entry.content_id.as_deref() != Some(seen.content_id.as_str())
-                || waiting.replaces.contains_key(&entry.id)
-            {
-                continue;
-            }
-            candidate = Some(seen);
-            break;
-        }
-        let Some(seen) = candidate else {
+        if self
+            .local
+            .holds(drive)?
+            .into_iter()
+            .any(|hold| hold.why != HeldWhy::Back && hold.file.path == normalized)
+        {
             return Ok(false);
-        };
+        }
         let mut excludes = Excludes::new(
             ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()))?,
         );
@@ -2927,13 +2907,43 @@ impl Files {
         let Ok(Some((_, sample))) = dir.file(leaf) else {
             return Ok(false);
         };
-        if !identity_of(&seen, &sample) {
-            return Ok(false);
-        }
         let abs = dir.path().join(leaf);
-        if content_of(&abs, &sample).as_deref() != Some(seen.content_id.as_str()) {
-            return Ok(false);
+        let waiting = self.waiting_places()?;
+        let digest = std::cell::OnceCell::new();
+        let mut candidate = None;
+        for seen in self.local.seen_in(drive)? {
+            if seen.path != normalized
+                || held_entries.contains(&seen.entry_id)
+                || !identity_of(&seen, &sample)
+            {
+                continue;
+            }
+            if self
+                .local
+                .row(&seen.entry_id)?
+                .is_some_and(|row| row.fetch_tmp.is_some())
+            {
+                continue;
+            }
+            let Some(entry) = self.entry(&seen.entry_id)? else {
+                continue;
+            };
+            if entry.lifecycle == Lifecycle::Live
+                || entry.content_id.as_deref() != Some(seen.content_id.as_str())
+                || waiting.replaces.contains_key(&entry.id)
+            {
+                continue;
+            }
+            let actual = digest.get_or_init(|| content_of(&abs, &sample));
+            if actual.as_deref() != Some(seen.content_id.as_str()) {
+                continue;
+            }
+            candidate = Some(seen);
+            break;
         }
+        let Some(seen) = candidate else {
+            return Ok(false);
+        };
         match (self.probes.open)(&abs) {
             OpenFileState::Open => return Err(FilesError::Open(seen.path.clone())),
             OpenFileState::Closed | OpenFileState::Unknown => {}
