@@ -21,6 +21,24 @@ pub fn open_text(text: &str) -> bool {
     judge(text) == Judged::Open
 }
 
+/// Why [`Shut::left_out`] could not tell which notes are private.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShutError {
+    /// More of the vault's drive is still being fetched from the server.
+    StillFetching(String),
+    /// Another reason it could not be read.
+    Other(String),
+}
+
+impl From<ShutError> for VaultError {
+    fn from(error: ShutError) -> Self {
+        match error {
+            ShutError::StillFetching(detail) => Self::StillFetching(detail),
+            ShutError::Other(detail) => Self::Unavailable(detail),
+        }
+    }
+}
+
 /// Tells which notes may go to whoever is not the person (the composition's).
 pub trait Shut: Send + Sync {
     /// Whether a note whose file holds `text` has no mark, and that can be told.
@@ -36,7 +54,12 @@ pub trait Shut: Send + Sync {
         vault: &str,
         subfolder: Option<&str>,
         notes: &[&str],
-    ) -> Result<HashSet<String>, String>;
+    ) -> Result<HashSet<String>, ShutError>;
+    /// Whether `vault`'s backing drive is currently fetching changes from the
+    /// server (non-blocking).
+    fn is_behind(&self, _vault: &str) -> bool {
+        false
+    }
 }
 
 /// Of a composition that says nothing: no note is given out.
@@ -46,8 +69,8 @@ impl Shut for AllShut {
     fn open_text(&self, _: &str) -> bool {
         false
     }
-    fn left_out(&self, _: &str, _: Option<&str>, _: &[&str]) -> Result<HashSet<String>, String> {
-        Err("this keeper cannot tell".to_owned())
+    fn left_out(&self, _: &str, _: Option<&str>, _: &[&str]) -> Result<HashSet<String>, ShutError> {
+        Err(ShutError::Other("this keeper cannot tell".to_owned()))
     }
 }
 
@@ -107,7 +130,7 @@ impl OpenVaults {
         let left = self
             .shut
             .left_out(vault, subfolder.as_deref(), &all)
-            .map_err(VaultError::Unavailable)?;
+            .map_err(VaultError::from)?;
         let open = index
             .entries()
             .iter()
@@ -120,10 +143,16 @@ impl OpenVaults {
     pub(crate) fn admit(&self, vault: &str, note: &str) -> Result<(), OpError> {
         let there = |index: &IndexSnapshot| index.by_id(note).is_some();
         let known = self.inner.index(vault).is_ok_and(|index| there(&index));
-        if known && !self.index(vault).is_ok_and(|index| there(&index)) {
-            return Err(private());
+        if !known {
+            return Ok(());
         }
-        Ok(())
+        match self.index(vault) {
+            Ok(open) if there(&open) => Ok(()),
+            Err(error @ (VaultError::StillFetching(_) | VaultError::Unavailable(_))) => {
+                Err(crate::notes::vault_error(error))
+            }
+            _ => Err(private()),
+        }
     }
 
     /// Refuse `notes.create` when the vault root (including its configured
@@ -145,7 +174,12 @@ impl OpenVaults {
         let left = self
             .shut
             .left_out(vault, subfolder.as_deref(), &dest_refs)
-            .map_err(|_| private())?;
+            .map_err(|error| match error {
+                ShutError::StillFetching(detail) => {
+                    crate::notes::vault_error(VaultError::StillFetching(detail))
+                }
+                ShutError::Other(_) => private(),
+            })?;
         if !left.is_empty() {
             return Err(private());
         }
@@ -176,7 +210,12 @@ impl OpenVaults {
                 let left = self
                     .shut
                     .left_out(vault, subfolder.as_deref(), &refs)
-                    .map_err(|_| private())?;
+                    .map_err(|error| match error {
+                        ShutError::StillFetching(detail) => {
+                            crate::notes::vault_error(VaultError::StillFetching(detail))
+                        }
+                        ShutError::Other(_) => private(),
+                    })?;
                 if !left.is_empty() {
                     return Err(private());
                 }
@@ -265,6 +304,10 @@ impl NotesVaults for OpenVaults {
         self.inner.name(vault)
     }
 
+    fn is_behind(&self, vault: &str) -> bool {
+        self.shut.is_behind(vault)
+    }
+
     fn index(&self, vault: &str) -> Result<Arc<IndexSnapshot>, VaultError> {
         Ok(IndexBuilder::from_entries(self.open(vault)?).snapshot())
     }
@@ -319,8 +362,15 @@ impl NotesVaults for OpenVaults {
     }
 
     fn create(&self, vault: &str, note: &CreateInput) -> Result<CreateAnswer, VaultError> {
-        self.admit_create(note)
-            .map_err(|error| VaultError::Refused(error.detail))?;
+        self.admit_create(note).map_err(|error| {
+            if error.reason == "still_fetching" {
+                VaultError::StillFetching(error.detail)
+            } else if error.code == ErrorCode::Unavailable {
+                VaultError::Unavailable(error.detail)
+            } else {
+                VaultError::Refused(error.detail)
+            }
+        })?;
         self.inner.create(vault, note)
     }
 

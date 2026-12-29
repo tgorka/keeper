@@ -222,6 +222,10 @@ impl Replica for UntilReplica {
         self.inner.remote_command(operation_id, request_id, params)
     }
 
+    fn arrears(&self) -> keeper_ports::Arrears {
+        self.inner.arrears()
+    }
+
     fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
         self.check()?;
         self.inner
