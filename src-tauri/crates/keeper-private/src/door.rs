@@ -1001,9 +1001,12 @@ impl Door {
         )
     }
 
-    /// Like [`Self::warm_here_with`], skipping content ids already known to be
-    /// absent on this device (`skip`) and recording newly discovered absent
-    /// content ids in `absent`. Allows background warming to probe only newly
+    /// Like [`Self::warm_here_with`], skipping `(entry_id, content_id)` pairs
+    /// already known to be absent on this device (`skip`) and recording newly
+    /// discovered absent `(entry_id, content_id)` pairs in `absent`. Keying
+    /// misses by both entry and content ensures an entry on a locally bound
+    /// drive is still probed even when an earlier-ordered unbound entry shares
+    /// the same `content_id`. Allows background warming to probe only newly
     /// arrived replica rows on row-change ticks while reserving full re-probes
     /// of uncached remote files for backoff intervals or local binding changes.
     ///
@@ -1015,8 +1018,8 @@ impl Door {
         server: &str,
         source: &Source,
         texts: &dyn Texts,
-        skip: &HashSet<String>,
-        absent: &mut Vec<String>,
+        skip: &HashSet<(String, String)>,
+        absent: &mut Vec<(String, String)>,
         stop: &AtomicBool,
         mut between_batches: impl FnMut() -> bool,
     ) -> Result<Warmed, ReplicaError> {
@@ -1034,7 +1037,7 @@ impl Door {
         }
         let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(JUDGE_BATCH);
         let mut batch_seen: HashSet<String> = HashSet::with_capacity(JUDGE_BATCH);
-        let mut missed_seen: HashSet<String> = HashSet::new();
+        let mut missed_seen: HashSet<(String, String)> = HashSet::new();
         let mut batch_bytes: usize = 0;
         let mut attempts: usize = 0;
         let mut judged: usize = 0;
@@ -1046,11 +1049,11 @@ impl Door {
                 stopped = true;
                 break;
             }
-            if self.inner.judged.has(&item.content)
-                || batch_seen.contains(item.content.as_str())
-                || skip.contains(item.content.as_str())
-                || missed_seen.contains(item.content.as_str())
-            {
+            if self.inner.judged.has(&item.content) || batch_seen.contains(item.content.as_str()) {
+                continue;
+            }
+            let miss_key = (item.entry.clone(), item.content.clone());
+            if skip.contains(&miss_key) || missed_seen.contains(&miss_key) {
                 continue;
             }
             let at = At {
@@ -1063,8 +1066,8 @@ impl Door {
                 batch_bytes = batch_bytes.saturating_add(bytes.len());
                 batch_seen.insert(item.content.clone());
                 batch.push((item.content.clone(), bytes));
-            } else if missed_seen.insert(item.content.clone()) {
-                absent.push(item.content.clone());
+            } else if missed_seen.insert(miss_key.clone()) {
+                absent.push(miss_key);
             }
             if batch.len() >= JUDGE_BATCH
                 || batch_bytes >= JUDGE_BATCH_BYTES

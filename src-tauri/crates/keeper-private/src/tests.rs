@@ -4043,7 +4043,7 @@ fn warm_here_skipping_skips_known_absent_and_probes_only_new_entries() {
     let stop = AtomicBool::new(false);
 
     // First full pass discovers all 200 remote entries are absent.
-    let mut absent_set: HashSet<String> = HashSet::new();
+    let mut absent_set: HashSet<(String, String)> = HashSet::new();
     let mut newly_absent = Vec::new();
     let first = door
         .warm_here_skipping(
@@ -4095,9 +4095,101 @@ fn warm_here_skipping_skips_known_absent_and_probes_only_new_entries() {
     assert_eq!(
         texts.probes.load(Ordering::Relaxed),
         1,
-        "delta pass must skip known-absent content ids and probe only newly arrived files"
+        "delta pass must skip known-absent (entry, content) pairs and probe only newly arrived files"
     );
     assert!(delta_absent.is_empty());
+
+    // An unbound earlier entry sharing a content_id with a locally bound entry
+    // must NOT suppress probing the locally present entry (full or delta pass).
+    struct EntryScopedTexts {
+        present_entry: String,
+        bytes: Vec<u8>,
+        probes: AtomicUsize,
+    }
+    impl Texts for EntryScopedTexts {
+        fn here(&self, at: At<'_>, _content: &str, _most: u64) -> Option<Vec<u8>> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            (at.entry == self.present_entry).then(|| self.bytes.clone())
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let shared_text = "shared boilerplate note\n";
+    let shared_cid = content_id(shared_text.as_bytes());
+    let unbound_id = "01000000000000000000000001".to_owned();
+    let bound_id = "01ZZZZZZZZZZZZZZZZZZZZZZZ9".to_owned();
+    tables.put(
+        "files_entries",
+        json!({"id": unbound_id, "parent_id": id("root"), "name": "unbound-copy.md",
+            "kind": "file", "domain": DOMAIN, "drive_key": "mine/unbound",
+            "lifecycle": "live", "content_id": shared_cid, "size": shared_text.len()}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": bound_id, "parent_id": id("root"), "name": "local-copy.md",
+            "kind": "file", "domain": DOMAIN, "drive_key": "mine/notes",
+            "lifecycle": "live", "content_id": shared_cid, "size": shared_text.len()}),
+    );
+    // Simulate `unbound_id` already being marked absent from an earlier pass;
+    // `bound_id` must still be probed and judged even though it shares `shared_cid`.
+    absent_set.insert((unbound_id, shared_cid));
+    let scoped = EntryScopedTexts {
+        present_entry: bound_id,
+        bytes: shared_text.as_bytes().to_vec(),
+        probes: AtomicUsize::new(0),
+    };
+    let mut third_absent = Vec::new();
+    let third = door
+        .warm_here_skipping(
+            SERVER,
+            &source,
+            &scoped,
+            &absent_set,
+            &mut third_absent,
+            &stop,
+            || true,
+        )
+        .expect("shared content delta warm");
+    assert_eq!(
+        third.judged, 1,
+        "local entry sharing content_id must be judged"
+    );
+    assert_eq!(scoped.probes.load(Ordering::Relaxed), 1);
+    assert!(third_absent.is_empty());
+
+    // Also verify a single full pass (`warm_here_with`, empty `skip`) probes
+    // the second locally bound entry after the first unbound entry misses on
+    // the same `content_id`.
+    let full_text = "another shared boilerplate\n";
+    let full_cid = content_id(full_text.as_bytes());
+    let full_unbound = "01000000000000000000000002".to_owned();
+    let full_bound = "01ZZZZZZZZZZZZZZZZZZZZZZZ8".to_owned();
+    tables.put(
+        "files_entries",
+        json!({"id": full_unbound, "parent_id": id("root"), "name": "unbound-full.md",
+            "kind": "file", "domain": DOMAIN, "drive_key": "mine/unbound",
+            "lifecycle": "live", "content_id": full_cid, "size": full_text.len()}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": full_bound, "parent_id": id("root"), "name": "local-full.md",
+            "kind": "file", "domain": DOMAIN, "drive_key": "mine/notes",
+            "lifecycle": "live", "content_id": full_cid, "size": full_text.len()}),
+    );
+    let full_scoped = EntryScopedTexts {
+        present_entry: full_bound,
+        bytes: full_text.as_bytes().to_vec(),
+        probes: AtomicUsize::new(0),
+    };
+    let fourth = door
+        .warm_here_with(SERVER, &source, &full_scoped, &stop, || true)
+        .expect("shared content full warm");
+    assert_eq!(
+        fourth.judged, 1,
+        "full pass must still probe locally bound entry after earlier unbound miss on same content_id"
+    );
 }
 
 #[test]

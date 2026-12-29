@@ -727,18 +727,17 @@ fn base_graph_fingerprint(source: &Source) -> Result<String, RiverError> {
     Ok(out)
 }
 
-/// Fast SQL fingerprint of every table that affects [`Drawn::read`]: the core
-/// graph tables plus any unreferenced `$locator`/`okf:directory` entries.
-fn graph_fingerprint(
-    source: &Source,
+/// Fast SQL fingerprint of unreferenced `$locator`/`okf:directory` entries in
+/// `files_entries` whose `updated_event_id` affects [`Drawn::read`].
+fn extra_graph_fingerprint(
+    rows: &Rows<'_>,
+    database: &str,
+    files_schema: bool,
     extra_entries: &[String],
-) -> Result<GraphFingerprint, RiverError> {
-    let base = base_graph_fingerprint(source)?;
+) -> Result<String, RiverError> {
     let mut extra = String::new();
     if !extra_entries.is_empty() {
-        let rows = Rows::new(source.replica.as_ref(), &source.database);
-        let schema = rows.updated_schema()?;
-        let extra_ev = if schema.files {
+        let extra_ev = if files_schema {
             ", MAX(updated_event_id) AS eu"
         } else {
             ""
@@ -751,12 +750,29 @@ fn graph_fingerprint(
                  MAX(id) AS hi{extra_ev} \
                  FROM files_entries WHERE domain = ? AND id IN ({placeholders})"
             );
-            let mut params = vec![json!(source.database)];
+            let mut params = vec![json!(database)];
             params.extend(chunk.iter().map(|id| json!(id)));
-            extra.push_str(&query_fp_row(&rows, &sql, &params)?);
+            extra.push_str(&query_fp_row(rows, &sql, &params)?);
             extra.push('|');
         }
     }
+    Ok(extra)
+}
+
+/// Fast SQL fingerprint of every table that affects [`Drawn::read`]: the core
+/// graph tables plus any unreferenced `$locator`/`okf:directory` entries.
+fn graph_fingerprint(
+    source: &Source,
+    extra_entries: &[String],
+) -> Result<GraphFingerprint, RiverError> {
+    let base = base_graph_fingerprint(source)?;
+    let extra = if extra_entries.is_empty() {
+        String::new()
+    } else {
+        let rows = Rows::new(source.replica.as_ref(), &source.database);
+        let schema = rows.updated_schema()?;
+        extra_graph_fingerprint(&rows, &source.database, schema.files, extra_entries)?
+    };
     Ok(GraphFingerprint { base, extra })
 }
 
@@ -809,28 +825,32 @@ fn drawn(source: &Source, revision: u64) -> Result<Arc<Drawn>, RiverError> {
     let base_before = base_graph_fingerprint(source).ok();
     let read = Drawn::read(source);
     asked::tell_if_slowly_read(&source.database, begun.elapsed(), read.is_ok());
-    let (drawn_val, extra_entries) = read?;
+    let (drawn_val, extra_entries, extra_before) = read?;
     let fp_after = graph_fingerprint(source, &extra_entries).ok();
     let after_read_rows = source.replica.state().rows;
-    // Keep a fingerprint only when neither `rows` nor the core graph tables
-    // moved across `Drawn::read` and `graph_fingerprint`, eliminating TOCTOU
-    // stale-cache poisoning from a concurrent sync commit.
+    // Cache the drawn graph and its fingerprint only when neither `rows`, the
+    // core graph tables, nor `extra_entries` moved across `Drawn::read` and
+    // `graph_fingerprint`, eliminating both TOCTOU stale-cache poisoning and
+    // caching a torn mid-sync snapshot.
     let stable_snapshot = before_read_rows == revision
         && after_read_rows == revision
         && base_before
             .as_ref()
             .zip(fp_after.as_ref())
-            .is_some_and(|(before, after)| *before == after.base);
-    let fingerprint = if stable_snapshot { fp_after } else { None };
+            .is_some_and(|(before, after)| *before == after.base)
+        && extra_before
+            .as_ref()
+            .zip(fp_after.as_ref())
+            .is_some_and(|(before, after)| *before == after.extra);
     let drawn = Arc::new(drawn_val);
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     kept.retain(|kept| !kept.of(source));
-    if before_read_rows == revision && after_read_rows == revision {
+    if stable_snapshot {
         kept.push(Kept {
             replica: Arc::downgrade(&source.replica),
             domain: source.database.clone(),
             revision,
-            fingerprint,
+            fingerprint: fp_after,
             extra_entries,
             drawn: Arc::clone(&drawn),
         });
@@ -929,7 +949,7 @@ pub(crate) fn vocabulary() -> keeper_cypher::GraphBuilder {
 }
 
 impl Drawn {
-    fn read(source: &Source) -> Result<(Self, Vec<String>), RiverError> {
+    fn read(source: &Source) -> Result<(Self, Vec<String>, Option<String>), RiverError> {
         let rows = Rows::new(source.replica.as_ref(), &source.database);
         let schema = rows.updated_schema()?;
         let domain = [json!(source.database)];
@@ -1079,6 +1099,11 @@ impl Drawn {
             .collect();
         let mut extra_entries: Vec<String> = extra_set.into_iter().collect();
         extra_entries.sort();
+        let extra_before = if extra_entries.is_empty() {
+            Some(String::new())
+        } else {
+            extra_graph_fingerprint(&rows, &source.database, schema.files, &extra_entries).ok()
+        };
         if schema.files && !extra_entries.is_empty() {
             for chunk in extra_entries.chunks(CHUNK) {
                 let placeholders = river::placeholders(chunk.len());
@@ -1196,6 +1221,7 @@ impl Drawn {
                 ..Self::draw(source, nodes, &at, &edges, &held, extensions, shape)
             },
             extra_entries,
+            extra_before,
         ))
     }
 

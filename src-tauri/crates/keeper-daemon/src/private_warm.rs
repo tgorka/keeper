@@ -156,10 +156,12 @@ impl Texts for LocalDomainTexts {
 struct DomainState {
     last_rows: Option<u64>,
     last_bindings_rev: u64,
-    /// Content ids already probed locally and found absent; skipped on
-    /// row-change delta passes and cleared on full backoff or binding-change
-    /// passes so thousands of remote files are not re-probed every sync tick.
-    absent: HashSet<String>,
+    /// `(entry_id, content_id)` pairs already probed locally and found absent;
+    /// skipped on row-change delta passes and cleared on full backoff or
+    /// binding-change passes so thousands of remote files are not re-probed
+    /// every sync tick, while locally bound copies sharing a `content_id` with
+    /// an unbound entry are still probed.
+    absent: HashSet<(String, String)>,
     remaining: usize,
     next_retry_at: Option<Instant>,
     backoff: Duration,
