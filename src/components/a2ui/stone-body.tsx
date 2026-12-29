@@ -381,6 +381,8 @@ function SurfaceList({
       <div ref={list} className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
         {rows.length > 0 && (
           <ul
+            // biome-ignore lint/a11y/noRedundantRoles: WebKit drops a list's role once its markers are styled away
+            role="list"
             aria-labelledby={heading}
             className="m-0 flex list-none flex-col p-0"
             onFocus={hears.onFocus}

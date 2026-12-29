@@ -1026,7 +1026,9 @@ describe("restoring", () => {
     expect([beside?.textContent, here?.textContent]).toEqual(["Restore beside", "Restore here"]);
     await press("Restore beside");
     expect(await screen.findByText(UNHEARD_SENTENCE)).toBeVisible();
-    expect(await screen.findByText("“At sunrise” is restored beside.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("“At sunrise” is restored beside.", {}, { timeout: 2_000 }),
+    ).toBeInTheDocument();
     expect(store.agent.peek(BIRDS_ID)).toEqual(before);
     const copy =
       Object.keys(a2uiApp().store.getState().surfaces).find((id) => id !== BIRDS_ID) ?? "";

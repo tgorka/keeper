@@ -634,6 +634,16 @@ export function SaveForm({
   const { places, question: asks, before, earlier } = asked;
   const anew = ["gone", "readers_differ", "not_own", "graph_changed"].includes(asks.why);
   const drawnBy = place === null ? null : originSentence(origin, place);
+  const placeDescribedBy = [
+    `${id}-question`,
+    earlier !== null ? `${id}-earlier` : null,
+    `${id}-readers`,
+    drawnBy !== null ? `${id}-origin` : null,
+    place !== null ? `${id}-graph` : null,
+    named.length > 0 ? `${id}-nodes` : null,
+  ]
+    .filter((part): part is string => part !== null)
+    .join(" ");
   return (
     <form
       className="flex min-h-0 flex-1 flex-col"
@@ -666,7 +676,7 @@ export function SaveForm({
             id={`${id}-place`}
             className={SELECT_CLASS}
             value={chosen}
-            aria-describedby={`${id}-question ${id}-earlier ${id}-readers ${id}-origin ${id}-graph ${id}-nodes`}
+            aria-describedby={placeDescribedBy}
             onChange={(event) => changed(setChosen)(event.target.value)}
           >
             {chosen === "" && (
