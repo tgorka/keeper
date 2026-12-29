@@ -730,82 +730,87 @@ impl Files {
                     more = true;
                     continue;
                 }
-                // The drive has another file there: that one's row speaks of it.
-                Ok(Some((_, sample))) if self.is_anothers(was) => {
-                    if was.inode != 0 && sample.inode != was.inode {
-                        displaced.push((0, was.inode, was.content_id.as_str()));
+                Ok(Some((_, sample))) => {
+                    if self.awaits_file_list(drive)? || (caught_up && !self.is_caught_up(drive)?) {
+                        return Ok(false);
                     }
-                }
-                Ok(Some(_)) => {
-                    any = true;
-                    let Ok(Some((dir, file_dev, sample))) = sample_at(&bound.dir, &at) else {
-                        continue;
-                    };
-                    if was.inode != 0 && sample.inode != was.inode {
-                        displaced.push((0, was.inode, was.content_id.as_str()));
-                    }
-                    // Saved while the others were looked at.
-                    if start.is_before(&sample) {
-                        if self.awaits_file_list(drive)?
-                            || (caught_up && !self.is_caught_up(drive)?)
-                        {
-                            return Ok(false);
+                    // The drive has another file there: that one's row speaks of it.
+                    if self.is_anothers(was) {
+                        if was.inode != 0 && sample.inode != was.inode {
+                            displaced.push((0, was.inode, was.content_id.as_str()));
                         }
-                        self.local.end_flight(&was.entry_id)?;
-                        last_copies.extend(last_puts.last_copy(&was.entry_id, None));
-                        sure.push(&was.entry_id);
-                        continue;
-                    }
-                    let abs = dir.path().join(leaf(&at));
-                    let content = content_of(&abs, &sample);
-                    here.clone_from(&content);
-                    match content {
-                        None => {
-                            if was.inode != 0 && sample.inode == was.inode {
-                                displaced.push((file_dev, was.inode, was.content_id.as_str()));
-                            }
-                            holds.push(unread(file_dev, &sample));
+                    } else {
+                        any = true;
+                        let Ok(Some((dir, file_dev, sample))) = sample_at(&bound.dir, &at) else {
+                            continue;
+                        };
+                        if was.inode != 0 && sample.inode != was.inode {
+                            displaced.push((0, was.inode, was.content_id.as_str()));
                         }
-                        // It is as its row says, or has what the drive has.
-                        // Its row updates in the same transaction as any displaced pre-stop inode.
-                        Some(content)
-                            if content == was.content_id
-                                || entry.is_some_and(|one| {
-                                    one.content_id.as_ref() == Some(&content)
-                                }) =>
-                        {
-                            if unknown && self.server_had(was)? {
-                                holds.push(held_as(file_dev, &sample, content, HeldWhy::Loose));
-                            } else if was.inode != 0 && !unknown {
-                                if sample.inode == was.inode && file_dev != 0 {
-                                    verified_in_place.push((file_dev, sample.inode));
-                                }
-                                seen_updates.push(
-                                    held_as(file_dev, &sample, content, HeldWhy::Differs).file,
-                                );
-                            }
-                        }
-                        Some(_)
-                            if sample.size == 0
-                                && !awaited
-                                && !unknown
-                                && self.server_had(was)?
-                                && self.take_empty(&dir, &at, &sample) =>
-                        {
-                            holds.extend(entry.map(|_| gone(file_dev, &sample)));
-                        }
-                        Some(content) => {
+                        // Saved while the others were looked at.
+                        if start.is_before(&sample) {
                             if self.awaits_file_list(drive)?
                                 || (caught_up && !self.is_caught_up(drive)?)
                             {
                                 return Ok(false);
                             }
                             self.local.end_flight(&was.entry_id)?;
-                            let why = match unknown {
-                                true => HeldWhy::Loose,
-                                false => HeldWhy::Differs,
-                            };
-                            holds.push(held_as(file_dev, &sample, content, why));
+                            last_copies.extend(last_puts.last_copy(&was.entry_id, None));
+                            sure.push(&was.entry_id);
+                            continue;
+                        }
+                        let abs = dir.path().join(leaf(&at));
+                        let content = content_of(&abs, &sample);
+                        here.clone_from(&content);
+                        match content {
+                            None => {
+                                if was.inode != 0 && sample.inode == was.inode {
+                                    displaced.push((file_dev, was.inode, was.content_id.as_str()));
+                                }
+                                holds.push(unread(file_dev, &sample));
+                            }
+                            // It is as its row says, or has what the drive has.
+                            // Its row updates in the same transaction as any displaced pre-stop inode.
+                            Some(content)
+                                if content == was.content_id
+                                    || entry.is_some_and(|one| {
+                                        one.content_id.as_ref() == Some(&content)
+                                    }) =>
+                            {
+                                if unknown && self.server_had(was)? {
+                                    holds.push(held_as(file_dev, &sample, content, HeldWhy::Loose));
+                                } else if was.inode != 0 && !unknown {
+                                    if sample.inode == was.inode && file_dev != 0 {
+                                        verified_in_place.push((file_dev, sample.inode));
+                                    }
+                                    seen_updates.push(
+                                        held_as(file_dev, &sample, content, HeldWhy::Differs).file,
+                                    );
+                                }
+                            }
+                            Some(content) => {
+                                if self.awaits_file_list(drive)?
+                                    || (caught_up && !self.is_caught_up(drive)?)
+                                {
+                                    return Ok(false);
+                                }
+                                if sample.size == 0
+                                    && !awaited
+                                    && !unknown
+                                    && self.server_had(was)?
+                                    && !self.is_anothers(was)
+                                    && self.take_empty(&dir, &at, &sample)
+                                {
+                                    holds.extend(entry.map(|_| gone(file_dev, &sample)));
+                                } else {
+                                    self.local.end_flight(&was.entry_id)?;
+                                    let why = match unknown {
+                                        true => HeldWhy::Loose,
+                                        false => HeldWhy::Differs,
+                                    };
+                                    holds.push(held_as(file_dev, &sample, content, why));
+                                }
+                            }
                         }
                     }
                 }
@@ -1253,7 +1258,16 @@ impl Files {
                     matches!(there, Ok(Some((_, _, sample))) if identity_of(row, &sample))
                 };
                 if !row.is_some_and(|row| fold_path(&row.path) != fold_path(path) && lies(&row)) {
-                    let listed = self.listed(entry)?;
+                    if self.awaits_file_list(drive)? {
+                        return Ok(false);
+                    }
+                    let listed = match self.listed(entry) {
+                        Ok(listed) => listed,
+                        Err(FilesError::Row(_)) if self.awaits_file_list(drive)? => {
+                            return Ok(false);
+                        }
+                        Err(error) => return Err(error),
+                    };
                     self.materialize_recovered(entry, listed, &mut |_| {})?;
                 }
                 Ok(true)

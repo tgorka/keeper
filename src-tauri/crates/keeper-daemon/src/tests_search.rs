@@ -80,6 +80,18 @@ pub(crate) fn insert(replica: &rusqlite::Connection, table: &str, row: &Value) {
 pub(crate) fn a_drive(replica: &Path, more: &[Value]) {
     directory_synced(replica);
     let db = rusqlite::Connection::open(replica).expect("the replica");
+    for scopes in [
+        json!({"files_domain": DB}),
+        json!({"files_drive": "tgdrive/tg"}),
+    ] {
+        let scopes = scopes.to_string();
+        db.execute(
+            "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+             VALUES (?1, ?1, 'active', NULL)",
+            [scopes],
+        )
+        .expect("a drive unit");
+    }
     insert(
         &db,
         "files_head",

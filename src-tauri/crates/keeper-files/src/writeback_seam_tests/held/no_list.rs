@@ -527,3 +527,37 @@ fn take_away_refuses_to_remove_drive_owned_folder_when_list_is_partial_or_revoke
     assert_eq!(here.choose(Some("keepdir"), HeldChoice::Theirs), 0);
     assert!(here.path("keepdir").is_dir());
 }
+
+/// Revocation firing inside `look_at_rows` right at `seam.found` (after
+/// `entries_by_ids`, before `is_anothers` / `take_empty`) bails before
+/// unlinking a 0-byte file on disk.
+#[test]
+fn mid_look_revocation_at_found_does_not_unlink_zero_byte_file() {
+    let mut here = Here::new(false);
+    let a_id = here.file("a.md", WHOLE);
+    here.passes(2);
+    fs::write(here.path("a.md"), b"").expect("truncate to zero bytes");
+    here.stop();
+
+    let unit = drive_unit();
+    let rep = Arc::clone(&here.dev._replica);
+    here.dev.files.seam.found = Some(Box::new(move |_| {
+        rep.revoke(unit.clone());
+        rep.alter("DELETE FROM files_entries");
+    }));
+
+    let looked = here.dev.files.look_after_a_stop().expect("look");
+    assert_eq!(looked, Some(false));
+    assert!(
+        here.path("a.md").is_file(),
+        "0-byte file must not be unlinked by take_empty after mid-look revocation"
+    );
+    assert!(here
+        .dev
+        .files
+        .local_store()
+        .seen(&a_id)
+        .expect("seen")
+        .is_some());
+    assert!(here.to_check().is_empty());
+}

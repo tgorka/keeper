@@ -428,17 +428,7 @@ async fn an_old_version_of_a_fetched_note_goes_an_hour_later() {
         ("seen", "c.md", SEEN),
         ("gone", "d.md", "Zbędna latarnia."),
     ];
-    let w = World::new(&notes, |db| {
-        for scopes in [json!({"files_domain": DB}), json!({"files_drive": "tgdrive/tg"})] {
-            let scopes = scopes.to_string();
-            db.execute(
-                "INSERT INTO _syncular_units(id, scopes, status, cursor) VALUES (?1, ?1, 'active', NULL)",
-                [scopes],
-            )
-            .expect("a unit");
-        }
-    })
-    .await;
+    let w = World::new(&notes, |_| {}).await;
     let (core, ports) = w.core();
     assert!(eventually(|| w.bodies().len() == 5).await, "all are here");
     assert!(eventually(|| !core.search.fetches()).await, "it ends");
