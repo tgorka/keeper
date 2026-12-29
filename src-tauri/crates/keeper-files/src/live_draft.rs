@@ -2376,7 +2376,7 @@ impl Files {
             unseen_holder: None,
         };
         let mut copy = match self.plan_conflict_copy_among(&refused, None, queue)? {
-            crate::put::ConflictPlan::Put(copy) => copy,
+            crate::put::ConflictPlan::Put(copy) => *copy,
             crate::put::ConflictPlan::AlreadyCopied { .. } => return Ok(None),
         };
         copy.request_id = first_request(id);

@@ -1374,9 +1374,12 @@ impl LocalStore {
         drive: &str,
     ) -> rusqlite::Result<()> {
         let prefix = self.conflict_copy_drive_prefix(drive);
+        let upper = prefix
+            .strip_suffix(':')
+            .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
         tx.execute(
-            "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
-            params![prefix],
+            "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+            params![prefix, upper],
         )?;
         Ok(())
     }

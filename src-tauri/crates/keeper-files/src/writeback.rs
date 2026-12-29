@@ -2205,6 +2205,7 @@ impl Files {
                     }
                     Some(line)
                         if line.problem == WriteBackProblem::Failed
+                            && problem == WriteBackProblem::Failed
                             && line.sentence == FAILED_SENTENCE
                             && told.sentence != FAILED_SENTENCE =>
                     {

@@ -79,8 +79,12 @@ pub struct UnseenHolder {
     /// The live entry id reported in the server's conflict receipt (`detail.entity_id`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder_id: Option<String>,
-    /// When this device first observed the unseen holder (epoch ms).
+    /// When this device first observed the unseen holder (or last re-probed when `holder_id` is absent), in epoch ms.
     pub since_ms: i64,
+    /// Snapshot of non-live rows at `(parent_id, fold)` when `holder_id` is `None`,
+    /// so only newly arrived non-live rows trigger an early re-probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_live_mark: Option<String>,
 }
 
 /// One put waiting for its commit.
@@ -1390,6 +1394,7 @@ mod tests {
         put.unseen_holder = Some(UnseenHolder {
             holder_id: Some("01J00000000000000000000009".to_owned()),
             since_ms: 42,
+            non_live_mark: None,
         });
         queue.save([&put]).expect("saved");
         let bytes = std::fs::read(&queue.file).expect("queue");

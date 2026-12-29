@@ -641,6 +641,7 @@ mod tests {
         unseen.unseen_holder = Some(crate::queue::UnseenHolder {
             holder_id: Some("h1".to_owned()),
             since_ms: 1,
+            non_live_mark: None,
         });
         let unseen_queue = queue_vm(&[unseen]);
         assert!(!unseen_queue.items[0].refused);

@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use keeper_files_api::rows::{Entry, Kind};
 
 use super::*;
-use crate::put::{ALREADY_COPIED, FOLDER_AT_NAME};
+use crate::put::{ALREADY_COPIED, FOLDER_AT_NAME, UNSEEN_NO_ID_REPROBE_MS};
 use crate::queue::{Pending, PendingBody, PendingOp, Queue, UnseenHolder};
 use crate::readonly::Writes;
 use crate::sync_view::{LinkFacts, SyncLink};
@@ -582,6 +582,7 @@ fn unseen_holder_handles_dir_deleted_holder_and_changed_source() {
             unseen_holder: Some(UnseenHolder {
                 holder_id: Some("01J0000000000000000000H001".to_owned()),
                 since_ms: T0,
+                non_live_mark: None,
             }),
         };
         Queue::new(here.dev._state.path().join("files-queue.json"))
@@ -596,5 +597,320 @@ fn unseen_holder_handles_dir_deleted_holder_and_changed_source() {
             PutOutcome::Dropped(Dropped::SourceChanged)
         );
         assert!(here.dev.files.pending().unwrap().is_empty());
+    }
+}
+
+/// 7. Layer 3 `meta` guard only suppresses a conflict copy when the recorded
+/// copy is either hidden (absent from `files_entries`) OR still live at the
+/// same parent with matching bytes and conflict-copy name; editing or renaming
+/// the recorded copy does NOT suppress saving the original bytes again.
+#[test]
+fn meta_guard_does_not_suppress_after_copy_edited_or_renamed() {
+    // (a) Recorded conflict copy was edited to different bytes.
+    {
+        let mut here = Here::pinned(false);
+        let id = here.file("a.md", b"base");
+        here.passes(2);
+        let copy_name = "a.sync-conflict-20261228-120000-ana.1.md";
+        let copy_id = here.world.file(copy_name, b"v1");
+        here.dev
+            .files
+            .local
+            .record_conflict_copy(DRIVE, &here.world.root, "a.md", &cid(b"v1"), &copy_id)
+            .unwrap();
+        replace_on_server(&here.world, &copy_id, b"edited copy bytes");
+
+        here.offline(true);
+        fs::write(here.path("a.md"), b"v1").unwrap();
+        here.passes(2);
+        assert_eq!(here.dev.files.pending().unwrap().len(), 1);
+
+        replace_on_server(&here.world, &id, b"theirs");
+        here.offline(false);
+        here.passes(3);
+
+        assert!(here.dev.files.pending().unwrap().is_empty());
+        assert_eq!(
+            live_with(&here.world, b"v1"),
+            1,
+            "editing recorded copy must not suppress saving v1 again"
+        );
+        assert_eq!(here.on_the_drive(&copy_id), Some(cid(b"edited copy bytes")));
+        assert_eq!(here.read("a.md").as_deref(), Some(&b"theirs"[..]));
+    }
+
+    // (b) Recorded conflict copy was renamed to a non-conflict name.
+    {
+        let mut here = Here::pinned(false);
+        let id = here.file("a.md", b"base");
+        here.passes(2);
+        let copy_name = "a.sync-conflict-20261228-120000-ana.1.md";
+        let copy_id = here.world.file(copy_name, b"v1");
+        here.dev
+            .files
+            .local
+            .record_conflict_copy(DRIVE, &here.world.root, "a.md", &cid(b"v1"), &copy_id)
+            .unwrap();
+        here.world
+            .server
+            .move_entry("owner", &copy_id, &here.world.root, "archived.md");
+
+        here.offline(true);
+        fs::write(here.path("a.md"), b"v1").unwrap();
+        here.passes(2);
+        assert_eq!(here.dev.files.pending().unwrap().len(), 1);
+
+        replace_on_server(&here.world, &id, b"theirs");
+        here.offline(false);
+        here.passes(3);
+
+        assert!(here.dev.files.pending().unwrap().is_empty());
+        let copies = live_conflict_copies(&here.world);
+        assert_eq!(
+            copies.len(),
+            1,
+            "renaming recorded copy must not suppress minting a conflict copy for v1: {copies:?}"
+        );
+        assert_eq!(copies[0].content_id.as_deref(), Some(cid(b"v1").as_str()));
+        assert_eq!(here.read("a.md").as_deref(), Some(&b"theirs"[..]));
+    }
+}
+
+/// 8. After a `Replace(v1)` is parked with `ALREADY_COPIED`, editing the file
+/// to new bytes `v2 != v1` retires the superseded `ALREADY_COPIED` entry in
+/// `takes_its_turn` (and is not blocked by `in_the_way`), proceeding to mint a
+/// conflict copy for `v2`.
+#[test]
+fn editing_to_new_bytes_after_already_copied_refusal_proceeds() {
+    let mut here = Here::pinned(false);
+    let id = here.file("a.md", b"base");
+    here.passes(2);
+    here.dev
+        .files
+        .local
+        .record_conflict_copy(
+            DRIVE,
+            &here.world.root,
+            "a.md",
+            &cid(b"v1"),
+            "01J0000000000000000000C001",
+        )
+        .unwrap();
+
+    here.offline(true);
+    fs::write(here.path("a.md"), b"v1").unwrap();
+    here.passes(2);
+    assert_eq!(here.dev.files.pending().unwrap().len(), 1);
+
+    replace_on_server(&here.world, &id, b"theirs");
+    here.offline(false);
+    here.passes(2);
+
+    let refused = here.dev.files.pending().unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].refused.as_deref(), Some(ALREADY_COPIED));
+    assert!(live_conflict_copies(&here.world).is_empty());
+
+    // Now edit `a.md` to brand-new bytes `v2`: the newer put must supersede
+    // the `ALREADY_COPIED` refusal and mint its own conflict copy.
+    fs::write(here.path("a.md"), b"v2 newer edit").unwrap();
+    here.passes(3);
+
+    assert!(
+        here.dev.files.pending().unwrap().is_empty(),
+        "superseded ALREADY_COPIED put must be retired once v2 proceeds"
+    );
+    let copies = live_conflict_copies(&here.world);
+    assert_eq!(
+        copies.len(),
+        1,
+        "expected 1 conflict copy for v2: {copies:?}"
+    );
+    assert_eq!(
+        copies[0].content_id.as_deref(),
+        Some(cid(b"v2 newer edit").as_str())
+    );
+    assert_eq!(here.read("a.md").as_deref(), Some(&b"theirs"[..]));
+    assert_eq!(
+        here.read(&copies[0].name).as_deref(),
+        Some(&b"v2 newer edit"[..])
+    );
+    let card = here.wb.card(DRIVE).expect("card");
+    assert!(
+        card.problems.is_empty(),
+        "card problems must clear once v2 settles: {:?}",
+        card.problems
+    );
+}
+
+/// 9. When `unseen_holder.holder_id` is `None`:
+/// - While inside `UNSEEN_NO_ID_REPROBE_MS` and no new non-live row arrives,
+///   flushes send 0 server requests and log 0 warnings.
+/// - Once `UNSEEN_NO_ID_REPROBE_MS` elapses while the holder is still live and
+///   unseen, a bounded re-probe runs without re-logging the warning and
+///   refreshes `since_ms`.
+/// - Once the holder is deleted (even while still hidden in a hole), the next
+///   re-probe after the backoff window succeeds with 0 conflict copies; and
+///   if a deleted row arrives in `files_entries` early, `children_by_fold_ever`
+///   unblocks immediately without waiting for the backoff window.
+#[test]
+fn unseen_holder_without_id_recovers_after_backoff_without_spam() {
+    // (a) Backoff silence, non-spam re-probe on repeated conflict, then recovery
+    // after holder is deleted while still in a hole.
+    {
+        let mut here = Here::pinned(false);
+        here.passes(1);
+        here.dev._replica.entries_come_late(true);
+        let holder_id = here.world.file("noid.md", b"peer file");
+        let my_bytes = b"my local file waiting without holder id";
+        here.world.store.seed(my_bytes);
+        fs::write(here.path("noid.md"), my_bytes).unwrap();
+
+        let started_at = here.clock.load(Ordering::SeqCst);
+        let seed = |since_ms: i64| Pending {
+            request_id: ulid::Ulid::new().to_string(),
+            drive: DRIVE.to_owned(),
+            op: PendingOp::Create {
+                entry_id: ulid::Ulid::new().to_string(),
+                parent_id: here.world.root.clone(),
+                name: "noid.md".to_owned(),
+            },
+            content_id: cid(my_bytes),
+            size: u64::try_from(my_bytes.len()).unwrap(),
+            mtime_ms: None,
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: false,
+            domain: Some(DOMAIN.to_owned()),
+            membership: Some(0),
+            ambiguous_owner: false,
+            again: None,
+            typed: false,
+            unseen_holder: Some(UnseenHolder {
+                holder_id: None,
+                since_ms,
+                non_live_mark: None,
+            }),
+        };
+        Queue::new(here.dev._state.path().join("files-queue.json"))
+            .save([&seed(started_at)])
+            .unwrap();
+
+        let put_calls = count_puts(&here);
+        let warns = Arc::new(Mutex::new(Vec::<String>::new()));
+        let subscriber = WarnCapture(Arc::clone(&warns));
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Inside backoff window: zero server calls, zero warnings.
+            here.clock
+                .fetch_add(UNSEEN_NO_ID_REPROBE_MS - 1_000, Ordering::SeqCst);
+            let reports = here.dev.files.flush().unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].outcome, PutOutcome::Queued);
+            assert!(reports[0].held);
+            assert_eq!(put_calls.load(Ordering::SeqCst), 0);
+
+            // Backoff elapses while holder is still live & unseen: 1 bounded
+            // re-probe runs, refreshes `since_ms`, mints 0 copies, and logs 0
+            // repeat warnings because `unseen_holder` was already active.
+            here.clock.fetch_add(1_000, Ordering::SeqCst);
+            let reports = here.dev.files.flush().unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].outcome, PutOutcome::Queued);
+            assert!(reports[0].held);
+            assert_eq!(put_calls.load(Ordering::SeqCst), 1);
+            let after_reprobe = here.dev.files.pending().unwrap();
+            assert_eq!(after_reprobe.len(), 1);
+            let refreshed = after_reprobe[0]
+                .unseen_holder
+                .as_ref()
+                .expect("still waiting");
+            assert_eq!(refreshed.since_ms, started_at + UNSEEN_NO_ID_REPROBE_MS);
+
+            // Simulate the server still omitting `holder_id`, then delete the
+            // holder while the replica hole persists: after the next backoff
+            // window, the re-probe succeeds cleanly with 0 conflict copies.
+            let next_start = here.clock.load(Ordering::SeqCst);
+            Queue::new(here.dev._state.path().join("files-queue.json"))
+                .save([&seed(next_start)])
+                .unwrap();
+            delete_on_server(&here.world, &holder_id);
+            here.clock
+                .fetch_add(UNSEEN_NO_ID_REPROBE_MS, Ordering::SeqCst);
+            let reports = here.dev.files.flush().unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].outcome, PutOutcome::Accepted);
+        });
+
+        assert!(here.dev.files.pending().unwrap().is_empty());
+        assert!(live_conflict_copies(&here.world).is_empty());
+        assert_eq!(live_with(&here.world, my_bytes), 1);
+        let captured = warns.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            captured.is_empty(),
+            "re-probing an existing unseen_holder must not spam warnings: {:?}",
+            *captured
+        );
+    }
+
+    // (b) Early recovery via `children_by_fold_ever` before the backoff window
+    // elapses once the deleted holder arrives in `files_entries`.
+    {
+        let mut here = Here::pinned(false);
+        here.passes(1);
+        here.dev._replica.entries_come_late(true);
+        let holder_id = here.world.file("early.md", b"temp peer file");
+        let my_bytes = b"my file unblocked by non-live row";
+        here.world.store.seed(my_bytes);
+        fs::write(here.path("early.md"), my_bytes).unwrap();
+
+        let started_at = here.clock.load(Ordering::SeqCst);
+        let queued = Pending {
+            request_id: ulid::Ulid::new().to_string(),
+            drive: DRIVE.to_owned(),
+            op: PendingOp::Create {
+                entry_id: ulid::Ulid::new().to_string(),
+                parent_id: here.world.root.clone(),
+                name: "early.md".to_owned(),
+            },
+            content_id: cid(my_bytes),
+            size: u64::try_from(my_bytes.len()).unwrap(),
+            mtime_ms: None,
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: false,
+            domain: Some(DOMAIN.to_owned()),
+            membership: Some(0),
+            ambiguous_owner: false,
+            again: None,
+            typed: false,
+            unseen_holder: Some(UnseenHolder {
+                holder_id: None,
+                since_ms: started_at,
+                non_live_mark: None,
+            }),
+        };
+        Queue::new(here.dev._state.path().join("files-queue.json"))
+            .save([&queued])
+            .unwrap();
+
+        delete_on_server(&here.world, &holder_id);
+        here.dev._replica.entries_come_late(false);
+        here.dev._replica.pull();
+
+        // Clock did NOT advance past `UNSEEN_NO_ID_REPROBE_MS`, yet the arrived
+        // non-live row unblocks the re-probe immediately.
+        let reports = here.dev.files.flush().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome, PutOutcome::Accepted);
+        assert!(here.dev.files.pending().unwrap().is_empty());
+        assert!(live_conflict_copies(&here.world).is_empty());
+        assert_eq!(live_with(&here.world, my_bytes), 1);
     }
 }
