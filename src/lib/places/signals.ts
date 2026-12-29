@@ -51,6 +51,8 @@ import { titleOf } from "./recording-title";
 import {
   type Conflict,
   conflictsOf,
+  deletedStillHereOf,
+  driveFolderKey,
   fileName,
   folderOf,
   longOffline,
@@ -250,6 +252,7 @@ const LOOK_AGAIN_MS = 60_000;
 // because the person left the map for a moment.
 let runs: Record<string, OfflineRun> = {};
 const found = new Map<string, { atMs: number; of: string; original: Original | null }>();
+const driveFolderLinks = new Map<string, { atMs: number; link: string | null }>();
 
 let readSync: (() => Promise<void>) | null = null;
 
@@ -289,14 +292,21 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
   const tell = () => {
     const originals: Record<string, Original> = {};
     for (const [key, { original }] of found) if (original !== null) originals[key] = original;
+    const driveFolders: Record<string, string> = {};
+    for (const [key, { link }] of driveFolderLinks) if (link !== null) driveFolders[key] = link;
     const offline = vm === null ? {} : longOffline(runs, vm, Date.now());
-    say({ vm, failed, offline, originals });
+    say({ vm, failed, offline, originals, driveFolders });
   };
   const look = async (next: DrivesSyncVm) => {
     if (looking) return;
     looking = true;
-    if (await findOriginals(next)) tell();
-    looking = false;
+    try {
+      const lookedOriginals = await findOriginals(next);
+      const lookedFolders = await findDriveFolders(next);
+      if (lookedOriginals || lookedFolders) tell();
+    } finally {
+      looking = false;
+    }
   };
   const ask = async () => {
     asked += 1;
@@ -456,6 +466,41 @@ async function nodeOfFolder(domain: string, drive: string, folder: string) {
   const { entries } = await filesReadonlyListAll(domain, drive, folderOf(folder));
   const entry = entries.find(({ path }) => path === folder);
   return entry === undefined ? null : await nodeOf(domain, entry);
+}
+
+/** Resolve the map folder node of each drive with files deleted elsewhere still on disk. */
+async function findDriveFolders(vm: DrivesSyncVm): Promise<boolean> {
+  const active = new Map<string, { domain: string; drive: string }>();
+  for (const { domain, drives } of vm.domains) {
+    for (const drive of drives) {
+      if (deletedStillHereOf(domain, drive).length > 0) {
+        active.set(driveFolderKey(domain, drive), { domain, drive: drive.drive });
+      }
+    }
+  }
+  let changed = false;
+  for (const key of driveFolderLinks.keys()) {
+    if (!active.has(key)) {
+      driveFolderLinks.delete(key);
+      changed = true;
+    }
+  }
+  const before = Date.now() - LOOK_AGAIN_MS;
+  const pending = [...active.entries()].filter(([key]) => {
+    const known = driveFolderLinks.get(key);
+    return known === undefined || (known.link === null && known.atMs < before);
+  });
+  if (pending.length === 0) return changed;
+  for (const [key, { domain, drive }] of pending) {
+    try {
+      const node = await nodeOfFolder(domain, drive, "");
+      driveFolderLinks.set(key, { atMs: Date.now(), link: node?.link ?? null });
+    } catch (raw: unknown) {
+      noAnswer(raw);
+      driveFolderLinks.set(key, { atMs: Date.now(), link: null });
+    }
+  }
+  return true;
 }
 
 // ── The agents' conversations ──────────────────────────────────────────────────────────────────

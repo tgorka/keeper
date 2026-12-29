@@ -661,6 +661,71 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     expect(within(river()).queryAllByRole("button", { name: says })).toHaveLength(lines);
   });
 
+  it("opens an inline list on a folder stone for deleted-elsewhere items and runs Remove it here", async () => {
+    rig();
+    const says = "1 file deleted elsewhere is still on this computer";
+    const reason =
+      "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.";
+    const remove = vi
+      .fn<() => Promise<string | null>>()
+      .mockResolvedValueOnce(
+        '"notes/gone.md" is open in another program, so keeper did not remove it.',
+      )
+      .mockResolvedValueOnce(null);
+    const places = placesFixture(0).map((place) =>
+      place.id === "sync"
+        ? {
+            ...place,
+            ties: [
+              {
+                link: NOTES,
+                verb: "Deleted elsewhere",
+                says,
+                items: [
+                  {
+                    id: "tgdrive:main:notes/gone.md",
+                    title: "notes/gone.md",
+                    detail: reason,
+                    actLabel: "Remove it here",
+                    run: remove,
+                  },
+                ],
+              },
+            ],
+          }
+        : place,
+    );
+    await opened({ places, doc: NO_PINS });
+    await enter("Notes");
+
+    const toggle = within(river()).getByRole("button", { name: says });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    const list = within(river()).getByRole("list", { name: says });
+    expect(within(list).getByText("notes/gone.md")).toBeInTheDocument();
+    expect(within(list).getByText(reason)).toBeInTheDocument();
+
+    const removeButton = within(list).getByRole("button", {
+      name: "Remove it here: notes/gone.md",
+    });
+    fireEvent.click(removeButton);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(await within(list).findByRole("alert")).toHaveTextContent(
+      '"notes/gone.md" is open in another program, so keeper did not remove it.',
+    );
+
+    fireEvent.click(removeButton);
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+    expect(within(list).queryByRole("alert")).toBeNull();
+
+    // Pressing Escape collapses the inline list while keeping the person on the folder stone.
+    fireEvent.keyDown(list, { key: "Escape" });
+    expect(within(river()).queryByRole("list", { name: says })).toBeNull();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("leaves a place's stone for the texts of a drive's own folder, which is the root here", async () => {
     resetRequestedPlaceForTest();
     primaryViewStore.setState({ view: RIVER_VIEW });

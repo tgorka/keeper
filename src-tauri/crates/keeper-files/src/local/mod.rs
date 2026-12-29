@@ -50,6 +50,10 @@ use keeper_files_api::recording::{DOCUMENT, MANIFEST};
 use keeper_files_api::rows::{Entry, Kind, Lifecycle};
 use keeper_folder::exclude::PatternSet;
 pub use keeper_folder::platform::{dev_ino_matches_u32, dev_u32, OpenFileState};
+#[cfg(target_os = "linux")]
+pub use keeper_folder::platform::{
+    probe_open_file_state as proc_open_file_state, snapshot_open_probe as proc_snapshot_open_probe,
+};
 use keeper_folder::release::{
     release_due_at, MaterializedRow, RELEASE_BUDGET_BYTES, RELEASE_BUDGET_OBJECTS,
 };

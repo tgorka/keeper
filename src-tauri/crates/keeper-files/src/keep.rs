@@ -807,18 +807,20 @@ impl Files {
         left: &DirHandle,
         name: &OsStr,
     ) -> Option<FileSample> {
-        let mut source = dir.open_file(leaf).ok()?;
-        let meta = source.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let original = FileSample::from_metadata(&meta);
-        // A program holding it would go on writing to a file no longer
-        // there: it stays, and the next pass tries again.
+        let (_, original) = dir.file(leaf).ok()??;
+        // Probe BEFORE opening `source` so our own handle does not make a
+        // lease-based probe (`F_SETLEASE`) report the file as open. A program
+        // holding it would go on writing to a file no longer there: it stays,
+        // and the next pass tries again.
         if !matches!(
             (self.probes.open)(&dir.path().join(leaf)),
             OpenFileState::Closed
         ) {
+            return None;
+        }
+        let mut source = dir.open_file(leaf).ok()?;
+        let meta = source.metadata().ok()?;
+        if !meta.is_file() || FileSample::from_metadata(&meta) != original {
             return None;
         }
         let temp = {
@@ -929,5 +931,104 @@ impl Files {
             }
             .report(&report.drive);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use keeper_accounts_api::Role;
+    use keeper_folder::platform::OpenFileState;
+    use keeper_testkit::files::{FilesReplica, FilesServer};
+    use tempfile::TempDir;
+
+    use crate::folder::DirHandle;
+    use crate::local::Probes;
+    use crate::{Files, Layout};
+
+    /// Answers `Open` whenever this process holds any descriptor on `path`'s
+    /// `(dev, ino)` in `/proc/self/fd`, mirroring how `F_SETLEASE(F_WRLCK)`
+    /// reports our own open `source` fd as `EAGAIN` (`Open`).
+    fn self_fd_probe(path: &Path) -> OpenFileState {
+        let Ok(target) = fs::metadata(path) else {
+            return OpenFileState::Unknown;
+        };
+        let (dev, ino) = (target.dev(), target.ino());
+        let Ok(fds) = fs::read_dir("/proc/self/fd") else {
+            return OpenFileState::Unknown;
+        };
+        for entry in fds.flatten() {
+            if let Ok(meta) = fs::metadata(entry.path()) {
+                if meta.dev() == dev && meta.ino() == ino {
+                    return OpenFileState::Open;
+                }
+            }
+        }
+        OpenFileState::Closed
+    }
+
+    #[test]
+    fn copy_out_probes_before_opening_source_so_own_fd_does_not_block() {
+        let server = FilesServer::new("alpha");
+        let replica = FilesReplica::new(server, "srv", "srv.1", Role::Reviewer);
+        let state = TempDir::new().expect("state");
+        let src = TempDir::new().expect("src");
+        let dst = TempDir::new().expect("dst");
+        let files = Files::new(
+            "http://stand-in",
+            replica.source("alpha"),
+            None,
+            &Layout::under(state.path()),
+        )
+        .expect("files")
+        .with_probes(Probes {
+            open: Arc::new(self_fd_probe),
+            ..Probes::default()
+        });
+
+        let payload = b"labelled secret copied across EXDEV";
+        fs::write(src.path().join("secret.md"), payload).expect("write source");
+        let src_dir = DirHandle::open(src.path()).expect("open src dir");
+        let dst_dir = DirHandle::open(dst.path()).expect("open dst dir");
+
+        let copied = files.copy_out(
+            &src_dir,
+            OsStr::new("secret.md"),
+            &dst_dir,
+            OsStr::new("out.bin"),
+        );
+        assert!(
+            copied.is_some(),
+            "copy_out must probe before opening source so self-fd / F_SETLEASE sees Closed"
+        );
+        assert!(!src.path().join("secret.md").exists(), "source unlinked");
+        assert_eq!(
+            fs::read(dst.path().join("out.bin")).expect("read copied"),
+            payload
+        );
+
+        // When another descriptor truly holds the file open, copy_out refuses and leaves it.
+        fs::write(src.path().join("held.md"), payload).expect("write held");
+        let _held = fs::File::open(src.path().join("held.md")).expect("hold open");
+        assert!(
+            files
+                .copy_out(
+                    &src_dir,
+                    OsStr::new("held.md"),
+                    &dst_dir,
+                    OsStr::new("held-out.bin"),
+                )
+                .is_none(),
+            "copy_out must leave a file held open by another descriptor"
+        );
+        assert!(src.path().join("held.md").exists());
+        assert!(!dst.path().join("held-out.bin").exists());
     }
 }

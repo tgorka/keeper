@@ -270,6 +270,9 @@ pub enum FilesError {
     /// The file is marked private, or could not be read to tell.
     #[error("{}", keeper_private::SENTENCE)]
     Private,
+    /// A process on this device holds the file open, so keeper did not remove it.
+    #[error("\"{0}\" is open in another program, so keeper did not remove it.")]
+    Open(String),
 }
 
 impl FilesError {

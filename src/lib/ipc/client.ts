@@ -5406,6 +5406,18 @@ export async function filesHeldChoose(
   return await invoke<number>("files_held_choose", { domain, drive, path, choice, token });
 }
 
+/**
+ * Remove one file deleted elsewhere that stayed on this disk because keeper could not tell
+ * whether another program had it open.
+ */
+export async function filesRemoveDeletedHere(
+  domain: string,
+  drive: string,
+  path: string,
+): Promise<boolean> {
+  return await invoke<boolean>("files_remove_deleted_here", { domain, drive, path });
+}
+
 /** *Release now*: one release pass over every drive of the domain with a folder (119.1). */
 export async function filesReleaseNow(domain: string): Promise<void> {
   await invoke<unknown>("files_release_now", { domain });

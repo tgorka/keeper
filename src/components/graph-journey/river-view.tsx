@@ -3269,6 +3269,14 @@ export default function RiverView({
         says !== undefined && (!nativeTexts || kind !== "texts") && here.includes(link),
     );
   }, [byId, atlas, focusedId, onPlace, standing, detached, shell?.folderTexts]);
+  const [openSpokenKey, setOpenSpokenKey] = useState<string | null>(null);
+  const [busySpokenItem, setBusySpokenItem] = useState<string | null>(null);
+  const [spokenRefusal, setSpokenRefusal] = useState<{ item: string; text: string } | null>(null);
+  useEffect(() => {
+    void focusedId;
+    setOpenSpokenKey(null);
+    setSpokenRefusal(null);
+  }, [focusedId]);
 
   /** Waiting proposed texts on the current folder stone, matched by exact `(server, domain, id)` (E02-REQ-06). */
   const proposedFolders = useProposedTextsStone((s) => s.folders);
@@ -5417,18 +5425,106 @@ export default function RiverView({
                         </div>
                       )}
                       {spoken.length > 0 && (
-                        <div className="place-strip">
-                          {spoken.map(({ link, says, run }) => (
-                            <button
-                              key={link}
-                              type="button"
-                              className="place-stone-act"
-                              onClick={run}
-                            >
-                              <span className="place-stone-act-label">{says}</span>
-                              <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
-                            </button>
-                          ))}
+                        <div className="place-strip" data-spoken-strip="">
+                          {spoken.map((tie) => {
+                            const key = `${tie.link}\0${tie.verb}\0${tie.says ?? ""}`;
+                            const hasItems = (tie.items?.length ?? 0) > 0;
+                            const expanded = hasItems && openSpokenKey === key;
+                            return (
+                              <div key={key} className="place-strip-spoken">
+                                <button
+                                  type="button"
+                                  className="place-stone-act"
+                                  aria-expanded={hasItems ? expanded : undefined}
+                                  onClick={() => {
+                                    if (hasItems) {
+                                      setSpokenRefusal(null);
+                                      setOpenSpokenKey((prev) => (prev === key ? null : key));
+                                    } else {
+                                      tie.run?.();
+                                    }
+                                  }}
+                                >
+                                  <span className="place-stone-act-label">{tie.says}</span>
+                                  <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
+                                </button>
+                                {expanded && tie.items !== undefined && (
+                                  // biome-ignore lint/a11y/noStaticElementInteractions: Escape collapses the open inline list on the folder stone.
+                                  <div
+                                    className="place-strip-spoken-panel"
+                                    onKeyDown={(event) => {
+                                      if (event.key !== "Escape" || event.defaultPrevented) return;
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      setOpenSpokenKey(null);
+                                    }}
+                                  >
+                                    <ul
+                                      aria-label={tie.says}
+                                      className="place-strip-spoken-list"
+                                      data-spoken-list=""
+                                    >
+                                      {tie.items.map((item) => (
+                                        <li key={item.id} className="place-strip-spoken-item">
+                                          <div className="place-strip-spoken-words">
+                                            <span className="place-strip-spoken-path">
+                                              {item.title}
+                                            </span>
+                                            <span className="place-strip-spoken-detail">
+                                              {item.detail}
+                                            </span>
+                                            {spokenRefusal?.item === item.id && (
+                                              <p role="alert" className="place-stone-refusal">
+                                                {spokenRefusal.text}
+                                              </p>
+                                            )}
+                                          </div>
+                                          <button
+                                            type="button"
+                                            className="place-stone-act"
+                                            disabled={busySpokenItem === item.id}
+                                            aria-label={`${item.actLabel}: ${item.title}`}
+                                            onClick={() => {
+                                              setSpokenRefusal(null);
+                                              setBusySpokenItem(item.id);
+                                              void item
+                                                .run()
+                                                .then(
+                                                  (why) => {
+                                                    if (why !== null) {
+                                                      setSpokenRefusal({
+                                                        item: item.id,
+                                                        text: why,
+                                                      });
+                                                    }
+                                                  },
+                                                  (raw: unknown) => {
+                                                    logFailure("river.spokenItem")(raw);
+                                                    setSpokenRefusal({
+                                                      item: item.id,
+                                                      text: "That did not work. Try again.",
+                                                    });
+                                                  },
+                                                )
+                                                .finally(() => {
+                                                  setBusySpokenItem((cur) =>
+                                                    cur === item.id ? null : cur,
+                                                  );
+                                                });
+                                            }}
+                                          >
+                                            <span className="place-stone-act-label">
+                                              {item.actLabel}
+                                            </span>
+                                          </button>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                       {feature !== null && places.inFolder !== null && (

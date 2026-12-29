@@ -3598,6 +3598,125 @@ fn s1193_n4_a_delete_held_for_an_unknown_open_state_is_named() {
     assert!(problems(&reports, DRIVE).is_empty(), "and the line with it");
 }
 
+/// Story 0.5 (`E00-REQ-12`): when a remotely deleted file stays on disk only
+/// because the probe answers `Unknown`, `remove_deleted_here` removes it on
+/// explicit user request, prunes emptied deleted folders, and clears the
+/// cached `WriteBackVm` line; it still refuses when the file is `Open`, when
+/// local bytes changed, when the entry is still `Live`, or on bad paths.
+#[test]
+fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    // 1. Live entry is never removed by `remove_deleted_here`.
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("live entry returns false"),
+        "a live entry must not be removed"
+    );
+    assert!(b.path("notes/sub/d.md").exists());
+
+    // 2. Traversal and empty paths are refused by `keeper-paths`.
+    assert!(matches!(
+        b.files.remove_deleted_here(DRIVE, "../escape.md"),
+        Err(keeper_files::FilesError::PathRefused(_))
+    ));
+    assert!(matches!(
+        b.files.remove_deleted_here(DRIVE, ""),
+        Err(keeper_files::FilesError::PathRefused(_))
+    ));
+
+    // Delete the file and its enclosing folders on A, then sync B under OpenUnknown.
+    fs::remove_dir_all(a.path("notes")).expect("a deletes notes/sub/d.md and parents");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let reports = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held under OpenUnknown");
+    assert!(problems(&reports, DRIVE)
+        .contains(&("notes/sub/d.md".to_owned(), WriteBackProblem::OpenUnknown)));
+
+    // 3. Definitively Open is still refused even on explicit user override.
+    b.knobs.open.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(
+            b.files.remove_deleted_here(DRIVE, "notes/sub/d.md"),
+            Err(keeper_files::FilesError::Open(ref p)) if p == "notes/sub/d.md"
+        ),
+        "must refuse Open"
+    );
+    assert!(b.path("notes/sub/d.md").exists(), "open file stays on disk");
+    b.knobs.open.store(false, Ordering::SeqCst);
+
+    // 4. Explicit override under OpenUnknown removes the file, prunes deleted empty
+    // parent folders, and `clear_open_unknown` clears the cached card immediately.
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("remove under OpenUnknown"),
+        "expected removal"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+    assert!(
+        !b.path("notes/sub").exists() && !b.path("notes").exists(),
+        "emptied deleted parent folders pruned"
+    );
+    let cards = wb_b.cards();
+    keeper_files::writeback::clear_open_unknown(&cards, DRIVE, "notes/sub/d.md");
+    assert!(
+        cards
+            .lock()
+            .expect("cards")
+            .get(DRIVE)
+            .is_none_or(|card| card.problems.is_empty()),
+        "OpenUnknown line cleared from cached WriteBackVm immediately"
+    );
+    // Idempotent once gone.
+    assert!(!b
+        .files
+        .remove_deleted_here(DRIVE, "notes/sub/d.md")
+        .expect("already removed returns false"));
+}
+
+/// Story 0.5: `remove_deleted_here` never deletes a file whose local bytes were
+/// edited after it was seen (a local edit beats a remote delete).
+#[test]
+fn s05_remove_deleted_here_keeps_locally_modified_file() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    fs::remove_file(a.path("notes/sub/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists());
+
+    // Person edits the file locally before clicking "Remove it here".
+    fs::write(b.path("notes/sub/d.md"), b"person edited this locally").expect("local edit");
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("refuse modified without error"),
+        "modified local file must not be removed"
+    );
+    assert_eq!(
+        fs::read(b.path("notes/sub/d.md")).expect("read edited"),
+        b"person edited this locally"
+    );
+}
+
 /// What Finder writes: a `.DS_Store` (`\0\0\0\x01Bud1`…), an AppleDouble
 /// (`00 05 16 07`…) and an empty folder icon `Icon\r`.
 const DS_STORE: &[u8] = b"\x00\x00\x00\x01Bud1\x00\x00\x10\x00finder";
