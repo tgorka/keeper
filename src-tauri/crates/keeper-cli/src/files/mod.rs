@@ -1193,7 +1193,7 @@ fn command_place(command: &Command) -> (Value, bool) {
         | Command::Materialize { at }
         | Command::Dehydrate { at } => (
             json!({"drive": at.drive, "entry": at.entry, "path": at.path}),
-            true,
+            false,
         ),
         Command::Check {
             drive,
