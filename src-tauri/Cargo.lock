@@ -4760,6 +4760,7 @@ dependencies = [
  "keeper-wire",
  "keeper-wire-api",
  "keyring",
+ "libc",
  "rusqlite",
  "rustix",
  "serde",

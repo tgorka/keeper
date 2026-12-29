@@ -169,7 +169,19 @@ impl VolumeMarker {
     /// Refuses to overwrite a marker this build does not understand — a newer
     /// schema version, or one that will not parse. Downgrading a volume by
     /// running an older keeper against it is not a recoverable mistake.
+    ///
+    /// Its name is flushed too before anybody goes by it: whoever remembers the
+    /// volume does so on another disk, and a stop of the system that took the
+    /// name from this one would leave the volume away for good.
     pub fn write(mount_root: &Path, marker: &Self) -> Result<()> {
+        Self::write_flushing(mount_root, marker, &mut sync_dir)
+    }
+
+    fn write_flushing(
+        mount_root: &Path,
+        marker: &Self,
+        flush: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<()> {
         // `read` propagates a parse failure, so a corrupt marker is refused
         // here too rather than being quietly replaced.
         if let Some(existing) = Self::read(mount_root)? {
@@ -210,6 +222,13 @@ impl VolumeMarker {
         // hands back is dropped, so a failed rename litters nothing.
         tmp.persist(&path)
             .map_err(|err| FolderError::io("publish volume marker", &path, err.error))?;
+        // The marker's own folder may be new as well.
+        for dir in [dir.as_path(), mount_root] {
+            if let Err(error) = flush(dir) {
+                // Not every volume can: it is marked all the same.
+                tracing::debug!(%error, "a volume marker's folder was not flushed");
+            }
+        }
         Ok(())
     }
 
@@ -401,6 +420,17 @@ fn relax_marker_permissions(file: &std::fs::File) -> std::io::Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(0o644))
 }
 
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Windows has no folder to flush through a file handle.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn relax_marker_permissions(_file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
@@ -436,6 +466,29 @@ mod tests {
 
         assert_eq!(read, marker);
         assert!(VolumeMarker::is_present(root.path()));
+    }
+
+    /// The marker has its name, in a folder that has its own, on the disk by the
+    /// time it is said to be written; a volume that cannot flush is marked too.
+    #[test]
+    fn a_written_marker_is_flushed_with_its_name() {
+        for fails in [false, true] {
+            let root = temp_root();
+            let marker = VolumeMarker::new("Field Drive", NOW);
+            let mut flushed = Vec::new();
+            VolumeMarker::write_flushing(root.path(), &marker, &mut |dir| {
+                assert!(VolumeMarker::is_present(root.path()), "it has its name");
+                flushed.push(dir.to_path_buf());
+                match fails {
+                    true => Err(std::io::ErrorKind::Unsupported.into()),
+                    false => sync_dir(dir),
+                }
+            })
+            .expect("write");
+            let own = root.path().join(MARKER_DIR);
+            assert_eq!(flushed, [own, root.path().to_path_buf()]);
+            assert_eq!(VolumeMarker::read(root.path()).expect("read"), Some(marker));
+        }
     }
 
     #[test]

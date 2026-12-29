@@ -19,6 +19,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { journeyOpenWindow } from "@/lib/ipc/client";
 import { openFilesPrefStore, resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
+import { itsTurn } from "@/test/letter-turn";
 import { findNodes, RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
 import {
   type RiverTransport,
@@ -272,6 +273,7 @@ describe("0.14.2 right-click context menus everywhere (E04-REQ-08)", () => {
     // Modal guard (review H1-R): keys inside the dialog never open the inspector behind it, and the
     // map is inert while the dialog is open.
     fireEvent.keyDown(dialog, { key: "i" });
+    await itsTurn();
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     expect(document.querySelector(".journey-body")?.hasAttribute("inert")).toBe(true);
   });

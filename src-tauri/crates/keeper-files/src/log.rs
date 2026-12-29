@@ -32,7 +32,7 @@ pub enum LogSent {
     /// The drive already holds these exact bytes: nothing was sent.
     Unchanged,
     /// The log was put.
-    Sent(PutReport),
+    Sent(Box<PutReport>),
 }
 
 /// The log's file name in the reserved drive: `<device id>.log`.
@@ -106,7 +106,7 @@ impl Files {
             path: name,
         };
         let report = self.put(bundle, &target, &mut |_| {})?;
-        Ok(LogSent::Sent(report))
+        Ok(LogSent::Sent(Box::new(report)))
     }
 }
 

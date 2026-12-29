@@ -2942,8 +2942,12 @@ export default function RiverView({
     return going;
   };
   /** The file itself, as its own press opens it, over the stone of a feature it is a row of. */
-  const goFile = async (link: string, through: string | null) => {
+  const goFile = async (
+    { link, sure }: Extract<PlaceTarget, { to: "file" }>,
+    through: string | null,
+  ) => {
     const asked = walk.press();
+    if (sure && !(await sure())) return;
     const state = await places.links.read(link);
     if (asked !== walk.ticket()) return;
     if (typeof state === "string") {
@@ -3024,7 +3028,7 @@ export default function RiverView({
         void goLink(target.link, through);
         return;
       case "file":
-        void underWay(goFile(target.link, through));
+        void underWay(goFile(target, through));
         return;
       case "place":
         target.first?.();
@@ -3037,11 +3041,14 @@ export default function RiverView({
         setRefusal(null);
         setOpened(target.what);
         return;
+      case "delete":
+        setActionDialog(target.request);
+        return;
       case "under":
         walk.toUnder();
         return;
       case "elsewhere":
-        target.run();
+        target.run(through);
     }
   };
   /** The row picked on a feature's stone: what a target there is left through. */
@@ -3417,7 +3424,7 @@ export default function RiverView({
   const onPlacesKey = (key: PlaceKey | MapLetter) => {
     switch (key.type) {
       case "inspector":
-        setInspector(!inspectorOpen);
+        if (found !== null || placeHere === null || saved !== null) setInspector(!inspectorOpen);
         return;
       case "light":
         ambience.cycleLight();
@@ -3450,16 +3457,6 @@ export default function RiverView({
         (places.flags[key.slot]?.reading.press ?? (() => goFlag(key.slot)))();
     }
   };
-
-  const doesNow = useRef(onPlacesKey);
-  // What opened over the map while a letter waited has the keys now. The flags are the flags everywhere, but on a map that is gone.
-  doesNow.current = (key) => {
-    if (!mountedRef.current) return;
-    if (key.type === "flag" || !(covered || modalOpen || listing)) onPlacesKey(key);
-  };
-  /** The map takes `event`. A letter may wait a moment first (`lib/typed-ahead.ts`), and then does what it means there and then. */
-  const takeKey = (event: globalThis.KeyboardEvent, key: PlaceKey | MapLetter) =>
-    onceSure(event, () => doesNow.current(key));
 
   /**
    * From the answer to the stone it stands over. When a feature stood between them that is somewhere
@@ -4054,6 +4051,29 @@ export default function RiverView({
     setInspector(true);
   };
 
+  type LaterKey = PlaceKey | MapLetter | { type: "inspect-found"; id: string };
+  const doesNow = useRef<(key: LaterKey) => void>(() => {});
+  // What opened over the map while a letter waited has the keys now. The flags are the flags everywhere, unless the shell, a modal or a room's question covers the map.
+  doesNow.current = (key) => {
+    if (!mountedRef.current) return;
+    if (key.type === "flag") {
+      if (!(shellCovered || mapModal || rooms?.asks?.())) onPlacesKey(key);
+      return;
+    }
+    if (covered || modalOpen || listing) return;
+    if (key.type === "inspect-found") {
+      const live = found?.hits.find((one) => one.id === key.id);
+      if (live === undefined) return;
+      if (inspectorOpen && live.id === picked?.id) setInspector(false);
+      else inspectFound(live);
+      return;
+    }
+    onPlacesKey(key);
+  };
+  /** The map takes `event`. A letter may wait a moment first (`lib/typed-ahead.ts`), and then does what it means there and then. */
+  const takeKey = (event: globalThis.KeyboardEvent, key: LaterKey) =>
+    onceSure(event, () => doesNow.current(key));
+
   const openContextMenu = (
     event: MouseEvent<HTMLElement>,
     label: string,
@@ -4222,7 +4242,7 @@ export default function RiverView({
           setPickedId,
           openViewer,
           newWindow,
-          inspectFound,
+          inspectFound: (hit) => takeKey(event.nativeEvent, { type: "inspect-found", id: hit.id }),
           endSearch: search.end,
           focusFound,
           setInspector,

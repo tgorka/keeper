@@ -16,7 +16,7 @@ import {
   OFFLINE_AFTER_MS,
   type OfflineRun,
   offlineRuns,
-  originalsOf,
+  originalOf,
   stateWords,
   syncReading,
 } from "./sync-state";
@@ -171,16 +171,32 @@ describe("the reading of every drive", () => {
 });
 
 describe("a conflict copy's name", () => {
-  // What `keeper_paths::conflict::originals_of` answers for the same names.
   it.each([
-    ["a.sync-conflict-20260101-000000-mac.txt", ["a.txt", "a"]],
-    ["dir/sub/a.sync-conflict-20260101-000000-mac-2.txt", ["dir/sub/a.txt", "dir/sub/a"]],
-    ["Makefile.sync-conflict-20260101-000000-mac", ["Makefile"]],
-    ["a.sync-conflict-20260101-000000-my.box", ["a.box", "a"]],
-    ["plain.txt", []],
-    [".sync-conflict-20260101-000000-mac.txt", []],
-  ])("leads from %s to its original", (copy, originals) => {
-    expect(originalsOf(copy)).toEqual(originals);
+    ["a.sync-conflict-20260101-000000-mac.txt", "a.txt"],
+    ["dir/sub/a.sync-conflict-20260101-000000-mac-2.txt", "dir/sub/a.txt"],
+    ["dir.d/a.page.sync-conflict-20260101-000000-ana.9f8e7d6c-2.html", "dir.d/a.page.html"],
+    [".bashrc.sync-conflict-20260101-000000-mac", ".bashrc"],
+    // An ending can be nothing but hexadecimal digits, and shorter than what ends an id.
+    ["harbor.sync-conflict-20260101-000000-ana.9f8e7d6c.db", "harbor.db"],
+    // What ends the id of a device is no ending of the file, also where the id was too long for a name.
+    ["Makefile.sync-conflict-20260101-000000-ana.9f8e7d6c", "Makefile"],
+    ["Makefile.sync-conflict-20260101-000000-ana.9f8e7d6c-2", "Makefile"],
+    ["Makefile.sync-conflict-20260101-000000-01kxharborofaverylongname.5e6f7a", "Makefile"],
+    ["Makefile.sync-conflict-20260101-000000-01kxharborofaverylongname.5e6f7a-12", "Makefile"],
+    // One id stands in a name: what follows it is the file's ending, though it looks like another.
+    ["backup.sync-conflict-20261221-101500-ana.9f8e7d6c.20261228", "backup.20261228"],
+    ["backup.sync-conflict-20261221-101500-ana.9f8e7d6c-2.20261228", "backup.20261228"],
+    ["core.sync-conflict-20261221-101500-ana.9f8e7d6c.deadbeef", "core.deadbeef"],
+    [
+      "core.sync-conflict-20261221-101500-01kxharborofaverylongname.5e6f7a.deadbeef",
+      "core.deadbeef",
+    ],
+    ["harbor.sync-conflict-20261221-101500-ana.9f8e7d6c.workbook", "harbor.workbook"],
+    ["plain.txt", null],
+    [".sync-conflict-20260101-000000-mac.txt", null],
+    ["dir/.sync-conflict-20260101-000000-mac.txt", null],
+  ])("leads from %s to its original", (copy, original) => {
+    expect(originalOf(copy)).toBe(original);
   });
 
   it("says when it was made", () => {

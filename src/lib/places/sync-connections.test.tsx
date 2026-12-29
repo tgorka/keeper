@@ -31,6 +31,8 @@ import {
   runsFixture,
 } from "@/test/connections-fixture";
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
+import { followedStore } from "./followed";
+import { owe } from "./owed-deletes";
 import { publishedStore, showPlaces } from "./published";
 import { SyncPlace, syncVm } from "./sync";
 import { followedOf } from "./sync-connections";
@@ -309,6 +311,13 @@ describe("on the map", () => {
     await vi.waitFor(() => expect(place()?.face.note).toBe("Asked for a run of code in alpha."));
     expect(place()?.within?.(["alpha"])?.face.note).toBe("Asked for a run of code in alpha.");
     expect(place()?.within?.(["beta"])?.face.note).toBeNull();
+
+    // The rows of a file in two versions are made anew when a delete is sent, and when it is answered.
+    const { versions } = followedStore.getState();
+    const entry = { id: "e-2", revision: "3" };
+    act(() => owe({ server: "https://hq.example", domain: "alpha", entry }, "deleted", () => {}));
+    expect(versions).not.toBeNull();
+    expect(followedStore.getState().versions).not.toBe(versions);
     unmount();
     expect(ipc.connectionsUnsubscribe).toHaveBeenCalledWith("s1");
     expect(place()).toBeUndefined();

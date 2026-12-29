@@ -904,7 +904,7 @@ struct A2uiOwned {
 /// side, the windows keeperd started have [`WINDOW_EXIT_WITHIN`], and the stores close.
 /// Of those the inner core and the A2UI opening ([`A2UI_STOP_WAIT`]) with
 /// [`A2UI_FLUSH`] behind them go beside the uploads, the drives and the index
-/// ([`UPLOAD_STOP_WAIT`]); then come [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`]. A stage
+/// ([`UPLOAD_STOP_WAIT`]) with [`FILES_END_WITHIN`] behind them; then come [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`]. A stage
 /// cut short only keeps the lock.
 pub const STOP_WITHIN: Duration = Duration::from_secs(40);
 
@@ -944,6 +944,12 @@ async fn flush_a2ui<T: Send + 'static, E: Send + 'static>(
 /// opening to see the stop (a compose already under way finishes inside
 /// it), within [`STOP_WITHIN`].
 const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the stop waits for the disks to take what keeper wrote in the drives'
+/// folders ([`crate::drives::end_whole`]): this long at least, and longer where the
+/// uploads and the drives have left it time.
+const FILES_END_WITHIN: Duration = Duration::from_secs(2);
+const FILES_END_AT_MOST: Duration = Duration::from_secs(5);
 
 /// How long the stop waits for the agents server to close its replicas
 /// before it hands back the lock. Past it the stop goes on, and the lock is
@@ -1924,10 +1930,12 @@ impl Headless {
             // exits (INV-1), and keeperd lets its runtime go at once.
             inner_quit.send_replace(true);
             let panels = stop_panels(deadline, inner_tasks, &a2ui);
+            let ends = hq.as_ref().map(DaemonHq::hq);
             let drivers = stop_drivers_with(
                 deadline,
                 driver_wait,
                 drives,
+                ends,
                 &window_host,
                 &subscriptions,
                 || stop_search(inner),
@@ -2073,11 +2081,14 @@ struct DriversStop {
 /// close. One still running past the bound keeps the data directory's lock until keeperd
 /// exits. The drives' drivers and `Core::stop_search` (search index + private warmer)
 /// end alongside within the same bound; if `stop_search` does not confirm join, replica
-/// teardown is skipped and the lock stays held until keeperd exits.
+/// teardown is skipped and the lock stays held until keeperd exits. Then, whether the
+/// search has joined or not, the disks take what keeper wrote in the drives' folders of
+/// `ends`, and that is noted.
 async fn stop_drivers_with<S>(
     deadline: tokio::time::Instant,
     bound: Duration,
     drives: Arc<Drives>,
+    ends: Option<Arc<keeper_hq_client::Hq>>,
     window_host: &WindowHost,
     subscriptions: &Subscriptions,
     stop_search: S,
@@ -2088,6 +2099,7 @@ where
     subscriptions.end_all();
     window_host.uploads().cancel_all();
     let by = until(deadline, bound);
+    let files_by = until(deadline, bound + FILES_END_WITHIN);
     let search = stop_search();
     let (uploads_stopped, drives_stopped, search_result) = tokio::join!(
         async {
@@ -2127,8 +2139,20 @@ where
     if !drives_stopped {
         tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
     }
+    let mut still_running = !uploads_stopped || !drives_stopped || !search_joined;
+    // Only what has ended can be whole: an upload or a drives pass still at work may write
+    // in the folders. The search writes nothing there.
+    if let Some(ends) = ends.filter(|_| uploads_stopped && drives_stopped) {
+        let left = files_by.saturating_duration_since(tokio::time::Instant::now());
+        let within = left.min(FILES_END_AT_MOST);
+        let whole = tokio::task::spawn_blocking(move || crate::drives::end_whole(&ends, within));
+        if tokio::time::timeout_at(files_by, whole).await.is_err() {
+            tracing::warn!(target: "keeper::daemon", "files: the disks did not take all in time; the next start of the system looks at the files");
+            still_running = true;
+        }
+    }
     DriversStop {
-        still_running: !uploads_stopped || !drives_stopped || !search_joined,
+        still_running,
         search_joined,
     }
 }
@@ -2677,15 +2701,16 @@ mod flush_tests {
     use std::time::Duration;
 
     use super::{
-        flush_a2ui, Flushed, A2UI_FLUSH, A2UI_STOP_WAIT, FRONT_WITHIN, HQ_STOP_WITHIN,
-        SETTLE_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT, WINDOW_EXIT_WITHIN,
+        flush_a2ui, Flushed, A2UI_FLUSH, A2UI_STOP_WAIT, FILES_END_WITHIN, FRONT_WITHIN,
+        HQ_STOP_WITHIN, SETTLE_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT, WINDOW_EXIT_WITHIN,
     };
 
     /// Every stage at its longest, in the order the stop runs them, is inside the whole
     /// bound: none is left without its time because another took all of its own.
     #[test]
     fn every_stage_of_a_stop_has_its_time_whatever_the_others_take() {
-        let before_the_replicas = (A2UI_STOP_WAIT + A2UI_FLUSH).max(UPLOAD_STOP_WAIT);
+        let before_the_replicas =
+            (A2UI_STOP_WAIT + A2UI_FLUSH).max(UPLOAD_STOP_WAIT + FILES_END_WITHIN);
         let stores = before_the_replicas + HQ_STOP_WITHIN + SETTLE_WITHIN;
         assert!(FRONT_WITHIN + stores.max(WINDOW_EXIT_WITHIN) <= STOP_WITHIN);
     }

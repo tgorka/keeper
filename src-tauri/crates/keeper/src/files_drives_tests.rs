@@ -184,7 +184,7 @@ pub(crate) fn device_using(world: &World, client: &str, pins: Option<DeviceUse>)
     let now = Arc::new(AtomicI64::new(T0));
     let clock = Arc::clone(&now);
     // The open probe the shell gives `keeper-files` on this platform
-    // (`files_readonly_ipc::open`): libproc on macOS, the default elsewhere —
+    // (`keeper_daemon::ports::probes`): libproc on macOS, the default elsewhere —
     // on Linux the same `/proc` walk, its report kept for the test to read.
     #[cfg(target_os = "linux")]
     let walks = Walks::default();
@@ -192,7 +192,7 @@ pub(crate) fn device_using(world: &World, client: &str, pins: Option<DeviceUse>)
         clock: Arc::new(move || clock.load(Ordering::SeqCst)),
         space: Arc::new(|_| Ok(u64::MAX)),
         #[cfg(target_os = "macos")]
-        open: Arc::new(crate::macos_open_probe::probe_open_file_state),
+        open: keeper_daemon::ports::probes().open,
         #[cfg(target_os = "linux")]
         open: {
             let walks = Arc::clone(&walks);

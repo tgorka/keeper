@@ -6,6 +6,7 @@
  * root protection, and delete planning / execution (recursive folder deletion via desktop shell +
  * non-empty folder refusal when shell is absent).
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
@@ -22,15 +23,20 @@ import {
 } from "@/lib/drive-filing";
 import { type Inbox, type InboxItem, inboxOf, workOn } from "@/lib/drive-inbox";
 import {
+  AsksAnew,
   addDriveFiles,
+  CHANGED_MEANWHILE,
   createDriveFile,
   createDriveFolder,
   deleteJourneyNode,
+  type FileToDelete,
   makeVariant,
+  NO_REVISION,
   normalizeSingleName,
   type PickedFile,
   planDeleteJourneyNode,
   renameJourneyNode,
+  STAYS_OTHER,
   saveFileText,
   utf8ToBase64,
   withKeptExtension,
@@ -608,6 +614,174 @@ describe("drive-actions operations", () => {
     // Without desktop shell, non-empty folders return a refusal instead of attempting single-entry delete.
     const webPlan = await planDeleteJourneyNode(client, DOMAIN, colNode);
     expect(webPlan.refusal).toMatch(/not empty/i);
+  });
+
+  describe("of a file the person was shown", () => {
+    const stays = "“week 1.md” stays.";
+    const path = "plans/week 1.sync-conflict-20261221-101500-mac2.md";
+    const question = "Delete “The version that was on mac2” of “week 1.md”?";
+    /** As Rust really sends them, which its own tests hold against the same file. */
+    const refusals: Record<string, { sentence: string; reason: string }> = JSON.parse(
+      readFileSync("src-tauri/crates/keeper-files/tests/integration/refused_deletes.json", "utf8"),
+    );
+    const shellOf = (): JourneyFilesShell => ({
+      rename: vi.fn(),
+      deletePlan: vi.fn(async () => ({
+        question: `Delete “${path}”?`,
+        detail: "It is deleted from the drive “main”.",
+        confirm: "Delete",
+        refusal: null,
+      })),
+      delete: vi.fn(async () => undefined),
+    });
+    const fileOf = (more: { bare?: boolean; revision?: string } = {}) => ({
+      entryId: "e-2",
+      drive: "main",
+      path,
+      name: "week 1",
+      revision: "3",
+      bare: true,
+      question,
+      check: vi.fn<FileToDelete["check"]>(async () => ({ stays })),
+      sent: vi.fn(),
+      ...more,
+    });
+    const target = { server: DOMAIN.server, domain: DOMAIN.domain };
+    /** What the core was asked, and answered with `answers` by operation; anything else is a fault. */
+    const coreOf = (answers: Record<string, () => unknown>) => {
+      const calls: { op: string; input: unknown }[] = [];
+      const client = stubClient((op, input) => {
+        calls.push({ op, input });
+        if (!(op in answers)) throw new Error(`unexpected ${op}`);
+        return answers[op]();
+      });
+      return { calls, client };
+    };
+    const theDelete = {
+      op: "files.delete",
+      input: { target, entry: "e-2", expected_revision: "3" },
+    };
+
+    it("takes that entry at that revision, and asks each time whether it may", async () => {
+      const { calls, client } = coreOf({ "files.delete": () => ({ outcome: "accepted" }) });
+      const [shell, file] = [shellOf(), fileOf()];
+      const node = makeNode({ id: "entry tgdrive e-2" });
+
+      const plan = await planDeleteJourneyNode(client, DOMAIN, node, shell, file);
+      expect(plan).toMatchObject({ question, refusal: null });
+      expect(plan.detail).toBe(`It is deleted from the drive “main”. ${stays}`);
+      // The other version went while the question stood, or another one stays than was said.
+      const answer = () => deleteJourneyNode(client, DOMAIN, node, plan, shell, file);
+      file.check.mockResolvedValueOnce({ refusal: "It is the last." });
+      await expect(answer()).rejects.toThrow("It is the last.");
+      file.check.mockResolvedValueOnce({ stays: "“The version from this device” stays." });
+      await expect(answer()).rejects.toThrow(new AsksAnew(STAYS_OTHER));
+      expect(calls).toEqual([]);
+      expect(await answer()).toMatchObject({ proposed: false });
+      // There is nothing of it on the map to take away, and nothing to look up; by its path it is never deleted.
+      expect(calls).toEqual([theDelete]);
+      expect(shell.delete).not.toHaveBeenCalled();
+      expect(file.sent.mock.calls).toEqual([["asked"], ["deleted"]]);
+
+      file.check.mockResolvedValue({ refusal: "It is the last." });
+      const refused = await planDeleteJourneyNode(client, DOMAIN, node, shell, file);
+      expect(refused).toMatchObject({ question, refusal: "It is the last." });
+    });
+
+    it("never takes what its node stands for by now, and leaves that node on the map", async () => {
+      const node = makeNode({ id: "n-2" });
+      const answers = (entry_id: string) => ({
+        "graph.view_node": () =>
+          makeView({ node, locator: { entry_id } as never, incoming_total: 4 }),
+        "files.delete": () => ({ outcome: "accepted" }),
+        "graph.edit": () => ({ ok: true, kept: true }),
+      });
+      const run = async (entry: string) => {
+        const { calls, client } = coreOf(answers(entry));
+        const [shell, file] = [shellOf(), fileOf({ bare: false })];
+        const plan = await planDeleteJourneyNode(client, DOMAIN, node, shell, file);
+        const done = await deleteJourneyNode(client, DOMAIN, node, plan, shell, file);
+        expect(done.isOtherNode ?? false).toBe(entry !== "e-2");
+        expect(shell.delete).not.toHaveBeenCalled();
+        expect(calls.find(({ op }) => op === "files.delete")).toEqual(theDelete);
+        return { detail: plan.detail, asked: calls.map(({ op }) => op) };
+      };
+      const own = await run("e-2");
+      expect(own.detail).toContain("4 other items link to it");
+      expect(own.asked).toEqual(["graph.view_node", "files.delete", "graph.edit"]);
+      const other = await run("e-1");
+      expect(other.detail).not.toContain("link to it");
+      expect(other.asked).toEqual(["graph.view_node", "files.delete"]);
+    });
+
+    /** The file asked about, and the answer to a yes, where the drive answers with `error`. */
+    const refusedWith = async (error: unknown) => {
+      const { client } = coreOf({
+        "files.delete": () => {
+          throw error;
+        },
+      });
+      const file = fileOf();
+      const node = makeNode({ id: "entry tgdrive e-2" });
+      const plan = await planDeleteJourneyNode(client, DOMAIN, node, shellOf(), file);
+      return { file, answer: () => deleteJourneyNode(client, DOMAIN, node, plan, shellOf(), file) };
+    };
+
+    it("says that it was changed where the file is at another revision by then", async () => {
+      const { file, answer } = await refusedWith(refusals["a newer revision"]);
+      // Only the server knows of it so far.
+      await expect(answer()).rejects.toThrow(CHANGED_MEANWHILE);
+      expect(file.sent.mock.calls).toEqual([["asked"], ["refused"]]);
+      // The listing knows: it changed, or something of it waits here.
+      file.check.mockResolvedValueOnce({ stays }).mockResolvedValueOnce({ refusal: "It waits." });
+      await expect(answer()).rejects.toThrow("It waits.");
+      file.check.mockResolvedValueOnce({ stays }).mockRejectedValueOnce(new Error("offline"));
+      await expect(answer()).rejects.toThrow(CHANGED_MEANWHILE);
+    });
+
+    it.each([
+      "offline",
+      "forbidden",
+      "under review",
+      "changed in the drive's folder",
+      "gone",
+    ])("says in a person's words that nothing was done: %s", async (name) => {
+      const { sentence, ...error } = refusals[name];
+      const { file, answer } = await refusedWith(error);
+      await expect(answer()).rejects.toThrow(new Error(sentence));
+      expect(file.sent.mock.calls).toEqual([["asked"], ["refused"]]);
+    });
+
+    it.each([
+      ["no answer came", refusals.unanswered],
+      ["the window lost its service", new Error("the service went away")],
+      ["nobody can read what came", { ...refusals.offline, code: "INTERNAL", reason: "row" }],
+    ])("never says that nothing was done where %s", async (_, error) => {
+      const { file, answer } = await refusedWith(error);
+      await expect(answer()).rejects.toThrow(new Error(refusals.unanswered.sentence));
+      // It stays owed.
+      expect(file.sent.mock.calls).toEqual([["asked"]]);
+    });
+
+    it("asks nothing without a revision, and says what else keeps it", async () => {
+      const node = makeNode({ id: "entry tgdrive e-2" });
+      const { calls, client } = coreOf({
+        "files.delete": () => ({ outcome: "refused", refused: "Only its owner may." }),
+      });
+      const old = fileOf({ revision: "" });
+      const plan = await planDeleteJourneyNode(client, DOMAIN, node, undefined, old);
+      expect(plan).toMatchObject({ question, refusal: NO_REVISION });
+      await expect(deleteJourneyNode(client, DOMAIN, node, plan, undefined, old)).rejects.toThrow(
+        NO_REVISION,
+      );
+      expect(calls).toEqual([]);
+      const file = fileOf();
+      const its = await planDeleteJourneyNode(client, DOMAIN, node, undefined, file);
+      await expect(deleteJourneyNode(client, DOMAIN, node, its, undefined, file)).rejects.toThrow(
+        "Only its owner may.",
+      );
+      expect(file.sent.mock.calls).toEqual([["asked"], ["refused"]]);
+    });
   });
 
   it("surfaces graph.edit refusals and protects root collections from rename or delete", async () => {

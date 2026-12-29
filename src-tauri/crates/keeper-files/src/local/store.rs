@@ -9,7 +9,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use crate::moved::NamedPlaces;
 use crate::FilesError;
 
-const LOCAL_STORE_SCHEMA_VERSION: i64 = 3;
+const LOCAL_STORE_SCHEMA_VERSION: i64 = 4;
 pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
 /// How long between two looks at a store that another opener is creating.
 const BUSY_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
@@ -290,6 +290,14 @@ pub(crate) fn install_busy_handler(conn: &mut rusqlite::Connection) -> rusqlite:
     }))
 }
 
+/// A transaction of `conn` that writes. It has the store from the beginning: one that reads
+/// first is turned away at once, however long it would wait, if another handle wrote since.
+pub(super) fn to_write(
+    conn: &rusqlite::Connection,
+) -> Result<rusqlite::Transaction<'_>, FilesError> {
+    rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)
+}
+
 impl LocalStore {
     /// Open (creating the parent directory and the schema) the store at `path`.
     ///
@@ -314,6 +322,7 @@ impl LocalStore {
                 "search_too_long".to_owned(),
             )));
         }
+        let written = Self::last_written(path);
         let owner_epoch = crate::read_only::current_cache_epoch();
         let mut conn = rusqlite::Connection::open(path).map_err(db_err)?;
         if keeper_private::deadline_over() {
@@ -360,7 +369,7 @@ impl LocalStore {
             if keeper_private::deadline_over() {
                 break Err(too_long());
             }
-            match Self::prepare(&conn) {
+            match Self::prepare(&conn, written) {
                 Ok(()) => break Ok(()),
                 Err(error) => {
                     if keeper_private::deadline_over() {
@@ -398,8 +407,19 @@ impl LocalStore {
         })
     }
 
+    /// When the store at `path`, or its log, was written last.
+    fn last_written(path: &Path) -> Option<i128> {
+        let mut log = path.as_os_str().to_owned();
+        log.push("-wal");
+        let written = |file: &Path| {
+            let sample = keeper_folder::stability::FileSample::of(file).ok()??;
+            Some(sample.mtime_ns)
+        };
+        written(path).max(written(Path::new(&log)))
+    }
+
     /// Bring the store to this schema; nothing where it has it.
-    fn prepare(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    fn prepare(conn: &rusqlite::Connection, written: Option<i128>) -> rusqlite::Result<()> {
         let interrupted = || {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
@@ -414,22 +434,31 @@ impl LocalStore {
             return Err(interrupted());
         }
         if version < LOCAL_STORE_SCHEMA_VERSION {
-            for stmt in SCHEMA.split(';') {
-                let stmt = stmt.trim();
-                if stmt.is_empty() {
-                    continue;
+            for batch in [SCHEMA, super::held::SCHEMA] {
+                for stmt in batch.split(';') {
+                    let stmt = stmt.trim();
+                    if stmt.is_empty() {
+                        continue;
+                    }
+                    if keeper_private::deadline_over() {
+                        return Err(interrupted());
+                    }
+                    conn.execute_batch(stmt)?;
                 }
-                if keeper_private::deadline_over() {
-                    return Err(interrupted());
-                }
-                conn.execute_batch(stmt)?;
             }
+            if keeper_private::deadline_over() {
+                return Err(interrupted());
+            }
+            conn.execute_batch(&Self::unmark_on_write())?;
             if keeper_private::deadline_over() {
                 return Err(interrupted());
             }
             conn.pragma_update(None, "user_version", LOCAL_STORE_SCHEMA_VERSION)?;
         }
-        Ok(())
+        if keeper_private::deadline_over() {
+            return Err(interrupted());
+        }
+        Self::note_run(conn, written)
     }
 
     /// The domain this device left, if `mark_left` was called (`meta` key `left`).
@@ -622,6 +651,9 @@ impl LocalStore {
             "seen",
             "brought",
             "mark_cleanups",
+            "unsure",
+            "unwalked",
+            "held",
         ] {
             let exists: bool = conn
                 .query_row(
@@ -654,6 +686,10 @@ impl LocalStore {
             "dirid",
             "folder_gen",
             "folder_marker",
+            "stop_dirid",
+            "stop_dirat",
+            "held_id",
+            "last_copy",
         ];
         for key in keys {
             let key = key.map_err(db_err)?;
@@ -704,7 +740,7 @@ impl LocalStore {
     /// Whether this `(server, domain)` positively owns `id` in any domain-scoped local table.
     pub(crate) fn own_domain_owns_id(&self, id: &str) -> Result<bool, FilesError> {
         let conn = self.conn()?;
-        for table in ["materialized", "pins", "seen"] {
+        for table in ["materialized", "pins", "seen", "unsure", "held"] {
             let exists: bool = conn
                 .query_row(
                     &format!(
@@ -732,7 +768,7 @@ impl LocalStore {
     /// local table.
     pub(crate) fn other_domain_owns_id(&self, id: &str) -> Result<bool, FilesError> {
         let conn = self.conn()?;
-        for table in ["materialized", "pins", "seen"] {
+        for table in ["materialized", "pins", "seen", "unsure", "held"] {
             let exists: bool = conn
                 .query_row(
                     &format!(
@@ -938,7 +974,15 @@ impl LocalStore {
             params![&self.server, &self.domain],
         )
         .map_err(db_err)?;
-        for table in ["pending", "seen", "brought", "mark_cleanups"] {
+        for table in [
+            "pending",
+            "seen",
+            "brought",
+            "mark_cleanups",
+            "unsure",
+            "unwalked",
+            "held",
+        ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2"),
                 params![&self.server, &self.domain],
@@ -951,6 +995,10 @@ impl LocalStore {
             format!("folder_marker:{}:{}:", self.server, self.domain),
             format!("blind:{}:{}:", self.server, self.domain),
             format!("pin_floor:{}:{}:", self.server, self.domain),
+            format!("stop_dirid:{}:{}:", self.server, self.domain),
+            format!("stop_dirat:{}:{}:", self.server, self.domain),
+            format!("held_id:{}:{}:", self.server, self.domain),
+            format!("last_copy:{}:{}:", self.server, self.domain),
             format!("own_save:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
@@ -1308,7 +1356,24 @@ impl LocalStore {
         drive: &str,
         root_dev: u64,
     ) -> Result<HashMap<String, FolderId>, FilesError> {
-        let prefix = self.folder_id_key(drive, "");
+        self.read_folder_ids(self.folder_id_key(drive, ""), root_dev)
+    }
+
+    /// Pre-stop folder ids snapshotted when the unclean stop was noted, untouched
+    /// by pre-walk folder creation, pinning, or materialization until the walk ends.
+    pub(crate) fn stop_folder_ids(
+        &self,
+        drive: &str,
+        root_dev: u64,
+    ) -> Result<HashMap<String, FolderId>, FilesError> {
+        self.read_folder_ids(self.stop_folder_id_key(drive, ""), root_dev)
+    }
+
+    fn read_folder_ids(
+        &self,
+        prefix: String,
+        root_dev: u64,
+    ) -> Result<HashMap<String, FolderId>, FilesError> {
         // `prefix` ends with `':'` (0x3A); replacing that single trailing byte with `';'` (0x3B)
         // gives the exact exclusive upper bound for every string starting with `prefix`.
         let upper = prefix
@@ -1391,13 +1456,27 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn folder_places(&self, drive: &str) -> Result<HashMap<String, String>, FilesError> {
-        let prefix = self.folder_place_key(drive, "");
+        self.read_folder_places(self.folder_place_key(drive, ""))
+    }
+
+    /// Pre-stop folder places snapshotted when the unclean stop was noted.
+    pub(crate) fn stop_folder_places(
+        &self,
+        drive: &str,
+    ) -> Result<HashMap<String, String>, FilesError> {
+        self.read_folder_places(self.stop_folder_place_key(drive, ""))
+    }
+
+    fn read_folder_places(&self, prefix: String) -> Result<HashMap<String, String>, FilesError> {
+        let upper = prefix
+            .strip_suffix(':')
+            .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
         let conn = self.conn()?;
         let mut statement = conn
-            .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?1 || char(0x10ffff)")
+            .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2")
             .map_err(db_err)?;
         let rows = statement
-            .query_map(params![prefix], |r| {
+            .query_map(params![prefix, upper], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(db_err)?;
@@ -1474,7 +1553,7 @@ impl LocalStore {
             false,
             |&done| done,
             |conn| {
-                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let tx = to_write(conn)?;
                 let bound: bool = tx
                     .query_row(
                         "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
@@ -1490,6 +1569,17 @@ impl LocalStore {
                         "UPDATE seen SET path = ?1 \
                          WHERE server = ?2 AND domain = ?3 AND entry_id = ?4 AND drive = ?5",
                         params![path, &self.server, &self.domain, entry, drive],
+                    )
+                    .map_err(db_err)?;
+                }
+                for table in ["unsure", "held"] {
+                    tx.execute(
+                        &format!(
+                            "UPDATE OR REPLACE {table} SET path = ?1 || substr(path, length(?2) + 1) \
+                             WHERE server = ?3 AND domain = ?4 AND drive = ?5 \
+                             AND substr(path, 1, length(?2) + 1) = ?2 || '/'"
+                        ),
+                        params![to, from, &self.server, &self.domain, drive],
                     )
                     .map_err(db_err)?;
                 }
@@ -1634,6 +1724,34 @@ impl LocalStore {
         format!("dirid:{}:{}:{drive}:{entry}", self.server, self.domain)
     }
 
+    fn stop_folder_place_key(&self, drive: &str, entry: &str) -> String {
+        format!("stop_dirat:{}:{}:{drive}:{entry}", self.server, self.domain)
+    }
+
+    fn stop_folder_id_key(&self, drive: &str, entry: &str) -> String {
+        format!("stop_dirid:{}:{}:{drive}:{entry}", self.server, self.domain)
+    }
+
+    pub(super) fn clear_stop_folders(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        drive: &str,
+    ) -> rusqlite::Result<()> {
+        for prefix in [
+            self.stop_folder_id_key(drive, ""),
+            self.stop_folder_place_key(drive, ""),
+        ] {
+            let upper = prefix
+                .strip_suffix(':')
+                .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
+            tx.execute(
+                "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+                params![prefix, upper],
+            )?;
+        }
+        Ok(())
+    }
+
     /// The generation `drive`'s folder is bound at (119.2): the one keeper
     /// wrote into the folder's own marker when it was chosen, if any.
     ///
@@ -1737,15 +1855,9 @@ impl LocalStore {
         })?;
         self.with_write(true, |conn| {
             let tx = conn.transaction().map_err(db_err)?;
-            for table in ["seen", "materialized"] {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"
-                    ),
-                    params![&self.server, &self.domain, drive],
-                )
+            self.drop_rows(&tx, drive, &["seen", "materialized"])
                 .map_err(db_err)?;
-            }
+            self.clear_stop_folders(&tx, drive).map_err(db_err)?;
             tx.execute(
                 "DELETE FROM meta WHERE key = ?1",
                 params![self.volume_key(drive)],
@@ -1782,15 +1894,9 @@ impl LocalStore {
     pub fn unbind_folder(&self, drive: &str) -> Result<(), FilesError> {
         self.with_write(true, |conn| {
             let tx = conn.transaction().map_err(db_err)?;
-            for table in ["seen", "materialized"] {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"
-                    ),
-                    params![&self.server, &self.domain, drive],
-                )
+            self.drop_rows(&tx, drive, &["seen", "materialized"])
                 .map_err(db_err)?;
-            }
+            self.clear_stop_folders(&tx, drive).map_err(db_err)?;
             for key in [
                 self.volume_key(drive),
                 self.generation_key(drive),
@@ -1896,11 +2002,7 @@ impl LocalStore {
                     params![self.marker_key(drive)],
                 )
                 .map_err(db_err)?;
-                tx.execute(
-                    "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-                    params![&self.server, &self.domain, drive],
-                )
-                .map_err(db_err)?;
+                self.drop_rows(&tx, drive, &["seen"]).map_err(db_err)?;
                 tx.commit().map_err(db_err)?;
                 Ok(true)
             },
@@ -1919,7 +2021,7 @@ impl LocalStore {
         format!("left:{server}:{domain}")
     }
 
-    fn generation_key(&self, drive: &str) -> String {
+    pub(super) fn generation_key(&self, drive: &str) -> String {
         Self::generation_key_for(&self.server, &self.domain, drive)
     }
 
@@ -2892,6 +2994,10 @@ impl LocalStore {
         )
     }
 
+    pub(super) fn server(&self) -> &str {
+        &self.server
+    }
+
     /// Persist durable mark-cleanup obligations in one transaction before
     /// sending the command. Refuses if this `(server, domain)` has already been
     /// marked left.
@@ -3077,7 +3183,7 @@ impl LocalStore {
         })
     }
 
-    fn with_write<T>(
+    pub(super) fn with_write<T>(
         &self,
         force_bump: bool,
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, FilesError>,
@@ -3085,7 +3191,7 @@ impl LocalStore {
         self.with_write_if(force_bump, |_| true, work)
     }
 
-    fn with_write_if<T>(
+    pub(super) fn with_write_if<T>(
         &self,
         force_bump: bool,
         wrote: impl FnOnce(&T) -> bool,
@@ -3102,7 +3208,7 @@ impl LocalStore {
         )
     }
 
-    fn conn(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, FilesError> {
+    pub(super) fn conn(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, FilesError> {
         if keeper_private::deadline_over() {
             return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
                 "search_too_long".to_owned(),
@@ -3166,11 +3272,18 @@ fn is_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// What a [`FilesError::Storage`] says where another handle had the store for longer than
+/// [`BUSY_TIMEOUT`]: nothing is broken, and the same goes through when it is asked again.
+pub(crate) const BUSY_STORE: &str = "local: database is locked";
+
 pub(crate) fn db_err(e: rusqlite::Error) -> FilesError {
-    FilesError::Storage(format!("local: {e}"))
+    match is_busy(&e) {
+        true => FilesError::Storage(BUSY_STORE.to_owned()),
+        false => FilesError::Storage(format!("local: {e}")),
+    }
 }
 
-fn u64_to_i64(value: u64) -> Result<i64, FilesError> {
+pub(super) fn u64_to_i64(value: u64) -> Result<i64, FilesError> {
     i64::try_from(value).map_err(|e| FilesError::Storage(format!("local: {e}")))
 }
 
@@ -3234,7 +3347,7 @@ fn map_pending_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
     })
 }
 
-fn map_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<Seen> {
+pub(super) fn map_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<Seen> {
     let size: i64 = r.get(4)?;
     let mtime: String = r.get(5)?;
     let inode: String = r.get(6)?;
@@ -3826,6 +3939,91 @@ mod tests {
         ));
         assert!(reopened.mark_cleanups().expect("empty").is_empty());
     }
+    #[test]
+    fn v3_store_upgrades_to_v4_preserving_mark_cleanups_and_adding_hold_tables() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("v3.sqlite");
+        let ob = MarkCleanup {
+            id: "mc-v3".to_owned(),
+            entry_id: "e-v3".to_owned(),
+            descriptor: "files.reverse".to_owned(),
+            request_id: "req-v3".to_owned(),
+            expected_revision: "3".to_owned(),
+            confirmed: true,
+        };
+        {
+            let store = LocalStore::open(&db, "https://srv.example", "dom").expect("open");
+            store
+                .stage_mark_cleanups(std::slice::from_ref(&ob))
+                .expect("stage");
+            // Simulate a pure v3 store: has mark_cleanups, lacks v4 hold tables and triggers.
+            store
+                .conn()
+                .expect("conn")
+                .execute_batch(
+                    "DROP TABLE IF EXISTS held;
+                     DROP TABLE IF EXISTS unsure;
+                     DROP TABLE IF EXISTS unwalked;
+                     DROP TRIGGER IF EXISTS seen_INSERT_unmarks;
+                     DROP TRIGGER IF EXISTS seen_UPDATE_unmarks;
+                     DROP TRIGGER IF EXISTS seen_DELETE_unmarks;
+                     DROP TRIGGER IF EXISTS materialized_INSERT_unmarks;
+                     DROP TRIGGER IF EXISTS materialized_UPDATE_unmarks;
+                     DROP TRIGGER IF EXISTS materialized_DELETE_unmarks;
+                     DROP TRIGGER IF EXISTS pending_INSERT_unmarks;
+                     DROP TRIGGER IF EXISTS pending_UPDATE_unmarks;
+                     DROP TRIGGER IF EXISTS pending_DELETE_unmarks;
+                     DROP TRIGGER IF EXISTS held_INSERT_unmarks;
+                     DROP TRIGGER IF EXISTS held_UPDATE_unmarks;
+                     DROP TRIGGER IF EXISTS held_DELETE_unmarks;
+                     PRAGMA user_version = 3;",
+                )
+                .expect("downgrade to v3");
+        }
+        let upgraded = LocalStore::open(&db, "https://srv.example", "dom").expect("upgrade to v4");
+        let version: i64 = upgraded
+            .conn()
+            .expect("conn")
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, LOCAL_STORE_SCHEMA_VERSION);
+        assert_eq!(version, 4);
+        assert_eq!(
+            upgraded.mark_cleanups().expect("preserved cleanups"),
+            vec![ob]
+        );
+        for table in ["mark_cleanups", "unsure", "unwalked", "held"] {
+            let exists: Option<i64> = upgraded
+                .conn()
+                .expect("conn")
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .optional()
+                .expect("check table");
+            assert_eq!(exists, Some(1), "missing table {table} after v3 -> v4");
+        }
+        for trigger in [
+            "seen_INSERT_unmarks",
+            "materialized_UPDATE_unmarks",
+            "pending_DELETE_unmarks",
+            "held_INSERT_unmarks",
+        ] {
+            let exists: Option<i64> = upgraded
+                .conn()
+                .expect("conn")
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    [trigger],
+                    |r| r.get(0),
+                )
+                .optional()
+                .expect("check trigger");
+            assert_eq!(exists, Some(1), "missing trigger {trigger} after v3 -> v4");
+        }
+    }
 
     #[test]
     fn open_and_prepare_abort_on_deadline_without_advancing_user_version() {
@@ -3924,7 +4122,7 @@ mod tests {
         let err = keeper_private::with_deadline(
             Instant::now() + Duration::from_secs(60),
             Arc::clone(&off2),
-            || LocalStore::prepare(&conn),
+            || LocalStore::prepare(&conn, None),
         )
         .expect_err("prepare must stop after first CREATE TABLE cancellation");
         assert_eq!(

@@ -226,7 +226,16 @@ async function follow(
     if (answering === null && willAnswer(now.current)) endSearch();
     if (isOpen && filed) return;
     const step = map.current?.querySelector("[data-writing]") != null;
-    if (step) walk.leave();
+    // Off a feature's stone by the row that was pressed there: that one has the focus again on the way back. A row of
+    // what a stone has opened is not picked, so whoever opens from one says which.
+    const pressed = "row" in file ? file.row : null;
+    const row = map.current?.querySelector<HTMLElement>(
+      pressed
+        ? `[data-place-row="${CSS.escape(pressed)}"]`
+        : '[data-place-row][aria-current="true"]',
+    );
+    row?.focus({ preventScroll: true });
+    if (step) walk.leave(row?.dataset.placeRow);
     // It has no row that could be picked.
     if (answering === null && !on.holds(bare.node.id)) on.setSelection(null);
     const notices = "vaultId" in file ? file.notices : undefined;

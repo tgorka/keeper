@@ -115,7 +115,7 @@ drive that is offline for long, was not read, or has files that were not sent; n
 blocked; settings that are of yesterday, for your account cannot be reached; incognito by default, for an account or a chat may have its own. When your drives and your chats are
 offline together it says the one word `Offline`; and `Messages` says that too, in `Places` and on its flag, where it would have nothing else to
 say. A file in two versions waits without harm, so the line does not say it: the flag of Sync, its row under `Places` and the notices do, and
-the stone of Sync says over such files what happened and what a press does. A press on the line leads there:
+the stone of Sync has its versions together ([below](#a-file-in-two-versions)). A press on the line leads there:
 to the account in Settings, or to Chats, which are tried again. Of your account and your chats the map's bar says it in a word (`Sign in`, `Offline`, `Account blocked`), and of incognito `Incognito`; the sentence is in a view's own bar, in
 `Options` and where the pointer rests. **Incognito by default stays in sight whatever else there is to say**, from when it is kept until it is no more, wherever it was turned: it stands beside
 the other thing, in words, and by its mask alone on a map narrower than 1300 px, or than 1400 px beside a recording. On an ordinary day nothing stands there. On a map narrower than
@@ -163,6 +163,20 @@ Files stays there; pressing a file in Files that is open on the stone leads back
 stand on. You read it, write in it and save it as any other. Renaming, deleting, a variant, a window of its own and asking about it need
 its place on the map: they come by themselves as soon as the map has the file, and your text, your cursor and where you were in it stay.
 
+<a id="a-file-in-two-versions"></a>
+**A file in two versions stands with both.** When two devices changed the same file, the one version kept its name and the other was set
+aside beside it. On the stone of Sync the file is a row, and under it is each copy with what is known of it: *The version from this device*,
+*from* another one by its name, or *Another version* where the drive does not say whose. The newest three files stand there; the account of
+their drive has them all. A press opens a version over the stone. `Compare` shows both texts line by line, who changed each and when. Nothing
+is fetched for that: where a version is not on this device, or its newest text has not come yet, or not all that was written into it in keeper
+here is sent, the row says so and there is no comparison. `Delete…` is the map's own question, for one copy at a time: it says which of the
+others stays. keeper deletes the very copy that the row showed, and never the last version it knows of, nor one that has something here which
+was not sent. What another program wrote into the drive's folder is found only as the copy would be deleted, and the row tells nothing of it
+before. While the answer to a delete is owed, the row says that, nothing is offered of the copy, and it counts as none that stays; after a
+minute keeper asks the server what became of it. Two devices that answer in the same moment can still delete one each; the drive's history
+keeps what was deleted. What has changed or gone since its row was read is neither opened nor deleted: the stone says so and has read it
+again.
+
 **New notes and today's journal open here too.** `New Note`, `Today's Journal` and a recent note, from the menu, the palette, a shortcut or
 the tray, open over the stone you stand on with the cursor in the text, also without a connection. A note that the map has already opens over
 its folder. It is the editor of Notes, and it saves by itself: closing asks nothing and leads back to where you stood, and a new note in which you
@@ -199,7 +213,7 @@ together on the right bank.
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections, Home's channel and features, and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
-| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive, which opens there with all that waits, was refused or is going up; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
+| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive, which opens there with all that waits, was refused or is going up; a file in two versions with [its versions under it](#a-file-in-two-versions); what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
 | Tokens | the module `tokens` of your own drive, else a stone of its own | how many tokens your agents used today | what their answers recorded, by agent and model, for today and for seven days, and what is not in it |
 | Logs | the module `logs` of your own drive, else a stone of its own | how many logs were sent, and how old the newest is | your devices, this one first: when it wrote its last line, and when each other one sent its log; each opens as its newest 500 lines; whether this device sends its own daily, and `Send log now` |
