@@ -83,6 +83,7 @@ pub(crate) enum FoundCopy {
 /// What planning a conflict copy (or re-creation) for a conflicting put
 /// produced: either a new put to submit, or proof that a copy of these exact
 /// bytes from this exact place already exists.
+#[derive(Debug)]
 pub(crate) enum ConflictPlan {
     Put(Box<Pending>),
     AlreadyCopied {
