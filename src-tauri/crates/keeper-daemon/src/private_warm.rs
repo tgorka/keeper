@@ -16,6 +16,7 @@
 //!   `Core::stop_search` and `Core::drop`) so every replica, `Hq`, and shell
 //!   handle owned by the warmer is guaranteed released before replicas close.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -154,6 +155,11 @@ impl Texts for LocalDomainTexts {
 
 struct DomainState {
     last_rows: Option<u64>,
+    last_bindings_rev: u64,
+    /// Content ids already probed locally and found absent; skipped on
+    /// row-change delta passes and cleared on full backoff or binding-change
+    /// passes so thousands of remote files are not re-probed every sync tick.
+    absent: HashSet<String>,
     remaining: usize,
     next_retry_at: Option<Instant>,
     backoff: Duration,
@@ -163,6 +169,8 @@ impl Default for DomainState {
     fn default() -> Self {
         Self {
             last_rows: None,
+            last_bindings_rev: keeper_files::read_only::bindings_revision(),
+            absent: HashSet::new(),
             remaining: 1,
             next_retry_at: None,
             backoff: REMAINING_INITIAL,
@@ -285,11 +293,17 @@ impl Warmer {
                     continue;
                 }
                 let rows = source.replica.state().rows;
+                let bindings_rev = keeper_files::read_only::bindings_revision();
                 let rows_changed = state.last_rows != Some(rows);
+                let bindings_changed = bindings_rev != state.last_bindings_rev;
                 let due_remaining = state.remaining > 0
                     && state.next_retry_at.is_none_or(|at| Instant::now() >= at);
-                if !rows_changed && !due_remaining {
+                if !rows_changed && !bindings_changed && !due_remaining {
                     continue;
+                }
+                let full_scan = due_remaining || bindings_changed || state.last_rows.is_none();
+                if full_scan {
+                    state.absent.clear();
                 }
                 let texts = LocalDomainTexts {
                     hq: Arc::clone(&plan.hq),
@@ -297,18 +311,29 @@ impl Warmer {
                     domain: source.database.clone(),
                     files: OnceLock::new(),
                 };
+                let mut newly_absent = Vec::new();
                 let started = Instant::now();
-                match plan
-                    .door
-                    .warm_here_with(&plan.server, source, &texts, &plan.cancel, || {
-                        !plan.hq.removed() && self.pause_between_batches(binding)
-                    }) {
+                match plan.door.warm_here_skipping(
+                    &plan.server,
+                    source,
+                    &texts,
+                    &state.absent,
+                    &mut newly_absent,
+                    &plan.cancel,
+                    || !plan.hq.removed() && self.pause_between_batches(binding),
+                ) {
                     Ok(warmed) => {
                         if warmed.stopped || plan.hq.removed() {
                             return;
                         }
                         state.last_rows = Some(rows);
+                        state.last_bindings_rev = bindings_rev;
                         state.remaining = warmed.remaining;
+                        if warmed.remaining == 0 {
+                            state.absent.clear();
+                        } else {
+                            state.absent.extend(newly_absent);
+                        }
                         if warmed.persisted < warmed.judged {
                             tracing::warn!(
                                 target: "keeper::private",
@@ -319,9 +344,16 @@ impl Warmer {
                             );
                         }
                         if warmed.judged > 0 {
-                            state.backoff = REMAINING_INITIAL;
-                            state.next_retry_at =
-                                (warmed.remaining > 0).then(|| Instant::now() + state.backoff);
+                            if full_scan {
+                                state.backoff = REMAINING_INITIAL;
+                                state.next_retry_at =
+                                    (warmed.remaining > 0).then(|| Instant::now() + state.backoff);
+                            } else if warmed.remaining == 0 {
+                                state.next_retry_at = None;
+                                state.backoff = REMAINING_INITIAL;
+                            } else if state.next_retry_at.is_none() {
+                                state.next_retry_at = Some(Instant::now() + state.backoff);
+                            }
                             let elapsed_ms =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                             tracing::info!(
@@ -334,11 +366,12 @@ impl Warmer {
                                 "private.warmed"
                             );
                         } else if warmed.remaining > 0 {
-                            if rows_changed {
-                                state.backoff = REMAINING_INITIAL;
+                            if full_scan {
+                                state.next_retry_at = Some(Instant::now() + state.backoff);
+                                state.backoff = state.backoff.saturating_mul(2).min(REMAINING_MAX);
+                            } else if state.next_retry_at.is_none() {
+                                state.next_retry_at = Some(Instant::now() + state.backoff);
                             }
-                            state.next_retry_at = Some(Instant::now() + state.backoff);
-                            state.backoff = state.backoff.saturating_mul(2).min(REMAINING_MAX);
                         } else {
                             state.next_retry_at = None;
                             state.backoff = REMAINING_INITIAL;

@@ -103,11 +103,11 @@ pub(crate) mod linked {
     use super::{failure, WireSettingsChange};
     use crate::core_ipc::CoreError;
 
-    /// How often the open list is read again while proposals exist.
+    /// How often the open list is read again while open proposals exist.
     const LIST_EVERY: Duration = Duration::from_secs(2);
-    /// How often an empty list is read again while idle: the map keeps one
-    /// subscription open permanently.
-    const IDLE_LIST_EVERY: Duration = Duration::from_secs(5);
+    /// How often the list is read again while idle (no open proposals): the
+    /// map keeps one subscription open permanently.
+    const IDLE_LIST_EVERY: Duration = Duration::from_secs(15);
 
     static STREAMS: LazyLock<Mutex<HashMap<String, JoinHandle<()>>>> =
         LazyLock::new(Mutex::default);
@@ -473,7 +473,10 @@ pub(crate) mod linked {
             let mut last: Option<WireProposalsVm> = None;
             loop {
                 let current = said(list().await, last.as_ref());
-                let idle = current.failed.is_none() && current.entries.is_empty();
+                let idle = current.failed.is_none()
+                    && !current.entries.iter().any(|entry| {
+                        matches!(entry.status, keeper_graph_api::WireProposalStatus::Open)
+                    });
                 if last.as_ref() != Some(&current) {
                     if channel.send(current.clone()).is_err() {
                         return;

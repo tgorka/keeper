@@ -770,18 +770,30 @@ impl Files {
             }
         }
 
+        if tops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let top_ids: Vec<String> = tops.iter().map(|(id, _)| id.clone()).collect();
+        let mut subtrees = self.recording_subtree_children(&top_ids)?;
         let offset = self.probes.utc_offset_minutes;
         let kept_in: HashSet<String> = tops.iter().map(|(id, _)| id.clone()).collect();
         let mut found: Vec<Found> = Vec::new();
         // Where in `found` a recording from elsewhere is, by its id.
         let mut known: HashMap<String, usize> = HashMap::new();
         let mut read = HashSet::new();
-        let mut pending = tops;
-        while let Some((id, path)) = pending.pop() {
+        let mut pending: Vec<(String, String, usize)> = tops
+            .into_iter()
+            .map(|(id, path)| (id, path, 0usize))
+            .collect();
+        while let Some((id, path, depth)) = pending.pop() {
             if !read.insert(id.clone()) {
                 continue;
             }
-            let children = self.children(&id)?;
+            let children = match subtrees.remove(&id) {
+                Some(children) => children,
+                None if depth <= keeper_files_api::MAX_DEPTH => Vec::new(),
+                None => self.children(&id)?,
+            };
             let holds = match kept_in.contains(&id) {
                 true => None,
                 false => self.recording_in(&children)?,
@@ -811,7 +823,7 @@ impl Files {
                         .ok()
                         .and_then(|joined| joined.to_str().map(str::to_owned))
                         .ok_or_else(|| FilesError::Row(format!("entry {}", child.id)))?;
-                    pending.push((child.id, below));
+                    pending.push((child.id, below, depth + 1));
                 }
             }
         }

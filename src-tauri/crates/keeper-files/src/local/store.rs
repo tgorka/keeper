@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -250,6 +251,10 @@ pub struct LocalStore {
     path: PathBuf,
     owner_epoch: u64,
     conn: Option<Mutex<rusqlite::Connection>>,
+    /// Whether this handle wrote (or failed a write) to the SQLite file.
+    /// Read-only handles avoid redundant `PRAGMA wal_checkpoint(TRUNCATE)`
+    /// on drop when the in-process bindings cache already matches the file.
+    dirty: AtomicBool,
     server: String,
     domain: String,
 }
@@ -260,7 +265,11 @@ impl Drop for LocalStore {
             return;
         };
         let conn = mutex.into_inner().unwrap_or_else(PoisonError::into_inner);
-        crate::read_only::sync_bindings_on_close(&self.path, self.owner_epoch, conn);
+        if !self.dirty.load(Ordering::Acquire) && conn.total_changes() == 0 {
+            crate::read_only::close_clean_conn(&self.path, self.owner_epoch, conn);
+        } else {
+            crate::read_only::sync_bindings_on_close(&self.path, self.owner_epoch, conn);
+        }
     }
 }
 
@@ -325,6 +334,12 @@ impl LocalStore {
         let written = Self::last_written(path);
         let owner_epoch = crate::read_only::current_cache_epoch();
         let mut conn = rusqlite::Connection::open(path).map_err(db_err)?;
+        // Prevent SQLite's implicit WAL checkpoint on close while this handle
+        // remains read-only; cleared before any write or fallback close.
+        let _ = conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
         if keeper_private::deadline_over() {
             return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
                 "search_too_long".to_owned(),
@@ -370,7 +385,7 @@ impl LocalStore {
                 break Err(too_long());
             }
             match Self::prepare(&conn, written) {
-                Ok(()) => break Ok(()),
+                Ok(wrote) => break Ok(wrote),
                 Err(error) => {
                     if keeper_private::deadline_over() {
                         break Err(too_long());
@@ -385,11 +400,20 @@ impl LocalStore {
         let _ = conn.progress_handler(0, None::<fn() -> bool>);
         // Cut off, an opening has nothing to take back of what is published:
         // that counts only while it fits the file.
-        if let Err(error) = prepared {
-            if !keeper_private::deadline_over() {
-                crate::read_only::invalidate_bindings_on_error(&cache_path);
+        let prepared_wrote = match prepared {
+            Ok(wrote) => wrote,
+            Err(error) => {
+                if !keeper_private::deadline_over() {
+                    crate::read_only::invalidate_bindings_on_error(&cache_path);
+                }
+                return Err(error);
             }
-            return Err(error);
+        };
+        if prepared_wrote {
+            let _ = conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            );
         }
         if keeper_private::deadline_over() {
             return Err(too_long());
@@ -402,6 +426,7 @@ impl LocalStore {
             path: cache_path,
             owner_epoch,
             conn: Some(Mutex::new(conn)),
+            dirty: AtomicBool::new(prepared_wrote),
             server: server.to_owned(),
             domain: domain.to_owned(),
         })
@@ -418,8 +443,9 @@ impl LocalStore {
         written(path).max(written(Path::new(&log)))
     }
 
-    /// Bring the store to this schema; nothing where it has it.
-    fn prepare(conn: &rusqlite::Connection, written: Option<i128>) -> rusqlite::Result<()> {
+    /// Bring the store to this schema; nothing where it has it. Returns `true`
+    /// when schema initialization or `note_run` wrote to the store.
+    fn prepare(conn: &rusqlite::Connection, written: Option<i128>) -> rusqlite::Result<bool> {
         let interrupted = || {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
@@ -433,7 +459,9 @@ impl LocalStore {
         if keeper_private::deadline_over() {
             return Err(interrupted());
         }
+        let mut wrote = false;
         if version < LOCAL_STORE_SCHEMA_VERSION {
+            wrote = true;
             for batch in [SCHEMA, super::held::SCHEMA] {
                 for stmt in batch.split(';') {
                     let stmt = stmt.trim();
@@ -458,7 +486,8 @@ impl LocalStore {
         if keeper_private::deadline_over() {
             return Err(interrupted());
         }
-        Self::note_run(conn, written)
+        let noted = Self::note_run(conn, written)?;
+        Ok(wrote || noted)
     }
 
     /// The domain this device left, if `mark_left` was called (`meta` key `left`).
@@ -3215,14 +3244,31 @@ impl LocalStore {
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, FilesError>,
     ) -> Result<T, FilesError> {
         let mut conn = self.conn()?;
-        crate::read_only::write_and_publish(
+        let before_changes = conn.total_changes();
+        let mut did_write = false;
+        let result = crate::read_only::write_and_publish(
             &self.path,
             self.owner_epoch,
             &mut conn,
             force_bump,
-            wrote,
+            |value| {
+                let changed = wrote(value);
+                did_write = changed;
+                changed
+            },
             work,
-        )
+        );
+        if did_write
+            || conn.total_changes() != before_changes
+            || matches!(result, Err(FilesError::Storage(_)))
+        {
+            self.dirty.store(true, Ordering::Release);
+            let _ = conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            );
+        }
+        result
     }
 
     pub(super) fn conn(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, FilesError> {

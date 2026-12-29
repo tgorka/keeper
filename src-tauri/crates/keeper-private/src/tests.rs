@@ -3994,6 +3994,113 @@ fn warm_here_yields_cooperatively_over_uncached_files_and_reports_persist_failur
 }
 
 #[test]
+fn warm_here_skipping_skips_known_absent_and_probes_only_new_entries() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingTexts {
+        shelf: Arc<Shelf>,
+        probes: AtomicUsize,
+    }
+    impl Texts for CountingTexts {
+        fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            self.shelf.here(at, content, most)
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let tables = held();
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    for i in 0..200usize {
+        let text = format!("remote note {i}\n");
+        tables.put(
+            "files_entries",
+            json!({"id": format!("01A0000000000000000000{i:04}"), "parent_id": id("root"),
+                "name": format!("r{i}.md"), "kind": "file", "domain": DOMAIN,
+                "drive_key": "mine/notes", "lifecycle": "live",
+                "content_id": content_id(text.as_bytes()), "size": text.len()}),
+        );
+    }
+    let shelf = Arc::new(Shelf::default());
+    let texts = CountingTexts {
+        shelf: Arc::clone(&shelf),
+        probes: AtomicUsize::new(0),
+    };
+    let door = Door::new(None, shelf.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables.clone(),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let stop = AtomicBool::new(false);
+
+    // First full pass discovers all 200 remote entries are absent.
+    let mut absent_set: HashSet<String> = HashSet::new();
+    let mut newly_absent = Vec::new();
+    let first = door
+        .warm_here_skipping(
+            SERVER,
+            &source,
+            &texts,
+            &absent_set,
+            &mut newly_absent,
+            &stop,
+            || true,
+        )
+        .expect("first warm");
+    assert_eq!(first.judged, 0);
+    assert_eq!(first.remaining, 200);
+    assert_eq!(texts.probes.load(Ordering::Relaxed), 200);
+    assert_eq!(newly_absent.len(), 200);
+    absent_set.extend(newly_absent);
+
+    // One new local file arrives while the 200 remote entries stay absent:
+    // delta pass must probe only the 1 new file instead of all 201 entries.
+    let fresh_text = "fresh local note\n";
+    let fresh_cid = content_id(fresh_text.as_bytes());
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(fresh_cid.clone(), fresh_text.as_bytes().to_vec());
+    tables.put(
+        "files_entries",
+        json!({"id": id("fresh1"), "parent_id": id("root"), "name": "fresh.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": fresh_cid, "size": fresh_text.len()}),
+    );
+    texts.probes.store(0, Ordering::Relaxed);
+    let mut delta_absent = Vec::new();
+    let second = door
+        .warm_here_skipping(
+            SERVER,
+            &source,
+            &texts,
+            &absent_set,
+            &mut delta_absent,
+            &stop,
+            || true,
+        )
+        .expect("delta warm");
+    assert_eq!(second.judged, 1);
+    assert_eq!(second.remaining, 200);
+    assert_eq!(
+        texts.probes.load(Ordering::Relaxed),
+        1,
+        "delta pass must skip known-absent content ids and probe only newly arrived files"
+    );
+    assert!(delta_absent.is_empty());
+}
+
+#[test]
 fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};

@@ -986,6 +986,38 @@ impl Door {
         source: &Source,
         texts: &dyn Texts,
         stop: &AtomicBool,
+        between_batches: impl FnMut() -> bool,
+    ) -> Result<Warmed, ReplicaError> {
+        let skip = HashSet::new();
+        let mut absent = Vec::new();
+        self.warm_here_skipping(
+            server,
+            source,
+            texts,
+            &skip,
+            &mut absent,
+            stop,
+            between_batches,
+        )
+    }
+
+    /// Like [`Self::warm_here_with`], skipping content ids already known to be
+    /// absent on this device (`skip`) and recording newly discovered absent
+    /// content ids in `absent`. Allows background warming to probe only newly
+    /// arrived replica rows on row-change ticks while reserving full re-probes
+    /// of uncached remote files for backoff intervals or local binding changes.
+    ///
+    /// # Errors
+    /// The replica's `files_entries` rows could not be read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warm_here_skipping(
+        &self,
+        server: &str,
+        source: &Source,
+        texts: &dyn Texts,
+        skip: &HashSet<String>,
+        absent: &mut Vec<String>,
+        stop: &AtomicBool,
         mut between_batches: impl FnMut() -> bool,
     ) -> Result<Warmed, ReplicaError> {
         if stop.load(Ordering::Relaxed) {
@@ -1002,6 +1034,7 @@ impl Door {
         }
         let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(JUDGE_BATCH);
         let mut batch_seen: HashSet<String> = HashSet::with_capacity(JUDGE_BATCH);
+        let mut missed_seen: HashSet<String> = HashSet::new();
         let mut batch_bytes: usize = 0;
         let mut attempts: usize = 0;
         let mut judged: usize = 0;
@@ -1013,7 +1046,11 @@ impl Door {
                 stopped = true;
                 break;
             }
-            if self.inner.judged.has(&item.content) || batch_seen.contains(item.content.as_str()) {
+            if self.inner.judged.has(&item.content)
+                || batch_seen.contains(item.content.as_str())
+                || skip.contains(item.content.as_str())
+                || missed_seen.contains(item.content.as_str())
+            {
                 continue;
             }
             let at = At {
@@ -1026,6 +1063,8 @@ impl Door {
                 batch_bytes = batch_bytes.saturating_add(bytes.len());
                 batch_seen.insert(item.content.clone());
                 batch.push((item.content.clone(), bytes));
+            } else if missed_seen.insert(item.content.clone()) {
+                absent.push(item.content.clone());
             }
             if batch.len() >= JUDGE_BATCH
                 || batch_bytes >= JUDGE_BATCH_BYTES

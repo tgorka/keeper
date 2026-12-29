@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use keeper_core::org_account::layout::DeviceClass;
@@ -1088,12 +1088,7 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             blocking_with(host, move |hq| {
-                let wire = graph_host(&hq, &store, &data_dir);
-                Ok(keeper_graph::wire_list::wire_proposals_from(
-                    &wire,
-                    records,
-                    keeper_runtime::system_now_ms(),
-                ))
+                Ok(cached_proposal_statuses(&hq, &store, &data_dir, records))
             })
             .await
         }
@@ -2259,6 +2254,92 @@ fn domains_with_drives(hq: &Hq) -> Vec<String> {
 fn read_here(hq: &Hq, domain: &str) -> Result<Files, String> {
     ports::open_files_with(hq, domain, false, true)
         .or_else(|error| ports::open_files_here(hq, domain).map_err(|_| error))
+}
+
+/// Cached result of [`cached_proposal_statuses`], scoped to one [`Hq`]
+/// allocation so idle proposal polls hit memory instead of re-reading every
+/// decided/expired proposal from SQLite.
+struct ProposalsCache {
+    hq: Weak<Hq>,
+    server: String,
+    records_json: String,
+    replica_rows: Vec<(String, u64)>,
+    bindings_rev: u64,
+    earliest_open_expiry_ms: Option<u64>,
+    vm: keeper_graph_api::WireProposalsVm,
+}
+
+static PROPOSALS_CACHE: LazyLock<Mutex<Option<ProposalsCache>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn cached_proposal_statuses(
+    hq: &Arc<Hq>,
+    store: &Arc<crate::state::StateStore>,
+    data_dir: &Path,
+    records: Vec<WireProposalRecord>,
+) -> keeper_graph_api::WireProposalsVm {
+    let now_ms = keeper_runtime::system_now_ms();
+    let server = hq.status().borrow().server.clone().unwrap_or_default();
+    let mut replica_rows: Vec<(String, u64)> = hq
+        .sources()
+        .into_iter()
+        .map(|s| (s.database, s.replica.state().rows))
+        .collect();
+    replica_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let bindings_rev = keeper_files::read_only::bindings_revision();
+    let records_json = serde_json::to_string(&records).ok();
+    let hq_weak = Arc::downgrade(hq);
+
+    if let Some(ref key_json) = records_json {
+        let guard = PROPOSALS_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref() {
+            if cached.hq.ptr_eq(&hq_weak)
+                && cached.server == server
+                && cached.records_json == *key_json
+                && cached.replica_rows == replica_rows
+                && cached.bindings_rev == bindings_rev
+                && cached
+                    .earliest_open_expiry_ms
+                    .is_none_or(|exp| now_ms < exp)
+            {
+                return cached.vm.clone();
+            }
+        }
+    }
+
+    let wire = graph_host(hq, store, data_dir);
+    let vm = keeper_graph::wire_list::wire_proposals_from(&wire, records, now_ms);
+
+    // Cache whenever no open gated proposal requires live facts evaluation on
+    // every tick; open non-gated proposals remain valid until replica rows,
+    // records, bindings, or the earliest expiry timestamp moves.
+    let has_open_gated = vm
+        .entries
+        .iter()
+        .any(|e| e.gated && matches!(e.status, keeper_graph_api::WireProposalStatus::Open));
+    if let (Some(key_json), false) = (records_json, has_open_gated) {
+        let earliest_open_expiry_ms = vm
+            .entries
+            .iter()
+            .filter(|e| matches!(e.status, keeper_graph_api::WireProposalStatus::Open))
+            .filter_map(|e| e.expires_at_ms)
+            .min();
+        let mut guard = PROPOSALS_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(ProposalsCache {
+            hq: hq_weak,
+            server,
+            records_json: key_json,
+            replica_rows,
+            bindings_rev,
+            earliest_open_expiry_ms,
+            vm: vm.clone(),
+        });
+    }
+    vm
 }
 
 /// The wire's view of keeperd's held domains, for Settings' proposal
