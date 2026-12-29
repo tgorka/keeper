@@ -777,3 +777,244 @@ async fn k1_req_27_all_domains_omitted_keeps_rediscovery_running() {
     assert!(hq.domains().borrow().left.is_empty());
     hq.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k1_req_27_note_self_leave_fails_closed_when_locked_unreadable_or_unwritable() {
+    use std::sync::atomic::AtomicBool;
+
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    let only_maki = || described(&[entry("makidrive", General)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+
+    let allowed = Arc::new(AtomicBool::new(true));
+    let hq = real_hq(&world, Arc::new(Unlinked::default()));
+    {
+        let allowed = Arc::clone(&allowed);
+        hq.set_may_work_now(Arc::new(move || allowed.load(Ordering::SeqCst)));
+    }
+    hq.set_wall_ms(MINUTE);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+
+    // Pause background discovery and record 1 doubted omission so we can verify
+    // failed `note_self_leave` never mutates `self_left` OR clears `withdrawal_doubt`.
+    *lock(&world.routes.discovery) = None;
+    apply_at(&hq, 2 * MINUTE, Ok(only_maki())).await;
+    let doubt_before = persisted_doubt(&world, &server, "crew");
+    assert_eq!(doubt_before.map(|s| s.times), Some(1));
+
+    // (a) Protected store locked (`!may_work_now()`) -> fails closed, zero mutation.
+    allowed.store(false, Ordering::SeqCst);
+    assert!(
+        hq.note_self_leave("crew").is_err(),
+        "note_self_leave must fail closed while protected store is locked"
+    );
+    assert!(lock(&hq.inner).self_left.is_empty());
+    assert_eq!(persisted_doubt(&world, &server, "crew"), doubt_before);
+    allowed.store(true, Ordering::SeqCst);
+
+    // (b) `actor_switch_fenced` -> fails closed, zero mutation.
+    lock(&hq.inner).actor_switch_fenced = true;
+    assert!(
+        hq.note_self_leave("crew").is_err(),
+        "note_self_leave must fail closed while actor switch is fenced"
+    );
+    assert!(lock(&hq.inner).self_left.is_empty());
+    lock(&hq.inner).actor_switch_fenced = false;
+
+    // (c) `domains.json` unwritable (`domains.json.new` blocked by a directory) ->
+    // fails closed without mutating in-memory `self_left` or `withdrawal_doubt`,
+    // and the next omitting discovery STILL doubts `crew`!
+    let staged = databases::domains_file(&world.data_dir(), &server).with_extension("json.new");
+    std::fs::create_dir(&staged).expect("block domains.json.new");
+    assert!(
+        hq.note_self_leave("crew").is_err(),
+        "note_self_leave must fail closed when domains.json cannot be saved"
+    );
+    assert!(lock(&hq.inner).self_left.is_empty());
+    assert_eq!(
+        lock(&hq.inner)
+            .withdrawal_doubt
+            .get(&databases::StaleWaiting {
+                database: "crew".to_owned(),
+                actor_id: "ana".to_owned(),
+            })
+            .copied(),
+        doubt_before
+    );
+    std::fs::remove_dir(&staged).expect("unblock domains.json.new");
+    apply_at(&hq, 3 * MINUTE, Ok(only_maki())).await;
+    assert!(
+        hq.replica("crew").is_some() && hq.domains().borrow().left.is_empty(),
+        "crew must still be doubted after failed note_self_leave"
+    );
+    assert_eq!(
+        persisted_doubt(&world, &server, "crew").map(|s| s.times),
+        Some(2)
+    );
+    hq.shutdown().await;
+
+    // (d) Corrupt/unreadable `domains.json` at startup -> `note_self_leave` fails
+    // closed without overwriting the corrupt file or mutating `inner.self_left`.
+    let domains_path = databases::domains_file(&world.data_dir(), &server);
+    std::fs::write(&domains_path, b"{corrupt").expect("corrupt domains.json");
+    let hq2 = real_hq(&world, Arc::new(Unlinked::default()));
+    hq2.start().await.expect("restarts fail-closed");
+    assert!(
+        hq2.note_self_leave("crew").is_err(),
+        "note_self_leave must fail closed when domains.json is unreadable"
+    );
+    assert!(lock(&hq2.inner).self_left.is_empty());
+    assert_eq!(
+        std::fs::read(&domains_path).expect("reads corrupt"),
+        b"{corrupt"
+    );
+    hq2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k1_req_27_stale_self_left_for_unheld_domain_is_pruned_on_discovery() {
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+
+    let hq = real_hq(&world, Arc::new(Unlinked::default()));
+    hq.set_wall_ms(MINUTE);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+
+    *lock(&world.routes.discovery) = None;
+    hq.note_self_leave("neverheld").expect("note self leave");
+    assert!(
+        databases::load_kept_domains_strict(&world.data_dir(), &server)
+            .expect("loads")
+            .self_left
+            .iter()
+            .any(|e| e.database == "neverheld" && e.actor_id == "ana"),
+        "selfLeft persisted for neverheld"
+    );
+
+    // An older in-flight discovery (started_seq == 0) must NOT prune it yet.
+    hq.apply_discovery_at(generation(&hq), 0, Ok(both()))
+        .await
+        .expect("stale discovery");
+    assert!(
+        databases::load_kept_domains_strict(&world.data_dir(), &server)
+            .expect("loads")
+            .self_left
+            .iter()
+            .any(|e| e.database == "neverheld" && e.actor_id == "ana"),
+        "stale discovery must preserve selfLeft"
+    );
+
+    // A fresh discovery (started_seq >= recorded_seq) where `neverheld` is neither
+    // listed nor omitted from held domains MUST prune it from memory and `domains.json`.
+    apply_at(&hq, 2 * MINUTE, Ok(both())).await;
+    assert!(lock(&hq.inner).self_left.is_empty());
+    assert!(
+        databases::load_kept_domains_strict(&world.data_dir(), &server)
+            .expect("loads")
+            .self_left
+            .is_empty(),
+        "stale selfLeft for never-held domain must be pruned from domains.json"
+    );
+    hq.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k1_req_27_actor_switch_rollback_resumes_rediscovery_when_only_doubted_unlinked_domains_exist(
+) {
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("crew", &[])]);
+    let none = || described(&[]);
+    *lock(&world.routes.discovery) = None;
+
+    let hq = real_hq(&world, Arc::new(Unlinked::default()));
+    hq.set_wall_ms(MINUTE);
+    hq.start().await.expect("starts");
+    // Omission of the only held (and unlinked) domain records withdrawal_doubt.
+    apply_at(&hq, MINUTE, Ok(none())).await;
+    assert!(hq.replica("crew").is_some());
+    assert!(!linked(&hq, "crew"));
+    assert_eq!(
+        persisted_doubt(&world, &server, "crew").map(|s| s.times),
+        Some(1)
+    );
+
+    // Clear the scheduled discovery wait, then fail an actor switch on `keychain_set`
+    // so `ActorSwitchReset::rollback` runs while only a doubted unlinked domain exists.
+    {
+        let mut inner = lock(&hq.inner);
+        if let Some((_, abort)) = inner.discovery_wait.take() {
+            abort.abort();
+        }
+        inner.discovering = false;
+        assert!(inner.dbs.iter().all(|db| !db.linked));
+        assert!(inner.unopened.is_empty());
+        assert!(!inner.withdrawal_doubt.is_empty());
+    }
+    *lock(&world.routes.redeem_discovery) = Some(routes::Discovery {
+        actor_id: "bob".to_owned(),
+        client_id: "bob.1".to_owned(),
+        ..described(&[entry("crew", Group)])
+    });
+    world
+        .platform
+        .fail_keychain_set
+        .store(true, Ordering::SeqCst);
+    assert!(
+        hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+        "actor switch fails on keychain_set and rolls back"
+    );
+    world
+        .platform
+        .fail_keychain_set
+        .store(false, Ordering::SeqCst);
+    {
+        let inner = lock(&hq.inner);
+        assert!(
+            inner.discovery_wait.is_some() && inner.discovering,
+            "ActorSwitchReset::rollback must resume rediscovery when only doubted unlinked domains exist"
+        );
+    }
+
+    // Also verify `ActorSwitchReset::rollback_memory_only` resumes rediscovery.
+    let (prev_gen, prev_disk_domains) = {
+        let mut inner = lock(&hq.inner);
+        if let Some((_, abort)) = inner.discovery_wait.take() {
+            abort.abort();
+        }
+        inner.discovering = false;
+        let prev_gen = inner.generation;
+        inner.generation += 1;
+        inner.actor_switch_fenced = true;
+        (prev_gen, inner.kept_domains_snapshot())
+    };
+    ActorSwitchReset {
+        prev_disk_domains,
+        prev_gen: Some(prev_gen),
+        same_server: true,
+    }
+    .rollback_memory_only(&hq, &server);
+    {
+        let inner = lock(&hq.inner);
+        assert!(
+            inner.discovery_wait.is_some() && inner.discovering,
+            "ActorSwitchReset::rollback_memory_only must resume rediscovery when only doubted unlinked domains exist"
+        );
+    }
+
+    hq.shutdown().await;
+}

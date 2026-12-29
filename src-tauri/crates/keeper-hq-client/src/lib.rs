@@ -617,6 +617,12 @@ impl Inner {
             self_left: self.self_left.keys().cloned().collect(),
         }
     }
+
+    fn needs_rediscovery(&self) -> bool {
+        self.dbs.iter().any(|db| db.linked)
+            || !self.unopened.is_empty()
+            || !self.withdrawal_doubt.is_empty()
+    }
 }
 
 /// What a reconfiguration takes out of service.
@@ -1022,50 +1028,93 @@ impl Hq {
     /// Record that the person explicitly chose to leave `database` by their own
     /// action (`K1-REQ-27`): the next `GET /databases` answer that omits it is
     /// believed at once without waiting for the withdrawal-doubt threshold,
-    /// including across a restart. Clears any accumulated doubt for `database`
-    /// and schedules an immediate discovery when paired inside a Tokio runtime.
+    /// including across a restart. Persists durably to `domains.json` under
+    /// `self.domains_kept` BEFORE mutating in-memory state (failing closed when
+    /// the protected store is locked, `domains.json` is unreadable/unwritable,
+    /// or an actor switch / generation change is in progress), then clears any
+    /// accumulated doubt for `database` and schedules an immediate discovery
+    /// when inside a Tokio runtime.
     pub fn note_self_leave(&self, database: &str) -> Result<(), HqError> {
         if !routes::is_database_name(database) {
             return Err(HqError::Sentence(format!(
                 "{database:?} is not a valid database name."
             )));
         }
+        if !self.may_work_now() {
+            return Err(HqError::Sentence(
+                "The protected store is locked; cannot record leaving this drive yet.".to_owned(),
+            ));
+        }
         let data_dir = self.data_dir()?;
-        let (server, key, prev_self_left, prev_doubt) = {
-            let mut inner = lock(&self.inner);
+        let mut kept = lock(&self.domains_kept);
+        let (server, generation, key, snapshot, stale_unreadable) = {
+            let inner = lock(&self.inner);
             let (Some(server), Some(pairing)) = (inner.server.clone(), inner.pairing.clone())
             else {
                 return Err(HqError::Sentence(
                     "This device is not paired with an agents server.".to_owned(),
                 ));
             };
+            if inner.actor_switch_fenced {
+                return Err(HqError::Sentence(
+                    "Another account change is in progress; try leaving this drive again."
+                        .to_owned(),
+                ));
+            }
+            if inner.waiting_stale.domains_unreadable() {
+                return Err(HqError::Sentence(
+                    "Saved domain state cannot be read right now; cannot record leaving this drive."
+                        .to_owned(),
+                ));
+            }
             let key = databases::StaleWaiting {
                 database: database.to_owned(),
                 actor_id: pairing.actor_id,
             };
-            inner.discovery_seq = inner.discovery_seq.saturating_add(1);
-            let seq = inner.discovery_seq;
-            let prev_self_left = inner.self_left.insert(key.clone(), seq);
-            let prev_doubt = inner.withdrawal_doubt.remove(&key);
-            (server, key, prev_self_left, prev_doubt)
+            let mut snapshot = inner.kept_domains_snapshot();
+            snapshot.withdrawal_doubt.retain(|entry| {
+                !(entry.database == key.database && entry.actor_id == key.actor_id)
+            });
+            if !snapshot.self_left.contains(&key) {
+                snapshot.self_left.push(key.clone());
+                snapshot.self_left.sort();
+            }
+            let stale_unreadable =
+                matches!(inner.waiting_stale, WaitingStaleState::Unreadable { .. });
+            (server, inner.generation, key, snapshot, stale_unreadable)
         };
-        if let Err(error) = self.persist_domains(&data_dir, &server, None) {
-            let mut inner = lock(&self.inner);
-            if let Some(prev) = prev_self_left {
-                inner.self_left.insert(key.clone(), prev);
-            } else {
-                inner.self_left.remove(&key);
-            }
-            if let Some(prev) = prev_doubt {
-                inner.withdrawal_doubt.insert(key, prev);
-            }
-            return Err(HqError::Io(error));
+        if !self.may_work_now() {
+            return Err(HqError::Sentence(
+                "The protected store is locked; cannot record leaving this drive yet.".to_owned(),
+            ));
         }
+        if stale_unreadable && databases::load_domains_strict(&data_dir, &server).is_err() {
+            return Err(HqError::Sentence(
+                "Saved domain state cannot be read right now; cannot record leaving this drive."
+                    .to_owned(),
+            ));
+        }
+        if kept.as_ref() != Some(&snapshot) {
+            databases::save_kept_domains(&data_dir, &server, &snapshot)?;
+        }
+        let mut inner = lock(&self.inner);
+        if inner.generation != generation
+            || inner.server.as_ref() != Some(&server)
+            || inner.pairing.is_none()
+            || inner.actor_switch_fenced
+        {
+            *kept = None;
+            return Err(HqError::Sentence(
+                "The agents server state changed while recording leave; try again.".to_owned(),
+            ));
+        }
+        *kept = Some(snapshot);
+        inner.discovery_seq = inner.discovery_seq.saturating_add(1);
+        let seq = inner.discovery_seq;
+        inner.withdrawal_doubt.remove(&key);
+        inner.self_left.insert(key, seq);
         if tokio::runtime::Handle::try_current().is_ok() {
-            let mut inner = lock(&self.inner);
-            if inner.server.as_ref() == Some(&server) && inner.pairing.is_some() {
-                self.schedule_discovery(&mut inner, Duration::ZERO);
-            }
+            self.schedule_discovery(&mut inner, Duration::ZERO);
         }
         Ok(())
     }
@@ -2716,6 +2765,15 @@ impl Hq {
                     if inner.withdrawal_doubt.len() != before_doubt {
                         doubt_changed = true;
                     }
+                    let prev_self_left_len = inner.self_left.len();
+                    inner.self_left.retain(|key, recorded_seq| {
+                        key.actor_id != pairing.actor_id
+                            || started_seq < *recorded_seq
+                            || candidate_omitted.contains(&key.database)
+                    });
+                    if inner.self_left.len() != prev_self_left_len {
+                        doubt_changed = true;
+                    }
                     let disk_stale_entries =
                         if matches!(stale_state, WaitingStaleState::Unreadable { .. }) {
                             databases::WaitingStale::load(&data_dir, &server)
@@ -4163,8 +4221,7 @@ impl Hq {
                 // Also with nothing but copies that do not open, or while any
                 // omission is still doubted (`K1-REQ-27`): whether the person
                 // is still in their domains is the server's to say.
-                (any_linked || !inner.unopened.is_empty() || !inner.withdrawal_doubt.is_empty())
-                    .then(|| self.rediscovery())
+                inner.needs_rediscovery().then(|| self.rediscovery())
             };
             let wait = [next_retry, rediscover].into_iter().flatten().min();
             if let Some(wait) = wait {
@@ -5783,7 +5840,7 @@ impl ActorSwitchReset {
             if inner.server.as_ref() == Some(server) {
                 inner.actor_switch_fenced = false;
                 inner.generation = prev_gen;
-                if inner.discovery_wait.is_none() && inner.dbs.iter().any(|db| db.linked) {
+                if inner.discovery_wait.is_none() && inner.needs_rediscovery() {
                     let wait = hq.rediscovery();
                     hq.schedule_discovery(&mut inner, wait);
                 }
@@ -5803,7 +5860,7 @@ impl ActorSwitchReset {
             if inner.server.as_ref() == Some(server) {
                 inner.actor_switch_fenced = false;
                 inner.generation = prev_gen;
-                if inner.discovery_wait.is_none() && inner.dbs.iter().any(|db| db.linked) {
+                if inner.discovery_wait.is_none() && inner.needs_rediscovery() {
                     let wait = hq.rediscovery();
                     hq.schedule_discovery(&mut inner, wait);
                 }

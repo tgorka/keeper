@@ -1188,6 +1188,7 @@ mod tests {
         }
 
         routes.set(&["makidrive"]);
+        hq.note_self_leave("crew").expect("self-leave");
         hq.start().await.expect("restart after leave");
         until("crew left", || {
             hq.domain_link("crew").is_none()
