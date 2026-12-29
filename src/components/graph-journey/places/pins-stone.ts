@@ -4,7 +4,7 @@
  */
 import type { RefObject } from "react";
 import type { Pin, PlaceAct, PlaceFace, PlaceRow, PlacesDoc, PlaceTarget } from "./contract";
-import { oneDriveOf } from "./kept-search";
+import { oneDriveOf } from "./kept-search-stone";
 import type { LinkState } from "./links";
 import { LOWER } from "./own";
 import { flagOf, type PinSources, pinKey } from "./pins";

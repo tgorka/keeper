@@ -292,6 +292,20 @@ describe("what Settings says", () => {
     }
   });
 
+  it("routes stone-drilled categories on a folder via within to Settings' own stone even while drilled", () => {
+    const does = go();
+    const drilled = here({ category: "account", go: does });
+    const folder = drilled.within?.(["makidrive"]);
+    expect(folder?.more).toBe(false);
+    expect(folder?.face.crumb).toBeUndefined();
+    const account = folder?.face.rows.find(({ id }) => id === "category:account");
+    expect(account?.target).toMatchObject({ to: "place", id: "settings", own: true });
+    if (account?.target?.to === "place") account.target.first?.();
+    expect(does.category).toHaveBeenCalledWith("account");
+    const shortcuts = folder?.face.rows.find(({ id }) => id === "category:shortcuts");
+    expect(shortcuts?.target?.to).toBe("elsewhere");
+  });
+
   it("names each section as its own heading does", () => {
     const headings: Partial<Record<SettingsSectionId, string>> = {
       account: ACCOUNT_SECTION_TITLE,

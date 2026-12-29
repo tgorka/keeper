@@ -116,7 +116,7 @@ use crate::vm::{
     GOES_WITH_THE_COPIES, LOCAL_UNOPENED_SENTENCE,
 };
 use keeper_accounts::{Answer, DomainsState, DomainsVm, Fate, Unsent};
-use keeper_core::error::CoreError;
+use keeper_core::error::{CoreError, PlatformError};
 use keeper_core::platform::{exclude_from_backup_best_effort, Platform};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{
@@ -494,6 +494,11 @@ struct Inner {
     server: Option<ServerUrl>,
     /// `agents.server_url` holds text the grammar refuses.
     address_refused: bool,
+    /// Set when the desktop keyring is locked or did not answer before this
+    /// device's pairing could be read. Keeps `server` populated, hides pairing
+    /// offers/forms, refuses destructive server forget, and clears once
+    /// `reopen()` reads the keychain.
+    keyring_closed: Option<String>,
     /// The pairing whose replicas are held: the configured server's, or —
     /// with no address set — the one of the server this device last synced
     /// with ([`databases::remembered_server`]), whose replicas stay listed
@@ -1019,7 +1024,10 @@ impl Hq {
 
     fn paired_owner_of(inner: &Inner) -> PairedOwner {
         // Not read yet, not readable, or being changed: that is another thing than nobody.
-        if inner.actor_switch_fenced || matches!(inner.holder, None | Some(HqHolderVm::Failed)) {
+        if inner.actor_switch_fenced
+            || inner.keyring_closed.is_some()
+            || matches!(inner.holder, None | Some(HqHolderVm::Failed))
+        {
             return PairedOwner::Unknown;
         }
         match (&inner.server, &inner.pairing) {
@@ -1516,6 +1524,7 @@ impl Hq {
     pub async fn start(&self) -> Result<(), HqError> {
         let _lifecycle = self.lifecycle.lock().await;
         self.stopped.store(false, Ordering::SeqCst);
+        self.sign_in.invalidate();
         self.restart().await?;
         self.follow_windows();
         Ok(())
@@ -1530,12 +1539,15 @@ impl Hq {
         if self.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
+        self.sign_in.invalidate();
         self.reread_view_prefs();
         let stored = keeper_core::registry::get_agents_server_url(&self.data_dir()?)?;
         let wanted = stored.as_deref().map(ServerUrl::parse);
         let unchanged = {
             let inner = lock(&self.inner);
-            ((!inner.restart_needed && !matches!(inner.local_open, LocalOpen::Failed(_)))
+            ((!inner.restart_needed
+                && inner.keyring_closed.is_none()
+                && !matches!(inner.local_open, LocalOpen::Failed(_)))
                 || !self.may_work_now())
                 && match &wanted {
                     None | Some(Ok(None)) => inner.server.is_none() && !inner.address_refused,
@@ -1631,6 +1643,34 @@ impl Hq {
         self.status.send_modify(|_| {});
     }
 
+    /// Record that the desktop keyring is locked or did not answer before this
+    /// device's pairing could be read, keeping `server` visible so Settings
+    /// shows [`HqPhase::KeyringClosed`] instead of [`HqPhase::NoServer`] or
+    /// [`HqPhase::NotPaired`]. Deletes nothing and leaves `local_open`
+    /// unchanged while the caller manages background retries.
+    pub fn mark_keyring_closed(&self, server: Option<ServerUrl>, why: String) {
+        {
+            let mut inner = lock(&self.inner);
+            if server.is_some() && inner.pairing.is_none() {
+                inner.server = server;
+            }
+            inner.keyring_closed = Some(why);
+            if inner.holder.is_none() {
+                inner.holder = Some(HqHolderVm::Failed);
+            }
+        }
+        self.publish();
+        self.status.send_modify(|_| {});
+    }
+
+    fn keyring_closed_pair_refusal() -> HqError {
+        HqError::Sentence(
+            "Your desktop keyring is closed, so keeper cannot pair this device right now. \
+             Unlock your keyring first so keeper can read any existing pairing."
+                .to_owned(),
+        )
+    }
+
     /// Retry local startup in the background when an earlier start failed
     /// before this device's holder could be read. A no-op once open or stopped.
     pub fn retry_failed(self: &Arc<Self>) {
@@ -1701,19 +1741,64 @@ impl Hq {
         // This device's names now, read once per configuration and never
         // under the lock: the shell reads a setting and asks the OS.
         let hosts = (self.device_host)();
+        // Mid-run keyring lock/crash continuity: if this server ALREADY has a
+        // live in-memory pairing (not waiting on a post-enrollment
+        // `restart_needed` transition), keep using it instead of logging the
+        // person out when a subsequent keychain read fails.
+        let in_memory_pairing = {
+            let inner = lock(&self.inner);
+            match (
+                &holding,
+                &inner.server,
+                &inner.pairing,
+                inner.restart_needed,
+            ) {
+                (Some(holding), Some(current), Some(pairing), false) if current == holding => {
+                    Some(pairing.clone())
+                }
+                _ => None,
+            }
+        };
         let pairing = match &holding {
             Some(holding) => {
                 let platform = Arc::clone(&self.platform);
-                let holding = holding.clone();
-                tokio::task::spawn_blocking(move || {
-                    Self::read_pairing_with(platform.as_ref(), &holding).map(|pairing| {
+                let holding_for_read = holding.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    Self::read_pairing_with(platform.as_ref(), &holding_for_read).map(|pairing| {
                         pairing.map(|pairing| {
-                            Self::backfill_hosts_with(platform.as_ref(), &holding, pairing)
+                            Self::backfill_hosts_with(platform.as_ref(), &holding_for_read, pairing)
                         })
                     })
                 })
                 .await
-                .map_err(sentence)??
+                .map_err(sentence)?;
+                match read {
+                    Ok(pairing) => pairing,
+                    Err(HqError::Core(CoreError::Platform(PlatformError::Keychain(why)))) => {
+                        if let Some(existing) = in_memory_pairing {
+                            tracing::warn!(
+                                %why,
+                                server = %holding.host(),
+                                "the desktop keyring is closed; keeping this device's in-memory pairing"
+                            );
+                            Some(existing)
+                        } else {
+                            {
+                                let mut inner = lock(&self.inner);
+                                inner.server = server.clone();
+                                inner.address_refused = address_refused;
+                                inner.keyring_closed = Some(why.clone());
+                                if inner.holder.is_none() {
+                                    inner.holder = Some(HqHolderVm::Failed);
+                                }
+                            }
+                            return Err(HqError::Core(CoreError::Platform(
+                                PlatformError::Keychain(why),
+                            )));
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             None => None,
         };
@@ -1791,6 +1876,7 @@ impl Hq {
             }
             inner.server = server.clone();
             inner.address_refused = address_refused;
+            inner.keyring_closed = None;
             inner.pairing = pairing.clone();
             self.set_pairing_ownership_state(pairing_ownership_of(
                 server.as_ref(),
@@ -3976,6 +4062,8 @@ impl Hq {
             let removed = inner.authorization.removed;
             let phase = if inner.address_refused {
                 HqPhase::Refused
+            } else if inner.keyring_closed.is_some() {
+                HqPhase::KeyringClosed
             } else if inner.server.is_none() {
                 HqPhase::NoServer
             } else if inner.pairing.is_none() {
@@ -4038,10 +4126,14 @@ impl Hq {
                 } else {
                     Vec::new()
                 },
-                offer: inner
-                    .offer
-                    .as_ref()
-                    .map(|(server, _)| server.host().to_owned()),
+                offer: if inner.keyring_closed.is_some() {
+                    None
+                } else {
+                    inner
+                        .offer
+                        .as_ref()
+                        .map(|(server, _)| server.host().to_owned())
+                },
                 sign_in,
             };
             for (name, members) in read_members {
@@ -4268,6 +4360,9 @@ impl Hq {
     /// Redeem a code (or the link a QR carries) typed on this device. The
     /// token goes into the keychain and nowhere else.
     pub async fn pair_redeem(&self, raw: &str) -> Result<HqStatusVm, HqError> {
+        if lock(&self.inner).keyring_closed.is_some() {
+            return Err(Self::keyring_closed_pair_refusal());
+        }
         let read = pairing::parse(raw).map_err(sentence)?;
         let server = match (read.server, lock(&self.inner).server.clone()) {
             (Some(linked), _) => linked,
@@ -4304,7 +4399,13 @@ impl Hq {
     }
 
     async fn redeem(&self, server: ServerUrl, code: PairingCode) -> Result<HqStatusVm, HqError> {
-        let generation = lock(&self.inner).generation;
+        let generation = {
+            let inner = lock(&self.inner);
+            if inner.keyring_closed.is_some() {
+                return Err(Self::keyring_closed_pair_refusal());
+            }
+            inner.generation
+        };
         // A new credential is created under the system's name, never the one
         // set in Settings (R-HQ-94 amendment 2 (4)): the server keeps it as
         // `t4_host`. A name set here follows by adoption.
@@ -4399,7 +4500,13 @@ impl Hq {
 
     /// Pair with the offered link's server.
     pub async fn accept_offer(&self) -> Result<HqStatusVm, HqError> {
-        let offer = lock(&self.inner).offer.take();
+        let offer = {
+            let mut inner = lock(&self.inner);
+            if inner.keyring_closed.is_some() {
+                return Err(Self::keyring_closed_pair_refusal());
+            }
+            inner.offer.take()
+        };
         self.publish();
         let Some((server, code)) = offer else {
             return Err(HqError::Sentence(
@@ -4479,6 +4586,13 @@ impl Hq {
     /// that cannot be deleted is said, and the pairing is kept with it.
     pub async fn forget(&self) -> Result<HqStatusVm, HqError> {
         let lifecycle = self.lifecycle.lock().await;
+        if lock(&self.inner).keyring_closed.is_some() {
+            return Err(HqError::Sentence(
+                "Your desktop keyring is closed, so keeper will not remove this server's copies \
+                 until your keyring is unlocked."
+                    .to_owned(),
+            ));
+        }
         let data_dir = self.data_dir()?;
         let (server, retired) = {
             let mut inner = lock(&self.inner);

@@ -11,7 +11,7 @@ import { namedFilters } from "../search-bar";
 import { CommandRow, type CommandRowProps } from "./command-row";
 import type { PlaceVm, SavedSearch } from "./contract";
 import { PlaceGlyph } from "./icons";
-import { nameOf } from "./kept-search";
+import { nameOf } from "./kept-search-stone";
 
 export interface SavedInspectorProps {
   saved: SavedSearch | PlaceVm;

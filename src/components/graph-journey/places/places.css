@@ -1510,7 +1510,7 @@
 }
 
 /* The rows: the river's own list, as tall as what it holds until the rock ends. */
-.place-stone .place-rows {
+:is(.place-stone, .place-bare) .place-rows {
   flex-grow: 0;
   flex-shrink: 1;
   padding-inline: 0;
@@ -2043,6 +2043,23 @@
 
 .place-strip .place-stone-refusal {
   flex: 1 1 100%;
+}
+
+/* A feature's rows on its own folder, where that holds nothing: they take what the strip leaves. */
+.place-bare {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.place-bare-more {
+  flex: none;
+  margin: 0;
+  padding: 8px var(--face-side) 0;
+  color: var(--face-mist);
+  font-size: var(--place-small);
+  line-height: 1.35;
 }
 
 /* The features that are part of this one: a line each, two abreast where the rock is wide. */

@@ -81,6 +81,9 @@ pub struct WindowHost {
     /// and secret store so Story S2 consent is disqualified whenever an
     /// account is configured without a matching signed-in principal.
     pub(crate) subject_reader: Option<crate::daemon_hq::SubjectReader>,
+    /// Immediate quiet re-check wake for `DaemonHq`'s closed-keyring retry
+    /// loop (bounded by a cooldown) when a window opens Settings.
+    pub(crate) retry_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// The window's uploads in keeperd (the security review): each runs on a
@@ -247,6 +250,7 @@ impl WindowHost {
             opt_in_gate: Arc::new(tokio::sync::Mutex::new(())),
             opt_in_epoch: std::sync::atomic::AtomicU64::new(0),
             subject_reader: None,
+            retry_wake: None,
         }
     }
 
@@ -256,6 +260,20 @@ impl WindowHost {
     pub fn with_subject_reader(mut self, reader: crate::daemon_hq::SubjectReader) -> Self {
         self.subject_reader = Some(reader);
         self
+    }
+
+    /// Attach a wake callback for `DaemonHq`'s closed-keyring retry loop.
+    #[must_use]
+    pub fn with_retry_wake(mut self, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.retry_wake = Some(wake);
+        self
+    }
+
+    /// Nudge `DaemonHq`'s closed-keyring retry loop if configured.
+    pub(crate) fn wake_retry(&self) {
+        if let Some(wake) = &self.retry_wake {
+            wake();
+        }
     }
 
     /// Publish the latest resolved `settings/keeper.toml` layer to any

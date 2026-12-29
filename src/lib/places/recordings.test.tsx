@@ -153,6 +153,7 @@ const deeds = () => ({
   quiet: vi.fn(async () => null),
   reveal: vi.fn(async () => null),
   find: vi.fn(() => null),
+  findOnStone: vi.fn(),
   back: vi.fn(),
   leave: vi.fn(),
   room: vi.fn(() => null),
@@ -432,6 +433,20 @@ describe("what Recordings says", () => {
     expect(here({ saved, archive: true, finds: true, ask }).face.crumb).toBeUndefined();
     // It stays when the last one there was is removed: the person closes it.
     expect(here({ saved, finds: true }).face.crumb).toBe("Find");
+    // On a folder stone, within never exposes a drilled Find body and routes Find to Recordings' own stone.
+    const onStone = vi.fn();
+    const folder = here({
+      saved,
+      archive: true,
+      finds: true,
+      do: { ...does, findOnStone: onStone },
+    }).within?.(["tgdrive"]);
+    expect(folder?.more).toBe(false);
+    expect(folder?.face.crumb).toBeUndefined();
+    const findAct = folder?.face.acts.find(({ id }) => id === "find");
+    expect(findAct?.target).toMatchObject({ to: "place", id: "recordings", own: true });
+    if (findAct?.target?.to === "place") findAct.target.first?.();
+    expect(onStone).toHaveBeenCalledOnce();
   });
 
   it("says no drive's name before it is known which it is", () => {

@@ -11,7 +11,7 @@ import { FEATURE_STONE } from "../pressed";
 import type { SearchQuestion } from "../search-question";
 import type { HistoryDoc, HistoryVisit, PlaceIcon, PlacesPort, PlaceVm, Visited } from "./contract";
 import { HISTORY_PLACE, historyPlace } from "./history-place";
-import { askingFirst } from "./own";
+import { askingFirst } from "./own-faces";
 import { type Came, sameFocus } from "./use-walk";
 import { asks } from "./visits";
 

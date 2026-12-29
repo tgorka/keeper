@@ -1193,7 +1193,7 @@ fn command_place(command: &Command) -> (Value, bool) {
         | Command::Materialize { at }
         | Command::Dehydrate { at } => (
             json!({"drive": at.drive, "entry": at.entry, "path": at.path}),
-            false,
+            true,
         ),
         Command::Check {
             drive,
@@ -1216,16 +1216,55 @@ fn through(
 ) -> Result<Value, Value> {
     let url = args.url.trim_end_matches('/');
     let refused = |error: OpError| failure(&error.reason, &error.detail);
-    let unknown = |error: ReplicaError| failure("replica", &error.to_string());
+    let unknown = |error: ReplicaError| match &error {
+        ReplicaError::Remote { code, message, .. } if code == keeper_private::BEHIND => {
+            failure(code, message)
+        }
+        _ => failure("replica", &error.to_string()),
+    };
+    let whole = |was| shut::whole(door, url, source, was).map_err(refused);
+    let was = whole(None)?;
     let (place, changes) = command_place(command);
     if door.names(url, source, &place, changes).map_err(unknown)? {
         return Err(refused(shut::refused()));
     }
+    let reads = matches!(
+        command,
+        Command::Releases { .. }
+            | Command::ReleaseMode {
+                mode: None,
+                ttl_ms: None,
+                ..
+            }
+            | Command::Check { choose: None, .. }
+    );
     // Why it did not go may name a file as well as an answer does.
     let (answer, is_done) = match answer() {
         Ok(answer) => (answer, true),
         Err(why) => (why, false),
     };
+    if !reads && is_done {
+        // A mutation already committed: return the filtered answer when
+        // settled, or seal it rather than falsely refusing a completed write.
+        let settled = door
+            .left_out(url, source, Duration::ZERO)
+            .ok()
+            .flatten()
+            .filter(|now| was.covers(now) && was.is_unbroken(now));
+        if settled.is_some() {
+            if let Ok(Some(told)) = door.without(url, source, answer) {
+                return Ok(told);
+            }
+        }
+        return Ok(json!({"ok": true}));
+    }
+    let now = whole(Some(&was))?;
+    if !was.is_unbroken(&now) {
+        return Err(failure(
+            keeper_private::BEHIND,
+            keeper_private::BEHIND_SENTENCE,
+        ));
+    }
     let told = door.without(url, source, answer).map_err(unknown)?;
     let told = told.ok_or_else(|| refused(shut::refused()))?;
     if is_done {
@@ -1247,7 +1286,13 @@ pub(crate) fn run_opened(
     command: &Command,
 ) -> Result<Value, Value> {
     let door = open_door(args, url, source, transfer);
-    let unknown = |error: ReplicaError| failure("replica", &error.to_string());
+    let unknown = |error: ReplicaError| match &error {
+        ReplicaError::Remote { code, message, .. } if code == keeper_private::BEHIND => {
+            failure(code, message)
+        }
+        _ => failure("replica", &error.to_string()),
+    };
+    shut::whole(&door, url, source, None).map_err(|error| failure(&error.reason, &error.detail))?;
     let view = files.view_behind(&door);
     read_what_waits(files, &view);
     let visible_put_ids: std::collections::HashSet<String> = view
@@ -1972,7 +2017,9 @@ async fn dispatch(
         source.replica.state().link,
         LinkState::Connected | LinkState::Connecting
     );
-    if half && (online || answer["code"] == "not_found") {
+    let code = answer.get("code").and_then(Value::as_str);
+    let is_behind_answer = matches!(code, Some(keeper_private::BEHIND | "marks_moved"));
+    if half && !is_behind_answer && (online || code == Some("not_found")) {
         return Err(not_here_yet());
     }
     Ok(answer)

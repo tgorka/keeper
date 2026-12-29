@@ -2125,13 +2125,22 @@ pub(crate) fn overlay(graph: &Graph<'_>, source: &Source, state: &Path, server: 
         return Overlay::unreadable(ui::queue_sentence("storage_unavailable"));
     };
     match GraphQueue::read_intents_readonly(&path, Binding::of(&url, source)) {
-        Ok(mut intents) => {
+        Ok(intents) => {
             // An edit of the person's that waits here is as private as what it is of.
-            intents.retain(|intent| {
-                let change = intent.payload.as_ref();
-                change.is_none_or(|change| source.replica.lets_out(change))
-            });
-            Overlay::new(graph, intents, &BTreeMap::new())
+            let mut kept = Vec::with_capacity(intents.len());
+            for intent in intents {
+                let allowed = match intent.payload.as_ref() {
+                    Some(change) => match source.replica.lets_out(change) {
+                        Ok(allowed) => allowed,
+                        Err(error) => return Overlay::unreadable(error.to_string()),
+                    },
+                    None => true,
+                };
+                if allowed {
+                    kept.push(intent);
+                }
+            }
+            Overlay::new(graph, kept, &BTreeMap::new())
         }
         Err(error) => Overlay::unreadable(ui::queue_sentence(error.code())),
     }

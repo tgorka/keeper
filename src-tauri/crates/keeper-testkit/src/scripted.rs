@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
-    ReplicaError, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal, WindowBase, WindowState,
+    ReplicaError, ReplicaState, RowOp, RowWrites, RowsAt, Unit, UploadRefusal, WindowBase,
+    WindowState,
 };
 use serde_json::{Map, Value};
 use tokio::sync::watch;
@@ -33,6 +34,8 @@ pub struct Scripted {
     told: Mutex<Vec<(String, Option<Value>)>>,
     /// The units it was asked to hold, in order.
     held: Mutex<Vec<Unit>>,
+    /// How often its file still changes, for a replica that tells its revision.
+    moves: Mutex<Option<u32>>,
     /// The link it says it has, and its states with that in them; none, and it
     /// says connected and tells `inner`'s states.
     link: Option<(watch::Sender<Says>, watch::Receiver<ReplicaState>)>,
@@ -106,6 +109,7 @@ impl Scripted {
             server: Mutex::new(None),
             held: Mutex::default(),
             told: Mutex::default(),
+            moves: Mutex::default(),
             link: None,
         }
     }
@@ -143,6 +147,12 @@ impl Scripted {
             .insert(key.to_string(), rows);
     }
 
+    /// From now on it tells the revision of its file, which changes before
+    /// each of the next `moves` readings and then rests.
+    pub fn set_moves(&self, moves: u32) {
+        *self.moves.lock().unwrap_or_else(PoisonError::into_inner) = Some(moves);
+    }
+
     /// The units it was asked to hold, in order.
     pub fn held(&self) -> Vec<Unit> {
         self.held
@@ -177,6 +187,17 @@ impl Replica for Scripted {
             Some(rows) => Ok(rows),
             None => self.inner.query(sql, params),
         }
+    }
+
+    fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+        let rows = self.query(sql, params)?;
+        let mut moves = self.moves.lock().unwrap_or_else(PoisonError::into_inner);
+        let revision = moves.as_mut().map(|left| {
+            let now = left.to_string();
+            *left = left.saturating_sub(1);
+            now
+        });
+        Ok((rows, revision))
     }
 
     fn query_covered(
@@ -327,6 +348,14 @@ impl Replica for Scripted {
 
     fn sync_now(&self) {
         self.inner.sync_now();
+    }
+
+    fn caught_up(&self, gives_up: &dyn Fn() -> bool) -> Result<bool, ReplicaError> {
+        self.inner.caught_up(gives_up)
+    }
+
+    fn arrears(&self) -> keeper_ports::Arrears {
+        self.inner.arrears()
     }
 
     fn state(&self) -> ReplicaState {

@@ -6167,6 +6167,16 @@ async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() 
         Some(HqHolderVm::Failed),
         "startup failure before reading holder must publish Failed instead of staying None"
     );
+    assert_eq!(
+        hq.status().borrow().phase,
+        HqPhase::KeyringClosed,
+        "keychain read failure at startup must publish KeyringClosed instead of NoServer/NotPaired"
+    );
+    assert_eq!(
+        hq.status().borrow().server.as_deref(),
+        Some(server.as_str()),
+        "configured server must remain populated while the keyring is closed"
+    );
 
     // Clear the keychain fault and trigger retry_failed() (as a resubscribing window does).
     fail_read.store(false, Ordering::SeqCst);
@@ -6179,6 +6189,7 @@ async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() 
         )
     })
     .await;
+    assert_eq!(hq.status().borrow().phase, HqPhase::Paired);
 
     hq.shutdown().await;
 }
@@ -6196,5 +6207,102 @@ async fn mark_holder_failed_publishes_failed_before_start_and_recovers_on_start(
         .await
         .expect("start succeeds once preflight finishes");
     assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Nobody));
+    hq.shutdown().await;
+}
+
+#[tokio::test]
+async fn keyring_closed_hides_offer_refuses_pairing_and_forget_and_recovers() {
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &["alpha"]);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    let hq = world.hq();
+
+    let link =
+        "keeper://agents/pair?server=https%3A%2F%2Fhq.example.org&code=0123456789ABCDEFGHJKMNPQ";
+    hq.offer_link(link).expect("offer stored before lock");
+    hq.mark_keyring_closed(
+        Some(server.clone()),
+        "could not read secret: the keyring is locked".to_owned(),
+    );
+
+    let status = hq.status().borrow().clone();
+    assert_eq!(status.phase, HqPhase::KeyringClosed);
+    assert_eq!(status.server.as_deref(), Some(server.as_str()));
+    assert_eq!(status.holder, Some(HqHolderVm::Failed));
+    assert_eq!(
+        status.offer, None,
+        "pairing offer hidden while keyring closed"
+    );
+    assert_eq!(status.sign_in.state, HqSignInState::Unavailable);
+    assert_eq!(status.sign_in.sentence, None);
+
+    assert!(
+        hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+        "pair_redeem must be refused while keyring is closed"
+    );
+    assert!(
+        hq.accept_offer().await.is_err(),
+        "accept_offer must be refused while keyring is closed"
+    );
+    assert!(
+        hq.forget().await.is_err(),
+        "forget must be refused while keyring is closed"
+    );
+    assert!(
+        world
+            .platform
+            .keychain_get(&keychain_key(&server))
+            .expect("keychain")
+            .is_some(),
+        "pairing must stay intact while keyring is closed"
+    );
+    assert!(
+        lock(&world.routes.redeemed).is_empty(),
+        "nothing sent to redeem while keyring is closed"
+    );
+
+    hq.start().await.expect("recovers once keyring unlocks");
+    let recovered = hq.status().borrow().clone();
+    assert_eq!(recovered.phase, HqPhase::Paired);
+    assert_eq!(recovered.server.as_deref(), Some(server.as_str()));
+    assert_eq!(
+        recovered.device.as_ref().map(|d| d.client_id.as_str()),
+        Some("ana.1")
+    );
+    hq.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_run_keychain_lock_keeps_in_memory_pairing_on_restart() {
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &["alpha"]);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    let hq = world.hq();
+
+    hq.start().await.expect("starts paired");
+    assert_eq!(hq.status().borrow().phase, HqPhase::Paired);
+    let client_before = hq
+        .status()
+        .borrow()
+        .device
+        .as_ref()
+        .map(|d| d.client_id.clone());
+
+    // Keyring locks/crashes mid-run: restart for the same server MUST keep
+    // using the in-memory pairing and never log the person out.
+    world
+        .platform
+        .fail_keychain_get
+        .store(true, Ordering::SeqCst);
+    hq.restart()
+        .await
+        .expect("mid-run restart keeps in-memory pairing");
+    let after = hq.status().borrow().clone();
+    assert_eq!(after.phase, HqPhase::Paired);
+    assert_eq!(after.server.as_deref(), Some(server.as_str()));
+    assert_eq!(
+        after.device.as_ref().map(|d| d.client_id.clone()),
+        client_before
+    );
     hq.shutdown().await;
 }

@@ -2,7 +2,10 @@
 
 /**
  * One value an operation sets: its field, the value now (when known) and
- * the value the change sets, each as the JSON text the caller wrote.
+ * the value the change sets, each as the JSON text the caller wrote. Of
+ * `set_properties` and `remove_properties` the value now is an object of
+ * those of its keys that the node or edge has: a key that is not in it has
+ * no value now.
  */
 export type WireValueVm = { field: string, old: string | null, new: string, 
 /**
