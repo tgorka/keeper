@@ -202,6 +202,8 @@ export type DriveState =
   | { kind: "receiving" }
   | { kind: "current" };
 
+const UNREADABLE_WORDS_SENTENCE = "keeper holds words it cannot read.";
+
 /**
  * A drive's one state, what matters most first (story 7): could not read, offline, conflicts,
  * refused, sending or receiving, up to date. A drive that does not sync at all (no server, not open
@@ -218,7 +220,9 @@ export function driveState(domain: DomainSyncVm, drive: DriveSyncVm): DriveState
     card.warning ??
     writeBack?.warning ??
     writeBack?.problems.find(({ problem }) => problem === "unlistable")?.sentence ??
-    null;
+    ((card.unreadableDrafts?.length ?? 0) > 0 || (domain.unreadableDrafts?.length ?? 0) > 0
+      ? UNREADABLE_WORDS_SENTENCE
+      : null);
   if (unread !== null) return { kind: "unread", sentence: unread };
 
   const puts = domain.queue.items.filter((put) => put.drive === drive.drive && !put.refused);
@@ -320,6 +324,19 @@ export function listedDrives({ vm, failed }: SyncRead): ListedDrive[] {
     const unread: DriveState | null = why === null ? null : { kind: "unread", sentence: why };
     if (domain.error !== null && domain.drives.length === 0 && unread !== null) {
       return [{ domain, drive: null, name: domain.domain, state: unread }];
+    }
+    if (domain.drives.length === 0 && (domain.unreadableDrafts?.length ?? 0) > 0) {
+      return [
+        {
+          domain,
+          drive: null,
+          name: domain.domain,
+          state: unread ?? {
+            kind: "unread",
+            sentence: domain.left === true ? domain.linkSentence : UNREADABLE_WORDS_SENTENCE,
+          },
+        },
+      ];
     }
     return domain.drives.map((drive) => {
       const name = driveName({ domain: domain.domain, drive: drive.drive }, here);

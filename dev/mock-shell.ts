@@ -181,6 +181,8 @@ import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { HeldLineVm } from "@/lib/ipc/gen/HeldLineVm";
 import type { HeldVm } from "@/lib/ipc/gen/HeldVm";
+import type { SavedUnreadableDraftVm } from "@/lib/ipc/gen/SavedUnreadableDraftVm";
+import type { UnreadableDraftVm } from "@/lib/ipc/gen/UnreadableDraftVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
@@ -13611,6 +13613,18 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_sync_overview: (): DrivesSyncVm => mockDrivesSync(),
   files_sync_now: (payload): SyncNowVm => mockSyncNow(String(payload.domain ?? "")),
   files_sync_reveal: (): null => null,
+  files_unreadable_drafts: (): UnreadableDraftVm[] => [],
+  files_unreadable_draft_save: (payload): SavedUnreadableDraftVm => {
+    const dest = String(payload.destination ?? "");
+    const fileName = "saved-unreadable-draft.txt";
+    return {
+      path: dest ? `${dest}/${fileName}` : fileName,
+      fileName,
+      byteLen: 0,
+      sentence: `Saved as ${fileName} (0 B). The copy in keeper stays until you delete it.`,
+    };
+  },
+  files_unreadable_draft_delete: (): boolean => true,
   sync_browse: (payload): FilesListingVm => {
     const subpath = String(payload.subpath ?? "");
     return {

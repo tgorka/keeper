@@ -103,6 +103,7 @@ pub mod recordings;
 pub mod review;
 pub mod sync_view;
 pub mod tree;
+pub mod unreadable_drafts;
 pub mod unsent;
 pub mod versions;
 pub mod writeback;

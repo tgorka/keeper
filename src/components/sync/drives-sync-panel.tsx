@@ -16,6 +16,7 @@
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { HeldFiles } from "@/components/files/held-files";
+import { UnreadableDrafts } from "@/components/files/unreadable-drafts";
 import { FoldToggle, useFold } from "@/components/layout/list-fold";
 import {
   SYNC_CONFLICT_NOTE,
@@ -234,6 +235,7 @@ export function DomainSync({
   // Not read because of its link (the server does not know this device): that line says it all, and
   // nothing written here goes to the server meanwhile.
   const isSaid = domain.error === domain.linkSentence;
+  const isLeft = domain.left === true;
 
   return (
     <article
@@ -247,9 +249,11 @@ export function DomainSync({
             <span className="truncate">{domain.displayName}</span>
           </h3>
           <p role="status">{domain.linkSentence}</p>
-          {!isSaid && <p className="text-muted-foreground">{domain.writesSentence}</p>}
+          {!isSaid && !isLeft && domain.writesSentence !== "" && (
+            <p className="text-muted-foreground">{domain.writesSentence}</p>
+          )}
         </div>
-        {domain.error === null && (
+        {domain.error === null && !isLeft && (
           <Button
             type="button"
             variant="outline"
@@ -273,7 +277,7 @@ export function DomainSync({
           {domain.error}
         </p>
       )}
-      {domain.error === null && <GraphLine domain={domain} />}
+      {domain.error === null && !isLeft && <GraphLine domain={domain} />}
       {domain.queue.sentence !== null && (
         <div className="flex flex-col gap-1">
           <p>{domain.queue.sentence}</p>
@@ -316,6 +320,11 @@ export function DomainSync({
           versions={versions}
         />
       ))}
+      <UnreadableDrafts
+        domain={domain.domain}
+        drafts={domain.unreadableDrafts}
+        onChanged={onSynced}
+      />
     </article>
   );
 }
@@ -474,6 +483,11 @@ function DriveSync({
         domain={domain.domain}
         drive={drive.drive}
         held={card.held}
+        onChanged={onChanged}
+      />
+      <UnreadableDrafts
+        domain={domain.domain}
+        drafts={card.unreadableDrafts}
         onChanged={onChanged}
       />
     </section>

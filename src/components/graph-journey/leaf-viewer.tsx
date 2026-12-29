@@ -51,6 +51,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
+import { UnreadableDraftBanner } from "@/components/files/unreadable-drafts";
 import { safeHref } from "@/components/viewers/html-view";
 import type {
   LiveEditorBridge,
@@ -2354,6 +2355,15 @@ export function LeafViewer({
           <LiveStatusBarView
             state={liveState}
             onSave={savable ? () => void save(draft) : undefined}
+          />
+        </div>
+      )}
+      {shownEntryId !== null && (
+        <div inert={modalLocked}>
+          <UnreadableDraftBanner
+            domain={domain.domain}
+            entryId={shownEntryId}
+            readOnlyActions={standalone}
           />
         </div>
       )}

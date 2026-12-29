@@ -1022,6 +1022,54 @@ impl Hq {
         Some((server.as_str().to_owned(), state_dir))
     }
 
+    /// Validated counterpart of [`Self::files_state`]: enforces the database name grammar and
+    /// rejects symlinked server/database/files-state directories before returning `(server, dir)`.
+    pub fn safe_files_state(&self, database: &str) -> Option<(String, PathBuf)> {
+        if !crate::routes::is_database_name(database) {
+            return None;
+        }
+        let inner = lock(&self.inner);
+        let server = inner.server.as_ref()?;
+        let pairing = inner.pairing.as_ref()?;
+        let data_dir = self.platform.data_dir().ok()?;
+        if !databases::is_safe_replica_path(&data_dir, server, database, &pairing.actor_id) {
+            return None;
+        }
+        let state_dir = databases::files_state(&data_dir, server, database, &pairing.actor_id);
+        Some((server.as_str().to_owned(), state_dir))
+    }
+
+    /// Every safe `(server, database, files_state)` directory on this device for the active
+    /// pairing, including domains the person left.
+    #[must_use]
+    pub fn files_states(&self) -> Vec<(String, String, PathBuf)> {
+        let inner = lock(&self.inner);
+        let Some(server) = inner.server.as_ref() else {
+            return Vec::new();
+        };
+        let Some(pairing) = inner.pairing.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(data_dir) = self.platform.data_dir() else {
+            return Vec::new();
+        };
+        let server_str = server.as_str().to_owned();
+        databases::files_states_of(&data_dir, server, &pairing.actor_id)
+            .into_iter()
+            .filter(|(name, _)| crate::routes::is_database_name(name))
+            .map(|(name, dir)| (server_str.clone(), name, dir))
+            .collect()
+    }
+
+    /// This device's paired actor id on the configured server, if paired.
+    #[must_use]
+    pub fn paired_actor(&self) -> Option<String> {
+        lock(&self.inner)
+            .pairing
+            .as_ref()
+            .map(|pairing| pairing.actor_id.clone())
+    }
+
     fn paired_owner_of(inner: &Inner) -> PairedOwner {
         // Not read yet, not readable, or being changed: that is another thing than nobody.
         if inner.actor_switch_fenced

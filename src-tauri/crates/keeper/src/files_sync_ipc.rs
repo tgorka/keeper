@@ -7,12 +7,14 @@
 //! edge's round inside `keeper-files`, and a wake of write-back's driver
 //! for its next tick. Every sentence and verdict is `keeper-files`'.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::Writes;
 use keeper_files::sync_view::{self, DrivesSyncVm, LinkFacts, SyncLink, SyncNowVm};
+use keeper_files::unreadable_drafts::{self, SavedUnreadableDraftVm, UnreadableDraftVm};
 use keeper_files::Layout;
 use keeper_hq_client::vm::{HqDatabaseState, HqDatabaseVm};
 use keeper_hq_client::Hq;
@@ -74,21 +76,33 @@ pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let status = hq.status().borrow().clone();
-        let held: Vec<(String, String, Option<Writes>)> = hq
-            .domains()
-            .borrow()
-            .domains
-            .iter()
-            .map(|entry| {
-                (
-                    entry.name.clone(),
-                    entry.display_name.clone(),
-                    entry.files_writes.map(Writes::from),
-                )
-            })
-            .collect();
+        let (held, left_names): (
+            Vec<(String, String, Option<Writes>)>,
+            HashMap<String, String>,
+        ) = {
+            let domains_vm = hq.domains().borrow();
+            let held = domains_vm
+                .domains
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.name.clone(),
+                        entry.display_name.clone(),
+                        entry.files_writes.map(Writes::from),
+                    )
+                })
+                .collect();
+            let left_names = domains_vm
+                .left
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.display_name.clone()))
+                .collect();
+            (held, left_names)
+        };
+        let mut seen = HashSet::with_capacity(held.len());
         let mut domains = Vec::with_capacity(held.len());
         for (name, display_name, writes) in held {
+            seen.insert(name.clone());
             let link = link_facts(status.databases.iter().find(|db| db.name == name));
             let read = crate::files_readonly_ipc::open_cached(&hq, &name).and_then(|files| {
                 files
@@ -112,9 +126,34 @@ pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
                         error
                     };
                     tracing::info!(domain = %name, %error, "files: a domain's sync is not read");
-                    sync_view::unreadable_domain(&name, &display_name, writes, link, error)
+                    let mut vm =
+                        sync_view::unreadable_domain(&name, &display_name, writes, link, error);
+                    if let Some((server, state)) = hq.safe_files_state(&name) {
+                        vm.unreadable_drafts =
+                            unreadable_drafts::inventory_in(&Layout::under(&state), &server, &name)
+                                .unwrap_or_default();
+                    }
+                    vm
                 }
             });
+        }
+        for (server, name, state) in hq.files_states() {
+            if seen.contains(&name) {
+                continue;
+            }
+            let found = unreadable_drafts::inventory_in(&Layout::under(&state), &server, &name)
+                .unwrap_or_default();
+            if !found.is_empty() {
+                let display_name = left_names
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                domains.push(sync_view::left_domain_with_unreadable_drafts(
+                    &name,
+                    &display_name,
+                    found,
+                ));
+            }
         }
         Relayed::Here(sync_view::overview(status.server, status.sentence, domains))
     })
@@ -152,6 +191,128 @@ pub async fn files_sync_now(domain: String) -> Result<Relayed<SyncNowVm>, IpcErr
             .insert(domain);
     }
     Ok(Relayed::Here(done))
+}
+
+/// Every damaged `.json` live draft and `.copy` file held on this device for `domain`, optionally
+/// filtered to one live file (`entry_id`). Works even when the domain is offline, unopened, or
+/// left (story 0.9).
+#[tauri::command]
+pub async fn files_unreadable_drafts(
+    domain: String,
+    entry_id: Option<String>,
+) -> Result<Relayed<Vec<UnreadableDraftVm>>, IpcError> {
+    relayed!(
+        "files_unreadable_drafts",
+        serde_json::json!({"domain": domain, "entry_id": entry_id})
+    );
+    let hq = hq()?;
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        if !keeper_hq_client::routes::is_database_name(&domain) {
+            return Err("not a valid domain name".to_owned());
+        }
+        if let Ok(files) = crate::files_readonly_ipc::open_here(&hq, &domain) {
+            return match entry_id {
+                Some(entry_id) => files.unreadable_drafts_for_entry(&entry_id),
+                None => files.unreadable_drafts(),
+            }
+            .map_err(|error| error.to_string());
+        }
+        let Some((server, state)) = hq.safe_files_state(&domain) else {
+            return Ok(Vec::new());
+        };
+        let layout = Layout::under(&state);
+        match entry_id {
+            Some(entry_id) => unreadable_drafts::inventory_for_entry_in(
+                &layout,
+                &server,
+                &domain,
+                &entry_id,
+                hq.paired_actor().as_deref(),
+            ),
+            None => unreadable_drafts::inventory_in(&layout, &server, &domain),
+        }
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))?
+    .map_err(refusal)?;
+    Ok(Relayed::Here(found))
+}
+
+/// Export the exact raw bytes of one verified unreadable draft or `.copy` file (`id`) into the
+/// person's chosen `destination` folder without deleting the damaged file inside keeper's data
+/// (story 0.9).
+#[tauri::command]
+pub async fn files_unreadable_draft_save(
+    domain: String,
+    id: String,
+    destination: String,
+) -> Result<Relayed<SavedUnreadableDraftVm>, IpcError> {
+    relayed!(
+        "files_unreadable_draft_save",
+        serde_json::json!({"domain": domain, "id": id, "destination": destination})
+    );
+    let hq = hq()?;
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        if !keeper_hq_client::routes::is_database_name(&domain) {
+            return Err("not a valid domain name".to_owned());
+        }
+        let dest = PathBuf::from(destination);
+        if let Ok(files) = crate::files_readonly_ipc::open_here(&hq, &domain) {
+            return files
+                .save_unreadable_draft(&id, &dest)
+                .map_err(|error| error.to_string());
+        }
+        let Some((server, state)) = hq.safe_files_state(&domain) else {
+            return Err(hq.no_copy(&domain));
+        };
+        unreadable_drafts::save_unreadable_draft(
+            &Layout::under(&state),
+            &server,
+            &domain,
+            &id,
+            &dest,
+            None,
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))?
+    .map_err(refusal)?;
+    Ok(Relayed::Here(saved))
+}
+
+/// Explicitly delete one verified unreadable draft or `.copy` file (`id`) on the person's word
+/// (story 0.9). Re-verifies unreadability before unlinking and refuses valid readable drafts.
+#[tauri::command]
+pub async fn files_unreadable_draft_delete(
+    domain: String,
+    id: String,
+) -> Result<Relayed<bool>, IpcError> {
+    relayed!(
+        "files_unreadable_draft_delete",
+        serde_json::json!({"domain": domain, "id": id})
+    );
+    let hq = hq()?;
+    let deleted = tauri::async_runtime::spawn_blocking(move || {
+        if !keeper_hq_client::routes::is_database_name(&domain) {
+            return Err("not a valid domain name".to_owned());
+        }
+        if let Ok(files) = crate::files_readonly_ipc::open_here(&hq, &domain) {
+            return files
+                .delete_unreadable_draft(&id)
+                .map_err(|error| error.to_string());
+        }
+        let Some((server, state)) = hq.safe_files_state(&domain) else {
+            return Ok(false);
+        };
+        unreadable_drafts::delete_unreadable_draft(&Layout::under(&state), &server, &domain, &id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))?
+    .map_err(refusal)?;
+    Ok(Relayed::Here(deleted))
 }
 
 /// Show `drive`'s folder on this device in the file manager. The folder is

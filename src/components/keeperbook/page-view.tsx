@@ -4,6 +4,7 @@
  * another name, a copy.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { UnreadableDraftBanner } from "@/components/files/unreadable-drafts";
 import { Button } from "@/components/ui/button";
 import { pageTitle } from "@/lib/keeperbook/page-name";
 import type { OpenedPage } from "@/lib/keeperbook/session";
@@ -201,7 +202,11 @@ function Page({
   return (
     <NativeInkProvider>
       <PageClipboardContext value={clipboard}>
-        <KeeperbookPage
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {location !== null && (
+            <UnreadableDraftBanner domain={location.domain} entryId={location.entryId} />
+          )}
+          <KeeperbookPage
           ref={handle}
           session={session}
           notebookName={at === null ? null : notebookOf(at.path)}
@@ -258,6 +263,7 @@ function Page({
                 }
           }
         />
+        </div>
       </PageClipboardContext>
     </NativeInkProvider>
   );

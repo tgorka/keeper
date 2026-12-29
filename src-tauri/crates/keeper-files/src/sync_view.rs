@@ -11,6 +11,7 @@ use ts_rs::TS;
 
 use crate::local::DriveCardVm;
 use crate::readonly::Writes;
+use crate::unreadable_drafts::UnreadableDraftVm;
 use crate::writeback::WriteBackVm;
 use crate::{Files, FilesError, Layout, PutOutcome, PutReport};
 
@@ -18,6 +19,9 @@ use crate::{Files, FilesError, Layout, PutOutcome, PutReport};
 pub const NO_DRIVE_SENTENCE: &str = "This device holds no drive yet.";
 /// A domain this device holds that names no drive.
 pub const DOMAIN_NO_DRIVE_SENTENCE: &str = "This domain holds no drive.";
+/// A domain the person left that still holds damaged drafts or copies on this device (story 0.9).
+pub const LEFT_DOMAIN_UNREADABLE_SENTENCE: &str =
+    "You left this domain. keeper still holds words from it that it cannot read.";
 /// A drive the domain's head names whose rows have not arrived.
 pub const ARRIVING_SENTENCE: &str = "Still arriving from the server.";
 /// A drive without a folder on this device.
@@ -105,6 +109,16 @@ pub struct DomainSyncVm {
     pub no_drive: Option<String>,
     /// Why the domain could not be read now; its drives are then unknown.
     pub error: Option<String>,
+    /// Damaged live drafts not linked to an active drive card and damaged `.copy` files held on
+    /// this device for this domain (story 0.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<UnreadableDraftVm>>")]
+    pub unreadable_drafts: Vec<UnreadableDraftVm>,
+    /// `true` when this domain was left and is shown only because keeper still holds unreadable
+    /// drafts or copies from it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub left: bool,
 }
 
 /// The puts waiting for their commit.
@@ -337,9 +351,20 @@ impl Files {
         let window = self.source.replica.window_state(&base)?;
         let revoked = self.source.replica.revoked_units(&base)?;
         let queue = queue_vm(&self.pending()?);
+        let mut all_unreadable = self.unreadable_drafts()?;
         let mut out = Vec::with_capacity(drives.len());
         for drive in &drives {
-            let mut card = self.drive_card(&drive.name)?;
+            let mut drive_unreadable = Vec::new();
+            let mut remaining = Vec::with_capacity(all_unreadable.len());
+            for item in all_unreadable {
+                if item.drive.as_deref() == Some(drive.name.as_str()) {
+                    drive_unreadable.push(item);
+                } else {
+                    remaining.push(item);
+                }
+            }
+            all_unreadable = remaining;
+            let mut card = self.drive_card_with_unreadable(&drive.name, drive_unreadable)?;
             card.write_back = write_back(&drive.name);
             let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
             let is_list_warning = |warning: Option<&str>| {
@@ -412,6 +437,7 @@ impl Files {
         vm.no_drive = out.is_empty().then(|| DOMAIN_NO_DRIVE_SENTENCE.to_owned());
         vm.queue = queue;
         vm.drives = out;
+        vm.unreadable_drafts = all_unreadable;
         Ok(vm)
     }
 }
@@ -442,6 +468,32 @@ pub fn unreadable_domain(
     domain_vm(domain, display_name, writes, link, Some(error))
 }
 
+/// A domain the person left that still has unreadable drafts or `.copy` files on this device
+/// (story 0.9): kept visible on the Sync view so the person can save or delete them after leaving
+/// and across restarts.
+#[must_use]
+pub fn left_domain_with_unreadable_drafts(
+    domain: &str,
+    display_name: &str,
+    unreadable_drafts: Vec<UnreadableDraftVm>,
+) -> DomainSyncVm {
+    DomainSyncVm {
+        domain: domain.to_owned(),
+        display_name: display_name.to_owned(),
+        writable: false,
+        writes_sentence: String::new(),
+        link: SyncLink::Stopped,
+        link_sentence: LEFT_DOMAIN_UNREADABLE_SENTENCE.to_owned(),
+        outbox: 0,
+        queue: queue_vm(&[]),
+        drives: Vec::new(),
+        no_drive: None,
+        error: None,
+        unreadable_drafts,
+        left: true,
+    }
+}
+
 /// The view from the server's line and each domain's part.
 #[must_use]
 pub fn overview(
@@ -451,7 +503,11 @@ pub fn overview(
 ) -> DrivesSyncVm {
     let empty = domains
         .iter()
-        .all(|domain| domain.drives.is_empty() && domain.error.is_none())
+        .all(|domain| {
+            domain.drives.is_empty()
+                && domain.error.is_none()
+                && domain.unreadable_drafts.is_empty()
+        })
         .then(|| NO_DRIVE_SENTENCE.to_owned());
     DrivesSyncVm {
         server,
@@ -485,6 +541,8 @@ fn domain_vm(
         drives: Vec::new(),
         no_drive: None,
         error,
+        unreadable_drafts: Vec::new(),
+        left: false,
     }
 }
 
@@ -678,6 +736,7 @@ mod tests {
             error: None,
             write_back: None,
             held: None,
+            unreadable_drafts: Vec::new(),
         }
     }
 
@@ -777,6 +836,28 @@ mod tests {
             overview(None, String::new(), Vec::new()).empty.as_deref(),
             Some(NO_DRIVE_SENTENCE)
         );
+    }
+
+    #[test]
+    fn a_left_domain_with_unreadable_drafts_keeps_the_view_non_empty() {
+        let draft = UnreadableDraftVm {
+            id: "broken.copy".to_owned(),
+            domain: "old".to_owned(),
+            kind: crate::unreadable_drafts::UnreadableDraftKind::Copy,
+            drive: None,
+            entry_id: None,
+            path: None,
+            byte_len: 128,
+            size: "128 B".to_owned(),
+            sentence: crate::unreadable_drafts::UNREADABLE_COPY_DOMAIN_SENTENCE.to_owned(),
+        };
+        let left = left_domain_with_unreadable_drafts("old", "Old", vec![draft]);
+        assert!(left.left);
+        assert_eq!(left.link, SyncLink::Stopped);
+        assert_eq!(left.link_sentence, LEFT_DOMAIN_UNREADABLE_SENTENCE);
+        assert_eq!(left.unreadable_drafts.len(), 1);
+        let view = overview(None, String::new(), vec![left]);
+        assert_eq!(view.empty, None);
     }
 
     #[test]
