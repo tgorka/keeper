@@ -541,9 +541,12 @@ async fn eventually(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// The `Hq` started: its status names the server set.
+/// The `Hq` started past preflight: its status names the server set and is no
+/// longer held in `KeyringClosed`.
 fn started(hq: &DaemonHq) -> bool {
-    hq.hq().status().borrow().server.is_some()
+    let status = hq.hq().status();
+    let now = status.borrow();
+    now.server.is_some() && now.phase != keeper_hq_client::vm::HqPhase::KeyringClosed
 }
 
 /// The store answers with no credential: one warning, and the `Hq` starts
@@ -925,4 +928,348 @@ async fn a_stream_and_a_link_run_on_keeperds_binding() {
     assert_eq!(resolved["node"], "01JF0000000000000000000001", "{resolved}");
     assert!(!headless.link().attached());
     drop(headless.stop().await);
+}
+
+/// Story 0.6: while the secret store is silent/locked, `DaemonHq` publishes
+/// `HqPhase::KeyringClosed` (with `server` populated, no offer, `Unavailable`
+/// sign-in, `pair_redeem` refused, zero files deleted) and transitions
+/// straight to `HqPhase::Paired` once the store answers — never passing
+/// through `NoServer` or `NotPaired`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mock_store_transitions_closed_to_open_without_not_paired() {
+    use keeper_hq_client::vm::{HqHolderVm, HqPhase, HqSignInState};
+
+    let _warnings = capture();
+    let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(AtomicUsize::new(0));
+
+    struct GatedStore {
+        unlocked: Arc<std::sync::atomic::AtomicBool>,
+        reads: Arc<AtomicUsize>,
+        prompts: Arc<AtomicUsize>,
+    }
+
+    impl Secrets for GatedStore {
+        fn get_prompting(&self, key: &str) -> Result<Option<String>, SecretError> {
+            if key.starts_with("agents-server/") {
+                self.prompts.fetch_add(1, Ordering::SeqCst);
+            }
+            self.get(key)
+        }
+        fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+            if !key.starts_with("agents-server/") {
+                return Ok(None);
+            }
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.unlocked.load(Ordering::SeqCst) {
+                paired()
+            } else {
+                silent()
+            }
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(GatedStore {
+        unlocked: Arc::clone(&unlocked),
+        reads: Arc::clone(&reads),
+        prompts: Arc::clone(&prompts),
+    });
+    let (dir, hq) = daemon_hq(Arc::clone(&store) as Arc<dyn Secrets>);
+    let marker = dir.path().join("kept-file-must-survive.txt");
+    std::fs::write(&marker, b"untouched").unwrap();
+
+    let seen_phases = Arc::new(Mutex::new(Vec::<HqPhase>::new()));
+    let mut watch = hq.hq().status();
+    let seen_clone = Arc::clone(&seen_phases);
+    let observer = tokio::spawn(async move {
+        while watch.changed().await.is_ok() {
+            let phase = watch.borrow_and_update().phase;
+            seen_clone.lock().unwrap().push(phase);
+        }
+    });
+
+    hq.start(|| {});
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            hq.hq().status().borrow().phase == HqPhase::KeyringClosed
+                && seen_phases
+                    .lock()
+                    .unwrap()
+                    .contains(&HqPhase::KeyringClosed)
+        })
+        .await,
+        "must enter KeyringClosed when secret store is silent"
+    );
+    {
+        let status = hq.hq().status().borrow().clone();
+        assert_eq!(status.phase, HqPhase::KeyringClosed);
+        assert_eq!(status.server.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(status.offer, None);
+        assert_eq!(status.sign_in.state, HqSignInState::Unavailable);
+        assert_eq!(status.holder, Some(HqHolderVm::Failed));
+    }
+    assert!(
+        hq.hq()
+            .pair_redeem("0123456789ABCDEFGHJKMNPQ")
+            .await
+            .is_err(),
+        "pair_redeem must be refused while KeyringClosed"
+    );
+
+    // Unlock the secret store and wake retry immediately.
+    unlocked.store(true, Ordering::SeqCst);
+    hq.wake_retry();
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            hq.hq().status().borrow().phase == HqPhase::Paired
+                && seen_phases.lock().unwrap().contains(&HqPhase::Paired)
+        })
+        .await,
+        "must auto-recover to Paired once keyring answers"
+    );
+    observer.abort();
+
+    let phases = seen_phases.lock().unwrap().clone();
+    assert!(
+        phases.contains(&HqPhase::KeyringClosed),
+        "observed KeyringClosed: {phases:?}"
+    );
+    assert!(
+        phases.contains(&HqPhase::Paired),
+        "observed Paired: {phases:?}"
+    );
+    assert!(
+        !phases.contains(&HqPhase::NotPaired),
+        "must never flash NotPaired while keyring is closed: {phases:?}"
+    );
+    assert!(
+        !phases.contains(&HqPhase::NoServer),
+        "must never flash NoServer while keyring is closed: {phases:?}"
+    );
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        1,
+        "only the first startup check may prompt; retries stay quiet"
+    );
+    assert!(marker.exists(), "nothing deleted while keyring was closed");
+    hq.shutdown().await;
+}
+
+/// Story 0.6: `DaemonHq`'s `subject_reader` caches the bound OIDC principal in
+/// memory (avoiding repeated keyring reads on every tick) and preserves the
+/// in-memory `SignedIn` principal if the keyring locks or crashes mid-run.
+#[test]
+fn principal_cache_avoids_polling_and_preserves_signed_in_on_mid_run_lock() {
+    use crate::daemon_hq::AccountPrincipalState;
+
+    struct ToggleSecrets {
+        value: Mutex<Option<String>>,
+        locked: std::sync::atomic::AtomicBool,
+        reads: AtomicUsize,
+    }
+
+    impl Secrets for ToggleSecrets {
+        fn get(&self, _: &str) -> Result<Option<String>, SecretError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(SecretError("keyring locked".to_owned()));
+            }
+            Ok(self.value.lock().unwrap().clone())
+        }
+        fn set(&self, _: &str, value: &str) -> Result<(), SecretError> {
+            *self.value.lock().unwrap() = Some(value.to_owned());
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            *self.value.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    let dir = private_dir();
+    let account_toml = dir.path().join("account.toml");
+    let desc = keeper_core::org_account::descriptor::parse_json(
+        &json!({
+            "version": 1,
+            "id": "acme",
+            "name": "Acme",
+            "auth": {"issuer": "https://id.example.org", "client_id": "keeper"},
+            "config": {"url": "https://git.example.org/org/config.git"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    keeper_core::org_account::descriptor::store(&account_toml, &desc).unwrap();
+
+    let session = json!({
+        "binding": {
+            "issuer": "https://id.example.org",
+            "client_id": "keeper",
+            "token_endpoint": null,
+            "repo_url": null,
+        },
+        "iss": "https://id.example.org",
+        "sub": "sub-42",
+        "refresh_token": "r-1",
+        "access_token": "a-1",
+        "access_expires_ms": 1,
+        "id_token": "i-1",
+        "login": "ana",
+        "display_name": "Ana",
+        "email": null,
+        "roles": [],
+        "sign_in": "s-1",
+    });
+    let secrets = Arc::new(ToggleSecrets {
+        value: Mutex::new(Some(session.to_string())),
+        locked: std::sync::atomic::AtomicBool::new(false),
+        reads: AtomicUsize::new(0),
+    });
+
+    let hq = DaemonHq::open_with(
+        dir.path(),
+        Arc::clone(&secrets) as Arc<dyn Secrets>,
+        account_toml,
+    );
+    let reader = hq.subject_reader();
+    let expected = AccountPrincipalState::SignedIn(crate::state::preview_subject_hash(
+        "https://id.example.org",
+        "sub-42",
+    ));
+
+    for _ in 0..50 {
+        assert_eq!(reader(), Ok(expected.clone()));
+    }
+    assert_eq!(
+        secrets.reads.load(Ordering::SeqCst),
+        1,
+        "50 steady-state subject reads must hit the secret store only once"
+    );
+
+    // Mid-run keyring lock + invalidation: keeps the signed-in principal in
+    // memory instead of failing or logging out.
+    secrets.locked.store(true, Ordering::SeqCst);
+    crate::state::bump_preview_consent_generation();
+    assert_eq!(reader(), Ok(expected));
+    assert_eq!(secrets.reads.load(Ordering::SeqCst), 2);
+
+    // Keyring unlocks and session is genuinely removed: real sign-out is noticed.
+    secrets.locked.store(false, Ordering::SeqCst);
+    *secrets.value.lock().unwrap() = None;
+    crate::state::bump_preview_consent_generation();
+    assert_eq!(reader(), Ok(AccountPrincipalState::SignedOut));
+}
+
+/// Story 0.6: if the keyring locks in the narrow window between preflight
+/// answering `Ready` and `Hq::start()` reading the pairing, `DaemonHq::start()`
+/// publishes `KeyringClosed`, loops back into quiet `retried()`, and opens
+/// `Paired` once the keyring answers again instead of exiting the start task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn re_lock_between_preflight_and_start_loops_back_to_retry_and_recovers() {
+    use keeper_hq_client::vm::HqPhase;
+
+    let _warnings = capture();
+    // Read 0 (preflight): Ready; Read 1 (Hq::start()): Keychain error (re-locked);
+    // Read 2 (retried()): Ready; Read 3 (Hq::start()): Paired.
+    let secrets = Scripted::new(vec![paired(), silent(), paired()]);
+    let (_dir, hq) = daemon_hq(Arc::clone(&secrets) as Arc<dyn Secrets>);
+    hq.start(|| {});
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            hq.hq().status().borrow().phase == HqPhase::Paired
+        })
+        .await,
+        "must loop back into quiet retry after narrow re-lock and recover to Paired"
+    );
+    assert!(
+        secrets.reads() >= 4,
+        "expected preflight + failed start + retry + recovered start, got {}",
+        secrets.reads()
+    );
+    assert_eq!(
+        secrets.prompts(),
+        1,
+        "only the initial preflight may prompt; recovery retries stay quiet"
+    );
+    hq.shutdown().await;
+}
+
+/// Story 0.6: a keyring change signal wakes `DaemonHq::retried()` immediately
+/// out of a long backoff (30s) so `KeyringClosed` recovers to `Paired` without
+/// waiting for the timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyring_change_signal_wakes_daemon_hq_immediately_out_of_long_backoff() {
+    use keeper_hq_client::vm::HqPhase;
+
+    let _warnings = capture();
+    let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    struct ToggleStore(Arc<std::sync::atomic::AtomicBool>);
+    impl Secrets for ToggleStore {
+        fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+            if !key.starts_with("agents-server/") {
+                return Ok(None);
+            }
+            if self.0.load(Ordering::SeqCst) {
+                paired()
+            } else {
+                silent()
+            }
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    let dir = private_dir();
+    let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
+        .unwrap()
+        .unwrap();
+    keeper_core::registry::set_agents_server_url(dir.path(), Some(&server)).unwrap();
+    let hq = DaemonHq::open_with(
+        dir.path(),
+        Arc::new(ToggleStore(Arc::clone(&unlocked))) as Arc<dyn Secrets>,
+        dir.path().join("account.toml"),
+    )
+    .with_retry(Duration::from_secs(30), Duration::from_secs(60));
+
+    hq.start(|| {});
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            hq.hq().status().borrow().phase == HqPhase::KeyringClosed
+        })
+        .await,
+        "must enter KeyringClosed"
+    );
+    // Let `retried()` enter its 30s sleep, then unlock and fire signal wake.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let began = std::time::Instant::now();
+    unlocked.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    crate::linux_secrets::note_keyring_changed();
+    hq.wake_retry_on_signal();
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            hq.hq().status().borrow().phase == HqPhase::Paired
+        })
+        .await,
+        "signal wake must recover immediately out of 30s backoff"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "must wake immediately, elapsed {:?}",
+        began.elapsed()
+    );
+    hq.shutdown().await;
 }
