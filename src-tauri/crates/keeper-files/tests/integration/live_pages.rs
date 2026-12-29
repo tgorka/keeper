@@ -2853,6 +2853,13 @@ impl Replica for Both {
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         self.files.granted(table, variable)
     }
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        if unit.scopes.contains_key("files_live") {
+            self.live.awaited(unit)
+        } else {
+            self.files.awaited(unit)
+        }
+    }
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         if *base == WindowBase::along("files_live") {
             self.live.revoked_units(base)

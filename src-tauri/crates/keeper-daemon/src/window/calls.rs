@@ -622,6 +622,16 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
                     false,
                 )));
             }
+            if host.hq().is_ok_and(|hq| {
+                hq.status().borrow().phase == keeper_hq_client::vm::HqPhase::KeyringClosed
+            }) {
+                return Ok(Err(refusal(
+                    "keyring_closed",
+                    "Your desktop keyring is closed, so keeper will not remove this server's \
+                     copies until your keyring is unlocked.",
+                    true,
+                )));
+            }
             // Persist the `"unset"` tombstone and clear binding/fingerprint
             // BEFORE forgetting the server, propagating any failure so
             // `hq_server_forget` never reports success while authoritative

@@ -465,10 +465,18 @@ pub fn subscribe(
         "hq_status" => {
             read_args::<NoArgs>(args)?;
             hq.and_then(|hq| {
-                if matches!(
-                    hq.status().borrow().holder,
-                    Some(keeper_hq_client::vm::HqHolderVm::Failed)
-                ) {
+                let (holder_failed, keyring_closed) = {
+                    let status = hq.status();
+                    let now = status.borrow();
+                    (
+                        matches!(now.holder, Some(keeper_hq_client::vm::HqHolderVm::Failed)),
+                        now.phase == keeper_hq_client::vm::HqPhase::KeyringClosed,
+                    )
+                };
+                if keyring_closed {
+                    host.wake_retry();
+                }
+                if holder_failed {
                     hq.retry_failed();
                 }
                 let mut status = hq.status();

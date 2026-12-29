@@ -40,6 +40,8 @@ pub(crate) enum Unreachable {
     OtherServer,
     /// The target's server is set but this device is not paired with it.
     NotPaired,
+    /// The desktop keyring is closed, so this device's pairing cannot be read yet.
+    KeyringClosed,
 }
 
 /// Whether waiting for the target's link can end in one, from the server
@@ -61,8 +63,14 @@ pub(crate) fn reachable(
     if stored != target_server {
         return Err(Unreachable::OtherServer);
     }
-    if status_server == Some(stored) && !matches!(phase, HqPhase::Paired | HqPhase::Removed) {
-        return Err(Unreachable::NotPaired);
+    if status_server == Some(stored) {
+        match phase {
+            HqPhase::Paired | HqPhase::Removed => {}
+            HqPhase::KeyringClosed => return Err(Unreachable::KeyringClosed),
+            HqPhase::NoServer | HqPhase::Refused | HqPhase::NotPaired => {
+                return Err(Unreachable::NotPaired);
+            }
+        }
     }
     Ok(())
 }
@@ -110,6 +118,7 @@ pub async fn sync_link(
                 Unreachable::NoServer => "a2ui: a sync target is set but no agents server is; surfaces stay on this device until the next start",
                 Unreachable::OtherServer => "a2ui: the sync target names another server than the one this device is set to; surfaces stay on this device",
                 Unreachable::NotPaired => "a2ui: this device is not paired with the sync target's server; surfaces stay on this device until the next start",
+                Unreachable::KeyringClosed => "a2ui: the desktop keyring is closed, so the sync target's domain cannot open yet; surfaces stay on this device until the next start",
             };
             tracing::warn!(domain = %target.domain, "{sentence}");
             return None;
@@ -174,6 +183,10 @@ mod tests {
         assert_eq!(
             reachable(TARGET, Some(TARGET), Some(TARGET), HqPhase::NotPaired),
             Err(Unreachable::NotPaired)
+        );
+        assert_eq!(
+            reachable(TARGET, Some(TARGET), Some(TARGET), HqPhase::KeyringClosed),
+            Err(Unreachable::KeyringClosed)
         );
         assert_eq!(
             reachable(TARGET, Some(TARGET), Some(TARGET), HqPhase::Removed),

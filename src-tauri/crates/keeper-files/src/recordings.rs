@@ -589,7 +589,9 @@ impl Files {
                 sorted: !kinds.is_empty(),
                 left_out: page.left_out,
                 of_all: page.of_all,
-                unread: !read || arriving.contains(&drive.name),
+                unread: !read
+                    || arriving.contains(&drive.name)
+                    || self.awaits_file_list(&drive.name)?,
                 drive: Some(drive.name),
             });
         }
@@ -616,7 +618,7 @@ impl Files {
                 continue;
             }
             // What has not arrived may be of the kind, too.
-            said.unread |= arriving.contains(&drive.name);
+            said.unread |= arriving.contains(&drive.name) || self.awaits_file_list(&drive.name)?;
             let found = match self.found_in(&drive.name, &nodes) {
                 Ok(found) => found.into_iter(),
                 Err(error) => {
@@ -645,7 +647,7 @@ impl Files {
     ///
     /// Any [`FilesError`] reading the drive's rows.
     pub fn arrivals(&self, drive: &str) -> Result<Option<Vec<Arrival>>, FilesError> {
-        if !self.rows_are_here(drive)? {
+        if !self.rows_are_here(drive)? || self.awaits_graph_nodes()? {
             return Ok(None);
         }
         let nodes = self.folders_of_module(MODULE)?;
@@ -696,8 +698,7 @@ impl Files {
     /// Whether this domain has `drive` and all of its rows have arrived.
     fn rows_are_here(&self, drive: &str) -> Result<bool, FilesError> {
         let drives = self.drives()?;
-        Ok(drives.iter().any(|one| one.name == drive)
-            && !self.drives_pending(&drives)?.iter().any(|one| one == drive))
+        Ok(drives.iter().any(|one| one.name == drive) && !self.awaits_file_list(drive)?)
     }
 
     /// The newest `limit` recordings of `drive`, newest first, and how many it
@@ -1286,6 +1287,72 @@ mod tests {
         device.replica.pull();
         assert_eq!(device.files.arrivals("late").expect("read"), None);
         assert_eq!(device.files.known_holdings("late", "").expect("read"), None);
+    }
+
+    /// `arrivals` and `known_holdings` return `None` when the drive's
+    /// `files_entries` grant is revoked or arriving in parts, and `arrivals`
+    /// also returns `None` when `kg_nodes` is revoked — never returning
+    /// `Some([])` so transcripts on disk are never deleted.
+    #[test]
+    fn arrivals_and_holdings_return_none_when_file_list_or_graph_nodes_are_revoked_or_partial() {
+        let world = World::new("alpha");
+        world.node(&world.kept, MODULE);
+        let _ = world.outside("2026/a", &json!({ "revision": 1 }));
+        let device = device(&world, "alpha");
+        let folder = format!("{KEPT}/2026/a");
+        assert!(device.files.arrivals("alpha").expect("baseline").is_some());
+        assert!(device
+            .files
+            .known_holdings("alpha", &folder)
+            .expect("baseline")
+            .is_some());
+
+        let drive_unit = keeper_ports::Unit::of(
+            crate::DRIVE_VARIABLE,
+            &keeper_files_api::ids::drive_key("alpha", "alpha"),
+        );
+        let graph_unit = keeper_ports::Unit::of(crate::graph::GRAPH_VARIABLE, "alpha");
+
+        // 1. Revoked `files_drive` (even with rows still present in SQLite).
+        device.replica.revoke(drive_unit.clone());
+        assert_eq!(device.files.arrivals("alpha").expect("revoked drive"), None);
+        assert_eq!(
+            device
+                .files
+                .known_holdings("alpha", &folder)
+                .expect("revoked drive"),
+            None
+        );
+
+        // 2. Partial `files_drive`.
+        device.replica.come_in_parts(&drive_unit, false);
+        assert_eq!(device.files.arrivals("alpha").expect("partial drive"), None);
+        assert_eq!(
+            device
+                .files
+                .known_holdings("alpha", &folder)
+                .expect("partial drive"),
+            None
+        );
+
+        // 3. `files_drive` restored whole, but `kg_nodes` revoked.
+        device.replica.come_in_parts(&drive_unit, true);
+        device.replica.pull();
+        device.replica.revoke(graph_unit.clone());
+        assert_eq!(
+            device.files.arrivals("alpha").expect("revoked kg_nodes"),
+            None
+        );
+        assert!(device
+            .files
+            .known_holdings("alpha", &folder)
+            .expect("holdings need only files_entries")
+            .is_some());
+
+        // 4. `kg_nodes` restored whole.
+        device.replica.come_in_parts(&graph_unit, true);
+        device.replica.pull();
+        assert!(device.files.arrivals("alpha").expect("restored").is_some());
     }
 
     #[test]

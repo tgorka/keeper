@@ -2832,6 +2832,10 @@ impl Replica for Lesser {
         self.inner.granted(table, variable)
     }
 
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        self.inner.awaited(unit)
+    }
+
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         self.inner.revoked_units(base)
     }

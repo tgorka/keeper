@@ -925,3 +925,93 @@ fn unseen_holder_without_id_recovers_after_backoff_without_spam() {
         assert_eq!(live_with(&here.world, my_bytes), 1);
     }
 }
+
+/// When the drive's file list is partial or revoked (`awaits_file_list`),
+/// `flush()` and `write_back()` hold an `unseen_holder` put closed — even when
+/// `holder_id` is `None` and the backoff window has elapsed — without clearing
+/// `unseen_holder`, sending `files.put`, or minting any conflict copy.
+#[test]
+fn unseen_holder_holds_closed_when_file_list_is_partial_or_revoked() {
+    let mut here = Here::pinned(false);
+    here.passes(1);
+    let my_bytes = b"waiting behind partial or revoked list";
+    here.world.store.seed(my_bytes);
+    fs::write(here.path("gated.md"), my_bytes).unwrap();
+
+    let started_at = here.clock.load(Ordering::SeqCst);
+    let queued = Pending {
+        request_id: ulid::Ulid::new().to_string(),
+        drive: DRIVE.to_owned(),
+        op: PendingOp::Create {
+            entry_id: ulid::Ulid::new().to_string(),
+            parent_id: here.world.root.clone(),
+            name: "gated.md".to_owned(),
+        },
+        content_id: cid(my_bytes),
+        size: u64::try_from(my_bytes.len()).unwrap(),
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: false,
+        landed: false,
+        domain: Some(DOMAIN.to_owned()),
+        membership: Some(0),
+        ambiguous_owner: false,
+        again: None,
+        typed: false,
+        unseen_holder: Some(UnseenHolder {
+            holder_id: None,
+            since_ms: started_at,
+            non_live_mark: None,
+        }),
+    };
+    Queue::new(here.dev._state.path().join("files-queue.json"))
+        .save([&queued])
+        .unwrap();
+
+    let unit = keeper_ports::Unit::of(
+        crate::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    let put_calls = count_puts(&here);
+
+    // Partial list + elapsed backoff: must stay held with 0 puts and intact `unseen_holder`.
+    here.dev._replica.come_in_parts(&unit, false);
+    here.dev
+        ._replica
+        .alter("DELETE FROM files_entries WHERE kind = 'file'");
+    here.clock
+        .fetch_add(UNSEEN_NO_ID_REPROBE_MS * 2, Ordering::SeqCst);
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].outcome, PutOutcome::Queued);
+    assert!(flushed[0].held);
+    here.pass();
+    assert_eq!(put_calls.load(Ordering::SeqCst), 0);
+    assert!(live_conflict_copies(&here.world).is_empty());
+    let still_waiting = here.dev.files.pending().unwrap();
+    assert_eq!(still_waiting.len(), 1);
+    assert_eq!(still_waiting[0].unseen_holder, queued.unseen_holder);
+
+    // Revoked list: must stay held with 0 puts, intact `unseen_holder`, and drive warning.
+    here.dev._replica.revoke(unit);
+    here.dev._replica.alter("DELETE FROM files_entries");
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].outcome, PutOutcome::Queued);
+    assert!(flushed[0].held);
+    here.pass();
+    assert_eq!(put_calls.load(Ordering::SeqCst), 0);
+    assert!(live_conflict_copies(&here.world).is_empty());
+    let still_waiting = here.dev.files.pending().unwrap();
+    assert_eq!(still_waiting.len(), 1);
+    assert_eq!(still_waiting[0].unseen_holder, queued.unseen_holder);
+    let card = here.wb.card(DRIVE).expect("card");
+    assert_eq!(
+        card.warning.as_deref(),
+        Some(crate::writeback::LIST_UNAVAILABLE_SENTENCE)
+    );
+    assert!(card.problems.is_empty(), "{:?}", card.problems);
+}

@@ -112,9 +112,21 @@ fn commit_rows(state: &Path, url: &str, ops: Vec<RowOp>) {
         watch_presence: None,
     })
     .expect("open replica");
+    replica
+        .subscribe(keeper_ports::Unit::of(
+            keeper_files::DRIVE_VARIABLE,
+            "alpha/notes",
+        ))
+        .expect("subscribe drive");
     replica.mutate(ops).expect("seed rows");
     Replica::close(&replica);
     Replica::join(&replica);
+    let conn = rusqlite::Connection::open(state.join("alpha.sqlite")).expect("open sqlite");
+    conn.execute(
+        "UPDATE _syncular_units SET status = 'active', cursor = NULL, bootstrap_state = NULL",
+        [],
+    )
+    .expect("mark units pulled");
 }
 
 /// Drive `notes` (and the reserved `.keeper-logs` beside it, holding one
