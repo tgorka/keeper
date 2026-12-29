@@ -962,8 +962,10 @@ impl DaemonHq {
         #[cfg(target_os = "linux")]
         if self.secrets.is_linux_secret_service() {
             let mut slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
-            if slot.is_none() && !*self.stopping.borrow() {
-                self.watcher_stop.store(false, Ordering::Release);
+            if slot.is_none()
+                && !*self.stopping.borrow()
+                && !self.watcher_stop.load(Ordering::Acquire)
+            {
                 let wake = self.clone();
                 *slot = crate::linux_secrets::spawn_change_watcher(
                     Arc::clone(&self.watcher_stop),
@@ -1128,12 +1130,11 @@ impl DaemonHq {
         self.stopping.send_replace(true);
         #[cfg(target_os = "linux")]
         {
-            self.watcher_stop.store(true, Ordering::Release);
-            let handle = self
-                .watcher
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            let handle = {
+                let mut slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+                self.watcher_stop.store(true, Ordering::Release);
+                slot.take()
+            };
             if let Some(handle) = handle {
                 let _ = tokio::task::spawn_blocking(move || handle.join()).await;
             }
