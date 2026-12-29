@@ -1535,6 +1535,9 @@ impl Replica for Racing {
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         self.inner.granted(table, variable)
     }
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        self.inner.awaited(unit)
+    }
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         self.inner.revoked_units(base)
     }
@@ -1973,4 +1976,161 @@ fn a_folder_of_200_files_and_a_50_mb_file_arrive_whole() {
             Some(sha(format!("payload-{idx}").as_bytes()).as_str())
         );
     }
+}
+
+/// `upload_plan`, `delete_plan`, and `drive_delete_plan` fail closed with
+/// `NoFileList` when the drive's list is partial (folders present, files
+/// absent) or revoked.
+#[test]
+fn upload_plan_and_delete_plan_fail_closed_while_list_is_partial_or_revoked() {
+    use keeper_files::FilesError;
+
+    let world = World::new();
+    let cid = world.store.seed(b"existing");
+    world
+        .server
+        .create_file("owner", &world.docs, "existing.txt", &cid, 8);
+    let dev = device(&world);
+    write(dev.picks.path(), "existing.txt", b"new upload");
+
+    let unit = Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+
+    // Partial list: directories present, file rows absent.
+    dev.replica.come_in_parts(&unit, false);
+    dev.replica
+        .alter("DELETE FROM files_entries WHERE kind = 'file'");
+
+    let up = dev
+        .files
+        .upload_plan(OPEN, DRIVE, "Docs", &[source(&dev, "existing.txt")]);
+    assert!(
+        matches!(up, Err(OrganiseError::Files(FilesError::NoFileList(_)))),
+        "partial upload_plan must fail closed, got {up:?}"
+    );
+    let del_dir = dev.files.delete_plan(OPEN, DRIVE, "Docs");
+    assert!(
+        matches!(
+            del_dir,
+            Err(OrganiseError::Files(FilesError::NoFileList(_)))
+        ),
+        "partial folder delete_plan must fail closed, got {del_dir:?}"
+    );
+    let del_drive = dev.files.delete_plan(OPEN, DRIVE, "");
+    assert!(
+        matches!(
+            del_drive,
+            Err(OrganiseError::Files(FilesError::NoFileList(_)))
+        ),
+        "partial drive_delete_plan must fail closed, got {del_drive:?}"
+    );
+
+    // Revoked list also fails closed.
+    dev.replica.revoke(unit);
+    dev.replica.alter("DELETE FROM files_entries");
+    assert!(matches!(
+        dev.files
+            .upload_plan(OPEN, DRIVE, "Docs", &[source(&dev, "existing.txt")]),
+        Err(OrganiseError::Files(FilesError::NoFileList(_)))
+    ));
+    assert!(matches!(
+        dev.files.delete_plan(OPEN, DRIVE, ""),
+        Err(OrganiseError::Files(FilesError::NoFileList(_)))
+    ));
+}
+
+/// `upload_run`, `make_folder`, `make_folder_at`, and `delete_entry` (including
+/// revocation between `delete_plan` and `expect_committed`) fail closed with
+/// `NoFileList` when the drive's list becomes partial or revoked.
+#[test]
+fn upload_run_make_folder_and_delete_entry_fail_closed_when_list_becomes_partial_or_revoked() {
+    use keeper_files::FilesError;
+
+    let world = World::new();
+    let cid = world.store.seed(b"existing");
+    world
+        .server
+        .create_file("owner", &world.docs, "existing.txt", &cid, 8);
+    let dev = device(&world);
+    write(dev.picks.path(), "Sub/new.txt", b"new");
+    write(dev.picks.path(), "existing.txt", b"updated");
+
+    // Plan an upload using a case-folded drive name while the list is whole:
+    // `UploadPlanVm.drive` stores the canonical drive name, and dropping the
+    // list into partial arrival before `upload_run` still fails closed.
+    let plan = dev
+        .files
+        .upload_plan(
+            OPEN,
+            "Notes",
+            "Docs",
+            &[source(&dev, "Sub"), source(&dev, "existing.txt")],
+        )
+        .expect("plan while whole");
+    assert_eq!(plan.vm().drive, DRIVE);
+    let unit = Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    dev.replica.come_in_parts(&unit, false);
+    dev.replica
+        .alter("DELETE FROM files_entries WHERE kind = 'file'");
+
+    let events = world.server.events().len();
+    let run = dev
+        .files
+        .upload_run(plan, Collide::KeepBoth, &mut |_| {}, &|| false);
+    assert!(
+        matches!(run, Err(OrganiseError::Files(FilesError::NoFileList(_)))),
+        "upload_run on partial list must fail closed, got {run:?}"
+    );
+    assert_eq!(world.server.events().len(), events, "zero ops sent");
+
+    // `make_folder`, `make_folder_at`, and `rename` fail closed on a partial list.
+    let mk = dev.files.make_folder(OPEN, DRIVE, "Docs", "Fresh");
+    assert!(
+        matches!(mk, Err(OrganiseError::Files(FilesError::NoFileList(_)))),
+        "make_folder on partial list must fail closed, got {mk:?}"
+    );
+    let mk_at = dev.files.make_folder_at(DRIVE, "Docs/Fresh");
+    assert!(
+        matches!(mk_at, Err(FilesError::NoFileList(_))),
+        "make_folder_at on partial list must fail closed, got {mk_at:?}"
+    );
+    let ren = dev.files.rename(OPEN, DRIVE, "Docs", "Papers");
+    assert!(
+        matches!(ren, Err(OrganiseError::Files(FilesError::NoFileList(_)))),
+        "rename on partial list must fail closed, got {ren:?}"
+    );
+    assert_eq!(world.server.events().len(), events, "zero ops sent");
+
+    // `delete_entry` re-checks `awaits_file_list` AFTER `delete_plan` passes:
+    // drop the list to partial right as `delete_plan` queries `Docs`'s children.
+    let racing_dev = device_over(&world, |replica| {
+        let rep = Arc::clone(replica);
+        let then: Box<dyn FnOnce() + Send> = Box::new(move || {
+            rep.come_in_parts(&unit, false);
+        });
+        let wrapped = Arc::new(Racing {
+            inner: Arc::clone(replica),
+            watched: world.docs.clone(),
+            then: std::sync::Mutex::new(Some(then)),
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        Source {
+            database: DOMAIN.to_owned(),
+            replica: wrapped,
+            actor: "ana".to_owned(),
+            client: "ana.1".to_owned(),
+        }
+    });
+    let events_race = world.server.events().len();
+    let del = racing_dev.files.delete_entry(OPEN, DRIVE, "Docs");
+    assert!(
+        matches!(del, Err(OrganiseError::Files(FilesError::NoFileList(_)))),
+        "delete_entry losing list after delete_plan must fail closed, got {del:?}"
+    );
+    assert_eq!(world.server.events().len(), events_race, "zero ops sent");
 }

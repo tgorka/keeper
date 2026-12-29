@@ -191,9 +191,12 @@ impl Replica for Both {
     }
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         match table {
-            "files_head" => self.drive.granted(table, variable),
+            "files_head" | "files_entries" => self.drive.granted(table, variable),
             _ => Ok(vec![DOMAIN.to_owned()]),
         }
+    }
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        self.drive.awaited(unit)
     }
     fn revoked_units(&self, _: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         Ok(Vec::new())
