@@ -6,7 +6,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
-import { onPrincipal, ownerNow, principalSettled } from "@/lib/keeperbook/session/principal";
+import {
+  onPrincipal,
+  ownerNow,
+  principalNow,
+  principalSettled,
+} from "@/lib/keeperbook/session/principal";
 import { isUntold } from "@/lib/stores/a2ui/nodes-owed";
 import {
   everyFolder,
@@ -97,6 +102,8 @@ export interface PanelStates {
   readonly device: DeviceGroup | "failed" | null;
   /** `null` while they are read. */
   readonly drives: readonly DriveGroup[] | null;
+  /** Who was signed in when `drives` was read; `null` while unread or signed out. */
+  readonly drivesBy: string | null;
   /** The drives themselves could not be asked for. */
   readonly drivesFailed: boolean;
   /** How many there are; `null` while that is not known for certain. */
@@ -110,6 +117,7 @@ const NOTHING_YET: PanelStates = {
   panelId: null,
   device: null,
   drives: null,
+  drivesBy: null,
   drivesFailed: false,
   count: null,
 };
@@ -192,6 +200,7 @@ export function usePanelStates(
     };
     const reload = async (): Promise<PanelStates> => {
       if (!mounted.current) return NOTHING_YET;
+      const who = principalNow();
       asked.current.drives += 1;
       const mine = asked.current.drives;
       const here = await readDevice();
@@ -210,13 +219,13 @@ export function usePanelStates(
         logSaved("a2ui.saved_places", error);
         there = { drives: [], drivesFailed: true };
       }
-      if (mounted.current && mine === asked.current.drives) {
-        tell(there);
+      if (mounted.current && mine === asked.current.drives && principalNow() === who) {
+        tell({ ...there, drivesBy: who });
         void followUp(coreClient(), there.drives ?? [])
           .then((done) => (done && surface.current === surfaceId ? reload() : undefined))
           .catch((error: unknown) => logSaved("a2ui.nodes", error));
       }
-      const read = { ...here, ...there };
+      const read = { ...here, ...there, drivesBy: who };
       return { ...read, count: countOf(read) };
     };
     return { readDevice, reload };
@@ -226,22 +235,34 @@ export function usePanelStates(
     void reload();
     const stop = onPrincipal((who) => {
       if (!mounted.current) return;
+      asked.current.drives += 1;
       if (who !== null) {
+        // Never leave the previous person's drive list standing while the next person's reload is in flight.
+        setStates((was) => ({
+          ...was,
+          drives: null,
+          drivesBy: null,
+          drivesFailed: false,
+          count: null,
+        }));
         void reload();
         return;
       }
-      asked.current.drives += 1;
       setStates((was) => {
         if (was.drives === null) {
-          const next = { ...was, drives: [], drivesFailed: false };
+          const next = { ...was, drives: [], drivesBy: null, drivesFailed: false };
           return { ...next, count: countOf(next) };
         }
         return {
           ...was,
+          drivesBy: null,
           drives: was.drives.map((group) => ({
             ...group,
+            link: null,
             states: group.states.map((one) =>
-              one.nodeFollows ? { ...one, nodeFollows: false } : one,
+              one.nodeFollows || one.link !== null
+                ? { ...one, link: null, nodeFollows: false }
+                : one,
             ),
           })),
         };

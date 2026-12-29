@@ -134,10 +134,11 @@ export default function PanelBar({
   useEffect(() => {
     if (device !== null && device !== "failed") rememberSaved(surfaceId, savedIn(device));
   }, [surfaceId, device]);
-  const { drives } = states;
+  const { drives, drivesBy } = states;
   useEffect(() => {
-    if (drives !== null) tellSubject(surfaceId, subjectOf(drives));
-  }, [surfaceId, drives]);
+    tellSubject(surfaceId, drives === null ? null : subjectOf(drives), drivesBy);
+  }, [surfaceId, drives, drivesBy]);
+  useEffect(() => () => tellSubject(surfaceId, null), [surfaceId]);
   const unsent = useStore(unsentOf(a2uiApp()), (all) => all[surfaceId] ?? 0);
   const used = () => barUsed(me);
 

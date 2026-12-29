@@ -29,6 +29,7 @@ import type { DrawnFaceProps } from "@/components/graph-journey/places/contract"
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
+import { onPrincipal, principalNow } from "@/lib/keeperbook/session/principal";
 import { ago } from "@/lib/places/ago";
 import { followPresses, meantForAnother, RIPE_MS } from "@/lib/presses";
 import { plainLine } from "@/lib/stores/a2ui/saved-names";
@@ -36,12 +37,14 @@ import { a2uiApp, heldBeside } from "@/lib/stores/a2ui-app";
 import type { A2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 import {
   a2uiStoneStore,
+  clearSubjects,
   onStone,
   openSurface,
   rememberScroll,
   scrolledTo,
   seeList,
   standOnSurfaces,
+  subjectFor,
   surfacesOnStone,
 } from "@/lib/stores/a2ui-stone";
 import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
@@ -448,7 +451,15 @@ function OpenSurface({
 }) {
   const { surfaceId } = entry;
   const name = nameOf(entry);
-  const subject = useStore(a2uiStoneStore, ({ subjects }) => subjects[surfaceId] ?? null);
+  const [who, setWho] = useState(principalNow);
+  useEffect(() => {
+    setWho(principalNow());
+    return onPrincipal((next) => {
+      clearSubjects();
+      setWho(next);
+    });
+  }, []);
+  const subject = useStore(a2uiStoneStore, ({ subjects }) => subjectFor(subjects, surfaceId, who));
   const [refused, setRefused] = useState<string | null>(null);
   const [heading, badge] = [useId(), useId()];
   const box = useRef<HTMLElement>(null);

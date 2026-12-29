@@ -19,6 +19,12 @@ export interface PanelSubject {
   readonly link: string;
 }
 
+/** A cached panel subject, tagged by the signed-in person who read it so it is never offered to another. */
+export interface OwnedSubject {
+  readonly by: string;
+  readonly subject: PanelSubject;
+}
+
 export interface A2uiStoneState {
   /** The surface that is open; `null`: the list. */
   readonly open: string | null;
@@ -32,8 +38,8 @@ export interface A2uiStoneState {
   readonly standing: boolean;
   /** The list is on the screen. */
   readonly listing: boolean;
-  /** What a conversation can be asked about a surface; none for one that was never saved. */
-  readonly subjects: Readonly<Record<string, PanelSubject>>;
+  /** What a conversation can be asked about a surface, by who read it; none for one that was never saved. */
+  readonly subjects: Readonly<Record<string, OwnedSubject>>;
 }
 
 const EMPTY: A2uiStoneState = {
@@ -183,14 +189,36 @@ export const standOnSurfaces = lasting({ standing: true }, { standing: false });
 /** The list is on the screen: what is in it is no news once it goes. */
 export const seeList = lasting({ listing: true }, { listing: false, fresh: [] });
 
-/** What can be asked about `surfaceId`, as its bar read it on the drives. */
-export function tellSubject(surfaceId: string, subject: PanelSubject | null): void {
+/** What can be asked about `surfaceId`, as `by` read it on the drives; `null` clears it. */
+export function tellSubject(
+  surfaceId: string,
+  subject: PanelSubject | null,
+  by: string | null = null,
+): void {
   a2uiStoneStore.setState(({ subjects }) => {
-    if (subject === null) {
+    if (subject === null || by === null) {
       return surfaceId in subjects ? { subjects: without(subjects, [surfaceId]) } : {};
     }
-    return { subjects: { ...subjects, [surfaceId]: subject } };
+    return { subjects: { ...subjects, [surfaceId]: { by, subject } } };
   });
+}
+
+/** What can be asked about `surfaceId` for `who`, and for nobody else. */
+export const subjectFor = (
+  subjects: Readonly<Record<string, OwnedSubject>>,
+  surfaceId: string,
+  who: string | null,
+): PanelSubject | null => {
+  if (who === null) return null;
+  const owned = subjects[surfaceId];
+  return owned !== undefined && owned.by === who ? owned.subject : null;
+};
+
+/** Clears every cached panel subject (as when who is signed in changes). */
+export function clearSubjects(): void {
+  a2uiStoneStore.setState(({ subjects }) =>
+    Object.keys(subjects).length === 0 ? {} : { subjects: {} },
+  );
 }
 
 /** Leads to `surfaceId` on the stone; `false` where there is no river for one, and nothing was asked. */

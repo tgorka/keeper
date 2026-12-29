@@ -33,7 +33,9 @@ import type { ThreadAt } from "@/components/graph-journey/places/contract";
 import { type KeptPlace, PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { resetCoreClientForTest } from "@/lib/core";
+import { principalNow } from "@/lib/keeperbook/session/principal";
 import { createMemoryDrive } from "@/lib/stores/a2ui/memory-drive";
+import { setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
 import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
@@ -45,6 +47,7 @@ import {
   openSurface,
   resetA2uiStoneForTest,
   showOnStone,
+  tellSubject,
 } from "@/lib/stores/a2ui-stone";
 import { panelsStore } from "@/lib/stores/panels";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -1084,6 +1087,8 @@ describe("a press that was not sent", () => {
 
 describe("Ask about this…", () => {
   const FOLDER = "files/panels/Dawn-count";
+  beforeEach(() => setPrincipalForTest("ann"));
+  afterEach(() => setPrincipalForTest(null));
   /** The panel `birds`, saved once on the person's own drive; `imported`: the map knows the file. */
   async function saved(imported: boolean) {
     const drive = createMemoryDrive([HARBOR]);
@@ -1156,6 +1161,77 @@ describe("Ask about this…", () => {
   it("is not there where nobody can be asked", async () => {
     usable.now = false;
     await saved(true);
+    expect(askable()).toBeNull();
+  });
+
+  it("never leaks one person's folder name or link into Ask about this… after leaving, switching, or direct store seeding", async () => {
+    asked.mockResolvedValue(true);
+    const { drive } = await saved(true);
+    expect(askable()).not.toBeNull();
+    const annPrincipal = principalNow();
+    expect(annPrincipal).not.toBeNull();
+
+    // 1) Ann leaves to All surfaces, signs out, and Ben signs in while Ben's drive reload is paused.
+    await press(/^All surfaces/);
+    expect(a2uiStoneStore.getState().subjects.birds).toBeUndefined();
+    act(() => setPrincipalForTest(null));
+    let releaseBen!: () => void;
+    const benGate = new Promise<void>((resolve) => {
+      releaseBen = resolve;
+    });
+    const orig = drive.client.call.bind(drive.client);
+    resetCoreClientForTest({
+      ...drive.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls") await benGate;
+        return orig(op as never, input as never);
+      },
+    } as typeof drive.client);
+    act(() => setPrincipalForTest("ben"));
+    await press(/Egrets/);
+    expect(askable()).toBeNull();
+
+    // 2) Even if Ann's subject is seeded directly into a2uiStoneStore, OpenSurface refuses to offer it to Ben.
+    act(() =>
+      tellSubject(
+        "birds",
+        { title: "Ann private diagnosis", link: "keeper://d/harbor/node/ann-secret" },
+        annPrincipal,
+      ),
+    );
+    expect(askable()).toBeNull();
+    releaseBen();
+  });
+
+  it("clears the previous person's drive list and Ask about this… immediately on direct switch and sign-out", async () => {
+    asked.mockResolvedValue(true);
+    const { drive } = await saved(true);
+    expect(askable()).not.toBeNull();
+    await press(/^Saved states/);
+    expect(await screen.findByRole("button", { name: /^First sweep/ })).toBeInTheDocument();
+
+    // Direct Ann -> Ben switch with Ben's reload gated: Ann's list and Ask about this… vanish immediately.
+    let releaseBen!: () => void;
+    const benGate = new Promise<void>((resolve) => {
+      releaseBen = resolve;
+    });
+    const orig = drive.client.call.bind(drive.client);
+    resetCoreClientForTest({
+      ...drive.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls") await benGate;
+        return orig(op as never, input as never);
+      },
+    } as typeof drive.client);
+    act(() => setPrincipalForTest("ben"));
+    expect(screen.queryByRole("button", { name: /^First sweep/ })).toBeNull();
+    expect(askable()).toBeNull();
+    releaseBen();
+    expect(await screen.findByRole("button", { name: /^First sweep/ })).toBeInTheDocument();
+    await waitFor(() => expect(askable()).not.toBeNull());
+
+    // Sign-out clears Ask about this… and link on open drives too.
+    act(() => setPrincipalForTest(null));
     expect(askable()).toBeNull();
   });
 });
