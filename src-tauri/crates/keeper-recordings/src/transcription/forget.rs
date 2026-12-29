@@ -84,9 +84,7 @@ pub fn forget_person_in_drive(
     let mut affected_rel_paths: Vec<String> = Vec::new();
     let mut existing_deletes: Vec<String> = Vec::new();
     for delete in &plan.deletes {
-        if std::fs::symlink_metadata(bank_root.join(&delete.rel_path))
-            .is_ok_and(|meta| meta.is_file())
-        {
+        if is_plain_file_without_symlinks(&bank_root, &delete.rel_path) {
             existing_deletes.push(format!("{voices_subfolder}/{}", delete.rel_path));
         }
     }
@@ -166,11 +164,12 @@ pub fn forget_person_in_drive(
 
             let md_path = markdown_twin(&path);
             let md_rel = markdown_twin_rel(&rel_path);
-            // Refuse to write through a symlinked `.md` twin.
+            // Refuse to write through a symlinked or non-file `.md` twin before
+            // mutating `transcript.json`.
             if let Ok(md_meta) = std::fs::symlink_metadata(&md_path) {
-                if md_meta.file_type().is_symlink() {
+                if md_meta.file_type().is_symlink() || !md_meta.is_file() {
                     return Err(ForgetError::Path(format!(
-                        "refusing to overwrite symlinked transcript markdown: {md_rel}"
+                        "refusing to overwrite non-file or symlinked transcript markdown: {md_rel}"
                     )));
                 }
             }
@@ -204,6 +203,34 @@ pub fn forget_person_in_drive(
     report.affected_rel_paths.sort();
     report.affected_rel_paths.dedup();
     Ok(report)
+}
+
+fn is_plain_file_without_symlinks(root: &Path, rel_path: &str) -> bool {
+    let Ok(segments) = keeper_paths::plain_segments(rel_path) else {
+        return false;
+    };
+    if segments.is_empty() {
+        return false;
+    }
+    let mut current = root.to_path_buf();
+    let last_index = segments.len() - 1;
+    for (index, segment) in segments.into_iter().enumerate() {
+        current.push(segment);
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if index < last_index {
+            if !meta.is_dir() {
+                return false;
+            }
+        } else if !meta.is_file() {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_transcript_json_name(name: &str) -> bool {

@@ -2225,12 +2225,15 @@ pub async fn voices_person_delete(
     let platform = Arc::clone(&state.platform);
     off_main(move || {
         let drive = drive_by_id(&platform, &profile_id)?;
-        let report = keeper_recordings::transcription::forget_person_in_drive(
-            &drive.local_path,
-            &drive.subfolder,
-            &person_id,
-        )
-        .map_err(|error| refused(error.to_string()))?;
+        let report = {
+            let _writing = lock(&TRANSCRIPT_WRITES);
+            keeper_recordings::transcription::forget_person_in_drive(
+                &drive.local_path,
+                &drive.subfolder,
+                &person_id,
+            )
+            .map_err(|error| refused(error.to_string()))?
+        };
         for rel in &report.affected_rel_paths {
             if rel.ends_with(".json")
                 && (rel.ends_with("/transcript.json")

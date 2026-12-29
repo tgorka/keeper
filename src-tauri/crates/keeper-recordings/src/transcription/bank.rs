@@ -793,25 +793,29 @@ impl Bank {
                 add_delete(rel);
             }
             let emb_root = self.root.join(EMBEDDINGS_DIR);
-            if let Ok(models) = std::fs::read_dir(&emb_root) {
-                for entry in models.flatten() {
-                    let Ok(model_name) = entry.file_name().into_string() else {
-                        continue;
-                    };
-                    if !is_plain_segment(&model_name) || model_name.starts_with('.') {
-                        continue;
-                    }
-                    let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                        continue;
-                    };
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        continue;
-                    }
-                    for rel in list_plain_files_under(
-                        &self.root,
-                        &format!("{EMBEDDINGS_DIR}/{model_name}/{fid}"),
-                    ) {
-                        add_delete(rel);
+            if std::fs::symlink_metadata(&emb_root)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+            {
+                if let Ok(models) = std::fs::read_dir(&emb_root) {
+                    for entry in models.flatten() {
+                        let Ok(model_name) = entry.file_name().into_string() else {
+                            continue;
+                        };
+                        if !is_plain_segment(&model_name) || model_name.starts_with('.') {
+                            continue;
+                        }
+                        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            continue;
+                        }
+                        for rel in list_plain_files_under(
+                            &self.root,
+                            &format!("{EMBEDDINGS_DIR}/{model_name}/{fid}"),
+                        ) {
+                            add_delete(rel);
+                        }
                     }
                 }
             }

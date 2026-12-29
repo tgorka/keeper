@@ -376,6 +376,16 @@ pub fn forget_person_in_transcript(
     let mut changed = false;
 
     for speaker in &mut t.speakers {
+        let before_candidates = speaker.candidates.len();
+        speaker
+            .candidates
+            .retain(|candidate| !person_ids.contains(candidate.person_id.as_str()));
+        let removed_candidates = before_candidates.saturating_sub(speaker.candidates.len());
+        if removed_candidates > 0 {
+            changed = true;
+            counts.candidates_removed += removed_candidates;
+        }
+
         let assigned_forgotten = speaker
             .person_id
             .as_deref()
@@ -390,33 +400,30 @@ pub fn forget_person_in_transcript(
             speaker.name = None;
             speaker.score = None;
             speaker.clip = None;
+            speaker.candidates.clear();
             speaker.status = if speaker.id == SELF_SPEAKER_ID {
                 MatchStatus::Me
             } else {
                 MatchStatus::Unknown
             };
-        }
-
-        let before_candidates = speaker.candidates.len();
-        speaker
-            .candidates
-            .retain(|candidate| !person_ids.contains(candidate.person_id.as_str()));
-        let removed_candidates = before_candidates.saturating_sub(speaker.candidates.len());
-        if removed_candidates > 0 {
-            changed = true;
-            counts.candidates_removed += removed_candidates;
-            if speaker.status == MatchStatus::Suggested {
-                if let Some(top) = speaker.candidates.first() {
-                    speaker.score = Some(top.score);
-                } else {
-                    speaker.status = MatchStatus::Unknown;
-                    speaker.score = None;
-                }
+        } else if removed_candidates > 0 && speaker.status == MatchStatus::Suggested {
+            if let Some(top) = speaker.candidates.first() {
+                speaker.score = Some(top.score);
+            } else {
+                speaker.status = MatchStatus::Unknown;
+                speaker.score = None;
             }
         }
     }
 
-    changed.then_some((t, counts))
+    if changed {
+        // Mark corrected so an automatic re-transcription pass never overwrites
+        // the scrubbed transcript and re-extracts the forgotten speaker's vector.
+        t.corrected = true;
+        Some((t, counts))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -941,7 +948,9 @@ mod tests {
         assert!(s3.candidates.is_empty());
         assert_eq!(s3.score, None);
 
-        // Utterances & source media are completely untouched (INV-4).
+        // Utterances & source media are completely untouched (INV-4), and the
+        // transcript is marked corrected so auto re-transcription cannot undo it.
+        assert!(scrubbed.corrected);
         assert_eq!(scrubbed.utterances, utterances_before);
         assert_eq!(scrubbed.source, source_before);
     }

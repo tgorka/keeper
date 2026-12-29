@@ -261,6 +261,9 @@ fn appearance_in(
             }
         }
     }
+    if utterance_count == 0 {
+        return None;
+    }
     let speaking_seconds = (raw_seconds * 1000.0).round() / 1000.0;
 
     Some(RecordingAppearance {
@@ -486,6 +489,24 @@ mod tests {
         }];
         std::fs::write(t3_dir.join("transcript.json"), t3.to_json().expect("j3"))
             .expect("write t3");
+
+        // Transcript 4: Ada is a lineless speaker (0 utterances) — must NOT appear.
+        let t4_dir = drive.path().join("40-media/c4");
+        std::fs::create_dir_all(&t4_dir).expect("mkdir c4");
+        let mut t4 = make_transcript("someone else", "2026-12-23T09:00:00Z", vec![0.1, 0.9]);
+        t4.speakers.push(crate::transcription::model::Speaker {
+            id: "S2".to_owned(),
+            origin: TrackOrigin::Mixed,
+            person_id: Some(ada.id.clone()),
+            name: Some(ada.name.clone()),
+            status: MatchStatus::Confirmed,
+            score: None,
+            candidates: Vec::new(),
+            embedding: None,
+            clip: None,
+        });
+        std::fs::write(t4_dir.join("transcript.json"), t4.to_json().expect("j4"))
+            .expect("write t4");
 
         // Outside symlinked transcript must be ignored.
         let out_t = assign_speaker(
