@@ -259,7 +259,6 @@ impl Files {
         if let Some(hook) = &self.seam.after_keep_unsure {
             hook(self);
         }
-        self.follow_drive(&drive)?;
         let mut report = KeepReport {
             drive: drive.clone(),
             folder: rule.folder.clone(),
@@ -274,6 +273,10 @@ impl Files {
             refused: Vec::new(),
             failed: Vec::new(),
         };
+        if self.awaits_file_list(&drive)? {
+            return Ok(report);
+        }
+        self.follow_drive(&drive)?;
         self.check_held(&drive, &rule.folder, &generation, &mut report)?;
         for pinned in self.sync_pins_in(Some(&drive), false, &mut |_| {})? {
             report.arrived.extend(pinned.arrived);
@@ -387,6 +390,9 @@ impl Files {
         generation: &str,
         report: &mut KeepReport,
     ) -> Result<(), FilesError> {
+        if self.awaits_file_list(drive)? {
+            return Ok(());
+        }
         let Ok(bound) = self.bound_folder(drive, folder)? else {
             return Ok(());
         };
@@ -428,6 +434,9 @@ impl Files {
                         })
                 });
                 if !wanted {
+                    if self.awaits_file_list(drive)? {
+                        return Ok(());
+                    }
                     let seen = self
                         .local
                         .seen(&row.entry_id)?

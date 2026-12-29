@@ -43,12 +43,24 @@ impl Files {
         name: &str,
         change_set_id: Option<&str>,
     ) -> Result<Committed, FilesError> {
+        if self.awaits_file_list_key(&source.drive_key)? {
+            return Err(self.no_file_list_key(&source.drive_key));
+        }
+        if self.awaits_file_list_key(&parent.drive_key)? {
+            return Err(self.no_file_list_key(&parent.drive_key));
+        }
         let mut units = Vec::new();
         let mut planned_dirs = Vec::new();
         self.plan_dir(source, &parent.id, name, &mut units, &mut planned_dirs)?;
 
         let mut last: Option<Committed> = None;
         while !units.is_empty() {
+            if self.awaits_file_list_key(&source.drive_key)? {
+                return Err(self.no_file_list_key(&source.drive_key));
+            }
+            if self.awaits_file_list_key(&parent.drive_key)? {
+                return Err(self.no_file_list_key(&parent.drive_key));
+            }
             let mut charge: usize = 0;
             let mut take: usize = 0;
             for (_, unit_charge) in &units {

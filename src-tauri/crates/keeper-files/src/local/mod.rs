@@ -2832,6 +2832,7 @@ impl Files {
             };
             if drive.drive == DOMAIN_WIDE
                 || only.is_some_and(|only| only != drive.drive)
+                || self.awaits_file_list(&drive.drive)?
                 || self.generation_of(&drive.drive, folder)?.is_none()
             {
                 continue;
@@ -3156,6 +3157,9 @@ impl Files {
         pass_open: &mut Option<OpenProbe>,
     ) -> Result<Option<DriveRelease>, FilesError> {
         let name = drive.drive.clone();
+        if self.awaits_file_list(&name)? {
+            return Ok(None);
+        }
         let mut report = DriveRelease {
             drive: name.clone(),
             declined: None,

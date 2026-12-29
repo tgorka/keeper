@@ -915,3 +915,70 @@ fn batch_acknowledge_fifty_files_and_reject_mixed_batch_atomically() {
         .expect("still unreviewed 2");
     assert_eq!(still_unreviewed.events.len(), 2);
 }
+
+/// Cross-drive folder moves (`move_across` / `change_now`) fail closed with
+/// `NoFileList` when either source or target drive's list is partial,
+/// preventing half-moved folders on the server.
+#[test]
+fn cross_drive_folder_move_fails_closed_when_source_or_target_list_is_partial() {
+    let world = World::new();
+    let other = "other";
+    let _other_root = world.server.create_drive("owner", other);
+    let cid = world.store.seed(b"inside");
+    world
+        .server
+        .create_file("owner", &world.folder_a, "child.txt", &cid, 6);
+
+    let dev = person_device(&world, "ana", "ana.1", Role::Owner);
+    // Mark `split_target` so `change_now` would route through `move_across` too.
+    dev.files
+        .local_store()
+        .set_split_target(&world.folder_a, "01J00000000000000000000099")
+        .expect("split target");
+
+    let src_unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    let dst_unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, other),
+    );
+    let mv = Change::Move {
+        target: Target::Path {
+            drive: DRIVE.to_owned(),
+            path: "A".to_owned(),
+        },
+        to: Target::Path {
+            drive: other.to_owned(),
+            path: "MovedA".to_owned(),
+        },
+    };
+
+    // 1. Source drive list partial (folder row still in SQLite, files not whole).
+    let events = world.server.events().len();
+    dev.replica.come_in_parts(&src_unit, false);
+    let err = dev
+        .files
+        .change_now(&mv, None)
+        .expect_err("partial source must refuse");
+    assert!(
+        matches!(err, FilesError::NoFileList(_)),
+        "expected NoFileList for partial source, got {err:?}"
+    );
+    assert_eq!(world.server.events().len(), events, "zero ops sent");
+
+    // 2. Source whole, target drive list partial.
+    dev.replica.come_in_parts(&src_unit, true);
+    dev.replica.pull();
+    dev.replica.come_in_parts(&dst_unit, false);
+    let err = dev
+        .files
+        .change_now(&mv, None)
+        .expect_err("partial target must refuse");
+    assert!(
+        matches!(err, FilesError::NoFileList(_)),
+        "expected NoFileList for partial target, got {err:?}"
+    );
+    assert_eq!(world.server.events().len(), events, "zero ops sent");
+}
