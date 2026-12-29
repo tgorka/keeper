@@ -40,10 +40,11 @@ use crate::command::{
     is_for_good, refusal, unreachable, word_of, Delivered, ReceiptRow, UNANSWERED,
 };
 use crate::editor::{Unmarked, NOBODY, NOBODY_AND_KEPT};
-use crate::queue::{Again, Pending, PendingBody, PendingOp};
+use crate::queue::{Again, Pending, PendingBody, PendingOp, UnseenHolder};
 use crate::writeback::{
-    in_temp, ChangeSent, WriteBackProblem, AWAITS_THE_MARK_SENTENCE, FAILED_SENTENCE,
-    KEPT_BESIDE_SENTENCE, TEMP_SENTENCE, UNHEARD_SENTENCE, WAITING_SENTENCE,
+    in_temp, ChangeSent, WriteBackProblem, ALREADY_COPIED_SENTENCE, AWAITS_THE_MARK_SENTENCE,
+    FAILED_SENTENCE, KEPT_BESIDE_SENTENCE, NAME_SENTENCE, NAME_TAKEN_UNSEEN_SENTENCE,
+    TEMP_SENTENCE, UNHEARD_SENTENCE, WAITING_SENTENCE,
 };
 use crate::{Files, FilesError, Target};
 
@@ -54,6 +55,51 @@ const COPY_ATTEMPTS: u32 = 8;
 /// What is noted of a put that waits because nobody has said yet whether its
 /// file is marked as the person's own writing.
 const MARK_UNSEEN: &str = "mark_unseen";
+
+/// What is noted of a `Create` put refused because the drive already holds a
+/// folder at that name: never turned into a conflict copy of a folder.
+pub(crate) const FOLDER_AT_NAME: &str = "folder_at_name";
+
+/// What is noted of a put refused from making a second conflict copy because
+/// this device already minted one for the same bytes at the same place while
+/// that copy's row is hidden (e.g. a replica hole).
+pub(crate) const ALREADY_COPIED: &str = "already_copied";
+
+/// How an already-existing conflict copy of the same bytes from the same place
+/// was found.
+pub(crate) enum FoundCopy {
+    /// Live entry in `files_entries`.
+    Live(Entry),
+    /// Already queued as a `Create` put in `files-queue.json`.
+    Queued,
+    /// Recorded in this device's `meta` guard while hidden (e.g. a replica hole).
+    Persisted,
+}
+
+/// What planning a conflict copy (or re-creation) for a conflicting put
+/// produced: either a new put to submit, or proof that a copy of these exact
+/// bytes from this exact place already exists.
+pub(crate) enum ConflictPlan {
+    Put(Pending),
+    AlreadyCopied {
+        of: String,
+        live: Option<Entry>,
+        queued: bool,
+    },
+}
+
+/// Outcome of applying a [`ConflictPlan`] inside [`Files::commit_held`].
+enum ConflictStep {
+    Continue(Pending, PutReport),
+    Return(PutReport),
+}
+
+/// Outcome of pre-send unseen-holder / refusal resolution in [`Files::commit_held`].
+enum PreSend {
+    Proceed(Pending, PutReport, crate::queue::RequestLock),
+    Continue(Pending, PutReport),
+    Return(PutReport),
+}
 
 /// RAII guard for [`crate::LayoutLocks::bg_flush`]: resets the flag on drop
 /// even if the background flush errors or is cancelled before running, and
@@ -999,6 +1045,7 @@ impl Files {
             ambiguous_owner: false,
             again: None,
             typed,
+            unseen_holder: None,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
@@ -1417,7 +1464,9 @@ impl Files {
         };
         let now = self.now();
         let may_go = |put: &Pending| {
-            put.refused.is_none() && !put.again.as_ref().is_some_and(|again| again.pauses(now))
+            put.refused.is_none()
+                && !put.again.as_ref().is_some_and(|again| again.pauses(now))
+                && self.unseen_holder_ready(put)
         };
         let has_puts = self.transfer.is_some()
             && self
@@ -1439,6 +1488,33 @@ impl Files {
         }
         drop(queue_guard);
         Some(bg_guard)
+    }
+
+    #[cfg(feature = "module")]
+    fn unseen_holder_ready(&self, put: &Pending) -> bool {
+        let Some(unseen) = &put.unseen_holder else {
+            return true;
+        };
+        let PendingOp::Create {
+            parent_id, name, ..
+        } = &put.op
+        else {
+            return true;
+        };
+        let fold = keeper_files_api::names::fold(name);
+        if self
+            .child_by_fold(parent_id, &fold)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return true;
+        }
+        unseen
+            .holder_id
+            .as_deref()
+            .and_then(|id| self.entry(id).ok().flatten())
+            .is_some()
     }
 
     /// Wait up to `timeout` for any in-flight read-triggered background flush
@@ -1866,6 +1942,20 @@ impl Files {
                 }
             }
 
+            match self.resolve_pre_send(pending, report, req_lock)? {
+                PreSend::Proceed(next_pending, next_report, next_lock) => {
+                    pending = next_pending;
+                    report = next_report;
+                    req_lock = next_lock;
+                }
+                PreSend::Continue(copy, next_report) => {
+                    pending = copy;
+                    report = next_report;
+                    continue;
+                }
+                PreSend::Return(done) => return Ok(done),
+            }
+
             // A replace whose entry was deleted elsewhere before its bytes went up (or while
             // confirming placement) has nothing live to upload against: the matrix decides it now
             // from what the manifest holds, carrying forward either Source or recovered Placement.
@@ -1886,31 +1976,14 @@ impl Files {
                 false
             };
             if replace_not_live {
-                let before = pending.clone();
-                let mut copy = match self.conflict_copy(&pending) {
-                    Ok(copy) => copy,
-                    Err(error) => {
-                        self.cleanup_if_departed(&handoff, req_lock);
-                        return Err(error);
-                    }
-                };
-                copy.body = pending.body.take();
-                match self.queue.settle(&before, Some(&copy)) {
-                    Ok(true) => {
-                        crate::queue::Queue::release_handoff(&handoff)?;
-                        req_lock.remove();
+                let carry = pending.body.clone();
+                match self.apply_conflict_plan(&pending, None, carry, false, report, req_lock)? {
+                    ConflictStep::Continue(copy, next_report) => {
                         pending = copy;
+                        report = next_report;
                         continue;
                     }
-                    Ok(false) => {
-                        self.cleanup_if_departed(&handoff, req_lock);
-                        report.held = true;
-                        return Ok(report);
-                    }
-                    Err(error) => {
-                        self.cleanup_if_departed(&handoff, req_lock);
-                        return Err(error);
-                    }
+                    ConflictStep::Return(done) => return Ok(done),
                 }
             }
             // Asked before a folder is brought back for it: nothing is made
@@ -2389,6 +2462,16 @@ impl Files {
                                 }
                             }
                         }
+                        if let Some(of) = pending
+                            .conflict_of
+                            .as_deref()
+                            .filter(|_| !pending.recreates)
+                        {
+                            if let Err(error) = self.record_conflict_copy_guard(of, &pending) {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                return Err(error);
+                            }
+                        }
                         match self.queue.settle(&pending, None) {
                             Ok(true) => req_lock.remove(),
                             Ok(false) => self.cleanup_if_departed(&handoff, req_lock),
@@ -2473,28 +2556,110 @@ impl Files {
                         return Ok(report);
                     }
                     Outcome::Conflict => {
-                        let copy = match self.conflict_copy(&pending) {
-                            Ok(copy) => copy,
-                            Err(error) => {
-                                self.cleanup_if_departed(&handoff, req_lock);
-                                return Err(error);
+                        let precondition = receipt
+                            .detail
+                            .as_ref()
+                            .and_then(|detail| detail.get("precondition"))
+                            .and_then(serde_json::Value::as_str);
+                        let create_place = if pending.conflict_of.is_none()
+                            && precondition.is_none_or(|p| p == "name")
+                        {
+                            match &pending.op {
+                                PendingOp::Create {
+                                    parent_id, name, ..
+                                } => Some((parent_id.clone(), name.clone())),
+                                PendingOp::Replace { .. } => None,
                             }
+                        } else {
+                            None
                         };
-                        match self.queue.settle(&pending, Some(&copy)) {
-                            Ok(true) => {
-                                req_lock.remove();
+                        if let Some((parent_id, name)) = create_place {
+                            let fold = keeper_files_api::names::fold(&name);
+                            let existing = match self.child_by_fold(&parent_id, &fold) {
+                                Ok(existing) => existing,
+                                Err(error) => {
+                                    self.cleanup_if_departed(&handoff, req_lock);
+                                    return Err(error);
+                                }
+                            };
+                            match existing {
+                                None => {
+                                    let holder_id = receipt
+                                        .detail
+                                        .as_ref()
+                                        .and_then(|detail| detail.get("entity_id"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned);
+                                    let before = pending.clone();
+                                    if before.unseen_holder.is_none() {
+                                        tracing::warn!(
+                                            drive = %pending.drive,
+                                            holder = holder_id.as_deref().unwrap_or("unknown"),
+                                            "files: create conflicted with an unseen live entry; waiting instead of making a conflict copy"
+                                        );
+                                    }
+                                    pending.request_id = ulid::Ulid::new().to_string();
+                                    pending.unseen_holder = Some(UnseenHolder {
+                                        holder_id,
+                                        since_ms: self.now(),
+                                    });
+                                    self.requeue(&before, &pending, &mut report, req_lock)?;
+                                    if !report.held {
+                                        self.source.replica.sync_now();
+                                        report.outcome = PutOutcome::Queued;
+                                        report.held = true;
+                                    }
+                                    return Ok(report);
+                                }
+                                Some(existing) if existing.kind == Kind::Dir => {
+                                    let mut next = pending.clone();
+                                    next.unseen_holder = None;
+                                    let report = self.keep_refused_quiet(
+                                        &pending,
+                                        next,
+                                        report,
+                                        FOLDER_AT_NAME.to_owned(),
+                                        true,
+                                        req_lock,
+                                    )?;
+                                    self.cleanup_aborted_create(&pending)?;
+                                    return Ok(report);
+                                }
+                                Some(existing)
+                                    if existing.content_id.as_deref()
+                                        == Some(pending.content_id.as_str()) =>
+                                {
+                                    return self.settle_identical_create(
+                                        &pending, &existing, report, req_lock,
+                                    );
+                                }
+                                Some(existing) => {
+                                    match self.apply_conflict_plan(
+                                        &pending,
+                                        Some(&existing.id),
+                                        None,
+                                        true,
+                                        report,
+                                        req_lock,
+                                    )? {
+                                        ConflictStep::Continue(copy, next_report) => {
+                                            pending = copy;
+                                            report = next_report;
+                                            continue;
+                                        }
+                                        ConflictStep::Return(done) => return Ok(done),
+                                    }
+                                }
+                            }
+                        }
+                        match self
+                            .apply_conflict_plan(&pending, None, None, true, report, req_lock)?
+                        {
+                            ConflictStep::Continue(copy, next_report) => {
                                 pending = copy;
+                                report = next_report;
                             }
-                            Ok(false) => {
-                                self.cleanup_if_departed(&handoff, req_lock);
-                                report.outcome = PutOutcome::Queued;
-                                report.held = true;
-                                return Ok(report);
-                            }
-                            Err(error) => {
-                                self.cleanup_if_departed(&handoff, req_lock);
-                                return Err(error);
-                            }
+                            ConflictStep::Return(done) => return Ok(done),
                         }
                     }
                     Outcome::Proposed => {
@@ -2560,22 +2725,157 @@ impl Files {
     /// original (where it lives now, if it is still live), named by 116.3's
     /// one conflict-copy rule (`keeper_files_api::names::conflict_copy_name`)
     /// against the folder's live children, `None` from it being this put's
-    /// refusal. Deleted on the server: a change beats a delete, so a new
-    /// entry at the original's own name and folder.
-    fn conflict_copy(&self, pending: &Pending) -> Result<Pending, FilesError> {
-        self.conflict_copy_among(pending, &[])
-    }
-
-    /// [`Files::conflict_copy`], whose name none of `queued` has either.
-    pub(crate) fn conflict_copy_among(
+    /// refusal — unless a conflict copy with the same bytes from the same
+    /// place already exists (in `files_entries`, in the queue, or in this
+    /// device's persisted `meta` guard). Deleted on the server: a change beats
+    /// a delete, so a new entry at the original's own name and folder.
+    fn plan_conflict_copy(
         &self,
         pending: &Pending,
+        original_override: Option<&str>,
+    ) -> Result<ConflictPlan, FilesError> {
+        let queued = self.queue.load()?;
+        self.plan_conflict_copy_among(pending, original_override, &queued)
+    }
+
+    /// Check all three defense-in-depth layers for an existing conflict copy of
+    /// `content_id` for `(drive, parent_id, base_name)`:
+    /// 1. Live children of `parent_id` in `files_entries`,
+    /// 2. Queued `Create` puts in `queued`,
+    /// 3. Device-local persisted guard in `files.sqlite`'s `meta` table.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn existing_conflict_copy(
+        &self,
+        drive: &str,
+        parent_id: &str,
+        base_name: &str,
+        content_id: &str,
         queued: &[Pending],
-    ) -> Result<Pending, FilesError> {
+        exclude_request: Option<&str>,
+        exclude_entry: Option<&str>,
+    ) -> Result<Option<FoundCopy>, FilesError> {
+        let base_fold = keeper_files_api::names::fold(base_name);
+        let short = keeper_files_api::names::with_room_for_a_copy(base_name, &self.source.client);
+        let short_fold = keeper_files_api::names::fold(&short);
+        let matches_base = |candidate_name: &str| {
+            keeper_paths::conflict::originals_of(candidate_name)
+                .iter()
+                .any(|orig| {
+                    let folded = keeper_files_api::names::fold(orig);
+                    folded == base_fold || folded == short_fold
+                })
+        };
+        for child in self.children(parent_id)? {
+            if child.kind == Kind::File
+                && child.content_id.as_deref() == Some(content_id)
+                && exclude_entry != Some(child.id.as_str())
+                && matches_base(&child.name)
+            {
+                return Ok(Some(FoundCopy::Live(child)));
+            }
+        }
+        for other in queued {
+            if exclude_request == Some(other.request_id.as_str())
+                || exclude_entry == Some(other.entry_id())
+            {
+                continue;
+            }
+            if other.drive != drive || other.content_id != content_id {
+                continue;
+            }
+            if let PendingOp::Create {
+                parent_id: at,
+                name,
+                ..
+            } = &other.op
+            {
+                if at == parent_id && matches_base(name) {
+                    return Ok(Some(FoundCopy::Queued));
+                }
+            }
+        }
+        let recorded = self
+            .local
+            .conflict_copy_recorded(drive, parent_id, &base_fold, content_id)?;
+        let recorded = match recorded {
+            Some(id) => Some(id),
+            None if short_fold != base_fold => {
+                self.local
+                    .conflict_copy_recorded(drive, parent_id, &short_fold, content_id)?
+            }
+            None => None,
+        };
+        if let Some(recorded_id) = recorded {
+            if exclude_entry != Some(recorded_id.as_str()) {
+                match self.entry(&recorded_id)? {
+                    Some(entry) if entry.lifecycle == Lifecycle::Live => {
+                        return Ok(Some(FoundCopy::Live(entry)));
+                    }
+                    Some(_) => {
+                        // Replica explicitly observed the recorded copy deleted.
+                    }
+                    None => {
+                        // Hidden by a replica hole (or not received yet): refuse a second copy.
+                        return Ok(Some(FoundCopy::Persisted));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Persist `(drive, parent_id, base_fold, content_id) -> copy_entry_id` in
+    /// `files.sqlite`'s `meta` table before settling an accepted conflict copy so
+    /// even a replica hole hiding that copy's row cannot trigger a second copy.
+    pub(crate) fn record_conflict_copy_guard(
+        &self,
+        of: &str,
+        pending: &Pending,
+    ) -> Result<(), FilesError> {
+        let (parent_id, copy_name) = pending.place();
+        let copy_id = pending.entry_id();
+        let known_base = match self.entry(of)? {
+            Some(entry) => Some(entry.name),
+            None => self
+                .local
+                .seen(of)?
+                .map(|seen| crate::writeback::leaf_of(&seen.path).to_owned()),
+        };
+        if let Some(base) = known_base {
+            let base_fold = keeper_files_api::names::fold(&base);
+            self.local.record_conflict_copy(
+                &pending.drive,
+                parent_id,
+                &base_fold,
+                &pending.content_id,
+                copy_id,
+            )?;
+        } else {
+            for base in keeper_paths::conflict::originals_of(copy_name) {
+                let base_fold = keeper_files_api::names::fold(&base);
+                self.local.record_conflict_copy(
+                    &pending.drive,
+                    parent_id,
+                    &base_fold,
+                    &pending.content_id,
+                    copy_id,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Files::plan_conflict_copy`], whose name none of `queued` has either.
+    pub(crate) fn plan_conflict_copy_among(
+        &self,
+        pending: &Pending,
+        original_override: Option<&str>,
+        queued: &[Pending],
+    ) -> Result<ConflictPlan, FilesError> {
         let (planned_parent, planned_name) = pending.place();
-        let original_id = pending
-            .conflict_of
-            .clone()
+        let original_id = original_override
+            .map(str::to_owned)
+            .or_else(|| pending.conflict_of.clone())
             .unwrap_or_else(|| pending.entry_id().to_owned());
         let original = self.entry(&original_id)?;
         let live = original
@@ -2585,9 +2885,13 @@ impl Files {
             || planned_parent.to_owned(),
             |entry| entry.parent_id.clone(),
         );
-        // A copy of a copy is still named after the original.
-        let base = match (&pending.conflict_of, &original) {
-            (Some(_), Some(entry)) => entry.name.clone(),
+        // A copy of a copy, or a Create conflict targeting a known existing file,
+        // is still named after the original.
+        let base = match (
+            pending.conflict_of.is_some() || original_override.is_some(),
+            &original,
+        ) {
+            (true, Some(entry)) => entry.name.clone(),
             _ => planned_name.to_owned(),
         };
         let (local, remote) = match &pending.op {
@@ -2604,6 +2908,34 @@ impl Files {
             // Both sides hold bytes (the only other answer a put can get,
             // since this side always does): the copy beside the original.
             Resolution::ConflictCopy { .. } | Resolution::TakeRemote | Resolution::Nothing => {
+                let exclude_entry = pending.conflict_of.is_some().then(|| pending.entry_id());
+                if let Some(found) = self.existing_conflict_copy(
+                    &pending.drive,
+                    &parent_id,
+                    &base,
+                    &pending.content_id,
+                    queued,
+                    Some(&pending.request_id),
+                    exclude_entry,
+                )? {
+                    return Ok(match found {
+                        FoundCopy::Live(entry) => ConflictPlan::AlreadyCopied {
+                            of: original_id,
+                            live: Some(entry),
+                            queued: false,
+                        },
+                        FoundCopy::Queued => ConflictPlan::AlreadyCopied {
+                            of: original_id,
+                            live: None,
+                            queued: true,
+                        },
+                        FoundCopy::Persisted => ConflictPlan::AlreadyCopied {
+                            of: original_id,
+                            live: None,
+                            queued: false,
+                        },
+                    });
+                }
                 let taken: Vec<String> = self
                     .children(&parent_id)?
                     .into_iter()
@@ -2626,7 +2958,7 @@ impl Files {
                 (name, false)
             }
         };
-        Ok(Pending {
+        Ok(ConflictPlan::Put(Pending {
             request_id: ulid::Ulid::new().to_string(),
             drive: pending.drive.clone(),
             op: PendingOp::Create {
@@ -2652,7 +2984,591 @@ impl Files {
             ambiguous_owner: false,
             again: None,
             typed: pending.typed,
-        })
+            unseen_holder: None,
+        }))
+    }
+
+    /// Resolve a waiting `unseen_holder` or `FOLDER_AT_NAME` / `ALREADY_COPIED`
+    /// refusal before sending anything to the server.
+    fn resolve_pre_send(
+        &self,
+        mut pending: Pending,
+        mut report: PutReport,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<PreSend, FilesError> {
+        let is_folder_refused = pending.refused.as_deref() == Some(FOLDER_AT_NAME);
+        let is_already_copied = pending.refused.as_deref() == Some(ALREADY_COPIED);
+        if pending.unseen_holder.is_none() && !is_folder_refused && !is_already_copied {
+            return Ok(PreSend::Proceed(pending, report, req_lock));
+        }
+        let handoff = self.queue.handoff(&pending.request_id);
+        if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
+            match verify_queued_source(body, &pending.content_id) {
+                Ok(QueuedSource::Ready) => {}
+                Ok(QueuedSource::Changed) => {
+                    return self
+                        .drop_queued(&pending, report, Dropped::SourceChanged, req_lock)
+                        .map(PreSend::Return);
+                }
+                Ok(QueuedSource::Gone) => {
+                    return self
+                        .drop_queued(&pending, report, Dropped::SourceGone, req_lock)
+                        .map(PreSend::Return);
+                }
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(unseen) = pending.unseen_holder.clone() {
+            let PendingOp::Create {
+                parent_id, name, ..
+            } = pending.op.clone()
+            else {
+                let before = pending.clone();
+                pending.unseen_holder = None;
+                return match self.queue.settle(&before, Some(&pending)) {
+                    Ok(true) => Ok(PreSend::Proceed(pending, report, req_lock)),
+                    Ok(false) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        report.held = true;
+                        Ok(PreSend::Return(report))
+                    }
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        Err(error)
+                    }
+                };
+            };
+            let fold = keeper_files_api::names::fold(&name);
+            let existing = match self.child_by_fold(&parent_id, &fold) {
+                Ok(existing) => existing,
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
+                }
+            };
+            return match existing {
+                None => {
+                    let holder_resolved = match unseen.holder_id.as_deref() {
+                        Some(holder_id) => match self.entry(holder_id) {
+                            Ok(Some(holder)) => {
+                                holder.lifecycle != Lifecycle::Live
+                                    || holder.parent_id != parent_id
+                                    || holder.name_fold != fold
+                            }
+                            Ok(None) => false,
+                            Err(error) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                return Err(error);
+                            }
+                        },
+                        None => false,
+                    };
+                    if !holder_resolved {
+                        let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                        report.outcome = PutOutcome::Queued;
+                        report.held = true;
+                        return Ok(PreSend::Return(report));
+                    }
+                    let before = pending.clone();
+                    pending.unseen_holder = None;
+                    match self.queue.settle(&before, Some(&pending)) {
+                        Ok(true) => Ok(PreSend::Proceed(pending, report, req_lock)),
+                        Ok(false) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            report.outcome = PutOutcome::Queued;
+                            report.held = true;
+                            Ok(PreSend::Return(report))
+                        }
+                        Err(error) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            Err(error)
+                        }
+                    }
+                }
+                Some(existing) if existing.kind == Kind::Dir => {
+                    let mut next = pending.clone();
+                    next.unseen_holder = None;
+                    let report = self.keep_refused_quiet(
+                        &pending,
+                        next,
+                        report,
+                        FOLDER_AT_NAME.to_owned(),
+                        false,
+                        req_lock,
+                    )?;
+                    self.cleanup_aborted_create(&pending)?;
+                    Ok(PreSend::Return(report))
+                }
+                Some(existing)
+                    if existing.content_id.as_deref() == Some(pending.content_id.as_str()) =>
+                {
+                    self.settle_identical_create(&pending, &existing, report, req_lock)
+                        .map(PreSend::Return)
+                }
+                Some(existing) => {
+                    let carry = pending.body.clone();
+                    match self.apply_conflict_plan(
+                        &pending,
+                        Some(&existing.id),
+                        carry,
+                        false,
+                        report,
+                        req_lock,
+                    )? {
+                        ConflictStep::Continue(copy, next_report) => {
+                            Ok(PreSend::Continue(copy, next_report))
+                        }
+                        ConflictStep::Return(done) => Ok(PreSend::Return(done)),
+                    }
+                }
+            };
+        }
+        if is_folder_refused {
+            let folder_place = match &pending.op {
+                PendingOp::Create {
+                    parent_id, name, ..
+                } => Some((parent_id.clone(), name.clone())),
+                PendingOp::Replace { .. } => None,
+            };
+            if let Some((parent_id, name)) = folder_place {
+                let fold = keeper_files_api::names::fold(&name);
+                match self.child_by_fold(&parent_id, &fold) {
+                    Ok(Some(existing)) if existing.kind == Kind::Dir => {
+                        let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                        report.outcome = PutOutcome::Refused {
+                            reason: FOLDER_AT_NAME.to_owned(),
+                        };
+                        report.held = true;
+                        return Ok(PreSend::Return(report));
+                    }
+                    Ok(_) => {
+                        let before = pending.clone();
+                        pending.refused = None;
+                        return match self.queue.settle(&before, Some(&pending)) {
+                            Ok(true) => Ok(PreSend::Proceed(pending, report, req_lock)),
+                            Ok(false) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                report.held = true;
+                                Ok(PreSend::Return(report))
+                            }
+                            Err(error) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                Err(error)
+                            }
+                        };
+                    }
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if is_already_copied {
+            let (original_id, parent_id, base_name) = match &pending.op {
+                PendingOp::Create {
+                    parent_id, name, ..
+                } if pending.conflict_of.is_none() => {
+                    let fold = keeper_files_api::names::fold(name);
+                    match self.child_by_fold(parent_id, &fold) {
+                        Ok(Some(existing)) if existing.kind == Kind::File => {
+                            (existing.id, existing.parent_id, existing.name)
+                        }
+                        Ok(_) => (
+                            pending.entry_id().to_owned(),
+                            parent_id.clone(),
+                            name.clone(),
+                        ),
+                        Err(error) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            return Err(error);
+                        }
+                    }
+                }
+                _ => {
+                    let (planned_parent, planned_name) = pending.place();
+                    let original_id = pending
+                        .conflict_of
+                        .clone()
+                        .unwrap_or_else(|| pending.entry_id().to_owned());
+                    match self.entry(&original_id) {
+                        Ok(Some(orig)) if orig.lifecycle == Lifecycle::Live && !orig.is_root() => {
+                            (original_id, orig.parent_id, orig.name)
+                        }
+                        Ok(_) => (
+                            original_id,
+                            planned_parent.to_owned(),
+                            planned_name.to_owned(),
+                        ),
+                        Err(error) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            let queued = match self.queue.load() {
+                Ok(queued) => queued,
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
+                }
+            };
+            let exclude_entry = pending.conflict_of.is_some().then(|| pending.entry_id());
+            let found = match self.existing_conflict_copy(
+                &pending.drive,
+                &parent_id,
+                &base_name,
+                &pending.content_id,
+                &queued,
+                Some(&pending.request_id),
+                exclude_entry,
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
+                }
+            };
+            return match found {
+                Some(FoundCopy::Live(copy_entry)) => self
+                    .settle_existing_live_copy(&pending, original_id, copy_entry, report, req_lock)
+                    .map(PreSend::Return),
+                Some(FoundCopy::Queued | FoundCopy::Persisted) => {
+                    let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                    report.outcome = PutOutcome::Refused {
+                        reason: ALREADY_COPIED.to_owned(),
+                    };
+                    report.held = true;
+                    Ok(PreSend::Return(report))
+                }
+                None => {
+                    let before = pending.clone();
+                    pending.refused = None;
+                    match self.queue.settle(&before, Some(&pending)) {
+                        Ok(true) => Ok(PreSend::Proceed(pending, report, req_lock)),
+                        Ok(false) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            report.held = true;
+                            Ok(PreSend::Return(report))
+                        }
+                        Err(error) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            Err(error)
+                        }
+                    }
+                }
+            };
+        }
+        Ok(PreSend::Proceed(pending, report, req_lock))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_conflict_plan(
+        &self,
+        pending: &Pending,
+        original_override: Option<&str>,
+        carry_body: Option<PendingBody>,
+        rotate_on_refuse: bool,
+        mut report: PutReport,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<ConflictStep, FilesError> {
+        let handoff = self.queue.handoff(&pending.request_id);
+        let plan = match self.plan_conflict_copy(pending, original_override) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.cleanup_if_departed(&handoff, req_lock);
+                return Err(error);
+            }
+        };
+        match plan {
+            ConflictPlan::Put(mut copy) => {
+                if let Some(body) = carry_body {
+                    copy.body = Some(body);
+                }
+                match self.queue.settle(pending, Some(&copy)) {
+                    Ok(true) => {
+                        crate::queue::Queue::release_handoff(&handoff)?;
+                        req_lock.remove();
+                        self.cleanup_aborted_create(pending)?;
+                        Ok(ConflictStep::Continue(copy, report))
+                    }
+                    Ok(false) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        report.outcome = PutOutcome::Queued;
+                        report.held = true;
+                        Ok(ConflictStep::Return(report))
+                    }
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        Err(error)
+                    }
+                }
+            }
+            ConflictPlan::AlreadyCopied {
+                of,
+                live: Some(copy_entry),
+                ..
+            } => self
+                .settle_existing_live_copy(pending, of, copy_entry, report, req_lock)
+                .map(ConflictStep::Return),
+            ConflictPlan::AlreadyCopied { queued: true, .. } => {
+                match self.queue.settle(pending, None) {
+                    Ok(true) => {
+                        crate::queue::Queue::release_handoff(&handoff)?;
+                        req_lock.remove();
+                        self.cleanup_aborted_create(pending)?;
+                    }
+                    Ok(false) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                    }
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(error);
+                    }
+                }
+                report.outcome = PutOutcome::Queued;
+                report.held = true;
+                Ok(ConflictStep::Return(report))
+            }
+            ConflictPlan::AlreadyCopied {
+                live: None,
+                queued: false,
+                ..
+            } => {
+                let mut next = pending.clone();
+                next.unseen_holder = None;
+                let report = self.keep_refused_quiet(
+                    pending,
+                    next,
+                    report,
+                    ALREADY_COPIED.to_owned(),
+                    rotate_on_refuse,
+                    req_lock,
+                )?;
+                Ok(ConflictStep::Return(report))
+            }
+        }
+    }
+
+    fn settle_existing_live_copy(
+        &self,
+        pending: &Pending,
+        of: String,
+        copy_entry: Entry,
+        mut report: PutReport,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<PutReport, FilesError> {
+        let handoff = self.queue.handoff(&pending.request_id);
+        match self.queue.settle(pending, None) {
+            Ok(true) => {
+                crate::queue::Queue::release_handoff(&handoff)?;
+                req_lock.remove();
+            }
+            Ok(false) => {
+                self.cleanup_if_departed(&handoff, req_lock);
+                report.outcome = PutOutcome::Queued;
+                report.held = true;
+                return Ok(report);
+            }
+            Err(error) => {
+                self.cleanup_if_departed(&handoff, req_lock);
+                return Err(error);
+            }
+        }
+        self.cleanup_aborted_create(pending)?;
+        let existing_copy = Pending {
+            request_id: pending.request_id.clone(),
+            drive: pending.drive.clone(),
+            op: PendingOp::Create {
+                entry_id: copy_entry.id.clone(),
+                parent_id: copy_entry.parent_id.clone(),
+                name: copy_entry.name.clone(),
+            },
+            content_id: pending.content_id.clone(),
+            size: pending.size,
+            mtime_ms: pending.mtime_ms,
+            body: None,
+            conflict_of: Some(of.clone()),
+            recreates: false,
+            refused: None,
+            written: pending.written,
+            landed: false,
+            domain: pending.domain.clone(),
+            membership: pending.membership,
+            ambiguous_owner: false,
+            again: None,
+            typed: pending.typed,
+            unseen_holder: None,
+        };
+        self.record_conflict_copy_guard(&of, &existing_copy)?;
+        self.place_after_conflict(&of, &existing_copy)?;
+        report.entry_id.clone_from(&copy_entry.id);
+        report.revision = Some(copy_entry.revision);
+        report.outcome = PutOutcome::ConflictCopy {
+            of,
+            entry_id: copy_entry.id,
+            name: copy_entry.name,
+        };
+        Ok(report)
+    }
+
+    fn drop_queued(
+        &self,
+        pending: &Pending,
+        mut report: PutReport,
+        why: Dropped,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<PutReport, FilesError> {
+        let handoff = self.queue.handoff(&pending.request_id);
+        match self.queue.settle(pending, None) {
+            Ok(true) => {
+                crate::queue::Queue::release_handoff(&handoff)?;
+                req_lock.remove();
+                report.outcome = PutOutcome::Dropped(why);
+            }
+            Ok(false) => {
+                self.cleanup_if_departed(&handoff, req_lock);
+                report.held = true;
+            }
+            Err(error) => {
+                self.cleanup_if_departed(&handoff, req_lock);
+                return Err(error);
+            }
+        }
+        Ok(report)
+    }
+
+    fn settle_identical_create(
+        &self,
+        pending: &Pending,
+        existing: &Entry,
+        mut report: PutReport,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<PutReport, FilesError> {
+        let handoff = self.queue.handoff(&pending.request_id);
+        match self.queue.settle(pending, None) {
+            Ok(true) => {
+                crate::queue::Queue::release_handoff(&handoff)?;
+                req_lock.remove();
+            }
+            Ok(false) => {
+                self.cleanup_if_departed(&handoff, req_lock);
+                report.outcome = PutOutcome::Queued;
+                report.held = true;
+                return Ok(report);
+            }
+            Err(error) => {
+                self.cleanup_if_departed(&handoff, req_lock);
+                return Err(error);
+            }
+        }
+        self.cleanup_aborted_create(pending)?;
+        self.adopt_existing_file(existing, pending)?;
+        report.request_id.clone_from(&pending.request_id);
+        report.entry_id.clone_from(&existing.id);
+        report.revision = Some(existing.revision.clone());
+        report.outcome = PutOutcome::Accepted;
+        Ok(report)
+    }
+
+    fn cleanup_aborted_create(&self, pending: &Pending) -> Result<(), FilesError> {
+        self.local.delete_pending(&pending.request_id)?;
+        if let PendingOp::Create { entry_id, .. } = &pending.op {
+            if pending.conflict_of.is_none() && self.entry(entry_id)?.is_none() {
+                self.local.forget_seen(entry_id)?;
+                self.local.delete_row(entry_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn adopt_existing_file(&self, existing: &Entry, pending: &Pending) -> Result<(), FilesError> {
+        let Ok((drive, rel)) = self.path_of(existing) else {
+            return Ok(());
+        };
+        let Some(folder) = self.local.drive(&drive)?.and_then(|row| row.folder) else {
+            return Ok(());
+        };
+        let Some(generation) = self.generation_of(&drive, &folder)? else {
+            return Ok(());
+        };
+        let Ok(here) = keeper_paths::lexical_join(&folder, &rel) else {
+            return Ok(());
+        };
+        let Some(before) = identity(&here) else {
+            return Ok(());
+        };
+        match crate::cache::digest_file(&here) {
+            Ok((hex, _)) if format!("sha256:{hex}") == pending.content_id => {}
+            _ => return Ok(()),
+        }
+        if identity(&here) != Some(before) {
+            return Ok(());
+        }
+        if !self.record_seen(
+            &existing.id,
+            &drive,
+            &rel,
+            &pending.content_id,
+            &here,
+            &generation,
+        )? {
+            return Ok(());
+        }
+        let now = self.now();
+        let previous = self.local.row(&existing.id)?;
+        let _ = self.local.upsert_in(
+            &crate::local::Row {
+                entry_id: existing.id.clone(),
+                drive,
+                content_id: pending.content_id.clone(),
+                revision: existing.revision.clone(),
+                at_ms: now,
+                last_used_ms: Some(now),
+                synced_at_ms: Some(now),
+                local_origin: true,
+                pinned: previous.is_some_and(|row| row.pinned),
+                release_at_ms: None,
+                size_bytes: Some(pending.size),
+                fetch_tmp: None,
+                fetch_done: None,
+            },
+            &generation,
+        )?;
+        if identity(&here) != Some(before) {
+            self.local.forget_seen(&existing.id)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::keep_refused`], logging once on entering `reason` instead of
+    /// repeating on every pass.
+    fn keep_refused_quiet(
+        &self,
+        before: &Pending,
+        mut next: Pending,
+        mut report: PutReport,
+        reason: String,
+        rotate_request: bool,
+        req_lock: crate::queue::RequestLock,
+    ) -> Result<PutReport, FilesError> {
+        if before.refused.as_deref() != Some(reason.as_str()) {
+            tracing::warn!(%reason, "files: a put that keeps a person's bytes was refused; it waits");
+        }
+        if rotate_request {
+            next.request_id = ulid::Ulid::new().to_string();
+        }
+        next.refused = Some(reason.clone());
+        self.requeue(before, &next, &mut report, req_lock)?;
+        if !report.held {
+            report.outcome = PutOutcome::Refused { reason };
+            report.held = true;
+        }
+        Ok(report)
     }
 
     /// A put from the drive's folder: [`Files::put_planned`] of what never passes a
@@ -2716,19 +3632,33 @@ impl Files {
         let Some(lock) = self.queue.try_lock_request(&put.request_id)? else {
             return Ok(None);
         };
-        let mut copy = self.conflict_copy_among(put, &waiting)?;
-        copy.body.clone_from(&put.body);
-        if !self.queue.settle(put, Some(&copy))? {
-            return Ok(None);
+        match self.plan_conflict_copy_among(put, None, &waiting)? {
+            ConflictPlan::Put(mut copy) => {
+                copy.body.clone_from(&put.body);
+                if !self.queue.settle(put, Some(&copy))? {
+                    return Ok(None);
+                }
+                crate::queue::Queue::release_handoff(&self.queue.handoff(&put.request_id))?;
+                lock.remove();
+                self.local.delete_pending(&put.request_id)?;
+                let mut row =
+                    crate::local::pending_row(&copy.request_id, &copy.op, &copy.content_id);
+                row.outcome = Some("queued".to_owned());
+                self.local.upsert_pending(&row)?;
+                tracing::info!("files: a refused save becomes a copy beside what its folder has");
+                Ok(Some(base))
+            }
+            ConflictPlan::AlreadyCopied { live, queued, .. } if live.is_some() || queued => {
+                if !self.queue.settle(put, None)? {
+                    return Ok(None);
+                }
+                crate::queue::Queue::release_handoff(&self.queue.handoff(&put.request_id))?;
+                lock.remove();
+                self.local.delete_pending(&put.request_id)?;
+                Ok(Some(base))
+            }
+            ConflictPlan::AlreadyCopied { .. } => Ok(None),
         }
-        crate::queue::Queue::release_handoff(&self.queue.handoff(&put.request_id))?;
-        lock.remove();
-        self.local.delete_pending(&put.request_id)?;
-        let mut row = crate::local::pending_row(&copy.request_id, &copy.op, &copy.content_id);
-        row.outcome = Some("queued".to_owned());
-        self.local.upsert_pending(&row)?;
-        tracing::info!("files: a refused save becomes a copy beside what its folder has");
-        Ok(Some(base))
     }
 
     /// A create whose folder was deleted elsewhere (119.3): a change beats a
@@ -2957,8 +3887,11 @@ impl Files {
             let changed = again != waiting[at].again || !over.is_empty();
             waiting[at].again.clone_from(&again);
             for (gone, _) in over.iter().filter(|(gone, _)| is_last_copy(gone)) {
-                let copy = self.conflict_copy_among(gone, waiting)?;
-                waiting.push(copy);
+                if let ConflictPlan::Put(copy) =
+                    self.plan_conflict_copy_among(gone, None, waiting)?
+                {
+                    waiting.push(copy);
+                }
             }
             waiting.retain(|put| {
                 over.iter()
@@ -3094,6 +4027,10 @@ impl Files {
                 }
                 // Its drive is looked at after a stop, and the card says so itself.
                 None if !refused && looked_at.contains(&pending.drive) => continue,
+                None if !refused && pending.unseen_holder.is_some() => (
+                    WriteBackProblem::WaitingForNetwork,
+                    NAME_TAKEN_UNSEEN_SENTENCE,
+                ),
                 None if !refused && awaits_the_mark && is_linked() => (
                     WriteBackProblem::WaitingForNetwork,
                     AWAITS_THE_MARK_SENTENCE,
@@ -3101,6 +4038,12 @@ impl Files {
                 None if !refused => (WriteBackProblem::WaitingForNetwork, WAITING_SENTENCE),
                 None if pending.refused.as_deref() == Some(NOBODY) => {
                     (WriteBackProblem::Failed, NOBODY_AND_KEPT)
+                }
+                _ if pending.refused.as_deref() == Some(FOLDER_AT_NAME) => {
+                    (WriteBackProblem::NameRefused, NAME_SENTENCE)
+                }
+                _ if pending.refused.as_deref() == Some(ALREADY_COPIED) => {
+                    (WriteBackProblem::Failed, ALREADY_COPIED_SENTENCE)
                 }
                 _ => (WriteBackProblem::Failed, FAILED_SENTENCE),
             };
@@ -3137,15 +4080,24 @@ impl Files {
     /// The copy is recorded as this device's only while what holds its name
     /// is the file that was read, unchanged: a save that landed between the
     /// read and the move is recorded as nothing, so write-back sends it.
-    fn place_after_conflict(&self, of: &str, pending: &Pending) -> Result<(), FilesError> {
+    pub(crate) fn place_after_conflict(
+        &self,
+        of: &str,
+        pending: &Pending,
+    ) -> Result<(), FilesError> {
         // Where this device had `of`: its seen row, or, once that is gone
         // (a save landed where the path was left to the server), where the
-        // manifest holds it — a file there with the copy's bytes is the copy's.
+        // manifest holds it, or — if neither exists in this replica — the
+        // parent folder plus the original name derived from the copy name.
+        // A file there with the copy's bytes is the copy's.
         let (drive, rel) = match self.local.seen(of)? {
             Some(seen) => (seen.drive, seen.path),
             None => match self.entry(of)?.map(|entry| self.path_of(&entry)) {
                 Some(Ok(place)) => place,
-                _ => return Ok(()),
+                _ => match self.fallback_conflict_origin(pending)? {
+                    Some(place) => place,
+                    None => return Ok(()),
+                },
             },
         };
         let Some(folder) = self.local.drive(&drive)?.and_then(|row| row.folder) else {
@@ -3285,16 +4237,60 @@ impl Files {
         // (keeper's own absence is never the person's delete), and a file
         // saved there since is never overwritten by the fetch.
         self.local.forget_seen(of)?;
-        let fetched = self
-            .resolve(&Target::Entry(of.to_owned()))
-            .and_then(|entry| {
-                let listed = self.listed(&entry)?;
-                self.materialize_recovered(&entry, listed, &mut |_| {})
-            });
-        if let Err(error) = fetched {
-            tracing::warn!(%error, "files: the accepted revision did not arrive yet");
+        if self.entry(of)?.is_some() {
+            let fetched = self
+                .resolve(&Target::Entry(of.to_owned()))
+                .and_then(|entry| {
+                    let listed = self.listed(&entry)?;
+                    self.materialize_recovered(&entry, listed, &mut |_| {})
+                });
+            if let Err(error) = fetched {
+                tracing::warn!(%error, "files: the accepted revision did not arrive yet");
+            }
         }
         Ok(())
+    }
+
+    /// Fallback for [`Self::place_after_conflict`] when neither `local.seen(of)`
+    /// nor `entry(of)` exists in this replica: resolve `(drive, rel)` from
+    /// `pending`'s parent folder and original base name (`originals_of`), keeping
+    /// the first candidate whose regular file on disk still hashes to
+    /// `pending.content_id`.
+    fn fallback_conflict_origin(
+        &self,
+        pending: &Pending,
+    ) -> Result<Option<(String, String)>, FilesError> {
+        let (parent_id, copy_name) = pending.place();
+        let Some(parent) = self.entry(parent_id)? else {
+            return Ok(None);
+        };
+        let Ok((drive, parent_path)) = self.path_of(&parent) else {
+            return Ok(None);
+        };
+        let Some(folder) = self.local.drive(&drive)?.and_then(|row| row.folder) else {
+            return Ok(None);
+        };
+        let candidates = if pending.recreates {
+            vec![copy_name.to_owned()]
+        } else {
+            keeper_paths::conflict::originals_of(copy_name)
+        };
+        for base in candidates {
+            let rel = crate::writeback::join(&parent_path, &base);
+            let Ok(here) = keeper_paths::lexical_join(&folder, &rel) else {
+                continue;
+            };
+            if identity(&here).is_none() {
+                continue;
+            }
+            if matches!(
+                crate::cache::digest_file(&here),
+                Ok((hex, _)) if format!("sha256:{hex}") == pending.content_id
+            ) {
+                return Ok(Some((drive, rel)));
+            }
+        }
+        Ok(None)
     }
 
     /// Send `pending`'s `files.put` and read its answer.

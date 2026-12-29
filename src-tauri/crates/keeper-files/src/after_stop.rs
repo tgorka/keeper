@@ -113,7 +113,9 @@ impl HeldWhy {
     fn sentence(self) -> &'static str {
         match self {
             Self::Differs => "Not as keeper left it.",
-            Self::Loose => "Not as keeper left it, and the drive has no version of it here.",
+            Self::Loose => {
+                "Not as keeper left it, and this device does not have the drive's version at this place."
+            }
             Self::Stray => "The drive has moved or deleted this file.",
             Self::Folder => "The drive does not have this folder.",
             Self::Missing => "Missing. It is fetched when the drive can be reached.",
@@ -2373,7 +2375,7 @@ impl Files {
     /// Do as a person chose with what is held at `path` of `drive`, or, with none, with all
     /// that is to check: with `token`, only while the offered set matches that exact token.
     /// How many it was. What is on its way as the drive's version is left to that then, and
-    /// what the drive has no version of stays to check.
+    /// what this device has no version of stays to check.
     ///
     /// # Errors
     ///

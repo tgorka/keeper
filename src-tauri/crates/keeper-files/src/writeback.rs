@@ -97,6 +97,14 @@ pub const CHANGED_SENTENCE: &str =
 /// A change that waits in the outbox.
 pub const WAITING_SENTENCE: &str =
     "Waiting for the network. It stays here and goes up when keeper is back online.";
+/// A new file whose name is already held on the drive by an entry this device
+/// has not received yet: it waits quietly here instead of making conflict copies.
+pub const NAME_TAKEN_UNSEEN_SENTENCE: &str =
+    "The drive already has a file with this name that this device has not received yet. Your file waits here.";
+/// A conflict copy of these exact bytes from this place was already made on this
+/// device while this device's list does not show it yet.
+pub const ALREADY_COPIED_SENTENCE: &str =
+    "This device already kept a conflict copy of these bytes here. Your file stays here without making another copy.";
 /// A large transfer in flight.
 pub const UPLOADING_SENTENCE: &str = "Uploading.";
 /// The folder's disk is not attached.
@@ -2188,7 +2196,18 @@ impl Files {
                     .iter()
                     .any(|line| line.path == rel && line.problem == problem);
                 match lines.iter_mut().find(|line| line.path == rel) {
-                    Some(line) if line.problem == WriteBackProblem::WaitingForNetwork => {
+                    Some(line)
+                        if line.problem == WriteBackProblem::WaitingForNetwork
+                            && (line.sentence == WAITING_SENTENCE
+                                || told.sentence != WAITING_SENTENCE) =>
+                    {
+                        *line = told;
+                    }
+                    Some(line)
+                        if line.problem == WriteBackProblem::Failed
+                            && line.sentence == FAILED_SENTENCE
+                            && told.sentence != FAILED_SENTENCE =>
+                    {
                         *line = told;
                     }
                     // Of two versions one waits because the other fails: that it waits is
@@ -4261,12 +4280,13 @@ impl Files {
                     scan.report.settling.push(file.rel.clone());
                     continue;
                 };
+                let queued = self.queue.load()?;
                 let had = entry.content_id.as_deref() == Some(content_id.as_str())
                     || self
                         .local
                         .seen(&entry.id)?
                         .is_some_and(|seen| seen.content_id == content_id)
-                    || self.queue.load()?.iter().any(|put| {
+                    || queued.iter().any(|put| {
                         // On its way as a copy, of which the ledger says nothing yet.
                         put.conflict_of.as_deref() == Some(entry.id.as_str())
                             && put.content_id == content_id
@@ -4280,6 +4300,19 @@ impl Files {
                         &sample,
                         &scan.generation,
                     )?;
+                    continue;
+                }
+                if queued.iter().any(|put| {
+                    put.content_id == content_id
+                        && put.refused.as_deref() == Some(crate::put::ALREADY_COPIED)
+                        && (put.entry_id() == entry.id
+                            || matches!(
+                                &put.op,
+                                PendingOp::Create { parent_id, name, .. }
+                                    if *parent_id == entry.parent_id
+                                        && name_fold(name) == entry.name_fold
+                            ))
+                }) {
                     continue;
                 }
             } else if !structure_ok && scan.tree.at(parent_of(&file.rel))?.is_none() {
@@ -4368,6 +4401,62 @@ impl Files {
                 return Ok(Went::Not);
             }
         }
+        // Never mint a second conflict copy of the same bytes from the same place.
+        if let (Some(of), Some(entry)) = (conflict_of.as_deref(), entry.as_ref()) {
+            let cid = content_id.clone().or_else(|| content_of(&abs, &sample));
+            if let Some(cid) = cid.as_deref() {
+                let queued = self.queue.load()?;
+                if let Some(found) = self.existing_conflict_copy(
+                    &drive,
+                    &entry.parent_id,
+                    &entry.name,
+                    cid,
+                    &queued,
+                    None,
+                    None,
+                )? {
+                    return match found {
+                        crate::put::FoundCopy::Live(copy_entry) => {
+                            let existing_copy = crate::queue::Pending {
+                                request_id: String::new(),
+                                drive: drive.clone(),
+                                op: PendingOp::Create {
+                                    entry_id: copy_entry.id.clone(),
+                                    parent_id: copy_entry.parent_id.clone(),
+                                    name: copy_entry.name.clone(),
+                                },
+                                content_id: cid.to_owned(),
+                                size: sample.size,
+                                mtime_ms: None,
+                                body: None,
+                                conflict_of: Some(of.to_owned()),
+                                recreates: false,
+                                refused: None,
+                                written: false,
+                                landed: false,
+                                domain: None,
+                                membership: None,
+                                ambiguous_owner: false,
+                                again: None,
+                                typed: false,
+                                unseen_holder: None,
+                            };
+                            self.record_conflict_copy_guard(of, &existing_copy)?;
+                            self.place_after_conflict(of, &existing_copy)?;
+                            Ok(Went::Accepted)
+                        }
+                        crate::put::FoundCopy::Queued => Ok(after_a_save(report)),
+                        crate::put::FoundCopy::Persisted => {
+                            report.problems.push(WriteBackProblemVm {
+                                sentence: ALREADY_COPIED_SENTENCE.to_owned(),
+                                ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                            });
+                            Ok(Went::Not)
+                        }
+                    };
+                }
+            }
+        }
         // A copy planned before any send (no base known): what this device
         // has at the path is the original's place here, so the copy's bytes
         // can leave it once the server takes them (119.3).
@@ -4445,6 +4534,7 @@ impl Files {
         // file here.
         let seen_entry = match &put.outcome {
             PutOutcome::ConflictCopy { .. } => None,
+            PutOutcome::Refused { reason } if reason == crate::put::FOLDER_AT_NAME => None,
             PutOutcome::Queued | PutOutcome::Sent | PutOutcome::Refused { .. } => {
                 Some(planned_copy.unwrap_or_else(|| put.entry_id.clone()))
             }
@@ -4464,10 +4554,18 @@ impl Files {
                 ));
                 Went::Not
             }
-            PutOutcome::Refused { .. } => {
-                report
-                    .problems
-                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+            PutOutcome::Refused { reason } => {
+                let line = if reason == crate::put::FOLDER_AT_NAME {
+                    WriteBackProblemVm::new(&rel, WriteBackProblem::NameRefused)
+                } else if reason == crate::put::ALREADY_COPIED {
+                    WriteBackProblemVm {
+                        sentence: ALREADY_COPIED_SENTENCE.to_owned(),
+                        ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                    }
+                } else {
+                    WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                };
+                report.problems.push(line);
                 Went::Not
             }
             // Its folder became `temp` meanwhile: it stays here, and is no problem.
