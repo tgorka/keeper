@@ -541,28 +541,6 @@ describe("NotificationsPlace", () => {
     expect(syncSignal.get().vm?.domains).toHaveLength(1);
   });
 
-  it("tells a recording that ended while the window was open, once, for as long as it is", async () => {
-    const live = { ...IDLE_RECORDING_STATUS, outputPath: "/rec/2026-12-22 call" };
-    vi.mocked(recordingStatus).mockResolvedValue({ ...live, state: "recording" });
-    vi.mocked(recordingSessionMeta).mockResolvedValue({ title: "Tuesday call" } as never);
-    const kept = placesPort([], docFixture());
-    const { unmount } = render(<NotificationsPlace kept={kept} />);
-    await later(0);
-    act(() => approve([]));
-    expect(rows()).toEqual([]);
-    vi.mocked(recordingStatus).mockResolvedValue({ ...live, state: "finalized" });
-    await later(10_000);
-    expect(rows()).toEqual([["Tuesday call was saved", true]]);
-    expect(place()?.face.rows[0].atMs).toBeGreaterThan(0);
-    // The session was put away, and the person left the map and came back.
-    vi.mocked(recordingStatus).mockResolvedValue(IDLE_RECORDING_STATUS);
-    unmount();
-    render(<NotificationsPlace kept={kept} />);
-    await later(0);
-    act(() => approve([]));
-    expect(rows()).toEqual([["Tuesday call was saved", true]]);
-  });
-
   it("shows a live unencrypted-disk notice from Rust, marks it seen, and drops it when cleared (E08-REQ-02)", async () => {
     render(<NotificationsPlace kept={placesPort([], docFixture())} />);
     await later(0);
@@ -594,6 +572,28 @@ describe("NotificationsPlace", () => {
       resetDiskEncryptionNoticeForTest();
     });
     expect(rows()).toEqual([]);
+  });
+
+  it("tells a recording that ended while the window was open, once, for as long as it is", async () => {
+    const live = { ...IDLE_RECORDING_STATUS, outputPath: "/rec/2026-12-22 call" };
+    vi.mocked(recordingStatus).mockResolvedValue({ ...live, state: "recording" });
+    vi.mocked(recordingSessionMeta).mockResolvedValue({ title: "Tuesday call" } as never);
+    const kept = placesPort([], docFixture());
+    const { unmount } = render(<NotificationsPlace kept={kept} />);
+    await later(0);
+    act(() => approve([]));
+    expect(rows()).toEqual([]);
+    vi.mocked(recordingStatus).mockResolvedValue({ ...live, state: "finalized" });
+    await later(10_000);
+    expect(rows()).toEqual([["Tuesday call was saved", true]]);
+    expect(place()?.face.rows[0].atMs).toBeGreaterThan(0);
+    // The session was put away, and the person left the map and came back.
+    vi.mocked(recordingStatus).mockResolvedValue(IDLE_RECORDING_STATUS);
+    unmount();
+    render(<NotificationsPlace kept={kept} />);
+    await later(0);
+    act(() => approve([]));
+    expect(rows()).toEqual([["Tuesday call was saved", true]]);
   });
 });
 
