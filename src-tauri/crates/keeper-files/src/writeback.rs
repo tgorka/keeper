@@ -2971,7 +2971,7 @@ impl Files {
             && !self
                 .source
                 .replica
-                .lets_out(&json!({ "drive": drive, "path": normalized }))
+                .lets_out(&json!({ "drive": drive, "path": normalized }))?
         {
             return Err(FilesError::Private);
         }
