@@ -76,13 +76,10 @@ pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let status = hq.status().borrow().clone();
-        let (held, left_names): (
-            Vec<(String, String, Option<Writes>)>,
-            HashMap<String, String>,
-        ) = {
+        let (held, left_names) = {
             let domains_rx = hq.domains();
             let domains_vm = domains_rx.borrow();
-            let held = domains_vm
+            let held: Vec<(String, String, Option<Writes>)> = domains_vm
                 .domains
                 .iter()
                 .map(|entry| {
@@ -93,7 +90,7 @@ pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
                     )
                 })
                 .collect();
-            let left_names = domains_vm
+            let left_names: HashMap<String, String> = domains_vm
                 .left
                 .iter()
                 .map(|entry| (entry.name.clone(), entry.display_name.clone()))

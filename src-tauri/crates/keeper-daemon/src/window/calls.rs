@@ -2273,13 +2273,10 @@ fn link_facts(database: Option<&HqDatabaseVm>) -> LinkFacts {
 /// The Sync pane's drives (`files_sync_ipc::files_sync_overview`).
 fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSyncVm {
     let status = hq.status().borrow().clone();
-    let (held, left_names): (
-        Vec<(String, String, Option<Writes>)>,
-        HashMap<String, String>,
-    ) = {
+    let (held, left_names) = {
         let domains_rx = hq.domains();
         let domains_vm = domains_rx.borrow();
-        let held = domains_vm
+        let held: Vec<(String, String, Option<Writes>)> = domains_vm
             .domains
             .iter()
             .map(|entry| {
@@ -2290,7 +2287,7 @@ fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSy
                 )
             })
             .collect();
-        let left_names = domains_vm
+        let left_names: HashMap<String, String> = domains_vm
             .left
             .iter()
             .map(|entry| (entry.name.clone(), entry.display_name.clone()))
