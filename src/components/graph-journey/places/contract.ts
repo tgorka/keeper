@@ -391,7 +391,8 @@ export interface PlaceFace {
   nodeRef?: PlaceNodeRef;
   /**
    * Loads an inline body inside the ordinary `Stone` (keeping constant stone width, Pin, Ask beside,
-   * and visit history — unlike `draw`, which stays reserved for D-122 conversations).
+   * and visit history — unlike `draw`, which omits them for wide full-stone surfaces such as D-122
+   * conversations and D-125 Agent surfaces).
    */
   body?(): Promise<ComponentType<PlaceBodyProps>>;
   /** Identifies what `body` renders without replacing the loader reference. */
