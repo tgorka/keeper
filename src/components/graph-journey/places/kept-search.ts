@@ -23,8 +23,6 @@ const KNOWN_MOST = 400;
 const MINUTE = 60_000;
 /** An answer that was not whole is asked for again after 1, 2, 4, 8 and then every 16 minutes. */
 const MOST_DOUBLED = 4;
-/** The most characters of a name. */
-export const NAME_MOST = 80;
 
 export interface KeptAnswer {
   /**
@@ -55,7 +53,7 @@ export const UNREAD: KeptAnswer = { status: "unread", count: 0, more: false, lin
  * What `question` asks, as one text: two that find the same are one. What it is called (a query's
  * sentence, a collection's title) is no part of it, nor is the order things were chosen in.
  */
-function askedBy(question: SearchQuestion): string {
+export function askedBy(question: SearchQuestion): string {
   // Kept, a question comes back with its fields in another order, and an old one may lack some.
   const { text, how, drives, under, kind, ...rest } = askable({ ...NO_QUESTION, ...question });
   const list = (items: readonly string[]) => [...items].sort();
@@ -70,54 +68,6 @@ function askedBy(question: SearchQuestion): string {
     list(rest.properties),
     ...(rest.excludedTags?.length ? [list(rest.excludedTags)] : []),
   ]);
-}
-
-/** The one drive `question` asks, as `driveKey` wrote it: the server, then the domain. */
-export function oneDriveOf({ drives }: SearchQuestion): { domain: string; server: string } | null {
-  const [key, ...others] = drives ?? [];
-  if (key === undefined || others.length > 0) return null;
-  const at = key.lastIndexOf(" ");
-  return { server: key.slice(0, at), domain: key.slice(at + 1) };
-}
-
-/**
- * The id a search of `question` is kept under. Made of the question (FNV-1a), so keeping it twice,
- * in two windows or by a double press, keeps one.
- */
-export function searchId(question: SearchQuestion): string {
-  let hash = 0xcbf29ce484222325n;
-  for (const byte of new TextEncoder().encode(askedBy(question))) {
-    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
-  }
-  return `search-${hash.toString(16).padStart(16, "0")}`;
-}
-
-/** `text` on one line, cut where a name ends. */
-function shortened(text: string): string {
-  const letters = [...text.replace(/\s+/g, " ").trim()];
-  if (letters.length <= NAME_MOST) return letters.join("");
-  return `${letters
-    .slice(0, NAME_MOST - 1)
-    .join("")
-    .trimEnd()}…`;
-}
-
-/** What a search of `question` is called until the person says otherwise. */
-export function nameOf({ how, text, sentence }: SearchQuestion): string {
-  if (how !== "cypher") return shortened(text);
-  return shortened(sentence?.trim() || text.trim().split("\n", 1)[0]);
-}
-
-/** The search to keep for `question`; nobody has looked at it yet. */
-export function newSearch(question: SearchQuestion, name = ""): SavedSearch {
-  const asked = askable({ ...NO_QUESTION, ...question });
-  return {
-    id: searchId(asked),
-    name: shortened(name) || nameOf(asked),
-    question: asked,
-    savedAtMs: Date.now(),
-    known: null,
-  };
 }
 
 /** The kept search that asks what `question` does. */
@@ -198,7 +148,7 @@ interface Outcome {
  * the map or not. One that names none goes to those on the map, and under a folder to those that is
  * in, wherever they are. `out` are the drives it leaves out for being off the map.
  */
-function reach(atlas: Atlas, { drives, under }: SearchQuestion, hidden: readonly string[]) {
+export function reach(atlas: Atlas, { drives, under }: SearchQuestion, hidden: readonly string[]) {
   const all = atlas.drives.map(driveKey);
   if (under !== null && !atlas.isRoot(under.id)) {
     const holding = under.drives ?? all;
@@ -216,47 +166,26 @@ export const linkOf = (hit: SearchHit): string | null =>
   hit.placed?.node.link ?? hit.file?.link ?? null;
 
 /** What can be new in an answer: its results, or what stands in the cells of a query's table. */
-const linksIn = ({ hits }: Pick<SearchAnswer, "hits">): string[] =>
+export const linksIn = ({ hits }: Pick<SearchAnswer, "hits">): string[] =>
   hits.flatMap((hit) => linkOf(hit) ?? []);
 
 /** Drives that did not answer: what they hold is not known to be gone, or to be new. */
-const mute = ({ away, apart }: Pick<SearchAnswer, "away" | "apart">): string[] => [
+export const mute = ({ away, apart }: Pick<SearchAnswer, "away" | "apart">): string[] => [
   ...away,
   ...apart.map(({ domain }) => domain),
 ];
 
 /** Rows were left out, or a search the query asks may have missed some: what is not here may still be. */
-const mayLack = ({ cut, notes = [] }: Pick<SearchAnswer, "cut"> & { notes?: readonly string[] }) =>
-  cut !== null || notes.length > 0;
+export const mayLack = ({
+  cut,
+  notes = [],
+}: Pick<SearchAnswer, "cut"> & { notes?: readonly string[] }) => cut !== null || notes.length > 0;
 
 /** Whether more is found by asking once more: no drive was here, or the index is still being built. */
-function unfinished({ how }: SearchQuestion, said: Pick<SearchAnswer, "index" | "nowhere">) {
+export function unfinished({ how }: SearchQuestion, said: Pick<SearchAnswer, "index" | "nowhere">) {
   return (
     said.nowhere || (how === "meaning" ? said.index?.meaning : said.index?.words) === "building"
   );
-}
-
-/**
- * What the answer on the search stone says of the kept search it is of, as asking for it here would;
- * `null` when it is not whole. The person sees it, and it may be newer than the last asking.
- */
-export function readOnStone(
-  atlas: Atlas,
-  answer: SearchAnswer,
-  hidden: readonly string[],
-): KeptAnswer | null {
-  const { question, status, count, partial, problem, slow } = answer;
-  if (answer.gone !== null) return { ...UNREAD, status: "gone" };
-  if (status !== "ready" || partial !== null || problem !== null || slow.length > 0) return null;
-  if (unfinished(question, answer)) return null;
-  return {
-    status,
-    count,
-    more: answer.rest || answer.beyond || mayLack(answer),
-    links: [...new Set(linksIn(answer))],
-    fresh: [],
-    silent: [...mute(answer), ...reach(atlas, question, hidden).out],
-  };
 }
 
 const NOT_WHOLE: Outcome = {

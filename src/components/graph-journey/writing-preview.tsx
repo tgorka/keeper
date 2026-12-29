@@ -1,9 +1,10 @@
 import { ArrowRight, ArrowUpRight, Info, MessageCirclePlus } from "lucide-react";
-import { type MouseEvent, type ReactNode, useContext, useEffect, useState } from "react";
+import { type MouseEvent, type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import type { GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { ASK_ABOUT } from "./ask-gate";
 import type { Atlas, FinderHit } from "./atlas";
+import { useCame } from "./came";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
 import { type Rect, shortDate } from "./layout";
 import { NodeTimes } from "./node-times";
@@ -84,10 +85,13 @@ export function WritingPreview({
   const page = pageAt(pages, hit, atlas?.placesOf(node.id)[0] ?? null);
   // Until its picture is here, and where it does not come, a page is told as any file.
   const PagePreview = usePressed(previewPart(pages), page !== null, NOBODY);
+  const li = useRef<HTMLLIElement>(null);
+  useCame(li, node.id, bounds.left, bounds.top, PagePreview !== null);
   const count = details?.count;
   const sentence = details?.sentence ?? stone?.sentence;
   return (
     <li
+      ref={li}
       className="journey-stone writing-preview"
       data-stone={folder ? node.id : undefined}
       data-stone-title={folder ? node.title : undefined}

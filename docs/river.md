@@ -201,6 +201,13 @@ It has no shortcut or menu. If Pins has a numbered flag, that flag takes its pla
 The button by the house cycles through the same lights as **L**. On smaller maps the collections still stand
 together on the right bank.
 
+**What a flag counts is there with its press.** Where the folder a place lives on holds nothing itself, the rows of the place stand on its
+stone in the place of the folder's, whichever way you came. They speak of that folder's drive, as the count does, and a line says when there
+is more: `All of …` has everything. A file that comes into the folder while you are on a row waits until you leave it. **`2 changes wait for
+you`** leads to the first of them that is open, and says so where they were decided meanwhile. What takes longer than a moment says that it
+is on its way, and what failed offers `Try again`. **A click is for what you saw:** the second of a double click, and one that was made
+before a stone or a row could be seen, presses nothing that came under the pointer meanwhile.
+
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
 | Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; `Find`, the whole archive with its search; its settings, each with whose value it is |

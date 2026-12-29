@@ -18,6 +18,7 @@ import { nodeLink } from "@/lib/links/keeper-link";
 import { landOnRiverNodeNow, landOnRiverNow } from "@/lib/places/requested-place";
 import { categoryOf, type SettingsSectionId } from "@/lib/settings-categories";
 import { settingsSurfaceOf } from "@/lib/settings-surface";
+import { askForChanges } from "@/lib/stores/asked-changes";
 import { hiddenViews } from "@/lib/stores/hidden-views";
 import { askForTexts, openFolderTexts } from "@/lib/stores/proposed-texts";
 import { settingsStoneStore } from "@/lib/stores/settings-stone";
@@ -65,6 +66,10 @@ export function openSetting(
     settingsUiStore.getState().revealSection(section, focusId);
   });
 }
+
+/** Where the changes a program proposed are decided, at the first of `ids` that is open by then. */
+export const openChanges = (ids: readonly string[]): boolean =>
+  viewIsThere("settings") && goToView("settings", () => askForChanges(ids));
 
 export interface ProposedTextsLead {
   readonly folder: string;

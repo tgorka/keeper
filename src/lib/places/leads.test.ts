@@ -13,6 +13,7 @@ import { openCompanionSettings } from "@/components/workspace/companion-load";
 import { riverFailureStore } from "@/lib/room/river-state";
 import { accountsStore } from "@/lib/stores/accounts";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
+import { askedChangesStore, CHANGE_LED_TO } from "@/lib/stores/asked-changes";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { encryptionStatusStore } from "@/lib/stores/encryption-status";
 import { homeStore } from "@/lib/stores/hidden-views";
@@ -111,6 +112,30 @@ describe("leadTo (E02-REQ-05 & E02-REQ-06)", () => {
     if (about.to === "elsewhere") about.run();
     expect(primaryViewStore.getState().view).toBe("settings");
     expect(settingsUiStore.getState().reveal).toEqual({ section: "about", focusId: null });
+  });
+
+  it("routes the changes that wait to the first of them, and asks for nothing where the person stays", () => {
+    const run = () => {
+      const target = leadTo({ to: "changes", ids: ["p1", "p2"] });
+      if (target.to === "elsewhere") target.run();
+    };
+    const release = holdViewDoor(() => {});
+    try {
+      primaryViewStore.setState({ view: "notes" });
+      run();
+      expect(askedChangesStore.getState().ids).toBeNull();
+      expect(settingsUiStore.getState().reveal).toBeNull();
+    } finally {
+      release();
+    }
+    run();
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(askedChangesStore.getState().ids).toEqual(["p1", "p2"]);
+    expect(settingsUiStore.getState().reveal).toEqual({
+      section: "local-api",
+      focusId: CHANGE_LED_TO,
+    });
+    askedChangesStore.setState({ ids: null });
   });
 
   it("routes texts leads directly to the folder's stone on the River without opening Settings", async () => {

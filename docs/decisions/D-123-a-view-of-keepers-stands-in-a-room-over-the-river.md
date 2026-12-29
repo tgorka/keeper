@@ -292,6 +292,15 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   anything opens: `Places`, the search and the flags' keys lead out to it. It hears no key itself while nobody can see it, by the one helper
   every dialog there uses (`lib/dialog-keys.ts`). Refused: mounting the map only for the list (nothing would read for the line, and the list
   would come late), and a `Room` around the conversation (two bars). `Alt K` and `Alt 1` to `Alt 5` mean there what they mean in any view.
+- **What a flag counts is there with its press (Story 4.5).** A place whose folder holds nothing said "13 new" over "Nothing here yet.". The
+  rule is the stone's and not the flag's (`places/folder-rows.tsx`), so that it holds for a line of Activity, a link and a walk as well: the
+  rows are those of the folder's drives (`within`), as the count is, and what is about no drive stays on the place's own stone, which a line
+  says. Refused: leading the flag to that stone instead, for the folder would go on saying nothing to whoever walks there. A notice about
+  changes that wait leads to the first open one (`asked-changes.ts`), its focus on the words and on no button.
+  **What is on its way says so after 300 ms** (`coming.tsx`). **A click is for what the hand saw** (`came.ts`, asked in `file-press.ts`, which
+  hears each click on the map first): what comes or changes its place on the map marks itself, and hears no click that was made before it had
+  been in sight for 200 ms, nor the second of a double click whose first another thing heard. The second press on a file whose row moved away
+  goes on opening that file. 200 ms, for nobody answers to what they see in less, so that nobody waits for it. Keys are never held back.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

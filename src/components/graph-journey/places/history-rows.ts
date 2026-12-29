@@ -4,7 +4,7 @@
  */
 import type { HistoryVisit, PlaceIcon, PlaceRow } from "./contract";
 import { count } from "./history-place";
-import { searchId } from "./kept-search";
+import { searchId } from "./kept-search-stone";
 import { narrowing } from "./own-faces";
 
 export interface HistoryRowsInput {

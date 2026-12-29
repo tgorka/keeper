@@ -58,28 +58,6 @@ function searchesReading(searches: readonly SavedSearch[], answers: KeptAnswers)
   return { tone: "quiet", text, icon: "bookmark" };
 }
 
-/** How long the question a first press asks stands. */
-const ASKED_MS = 20_000;
-
-/**
- * `forget` for the rows of Searches, which have nowhere to ask: where a search is pinned, the
- * first press says that the pin goes too, and the second does it. Kept by the caller, as it
- * remembers what was asked.
- */
-export function askingFirst(
-  pinned: (id: string) => boolean,
-  forget: (id: string) => unknown,
-): (id: string) => unknown {
-  let asked: { id: string; atMs: number } | null = null;
-  return (id) => {
-    const again = asked !== null && asked.id === id && Date.now() - asked.atMs < ASKED_MS;
-    asked = null;
-    if (again || !pinned(id)) return forget(id);
-    asked = { id, atMs: Date.now() };
-    return "It is pinned, and its pin goes with it. Press Forget again to forget it.";
-  };
-}
-
 // ── Pins ─────────────────────────────────────────────────────────────────────────────────────
 
 export const PINS_PLACE = "pins";
@@ -147,26 +125,33 @@ export function withMapSettings(
 ): PlaceVm {
   const { light, lights, setLight } = own;
   const base = settings ?? ALONE;
-  const { reading } = base;
+  const { reading, within } = base;
   const next = lights[(lights.indexOf(light) + 1) % lights.length];
-  return {
-    ...base,
-    reading:
-      reading.tone === "warn"
-        ? reading
-        : {
-            tone: "quiet",
-            text: LIGHT_LABEL[light],
-            icon: light === "dusk" ? "moon" : "sun",
-            act: {
-              id: "light",
-              label: `Change the light to ${LIGHT_LABEL[next]}`,
-              run: () => {
-                setLight(next);
-                return null;
-              },
+  const nextReading: PlaceReading =
+    reading.tone === "warn"
+      ? reading
+      : {
+          tone: "quiet",
+          text: LIGHT_LABEL[light],
+          icon: light === "dusk" ? "moon" : "sun",
+          act: {
+            id: "light",
+            label: `Change the light to ${LIGHT_LABEL[next]}`,
+            run: () => {
+              setLight(next);
+              return null;
             },
           },
+        };
+  return {
+    ...base,
+    reading: nextReading,
     face: face ?? base.face,
+    ...(within && {
+      within: (domains) => {
+        const said = within(domains);
+        return said && { ...said, reading: nextReading };
+      },
+    }),
   };
 }

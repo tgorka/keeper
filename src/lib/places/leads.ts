@@ -7,7 +7,7 @@ import type { PlaceTarget } from "@/components/graph-journey/places/contract";
 import { goToView } from "@/lib/go-to-view";
 import { openDraft } from "@/lib/open-draft";
 import { openEntry } from "@/lib/open-entry";
-import { openProposedTexts, openSetting } from "@/lib/open-setting";
+import { openChanges, openProposedTexts, openSetting } from "@/lib/open-setting";
 import type { SettingsSectionId } from "@/lib/settings-categories";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import type { PrimaryView } from "@/lib/stores/primary-view";
@@ -19,6 +19,8 @@ export type Lead =
   | { to: "place"; id: string }
   | { to: "session"; database: string; sessionId: string }
   | { to: "section"; section: SettingsSectionId }
+  /** The changes a program proposed, at the first of these that is open. */
+  | { to: "changes"; ids: readonly string[] }
   /** Where the texts a model proposed for a folder are read and decided (E02-REQ-06, D-85). */
   | {
       to: "texts";
@@ -44,6 +46,9 @@ function open(lead: Exclude<Lead, { to: "node" | "file" | "place" }>): void {
       return;
     case "section":
       openSetting(lead.section);
+      return;
+    case "changes":
+      openChanges(lead.ids);
       return;
     case "texts":
       openProposedTexts(lead);

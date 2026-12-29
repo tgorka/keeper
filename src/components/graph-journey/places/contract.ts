@@ -466,10 +466,15 @@ export interface PlaceVm {
    * drive's to say, or each row says whose it is.
    */
   within?(domains: readonly string[]): PlaceSaid | null;
+  /** Whether the feature has more on its own stone than belongs to the folder's drives. */
+  more?: boolean;
 }
 
 /** What a place says somewhere. */
-export type PlaceSaid = Pick<PlaceVm, "reading" | "face">;
+export type PlaceSaid = Pick<PlaceVm, "reading" | "face"> & {
+  /** Whether the feature has more on its own stone than belongs to these drives. */
+  more?: boolean;
+};
 
 // ── What keeper's shell gives the map ────────────────────────────────────────────────────────
 

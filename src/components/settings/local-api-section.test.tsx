@@ -19,13 +19,16 @@ import {
   WIRE_LOCK_PENDING,
   WIRE_NO_PLACE,
   WIRE_NO_PROPOSED_REVISION,
+  WIRE_NOT_SHOWN,
   WIRE_PANELS_LOCAL,
   WIRE_PROPOSALS_EMPTY,
+  WIRE_PROPOSALS_READING,
   WIRE_PROPOSALS_TITLE,
   WIRE_REACH_EMPTY,
   WIRE_SURFACES_SENTENCE,
   WIRE_SURFACES_SWITCH,
   WIRE_SWITCH,
+  WIRE_TITLE,
   WIRE_UNRESOLVED,
   WIRE_VAULTS_EMPTY,
   WIRE_VAULTS_TITLE,
@@ -33,7 +36,12 @@ import {
   WIRE_WEB_SWITCH,
   WIRE_WRITE_SENTENCES,
 } from "@/components/settings/local-api-section";
+import {
+  SettingsCategories,
+  type SettingsSections,
+} from "@/components/settings/settings-categories";
 import type {
+  ShellRegistryVm,
   WireOperationVm,
   WireProposalsVm,
   WireProposalVm,
@@ -47,7 +55,10 @@ import {
   wireSettingsGet,
   wireSettingsSet,
 } from "@/lib/ipc/client";
+import { askedChangesStore, askForChanges, CHANGE_LED_TO } from "@/lib/stores/asked-changes";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
+import SHELL_REGISTRY_SNAPSHOT from "../../../catalogue/shell-registry.json";
 
 vi.mock("@/lib/ipc/client", () => ({
   wireSettingsGet: vi.fn(),
@@ -1144,5 +1155,167 @@ describe("LocalApiSection", () => {
     expect(sourceItem.textContent).not.toContain(summaryId);
 
     expect(within(titleItem).queryByText("generated")).toBeNull();
+  });
+});
+
+it("says that it is being read when that takes a moment, and asks again after a failure", async () => {
+  let answer = (_vm: WireSettingsVm) => {};
+  mockWireSettingsGet.mockRejectedValueOnce({ code: "io", message: "The socket did not answer." });
+  render(<LocalApiSection open />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("The socket did not answer.");
+  mockWireSettingsGet.mockReturnValueOnce(
+    new Promise((done) => {
+      answer = done;
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByText(`Reading ${WIRE_TITLE}…`)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => answer(makeSettings()));
+  expect(await screen.findByRole("switch", { name: WIRE_SWITCH })).toBeInTheDocument();
+  expect(screen.queryByText(`Reading ${WIRE_TITLE}…`)).toBeNull();
+});
+
+describe("a person who was led to what waits (all-in-river, Story 4.5)", () => {
+  /** In the Settings that lead there, whose section it is one of. */
+  function Settings() {
+    const sections = Object.fromEntries(
+      (SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm).categories.flatMap(({ sections }) =>
+        sections.map(({ id }) => [
+          id,
+          { node: id === "local-api" ? <LocalApiSection open /> : <p>{id}</p> },
+        ]),
+      ),
+    ) as SettingsSections;
+    return <SettingsCategories layout="rail" sections={sections} />;
+  }
+  const three = [
+    makeProposal({ proposalId: "gone", status: "expired", approvable: false }),
+    makeProposal({ proposalId: "p1" }),
+    makeProposal({ proposalId: "p2" }),
+  ];
+  const card = (id: string) => screen.getByRole("article", { name: `Proposal ${id}` });
+  const focused = () => document.activeElement?.closest("article") ?? document.activeElement;
+  const led = async (ids: string[]) => {
+    askForChanges(ids);
+    render(<Settings />);
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalled());
+  };
+  afterEach(() => {
+    askedChangesStore.setState({ ids: null });
+    settingsUiStore.getState().clearReveal();
+  });
+
+  it("stands on the first change that is open, and a key pressed there decides nothing", async () => {
+    await led(["p1", "p2"]);
+    // Not read yet is not "none waits".
+    expect(screen.getByText(WIRE_PROPOSALS_READING)).toBeInTheDocument();
+    expect(screen.queryByText(WIRE_PROPOSALS_EMPTY)).toBeNull();
+    emit({ entries: three });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
+    fireEvent.click(document.activeElement as Element);
+    expect(mockWireProposalDecide).not.toHaveBeenCalled();
+    // Decided by themselves, nothing says that it was somebody else, and nobody is moved on.
+    await act(async () => {
+      fireEvent.click(within(card("p1")).getByRole("button", { name: "Reject" }));
+      await Promise.resolve();
+    });
+    expect(mockWireProposalDecide).toHaveBeenCalledOnce();
+    emit({ entries: [three[0], { ...three[1], status: "rejected" }, three[2]] });
+    expect(screen.queryByText(/decided meanwhile/)).toBeNull();
+    expect(focused()).toBe(card("p1"));
+  });
+
+  it("ignores double-click detail > 1 on Approve and Reject", async () => {
+    await led(["p1"]);
+    emit({ entries: three });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+    fireEvent.click(within(card("p1")).getByRole("button", { name: "Approve" }), { detail: 2 });
+    fireEvent.click(within(card("p1")).getByRole("button", { name: "Reject" }), { detail: 2 });
+    expect(mockWireProposalDecide).not.toHaveBeenCalled();
+  });
+
+  it("stands on what the notice spoke of, though another that came since stands before it", async () => {
+    await led(["p1"]);
+    emit({ entries: [makeProposal({ proposalId: "newer" }), three[1]] });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+  });
+
+  it("stands on the next one where the first was decided meanwhile", async () => {
+    await led(["p1", "p2"]);
+    emit({ entries: [{ ...three[1], status: "approved" }, three[2]] });
+    await waitFor(() => expect(focused()).toBe(card("p2")));
+    expect(screen.queryByText(/decided meanwhile/)).toBeNull();
+  });
+
+  it.each([
+    [["p1"], "This change was decided meanwhile."],
+    [["p1", "p2"], "These changes were decided meanwhile."],
+  ])("says so where all of %j were", async (ids, sentence) => {
+    await led(ids);
+    emit({ entries: [] });
+    await waitFor(() => expect(document.activeElement).toHaveTextContent(sentence));
+    expect(document.activeElement).toHaveAttribute("role", "status");
+  });
+
+  it("says so beside another that came, and stands on that", async () => {
+    await led(["p1"]);
+    emit({ entries: [three[2]] });
+    await waitFor(() => expect(focused()).toBe(card("p2")));
+    expect(screen.getByText("This change was decided meanwhile.")).toBeInTheDocument();
+  });
+
+  it("says why nothing is shown while programs may not use keeper", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: false }));
+    askForChanges(["p1"]);
+    render(<Settings />);
+    await waitFor(() => expect(document.activeElement).toHaveTextContent(WIRE_NOT_SHOWN));
+  });
+
+  it("shows the lock sentence instead of WIRE_NOT_SHOWN when enabled but locked", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: true, lockHolder: "pid 42" }));
+    askForChanges(["p1"]);
+    render(<Settings />);
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("pid 42"));
+    expect(screen.queryByText(WIRE_NOT_SHOWN)).toBeNull();
+  });
+
+  it("offers Try again when wireProposalsSubscribe fails separately from settings", async () => {
+    mockWireProposalsSubscribe.mockRejectedValueOnce(new Error("socket busy"));
+    askForChanges(["p1"]);
+    render(<Settings />);
+    expect(await screen.findByText("Proposals could not be read.")).toBeInTheDocument();
+    expect(screen.queryByText(WIRE_PROPOSALS_READING)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalledTimes(2));
+    emit({ entries: three });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+  });
+
+  it("clears decided meanwhile when switching Settings categories", async () => {
+    await led(["p1"]);
+    emit({ entries: [] });
+    await waitFor(() =>
+      expect(screen.getByText("This change was decided meanwhile.")).toBeInTheDocument(),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Account & device" }));
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Agents & voice" }));
+    expect(screen.queryByText("This change was decided meanwhile.")).toBeNull();
+  });
+
+  it("is led anew while Settings stands open, and is not without a lead", async () => {
+    render(<Settings />);
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalled());
+    emit({ entries: three });
+    expect(document.getElementById(CHANGE_LED_TO)).toBeNull();
+    act(() => askForChanges(["p1", "p2"]));
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+    emit({ entries: [three[2]] });
+    act(() => askForChanges(["p2"]));
+    await waitFor(() => expect(focused()).toBe(card("p2")));
   });
 });
