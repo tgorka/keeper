@@ -80,7 +80,7 @@ import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } 
 export { FolderRows } from "./folder-rows";
 export { historyRows } from "./history-rows";
 export { newSearch } from "./kept-search-stone";
-export { askingFirst, searchesFace, settingsFace } from "./own-faces";
+export { askingFirst, searchesFace, settingsFace, withSettings } from "./own-faces";
 export { pinsFace } from "./pins-stone";
 export { standRoom } from "./room-stone";
 

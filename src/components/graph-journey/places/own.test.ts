@@ -15,7 +15,7 @@ import {
   searchesPlace,
   withMapSettings,
 } from "./own";
-import { askingFirst, searchesFace, settingsFace } from "./own-faces";
+import { askingFirst, searchesFace, settingsFace, withSettings } from "./own-faces";
 import type { PinSources } from "./pins";
 import { type PinActs, pinsFace } from "./pins-stone";
 
@@ -344,5 +344,21 @@ describe("Settings with the map's own", () => {
     expect(vm.face.choices).toBeUndefined();
     expect(vm.face.rows.map(({ id }) => id)).toEqual(["open:sync"]);
     expect(vm.face.links).toEqual([]);
+  });
+
+  it("keeps the map's reading and choices on a folder-scoped within face", () => {
+    const withFolder: PlaceVm = {
+      ...settings,
+      within: () => ({
+        reading: settings.reading,
+        face: { ...settings.face, rows: [{ id: "cat:notes", title: "Notes" }] },
+        more: false,
+      }),
+    };
+    const vm = withSettings(withFolder, own());
+    const sub = vm.within?.(["alpha"]);
+    expect(sub?.reading.text).toBe("Soft shade");
+    expect(sub?.face.choices?.map(({ id }) => id)).toEqual(["light", "motion"]);
+    expect(sub?.more).toBe(false);
   });
 });

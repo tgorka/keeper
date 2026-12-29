@@ -2567,15 +2567,7 @@ export default function RiverView({
       const feed = feeds.find(({ id }) => id === "settings");
       const map = { light, lights: LIGHTS, setLight, motion, toggleMotion, pins };
       const settings =
-        feed &&
-        withMapSettings(
-          feed,
-          map,
-          stone?.settingsFace(feed, map) ?? null,
-          stone === null
-            ? undefined
-            : (folderFace) => stone.settingsFace({ ...feed, face: folderFace }, map),
-        );
+        feed && (stone ? stone.withSettings(feed, map) : withMapSettings(feed, map, null));
       return [
         ...feeds.filter(({ id }) => id !== "settings"),
         ...(settings === undefined ? [] : [settings]),

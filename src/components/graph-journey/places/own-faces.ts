@@ -8,7 +8,15 @@ import type { SearchQuestion } from "../search-question";
 import type { PlaceAct, PlaceFace, PlaceLink, PlaceRow, PlaceVm } from "./contract";
 import { keptOf, keptReading, UNREAD } from "./kept-search";
 import { nameOf, oneDriveOf, searchId } from "./kept-search-stone";
-import { ALONE, LOWER, type MapSettings, PINS_PLACE, plural, type SearchesPlaceInput } from "./own";
+import {
+  ALONE,
+  LOWER,
+  type MapSettings,
+  PINS_PLACE,
+  plural,
+  type SearchesPlaceInput,
+  withMapSettings,
+} from "./own";
 import { pinKey } from "./pins";
 
 /**
@@ -169,4 +177,19 @@ export function settingsFace(settings: PlaceVm | null, own: MapSettings): PlaceF
     ],
     links: [...shows, ...face.links],
   };
+}
+
+/** Settings with the map's choices and pins applied on both its own stone and any folder `within`. */
+export function withSettings(settings: PlaceVm, own: MapSettings): PlaceVm {
+  const vm = withMapSettings(settings, own, settingsFace(settings, own));
+  const { within } = vm;
+  return within === undefined
+    ? vm
+    : {
+        ...vm,
+        within: (domains) => {
+          const said = within(domains);
+          return said && { ...said, face: settingsFace({ ...settings, face: said.face }, own) };
+        },
+      };
 }

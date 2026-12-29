@@ -122,12 +122,10 @@ export function withMapSettings(
   own: MapSettings,
   /** It comes with the stone ({@link settingsFace} of `own-faces.ts`). */
   face: PlaceFace | null,
-  /** Wraps a folder-scoped face (`within`) the same way once the stone is loaded. */
-  wrap?: (face: PlaceFace) => PlaceFace,
 ): PlaceVm {
   const { light, lights, setLight } = own;
   const base = settings ?? ALONE;
-  const { reading } = base;
+  const { reading, within } = base;
   const next = lights[(lights.indexOf(light) + 1) % lights.length];
   const nextReading: PlaceReading =
     reading.tone === "warn"
@@ -145,24 +143,15 @@ export function withMapSettings(
             },
           },
         };
-  const baseWithin = base.within;
   return {
     ...base,
     reading: nextReading,
     face: face ?? base.face,
-    ...(baseWithin === undefined
-      ? {}
-      : {
-          within: (domains) => {
-            const said = baseWithin(domains);
-            return (
-              said && {
-                ...said,
-                reading: nextReading,
-                face: wrap ? wrap(said.face) : said.face,
-              }
-            );
-          },
-        }),
+    ...(within && {
+      within: (domains) => {
+        const said = within(domains);
+        return said && { ...said, reading: nextReading };
+      },
+    }),
   };
 }
