@@ -111,6 +111,9 @@ impl Files {
     /// and so do roles that could not stand beside each other at the new
     /// places.
     pub(crate) fn follow_places(&self, drive: &str) -> Result<bool, FilesError> {
+        if self.awaits_file_list(drive)? {
+            return Ok(false);
+        }
         let roles = self.local.roles(drive)?;
         let rules = self.local.pin_rules(drive)?;
         let known = self.local.named_places(drive)?;
@@ -151,8 +154,12 @@ impl Files {
                     Err(FilesError::Row(_)) => {}
                     Err(error) => return Err(error),
                 },
-                Err(FilesError::NotFound(_) | FilesError::PathRefused(_)) => {
-                    // One that was deleted may come back.
+                Err(
+                    FilesError::NotFound(_)
+                    | FilesError::PathRefused(_)
+                    | FilesError::NoFileList(_),
+                ) => {
+                    // One that was deleted may come back, or its list may have left mid-call.
                     if let Some(was) = was {
                         held.insert(place, was.clone());
                     }

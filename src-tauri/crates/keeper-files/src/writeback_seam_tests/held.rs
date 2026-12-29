@@ -12,6 +12,7 @@ use crate::local::boot::seam::next_run;
 use crate::writeback::WriteBackReport;
 
 mod gone;
+mod no_list;
 mod puts;
 mod trials;
 mod waits;

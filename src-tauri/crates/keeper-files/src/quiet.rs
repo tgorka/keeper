@@ -185,7 +185,10 @@ impl Files {
     /// not asked about.
     pub fn tidy(&self, goes_on: &dyn Fn() -> bool) -> Result<usize, FilesError> {
         // A replica that is not linked may be one that was never filled.
-        if !self.is_there() || self.source.replica.state().link != LinkState::Connected {
+        if !self.is_there()
+            || self.source.replica.state().link != LinkState::Connected
+            || !self.all_lists_whole()?
+        {
             return Ok(0);
         }
         let (local, now) = (self.local_store(), self.now());
@@ -210,16 +213,39 @@ impl Files {
             }
         }
         if !marked.is_empty() {
+            if !self.all_lists_whole()? {
+                return Ok(0);
+            }
             local.set_unnamed_since(&marked)?;
         }
         let mut gone = 0;
         for some in going.chunks(GOING) {
-            if !goes_on() {
+            if !goes_on() || !self.all_lists_whole()? {
                 break;
             }
             gone += local.let_go(some, |content_id| self.delete_body(content_id))?;
         }
         Ok(gone)
+    }
+
+    /// Whether the domain's head and every person drive's file list are whole
+    /// here. Because `brought` is keyed only by `content_id` (not per drive),
+    /// `tidy` fails closed whenever any person drive lacks its whole list so a
+    /// cached body still referenced by that drive is never deleted.
+    fn all_lists_whole(&self) -> Result<bool, FilesError> {
+        let head = self
+            .source
+            .replica
+            .granted("files_head", crate::DOMAIN_VARIABLE)?;
+        if !head.iter().any(|domain| domain == &self.at.domain) {
+            return Ok(false);
+        }
+        for drive in self.person_drives()? {
+            if self.awaits_file_list(&drive.name)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the cached body `content_id`, and what came of it in part, is no

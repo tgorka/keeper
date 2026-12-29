@@ -3822,6 +3822,18 @@ fn cli_check_and_release_mode_gate_private_holds_and_filter_summaries() {
     {
         let conn = rusqlite::Connection::open(state.path().join(format!("{DOMAIN}.sqlite")))
             .expect("open replica sqlite");
+        for scopes in [
+            json!({"files_domain": DOMAIN}),
+            json!({"files_drive": drive_key}),
+        ] {
+            let scopes = scopes.to_string();
+            conn.execute(
+                "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+                 VALUES (?1, ?1, 'active', NULL)",
+                [scopes],
+            )
+            .expect("seed drive unit");
+        }
         conn.execute(
             "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, author_client, _syncular_version)
              VALUES (?1, ?1, '1', '01J000000000000000000000E1', 'sha256:0', ?2, 'a', 'a.c', 1)",
@@ -4176,6 +4188,18 @@ fn cli_check_and_release_mode_filter_card_stats_flushed_and_round() {
     {
         let conn = rusqlite::Connection::open(state.path().join(format!("{DOMAIN}.sqlite")))
             .expect("open replica sqlite");
+        for scopes in [
+            json!({"files_domain": DOMAIN}),
+            json!({"files_drive": drive_key}),
+        ] {
+            let scopes = scopes.to_string();
+            conn.execute(
+                "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+                 VALUES (?1, ?1, 'active', NULL)",
+                [scopes],
+            )
+            .expect("seed drive unit");
+        }
         conn.execute(
             "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, author_client, _syncular_version)
              VALUES (?1, ?1, '1', '01J000000000000000000000E1', 'sha256:0', ?2, 'a', 'a.c', 1)",
@@ -4489,6 +4513,18 @@ fn cli_check_and_release_mode_sanitize_restricted_flush_and_round_errors() {
     {
         let conn = rusqlite::Connection::open(state.path().join(format!("{DOMAIN}.sqlite")))
             .expect("open replica sqlite");
+        for scopes in [
+            json!({"files_domain": DOMAIN}),
+            json!({"files_drive": drive_key}),
+        ] {
+            let scopes = scopes.to_string();
+            conn.execute(
+                "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+                 VALUES (?1, ?1, 'active', NULL)",
+                [scopes],
+            )
+            .expect("seed drive unit");
+        }
         conn.execute(
             "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, author_client, _syncular_version)
              VALUES (?1, ?1, '1', '01J000000000000000000000E1', 'sha256:0', ?2, 'a', ?3, 1)",
