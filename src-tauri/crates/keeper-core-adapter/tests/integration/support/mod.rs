@@ -344,6 +344,11 @@ impl World {
         file.execute(set, []).expect("pulled");
     }
 
+    pub fn replica_path(&self, database: &str) -> PathBuf {
+        let server = ServerUrl::parse(SERVER).expect("url").expect("some");
+        keeper_hq_client::databases::replica(self.dir.path(), &server, database, ANA)
+    }
+
     /// Session `session`'s window in `database`, subscribed and complete,
     /// as a server round leaves it: its rows (`session_settings` among them)
     /// read as arrived. Offline fixture only, as keeper-core's settings tests

@@ -116,6 +116,11 @@ pub struct AgentSessionRowVm {
     /// more than one ([`crate::settings::agents_choosing_model`]): the
     /// row's menu offers Model… (A109-05), which opens the composer's picker.
     pub chooses_model: bool,
+    /// The server refused this new conversation; absent for every session the
+    /// replica holds. Carries the refusal sentence as the person reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub not_sent: Option<String>,
 }
 
 impl AgentSessionRowVm {
@@ -602,6 +607,11 @@ impl SessionNames {
             .unwrap_or_else(|| id.to_owned())
     }
 
+    /// Whether the replica's `sessions` table already holds a row with `id`.
+    fn has_session(&self, id: &str) -> bool {
+        self.handles.contains_key(id)
+    }
+
     pub fn presentation(&self, id: &str, agent: &str, title: &str) -> (String, String) {
         let mut agents = vec![agent];
         if let Some(members) = self.members.get(id) {
@@ -612,11 +622,7 @@ impl SessionNames {
                     .filter(|member| *member != agent),
             );
         }
-        let handle = self
-            .handles
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| id.to_owned());
+        let handle = self.handle(id);
         let suffix = if title.trim().is_empty() {
             &handle
         } else {
@@ -691,6 +697,173 @@ fn title_write(source: &Source, id: &str, refused: &[RefusedCommit]) -> AgentSes
     }
 }
 
+/// A new conversation written on this device whose creation commit the server
+/// refused, still standing and within the 30-day window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefusedSession {
+    pub commit_id: String,
+    pub id: String,
+    pub title: String,
+    pub agent_actor: String,
+    pub created_at_ms: i64,
+    pub rejection: Rejection,
+}
+
+/// Refused new conversations from `commits` (newest first, `resolution = 'active'`),
+/// skipping any session for which `is_held` holds and any commit that is not a
+/// session creation (a rename or patch carries no `agent_actor`).
+fn refused_sessions_from(
+    source: &Source,
+    commits: &[RefusedCommit],
+    is_held: impl Fn(&str) -> bool,
+    now_ms: i64,
+) -> Vec<RefusedSession> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for commit in commits {
+        let Some(values) = commit
+            .rows
+            .iter()
+            .find_map(|(table, values)| (table == "sessions").then_some(values))
+        else {
+            continue;
+        };
+        let Some(id) = opt_text(values, "id") else {
+            continue;
+        };
+        // Only a creation carries `agent_actor`; a rename, archive or activity
+        // patch never does. A refused `@mention` child session belongs to its
+        // parent conversation (`mention::refused`), not the top-level list.
+        let Some(agent_actor) = opt_text(values, "agent_actor") else {
+            continue;
+        };
+        if opt_text(values, "parent_session").is_some() {
+            continue;
+        }
+        if text(values, "author_actor") != source.actor {
+            continue;
+        }
+        let Some(created_at_ms) = int(values, "created_at_ms") else {
+            continue;
+        };
+        if !crate::attachments::refusal_is_recent(created_at_ms, now_ms) {
+            continue;
+        }
+        if is_held(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let raw_title = text(values, "title").trim();
+        let title = if !raw_title.is_empty() {
+            raw_title.to_owned()
+        } else {
+            commit
+                .rows
+                .iter()
+                .find_map(|(table, row)| {
+                    (table == "messages"
+                        && text(row, "session_id") == id
+                        && text(row, "role") == "person"
+                        && !is_control(&json(row, "metadata")))
+                    .then(|| text(row, "body"))
+                    .filter(|body| !body.trim().is_empty())
+                })
+                .map(title_from)
+                .or_else(|| {
+                    crate::attachments::refused_messages_for(
+                        source,
+                        &id,
+                        now_ms,
+                        crate::attachments::RefusalScope::SeparateMessages {
+                            min_created_at_ms: created_at_ms,
+                        },
+                    )
+                    .into_iter()
+                    .filter(|m| !text(&m.values, "body").trim().is_empty())
+                    .min_by_key(|m| int(&m.values, "created_at_ms").unwrap_or(i64::MAX))
+                    .map(|m| title_from(text(&m.values, "body")))
+                })
+                .unwrap_or_default()
+        };
+        out.push(RefusedSession {
+            commit_id: commit.commit_id.clone(),
+            id,
+            title,
+            agent_actor,
+            created_at_ms,
+            rejection: commit.rejection.clone(),
+        });
+    }
+    out
+}
+
+/// The refused new conversation `session_id`, when its creation stands refused
+/// within 30 days and the replica holds no session with that id.
+pub(crate) fn refused_session(
+    source: &Source,
+    session_id: &str,
+    now_ms: i64,
+) -> Option<RefusedSession> {
+    let held = read(
+        source,
+        "SELECT id FROM sessions WHERE id = ?1 LIMIT 1",
+        &[Value::from(session_id)],
+    )
+    .iter()
+    .any(|row| text(row, "id") == session_id);
+    if held {
+        return None;
+    }
+    let commits = source.replica.refused_commits("sessions").ok()?;
+    refused_sessions_from(source, &commits, |id| id != session_id, now_ms)
+        .into_iter()
+        .next()
+}
+
+/// Rows for refused new conversations in `source`, to append to the list.
+fn refused_session_rows(
+    source: &Source,
+    refused_commits: &Result<Vec<RefusedCommit>, ReplicaError>,
+    names: &HashMap<String, String>,
+    identities: &SessionNames,
+    now_ms: i64,
+) -> Vec<AgentSessionRowVm> {
+    let Ok(commits) = refused_commits else {
+        return Vec::new();
+    };
+    refused_sessions_from(source, commits, |id| identities.has_session(id), now_ms)
+        .into_iter()
+        .map(|refused| {
+            let agent_name = names
+                .get(&refused.agent_actor)
+                .cloned()
+                .unwrap_or_else(|| refused.agent_actor.clone());
+            let (display_name, handle) =
+                identities.presentation(&refused.id, &refused.agent_actor, &refused.title);
+            let sentence = crate::attachments::message_refusal_sentence(&refused.rejection);
+            AgentSessionRowVm {
+                database: source.database.clone(),
+                session_id: refused.id,
+                title: refused.title,
+                title_write: AgentSessionTitleWriteVm::Confirmed,
+                display_name,
+                handle,
+                created_at_ms: refused.created_at_ms,
+                trust: trust_label(None),
+                instances: Vec::new(),
+                agent_actor: refused.agent_actor,
+                agent_mark: mark(&agent_name),
+                agent_name,
+                archived: false,
+                last_activity_ms: refused.created_at_ms,
+                attention: None,
+                chooses_drives: false,
+                chooses_model: false,
+                not_sent: Some(sentence),
+            }
+        })
+        .collect()
+}
+
 /// One database's rows of the list.
 pub fn rows(source: &Source, now_ms: i64) -> Vec<AgentSessionRowVm> {
     let names = directory(source);
@@ -707,7 +880,7 @@ pub fn rows(source: &Source, now_ms: i64) -> Vec<AgentSessionRowVm> {
         &[Value::from(source.actor.as_str())],
     );
     if sessions.is_empty() {
-        return Vec::new();
+        return refused_session_rows(source, &refused_titles, &names, &identities, now_ms);
     }
     let needs = needs_you(source, now_ms);
     let saying = super::drives::agents_saying(source);
@@ -735,7 +908,7 @@ pub fn rows(source: &Source, now_ms: i64) -> Vec<AgentSessionRowVm> {
         Some((opt_text(row, "session_id")?, (int(row, "at")?, failed)))
     })
     .collect();
-    sessions
+    let mut out: Vec<AgentSessionRowVm> = sessions
         .iter()
         .filter_map(|row| {
             let id = opt_text(row, "id")?;
@@ -790,9 +963,18 @@ pub fn rows(source: &Source, now_ms: i64) -> Vec<AgentSessionRowVm> {
                 archived: truthy(row, "archived"),
                 last_activity_ms: int(row, "last_activity_ms").unwrap_or(0),
                 attention,
+                not_sent: None,
             })
         })
-        .collect()
+        .collect();
+    out.extend(refused_session_rows(
+        source,
+        &refused_titles,
+        &names,
+        &identities,
+        now_ms,
+    ));
+    out
 }
 
 /// `sessions.trust` in the Details dialog's words. No mark is trusted
@@ -855,6 +1037,20 @@ pub const HEARD_KIND: &str = "heard";
 /// the Agents window draws none, and it answers no ask.
 pub fn is_heard(metadata: &Value) -> bool {
     metadata.get("kind").and_then(Value::as_str) == Some(HEARD_KIND)
+}
+
+/// Whether a message's metadata makes it a person's stop row (109.19).
+pub fn is_stop(metadata: &Value) -> bool {
+    metadata.get("kind").and_then(Value::as_str) == Some("stop")
+}
+
+/// Whether a message's metadata marks a control row rather than a message the
+/// person wrote (heard mark, stop, retired `applied` row, or any other row
+/// carrying a non-null `metadata.kind`).
+pub fn is_control(metadata: &Value) -> bool {
+    is_heard(metadata)
+        || is_stop(metadata)
+        || metadata.get("kind").is_some_and(|kind| !kind.is_null())
 }
 
 /// Every database's rows in one list: the most recent activity first, then
@@ -1048,7 +1244,7 @@ pub fn default_session(
         .find(|c| c.agent_actor == actor)?;
     let newest = list(sources, now_ms)
         .into_iter()
-        .find(|row| row.agent_actor == actor && !row.archived);
+        .find(|row| row.agent_actor == actor && !row.archived && row.not_sent.is_none());
     Some(match newest {
         Some(row) => AgentDefaultSessionVm {
             agent_actor: choice.agent_actor,
@@ -1090,9 +1286,12 @@ pub fn note_session(
         );
         return Some((main, Some(reason)));
     }
-    let newest = list(sources, now_ms)
-        .into_iter()
-        .find(|row| row.agent_actor == main.agent_actor && row.database == drive && !row.archived);
+    let newest = list(sources, now_ms).into_iter().find(|row| {
+        row.agent_actor == main.agent_actor
+            && row.database == drive
+            && !row.archived
+            && row.not_sent.is_none()
+    });
     Some((
         AgentDefaultSessionVm {
             agent_actor: main.agent_actor,
@@ -1618,6 +1817,7 @@ mod tests {
             attention: None,
             chooses_drives: false,
             chooses_model: false,
+            not_sent: None,
         }
     }
 

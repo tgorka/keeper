@@ -225,6 +225,7 @@ export function DockBody() {
               >
                 {row.displayName} · {row.database}
                 {row.archived ? " · Archived" : ""}
+                {row.notSent ? " · Not sent" : ""}
               </SelectItem>
             ))}
           </SelectContent>

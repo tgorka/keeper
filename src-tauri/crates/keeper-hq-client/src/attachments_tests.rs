@@ -1276,3 +1276,596 @@ fn thumbnail_cache_miss_never_uses_the_download_port_even_when_online() {
         "showing a thumbnail must never attempt to download an uncached image"
     );
 }
+
+/// Record a refused commit with explicit `code`, `message` and `resolution`.
+fn journal_refusal_detail(
+    dir: &Path,
+    commit: &str,
+    ops: &[(&str, Value)],
+    code: &str,
+    message: &str,
+    resolution: &str,
+) {
+    use syncular_client::api::{CommitOperation, CommitOperationOutcome, RejectionRecord};
+    let operations: Vec<CommitOperation> = ops
+        .iter()
+        .map(|(table, values)| CommitOperation {
+            table: (*table).to_owned(),
+            row_id: values["id"].as_str().expect("an id").to_owned(),
+            op: "upsert".to_owned(),
+            base_version: None,
+            values: values.as_object().cloned(),
+            insert: false,
+        })
+        .collect();
+    let results = vec![CommitOperationOutcome::Error {
+        rejection: RejectionRecord {
+            client_commit_id: commit.to_owned(),
+            op_index: 0,
+            code: code.to_owned(),
+            message: message.to_owned(),
+            retryable: false,
+            details: None,
+            operation: None,
+        },
+    }];
+    file(dir)
+        .execute(
+            "INSERT INTO _syncular_commit_outcomes(client_commit_id, status, resolution, \
+             recorded_at_ms, results_json, operations_json) \
+             VALUES (?1, 'rejected', ?2, 1, ?3, ?4)",
+            rusqlite::params![
+                commit,
+                resolution,
+                serde_json::to_string(&results).expect("results"),
+                serde_json::to_string(&operations).expect("operations")
+            ],
+        )
+        .expect("records");
+}
+
+fn plain_row(id: &str, session: &str, body: &str, at: i64) -> Value {
+    json!({
+        "id": id,
+        "session_id": session,
+        "page_key": sessions::page_key(session, &sessions::month(at)),
+        "role": "person",
+        "body": body,
+        "created_at_ms": at,
+        "author_actor": ANA,
+        "author_client": "dev1",
+    })
+}
+
+const SCOPE_SENTENCE: &str = "Not sent. The agents server could not tell at that moment whether \
+     you may write here. Copy the text to send it again.";
+
+#[test]
+fn a_plain_message_the_server_refused_stays_shown_in_place_with_its_text_and_sentence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = open(dir.path());
+    let at = 1_792_000_000_000_i64;
+    seed_session(&alpha, "dev1.1", at, false);
+    alpha
+        .replica
+        .mutate(vec![
+            upsert("messages", plain_row("m-before", "dev1.1", "first", at + 1)),
+            upsert("messages", plain_row("m-after", "dev1.1", "last", at + 10)),
+        ])
+        .expect("held messages");
+
+    journal_refusal_detail(
+        dir.path(),
+        "c-revoked",
+        &[
+            (
+                "messages",
+                plain_row("m-revoked", "dev1.1", "lost on scope revoked", at + 2),
+            ),
+            (
+                "sessions",
+                json!({"id": "dev1.1", "last_activity_ms": at + 2}),
+            ),
+        ],
+        "sync.scope_revoked",
+        "scope revoked",
+        "active",
+    );
+    journal_refusal_detail(
+        dir.path(),
+        "c-forbidden",
+        &[(
+            "messages",
+            plain_row("m-forbidden", "dev1.1", "lost on scope resolution", at + 4),
+        )],
+        "sync.forbidden",
+        "scope resolution failed (§3.4 step 4)",
+        "active",
+    );
+    journal_refusal_detail(
+        dir.path(),
+        "c-other",
+        &[(
+            "messages",
+            plain_row("m-other", "dev1.1", "refused for another reason", at + 6),
+        )],
+        "hq.v5.not_member",
+        "not a member",
+        "active",
+    );
+    journal_refusal_detail(
+        dir.path(),
+        "c-forbidden-other",
+        &[(
+            "messages",
+            plain_row("m-forbidden-other", "dev1.1", "forbidden otherwise", at + 8),
+        )],
+        "sync.forbidden",
+        "forbidden by policy",
+        "active",
+    );
+
+    // A refused plain message newer than every held message must still appear
+    // in place without advancing `newest_ms` (which drives `mark_read`).
+    journal_refusal_detail(
+        dir.path(),
+        "c-newest-refused",
+        &[(
+            "messages",
+            plain_row("m-newest-refused", "dev1.1", "newer than held", at + 15),
+        )],
+        "sync.scope_revoked",
+        "scope revoked",
+        "active",
+    );
+
+    let (view, newest) = timeline::view(
+        &alpha,
+        "dev1.1",
+        &Opened::default(),
+        &Default::default(),
+        at + 20,
+    )
+    .expect("a view");
+    assert_eq!(
+        newest,
+        Some(at + 10),
+        "refused messages must never advance newest_ms / read_until"
+    );
+    let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "m-before",
+            "m-revoked",
+            "m-forbidden",
+            "m-other",
+            "m-forbidden-other",
+            "m-after",
+            "m-newest-refused",
+        ],
+        "each plain refusal sits in its chronological place"
+    );
+    let item_ids: Vec<&str> = view
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            timeline::AgentTimelineItemVm::Message { message_id } => Some(message_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        item_ids, ids,
+        "timeline items place every refused message in chronological order"
+    );
+
+    let revoked = &view.messages[1];
+    assert_eq!(revoked.body, "lost on scope revoked");
+    assert!(revoked.mine);
+    assert_eq!(revoked.state, Some(AgentMessageStateVm::Refused));
+    assert!(revoked.attachments.is_empty());
+    assert_eq!(revoked.note.as_deref(), Some(SCOPE_SENTENCE));
+
+    let forbidden = &view.messages[2];
+    assert_eq!(forbidden.body, "lost on scope resolution");
+    assert_eq!(forbidden.state, Some(AgentMessageStateVm::Refused));
+    assert_eq!(forbidden.note.as_deref(), Some(SCOPE_SENTENCE));
+
+    let other = &view.messages[3];
+    assert_eq!(other.body, "refused for another reason");
+    assert_eq!(other.state, Some(AgentMessageStateVm::Refused));
+    assert_eq!(
+        other.note.as_deref(),
+        Some("Not sent. The agents server refused it: hq.v5.not_member: not a member.")
+    );
+
+    let forbidden_other = &view.messages[4];
+    assert_eq!(
+        forbidden_other.note.as_deref(),
+        Some("Not sent. The agents server refused it: sync.forbidden: forbidden by policy.")
+    );
+}
+
+#[test]
+fn a_refused_control_row_or_other_actors_message_is_not_shown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = open(dir.path());
+    let at = 1_792_000_000_000_i64;
+    seed_session(&alpha, "dev1.1", at, false);
+
+    // One ordinary plain message (with focus metadata — not a control row) that must be shown.
+    let mut kept = plain_row("m-plain", "dev1.1", "keep this", at + 1);
+    kept["metadata"] = Value::from(
+        json!({"focus": {"drive": "alpha", "path": "note.md", "heading": null, "line": 1}})
+            .to_string(),
+    );
+    journal_refusal_detail(
+        dir.path(),
+        "c-plain",
+        &[("messages", kept)],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+
+    // Control rows: heard mark, stop, retired applied setting.
+    for (commit, id, body, meta) in [
+        (
+            "c-heard",
+            "m-heard",
+            "",
+            json!({"kind": "heard", "message": "a1", "heard_until": 5}),
+        ),
+        (
+            "c-stop",
+            "m-stop",
+            "Stopped this turn.",
+            json!({"kind": "stop", "turn": "t1"}),
+        ),
+        (
+            "c-applied",
+            "m-applied",
+            "applied",
+            json!({"kind": "applied", "approval": "ap1"}),
+        ),
+    ] {
+        let mut row = plain_row(id, "dev1.1", body, at + 2);
+        row["metadata"] = Value::from(meta.to_string());
+        journal_refusal_detail(
+            dir.path(),
+            commit,
+            &[("messages", row)],
+            "sync.scope_revoked",
+            "revoked",
+            "active",
+        );
+    }
+
+    // Non-person role, another author, missing body, blank plain body, missing created_at_ms.
+    let mut agent_row = plain_row("m-agent", "dev1.1", "agent text", at + 3);
+    agent_row["role"] = json!("agent");
+    let mut other_author = plain_row("m-ben", "dev1.1", "ben text", at + 4);
+    other_author["author_actor"] = json!("ben");
+    let no_body = json!({"id": "m-nobody", "session_id": "dev1.1", "role": "person",
+        "created_at_ms": at + 5, "author_actor": ANA, "author_client": "dev1"});
+    let blank_body = plain_row("m-blank", "dev1.1", "   ", at + 6);
+    let no_time = json!({"id": "m-notime", "session_id": "dev1.1", "role": "person",
+        "body": "no timestamp", "author_actor": ANA, "author_client": "dev1"});
+    for (commit, row) in [
+        ("c-agent", agent_row),
+        ("c-ben", other_author),
+        ("c-nobody", no_body),
+        ("c-blank", blank_body),
+        ("c-notime", no_time),
+    ] {
+        journal_refusal_detail(
+            dir.path(),
+            commit,
+            &[("messages", row)],
+            "sync.scope_revoked",
+            "revoked",
+            "active",
+        );
+    }
+
+    let (view, _) = timeline::view(
+        &alpha,
+        "dev1.1",
+        &Opened::default(),
+        &Default::default(),
+        at + 10,
+    )
+    .expect("a view");
+    let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m-plain"], "only the person's own plain message");
+}
+
+#[test]
+fn a_refused_message_held_again_is_not_shown_twice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = open(dir.path());
+    let at = 1_792_000_000_000_i64;
+    seed_session(&alpha, "dev1.1", at, false);
+    // m-same was refused once, and also stands in the replica under the same id.
+    let same = plain_row("m-same", "dev1.1", "held again", at + 1);
+    alpha
+        .replica
+        .mutate(vec![upsert("messages", same.clone())])
+        .expect("held");
+    journal_refusal_detail(
+        dir.path(),
+        "c-same",
+        &[("messages", same)],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+    journal_refusal_detail(
+        dir.path(),
+        "c-only-refused",
+        &[(
+            "messages",
+            plain_row("m-only-refused", "dev1.1", "still not sent", at + 2),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+    // A second standing refusal naming the same message id is also shown once.
+    journal_refusal_detail(
+        dir.path(),
+        "c-only-refused-2",
+        &[(
+            "messages",
+            plain_row("m-only-refused", "dev1.1", "still not sent", at + 2),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+
+    let (view, _) = timeline::view(
+        &alpha,
+        "dev1.1",
+        &Opened::default(),
+        &Default::default(),
+        at + 10,
+    )
+    .expect("a view");
+    let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m-same", "m-only-refused"]);
+    assert_eq!(view.messages[0].state, Some(AgentMessageStateVm::Waiting));
+    assert_eq!(view.messages[1].state, Some(AgentMessageStateVm::Refused));
+}
+
+#[test]
+fn an_old_or_resolved_refusal_is_not_shown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = open(dir.path());
+    let day = 86_400_000_i64;
+    let now = 1_792_000_000_000_i64;
+    let old = now - 31 * day;
+    let recent = now - 5 * day;
+    seed_session(&alpha, "dev1.1", old, false);
+
+    // An old attachment refusal (> 30 days) must not show either.
+    let blob = sha256(b"old-file");
+    journal_refusal_detail(
+        dir.path(),
+        "c-old-attach",
+        &[
+            (
+                "messages",
+                plain_row("m-old-attach", "dev1.1", "old file", old),
+            ),
+            (
+                "attachments",
+                json!({"id": "a-old", "session_id": "dev1.1", "message_id": "m-old-attach",
+                       "blob_ref": format!(r#"{{"blobId":"{blob}","byteLength":8}}"#),
+                       "name": "old.txt", "mime": "text/plain", "size": 8,
+                       "created_at_ms": old, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+        "blob.not_found",
+        "blob.not_found",
+        "active",
+    );
+    // An old plain refusal (> 30 days).
+    journal_refusal_detail(
+        dir.path(),
+        "c-old-plain",
+        &[(
+            "messages",
+            plain_row("m-old-plain", "dev1.1", "old text", old),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+    // A recent refusal that was already resolved/superseded (`resolution != 'active'`).
+    journal_refusal_detail(
+        dir.path(),
+        "c-superseded",
+        &[(
+            "messages",
+            plain_row("m-superseded", "dev1.1", "already resolved", recent),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "superseded",
+    );
+    // Exactly 30 days old stays shown; 1 ms past 30 days does not.
+    let exact_edge = now - 30 * day;
+    let just_past = exact_edge - 1;
+    journal_refusal_detail(
+        dir.path(),
+        "c-just-past",
+        &[(
+            "messages",
+            plain_row("m-just-past", "dev1.1", "one ms too old", just_past),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+    journal_refusal_detail(
+        dir.path(),
+        "c-exact-edge",
+        &[(
+            "messages",
+            plain_row("m-exact-edge", "dev1.1", "on the 30-day edge", exact_edge),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+    // A recent active plain refusal (within 30 days).
+    journal_refusal_detail(
+        dir.path(),
+        "c-recent",
+        &[(
+            "messages",
+            plain_row("m-recent", "dev1.1", "recent refusal", recent),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+
+    let (view, _) = timeline::view(
+        &alpha,
+        "dev1.1",
+        &Opened::default(),
+        &Default::default(),
+        now,
+    )
+    .expect("a view");
+    let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m-exact-edge", "m-recent"]);
+}
+
+#[test]
+fn a_refused_message_held_in_an_earlier_unloaded_month_is_not_shown_twice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = open(dir.path());
+    let day = 86_400_000_i64;
+    // Two different calendar months separated by 10 days (still within the 30-day refusal window).
+    // 2026-11-28T00:00:00Z -> 2026-12-08T00:00:00Z.
+    let earlier_month = 1_795_824_000_000_i64;
+    let newer_month = earlier_month + 10 * day;
+    assert_ne!(sessions::month(earlier_month), sessions::month(newer_month));
+    seed_session(&alpha, "dev1.1", earlier_month - 1_000, false);
+
+    // Hold m-earlier in the earlier month, plus a later message in the newer
+    // month so the default 1-month window loads only the newer month.
+    let held_earlier = plain_row(
+        "m-earlier",
+        "dev1.1",
+        "already held last month",
+        earlier_month,
+    );
+    alpha
+        .replica
+        .mutate(vec![
+            upsert("messages", held_earlier.clone()),
+            upsert(
+                "messages",
+                plain_row("m-now", "dev1.1", "this month", newer_month),
+            ),
+        ])
+        .expect("held");
+    // Journal a standing refusal under the same id as the earlier-month row.
+    journal_refusal_detail(
+        dir.path(),
+        "c-earlier-dup",
+        &[("messages", held_earlier)],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+
+    let (view, _) = timeline::view(
+        &alpha,
+        "dev1.1",
+        &Opened::default(),
+        &Default::default(),
+        newer_month + 1_000,
+    )
+    .expect("a view");
+    let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["m-earlier", "m-now"],
+        "a refused message already held in an earlier month must not appear twice"
+    );
+    assert_eq!(view.messages[0].state, Some(AgentMessageStateVm::Waiting));
+}
+
+#[test]
+fn cross_device_clock_skew_does_not_hide_a_refused_message() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = open(dir.path());
+    let at = 1_792_000_000_000_i64;
+    // Another device with a clock 5 s ahead created session `other.1`.
+    seed_session(&alpha, "other.1", at + 5_000, false);
+    let blob = sha256(b"skew-file");
+
+    // This device sends a plain message and an attachment message stamped
+    // earlier than `session.created_ms` by its own slightly slower clock.
+    journal_refusal_detail(
+        dir.path(),
+        "c-skew-plain",
+        &[(
+            "messages",
+            plain_row(
+                "m-skew-plain",
+                "other.1",
+                "plain under clock skew",
+                at + 1_000,
+            ),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+    journal_refusal_detail(
+        dir.path(),
+        "c-skew-attach",
+        &[
+            (
+                "messages",
+                plain_row(
+                    "m-skew-attach",
+                    "other.1",
+                    "file under clock skew",
+                    at + 2_000,
+                ),
+            ),
+            (
+                "attachments",
+                json!({"id": "a-skew", "session_id": "other.1", "message_id": "m-skew-attach",
+                       "blob_ref": format!(r#"{{"blobId":"{blob}","byteLength":9}}"#),
+                       "name": "skew.txt", "mime": "text/plain", "size": 9,
+                       "created_at_ms": at + 2_000, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+        "blob.too_large",
+        "too large",
+        "active",
+    );
+
+    let (view, _) = timeline::view(
+        &alpha,
+        "other.1",
+        &Opened::default(),
+        &Default::default(),
+        at + 10_000,
+    )
+    .expect("a view");
+    let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["m-skew-plain", "m-skew-attach"],
+        "cross-device clock skew must not drop refused plain or attachment messages"
+    );
+}

@@ -6209,6 +6209,136 @@ async fn mark_holder_failed_publishes_failed_before_start_and_recovers_on_start(
     assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Nobody));
     hq.shutdown().await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_new_conversation_opens_through_hq_with_its_message() {
+    let world = World::new();
+    let (hq, opener) = spoken_world(&world, &["beta"]).await;
+    let at = sessions::now_ms();
+    let path = opener.path("beta");
+    journal_refused(
+        &path,
+        "c-hq-new",
+        "sync.scope_revoked",
+        &[
+            (
+                "sessions",
+                "upsert",
+                serde_json::json!({
+                    "id": "ana.1.9", "title": "not sent chat", "status": "open",
+                    "agent_actor": "nixie", "created_by_actor": "ana", "created_by_client": "ana.1",
+                    "parent_session": null, "invite": "[]", "archived": false,
+                    "created_at_ms": at, "last_activity_ms": at,
+                    "author_actor": "ana", "author_client": "ana.1"
+                }),
+            ),
+            (
+                "messages",
+                "upsert",
+                serde_json::json!({
+                    "id": "m-hq-new", "session_id": "ana.1.9",
+                    "page_key": sessions::page_key("ana.1.9", &sessions::month(at)),
+                    "role": "person", "body": "keep my words",
+                    "created_at_ms": at, "author_actor": "ana", "author_client": "ana.1"
+                }),
+            ),
+        ],
+    );
+    let key = sessions::AgentSessionRef {
+        database: "beta".to_owned(),
+        session_id: "ana.1.9".to_owned(),
+    };
+    let listed = hq
+        .sessions()
+        .into_iter()
+        .find(|r| r.session_id == "ana.1.9")
+        .expect("refused new conversation listed");
+    assert_eq!(
+        listed.not_sent.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        )
+    );
+    hq.open_session(&key)
+        .expect("a refused new conversation opens through Hq");
+    let view = hq.session_view(&key).expect("session_view");
+    assert!(view.read_only && !view.archived);
+    assert_eq!(view.not_sent, listed.not_sent);
+    assert_eq!(view.messages.len(), 1);
+    assert_eq!(view.messages[0].body, "keep my words");
+    assert_eq!(
+        view.messages[0].state,
+        Some(timeline::AgentMessageStateVm::Refused)
+    );
+    assert_eq!(
+        view.messages[0].note.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        )
+    );
+    hq.close_session(&key);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_resend_without_focus_keeps_its_refusal_sentence() {
+    let world = World::new();
+    let (hq, opener) = spoken_world(&world, &["beta"]).await;
+    let key = hq
+        .new_session("beta", "nixie", "hello", None, None)
+        .expect("a session");
+    let source = hq.source("beta").expect("a source");
+    let at = sessions::now_ms();
+    let path = opener.path("beta");
+    let RowOp::Upsert { values, .. } = sessions::person_message(
+        &source,
+        &key.session_id,
+        "m-resent-refused",
+        "focus stripped then refused",
+        Some(inbox_focus("tgdrive").metadata()),
+        at,
+    ) else {
+        unreachable!("a message is an upsert");
+    };
+    journal_refused(
+        &path,
+        "c-focus-first",
+        "hq.focus.audience",
+        &[("messages", "upsert", Value::Object(values.clone()))],
+    );
+    // Resend strips focus and records `m-resent-refused` in focus-withheld.json.
+    hq.resend_withheld("beta");
+    // Simulate the resent commit also being refused on the server: remove the
+    // optimistic row and journal the standing refusal under the same message id.
+    let conn = rusqlite::Connection::open(&path).expect("opens");
+    conn.execute("DELETE FROM messages WHERE id = 'm-resent-refused'", [])
+        .expect("removes optimistic row");
+    drop(conn);
+    let mut stripped = values;
+    stripped.insert("metadata".to_owned(), Value::Null);
+    journal_refused(
+        &path,
+        "c-resent-refused",
+        "sync.scope_revoked",
+        &[("messages", "upsert", Value::Object(stripped))],
+    );
+
+    let view = hq.session_view(&key).expect("session_view");
+    let refused = view
+        .messages
+        .iter()
+        .find(|m| m.id == "m-resent-refused")
+        .expect("refused message shown");
+    assert_eq!(refused.state, Some(timeline::AgentMessageStateVm::Refused));
+    assert_eq!(
+        refused.note.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        ),
+        "focus-withheld note must never overwrite a refused message's refusal sentence"
+    );
+}
 
 #[tokio::test]
 async fn keyring_closed_hides_offer_refuses_pairing_and_forget_and_recovers() {
