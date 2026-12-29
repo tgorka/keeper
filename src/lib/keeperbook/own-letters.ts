@@ -101,7 +101,9 @@ export function typedOn(old: OwnLetters | undefined, now: string, act: number): 
   const typed: number[] = [];
   let next = 0;
   for (const { from, to, insert } of diffTokens(before.letters, letters)) {
-    typed.push(...before.typed.slice(next, from), ...insert.map(() => act));
+    // One by one: a very long box has more letters than a call takes arguments.
+    for (let i = next; i < from; i += 1) typed.push(before.typed[i]);
+    for (let i = 0; i < insert.length; i += 1) typed.push(act);
     next = to;
   }
   return { letters, typed: [...typed, ...before.typed.slice(next)] };
@@ -151,7 +153,7 @@ export function restoredOn(
   let next = 0;
   let k = 0;
   for (const { from, to, insert } of edits) {
-    typed.push(...old.typed.slice(next, from));
+    for (let i = next; i < from; i += 1) typed.push(old.typed[i]);
     for (let i = 0; i < insert.length; i += 1) {
       typed.push(expected[k].mine ? act : 0);
       k += 1;
@@ -453,7 +455,10 @@ export function ownAmong(
     boundaries: tokenBoundaries(seg.text),
   }));
   const totalLoose = segments.reduce((sum, { text }) => sum + text.length, 0);
-  const minTrimmedLoose = Math.min(...segments.map(({ text }) => visibleText(text).trim().length));
+  const minTrimmedLoose = segments.reduce(
+    (least, { text }) => Math.min(least, visibleText(text).trim().length),
+    Number.POSITIVE_INFINITY,
+  );
 
   const canFit = (since: number): boolean => {
     const runs = runsOf(own, since);
