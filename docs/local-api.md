@@ -131,7 +131,10 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   core to hold `keeper.lock` (keeperd, or the app embedding it) copies them once from `keeper.db`, read-only, and never
   reads `keeper.db` for them again: both modes read the same switches (story E02 S3). It also owns
   `<data dir>/a2ui/a2ui.db`, the one store of agent panels: an agent draws with no window open, and the window reads
-  the panels when it attaches. Where that store does not open, as one of a newer keeper after a way back, everything
+  the panels when it attaches. Before its schema steps forward, keeper leaves a verified copy beside it
+  (`a2ui/a2ui.db.v<N>`, without unsent typed text, kept for 14 days or until a kept state is removed) so rolling back to
+  an older keeper is putting that file in place of `a2ui.db` without `-wal` and `-shm` while no keeper runs. Where that
+  store does not open, as one of a newer keeper after a way back, everything
   else runs, `a2ui.*` answers `UNAVAILABLE` (to the window with the reason `a2ui_store_failed`) and the window says it once (D-125). With no replica to sync through, the panels stay on this device in daemon mode, and
   Settings says they sync again when keeper's background service opens your domains. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
   proposal list are operations of module `wire` (`wire.settings`, `wire.settings_set`, `wire.proposals`,
@@ -1051,8 +1054,8 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   carry into the text what it read elsewhere and people in the room may not know. It learns nothing of the room or the
   fate of a draft, with one exception: when 20 wait and it is refused, a later draft that is taken tells it that one of
   them is gone, not which one or how. A text with a hidden or a direction character is made plain before you see it.
-- **Agent panels (`present`, A2UI/AD-8).** `a2ui.surface_upsert`, `a2ui.surface_delete` and
-  `a2ui.state_patch` run at once, never as a proposal and whatever `wire.writes` says, but only
+- **Agent panels (`present`, A2UI/AD-8).** `a2ui.surface_upsert`, `a2ui.surface_delete`,
+  `a2ui.state_patch` and `a2ui.save_ask` run at once, never as a proposal and whatever `wire.writes` says, but only
   while the person switched "Let agents on this computer draw panels in keeper" on and keeper's own
   app listens; otherwise `REFUSED` (`surfaces_refused`). `keeper-cli serve` lists no `a2ui`
   module. They count against `a2uiPresentMaxPerMinute` (`syncular/limits.json`) per device, both
@@ -1065,13 +1068,22 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   shows; a person's click reaches the agent as untrusted data (`a2ui.action_poll`), never as an
   approval, and a panel never renders inside keeper's approval UI (A2UI/AD-11). Agents on one
   device share one rate: one looping agent can hold the others back for a minute.
+  `a2ui.save_ask` (with the live panel's owner token and an optional proposed `name`, cleaned to one
+  plain line within 60 characters and 224 UTF-8 bytes or refused with `a2ui_save_ask_name`) asks the
+  person to save that panel: it writes nothing to `a2ui.db`, the replica or the action log, leaves
+  `revision` untouched, takes no focus, and always answers `{"surface_id", "status": "asked"}`
+  uniformly — also where `Not now` silenced that panel id for this run, on repeated asks, or when
+  nobody is looking — never revealing whether, where or under which name the person saved. To
+  continue from a saved state, another agent reads the linked `*.panel.json` as outside content
+  (`files.text`) and draws a new panel of its own (`a2ui.surface_upsert`); neither agent's owner
+  token reaches the other's panel.
   An agent may read its own panel as the text of one saved state (`a2ui.state_export`, with the panel's owner token, as for
   `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
   person typed and has not sent (the door refuses `/tags`, `/include_typed` and `/include_conversation_id`). It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
   again (`a2ui.surface_restore`), keeping its present state on this device (`a2ui.state_keep`), the states kept there, by the
   person or by keeper itself before a panel goes (`a2ui.kept_list`, which names one panel's by the surface that shows it,
   `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
-  and retries until both succeed), and the person's unsent typed text on live panels (`a2ui.typed_keep`, `a2ui.typed_get`,
+  and retries until both succeed), the person's response to an agent's ask (`a2ui.save_ask_clear`), and the person's unsent typed text on live panels (`a2ui.typed_keep`, `a2ui.typed_get`,
   stored locally in `a2ui.db` partitioned by the daemon's authoritative signed-in account with a required Rust-issued `turn`
   token bound to account and panel document epoch, never replicated and never holding secret-marked fields) are the person's
   alone, in keeper's window: to every door they are unknown operations.
@@ -1089,7 +1101,7 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   and no click travels to it. The window is told of both with the panel's definition (`unheard` on the batch) and rests its
   buttons.
   When the person restores an earlier state in the place of your panel, here or on another of their devices, your token stays good, but `a2ui.state_patch`,
-  `a2ui.surface_upsert` and `a2ui.surface_delete` of it answer `CONFLICT` (`a2ui_restored_since`, not retryable) until you have
+  `a2ui.surface_upsert`, `a2ui.surface_delete` and `a2ui.save_ask` of it answer `CONFLICT` (`a2ui_restored_since`, not retryable) until you have
   polled `a2ui.action_poll` up to the event `surface_restored`, or to the end of the log. Read the panel then and go on from what it
   shows; after a restart of keeper you may have to poll once more
   ([D-125](decisions/D-125-a-panels-state-is-saved-as-a-file-and-restored-beside.md)).
