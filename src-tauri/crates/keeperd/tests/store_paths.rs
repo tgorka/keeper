@@ -334,6 +334,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "*.json.tmp" if file == "keeper-files/src/queue.rs" => {
             format!("{actor}.files/files-queue.json.*.json.tmp")
         }
+        "*.copy" if file == "keeper-files/src/queue.rs" => {
+            format!("{actor}.files/live-drafts/{name}")
+        }
         "*.json" | "*-*.json" if file == "keeper-files/src/live_draft.rs" => {
             format!("{actor}.files/live-drafts/*.json")
         }
