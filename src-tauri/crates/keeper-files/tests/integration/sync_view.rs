@@ -392,4 +392,26 @@ fn sync_view_clears_stale_list_warnings_on_arriving_and_whole_transitions() {
             .and_then(|wb| wb.warning.as_deref()),
         Some(PAUSED_SENTENCE)
     );
+
+    // 3. Arriving -> Unavailable: stale LIST_ARRIVING_SENTENCE on the cached
+    //    write-back card is cleared so LIST_UNAVAILABLE_SENTENCE surfaces.
+    replica.revoke(unit);
+    let unavailable_view = files
+        .sync_view("Alpha", Some(Writes::Open), connected(), &|_| {
+            Some(wb_with(LIST_ARRIVING_SENTENCE))
+        })
+        .expect("arriving->unavailable view");
+    assert_eq!(unavailable_view.drives[0].arriving, None);
+    assert_eq!(
+        unavailable_view.drives[0].card.warning.as_deref(),
+        Some(LIST_UNAVAILABLE_SENTENCE)
+    );
+    assert_eq!(
+        unavailable_view.drives[0]
+            .card
+            .write_back
+            .as_ref()
+            .and_then(|wb| wb.warning.as_deref()),
+        None
+    );
 }

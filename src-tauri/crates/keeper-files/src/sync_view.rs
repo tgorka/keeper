@@ -386,6 +386,13 @@ impl Files {
                         }
                         true
                     } else {
+                        if let Some(wb) = card.write_back.as_mut() {
+                            if wb.warning.as_deref()
+                                == Some(crate::writeback::LIST_ARRIVING_SENTENCE)
+                            {
+                                wb.warning = None;
+                            }
+                        }
                         if card.warning.is_none()
                             && card
                                 .write_back

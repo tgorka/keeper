@@ -1535,6 +1535,8 @@ pub(crate) struct Seam {
     pub(crate) found: Option<Hook>,
     /// Runs right before `note_looks` commits the batch of a look after a stop.
     pub(crate) before_note_looks: Option<Hook>,
+    /// Runs right before `hold_strays` commits `finish_walk` after a stop.
+    pub(crate) before_finish_walk: Option<Hook>,
     /// Runs in pull-only `keep` right after verifying pre-stop `unsure` rows, before `follow_drive`.
     pub(crate) after_keep_unsure: Option<Hook>,
     /// Runs in `remove_as_seen`'s `CrossesDevices` branch right after hashing and before unlink.
@@ -2059,19 +2061,22 @@ impl Files {
                     continue;
                 }
             };
+            let volume = self.volume_of(&row.drive, &folder)?;
+            if volume == Volume::Unproven && self.local.is_unwalked(&row.drive)?
+                || !self.may_walk(&row.drive)?
+            {
+                if self.awaits_file_list(&row.drive)? {
+                    all_drives_listed = false;
+                }
+                looked_at.push(row.drive);
+                continue;
+            }
             // Judged by half a list, a folder is full of new files.
             let list_state = self.file_list_state(&row.drive)?;
             if list_state != FileListState::Whole {
                 whole = false;
                 all_drives_listed = false;
                 held_list.push((row.drive, list_state));
-                continue;
-            }
-            let volume = self.volume_of(&row.drive, &folder)?;
-            if volume == Volume::Unproven && self.local.is_unwalked(&row.drive)?
-                || !self.may_walk(&row.drive)?
-            {
-                looked_at.push(row.drive);
                 continue;
             }
             let tree = match self.live_tree(&row.drive) {
@@ -2081,7 +2086,11 @@ impl Files {
                     all_drives_listed = false;
                     let list_state = self.file_list_state(&row.drive)?;
                     if list_state != FileListState::Whole {
-                        held_list.push((row.drive, list_state));
+                        if self.local.is_unwalked(&row.drive)? {
+                            looked_at.push(row.drive);
+                        } else {
+                            held_list.push((row.drive, list_state));
+                        }
                     }
                     continue;
                 }
@@ -2113,6 +2122,24 @@ impl Files {
             }
             walked.push((row.drive, folder, bound.generation, volume, before, disk));
         }
+        // Drop any drive whose list stopped being whole during the walk before
+        // `follow_renamed`, `scan` (`held_here`), or `hold_strays` touches it.
+        let mut ready = Vec::with_capacity(walked.len());
+        for item in walked {
+            let list_state = self.file_list_state(&item.0)?;
+            if list_state != FileListState::Whole {
+                whole = false;
+                all_drives_listed = false;
+                if self.local.is_unwalked(&item.0)? {
+                    looked_at.push(item.0);
+                } else {
+                    held_list.push((item.0, list_state));
+                }
+            } else {
+                ready.push(item);
+            }
+        }
+        let walked = ready;
         // Follow held files renamed across bound drives before any drive drops a vanished one.
         for (drive, _, _, _, _, disk) in &walked {
             self.follow_renamed(drive, disk)?;
@@ -2132,6 +2159,9 @@ impl Files {
                 Looked::Whole => {}
                 looked => {
                     wb.stirred |= looked == Looked::Again;
+                    if self.awaits_file_list(&scan.drive)? {
+                        all_drives_listed = false;
+                    }
                     looked_at.push(scan.drive);
                     continue;
                 }
