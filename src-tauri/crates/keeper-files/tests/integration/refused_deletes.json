@@ -1,0 +1,51 @@
+{
+  "offline": {
+    "code": "UNAVAILABLE",
+    "reason": "offline",
+    "message": "offline: files.delete could not reach server",
+    "retryable": true,
+    "sentence": "The server could not be reached, so nothing was changed."
+  },
+  "unanswered": {
+    "code": "UNAVAILABLE",
+    "reason": "unanswered",
+    "message": "sent; no receipt yet: <id>",
+    "retryable": true,
+    "sentence": "Sent; the server's answer has not arrived yet. Look again in a moment."
+  },
+  "forbidden": {
+    "code": "REFUSED",
+    "reason": "forbidden",
+    "message": "refused: Forbidden",
+    "retryable": false,
+    "sentence": "You may not change this drive."
+  },
+  "under review": {
+    "code": "REFUSED",
+    "reason": "propose_required",
+    "message": "refused: ProposeRequired",
+    "retryable": false,
+    "sentence": "Changes to this drive go through review, which this window does not send."
+  },
+  "a newer revision": {
+    "code": "CONFLICT",
+    "reason": "files.changed",
+    "message": "the file has changed since it was read",
+    "retryable": false,
+    "sentence": "It was changed elsewhere first. Look at the folder again and retry."
+  },
+  "changed in the drive's folder": {
+    "code": "REFUSED",
+    "reason": "modified",
+    "message": "\"Plan.md\" on this device is not the file keeper put there, so keeper will not replace or delete it.",
+    "retryable": false,
+    "sentence": "\"Plan.md\" on this device is not the file keeper put there, so keeper will not replace or delete it."
+  },
+  "gone": {
+    "code": "NOT_FOUND",
+    "reason": "not_found",
+    "message": "not found: <id>",
+    "retryable": false,
+    "sentence": "It is no longer in this drive."
+  }
+}

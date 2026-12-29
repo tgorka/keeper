@@ -78,6 +78,7 @@ const file = (name: string, parts: Partial<ReadOnlyEntryVm> = {}): ReadOnlyEntry
   id: `entry ${name}`,
   name,
   path: `${FOLDER}/${name}`,
+  revision: "1",
   kind: name.endsWith(".mov") ? "video" : name.endsWith(".m4a") ? "audio" : "file",
   size: 29_000_000,
   mediaType: null,

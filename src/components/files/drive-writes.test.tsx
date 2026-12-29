@@ -64,6 +64,7 @@ function entry(name: string, kind: ReadOnlyEntryVm["kind"], path = name): ReadOn
     id: `e-${path}`,
     name,
     path,
+    revision: "1",
     kind,
     size: kind === "folder" ? null : 12,
     mediaType: name.endsWith(".md") ? "text/markdown" : null,

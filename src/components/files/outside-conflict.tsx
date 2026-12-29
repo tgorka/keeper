@@ -1,7 +1,8 @@
 /**
  * A file that was changed here and at the source it is followed from (graph-modules E12 S4, D-95): both
  * texts, compared line by line by the comparison every file's versions have, and the choice between them.
- * It is one for the row of a conflict under Sync and for the head of the file's own viewer.
+ * It is one for the row of a conflict under Sync and for the head of the file's own viewer. What draws the
+ * two texts ({@link TwoTexts}) also draws a file and the conflict copy beside it, which nobody chooses between.
  *
  * Nothing is written here. A choice goes to the connection's runner as a run, and until that ends this says
  * what was chosen and to whom it went; what became of it Rust says (`ConnectionSettleVm`). The text that was
@@ -12,12 +13,12 @@
 import { ExternalLink } from "lucide-react";
 import { type MouseEvent, type ReactNode, useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { SIDE_WORDS } from "@/components/viewers/compared-words";
+import { type ComparedWords, SIDE_WORDS } from "@/components/viewers/compared-words";
 import { Compared, versionTime } from "@/components/viewers/file-versions";
 import { VersionBody } from "@/components/viewers/version-body";
 import { chosenWords, PROVIDER_NAME } from "@/lib/connections";
 import { coreClient, isCoreError } from "@/lib/core";
-import type { CompareAnswer } from "@/lib/core/gen/operations";
+import type { CompareAnswer, FileVersion } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
 import type { ConnectionFindVm } from "@/lib/ipc/gen/ConnectionFindVm";
@@ -75,12 +76,47 @@ function stay(event: MouseEvent) {
   if (inside.some((at) => at instanceof HTMLAnchorElement)) event.preventDefault();
 }
 
+/** One of the two texts: the entry it is, and which revision of that. */
+export interface TextAt {
+  entryId: string | null;
+  revision: string | null;
+}
+
+/** What the two are called. */
+export interface TwoWords {
+  compared: ComparedWords;
+  /** The buttons that read one of them whole, and what stands over it then. */
+  read: Record<Side, string>;
+  which: Record<Side, string>;
+  /** While the two are read. */
+  reading: string;
+  /** Said where the second is not on this device. */
+  missing: string;
+}
+
+const OUTSIDE_WORDS: TwoWords = {
+  compared: SIDE_WORDS,
+  read: READ_LABEL,
+  which: { here: "Here", outside: "Outside" },
+  reading: "Bringing both texts to this device…",
+  missing: NO_OUTSIDE_SENTENCE,
+};
+
+export interface TwoTextsProps
+  extends Pick<OutsideConflictProps, "domain" | "server" | "name" | "kind"> {
+  here: TextAt;
+  outside: TextAt;
+  words: TwoWords;
+  /** What stands over the buttons; it hears of both versions once they were compared. */
+  head(answer: CompareAnswer | null): ReactNode;
+  /** More buttons beside those that read one of the two. */
+  more?: ReactNode;
+}
+
 /** Both texts, compared; asked again when either is another one. */
-function useCompared({ domain, server, conflict }: OutsideConflictProps): Read | null {
-  const { entryId, settle } = conflict;
-  const from = settle?.revision ?? null;
-  const to = settle?.outside?.revision ?? null;
-  const toEntry = settle?.outside?.entryId ?? null;
+function useCompared({ domain, server, here: own, outside }: TwoTextsProps): Read | null {
+  const { entryId, revision: from } = own;
+  const { entryId: toEntry, revision: to } = outside;
   const [read, setRead] = useState<Read>({ kind: "comparing" });
   useEffect(() => {
     if (entryId === null || from === null || to === null || toEntry === null) return;
@@ -121,15 +157,12 @@ function useCompared({ domain, server, conflict }: OutsideConflictProps): Read |
 }
 
 export function OutsideConflict(props: OutsideConflictProps) {
-  const { domain, provider, conflict, name, kind, onOriginal, off = null, keep } = props;
+  const { domain, server, provider, conflict, name, kind, onOriginal, off = null, keep } = props;
   const { settle } = conflict;
-  const read = useCompared(props);
-  const [open, setOpen] = useState<Side | null>(null);
   const [sending, setSending] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
   const why = useId();
   const source = PROVIDER_NAME[provider];
-  const answer = read?.kind === "compared" ? read.answer : null;
   const keeps = (keep && settle?.keeps) ?? [];
   const chosen = settle?.chosen ?? null;
 
@@ -156,52 +189,84 @@ export function OutsideConflict(props: OutsideConflictProps) {
   };
 
   return (
+    <TwoTexts
+      {...{ domain, server, name, kind }}
+      here={{ entryId: conflict.entryId, revision: settle?.revision ?? null }}
+      outside={{
+        entryId: settle?.outside?.entryId ?? null,
+        revision: settle?.outside?.revision ?? null,
+      }}
+      words={OUTSIDE_WORDS}
+      head={() => (
+        <>
+          <p className="text-sm">{conflict.why ?? "Changed twice"}.</p>
+          {said !== null && (
+            <p
+              role={chosen === null ? "alert" : "status"}
+              data-slot="outside-choice"
+              className="text-sm text-muted-foreground"
+            >
+              {said}
+            </p>
+          )}
+          {keeps.length > 0 && (
+            <ul className="flex flex-col gap-2">
+              {keeps.map((side) => (
+                <li key={side} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="min-w-44"
+                    disabled={sending || off !== null}
+                    aria-describedby={`${why}-${off === null ? side : "off"}`}
+                    onClick={() => void choose(side)}
+                  >
+                    {KEEP_LABEL[side]}
+                  </Button>
+                  <span
+                    id={`${why}-${side}`}
+                    className="flex-1 basis-56 text-xs text-muted-foreground"
+                  >
+                    {effect[side]}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {keeps.length > 0 && off !== null && (
+            <p id={`${why}-off`} className="text-xs text-muted-foreground">
+              {off}
+            </p>
+          )}
+        </>
+      )}
+      more={
+        onOriginal !== undefined && (
+          <Button type="button" size="sm" variant="ghost" onClick={onOriginal}>
+            <ExternalLink className="size-3.5" aria-hidden />
+            {OPEN_ORIGINAL_LABEL}
+          </Button>
+        )
+      }
+    />
+  );
+}
+
+/** Two texts of one file: what differs between their lines, or one of them whole. */
+export function TwoTexts(props: TwoTextsProps) {
+  const { domain, name, kind, here, outside, words, head, more } = props;
+  const read = useCompared(props);
+  const [open, setOpen] = useState<Side | null>(null);
+  const answer = read?.kind === "compared" ? read.answer : null;
+  return (
     <section
       aria-label="Two texts of one file"
       data-slot="outside-conflict"
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground"
     >
       <header className="flex shrink-0 flex-col gap-2 border-b px-3 py-2">
-        <p className="text-sm">{conflict.why ?? "Changed twice"}.</p>
-        {said !== null && (
-          <p
-            role={chosen === null ? "alert" : "status"}
-            data-slot="outside-choice"
-            className="text-sm text-muted-foreground"
-          >
-            {said}
-          </p>
-        )}
-        {keeps.length > 0 && (
-          <ul className="flex flex-col gap-2">
-            {keeps.map((side) => (
-              <li key={side} className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="min-w-44"
-                  disabled={sending || off !== null}
-                  aria-describedby={`${why}-${off === null ? side : "off"}`}
-                  onClick={() => void choose(side)}
-                >
-                  {KEEP_LABEL[side]}
-                </Button>
-                <span
-                  id={`${why}-${side}`}
-                  className="flex-1 basis-56 text-xs text-muted-foreground"
-                >
-                  {effect[side]}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-        {keeps.length > 0 && off !== null && (
-          <p id={`${why}-off`} className="text-xs text-muted-foreground">
-            {off}
-          </p>
-        )}
+        {head(answer)}
         <div className="flex flex-wrap gap-1">
           {answer !== null &&
             (["here", "outside"] as const).map((side) => (
@@ -213,15 +278,10 @@ export function OutsideConflict(props: OutsideConflictProps) {
                 aria-pressed={open === side}
                 onClick={() => setOpen(open === side ? null : side)}
               >
-                {open === side ? COMPARE_LABEL : READ_LABEL[side]}
+                {open === side ? COMPARE_LABEL : words.read[side]}
               </Button>
             ))}
-          {onOriginal !== undefined && (
-            <Button type="button" size="sm" variant="ghost" onClick={onOriginal}>
-              <ExternalLink className="size-3.5" aria-hidden />
-              {OPEN_ORIGINAL_LABEL}
-            </Button>
-          )}
+          {more}
         </div>
       </header>
       {/* What a file styles stays in here, away from the controls above it. */}
@@ -231,24 +291,23 @@ export function OutsideConflict(props: OutsideConflictProps) {
         onAuxClickCapture={stay}
       >
         {read === null ? (
-          <p className="px-3 py-2 text-sm">{NO_OUTSIDE_SENTENCE}</p>
+          <p className="px-3 py-2 text-sm">{words.missing}</p>
         ) : read.kind === "comparing" ? (
           <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
-            Bringing both texts to this device…
+            {words.reading}
           </p>
         ) : read.kind === "failed" ? (
           <p role="alert" className="px-3 py-2 text-sm">
             {read.sentence}
           </p>
         ) : open === null ? (
-          <Compared answer={read.answer} words={SIDE_WORDS} />
+          <Compared answer={read.answer} words={words.compared} />
         ) : (
           <One
-            domain={domain}
-            side={open}
-            conflict={conflict}
-            answer={read.answer}
-            {...{ name, kind }}
+            {...{ domain, name, kind }}
+            which={words.which[open]}
+            entryId={(open === "here" ? here : outside).entryId}
+            version={open === "here" ? read.answer.from : read.answer.to}
           />
         )}
       </div>
@@ -259,25 +318,24 @@ export function OutsideConflict(props: OutsideConflictProps) {
 /** One of the two whole, in the viewer the file has, read only. */
 function One({
   domain,
-  side,
-  conflict,
-  answer,
   name,
   kind,
-}: Pick<OutsideConflictProps, "domain" | "conflict" | "name" | "kind"> & {
-  side: Side;
-  answer: CompareAnswer;
+  which,
+  entryId,
+  version,
+}: Pick<OutsideConflictProps, "domain" | "name" | "kind"> & {
+  which: string;
+  entryId: string | null;
+  version: FileVersion;
 }) {
-  const version = side === "here" ? answer.from : answer.to;
-  const entryId = side === "here" ? conflict.entryId : conflict.settle?.outside?.entryId;
-  if (entryId == null) return null;
+  if (entryId === null) return null;
   return (
     <>
       <p className="border-b px-3 py-1 text-meta text-muted-foreground">
-        {side === "here" ? "Here" : "Outside"}, {versionTime(version)}
+        {which}, {versionTime(version)}
       </p>
       <VersionBody
-        key={`${side}/${version.content_id}`}
+        key={`${entryId}/${version.content_id}`}
         domain={domain}
         entryId={entryId}
         name={name}

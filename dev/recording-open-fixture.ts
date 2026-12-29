@@ -23,6 +23,7 @@ const entry = (id: string, path: string, parts: Partial<Entry>): Entry => ({
   id,
   name: path.split("/").pop() ?? path,
   path,
+  revision: "1",
   kind: "file",
   size: 900,
   mediaType: null,

@@ -2942,8 +2942,12 @@ export default function RiverView({
     return going;
   };
   /** The file itself, as its own press opens it, over the stone of a feature it is a row of. */
-  const goFile = async (link: string, through: string | null) => {
+  const goFile = async (
+    { link, sure }: Extract<PlaceTarget, { to: "file" }>,
+    through: string | null,
+  ) => {
     const asked = walk.press();
+    if (sure && !(await sure())) return;
     const state = await places.links.read(link);
     if (asked !== walk.ticket()) return;
     if (typeof state === "string") {
@@ -3024,7 +3028,7 @@ export default function RiverView({
         void goLink(target.link, through);
         return;
       case "file":
-        void underWay(goFile(target.link, through));
+        void underWay(goFile(target, through));
         return;
       case "place":
         target.first?.();
@@ -3037,11 +3041,14 @@ export default function RiverView({
         setRefusal(null);
         setOpened(target.what);
         return;
+      case "delete":
+        setActionDialog(target.request);
+        return;
       case "under":
         walk.toUnder();
         return;
       case "elsewhere":
-        target.run();
+        target.run(through);
     }
   };
   /** The row picked on a feature's stone: what a target there is left through. */
