@@ -87,7 +87,7 @@ fn count_puts(here: &Here) -> Arc<std::sync::atomic::AtomicUsize> {
     calls
 }
 
-/// 1. In a replica hole (`child_by_fold == None` while the server holds a live
+/// In a replica hole (`child_by_fold == None` while the server holds a live
 /// file at the name), 5 write-back + flush cycles mint 0 conflict copies, keep
 /// 1 pending `Create` with `unseen_holder`, send 0 extra `files.put` requests
 /// after the first conflict, surface the dedicated unseen-holder sentence on
@@ -191,7 +191,7 @@ fn hole_conflict_waits_with_zero_copies_and_logs_once() {
     );
 }
 
-/// 2. Continuing from the unseen-holder wait, once the peer's row arrives with
+/// Continuing from the unseen-holder wait, once the peer's row arrives with
 /// different bytes, the next pass mints exactly one conflict copy targeting
 /// `existing.id`, `place_after_conflict` moves the local file to the copy name
 /// and records `seen`, the original path receives the drive's version, and
@@ -249,7 +249,7 @@ fn race_resolves_to_one_copy_when_different_bytes_arrive() {
     assert_eq!(live_conflict_copies(&here.world).len(), 1);
 }
 
-/// 3. When the unseen holder arrives with identical bytes, the waiting put
+/// When the unseen holder arrives with identical bytes, the waiting put
 /// settles with zero conflict copies, records `seen` and `materialized`
 /// against the holder, empties the queue, and subsequent passes are a no-op.
 #[test]
@@ -285,7 +285,7 @@ fn race_resolves_to_zero_copies_when_identical_bytes_arrive() {
     assert!(live_conflict_copies(&here.world).is_empty());
 }
 
-/// 4. Defense-in-depth bound: never mint a second conflict copy of the same
+/// Defense-in-depth bound: never mint a second conflict copy of the same
 /// bytes from the same place — both when the first copy is live in
 /// `files_entries` AND when the first copy is hidden by a replica hole and
 /// known only to `files.sqlite`'s `meta` guard — plus `place_after_conflict`'s
@@ -428,7 +428,7 @@ fn second_copy_same_bytes_same_place_refused() {
     }
 }
 
-/// 5. Reproduces the `hole-cut` trial: after an unclean stop over a replica
+/// Reproduces the `hole-cut` trial: after an unclean stop over a replica
 /// with a hole, `HeldWhy::Loose` uses truthful wording (never claiming "the
 /// drive has no version"), clicking `HeldChoice::Mine` and running 3 passes
 /// produces zero conflict copies, and once the hole heals the file settles
@@ -485,7 +485,7 @@ fn hole_cut_send_mine_makes_zero_copies_and_honest_sentence() {
     assert!(here.dev.files.local.seen(&holder_id).unwrap().is_some());
 }
 
-/// 6. Additional unseen-holder edge cases:
+/// Additional unseen-holder edge cases:
 /// - Holder arriving as a `Kind::Dir` refuses with `NameRefused` and 0 copies.
 /// - Holder arriving already deleted clears `unseen_holder` and lets `Create` proceed.
 /// - Queued `unseen_holder` with `PendingBody::Source` drops cleanly if the local
@@ -600,7 +600,7 @@ fn unseen_holder_handles_dir_deleted_holder_and_changed_source() {
     }
 }
 
-/// 7. Layer 3 `meta` guard only suppresses a conflict copy when the recorded
+/// Layer 3 `meta` guard only suppresses a conflict copy when the recorded
 /// copy is either hidden (absent from `files_entries`) OR still live at the
 /// same parent with matching bytes and conflict-copy name; editing or renaming
 /// the recorded copy does NOT suppress saving the original bytes again.
@@ -676,7 +676,7 @@ fn meta_guard_does_not_suppress_after_copy_edited_or_renamed() {
     }
 }
 
-/// 8. After a `Replace(v1)` is parked with `ALREADY_COPIED`, editing the file
+/// After a `Replace(v1)` is parked with `ALREADY_COPIED`, editing the file
 /// to new bytes `v2 != v1` retires the superseded `ALREADY_COPIED` entry in
 /// `takes_its_turn` (and is not blocked by `in_the_way`), proceeding to mint a
 /// conflict copy for `v2`.
@@ -743,7 +743,7 @@ fn editing_to_new_bytes_after_already_copied_refusal_proceeds() {
     );
 }
 
-/// 9. When `unseen_holder.holder_id` is `None`:
+/// When `unseen_holder.holder_id` is `None`:
 /// - While inside `UNSEEN_NO_ID_REPROBE_MS` and no new non-live row arrives,
 ///   flushes send 0 server requests and log 0 warnings.
 /// - Once `UNSEEN_NO_ID_REPROBE_MS` elapses while the holder is still live and
