@@ -7,6 +7,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { applied } from "@/lib/places/kept";
+import { itsTurn } from "@/test/letter-turn";
 import {
   answer,
   back,
@@ -27,7 +28,7 @@ import { placesFixture, type placesPort } from "../../../../dev/river-places-fix
 import { RIVER_MENU, SAVED_INSPECTOR, WATER_INSPECTOR } from "../pressed";
 import { NO_QUESTION } from "../search-question";
 import type { Pin, PlacesChange, PlacesDoc, PlaceVm } from "./contract";
-import { newSearch } from "./kept-search";
+import { newSearch } from "./kept-search-stone";
 
 // What comes with its press is `pressed.test.tsx`'s: here it is there at once.
 beforeAll(async () => {
@@ -451,6 +452,7 @@ describe("the row Command (E02-REQ-13, 14)", () => {
       fireEvent.click(screen.getByRole("button", { name: /^Pinned\. Unpin Messages/ }));
     });
     fireEvent.keyDown(screen.getByRole("heading", { name: "Messages" }), { key: "i" });
+    await itsTurn();
     expect(panel()).toBeNull();
   });
 

@@ -6,6 +6,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
+import { itsTurn } from "@/test/letter-turn";
 import {
   answer,
   crumbs,
@@ -169,6 +170,7 @@ describe("the inspector that comes late", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close inspector" }));
     expect(panel()).toBeNull();
     fireEvent.keyDown(document.activeElement as Element, { key: "i" });
+    await itsTurn();
     expect(panel()).toBeInTheDocument();
     expect(late.loads).toHaveBeenCalledOnce();
   });
@@ -181,6 +183,7 @@ describe("the inspector that comes late", () => {
     stone.focus();
     fireEvent.keyDown(stone, { key: "i" });
     fireEvent.keyDown(stone, { key: "i" });
+    await itsTurn();
     option("Inspector");
     expect(document.body).toHaveFocus();
     pressEscape();
@@ -248,6 +251,7 @@ describe("the inspector of a saved thing that comes late", () => {
     await onMessages();
     const late = slow(SAVED_INSPECTOR);
     fireEvent.keyDown(heading(), { key: "i" });
+    await itsTurn();
     expect(panel()).toBeNull();
     pressEscape();
     // The first Escape was the inspector's: the feature's stone stands.
@@ -264,8 +268,28 @@ describe("the inspector of a saved thing that comes late", () => {
     await onMessages();
     const late = slow(SAVED_INSPECTOR);
     fireEvent.keyDown(heading(), { key: "i" });
+    await itsTurn();
     await late.fail();
     expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the inspector.");
+    expect(panel()).toBeNull();
+  });
+
+  it("is not loaded when a press on the search arrives within the wait", async () => {
+    await onMessages();
+    const late = slow(SAVED_INSPECTOR);
+    const search = screen.getByRole<HTMLInputElement>("searchbox");
+    const letter = new KeyboardEvent("keydown", { key: "i", bubbles: true, cancelable: true });
+    Object.defineProperty(letter, "timeStamp", { value: performance.now() - 10 });
+    act(() => void heading().dispatchEvent(letter));
+    expect(late.loads).not.toHaveBeenCalled();
+    const down = new MouseEvent("pointerdown", { bubbles: true });
+    Object.defineProperty(down, "timeStamp", { value: performance.now() - 100 });
+    act(() => void search.dispatchEvent(down));
+    act(() => search.focus());
+    fireEvent.click(search);
+    await waitFor(() => expect(search).toHaveValue("i"));
+    await itsTurn();
+    expect(late.loads).not.toHaveBeenCalled();
     expect(panel()).toBeNull();
   });
 });
@@ -291,7 +315,7 @@ describe("the filter whose chips come late", () => {
     expect(field()).toHaveFocus();
     fireEvent.keyDown(field() as HTMLElement, { key: "l" });
     fireEvent.change(field() as HTMLElement, { target: { value: "l" } });
-    await settle();
+    await itsTurn();
     expect(light()).toBe(was);
     expect(chips() === null).toBe(late !== null);
     await late?.come();

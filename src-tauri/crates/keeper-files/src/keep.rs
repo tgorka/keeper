@@ -254,7 +254,11 @@ impl Files {
         if self.local.pin_floor(&drive)? != rule.below {
             self.set_pin_floor(&drive, rule.below)?;
         }
-        self.follow_drive(&drive)?;
+        self.reconcile_keep_unsure(&drive, &rule.folder, &generation)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.after_keep_unsure {
+            hook(self);
+        }
         let mut report = KeepReport {
             drive: drive.clone(),
             folder: rule.folder.clone(),
@@ -269,8 +273,12 @@ impl Files {
             refused: Vec::new(),
             failed: Vec::new(),
         };
+        if self.awaits_file_list(&drive)? {
+            return Ok(report);
+        }
+        self.follow_drive(&drive)?;
         self.check_held(&drive, &rule.folder, &generation, &mut report)?;
-        for pinned in self.sync_pins_in(Some(&drive), &mut |_| {})? {
+        for pinned in self.sync_pins_in(Some(&drive), false, &mut |_| {})? {
             report.arrived.extend(pinned.arrived);
             report.left_out.extend(pinned.left_out);
             report.failed.extend(pinned.failed);
@@ -287,6 +295,93 @@ impl Files {
         Ok(report)
     }
 
+    /// Verify pre-stop `unsure` entries on a pull-only `keep` drive by reading
+    /// and hashing each file in place without uploading or mutating the server.
+    /// Entries whose on-disk bytes provably match their recorded `content_id`
+    /// are cleared from `unsure` so `follow_drive` can propagate upstream
+    /// deletions and moves; modified, damaged, or missing files remain
+    /// protected in `unsure`.
+    fn reconcile_keep_unsure(
+        &self,
+        drive: &str,
+        folder: &Path,
+        generation: &str,
+    ) -> Result<(), FilesError> {
+        let unsure = self.local.unsure(drive)?;
+        if unsure.is_empty() {
+            return Ok(());
+        }
+        let Ok(bound) = self.bound_folder(drive, folder)? else {
+            return Ok(());
+        };
+        if bound.generation != generation {
+            return Ok(());
+        }
+        let mut clean: Vec<&str> = Vec::new();
+        let mut seen_updates: Vec<Seen> = Vec::new();
+        let mut displaced: Vec<(u64, u64, &str)> = Vec::new();
+        let mut verified_in_place: Vec<(u64, u64)> = Vec::new();
+        for was in &unsure {
+            let Some((dir, leaf)) = reach(&bound.dir, &was.path) else {
+                continue;
+            };
+            let Ok(Some((sample_dev, sample))) = dir.file(&leaf) else {
+                continue;
+            };
+            let Ok(mut file) = dir.open_file(&leaf) else {
+                continue;
+            };
+            let Ok(before) = file.metadata().map(|meta| FileSample::from_metadata(&meta)) else {
+                continue;
+            };
+            let Ok(read) = digest(&mut file) else {
+                continue;
+            };
+            let Ok(Some((after_dev, after))) = dir.file(&leaf) else {
+                continue;
+            };
+            let unchanged = before.size == after.size
+                && before.mtime_ns == after.mtime_ns
+                && before.inode == after.inode
+                && after.size == sample.size
+                && after.mtime_ns == sample.mtime_ns
+                && after.inode == sample.inode
+                && after_dev == sample_dev;
+            if read == was.content_id && unchanged {
+                if was.inode != 0 && after.inode != was.inode {
+                    // `unsure` does not store a per-file device id (the file may have lived on a
+                    // nested mount), so record conservative unknown device `0`.
+                    displaced.push((0, was.inode, was.content_id.as_str()));
+                } else if was.inode != 0 {
+                    verified_in_place.push((after_dev, after.inode));
+                }
+                if !identity_of(was, &after) {
+                    seen_updates.push(Seen {
+                        size: after.size,
+                        mtime_ns: after.mtime_ns,
+                        inode: after.inode,
+                        ..was.clone()
+                    });
+                }
+                clean.push(was.entry_id.as_str());
+            }
+        }
+        if !clean.is_empty() {
+            let _ = self.local.looked_at_in(
+                drive,
+                generation,
+                &[],
+                &clean,
+                &seen_updates,
+                &[],
+                &displaced,
+                &verified_in_place,
+                &[],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Check every file this device holds of `drive` against its row.
     fn check_held(
         &self,
@@ -295,6 +390,9 @@ impl Files {
         generation: &str,
         report: &mut KeepReport,
     ) -> Result<(), FilesError> {
+        if self.awaits_file_list(drive)? {
+            return Ok(());
+        }
         let Ok(bound) = self.bound_folder(drive, folder)? else {
             return Ok(());
         };
@@ -336,6 +434,9 @@ impl Files {
                         })
                 });
                 if !wanted {
+                    if self.awaits_file_list(drive)? {
+                        return Ok(());
+                    }
                     let seen = self
                         .local
                         .seen(&row.entry_id)?
@@ -360,6 +461,15 @@ impl Files {
                 (Some(seen), _) if seen.drive == drive => seen.path,
                 (_, Some(entry)) => match self.path_of(entry) {
                     Ok((at, path)) if at == drive => path,
+                    Err(error)
+                        if matches!(
+                            &error,
+                            FilesError::Replica(keeper_ports::ReplicaError::Remote { code, .. })
+                                if code == keeper_private::BEHIND
+                        ) =>
+                    {
+                        return Err(error);
+                    }
                     _ => continue,
                 },
                 _ => continue,
@@ -619,7 +729,7 @@ impl Files {
         }))
         .map_err(std::io::Error::other)
         .and_then(|bytes| left.write_new(part, &bytes))
-        .and_then(|()| left.rename_if_absent(part, &left, note))
+        .and_then(|()| left.publish_if_absent(part, &left, note))
         .and_then(|()| left.sync());
         if written.is_err() {
             let _ = left.remove_file(part);
@@ -736,7 +846,7 @@ impl Files {
         };
         let placed = left
             .copy_new(&mut source, &temp)
-            .and_then(|()| left.rename_if_absent(&temp, left, name))
+            .and_then(|()| left.publish_if_absent(&temp, left, name))
             .and_then(|()| left.sync());
         if placed.is_err() {
             let _ = left.remove_file(&temp);

@@ -25,7 +25,7 @@ import {
   removeTagFilter,
   toggleTagFilter,
 } from "./find-rules";
-import { searchId } from "./places/kept-search";
+import { searchId } from "./places/kept-search-stone";
 import { asks } from "./places/visits";
 import { FACE_FILTER } from "./pressed";
 import { keepRecent, readRecent, withRecent } from "./recent-searches";

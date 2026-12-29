@@ -5,6 +5,8 @@ const logged = vi.hoisted(() => [] as { source: string; raw: unknown }[]);
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  hqStatusSubscribe: vi.fn(async () => "hq-status"),
+  hqStatusUnsubscribe: vi.fn(async () => {}),
   wireSettingsGet: vi.fn(async () => ({
     domains: [
       { server: "https://hq.example", domain: "tgdrive", listed: true, group: false, reason: null },
@@ -144,7 +146,24 @@ describe("the a2ui panel kind (E03-REQ-06, E03-REQ-09)", () => {
     }
   });
 
-  it("puts fold and close in the row's frame group, Dismiss alone in its actions, and the title in an h2 (review (Neon) 3)", async () => {
+  it("says beneath its row who drew the surface, outside what the agent draws (A2UI/AD-19)", async () => {
+    fake.agent.upsert(ID, {
+      components: TRIAGE_COMPONENTS,
+      state: TRIAGE_STATE,
+      origin: { told_by: "agent", agent: "Sedge" },
+    });
+    await mount();
+    const section = panel(TRIAGE_TITLE);
+    const line = await within(section).findByText(/The agent says it is/);
+    expect(line.textContent).toBe("The agent says it is “Sedge”");
+    const field = await within(section).findByRole("textbox");
+    const content = field.closest(".min-h-0.flex-1.overflow-auto");
+    expect(content?.contains(line)).toBe(false);
+    // The name of the panel stays the surface's: the line is no part of it.
+    expect(within(section).getByRole("heading", { level: 2 }).textContent).toBe(TRIAGE_TITLE);
+  });
+
+  it("puts fold and close in the row's frame group, Dismiss in the bar under it, and the title in an h2 (review (Neon) 3)", async () => {
     await mount();
     const section = panel(TRIAGE_TITLE);
     const heading = within(section).getByRole("heading", { level: 2, name: TRIAGE_TITLE });
@@ -159,7 +178,13 @@ describe("the a2ui panel kind (E03-REQ-06, E03-REQ-09)", () => {
       expect(actions?.contains(button)).toBe(false);
     }
     const dismiss = within(section).getByRole("button", { name: A2UI_DISMISS_NAME });
-    expect(actions?.contains(dismiss)).toBe(true);
+    expect(actions?.contains(dismiss) || frame?.contains(dismiss)).toBe(false);
+    const bar = await within(section).findByRole("group", { name: "This panel’s state" });
+    expect(
+      within(bar)
+        .getAllByRole("button")
+        .map((button) => button.textContent?.replace(/\d+/, "").trim()),
+    ).toEqual(["Save state", "Saved states", "Dismiss"]);
   });
 
   it("says agent surfaces are unavailable when the subscription failed, not Reading… (review (Neon) minor 2)", async () => {
@@ -307,7 +332,9 @@ describe("Dismiss (E03-REQ-07)", () => {
     fireEvent.click(within(panel(TRIAGE_TITLE)).getByRole("button", { name: PANEL_CLOSE_LABEL }));
     expect(screen.queryByRole("region", { name: TRIAGE_TITLE })).toBeNull();
     expect(a2uiApp().store.getState().surfaces[ID]).toBeDefined();
-    expect(fake.calls.filter((call) => call.operation !== "a2ui.typed_get")).toEqual([]);
+    // The bar lists what is kept, and nothing is asked to change.
+    const reads = ["a2ui.typed_get", "a2ui.kept_list"];
+    expect(fake.calls.filter((call) => !reads.includes(call.operation))).toEqual([]);
   });
 });
 

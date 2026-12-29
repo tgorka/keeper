@@ -44,8 +44,9 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   `useApprovalShortcut`, `useBridgesShortcut`, and `useRecordingShortcut`, and `river-view.tsx`'s capture listener owns `Alt+1..5`
   everywhere while `<Ground>` stands — on the map, inside rooms, on surrounding shell chrome (sidebar/banners), and on non-editing
   open files (stone and full screen, through `file.leave`), while blocking under dialogs, typing fields, map modals, or a covered
-  shell. Non-room views (`Keeperbook`, `Companion`), narrowed `<768px` PhoneShell layouts, and `not-here`/`not-yet` River
-  states unmount `<Ground>` and keep `Alt+1..5` live as view chords (macOS always keeps `⌘1..5` for views and `Alt+1..5` for flags;
+  shell. Non-room views (`Keeperbook`), narrowed `<768px` PhoneShell layouts, and `not-here`/`not-yet` River
+  states unmount `<Ground>` and keep `Alt+1..5` live as view chords (since Story 4.3 the companion's own view stands over the ground, and
+  the flags have those keys there too; macOS always keeps `⌘1..5` for views and `Alt+1..5` for flags;
   `Alt+7` for Companion and `⌘6`/`Alt+6` for Notes stay active everywhere). The command palette and cheat sheet withhold `Alt+1..5`
   shortcut badges only while River flags own them.
 - **Every way in lands over the River (E01-REQ-08, E01-REQ-09, E01-REQ-10).** Raising keeper with the OS global summon hotkey leaves the
@@ -83,9 +84,13 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   id-only `room.place(ids)`), kept strictly in memory (`windowPlaceStore`, never `localStorage`/`sessionStorage`, never logged), cleared on
   lock (`clearWindowPlace`), and checked on unlock (`planWindowPlaceRestore`, falling back to the map's start when a room or node is gone).
 - **Without a River** (`river-state.ts`, E01-REQ-11, E01-REQ-12): the shell derives three explicit River states — `"there"` (present and
-  healthy), `"not-yet"` (shell registry not yet answered), and `"not-here"` (absent, hidden by the home, capability-gated, or failed). In
-  `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>` and the side menu stays visible (the override hook Epic 4
-  reads). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
+  healthy), `"not-yet"` (the shell registry has not answered, or has no River so far), and `"not-here"` (hidden by the home,
+  capability-gated, failed, or there before and gone). Rust answers first from before the drives are bound, without a River, and the River
+  joins a moment later on every computer, also on one without an account or a drive: that it is missing says nothing yet. A start that
+  is on its way to the River shows `Opening the river map…` until it is there, and no Chats that would go again; after the menu's five seconds,
+  or once there will be none, Chats. Whatever leads elsewhere meanwhile leads there. A view leaves the screen with the registry only if the
+  registry had it: the conversation is in none, and stays through every reading. In
+  `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>`; the side menu then stands by itself (Story 4.3, below). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
   & about › Debug mode), **Update** (Settings › Updates & about), and — on desktop only — **Quit** (through `@tauri-apps/plugin-process`
   `exit(0)` and Rust's save checks) beside **Retry**; `FeedsBoundary` isolates failing feature feeds so neither the map nor a standing room
   goes down; and a scanned pairing QR (`keeper://agents/pair`) opens a standalone lazy modal (`HqPairOfferDialog`) at the app root over
@@ -149,6 +154,21 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   on a node is offered until the graph has made one; then the open file takes it as it stands ([D-115](D-115-an-open-file-has-one-frame-and-two-rooms.md)).
   Files has the entry as before without a healthy desktop River, for a folder without a node, for a drive that is not on the map, for whoever is in Files
   already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
+- **A conflict copy is a row, and goes by the map's one question (2026-12-28).** `lib/places/two-versions.ts` makes the rows of a file in
+  two versions for the stone's list and for the drive's account alike. Whose a copy is, only its name tells: the id of its device at the
+  server, which the directory of the person's devices turns into a name, or a device's name where the notes' editor set aside what lay there.
+  What neither answers is `Another version`, never a guess. A copy often has no node, so `PlaceTarget` has `delete` with the drive's own file,
+  and the map's dialog takes it (`FileToDelete`): it looks at the folder before it asks and again as it is answered, names what stays, and
+  refuses the last version. The listing carries each file's `revision`, and `files.delete` is asked with the row's own entry and that
+  revision (`expected_revision`): what an agent or the live editor writes has no time of its own and may be as long as what was there, and a
+  node may stand for another file by now. A press on a version asks the folder first as well (`sure`). Versions are files: a folder of that
+  name is none, nor is a file without the copy's ending. Two versions are compared by the comparison of D-95 (`TwoTexts`), between the newest
+  contents of their entries, and only where this device has those (`behind`, `unsent`). A delete that was sent is remembered by its entry and
+  revision until the listing has heard of it (`owed-deletes.ts`), also after its receipt, which may come before the row goes; without an
+  answer the server's history says what became of it. `files.delete` with a revision says `offline` only where nothing left the device.
+  A person reads the words of `organise::sentence` (`files-refusal.ts`), and both sides hold them against one file. Refused: settling a conflict in one press, which would
+  choose for the person which words are lost; one press for several files; and a promise that the last version stays whoever deletes at the
+  same moment, for the server knows of files and not of versions of one.
 - **Drafts that wait open whole on a stone (all-in-river Epic 3, Story 3.2: E03-REQ-04).** The place `drafts` lists what programs on
   this computer drafted and what the person did not send, and opens one in the stone's lazy body: `DraftedCard` of Approvals for
   a program's, a card with the whole text for the person's own. **No approval is given from a place** still holds of a row, a
@@ -203,9 +223,16 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   failed map have keeper's own. The clock is not in the words, so it is never spoken. The bar's right column is as wide without the line as with it.
 - **A letter is for what was pressed before it (2026-12-28).** A webview hands keys and presses on in two lines, and a press waits in its own
   until the page has answered the last move of the pointer: on a busy page the first letter after a press on the search came before it, and `p`
-  pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): one that comes late by
-  the page's clock waits a moment for the press it may have overtaken, any other key gives it its turn first, and then it does what it means,
-  with nothing pressed again. From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
+  pinned the open folder. So the map asks before it acts on one of its own letters (`onceSure`, `lib/typed-ahead.ts`): each waits for the
+  press it may have overtaken, any other key gives it its turn first, and then it does what it means, with nothing pressed again. It waits
+  until the page was free for a quarter of a second, and not by the clock (2026-12-28): a page that has just started is busy for whole
+  seconds, and the press came up to five of them after the letter. A letter that came in time, less than 50 ms old, waits 50 ms of free
+  time: of 22 fresh starts two lost their word by one, and nobody feels a shortcut that comes so much later. More than eight
+  seconds in all none waits, for the press and for what that opens, and one whose time is long over is forgotten: the machine slept, or
+  nobody looks at the page. So is one whose map is gone. An arrow, Enter, Escape, a key that is held and any chord that writes no character
+  act at once; one that writes a character (such as Option with a digit on a Mac for a flag) waits as a letter. Left open: a
+  press that comes later than that free time finds its letter gone to the map; and what is no letter, as Enter, may overtake a press too.
+  From a press that leads to a field not there yet (`awaitField`) no key is the map's, but for a dialog's. The
   field gets the letters once the press has set its cursor. Refused: a listener for the whole window that stands before all others. It was
   built and took keys from a rendered HTML file, from dialogs and from Keeperbook. Refused too: giving the focus in the press's own event,
   which it has already, for the page had not heard of that press.
@@ -243,6 +270,71 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   still stands somewhere: the foot of the menu says all of it, Sync has its row and flag, and Messages says `Offline` in the place of its quiet
   reading. Refused: Chats offline before a sync in trouble, as something that goes by itself. A chat session the server ended reads as offline
   too, until keeper starts again. The menu is as it was.
+- **The side menu is hidden until somebody asks for it (Story 4.3: E04-REQ-04, E04-REQ-07).** The owner asked for it on 2026-12-26. One pure rule,
+  `sideMenuShows`, says whether it stands: by the choice of this device (a cookie read before the first drawing), and without one wherever
+  nothing else leads out: no River, Keeperbook's own view, a view whose room failed. A River that is only on its way shows nothing for five
+  seconds, so that no menu flashes at a start, and then the menu, so that nobody waits locked in. It was two at first: of 56 starts measured on a
+  laptop in daily use 24 needed over a second after the window was connected, those after an installation 2.5 to 3 s, one 3.2 s. After two of
+  the five the window says which keys show the menu, for they do at any moment. "There" is the map's bar and not the
+  registry's word: a chunk that hangs has no `Places`. A map without a drive has no stone for the list, so the list stands on it as it does
+  where the map failed. `Alt Shift B`, Options and Settings are one state, said once; where the menu stands anyway the chord says that. The
+  menu goes with its element: what only its Companion entry did, following the companion, is the window's now, and the focus it had goes
+  back to where it came from. The fold and its groups are another cookie and untouched. Told once on each device, until the
+  menu comes back by any way. Its code goes with Story 4.4, on a word of the owner's own.
+- **The conversation in the whole window stands over the same ground, without a rail (Story 4.3: E04-REQ-05).** The owner had chosen the rail on
+  2026-12-25 and chose "bez paska" on 2026-12-28. Its own bar has `Places` and the line, by the elements of a room's bar (`BarEnd`). The map
+  used to be unmounted under it; now it lies covered, so the list opens over it as over any room in full screen and something reads what the line
+  says. It is not one of `ROOMS`: it has a bar of its own, no size to choose on a stone (that is D-122's), and it is no step of Back, for between
+  stone and window only its rectangle changes. It keeps its element when the map comes, fails or is hidden: T3 Code's view is laid over a
+  part of it, and somebody may be writing there. What stood open on the covered map keeps its boxes, and two slots would speak over each other; both
+  hid the view for good, and are held by tests. What a mount of the map used to set back is set back by hand: which of the two the
+  companion's flag leads to, the unfolded search, the links that stood open on the stone. A dialog left on the covered map asks before
+  anything opens: `Places`, the search and the flags' keys lead out to it. It hears no key itself while nobody can see it, by the one helper
+  every dialog there uses (`lib/dialog-keys.ts`). Refused: mounting the map only for the list (nothing would read for the line, and the list
+  would come late), and a `Room` around the conversation (two bars). `Alt K` and `Alt 1` to `Alt 5` mean there what they mean in any view.
+- **What a flag counts is there with its press (Story 4.5).** A place whose folder holds nothing said "13 new" over "Nothing here yet.". The
+  rule is the stone's and not the flag's (`places/folder-rows.tsx`), so that it holds for a line of Activity, a link and a walk as well: the
+  rows are those of the folder's drives (`within`), as the count is, and what is about no drive stays on the place's own stone, which a line
+  says. Refused: leading the flag to that stone instead, for the folder would go on saying nothing to whoever walks there. Where Settings
+  itself is led to changes that wait, it leads to the first open one (`asked-changes.ts`), its focus on the words and on no button.
+  **What is on its way says so after 300 ms** (`coming.tsx`). **A click is for what the hand saw** (`came.ts`, asked in `file-press.ts`, which
+  hears each click on the map first): what comes or changes its place on the map marks itself, and hears no click that was made before it had
+  been in sight for 200 ms, nor the second of a double click whose first another thing heard. The second press on a file whose row moved away
+  goes on opening that file. 200 ms, for nobody answers to what they see in less, so that nobody waits for it. Keys are never held back.
+- **What programs propose is decided on a stone, in plain words (Story 4.5).** The place `changes` lists what waits, and opens one in the
+  stone's lazy body, by the pattern of Drafts. **No approval is given from a place** holds here too: a row, the flag and the notice only
+  lead. One table says each operation (`src/lib/changes/words.ts`); what it does not know is said as it was sent, and every operation is
+  listed. Rust writes one of every kind to `catalogue/wire-operations.json`, and the table is tested against that, so that a kind that comes
+  new fails until it has its words. **The kind of what a change touches comes from Rust** (`WireNameVm.kind`), not from `gated`: that says
+  only that a change sent under `Apply as mine` was kept, and under `Ask me` new text for a rule came with no mark at all. Where the kind is not
+  known, the card says so. So come the two things an edge joins, what is there now, and every member of a file's operation. What a card
+  shows is read as of one moment and compared with the revisions the change relies on; where they differ it says that it changed since, and
+  cannot be approved. That is a question only while it is open: a decided change is told as decided. Refused: asking the graph for the
+  kinds from the window, for that answer is of another moment than the card. These fields go to keeper's window alone; the socket's
+  ledger (`wire.proposals`) says what it said.
+  **An answer counts only on a card that has stood still in sight for half a second** (`standing-still.ts`), in Settings as well, for on a
+  loaded laptop a stone changed under the pointer. The card is measured and not the causes, so nothing that moves it can be forgotten, and what
+  changes in it without moving it holds nobody up. A click is asked when it was made; a key that went down before the card stood is no answer.
+  The second click of two is never one: a double click on `Changes` in the list of places closed the list with the first and approved a
+  delete that lay under it with the second. So the half second does not run while something covers the card (a list, a dialog, an unfolded
+  search, an open menu) or the window is hidden, and begins anew once that goes or a press that began behind it is released. **In sight is measured** (`in-sight.ts`): a key and a voice press what nobody sees. The half second runs only while the
+  buttons are inside what the stone shows, and `Approve` counts only once every part above them has been there, line by line. Pressed sooner
+  it brings the first part not yet seen and says so; so a key alone leads through a long card. `Reject` asks for no reading. The folded record
+  does not count. One answer goes at a time, with the revision that stood there.
+  **What came of an answer is kept by the change's key** (`proposed-changes.ts`), for a person goes on before it comes: the card says it in
+  keeper's words and not in the protocol's, the list says it in the row, and the stone says it by the change's name to whoever stands at
+  another. An answer nobody confirmed leaves the change in the list and its buttons off for thirty seconds; then both are back, with the
+  sentence that it may still count. Notifications counts the same changes. A button that must not be pressed for a while keeps the focus. No surface of an agent's reaches any of it (`a2ui-walls.test.ts`).
+  **What a program wrote cannot speak in keeper's voice** (`src/lib/changes/quoted.ts`, for the card, the rows and Settings): marks like
+  keeper's own become others, and invisible signs, non-ASCII spaces, variation selectors off emoji and signs that turn the direction of writing
+  are shown by their number. Two things whose quoted normalized titles match are told apart by the folder each lies in, else by the id.
+  **Where rules count and whether something ends being private is Rust's word** (`WireNameVm.rules`, `WireOperationVm.endsPrivate`), checking
+  all four graph privacy sources in SQLite (tags, title/description `#private`, `keeper:tag` and inline text); a mark in a file's own text is
+  not known there, and the sentence leaves room for it. What is there now is read for open changes alone, within 512 KiB, after the 3 MiB
+  list budget (of the 4 MiB line it travels in) has trimmed what does not fit; past the list budget an open change loses both its operations
+  and its `hand_in`, cannot be approved and can be rejected. Within the 512 KiB budget, existing texts on a `Guidance` rule come first, and an
+  existing rule whose present texts are missing cannot be approved. The want of room only ever takes an approval away. The reason a change waits
+  is worked out again by the gate as the list is read (saying `private` only when confirmed), so the ledger stays as it was.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

@@ -8,9 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use keeper_files_api::history::{HistoryFilter, HistoryPage, HistoryParams, LIMIT_MAX};
 use keeper_files_api::ids::EMPTY_CONTENT_ID;
+use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::refusal::Code;
 use keeper_files_api::reversal::{Preview, PreviewStatus};
 use keeper_files_api::review::{
@@ -127,16 +129,20 @@ impl Files {
                     | Change::Move { target, .. }
                     | Change::Delete { target } => self.plan(target)?.1,
                 };
+                let (upload_file, checked_dev, checked_sample) =
+                    self.may_leave(file, op.upload_target())?;
                 let transfer = self
                     .transfer
                     .as_ref()
                     .ok_or_else(|| FilesError::Offline("no transfer for upload".to_owned()))?;
-                let uploaded = match transfer.upload_proposal(
-                    file,
+                let uploaded = transfer.upload_proposal(
+                    &upload_file,
                     Some(keeper_files_api::names::media_type(place(&op).1)),
                     op.upload_target(),
                     &mut |_| {},
-                ) {
+                );
+                self.sweep_after_upload();
+                let uploaded = match uploaded {
                     Ok(uploaded) => uploaded,
                     Err(error) if matches!(&error, keeper_ports::ReplicaError::Remote { code, .. } if code == keeper_ports::transfer::PLACEMENT_PENDING) => {
                         return Err(error.into())
@@ -146,7 +152,21 @@ impl Files {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                let mtime = mtime_ms(file);
+                let meta = std::fs::symlink_metadata(&upload_file)
+                    .map_err(|error| FilesError::storage("propose", &error))?;
+                let now_dev = crate::local::held::dev_of_metadata(&upload_file, &meta);
+                let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || now_dev != checked_dev
+                    || now_ino != checked_sample.inode
+                {
+                    return Err(FilesError::PathRefused(format!(
+                        "{} changed during proposal upload",
+                        upload_file.display()
+                    )));
+                }
+                let mtime = mtime_ms(&upload_file);
                 match op {
                     PendingOp::Create {
                         entry_id,
@@ -182,6 +202,7 @@ impl Files {
             }
             Change::Move { target, to } => {
                 let (entry, parent, leaf) = self.resolve_move(target, to)?;
+                self.refuse_held(&entry)?;
                 Ok(WireOp::Move {
                     id: entry.id,
                     expected_revision: entry.revision,
@@ -192,6 +213,7 @@ impl Files {
             }
             Change::Delete { target } => {
                 let entry = self.resolve(target)?;
+                self.refuse_held(&entry)?;
                 Ok(WireOp::Delete {
                     id: entry.id,
                     expected_revision: entry.revision,
@@ -216,13 +238,22 @@ impl Files {
             }
             Change::Move { target, to } => {
                 let (entry, parent, leaf) = self.resolve_move(target, to)?;
+                self.refuse_held(&entry)?;
                 if entry.kind == Kind::Dir
                     && !entry.is_root()
                     && entry.drive_key != parent.drive_key
-                    && (self.cross_charge(&entry)? > CHANGE_LIMIT
-                        || self.local_store().split_target(&entry.id)?.is_some())
                 {
-                    return self.move_across(&entry, &parent, &leaf, change_set_id);
+                    if self.awaits_file_list_key(&entry.drive_key)? {
+                        return Err(self.no_file_list_key(&entry.drive_key));
+                    }
+                    if self.awaits_file_list_key(&parent.drive_key)? {
+                        return Err(self.no_file_list_key(&parent.drive_key));
+                    }
+                    if self.cross_charge(&entry)? > CHANGE_LIMIT
+                        || self.local_store().split_target(&entry.id)?.is_some()
+                    {
+                        return self.move_across(&entry, &parent, &leaf, change_set_id);
+                    }
                 }
                 (
                     "files.move",
@@ -235,7 +266,10 @@ impl Files {
                     },
                 )
             }
-            Change::Delete { .. } => ("files.delete", self.operation(change)?),
+            Change::Delete { target } => {
+                self.refuse_held(&self.resolve(target)?)?;
+                ("files.delete", self.operation(change)?)
+            }
         };
         let mut payload = json!({ "operation": op });
         if let (Some(change_set_id), Some(map)) = (change_set_id, payload.as_object_mut()) {
@@ -247,10 +281,16 @@ impl Files {
 
     /// [`Files::change_now`] of a delete that relies on `expected`, the
     /// revision its caller read: checked with the queue's lock held until the
-    /// server answered, which is asked to delete that very revision.
+    /// server answered, which is asked to delete that very revision. Nothing is
+    /// deleted while this device has something of the file that the server
+    /// never had ([`Files::holds_unsent`]).
     ///
     /// # Errors
-    /// [`FilesError::Changed`], and as [`Files::change_now`].
+    /// [`FilesError::Changed`] where it is at another revision or a save or a
+    /// draft of it waits here, [`FilesError::Local`] (`modified`) where the file
+    /// in the drive's folder is none of its versions, [`FilesError::NotFound`]
+    /// where it is gone, [`FilesError::Offline`] only where nothing was sent,
+    /// and [`FilesError::Unanswered`] wherever it may have been done.
     pub fn delete_at(
         &self,
         target: &Target,
@@ -258,9 +298,16 @@ impl Files {
         change_set_id: Option<&str>,
     ) -> Result<Committed, FilesError> {
         self.guard_left()?;
+        // The file in the folder is read whole, so nobody waits for the queue meanwhile.
+        let entry = self.resolve(target)?;
+        if self.folder_has_another(&entry)? {
+            let (_, path) = self.path_of(&entry)?;
+            return Err(FilesError::Local(LocalRefusal::Modified { path }));
+        }
         let _queue_guard = self.lock_queue();
         let entry = self.resolve(target)?;
-        self.still_at(&entry.id, expected)?;
+        self.still_at(&entry, expected)?;
+        self.refuse_held(&entry)?;
         // The revision the caller read, and not the one the row has by now:
         // the replica is not held by the queue's lock.
         let mut payload = json!({ "operation": WireOp::Delete {
@@ -272,12 +319,36 @@ impl Files {
             map.insert("change_set_id".to_owned(), json!(change_set_id));
         }
         let request_id = ulid::Ulid::new().to_string();
-        match self.expect_committed("files.delete", request_id, payload) {
+        let delivered = self.deliver("files.delete", &request_id, payload)?;
+        match committed("files.delete", request_id, delivered) {
             Err(FilesError::Refused {
                 code: Code::Conflict,
                 detail,
-            }) => Err(self.changed_there(&entry.id, expected, detail.as_ref())),
+            }) => Err(self.changed_or_gone(&entry.id, expected, detail.as_ref())),
             done => done,
+        }
+    }
+
+    /// The server had not `expected`: whether the entry is at another revision
+    /// or gone is told once this device has heard of it, or as the server's
+    /// refusal has it where that takes too long.
+    fn changed_or_gone(
+        &self,
+        entry_id: &str,
+        expected: &str,
+        detail: Option<&Value>,
+    ) -> FilesError {
+        const STEP: Duration = Duration::from_millis(50);
+        let started = Instant::now();
+        let most = self.receipt_wait.min(Duration::from_secs(2));
+        loop {
+            match self.revision_of(entry_id) {
+                Ok(None) => return FilesError::NotFound(entry_id.to_owned()),
+                Ok(Some(now)) if now == expected && started.elapsed() < most => {}
+                _ => return self.changed_there(entry_id, expected, detail),
+            }
+            self.source.replica.sync_now();
+            std::thread::sleep(STEP.min(most));
         }
     }
 
@@ -330,6 +401,7 @@ impl Files {
         }
         let request_id = ulid::Ulid::new().to_string();
         match self.deliver("files.propose", &request_id, payload)? {
+            Delivered::Looking(why) => Err(why),
             Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(
                 "files.propose could not reach server".to_owned(),
             )),
@@ -469,7 +541,7 @@ impl Files {
                 proposal_id: &revision.proposal_id,
                 proposal_revision: &revision.revision,
             };
-            match transfer.download_file(&content_id, reference, size, &file, &mut |_| {}) {
+            match self.download(&**transfer, &content_id, reference, size, &mut |_| {})? {
                 Ok(_) => {}
                 Err(error) if unreachable(&error) => {
                     return Err(FilesError::Offline(error.to_string()));
@@ -495,6 +567,7 @@ impl Files {
             &request_id,
             json!({ "decisions": decisions }),
         )? {
+            Delivered::Looking(why) => Err(why),
             Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(
                 "files.decide could not reach server".to_owned(),
             )),
@@ -658,6 +731,9 @@ impl Files {
                 "files.preview_reversal: ready preview has an empty plan".to_owned(),
             ));
         }
+        // Gate the entire reversal plan (Delete, Restore, Move, Replace) before taking
+        // any mark or sending `files.reverse`.
+        self.refuse_if_looking(&preview.plan)?;
         let mut seen = HashSet::new();
         let mut given: Vec<&WireOp> = Vec::new();
         for op in &preview.plan {
@@ -718,6 +794,10 @@ impl Files {
         )? {
             // Refused locally before any network dispatch: nothing reached the
             // server, so retire staged obligations immediately.
+            Delivered::Looking(why) => {
+                retire();
+                return Err(why);
+            }
             Delivered::NotSent => {
                 retire();
                 return Err(FilesError::Offline(
@@ -818,6 +898,18 @@ impl Files {
     /// # Errors
     /// As [`Files::reverse`].
     pub fn reverse_as(&self, event_id: &str, request_id: &str) -> Result<Committed, FilesError> {
+        let drives = self.looked_at_now()?;
+        if !drives.is_empty() {
+            let preview = self.preview_reversal(event_id)?;
+            if preview.plan.is_empty() {
+                if let Some(drive) = drives.into_iter().next() {
+                    return Err(FilesError::Local(
+                        keeper_files_api::local::LocalRefusal::Looking { drive },
+                    ));
+                }
+            }
+            self.refuse_if_looking(&preview.plan)?;
+        }
         self.expect_committed(
             "files.reverse",
             request_id.to_owned(),
@@ -942,25 +1034,41 @@ impl Files {
         payload: Value,
     ) -> Result<Committed, FilesError> {
         match self.deliver(descriptor, &request_id, payload)? {
-            Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(format!(
-                "{descriptor} could not reach server"
-            ))),
-            Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
-            Delivered::Receipt(row) => match row.outcome {
-                Outcome::Accepted => Ok(Committed {
-                    request_id,
-                    event_id: row.event_id,
-                    seq: row.seq,
-                }),
-                Outcome::Conflict => Err(FilesError::Refused {
-                    code: Code::Conflict,
-                    detail: row.detail,
-                }),
-                Outcome::Rejected => Err(refusal(row.reason.as_deref(), row.detail)),
-                Outcome::Proposed => Err(FilesError::Row(format!(
-                    "{descriptor} receipt outcome proposed"
-                ))),
-            },
+            Delivered::Unreached => Err(not_reached(descriptor)),
+            delivered => committed(descriptor, request_id, delivered),
         }
+    }
+}
+
+fn not_reached(descriptor: &str) -> FilesError {
+    FilesError::Offline(format!("{descriptor} could not reach server"))
+}
+
+/// What became of the command `request_id`, for whoever has to know whether it
+/// may have been done: only one that never left this device was certainly not.
+fn committed(
+    descriptor: &str,
+    request_id: String,
+    delivered: Delivered,
+) -> Result<Committed, FilesError> {
+    match delivered {
+        Delivered::Looking(why) => Err(why),
+        Delivered::NotSent => Err(not_reached(descriptor)),
+        Delivered::Unreached | Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
+        Delivered::Receipt(row) => match row.outcome {
+            Outcome::Accepted => Ok(Committed {
+                request_id,
+                event_id: row.event_id,
+                seq: row.seq,
+            }),
+            Outcome::Conflict => Err(FilesError::Refused {
+                code: Code::Conflict,
+                detail: row.detail,
+            }),
+            Outcome::Rejected => Err(refusal(row.reason.as_deref(), row.detail)),
+            Outcome::Proposed => Err(FilesError::Row(format!(
+                "{descriptor} receipt outcome proposed"
+            ))),
+        },
     }
 }

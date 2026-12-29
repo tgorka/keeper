@@ -7,7 +7,15 @@
  * Doing an act twice does it once: an element that is there is not added again, words that are there are not typed
  * again. That is what makes it safe to send what may have arrived already.
  */
-import { assemble, readLine, readLines, withRev, writeElement } from "./format";
+import {
+  assemble,
+  looseRanges,
+  type Range,
+  readLine,
+  readLines,
+  withRev,
+  writeElement,
+} from "./format";
 import {
   type OpContext,
   opSplices,
@@ -17,6 +25,13 @@ import {
   sameContent,
   samePlace,
 } from "./ops";
+import {
+  coalesce,
+  coversSegment,
+  isShortSpaced,
+  splitsSpacedWord,
+  tokenBoundaries,
+} from "./own-letters";
 import { newElementId } from "./page-model";
 import { htmlTokens, sanitizeHtml } from "./sanitize";
 import type { PageDoc, PageElement, PageMeta, PageOp, TextSplice } from "./types";
@@ -46,6 +61,10 @@ export interface PageAct {
     readonly order: readonly string[];
   };
   readonly meta?: { readonly before: PageMeta; readonly after: PageMeta };
+  /** Letters that lay loose in the text and went from there into the box this act adds. */
+  readonly moved?: readonly string[];
+  /** Boxes that went while this window typed in them, whose unseen letters this act moved. */
+  readonly movedFrom?: readonly string[];
 }
 
 /** How the elements of a page stand; it counts its rows only when it is asked for one. */
@@ -64,12 +83,18 @@ export function actBetween(
   before: PageDoc,
   after: PageDoc,
   touched: Iterable<string> | null,
+  moved?: readonly string[],
+  movedFrom?: readonly string[],
 ): PageAct {
   const elements = [];
   const [stoodBefore, standsAfter] = [standing(before), standing(after)];
   for (const id of new Set(touched ?? [...before.elements.keys(), ...after.elements.keys()])) {
     const [was, is] = [before.elements.get(id), after.elements.get(id)];
-    if (was !== is) elements.push({ id, before: stoodBefore(id), after: standsAfter(id) });
+    if (was === is) continue;
+    const [old, now] = [stoodBefore(id), standsAfter(id)];
+    if (old === null || now === null || old.band !== now.band || old.line !== now.line) {
+      elements.push({ id, before: old, after: now });
+    }
   }
   const act: { -readonly [K in keyof PageAct]: PageAct[K] } = { elements };
   if (before.bands !== after.bands) {
@@ -81,6 +106,8 @@ export function actBetween(
     };
   }
   if (before.meta !== after.meta) act.meta = { before: before.meta, after: after.meta };
+  if (moved !== undefined) act.moved = moved;
+  if (movedFrom !== undefined && movedFrom.length > 0) act.movedFrom = movedFrom;
   return act;
 }
 
@@ -503,9 +530,216 @@ export function withoutErased(act: PageAct, erased: Erased): PageAct {
     : act;
 }
 
+/** Whether all acts on an element are known to be one writer's: then each of them knew of those before it. */
+function ofOneWriter(acts: readonly PageAct[], how: Replay): (id: string) => boolean {
+  const writers = new Map<string, Set<string>>();
+  acts.forEach(({ elements }, index) => {
+    for (const { id } of elements) {
+      writers.set(id, (writers.get(id) ?? new Set()).add(how.writer?.(index) ?? ""));
+    }
+  });
+  return (id) => {
+    const by = writers.get(id);
+    return by?.size === 1 && !by.has("");
+  };
+}
+
+/** The page without the loose letters that the acts to be done again put into a box. */
+export function withoutMoved(text: string, acts: readonly PageAct[], how: Replay = {}): string {
+  return acts.reduce((now, { moved, elements }, index) => {
+    if (moved === undefined || how.isThere?.(index) === true) return now;
+    const added = elements.filter(({ before, after }) => before === null && after !== null);
+    // The box is there: its letters went from where they lay in the same change.
+    if (added.length === 0 || added.some(({ id }) => now.includes(`id="${id}`))) return now;
+    // If a later act in `acts` removes any of these boxes (without re-adding it), do not touch loose text.
+    const removedLater = added.some(({ id }) => {
+      let present = true;
+      for (let j = index + 1; j < acts.length; j += 1) {
+        const entry = acts[j].elements.find((one) => one.id === id);
+        if (entry !== undefined) present = entry.after !== null;
+      }
+      return !present;
+    });
+    if (removedLater) return now;
+    const bands = new Set(
+      added.map(({ after }) => after?.band).filter((band): band is string => band !== undefined),
+    );
+    return withoutLooseAll(now, moved, bands);
+  }, text);
+}
+
+/**
+ * Drops earlier edits of the same writer on a box whose unseen letters a later act already moved
+ * into a box of its own (`movedFrom`). Keeps array indices intact for `how`.
+ */
+function withoutSuperseded(acts: readonly PageAct[], how: Replay): readonly PageAct[] {
+  const takenAt = new Map<string, number>();
+  acts.forEach((act, index) => {
+    if (act.movedFrom === undefined) return;
+    const by = how.writer?.(index) ?? "";
+    for (const id of act.movedFrom) takenAt.set(`${by}\0${id}`, index);
+  });
+  if (takenAt.size === 0) return acts;
+  return acts.map((act, index) => {
+    const by = how.writer?.(index) ?? "";
+    const drop = ({ id }: PageAct["elements"][number]) =>
+      index < (takenAt.get(`${by}\0${id}`) ?? -1);
+    return act.elements.some(drop)
+      ? { ...act, elements: act.elements.filter((one) => !drop(one)) }
+      : act;
+  });
+}
+
+interface LooseSegment {
+  readonly text: string;
+  readonly at: number;
+  readonly band: string;
+  readonly boundaries: ReadonlySet<number>;
+}
+
+/**
+ * Cuts all `moved` strings out of loose segments of `text` atomically: longest first, non-overlapping,
+ * respecting HTML token and spaced word boundaries, and scoped to `targetBands` (and bands above them)
+ * unless a target band is gone.
+ */
+function withoutLooseAll(
+  text: string,
+  moved: readonly string[],
+  targetBands: ReadonlySet<string>,
+): string {
+  const pieces = moved.filter((one) => one !== "").sort((a, b) => b.length - a.length);
+  if (pieces.length === 0) return text;
+  const allSegments: LooseSegment[] = [];
+  const presentOrder: string[] = [];
+  const presentIndex = new Map<string, number>();
+  let band = "";
+  let start = 0;
+  for (const line of readLines(text)) {
+    for (const [from, to] of looseRanges(line)) {
+      let segBand = band;
+      for (const token of line.tokens) {
+        if (token.to > from) break;
+        if (token.t === "open") segBand = token.value;
+        else if (token.t === "close" || token.t === "end") segBand = "";
+      }
+      const segText = line.text.slice(from, to);
+      allSegments.push({
+        text: segText,
+        at: start + from,
+        band: segBand,
+        boundaries: tokenBoundaries(segText),
+      });
+    }
+    for (const token of line.tokens) {
+      if (token.t === "open") {
+        band = token.value;
+        if (!presentIndex.has(band)) {
+          presentIndex.set(band, presentOrder.length);
+          presentOrder.push(band);
+        }
+      } else if (token.t === "close" || token.t === "end") {
+        band = "";
+      }
+    }
+    start += line.text.length;
+  }
+  if (allSegments.length === 0) return text;
+
+  const pickCuts = (segments: readonly LooseSegment[]): Range[] | null => {
+    const placed: {
+      readonly seg: number;
+      readonly from: number;
+      readonly to: number;
+      readonly short: boolean;
+    }[] = [];
+    for (const piece of pieces) {
+      const short = isShortSpaced(piece);
+      let chosen: (typeof placed)[number] | null = null;
+      let fallback: (typeof placed)[number] | null = null;
+      for (let s = 0; s < segments.length && chosen === null; s += 1) {
+        const { text: segText, boundaries } = segments[s];
+        for (let i = segText.indexOf(piece); i !== -1; i = segText.indexOf(piece, i + 1)) {
+          const end = i + piece.length;
+          if (!boundaries.has(i) || !boundaries.has(end)) continue;
+          if (placed.some((p) => p.seg === s && i < p.to && p.from < end)) continue;
+          const cand = { seg: s, from: i, to: end, short };
+          const whole = coversSegment(segText, [[i, end]]);
+          if (!splitsSpacedWord(segText, i, end) && (!short || whole)) {
+            chosen = cand;
+            break;
+          }
+          fallback ??= cand;
+        }
+      }
+      const hit = chosen ?? fallback;
+      if (hit === null) return null;
+      placed.push(hit);
+    }
+    // Validate coalesced cuts per segment: no torn spaced words, and short spaced runs must cover the segment.
+    const bySeg = new Map<number, (typeof placed)[number][]>();
+    for (const item of placed) {
+      const list = bySeg.get(item.seg);
+      if (list === undefined) bySeg.set(item.seg, [item]);
+      else list.push(item);
+    }
+    for (const [s, items] of bySeg) {
+      const segText = segments[s].text;
+      const merged = coalesce(items.map(({ from, to }) => [from, to] as const));
+      if (merged.some(([a, b]) => splitsSpacedWord(segText, a, b))) return null;
+      if (
+        items.some(({ short }) => short) &&
+        (merged.length !== 1 || !coversSegment(segText, merged))
+      ) {
+        return null;
+      }
+    }
+    return placed
+      .map(({ seg, from, to }): Range => [segments[seg].at + from, segments[seg].at + to])
+      .sort((a, b) => a[0] - b[0]);
+  };
+
+  // `below()` + `settle()` places `left-…` in the removed box's band or one or more bands below it.
+  // Prefer the target band and the band right above it, then bands at or above it; only fall back to all bands if a target band is gone.
+  const nearBands = new Set<string>(targetBands);
+  let maxRow = -1;
+  let missingBand = false;
+  for (const id of targetBands) {
+    const row = presentIndex.get(id);
+    if (row === undefined) {
+      missingBand = true;
+      continue;
+    }
+    if (row > maxRow) maxRow = row;
+    if (row > 0) nearBands.add(presentOrder[row - 1]);
+  }
+  const near =
+    targetBands.size === 0
+      ? allSegments
+      : allSegments.filter((seg) => seg.band === "" || nearBands.has(seg.band));
+  const atOrAbove =
+    maxRow < 0
+      ? allSegments
+      : allSegments.filter(
+          (seg) =>
+            seg.band === "" || (presentIndex.get(seg.band) ?? Number.POSITIVE_INFINITY) <= maxRow,
+        );
+  const cuts =
+    pickCuts(near) ?? pickCuts(atOrAbove) ?? (missingBand ? pickCuts(allSegments) : null);
+  if (cuts === null) return text;
+  let out = "";
+  let at = 0;
+  for (const [from, to] of cuts) {
+    out += text.slice(at, from);
+    at = to;
+  }
+  return out + text.slice(at);
+}
+
 /** Does `acts` again on the page `text`, one after another. */
-export function replay(text: string, acts: readonly PageAct[], how: Replay = {}): string {
-  if (acts.length === 0) return text;
+export function replay(given: string, rawActs: readonly PageAct[], how: Replay = {}): string {
+  if (rawActs.length === 0) return given;
+  const acts = withoutSuperseded(rawActs, how);
+  const text = withoutMoved(given, acts, how);
   const lines = readLines(text);
   const start: PageState = { text, lines, doc: assemble(lines, null) };
   const orders = [how.rows, ...acts.map((act) => act.rows?.order)];
@@ -517,6 +751,7 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
   let order: readonly string[] = [];
   let meta = start.doc.meta;
   const words = wordsThere(start, acts, how);
+  const isOfOne = ofOneWriter(acts, how);
   acts.forEach((act, index) => {
     const there = how.isThere?.(index) === true;
     for (const { id, before, after } of act.elements) {
@@ -525,6 +760,11 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
       const known = now.get(id);
       const present = known === undefined ? (start.doc.elements.get(id) ?? null) : known;
       if (there && present === null && how.isErased?.(index, id) === true) continue;
+      if (!start.doc.elements.has(id) && isOfOne(id)) {
+        // A merge tore it. The act shows it whole as its writer had it, with all that others had done to it by then.
+        now.set(id, read(after));
+        continue;
+      }
       now.set(id, again(read(before), read(after), present, words.has(`${index} ${id}`)));
     }
     if (act.rows !== undefined) {

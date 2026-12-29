@@ -297,6 +297,8 @@ objc2-foundation = { workspace = true }
 # `NSWorkspace`, for the name of the program that takes an address
 # (`src/source_ipc.rs`).
 objc2-app-kit = { workspace = true }
+# The Mac's own session: `src/mac_session.rs`.
+objc2-core-graphics = { workspace = true }
 # macOS PDF export (`src/pdf_export.rs`: `WKWebView`, `WKPDFConfiguration`,
 # on the workspace entry).
 objc2-web-kit = { workspace = true }
@@ -324,10 +326,8 @@ objc2-natural-language = { workspace = true }
 # only from `<data_dir>/models`; the fork has no download path. Building it
 # needs Xcode (Swift 6.2+) and fetches FluidAudio through SwiftPM.
 fluidaudio-rs = { path = "../../../tools/fluidaudio-rs" }
-# macOS open-file probe for `keeper-files` release (story 119.1, decision 2
-# (R2), D-42): `libproc` (`proc_listpids`, `proc_pidinfo`, `proc_pidfdinfo`),
-# reached only from `macos_open_probe.rs` with audited function-level
-# `#[allow(unsafe_code)]` entries in `docs/constraints-and-limitations.md`.
+# The raw `fcntl(F_GETFD)` that proves `KEEPER_SHELL_FD` open before any
+# borrow of it (`src/shell_fd.rs`'s audited function), as on Linux.
 libc = "0.2"
 
 # The turn models (Epic 97, D-36): ONNX Runtime, statically linked, reached

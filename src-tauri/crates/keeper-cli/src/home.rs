@@ -150,6 +150,7 @@ pub(crate) mod tests {
                 store: None,
                 delegated_keys: None,
                 program_locators: false,
+                saved_panels_outside: false,
             })
             .collect();
         let mut view = DomainsVm::default();

@@ -107,6 +107,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "savedPanelsOutside": {
+                "description": "Whether its server knows a saved panel for outside content; absent for no,\nand then no panel is saved to its drive.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -191,7 +195,17 @@
               "name": {
                 "type": "string"
               },
+              "unopened": {
+                "description": "Its copy did not open when it was left; absent for no.",
+                "type": "boolean"
+              },
               "unsent": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unsentFiles": {
+                "description": "Changes to files, notes and pages laid by on this device; absent for none.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"

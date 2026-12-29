@@ -158,6 +158,14 @@ impl CompanionHost {
         let _ = self.companion.notices().drives_moved();
     }
 
+    /// The T3 environment the companion is connected to, while it knows one:
+    /// what goes with a conversation T3 named to who draws a panel (A2UI/AD-19).
+    /// It holds nothing of the companion open.
+    pub(crate) fn t3_environment(&self) -> keeper_a2ui::T3Environment {
+        let companion = Arc::downgrade(&self.companion);
+        Arc::new(move || companion.upgrade().and_then(|one| one.environment()))
+    }
+
     pub(crate) fn companion(&self) -> &Arc<Companion> {
         &self.companion
     }
@@ -2331,11 +2339,13 @@ impl Drives for HqDrives {
         let ours = server.is_some_and(|server| {
             FilesRef::new(&server, &drive.domain, &drive.drive).server == drive.server
         });
-        ours && hq
-            .sources()
-            .iter()
-            .any(|source| source.database == drive.domain)
-            && hq.domain_link(&drive.domain).is_none()
+        let is_held = || {
+            let sources = hq.sources();
+            sources.iter().any(|one| one.database == drive.domain)
+        };
+        // A copy that does not open is tried again by itself.
+        ours && (hq.unopened(&drive.domain).is_some()
+            || is_held() && hq.domain_link(&drive.domain).is_none())
     }
 
     fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {

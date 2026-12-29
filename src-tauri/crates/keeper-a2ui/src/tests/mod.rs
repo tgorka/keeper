@@ -3,10 +3,12 @@
 //! benchmark. Shared helpers live here.
 
 mod bench;
+mod copies;
 mod fuzz;
 mod kept;
 #[cfg(feature = "module")]
 mod module;
+mod origin;
 mod saved;
 mod store;
 mod sync;
@@ -79,6 +81,7 @@ pub(crate) fn upsert(surface_id: &str) -> SurfaceUpsertInput {
         state: None,
         send_data_model: None,
         slot: None,
+        origin: None,
     }
 }
 
@@ -104,5 +107,6 @@ pub(crate) fn graph_upsert(surface_id: &str, slot: Option<&str>) -> SurfaceUpser
         state: None,
         send_data_model: None,
         slot: slot.map(str::to_owned),
+        origin: None,
     }
 }

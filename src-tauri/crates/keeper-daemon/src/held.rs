@@ -101,24 +101,58 @@ impl keeper_core_adapter::notes::Shut for NotesDoor {
         vault: &str,
         subfolder: Option<&str>,
         notes: &[&str],
-    ) -> Result<HashSet<String>, String> {
+    ) -> Result<HashSet<String>, keeper_core_adapter::notes::ShutError> {
+        use keeper_core_adapter::notes::ShutError;
         // The window `keeperd` serves holds no domain. Every caller comes through
         // `keeperd` then, whose host looks the answer through by these rows.
         if self.sources.is_empty() || !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
             return Ok(HashSet::new());
         }
-        let (source, drive) = drive_of_vault(&self.server, &self.sources, vault)
-            .ok_or("no drive of this device is this vault")?;
+        let Some((source, drive)) = drive_of_vault(&self.server, &self.sources, vault) else {
+            return Err(ShutError::StillFetching(
+                keeper_private::BEHIND_SENTENCE.to_owned(),
+            ));
+        };
         let resolved = match subfolder.filter(|s| !s.is_empty()) {
             Some(sub) => sub.to_owned(),
-            None => match &self.role_subfolder {
-                Some(lookup) => lookup(&source.database, &drive)?,
-                None => String::new(),
-            },
+            None => {
+                self.door
+                    .ensure_settled(&self.server, source)
+                    .map_err(|error| match error {
+                        keeper_ports::ReplicaError::Remote { code, message, .. }
+                            if code == keeper_private::BEHIND =>
+                        {
+                            ShutError::StillFetching(message)
+                        }
+                        other => ShutError::Other(other.to_string()),
+                    })?;
+                match &self.role_subfolder {
+                    Some(lookup) => lookup(&source.database, &drive).map_err(ShutError::Other)?,
+                    None => String::new(),
+                }
+            }
         };
         self.door
             .notes_left_out(&self.server, source, &drive, &resolved, notes)
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                keeper_ports::ReplicaError::Remote { code, message, .. }
+                    if code == keeper_private::BEHIND =>
+                {
+                    ShutError::StillFetching(message)
+                }
+                other => ShutError::Other(other.to_string()),
+            })
+    }
+
+    fn is_behind(&self, vault: &str) -> bool {
+        if self.sources.is_empty() || !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+            return false;
+        }
+        let Some((source, _)) = drive_of_vault(&self.server, &self.sources, vault) else {
+            return true;
+        };
+        let arrears = source.replica.arrears();
+        arrears.behind || arrears.asking
     }
 }
 
@@ -178,6 +212,9 @@ pub(crate) struct DomainsKey {
     hq: Option<Arc<Hq>>,
     /// The server no longer knows this device: nothing of its files answers.
     removed: bool,
+    /// The general domain is the person's and is not open here, so what the
+    /// others leave out of the search may not be known.
+    is_default_away: bool,
     domains: Vec<HeldKey>,
 }
 
@@ -203,6 +240,7 @@ impl PartialEq for DomainsKey {
     fn eq(&self, other: &Self) -> bool {
         self.server == other.server
             && self.removed == other.removed
+            && self.is_default_away == other.is_default_away
             && match (&self.hq, &other.hq) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -237,9 +275,14 @@ impl DomainsKey {
         domains.sort_by(|a, b| {
             (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
         });
+        let is_away = |hq: &Arc<Hq>| {
+            let mut domains = domains.iter();
+            domains.any(|held| hq.organisation_beside(&held.database).is_err())
+        };
         Self {
             server,
             removed: hq.as_ref().is_some_and(|hq| hq.removed()),
+            is_default_away: hq.as_ref().is_some_and(is_away),
             hq,
             domains,
         }

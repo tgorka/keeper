@@ -4,7 +4,7 @@
  */
 import { A2uiSurface } from "@a2ui/react";
 import { useLayoutEffect } from "react";
-import { A2uiActionPendingContext } from "@/components/a2ui/catalog";
+import { A2uiActionPendingContext, A2uiRestingContext } from "@/components/a2ui/catalog";
 import { A2UI_CATALOG_UNKNOWN_SENTENCE } from "@/components/a2ui/lazy-surface";
 import { SurfaceErrorBoundary } from "@/components/a2ui/surface-error-boundary";
 import { useSurfaceSession } from "@/components/a2ui/surface-session";
@@ -76,7 +76,9 @@ export default function A2uiSurfaceView({
           mirror.recordError(surfaceId, "RENDER_FAILED", error.message);
         }}
       >
-        <A2uiSurface surface={surface} />
+        <A2uiRestingContext.Provider value={entry.unheard}>
+          <A2uiSurface surface={surface} />
+        </A2uiRestingContext.Provider>
       </SurfaceErrorBoundary>
     </A2uiActionPendingContext.Provider>
   );

@@ -23,6 +23,7 @@ pub struct Drive {
     pub source: Source,
     /// The general domain's, for what the drive leaves out ([`crate::left`]).
     pub default: Option<Arc<dyn Replica>>,
+    pub is_default_away: bool,
     pub file: IndexFile,
     pub texts: Arc<dyn Texts>,
     pub encoder: Option<Arc<Encoder>>,
@@ -343,6 +344,7 @@ impl Drive {
             server: domain.server,
             source: domain.source,
             default: domain.default,
+            is_default_away: domain.is_default_away,
             readers: Readers::new(file.clone()),
             file,
             texts: domain.texts,

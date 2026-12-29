@@ -805,6 +805,8 @@ describe("pull request confirmation", () => {
         call: async (operation) => {
           if (operation === "companion.neighbours") return await neighboursCall();
           if (operation === "app.domains") return { domains: [] };
+          // The window follows the companion by itself, and what it reads would take the place of what is set here.
+          if (operation.startsWith("companion.")) return await new Promise(() => {});
           return { of: {}, unread: [] };
         },
         watch: async () => 1,

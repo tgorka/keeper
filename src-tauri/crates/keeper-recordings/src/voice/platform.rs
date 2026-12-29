@@ -33,6 +33,8 @@
 
 use keeper_core::org_account::layout::DeviceClass;
 
+use super::away;
+
 /// What armed listening is on Android, beside the switch and in About — one
 /// sentence for every Android device (AD-169): it names both the device
 /// with an echo canceller and the one without, because which one this is
@@ -79,6 +81,9 @@ pub struct VoicePlatform {
     /// the iOS sentence sitting under a Mac's switch, saying "when iOS ends
     /// the audio session" to somebody holding a MacBook.
     pub limits: &'static str,
+    /// When keeper itself ends listening without the person. `None` where the system does so, or
+    /// nothing listens.
+    pub away: Option<away::Limit>,
 }
 
 impl VoicePlatform {
@@ -105,6 +110,7 @@ impl VoicePlatform {
         voice_download: "download a voice for it under Settings > Accessibility > Spoken Content > Voices",
         full_duplex: true,
         limits: "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked, for 15 minutes; then it stops until you open keeper again. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.",
+        away: Some(away::PHONE),
     };
 
     /// macOS: the Mac. The microphone grant lives in System Settings >
@@ -119,11 +125,10 @@ impl VoicePlatform {
         download: "turn Dictation on and download that language under System Settings > Keyboard > Dictation",
         voice_download: "download a voice for it under System Settings > Accessibility > Spoken Content > System Voice",
         full_duplex: true,
-        // No screen-lock clause: with no `AVAudioSession` there is no
-        // documented macOS rule about a locked screen that this session
-        // verified, and a sentence beside a switch is the wrong place to
-        // guess. What IS known is stated.
-        limits: "Turn listening on while keeper is in front and it keeps listening when another app is in front. It stops when you turn it off, when the system takes the microphone away, or when keeper quits. The microphone indicator in the menu bar stays on the whole time and cannot be hidden, and listening uses battery.",
+        // macOS itself goes on through a locked screen, so the clause is keeper's own rule
+        // ([`away::MAC`]). "Can count": others report macOS to say so; it is not measured here.
+        limits: "Turn listening on while keeper is in front and it keeps listening when another app is in front. It stops while the screen is locked, which a screen saver or a dark display can count as too, and starts again when you are back. It stops when you turn it off, when the system takes the microphone away, or when keeper quits. The microphone indicator in the menu bar stays on the whole time and cannot be hidden, and listening uses battery.",
+        away: Some(away::MAC),
     };
 
     /// Android: the phone or the tablet (Epic 98, story 98.4; AD-414, D-36).
@@ -150,6 +155,7 @@ impl VoicePlatform {
         voice_download: "install a voice for it in the system's text-to-speech settings (Settings > Accessibility > Text-to-speech output on most devices)",
         full_duplex: false,
         limits: ANDROID_LIMITS,
+        away: None,
     };
 
     /// The Android platform a port on a device of `class` answers, where
@@ -187,6 +193,7 @@ impl VoicePlatform {
         // Never shown: a port with no platform refuses before a switch is
         // ever drawn. Present so that every platform answers every question.
         limits: "Listening is not available on this device.",
+        away: None,
     };
 
     /// The sentence beside the switch when a port on this platform could not
@@ -223,11 +230,8 @@ mod tests {
 
     #[test]
     fn an_iphones_sentences_name_the_time_it_listens_without_keeper() {
-        let time = format!(
-            "{} minutes",
-            super::super::away::LISTENS_AWAY.as_secs() / 60
-        );
-        for sentence in [VoicePlatform::IOS.limits, super::super::away::AWAY_TOO_LONG] {
+        let time = format!("{} minutes", away::LISTENS_AWAY.as_secs() / 60);
+        for sentence in [VoicePlatform::IOS.limits, away::PHONE.says] {
             assert!(sentence.contains(&time), "{sentence}");
         }
         let lines = keeper_core::disclosure::IPHONE_LINES;

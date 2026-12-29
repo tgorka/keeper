@@ -139,8 +139,6 @@ pub enum HeadlessError {
     /// This data directory is locked by protection; use [`LockedHeadless`] (D-118).
     Locked,
     State(StateError),
-    /// `a2ui/a2ui.db` did not open.
-    A2ui(String),
     Start(StartError),
     /// A shell-hosted module of the manifest has no catalogue here.
     NoCatalogue(&'static str),
@@ -153,7 +151,6 @@ impl std::fmt::Display for HeadlessError {
             Self::Embedded => f.write_str("daemon mode is off for this data directory"),
             Self::Locked => f.write_str("keeper's data on this device is locked"),
             Self::State(error) => write!(f, "wire/state.db: {error}"),
-            Self::A2ui(error) => write!(f, "{A2UI_DB}: {error}"),
             Self::Start(error) => write!(f, "keeper's modules did not start: {error}"),
             Self::NoCatalogue(module) => write!(f, "no catalogue for module {module}"),
             Self::Serve(error) => write!(f, "keeper's socket did not start: {error}"),
@@ -372,6 +369,14 @@ impl Facts for BoundFacts {
     }
 }
 
+#[cfg(feature = "native-kce")]
+fn no_context(why: keeper_hq_client::kce::NoAnswer) -> keeper_wire::NoContext {
+    match why {
+        keeper_hq_client::kce::NoAnswer::StillFetching => keeper_wire::NoContext::StillFetching,
+        keeper_hq_client::kce::NoAnswer::Unavailable => keeper_wire::NoContext::Unavailable,
+    }
+}
+
 impl WireHost for DaemonHost {
     fn policy(&self) -> WirePolicy {
         self.store.policy()
@@ -401,7 +406,7 @@ impl WireHost for DaemonHost {
         place: &keeper_runtime_api::Addressed,
         input: &serde_json::Value,
         changes: bool,
-    ) -> bool {
+    ) -> Result<bool, keeper_runtime_api::Unsettled> {
         if let keeper_runtime_api::Addressed::Vault(vault) = place {
             // Plain local-only vaults (not backed by a synced drive) have no
             // graph nodes or drive folders; the shell's OpenVaults enforces
@@ -409,19 +414,32 @@ impl WireHost for DaemonHost {
             // (`files-*`) always go through the live host and fail closed if
             // unbound or unreadable.
             if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
-                return false;
+                return Ok(false);
             }
         }
         self.live().names_private(place, input, changes)
+    }
+    fn settled(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        was: Option<&keeper_runtime_api::Settled>,
+        patience: std::time::Duration,
+    ) -> Result<keeper_runtime_api::Settled, keeper_runtime_api::Unsettled> {
+        if let keeper_runtime_api::Addressed::Vault(vault) = place {
+            if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+                return Ok(keeper_runtime_api::Settled::nothing());
+            }
+        }
+        self.live().settled(place, was, patience)
     }
     fn without_private(
         &self,
         place: &keeper_runtime_api::Addressed,
         answer: serde_json::Value,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<Option<serde_json::Value>, keeper_runtime_api::Unsettled> {
         if let keeper_runtime_api::Addressed::Vault(vault) = place {
             if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
-                return Some(answer);
+                return Ok(Some(answer));
             }
         }
         self.live().without_private(place, answer)
@@ -794,7 +812,8 @@ fn modules(
         Arc::new(
             keeper_a2ui::A2uiModule::opening_shared(a2ui_store)
                 .with_shared_failure(a2ui_failed)
-                .with_owner(a2ui_owner),
+                .with_owner(a2ui_owner)
+                .with_t3_environment(inner.companion.t3_environment()),
         ),
         // Story E05 S2 (D-1): the window's Hq-backed features, the person's
         // over the pair alone (every operation `decide` or `secret`).
@@ -906,7 +925,7 @@ struct A2uiOwned {
 /// side, the windows keeperd started have [`WINDOW_EXIT_WITHIN`], and the stores close.
 /// Of those the inner core and the A2UI opening ([`A2UI_STOP_WAIT`]) with
 /// [`A2UI_FLUSH`] behind them go beside the uploads, the drives and the index
-/// ([`UPLOAD_STOP_WAIT`]); then come [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`]. A stage
+/// ([`UPLOAD_STOP_WAIT`]) with [`FILES_END_WITHIN`] behind them; then come [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`]. A stage
 /// cut short only keeps the lock.
 pub const STOP_WITHIN: Duration = Duration::from_secs(40);
 
@@ -947,6 +966,12 @@ async fn flush_a2ui<T: Send + 'static, E: Send + 'static>(
 /// it), within [`STOP_WITHIN`].
 const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
 
+/// How long the stop waits for the disks to take what keeper wrote in the drives'
+/// folders ([`crate::drives::end_whole`]): this long at least, and longer where the
+/// uploads and the drives have left it time.
+const FILES_END_WITHIN: Duration = Duration::from_secs(2);
+const FILES_END_AT_MOST: Duration = Duration::from_secs(5);
+
 /// How long the stop waits for the agents server to close its replicas
 /// before it hands back the lock. Past it the stop goes on, and the lock is
 /// kept until the process exits (a replica's own thread may still hold its
@@ -967,16 +992,17 @@ const UPLOAD_STOP_WAIT: Duration = Duration::from_secs(10);
 const A2UI_FLUSH: Duration = Duration::from_secs(2);
 
 /// Open the A2UI store into `owned.store` (KD/AD-11): at once, local only,
-/// with no `a2ui.sync_target` set (`Err` fails the start); with one set, in
-/// the background, through the target's domain once keeperd's `Hq` links it
-/// within [`crate::a2ui_sync::LINK_WAIT`], else local only with one warning
-/// (E05-REQ-11).
+/// with no `a2ui.sync_target` set; with one set, in the background, through the
+/// target's domain once keeperd's `Hq` links it within
+/// [`crate::a2ui_sync::LINK_WAIT`], else local only with one warning
+/// (E05-REQ-11). A store that does not open, one of a newer keeper above all, stops
+/// no start: `a2ui.*` answers `a2ui_store_failed` and the rest of keeperd runs.
 fn open_a2ui(
     data_dir: &Path,
     store: &Arc<StateStore>,
     hq: Option<&DaemonHq>,
     owned: &Arc<A2uiOwned>,
-) -> Result<(), HeadlessError> {
+) {
     let settings = keeper_a2ui::SyncSettings::parse(store.a2ui_sync().0.as_deref(), None);
     let hq = hq.map(DaemonHq::hq);
     let owner = crate::desktop::typed_owner_provider(
@@ -994,10 +1020,14 @@ fn open_a2ui(
             Arc::new(keeper_a2ui::SystemClock),
             None,
             owner,
-        )
-        .map_err(|error| HeadlessError::A2ui(error.to_string()))?;
-        let _ = owned.store.set(composed.store);
-        return Ok(());
+        );
+        match composed {
+            Ok(composed) => {
+                let _ = owned.store.set(composed.store);
+            }
+            Err(error) => did_not_open(owned, &error),
+        }
+        return;
     }
     let (dir, state, running) = (data_dir.to_path_buf(), Arc::clone(store), Arc::clone(owned));
     let task = tokio::spawn(async move {
@@ -1051,11 +1081,7 @@ fn open_a2ui(
         let composed = match opened {
             Ok(Some(Ok(composed))) => composed,
             Ok(None) => return,
-            Ok(Some(Err(error))) => {
-                running.failed.store(true, Ordering::Release);
-                tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store did not open; agents cannot draw surfaces");
-                return;
-            }
+            Ok(Some(Err(error))) => return did_not_open(&running, &error),
             Err(error) => {
                 running.failed.store(true, Ordering::Release);
                 tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store's opening did not finish");
@@ -1085,7 +1111,12 @@ fn open_a2ui(
         }
     });
     *owned.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
-    Ok(())
+}
+
+/// Go on without agents' surfaces, and say why in the log.
+fn did_not_open(owned: &A2uiOwned, error: &keeper_a2ui::A2uiError) {
+    owned.failed.store(true, Ordering::Release);
+    tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store did not open; agents cannot draw surfaces");
 }
 
 /// How keeperd was started, and what it owns: whether `daemon.mode` must say
@@ -1471,7 +1502,7 @@ impl Headless {
             backend: Mutex::new(None),
             stopping: watch::channel(false).0,
         });
-        open_a2ui(&data_dir, &store, hq.as_ref(), &a2ui)?;
+        open_a2ui(&data_dir, &store, hq.as_ref(), &a2ui);
         // Story E05 S2 (D-3, the security review): in daemon mode keeperd's
         // `wire/state.db` holds the agents server's settings and nothing the
         // window reports at its attach changes them (its `keeper.db` may be
@@ -1494,7 +1525,9 @@ impl Headless {
             file_set,
         );
         if let Some(hq_ref) = hq.as_ref() {
-            window_host = window_host.with_subject_reader(hq_ref.subject_reader());
+            window_host = window_host
+                .with_subject_reader(hq_ref.subject_reader())
+                .with_retry_wake(hq_ref.retry_waker());
         }
         let window_host = Arc::new(window_host);
         let window = WindowModule::new(
@@ -1597,10 +1630,41 @@ impl Headless {
                 let link = backend.domain_link(&scope.domain)?;
                 (link.server == scope.server).then_some((link.server, link.source))
             };
-            if let Some(context) = keeper_hq_client::kce::Context::configured(source) {
+            let (settings, host) = (Arc::clone(&store), wire.clone());
+            let marks = move |was: Option<&keeper_hq_client::kce::Mark>, patience| {
+                let policy = settings.policy();
+                let [scope] = policy.domains.as_slice() else {
+                    return None;
+                };
+                let was = was.map(|was| keeper_runtime_api::Settled {
+                    what: Arc::clone(&was.what),
+                    is_broken: false,
+                });
+                let settled = host.settled_in(scope, was.as_ref(), patience).ok()?;
+                // A domain that is not bound yet says nothing of what is marked in it.
+                let left_out = settled.what.downcast_ref::<keeper_private::LeftOut>()?;
+                Some(keeper_hq_client::kce::Mark {
+                    digest: left_out.digest(),
+                    what: Arc::clone(&settled.what),
+                })
+            };
+            let (settings_filter, host_filter) = (Arc::clone(&store), wire.clone());
+            let without = move |answer: serde_json::Value| {
+                let policy = settings_filter.policy();
+                let [scope] = policy.domains.as_slice() else {
+                    return Err(keeper_hq_client::kce::NoAnswer::Unavailable);
+                };
+                match host_filter.without_private_in(scope, answer) {
+                    Ok(filtered) => Ok(filtered),
+                    Err(_) => Err(keeper_hq_client::kce::NoAnswer::StillFetching),
+                }
+            };
+            if let Some(context) =
+                keeper_hq_client::kce::Context::configured_with_filter(source, marks, without)
+            {
                 keeper_wire::with_context(catalogue, move || {
                     let mut session = context.session();
-                    Box::new(move |op, input| session.call(op, input))
+                    Box::new(move |op, input| session.call(op, input).map_err(no_context))
                 })
             } else {
                 catalogue
@@ -1918,10 +1982,12 @@ impl Headless {
             // exits (INV-1), and keeperd lets its runtime go at once.
             inner_quit.send_replace(true);
             let panels = stop_panels(deadline, inner_tasks, &a2ui);
+            let ends = hq.as_ref().map(DaemonHq::hq);
             let drivers = stop_drivers_with(
                 deadline,
                 driver_wait,
                 drives,
+                ends,
                 &window_host,
                 &subscriptions,
                 || stop_search(inner),
@@ -2067,11 +2133,14 @@ struct DriversStop {
 /// close. One still running past the bound keeps the data directory's lock until keeperd
 /// exits. The drives' drivers and `Core::stop_search` (search index + private warmer)
 /// end alongside within the same bound; if `stop_search` does not confirm join, replica
-/// teardown is skipped and the lock stays held until keeperd exits.
+/// teardown is skipped and the lock stays held until keeperd exits. Then, whether the
+/// search has joined or not, the disks take what keeper wrote in the drives' folders of
+/// `ends`, and that is noted.
 async fn stop_drivers_with<S>(
     deadline: tokio::time::Instant,
     bound: Duration,
     drives: Arc<Drives>,
+    ends: Option<Arc<keeper_hq_client::Hq>>,
     window_host: &WindowHost,
     subscriptions: &Subscriptions,
     stop_search: S,
@@ -2082,6 +2151,7 @@ where
     subscriptions.end_all();
     window_host.uploads().cancel_all();
     let by = until(deadline, bound);
+    let files_by = until(deadline, bound + FILES_END_WITHIN);
     let search = stop_search();
     let (uploads_stopped, drives_stopped, search_result) = tokio::join!(
         async {
@@ -2121,8 +2191,20 @@ where
     if !drives_stopped {
         tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
     }
+    let mut still_running = !uploads_stopped || !drives_stopped || !search_joined;
+    // Only what has ended can be whole: an upload or a drives pass still at work may write
+    // in the folders. The search writes nothing there.
+    if let Some(ends) = ends.filter(|_| uploads_stopped && drives_stopped) {
+        let left = files_by.saturating_duration_since(tokio::time::Instant::now());
+        let within = left.min(FILES_END_AT_MOST);
+        let whole = tokio::task::spawn_blocking(move || crate::drives::end_whole(&ends, within));
+        if tokio::time::timeout_at(files_by, whole).await.is_err() {
+            tracing::warn!(target: "keeper::daemon", "files: the disks did not take all in time; the next start of the system looks at the files");
+            still_running = true;
+        }
+    }
     DriversStop {
-        still_running: !uploads_stopped || !drives_stopped || !search_joined,
+        still_running,
         search_joined,
     }
 }
@@ -2671,15 +2753,16 @@ mod flush_tests {
     use std::time::Duration;
 
     use super::{
-        flush_a2ui, Flushed, A2UI_FLUSH, A2UI_STOP_WAIT, FRONT_WITHIN, HQ_STOP_WITHIN,
-        SETTLE_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT, WINDOW_EXIT_WITHIN,
+        flush_a2ui, Flushed, A2UI_FLUSH, A2UI_STOP_WAIT, FILES_END_WITHIN, FRONT_WITHIN,
+        HQ_STOP_WITHIN, SETTLE_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT, WINDOW_EXIT_WITHIN,
     };
 
     /// Every stage at its longest, in the order the stop runs them, is inside the whole
     /// bound: none is left without its time because another took all of its own.
     #[test]
     fn every_stage_of_a_stop_has_its_time_whatever_the_others_take() {
-        let before_the_replicas = (A2UI_STOP_WAIT + A2UI_FLUSH).max(UPLOAD_STOP_WAIT);
+        let before_the_replicas =
+            (A2UI_STOP_WAIT + A2UI_FLUSH).max(UPLOAD_STOP_WAIT + FILES_END_WITHIN);
         let stores = before_the_replicas + HQ_STOP_WITHIN + SETTLE_WITHIN;
         assert!(FRONT_WITHIN + stores.max(WINDOW_EXIT_WITHIN) <= STOP_WITHIN);
     }

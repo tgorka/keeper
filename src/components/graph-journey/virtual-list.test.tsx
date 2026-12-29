@@ -5,6 +5,7 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isUnseen, SEEN_MS } from "./came";
 import { heldTop, MAX_MOUNTED, rowsOf, VirtualList } from "./virtual-list";
 
 const ROWS = Array.from({ length: 97 }, (_, i) => ({ id: `r${i}`, title: `Row ${i + 1}` }));
@@ -343,5 +344,73 @@ describe("heldTop", () => {
 
   it("holds the last row when it alone fills the view", () => {
     expect(top(of(["a", "b"], [50, 900]), of(["x", "a", "b"], [70, 50, 900]), 300)).toBe(370);
+  });
+});
+
+describe("click guard on list changes", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("marks rows unseen when items arrive into an empty list", () => {
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(1_000);
+    const { rerender } = render(<List items={[]} />);
+    vi.advanceTimersByTime(SEEN_MS + 100);
+    rerender(<List items={ROWS.slice(0, 2)} />);
+    const first = screen.getByRole("button", { name: "Row 1" });
+    expect(isUnseen(first, performance.now())).toBe(true);
+    vi.advanceTimersByTime(SEEN_MS + 60);
+    expect(isUnseen(first, performance.now())).toBe(false);
+  });
+
+  it("guards a row appended into visible empty space without blocking stationary rows above it", () => {
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(1_000);
+    const { rerender } = render(<List items={ROWS.slice(0, 2)} />);
+    vi.advanceTimersByTime(SEEN_MS + 100);
+    rerender(<List items={ROWS.slice(0, 3)} />);
+    expect(isUnseen(screen.getByRole("button", { name: "Row 1" }), performance.now())).toBe(false);
+    expect(isUnseen(screen.getByRole("button", { name: "Row 3" }), performance.now())).toBe(true);
+  });
+
+  it("does not crash when a row appends into visible space while scrollTop sits within 1 px ahead", () => {
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(1_000);
+    const { rerender } = render(<List items={ROWS.slice(0, 2)} />);
+    vi.advanceTimersByTime(SEEN_MS + 100);
+    const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
+    scroller.scrollTop = 1;
+    rerender(<List items={ROWS.slice(0, 3)} />);
+    expect(isUnseen(screen.getByRole("button", { name: "Row 1" }), performance.now())).toBe(false);
+    expect(isUnseen(screen.getByRole("button", { name: "Row 3" }), performance.now())).toBe(true);
+  });
+
+  it("marks the list unseen when its top shifts without resizing", () => {
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(1_000);
+    let boxTop = 100;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      () =>
+        ({
+          top: boxTop,
+          bottom: boxTop + 120,
+          left: 0,
+          right: 300,
+          width: 300,
+          height: 120,
+          x: 0,
+          y: boxTop,
+          toJSON: () => ({}),
+        }) as DOMRect,
+    );
+    const items = ROWS.slice(0, 3);
+    const { rerender } = render(<List items={items} />);
+    vi.advanceTimersByTime(SEEN_MS + 100);
+    expect(isUnseen(screen.getByRole("button", { name: "Row 1" }), performance.now())).toBe(false);
+    boxTop = 148;
+    rerender(<List items={items} />);
+    expect(isUnseen(screen.getByRole("button", { name: "Row 1" }), performance.now())).toBe(true);
   });
 });

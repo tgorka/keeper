@@ -109,7 +109,12 @@ impl Args {
             Err(error)
                 if matches!(
                     error.reason.as_deref(),
-                    Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+                    Some(
+                        keeper_wire_api::STATE_LOCKED
+                            | keeper_wire_api::STATE_RECOVERY
+                            | keeper_private::BEHIND
+                            | "marks_moved"
+                    )
                 ) =>
             {
                 return CallOutcome::Protection(crate::modes::Refusal::from_wire(error));

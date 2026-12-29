@@ -46,7 +46,6 @@ use keeper_runtime_api::{
     Read, SlotDecl, Write,
 };
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
 
 use crate::readonly::Writes;
 use crate::tree::{is_for_logs, Listed};
@@ -319,6 +318,11 @@ pub struct FilesModule {
     /// block reads behind active uploads; enabled only for standalone one-shot
     /// `keeper-cli` invocations that close the replica immediately on return.
     flush_on_read: bool,
+    /// Whether write-verb maintenance (`flushed`, `flush_error`,
+    /// `round_error`) is filtered and sanitized through [`Self::door`] even for
+    /// local callers (standalone `keeper-cli`, where local dispatch stands in
+    /// for a restricted CLI invocation).
+    restrict_maintenance: bool,
     /// What stands between these drives and whoever is not the person.
     door: Door,
 }
@@ -334,6 +338,7 @@ impl FilesModule {
             editing: false,
             text_access: None,
             flush_on_read: false,
+            restrict_maintenance: false,
             door: Door::unread(),
         }
     }
@@ -368,6 +373,15 @@ impl FilesModule {
     #[must_use]
     pub fn flush_on_read(mut self) -> Self {
         self.flush_on_read = true;
+        self
+    }
+
+    /// Filter and sanitize write-verb maintenance output (`flushed`,
+    /// `flush_error`, `round_error`) through [`Self::door`] even for
+    /// local callers (used by standalone `keeper-cli`).
+    #[must_use]
+    pub fn restrict_maintenance(mut self) -> Self {
+        self.restrict_maintenance = true;
         self
     }
 
@@ -492,6 +506,7 @@ pub fn code_of(error: &FilesError) -> String {
         FilesError::Changed { .. } => "files.changed".to_owned(),
         FilesError::Exists(_) => "files.exists".to_owned(),
         FilesError::NoFileList(_) => "no_file_list".to_owned(),
+        FilesError::Private => keeper_private::CODE.to_owned(),
     }
 }
 
@@ -528,6 +543,158 @@ pub fn failure_answer(error: &FilesError) -> Value {
     answer
 }
 
+/// What a caller hears where another part of keeper had the files store for too long.
+pub const BUSY_SENTENCE: &str = "keeper was busy with its files; try again";
+
+/// Sanitized error document for maintenance operations (`flush`, `on_round`)
+/// that run on the unfiltered store when answering a restricted view.
+/// Preserves [`FilesError::Private`] verbatim and replaces all other error
+/// messages and details with generic non-identifying text carrying only the
+/// stable error code.
+#[must_use]
+pub fn restricted_maintenance_failure(error: &FilesError) -> Value {
+    if matches!(error, FilesError::Private) {
+        return failure_answer(error);
+    }
+    let code = code_of(error);
+    let sentence = match error {
+        FilesError::Offline(_) => "offline",
+        FilesError::Unanswered(_) => "sent; no receipt yet",
+        FilesError::Storage(why) if why == crate::local::store::BUSY_STORE => BUSY_SENTENCE,
+        FilesError::Storage(_) => "local storage operation failed",
+        FilesError::Row(_) => "replica row could not be read",
+        FilesError::Marked(_) => "file mark prevented update",
+        FilesError::Local(keeper_files_api::local::LocalRefusal::Looking { .. }) => {
+            "the drive is still being checked after a stop"
+        }
+        FilesError::Local(keeper_files_api::local::LocalRefusal::NoFolder { .. }) => {
+            "no folder is bound for the drive"
+        }
+        FilesError::Local(keeper_files_api::local::LocalRefusal::Left { .. }) => {
+            keeper_files_api::local::LEFT_SENTENCE
+        }
+        FilesError::Local(_) => "local files operation refused",
+        FilesError::Declined(_) => "release declined by drive mode",
+        _ => "files operation failed",
+    };
+    json!({"ok": false, "code": code, "error": sentence})
+}
+
+/// Sanitized error document for a restricted-view command failure.
+/// Preserves [`FilesError::Private`] verbatim, strips raw `Storage`, `Row`,
+/// and `Marked` error strings that may embed local paths or entry identifiers,
+/// and leaves structured command refusals intact for caller filtering.
+#[must_use]
+pub fn restricted_command_failure(error: &FilesError) -> Value {
+    match error {
+        FilesError::Private => failure_answer(error),
+        FilesError::Storage(_) | FilesError::Row(_) | FilesError::Marked(_) => {
+            restricted_maintenance_failure(error)
+        }
+        _ => failure_answer(error),
+    }
+}
+
+/// Generic non-identifying sentence for a maintenance error code when
+/// sanitizing a serialized maintenance error object at a restricted boundary.
+fn restricted_sentence_for_code(code: &str) -> &'static str {
+    match code {
+        "offline" => "offline",
+        "unanswered" => "sent; no receipt yet",
+        "storage" => "local storage operation failed",
+        "row" => "replica row could not be read",
+        "marked" => "file mark prevented update",
+        "local" => "local files operation refused",
+        "declined" => "release declined by drive mode",
+        _ => "files operation failed",
+    }
+}
+
+/// Sanitize a single maintenance error JSON value (`flush_error`,
+/// `round_error`, `flushError`, `roundError`) at a restricted boundary so
+/// unverified storage, conflict, or row strings cannot carry hidden filenames
+/// or entry identifiers, while preserving explicit `private` refusals
+/// verbatim.
+fn sanitize_maintenance_error_entry(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let code = map.get("code").and_then(Value::as_str).map(str::to_owned);
+            if code.as_deref() == Some(keeper_private::CODE) {
+                map.clear();
+                map.insert("ok".to_owned(), Value::Bool(false));
+                map.insert(
+                    "code".to_owned(),
+                    Value::String(keeper_private::CODE.to_owned()),
+                );
+                map.insert(
+                    "error".to_owned(),
+                    Value::String(keeper_private::SENTENCE.to_owned()),
+                );
+                return;
+            }
+            let code = code.unwrap_or_else(|| "storage".to_owned());
+            let sentence = restricted_sentence_for_code(&code);
+            map.clear();
+            map.insert("ok".to_owned(), Value::Bool(false));
+            map.insert("code".to_owned(), Value::String(code));
+            map.insert("error".to_owned(), Value::String(sentence.to_owned()));
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_maintenance_error_entry(item);
+            }
+        }
+        Value::String(_) => {
+            *value = Value::String("maintenance operation failed".to_owned());
+        }
+        _ => {}
+    }
+}
+
+/// Walk a restricted operation reply and sanitize any attached maintenance
+/// error fields (`flush_error`, `round_error`, `flushError`, `roundError`)
+/// so background flush or round failures never carry raw filenames or entry
+/// identifiers across a restricted boundary.
+pub fn sanitize_restricted_maintenance_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "flush_error" | "round_error" | "flushError" | "roundError"
+                ) {
+                    sanitize_maintenance_error_entry(val);
+                } else {
+                    sanitize_restricted_maintenance_value(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_restricted_maintenance_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sanitize a restricted [`OpError`] returned across a restricted boundary:
+/// preserves explicit `private` refusals verbatim and replaces raw `storage`,
+/// `row`, and `marked` messages with generic non-identifying sentences.
+#[must_use]
+pub fn sanitize_restricted_op_error(mut error: OpError) -> OpError {
+    if error.reason == keeper_private::CODE {
+        error.detail = keeper_private::SENTENCE.to_owned();
+        error.data = None;
+        return error;
+    }
+    if matches!(error.reason.as_str(), "storage" | "row" | "marked") {
+        error.detail = restricted_sentence_for_code(&error.reason).to_owned();
+        error.data = None;
+    }
+    error
+}
+
 /// `error` as an operation's error: its reason is the code 116.4's verbs
 /// printed, its detail their sentence, and its data their structured
 /// `detail`, so the command line prints the same JSON (123.7).
@@ -546,7 +713,7 @@ pub fn op_error(error: &FilesError) -> OpError {
             ErrorCode::Unavailable
         }
         FilesError::Replica(ReplicaError::Remote { code, .. })
-            if code == keeper_private::UNREAD =>
+            if code == keeper_private::UNREAD || code == keeper_private::BEHIND =>
         {
             ErrorCode::Unavailable
         }
@@ -556,6 +723,7 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Labelled(_)
         | FilesError::Marked(_)
         | FilesError::NoFileList(_)
+        | FilesError::Private
         | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
             ErrorCode::Refused
         }
@@ -567,6 +735,11 @@ pub fn op_error(error: &FilesError) -> OpError {
     let detail = match error {
         FilesError::Replica(ReplicaError::Rejected { code, message })
             if code == keeper_private::CODE =>
+        {
+            message.clone()
+        }
+        FilesError::Replica(ReplicaError::Remote { code, message, .. })
+            if code == keeper_private::BEHIND =>
         {
             message.clone()
         }
@@ -874,34 +1047,9 @@ fn wire_proposal_bound(content: Option<&str>) -> Result<(), OpError> {
     Ok(())
 }
 
-fn storage(error: &std::io::Error) -> OpError {
-    OpError::new(ErrorCode::Internal, "storage", error.to_string())
-}
-
-/// Inline bytes kept in the domain's cache under their content id, where
-/// the cache keeps a body: a put queued while offline finds them there at
-/// its flush. Written beside it, then renamed into place. A body that is there
-/// already may be one nobody needs ([`Files::tidy`]): it is the put's first, and
-/// only then looked for.
+/// Inline bytes kept where a queued put finds them ([`Files::stage_bytes`]).
 fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
-    let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
-    let path = files.cache().path(&content_id).map_err(|e| op_error(&e))?;
-    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    files
-        .local_store()
-        .forget_brought(&content_id)
-        .map_err(|e| op_error(&e))?;
-    if let Some(kept) = files
-        .cache()
-        .valid(&content_id, size)
-        .map_err(|e| op_error(&e))?
-    {
-        return Ok(kept);
-    }
-    let staging = path.with_extension("inline");
-    std::fs::write(&staging, bytes).map_err(|e| storage(&e))?;
-    std::fs::rename(&staging, &path).map_err(|e| storage(&e))?;
-    Ok(path)
+    files.stage_bytes(bytes).map_err(|e| op_error(&e))
 }
 
 /// Where a put's bytes are read from: its local file (the device's own
@@ -1099,7 +1247,7 @@ pub fn call(
         Ok(reports) => {
             let told = reports
                 .iter()
-                .filter(|report| !logs.contains(&report.request_id));
+                .filter(|report| !logs.contains(&report.waited_as));
             (told.map(put_answer).collect::<Vec<_>>(), None)
         }
         Err(e) => (Vec::new(), Some(failure_answer(&e))),
@@ -1117,6 +1265,94 @@ pub fn call(
         answer["round_error"] = failure_answer(&error);
     }
     Ok(answer)
+}
+
+/// Restricted counterpart of [`call`] for wire callers and restricted CLI
+/// compositions: runs maintenance (`flush`, `on_round_after_flush`) and `verb`
+/// on the full `maintenance` handle while filtering `flushed` through `view`
+/// and sanitizing any `flush_error`, `round_error`, or unverified command
+/// error.
+fn call_restricted(
+    maintenance: &Files,
+    view: &Files,
+    verb: impl FnOnce(&Files) -> Result<Value, OpError>,
+) -> Result<Value, OpError> {
+    // A log that goes with them is told to nobody (D-94), and a restricted
+    // view sees only puts its replica lets out.
+    read_what_waits(maintenance, view);
+    let visible_ids: HashSet<String> = view
+        .pending()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|put| !is_for_logs(&put.drive))
+        .map(|put| put.request_id)
+        .collect();
+    let (flushed, flush_error) = match maintenance.flush() {
+        Ok(reports) => (told_of(maintenance, view, &reports, &visible_ids), None),
+        Err(e) => (Vec::new(), Some(restricted_maintenance_failure(&e))),
+    };
+    let at = json!(view.at());
+    let round = maintenance.on_round_after_flush();
+    let mut answer = verb(maintenance).map_err(sanitize_restricted_op_error)?;
+    answer["at"] = at;
+    answer["flushed"] = json!(flushed);
+    if let Some(flush_error) = flush_error {
+        answer["flush_error"] = flush_error;
+    }
+    // What it did is about files nobody asked for here, and a number tells of them, too.
+    if let Err(error) = round {
+        answer["round_error"] = restricted_maintenance_failure(&error);
+    }
+    Ok(answer)
+}
+
+/// Where another device changed a file whose save waits here, nobody may have read its new text
+/// yet, and the door of `view` would leave that save out, and so what becomes of it: the texts
+/// are read for a moment. What cannot be read now stays left out.
+pub fn read_what_waits(maintenance: &Files, view: &Files) {
+    let Some(door) = &view.door else { return };
+    let waits = maintenance.pending().unwrap_or_default();
+    if waits.is_empty() {
+        return;
+    }
+    let files: Vec<Value> = waits
+        .iter()
+        .map(|put| json!([put.entry_id(), put.conflict_of]))
+        .collect();
+    let waits = json!({ "flushed": files });
+    if let Err(error) = door.read_sent(&maintenance.at.server, &maintenance.source, &waits) {
+        tracing::debug!(%error, "files: what waits could not be read for the door");
+    }
+}
+
+/// What `view` hears of `reports`: of the puts it could see wait (`visible`, by the request they
+/// waited under), and through a door only what that lets out. Nobody has read yet what was just
+/// sent, a conflict copy above all: it is read for a moment first.
+fn told_of(
+    maintenance: &Files,
+    view: &Files,
+    reports: &[PutReport],
+    visible: &HashSet<String>,
+) -> Vec<Value> {
+    let reports = reports.iter();
+    let mut told: Vec<Value> = reports
+        .filter(|report| visible.contains(&report.waited_as))
+        .map(put_answer)
+        .collect();
+    if !view.lesser || told.is_empty() {
+        return told;
+    }
+    if let Some(door) = &view.door {
+        let sent = json!({ "flushed": told });
+        if door
+            .read_sent(&maintenance.at.server, &maintenance.source, &sent)
+            .is_err()
+        {
+            return Vec::new();
+        }
+    }
+    told.retain(|answer| view.source.replica.lets_out(answer).unwrap_or(false));
+    told
 }
 
 /// Fast read wrapper for read-only verbs: never flushes pending puts and never
@@ -1140,40 +1376,67 @@ pub fn call_read(
 
 /// Synchronous-flush variant of [`call_read`] for one-shot standalone CLI
 /// processes ([`FilesModule::flush_on_read`]): flushes pending puts and/or
-/// pending mark-cleanup obligations when either is present (filtering log puts
-/// per D-94) and still skips `files.on_round()`.
+/// pending mark-cleanup obligations on the full `maintenance` handle while
+/// reading and filtering reported flushes through `view`, still skipping
+/// `on_round()`.
 fn call_read_flushing(
-    files: &Files,
+    maintenance: &Files,
+    view: &Files,
     verb: impl FnOnce(&Files) -> Result<Value, OpError>,
 ) -> Result<Value, OpError> {
-    let (flushed, flush_error) = match (files.pending(), files.has_mark_cleanups()) {
+    let (flushed, flush_error) = match (maintenance.pending(), maintenance.has_mark_cleanups()) {
         (Ok(pending), Ok(false)) if pending.is_empty() => (Vec::new(), None),
         (Ok(pending), _) => {
-            // A log that goes with them is told to nobody (D-94).
-            let logs: HashSet<String> = pending
-                .into_iter()
-                .filter(|put| is_for_logs(&put.drive))
-                .map(|put| put.request_id)
-                .collect();
-            match files.flush() {
-                Ok(reports) => {
-                    let told = reports
-                        .iter()
-                        .filter(|report| !logs.contains(&report.request_id));
-                    (told.map(put_answer).collect::<Vec<_>>(), None)
+            // A log that goes with them is told to nobody (D-94), and a
+            // restricted view sees only puts its replica lets out.
+            let visible_ids: HashSet<String> = if view.lesser {
+                read_what_waits(maintenance, view);
+                view.pending()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|put| !is_for_logs(&put.drive))
+                    .map(|put| put.request_id)
+                    .collect()
+            } else {
+                pending
+                    .into_iter()
+                    .filter(|put| !is_for_logs(&put.drive))
+                    .map(|put| put.request_id)
+                    .collect()
+            };
+            match maintenance.flush() {
+                Ok(reports) => (told_of(maintenance, view, &reports, &visible_ids), None),
+                Err(e) => {
+                    let error = if view.lesser {
+                        restricted_maintenance_failure(&e)
+                    } else {
+                        failure_answer(&e)
+                    };
+                    (Vec::new(), Some(error))
                 }
-                Err(e) => (Vec::new(), Some(failure_answer(&e))),
             }
         }
         (Err(e), has_cleanups) => {
-            if !matches!(has_cleanups, Ok(false)) {
-                let _ = files.flush();
+            if matches!(
+                &e,
+                FilesError::Replica(ReplicaError::Remote { code, .. })
+                    if code == keeper_private::BEHIND
+            ) {
+                return Err(op_error(&e));
             }
-            (Vec::new(), Some(failure_answer(&e)))
+            if !matches!(has_cleanups, Ok(false)) {
+                let _ = maintenance.flush();
+            }
+            let error = if view.lesser {
+                restricted_maintenance_failure(&e)
+            } else {
+                failure_answer(&e)
+            };
+            (Vec::new(), Some(error))
         }
     };
-    let at = json!(files.at());
-    let mut answer = verb(files)?;
+    let at = json!(view.at());
+    let mut answer = verb(view)?;
     answer["at"] = at;
     answer["flushed"] = json!(flushed);
     if let Some(flush_error) = flush_error {
@@ -1204,37 +1467,67 @@ impl For {
         Self((!caller.is_local()).then(|| door.clone()))
     }
 
-    /// `files`, read first where `asked` is about one of its folders or files that
-    /// nobody has read yet, and how many of the folder stay unread. Refuses with
-    /// the uniform `private` error when an explicitly requested historical
-    /// revision exists and is private or unreadable.
-    fn open(&self, files: Files, asked: &Asked) -> Result<(Files, Option<u32>), OpError> {
+    fn maintenance(door: &Door, caller: &Caller, restrict_maintenance: bool) -> Self {
+        Self((restrict_maintenance || !caller.is_local()).then(|| door.clone()))
+    }
+
+    /// Prepare `asked` against the full `files`, returning a restricted view
+    /// through the door (when the caller is not local) plus any unread folder
+    /// count while keeping `files` intact for maintenance work such as flushing
+    /// queued puts.
+    fn prepare(
+        &self,
+        files: &Files,
+        asked: &Asked,
+    ) -> Result<(Option<Files>, Option<u32>), OpError> {
         let Some(door) = &self.0 else {
-            return Ok((files, None));
+            return Ok((None, None));
         };
         let mut unread = None;
         match asked {
             Asked::Nothing => {}
             Asked::Folder(at) => {
-                let folder = files
-                    .resolve(at)
-                    .ok()
-                    .filter(|entry| entry.kind == Kind::Dir);
-                let count = folder.and_then(|folder| {
-                    let server = &files.at().server;
-                    door.unread_in(server, &files.source, Some(&folder.id)).ok()
-                });
-                unread = count
-                    .filter(|count| *count > 0)
-                    .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
+                let raw = files.source.clone();
+                let behind = files.view_behind(door);
+                let folder = match behind.resolve(at) {
+                    Ok(entry) if entry.kind == Kind::Dir => Some(entry),
+                    Err(FilesError::Replica(error)) if matches!(&error, ReplicaError::Remote { code, .. } if code == keeper_private::BEHIND) =>
+                    {
+                        return Err(op_error(&FilesError::Replica(error)));
+                    }
+                    _ => None,
+                };
+                if let Some(folder) = folder {
+                    let server = &behind.at().server;
+                    match door.unread_in(server, &raw, Some(&folder.id)) {
+                        Ok(count) if count > 0 => {
+                            unread = Some(u32::try_from(count).unwrap_or(u32::MAX));
+                        }
+                        Err(error) if matches!(&error, ReplicaError::Remote { code, .. } if code == keeper_private::BEHIND) =>
+                        {
+                            return Err(op_error(&FilesError::Replica(error)));
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok((Some(behind), unread));
             }
             Asked::Versions(pairs) => {
                 for (at, first) in pairs {
-                    admit_historical_revisions(&files, door, at, first)?;
+                    admit_historical_revisions(files, door, at, first)?;
                 }
             }
         }
-        Ok((files.behind(door), unread))
+        Ok((Some(files.view_behind(door)), unread))
+    }
+
+    /// `files`, read first where `asked` is about one of its folders or files that
+    /// nobody has read yet, and how many of the folder stay unread. Refuses with
+    /// the uniform `private` error when an explicitly requested historical
+    /// revision exists and is private or unreadable.
+    fn open(&self, files: Files, asked: &Asked) -> Result<(Files, Option<u32>), OpError> {
+        let (view, unread) = self.prepare(&files, asked)?;
+        Ok((view.unwrap_or(files), unread))
     }
 }
 
@@ -1266,9 +1559,18 @@ fn admit_historical_revisions(
     at: &Target,
     first: &[String],
 ) -> Result<(), OpError> {
+    door.ensure_settled(&files.at().server, &files.source)
+        .map_err(|error| op_error(&FilesError::Replica(error)))?;
     let entry = match files.file_ever(at) {
         Ok(entry) => entry,
         Err(error) => {
+            if matches!(
+                &error,
+                FilesError::Replica(ReplicaError::Remote { code, .. })
+                    if code == keeper_private::BEHIND
+            ) {
+                return Err(op_error(&error));
+            }
             tracing::debug!(code = %code_of(&error), "files: older versions were not read");
             return Ok(());
         }
@@ -1276,6 +1578,13 @@ fn admit_historical_revisions(
     let history = match files.versions_and_revisions(&entry, first) {
         Ok(found) => found,
         Err(error) => {
+            if matches!(
+                &error,
+                FilesError::Replica(ReplicaError::Remote { code, .. })
+                    if code == keeper_private::BEHIND
+            ) {
+                return Err(op_error(&error));
+            }
             tracing::debug!(code = %code_of(&error), "files: older versions were not read");
             if !first.is_empty() {
                 return Err(op_error(&error));
@@ -1381,40 +1690,70 @@ async fn opened<F>(
 where
     F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
 {
+    opened_asked(bindings, target, whom, Asked::Nothing, verb).await
+}
+
+async fn opened_asked<F>(
+    bindings: &Arc<Vec<FilesBinding>>,
+    target: DomainTarget,
+    whom: For,
+    asked: Asked,
+    verb: F,
+) -> Result<Value, OpError>
+where
+    F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
+{
     let bindings = Arc::clone(bindings);
     tokio::task::spawn_blocking(move || {
         let binding = chosen(&bindings, &target)?;
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
-        let (files, _) = whom.open(files, &Asked::Nothing)?;
+        let (files, _) = whom.open(files, &asked)?;
         verb(&files)
     })
     .await
     .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
 }
 
-/// [`opened`], `verb` run through [`call`].
+/// [`opened`], `verb` run through [`call`] (or [`call_restricted`] when
+/// `whom` carries a door).
 async fn blocking<F>(
     bindings: &Arc<Vec<FilesBinding>>,
     target: DomainTarget,
     run_round: bool,
+    whom: For,
     verb: F,
 ) -> Result<Value, OpError>
 where
     F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
 {
-    opened(bindings, target, For(None), move |files| {
+    let bindings = Arc::clone(bindings);
+    tokio::task::spawn_blocking(move || {
+        let binding = chosen(&bindings, &target)?;
+        let raw = (binding.open)()
+            .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
+            .without_logs();
         if !run_round {
             // A read on a node must not flush puts left by a previous writer.
-            let mut answer = verb(files)?;
-            answer["at"] = json!(files.at());
+            let mut answer = match &whom.0 {
+                Some(_) => verb(&raw).map_err(sanitize_restricted_op_error)?,
+                None => verb(&raw)?,
+            };
+            answer["at"] = json!(raw.at());
             answer["flushed"] = json!([]);
             return Ok(answer);
         }
-        call(files, verb)
+        match &whom.0 {
+            Some(door) => {
+                let view = raw.view_behind(door);
+                call_restricted(&raw, &view, verb)
+            }
+            None => call(&raw, verb),
+        }
     })
     .await
+    .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
 }
 
 /// [`opened`], `verb` run through [`call_read`] (no synchronous flush, no
@@ -1437,10 +1776,11 @@ where
     let bindings = Arc::clone(bindings);
     let (answer, bg_flush) = tokio::task::spawn_blocking(move || {
         let binding = chosen(&bindings, &target)?;
-        let files = (binding.open)()
+        let raw = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
-        let (files, unread) = whom.open(files, &asked)?;
+        let (view, unread) = whom.prepare(&raw, &asked)?;
+        let reader = view.as_ref().unwrap_or(&raw);
         let verb = move |files: &Files| {
             let mut answer = verb(files)?;
             if let Some(unread) = unread {
@@ -1449,13 +1789,13 @@ where
             Ok::<Value, OpError>(answer)
         };
         if run_round && flush_on_read {
-            return Ok::<_, OpError>((call_read_flushing(&files, verb)?, None));
+            return Ok::<_, OpError>((call_read_flushing(&raw, reader, verb)?, None));
         }
-        let answer = call_read(&files, verb)?;
+        let answer = call_read(reader, verb)?;
         let bg = run_round
-            .then(|| files.claim_background_flush())
+            .then(|| raw.claim_background_flush())
             .flatten()
-            .map(|guard| (files, guard));
+            .map(|guard| (raw, guard));
         Ok::<_, OpError>((answer, bg))
     })
     .await
@@ -1569,16 +1909,23 @@ impl Module for FilesModule {
     fn bind(&self, bindings: &mut Bindings) {
         let run_round = !matches!(self.evidence, Evidence::Node(_));
         let flush_on_read = self.flush_on_read;
+        let restrict_maintenance = self.restrict_maintenance;
         /// Bind `$id` as `$method` (its class's facade): open the asked
-        /// domain and run `$verb` on the decoded input through [`call`].
+        /// domain and run `$verb` on the decoded input through [`call`] (or
+        /// [`call_restricted`] for wire callers / restricted CLI compositions).
         macro_rules! bind {
             ($method:ident, $witness:ty, $id:literal, $input:ty, $verb:path) => {{
                 let held = Arc::clone(&self.bindings);
-                bindings.$method($id, move |_: CallContext<$witness>, input: $input| {
+                let door = self.door.clone();
+                bindings.$method($id, move |ctx: CallContext<$witness>, input: $input| {
                     let held = Arc::clone(&held);
+                    let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                     async move {
                         let target = input.target.clone();
-                        blocking(&held, target, run_round, move |files| $verb(files, &input)).await
+                        blocking(&held, target, run_round, whom, move |files| {
+                            $verb(files, &input)
+                        })
+                        .await
                     }
                 });
             }};
@@ -1632,16 +1979,37 @@ impl Module for FilesModule {
                             return Err(context_unavailable());
                         })?
                         tokio::task::spawn_blocking(move || {
-                            let input: $input = $decode(raw)?;
-                            let binding = chosen(&held, &input.target).ok()?;
-                            let files = (binding.open)().ok()?;
-                            let (files, _) = whom.open(files, &Asked::Nothing).ok()?;
-                            query(&files, &input)
+                            let input: $input = $decode(raw).ok_or_else(context_unavailable)?;
+                            let binding =
+                                chosen(&held, &input.target).map_err(|_| context_unavailable())?;
+                            let files = (binding.open)().map_err(|_| context_unavailable())?;
+                            let gated = whom.0.is_some();
+                            let (files, _) = match whom.open(files, &Asked::Nothing) {
+                                Ok(opened) => opened,
+                                Err(err) if err.reason == keeper_private::BEHIND => return Err(err),
+                                Err(_) => return Err(context_unavailable()),
+                            };
+                            if gated && files.source.replica.arrears().behind {
+                                return Err(OpError::new(
+                                    ErrorCode::Unavailable,
+                                    keeper_private::BEHIND,
+                                    keeper_private::BEHIND_SENTENCE,
+                                ));
+                            }
+                            match query(&files, &input) {
+                                Some(value) => Ok(value),
+                                None if gated && files.source.replica.arrears().behind => {
+                                    Err(OpError::new(
+                                        ErrorCode::Unavailable,
+                                        keeper_private::BEHIND,
+                                        keeper_private::BEHIND_SENTENCE,
+                                    ))
+                                }
+                                None => Err(context_unavailable()),
+                            }
                         })
                         .await
-                        .ok()
-                        .flatten()
-                        .ok_or_else(context_unavailable)
+                        .map_err(|_| context_unavailable())?
                     }
                 });
             }};
@@ -1784,16 +2152,18 @@ impl Module for FilesModule {
             }
         });
         // A wire caller may not directly restore a private or unreadable
-        // historical revision of a currently open file.
+        // historical revision of a currently open file; both `files.restore`
+        // and `files.copy` read history through `Door` for non-local callers.
         let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.restore",
             move |ctx: CallContext<Write>, input: RestoreInput| {
                 let (held, door) = (Arc::clone(&held), door.clone());
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 async move {
                     let dom = input.target.clone();
-                    blocking(&held, dom, run_round, move |files| {
+                    blocking(&held, dom, run_round, whom, move |files| {
                         if wire {
                             let at = target(
                                 input.drive.as_ref(),
@@ -1806,6 +2176,7 @@ impl Module for FilesModule {
                                 &at,
                                 std::slice::from_ref(&input.revision),
                             )?;
+                            return versions::restore(&files.view_behind(&door), &input);
                         }
                         versions::restore(files, &input)
                     })
@@ -1813,7 +2184,26 @@ impl Module for FilesModule {
                 }
             },
         );
-        bind!(write, Write, "files.copy", CopyInput, versions::copy);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
+        bindings.write(
+            "files.copy",
+            move |ctx: CallContext<Write>, input: CopyInput| {
+                let (held, door) = (Arc::clone(&held), door.clone());
+                let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
+                async move {
+                    let target = input.target.clone();
+                    blocking(&held, target, run_round, whom, move |files| {
+                        if wire {
+                            versions::copy(&files.view_behind(&door), &input)
+                        } else {
+                            versions::copy(files, &input)
+                        }
+                    })
+                    .await
+                }
+            },
+        );
         bind_read!(
             "files.old_versions",
             OldVersionsInput,
@@ -1835,7 +2225,7 @@ impl Module for FilesModule {
                     let input: StartRemovalInput =
                         serde_json::from_value(raw).map_err(|e| usage(&e.to_string()))?;
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, For(None), move |files| {
                         versions::start_removal(files, &input)
                     })
                     .await
@@ -1851,17 +2241,18 @@ impl Module for FilesModule {
             review::preview_reversal
         );
         // Only keeper's own window says that its editor wrote the bytes.
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         let editing = self.editing;
         bindings.write(
             "files.put",
             move |ctx: CallContext<Write>, mut input: PutInput| {
                 let held = Arc::clone(&held);
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 input.written &= editing && !wire;
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         put_as(files, &input, wire)
                     })
                     .await
@@ -1872,15 +2263,16 @@ impl Module for FilesModule {
         // A wire caller never moves or deletes a drive's root: named by
         // path it is refused before the write mode (`wire_refuse`); named
         // by its entry id, here, where the replica is read.
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.move",
             move |ctx: CallContext<Write>, input: MoveInput| {
                 let held = Arc::clone(&held);
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         if wire {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;
@@ -1891,15 +2283,16 @@ impl Module for FilesModule {
                 }
             },
         );
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.delete",
             move |ctx: CallContext<Write>, input: DeleteInput| {
                 let held = Arc::clone(&held);
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         if wire {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;
@@ -1912,11 +2305,12 @@ impl Module for FilesModule {
         );
         // A result handed in is a program's: from the socket alone, where the
         // host keeps its place and its sources (D-80).
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.hand_in",
             move |ctx: CallContext<Write>, input: HandInInput| {
                 let held = Arc::clone(&held);
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 let refused = if ctx.caller().is_local() {
                     Err(hand_in::elsewhere())
                 } else {
@@ -1925,7 +2319,7 @@ impl Module for FilesModule {
                 async move {
                     refused?;
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         hand_in::hand_in(files, &input)
                     })
                     .await
@@ -1935,12 +2329,13 @@ impl Module for FilesModule {
         // A wire caller's proposal (`files.propose`, or `files.put`,
         // `files.move` or `files.delete` proposed through it) is bounded
         // before the domain is opened, and never moves or deletes a root.
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.propose",
             move |ctx: CallContext<Write>, input: ProposeInput| {
                 let held = Arc::clone(&held);
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 let bound = if wire {
                     wire_proposal_bound(input.content.as_deref())
                 } else {
@@ -1950,7 +2345,7 @@ impl Module for FilesModule {
                 async move {
                     bound?;
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         if wire && places {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;
@@ -1977,6 +2372,7 @@ impl Module for FilesModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
 
     pub(super) fn context_fixture() -> (
         tempfile::TempDir,
@@ -2163,6 +2559,60 @@ mod tests {
         }
     }
 
+    /// Inline bytes are said to be kept once they are on the disk with their name:
+    /// where that cannot be, the put fails, and no queue speaks of them.
+    #[test]
+    fn inline_bytes_are_on_the_disk_before_they_are_kept() {
+        let (_state, files, _, _) = context_fixture();
+        let kept = files.stage_bytes(b"kept").expect("kept");
+        assert_eq!(std::fs::read(&kept).expect("body"), b"kept");
+        let folder = kept.parent().expect("folder").to_owned();
+        for dir in [folder.as_path(), folder.parent().expect("cache")] {
+            let _fails = crate::local::FailDirSyncGuard::on(dir);
+            // Also the second time, when the body lies there and nobody flushed its name.
+            for _ in 0..2 {
+                assert!(files.stage_bytes(b"not kept").is_err(), "{}", dir.display());
+            }
+        }
+        assert!(files.stage_bytes(b"not kept").is_ok());
+    }
+
+    /// The same text kept twice at one moment: both are told that it is there, and nothing else is
+    /// left beside it.
+    #[test]
+    fn one_text_kept_twice_at_one_moment_is_kept_for_both() {
+        let (_state, files, _, _) = context_fixture();
+        for n in 0..40 {
+            let text = format!("text {n} ").repeat(2_000);
+            let (files, text) = (&files, text.as_bytes());
+            let start = std::sync::Barrier::new(4);
+            let kept: Vec<_> = std::thread::scope(|scope| {
+                let all: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            files.stage_bytes(text)
+                        })
+                    })
+                    .collect();
+                all.into_iter()
+                    .map(|one| one.join().expect("a save"))
+                    .collect()
+            });
+            for path in kept {
+                let path = path.expect("kept");
+                assert_eq!(std::fs::read(&path).expect("body"), text);
+                let beside = std::fs::read_dir(path.parent().expect("folder")).expect("folder");
+                let name =
+                    |item: std::io::Result<std::fs::DirEntry>| item.expect("item").file_name();
+                let left = beside
+                    .map(name)
+                    .filter(|name| name.to_string_lossy().contains("inline"));
+                assert_eq!(left.count(), 0, "nothing half made is left");
+            }
+        }
+    }
+
     /// CR-5: `files.put`'s `to_proposal` over its committed vectors is the
     /// committed output, which, once the dispatcher's fixed fields are
     /// set, is a `files.propose` input; the put's `propose` never travels.
@@ -2328,6 +2778,9 @@ mod tests {
             }
             fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
                 self.inner.granted(table, variable)
+            }
+            fn awaited(&self, unit: &keeper_ports::Unit) -> Result<bool, ReplicaError> {
+                self.inner.awaited(unit)
             }
             fn revoked_units(
                 &self,
@@ -5461,6 +5914,9 @@ mod tests {
             fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
                 self.inner.granted(table, variable)
             }
+            fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+                self.inner.awaited(unit)
+            }
             fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
                 self.inner.revoked_units(base)
             }
@@ -5743,6 +6199,9 @@ mod tests {
             }
             fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
                 self.inner.granted(table, variable)
+            }
+            fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+                self.inner.awaited(unit)
             }
             fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
                 self.inner.revoked_units(base)
@@ -6048,6 +6507,9 @@ mod tests {
                 ) -> Result<Vec<String>, ReplicaError> {
                     self.inner.granted(table, variable)
                 }
+                fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+                    self.inner.awaited(unit)
+                }
                 fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
                     self.inner.revoked_units(base)
                 }
@@ -6151,6 +6613,586 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn read_flushing_behind_door_preserves_hidden_unsure_and_respects_is_behind() {
+        use keeper_ports::{
+            BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+            ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase, WindowState,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use keeper_accounts_api::Role;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::Door as WireDoor;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use tempfile::TempDir;
+
+        use crate::Layout;
+
+        struct BehindReplica {
+            inner: Arc<dyn Replica>,
+            behind: Arc<AtomicBool>,
+        }
+
+        impl Replica for BehindReplica {
+            fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+                self.inner.query(sql, params)
+            }
+            fn query_at(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<(Vec<serde_json::Map<String, Value>>, Option<String>), ReplicaError>
+            {
+                self.inner.query_at(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &WindowBase,
+                units: &[String],
+            ) -> Result<Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn commit_with_blobs_superseding(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner
+                    .commit_with_blobs_superseding(blobs, ops, earlier)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.row_unheard(table, row_id)
+            }
+            fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+                self.inner.awaited(unit)
+            }
+            fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn is_behind(&self) -> bool {
+                self.behind.load(Ordering::SeqCst)
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<CommandResult, ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now();
+            }
+            fn state(&self) -> ReplicaState {
+                self.inner.state()
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+
+        let domain = "alpha";
+        let server_url = "https://hq.example";
+        let server = FilesServer::new(domain);
+        let root = server.create_drive("owner", "main");
+        let secret_bytes = b"---\ntags: [private]\n---\nprivate body\n";
+        let pub_bytes = b"visible body\n";
+        let secret_cid = format!("sha256:{:x}", Sha256::digest(secret_bytes));
+        let pub_cid = format!("sha256:{:x}", Sha256::digest(pub_bytes));
+        let secret_id = server.create_file(
+            "owner",
+            &root,
+            "secret.md",
+            &secret_cid,
+            secret_bytes.len() as u64,
+        );
+        let pub_id = server.create_file("owner", &root, "pub.md", &pub_cid, pub_bytes.len() as u64);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.dev", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.dev") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+        let state = TempDir::new().expect("state");
+        let folder = TempDir::new().expect("folder");
+        let layout = Layout::under(state.path());
+        let behind_flag = Arc::new(AtomicBool::new(false));
+        let wrapped_source = {
+            let base = replica.source(domain);
+            Source {
+                database: base.database,
+                replica: Arc::new(BehindReplica {
+                    inner: base.replica,
+                    behind: Arc::clone(&behind_flag),
+                }),
+                actor: base.actor,
+                client: base.client,
+            }
+        };
+
+        // Bind folder, materialize both files into it (via local cache), and queue both a new
+        // local-only `.md` carrying `#private` (with an ordinary filename, no manifest row) and
+        // a visible queued `.md`.
+        let staged_priv = state.path().join("local-secret.md");
+        let (priv_req_id, priv_entry_id, priv_content_id, vis_req_id) = {
+            let files = Files::new(server_url, wrapped_source.clone(), None, &layout)
+                .expect("files")
+                .without_passes();
+            replica.pull();
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+            files.stage_bytes(secret_bytes).expect("stage secret");
+            files.stage_bytes(pub_bytes).expect("stage pub");
+            files.set_folder("main", folder.path()).expect("set folder");
+            files
+                .materialize(
+                    &Target::Path {
+                        drive: "main".to_owned(),
+                        path: "secret.md".to_owned(),
+                    },
+                    &mut |_| {},
+                )
+                .expect("materialize secret");
+            files
+                .materialize(
+                    &Target::Path {
+                        drive: "main".to_owned(),
+                        path: "pub.md".to_owned(),
+                    },
+                    &mut |_| {},
+                )
+                .expect("materialize pub");
+
+            std::fs::write(&staged_priv, b"ordinary filename with #private content\n")
+                .expect("write local private queued");
+            let priv_put = files
+                .put(
+                    &staged_priv,
+                    &Target::Path {
+                        drive: "main".to_owned(),
+                        path: "local-secret.md".to_owned(),
+                    },
+                    &mut |_| {},
+                )
+                .expect("queue local private put");
+
+            let staged_new = state.path().join("queued.md");
+            std::fs::write(&staged_new, b"new visible edit\n").expect("write queued");
+            let vis_put = files
+                .put(
+                    &staged_new,
+                    &Target::Path {
+                        drive: "main".to_owned(),
+                        path: "queued.md".to_owned(),
+                    },
+                    &mut |_| {},
+                )
+                .expect("queue visible put");
+            assert!(
+                files.local.seen(&secret_id).expect("seen").is_some(),
+                "secret.md must have seen row before stop"
+            );
+            assert!(
+                files.local.row(&secret_id).expect("mat").is_some(),
+                "secret.md must have materialized row before stop"
+            );
+            (
+                priv_put.request_id,
+                priv_put.entry_id,
+                priv_put.content_id,
+                vis_put.request_id,
+            )
+        };
+
+        // Simulate an unclean stop so the next LocalStore::open populates `unsure` + `unwalked`.
+        {
+            let conn = rusqlite::Connection::open(&layout.local_db).expect("db");
+            conn.execute_batch(
+                "DELETE FROM meta WHERE key IN ('ended_whole', 'ending');
+                 INSERT OR REPLACE INTO meta (key, value) VALUES ('run', 'prior-boot-id');",
+            )
+            .expect("simulate unclean stop");
+        }
+
+        let open_source = wrapped_source.clone();
+        let open_layout = layout.clone();
+        let open_files = move || {
+            Files::new(server_url, open_source.clone(), None, &open_layout)
+                .map(Files::without_passes)
+                .map_err(|e| e.to_string())
+        };
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files),
+        }]);
+        let door = module.door(Some(&state.path().join("private.db")));
+        let module = module.behind(door.clone()).flush_on_read();
+
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_runtime, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+
+        // Trigger an indirect CLI read (`files.ls`) while the locally-private queued put is first.
+        let reply = local
+            .relayed(
+                Relayed::Wire(WireDoor::Cli),
+                "files.ls",
+                json!({
+                    "target": {"server": server_url, "domain": domain},
+                    "drive": "main"
+                }),
+            )
+            .await
+            .expect("files.ls");
+        let listed_names: Vec<&str> = reply["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(listed_names.contains(&"pub.md"), "{listed_names:?}");
+        assert!(
+            !listed_names.contains(&"secret.md"),
+            "private file must stay hidden from files.ls: {listed_names:?}"
+        );
+        let flushed_text = reply["flushed"].to_string();
+        assert!(
+            !flushed_text.contains(&priv_req_id)
+                && !flushed_text.contains(&priv_entry_id)
+                && !flushed_text.contains(&priv_content_id),
+            "locally-private queued .md must not appear in reply.flushed: {reply}"
+        );
+
+        // Remove the locally-private queued source so the next flush drops it as SourceGone
+        // (must still stay omitted from `flushed`) and advances to report the visible queued put.
+        std::fs::remove_file(&staged_priv).expect("remove local private source");
+        let reply2 = local
+            .relayed(
+                Relayed::Wire(WireDoor::Cli),
+                "files.ls",
+                json!({
+                    "target": {"server": server_url, "domain": domain},
+                    "drive": "main"
+                }),
+            )
+            .await
+            .expect("files.ls second");
+        let flushed2_ids: Vec<&str> = reply2["flushed"]
+            .as_array()
+            .expect("flushed2")
+            .iter()
+            .filter_map(|item| item["request_id"].as_str())
+            .collect();
+        assert!(
+            flushed2_ids.contains(&vis_req_id.as_str()),
+            "visible queued put must appear in reply2.flushed: {reply2}"
+        );
+        let flushed2_text = reply2["flushed"].to_string();
+        assert!(
+            !flushed2_text.contains(&priv_req_id)
+                && !flushed2_text.contains(&priv_entry_id)
+                && !flushed2_text.contains(&priv_content_id),
+            "dropped locally-private queued .md must not appear in reply2.flushed: {reply2}"
+        );
+
+        // Verify hidden `secret.md`'s local recovery rows (`seen` and `materialized`) were NOT
+        // dropped as unknown/lost during the read-triggered flush!
+        let store =
+            crate::local::LocalStore::open(&layout.local_db, server_url, domain).expect("store");
+        assert!(
+            store.seen(&secret_id).expect("seen").is_some(),
+            "hidden secret.md seen row was dropped during read-triggered flush behind door"
+        );
+        assert!(
+            store.row(&secret_id).expect("mat").is_some(),
+            "hidden secret.md materialized row was dropped during read-triggered flush behind door"
+        );
+        assert!(
+            store.seen(&pub_id).expect("pub seen").is_some(),
+            "pub.md seen row must remain intact"
+        );
+
+        // Also verify connected replica with `is_behind() == true`: Lesser forwards `is_behind()`,
+        // and calling `flush()` directly on a behind-wrapped `Files` never deletes hidden rows.
+        behind_flag.store(true, Ordering::SeqCst);
+        let direct_behind = Files::new(server_url, wrapped_source, None, &layout)
+            .expect("direct")
+            .without_passes()
+            .behind(&door);
+        assert!(
+            direct_behind.source.replica.is_behind(),
+            "behind-wrapped Files must forward is_behind() == true"
+        );
+        {
+            let conn = rusqlite::Connection::open(&layout.local_db).expect("db");
+            conn.execute_batch(
+                "DELETE FROM meta WHERE key IN ('ended_whole', 'ending');
+                 INSERT OR REPLACE INTO meta (key, value) VALUES ('run', 'prior-boot-id-2');",
+            )
+            .expect("simulate second stop");
+        }
+        let direct_behind2 = Files::new(
+            server_url,
+            Source {
+                database: domain.to_owned(),
+                replica: Arc::new(BehindReplica {
+                    inner: replica.source(domain).replica,
+                    behind: Arc::clone(&behind_flag),
+                }),
+                actor: "ana".to_owned(),
+                client: "ana.dev".to_owned(),
+            },
+            None,
+            &layout,
+        )
+        .expect("direct2")
+        .without_passes()
+        .behind(&door);
+        let _ = direct_behind2.flush();
+        let store2 =
+            crate::local::LocalStore::open(&layout.local_db, server_url, domain).expect("store2");
+        assert!(
+            store2.seen(&secret_id).expect("seen2").is_some(),
+            "direct behind-wrapped flush must not drop hidden seen row"
+        );
+        assert!(
+            store2.row(&secret_id).expect("mat2").is_some(),
+            "direct behind-wrapped flush must not drop hidden materialized row"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_flushing_behind_door_sanitizes_hidden_storage_error() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::Door as WireDoor;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+        use tempfile::TempDir;
+
+        use crate::Layout;
+
+        let domain = "alpha";
+        let server_url = "https://hq.example";
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("owner", "main");
+        let secret_bytes = b"---\ntags: [private]\n---\nprivate diary\n";
+        let secret_v2 = b"---\ntags: [private]\n---\nprivate diary v2\n";
+        let pub_bytes = b"visible body\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let secret_cid = cid(secret_bytes);
+        let secret_v2_cid = cid(secret_v2);
+        let pub_cid = cid(pub_bytes);
+
+        let secret_id = server.create_file(
+            "owner",
+            &root,
+            "secret-diary.md",
+            &secret_cid,
+            secret_bytes.len() as u64,
+        );
+        server.create_file("owner", &root, "pub.md", &pub_cid, pub_bytes.len() as u64);
+
+        // NUL in queued `planned_name` makes `conflict_copy_name`'s `admit_name` fail,
+        // deterministically triggering `FilesError::Storage("no free conflict name for secret-diary\0.md")`
+        // during `flush()` without needing 1,000 synthetic conflict entries.
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.dev", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.dev") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = TempDir::new().expect("state");
+        let layout = Layout::under(state.path());
+        let source = replica.source(domain);
+        {
+            let files = Files::new(server_url, source.clone(), None, &layout)
+                .expect("files")
+                .without_passes();
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+            files.stage_bytes(secret_bytes).expect("stage secret");
+            files.stage_bytes(secret_v2).expect("stage secret v2");
+            files.stage_bytes(pub_bytes).expect("stage pub");
+        }
+
+        // Advance `secret-diary.md` on the server to revision 2 so a queued Replace expecting
+        // revision 1 produces a real `Outcome::Conflict` receipt on flush.
+        server.replace_file("owner", &secret_id, &secret_v2_cid, secret_v2.len() as u64);
+        replica.pull();
+
+        let pending_req_id = "01J00000000000000000000CF1";
+        let queue_json = json!([
+            {
+                "request_id": pending_req_id,
+                "drive": "main",
+                "op": {
+                    "op": "replace",
+                    "entry_id": secret_id,
+                    "expected_revision": "1",
+                    "parent_id": root,
+                    "name": "secret-diary\u{0000}.md"
+                },
+                "content_id": secret_cid,
+                "size": secret_bytes.len(),
+                "mtime_ms": 1000,
+                "body": null,
+                "domain": domain,
+                "membership": 0
+            }
+        ]);
+        std::fs::write(&layout.queue_file, queue_json.to_string()).expect("write queue");
+
+        let open_source = source.clone();
+        let open_layout = layout.clone();
+        let open_files = move || {
+            Files::new(server_url, open_source.clone(), None, &open_layout)
+                .map(Files::without_passes)
+                .map_err(|e| e.to_string())
+        };
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files),
+        }]);
+        let door = module.door(Some(&state.path().join("private.db")));
+        let module = module.behind(door).flush_on_read();
+
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_runtime, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+
+        let reply = local
+            .relayed(
+                Relayed::Wire(WireDoor::Cli),
+                "files.ls",
+                json!({
+                    "target": {"server": server_url, "domain": domain},
+                    "drive": "main"
+                }),
+            )
+            .await
+            .expect("files.ls");
+        assert_eq!(
+            reply["flush_error"]["code"],
+            json!("storage"),
+            "flush should report sanitized storage error: {reply}"
+        );
+        let text = reply.to_string();
+        assert!(
+            !text.contains("secret-diary")
+                && !text.contains(&secret_id)
+                && !text.contains(pending_req_id),
+            "restricted module flush_error leaked hidden filename or id: {reply}"
+        );
+    }
+
     #[test]
     fn op_error_uses_uniform_sentence_for_private_rejection() {
         let err = op_error(&FilesError::Replica(ReplicaError::Rejected {
@@ -6160,5 +7202,75 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.reason, keeper_private::CODE);
         assert_eq!(err.detail, keeper_private::SENTENCE);
+    }
+
+    /// `Caller::Local` context calls keep working while a drive is behind; wire
+    /// callers receive `still_fetching`.
+    #[tokio::test]
+    async fn local_context_check_succeeds_while_behind_and_wire_is_refused() {
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::Door as WireDoor;
+        use keeper_testkit::scripted::Scripted;
+        use keeper_testkit::tables::Tables;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::Ordering;
+
+        let tables = Arc::new(Tables::new());
+        tables.is_behind.store(true, Ordering::SeqCst);
+        let remote = Arc::new(Scripted::new(Arc::clone(&tables) as _));
+        let yes = json!({"allowed": true});
+        remote.set_answer(
+            "files.context_check:",
+            vec![yes.as_object().expect("object").clone()],
+        );
+        let server = "https://example.test";
+        let domain = "work";
+        let state = tempfile::tempdir().expect("state");
+        let state_path = state.path().to_path_buf();
+        let remote_for_open = Arc::clone(&remote);
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(move || {
+                let source = Source {
+                    database: domain.to_owned(),
+                    replica: Arc::clone(&remote_for_open) as _,
+                    actor: "owner".to_owned(),
+                    client: "device".to_owned(),
+                };
+                Files::new(server, source, None, &crate::Layout::under(&state_path))
+                    .map_err(|e| e.to_string())
+            }),
+        }]);
+        let door = module.door(Some(&state.path().join("private.db")));
+        let module = module.behind(door);
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_rt, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+        let input = json!({
+            "target": {"server": server, "domain": domain},
+            "execution_id": "run",
+            "entry_id": "entry",
+            "revision": "1",
+            "content_id": format!("sha256:{:x}", Sha256::digest(b"text")),
+        });
+        let ok = local
+            .call("files.context_check", input.clone())
+            .await
+            .expect("Caller::Local context_check must not be blocked while behind");
+        assert_eq!(ok, yes);
+        let err = local
+            .relayed(Relayed::Wire(WireDoor::Cli), "files.context_check", input)
+            .await
+            .expect_err("Caller::Wire context_check must refuse while behind");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.reason, keeper_private::BEHIND);
     }
 }

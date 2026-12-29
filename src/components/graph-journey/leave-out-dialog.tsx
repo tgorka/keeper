@@ -6,10 +6,12 @@
  * it in the drive's list is said and not changed here, `temp` is never searched, and nothing here
  * deletes a file. Every count and refusal is Rust's (`useLeftOut`).
  */
+
 import { Loader2, Search, X } from "lucide-react";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { filesLabel, LEAVES_LABEL, type LeftOutPort, useLeftOut } from "@/hooks/use-left-out";
 import type { DomainVm } from "@/lib/core/gen/operations";
+import { dialogEscape } from "@/lib/dialog-keys";
 import type { SearchLeaves } from "@/lib/ipc/gen/SearchLeaves";
 import type { SearchPlaceVm } from "@/lib/ipc/gen/SearchPlaceVm";
 import { DriveMark } from "./drive-marks";
@@ -54,6 +56,7 @@ function Asked({
   const drive = left.drives?.[0] ?? null;
   const place = drive?.place ?? null;
   const [picked, setPicked] = useState<SearchLeaves | null>(null);
+  const dialog = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const open = useRef(true);
 
@@ -69,17 +72,8 @@ function Asked({
       }
     };
   }, []);
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      // Also while the server is asked: the change is kept, whatever is on screen.
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
+  // Also while the server is asked: the change is kept, whatever is on screen.
+  useEffect(() => dialogEscape(dialog, onClose), [onClose]);
 
   const nothing = drive === null ? null : without(place);
   const choice = picked ?? place?.leaves ?? "all";
@@ -104,6 +98,7 @@ function Asked({
   return (
     <div className="journey-action-backdrop">
       <div
+        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}

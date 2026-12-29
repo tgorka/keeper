@@ -106,8 +106,6 @@ mod jobs_ipc;
 // What a drive leaves out of the search (D-60): every target.
 mod left_out_ipc;
 mod lifecycle;
-#[cfg(target_os = "macos")]
-mod macos_open_probe;
 mod macos_version;
 mod media_protocol;
 #[cfg(desktop)]
@@ -206,9 +204,11 @@ mod ink_android;
 mod tls_android;
 #[cfg(target_os = "android")]
 mod voice_android;
-// How long the phrase is listened for without keeper on the screen; the rule is
+// How long the phrase is listened for without the person; the rule is
 // `keeper_recordings::voice::away`.
-#[cfg(target_os = "ios")]
+#[cfg(target_os = "macos")]
+mod mac_session;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 mod voice_away;
 #[cfg(target_os = "ios")]
 mod voice_ios;
@@ -1446,7 +1446,7 @@ pub fn run_with(mode: Mode) {
             transcribe_ipc::install(app.handle());
             #[cfg(target_os = "ios")]
             voice_notify::install(app.handle());
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
             voice_away::begin();
             // Push (98.1): keeper is in front now, so this phone's pusher may
             // be registered once iOS gives the token.
@@ -1739,6 +1739,9 @@ pub fn run_with(mode: Mode) {
             #[cfg(desktop)]
             quitting::exiting(app_handle);
             hq_ipc::settle_for_quit();
+            // Before the keys go: noting the end opens the files' databases once more.
+            #[cfg(desktop)]
+            files_ipc::end_whole_for_quit();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             shell_mode::wipe_protection_keys();
             // Android's own libraries do not survive an ordinary exit beside

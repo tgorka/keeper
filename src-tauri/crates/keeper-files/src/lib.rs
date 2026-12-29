@@ -59,6 +59,7 @@
 //! ports and the two leaves (`keeper-paths`, `keeper-folder`) only.
 
 mod across;
+pub mod after_stop;
 pub mod cache;
 mod command;
 mod copy;
@@ -79,6 +80,8 @@ pub mod live_join;
 mod live_tree;
 pub mod local;
 pub mod log;
+#[cfg(test)]
+pub(crate) mod meanwhile;
 pub mod mirror;
 /// The module of keeper's runtime (story 123.7), behind the `module` feature.
 #[cfg(feature = "module")]
@@ -113,6 +116,7 @@ use std::time::Duration;
 
 use keeper_files_api::refusal::Code;
 use keeper_files_api::DomainRef;
+use keeper_folder::stability::FileSample;
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::written::WrittenMarks;
 use keeper_ports::{ReplicaError, Source, Unit, WindowBase};
@@ -263,6 +267,9 @@ pub enum FilesError {
     /// drive, so paths and entries cannot be resolved from the local replica.
     #[error("{0}")]
     NoFileList(String),
+    /// The file is marked private, or could not be read to tell.
+    #[error("{}", keeper_private::SENTENCE)]
+    Private,
 }
 
 impl FilesError {
@@ -309,6 +316,8 @@ impl Layout {
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
+    /// Held while what a stop of the system left is looked at ([`after_stop`]).
+    pub(crate) look: Mutex<()>,
     /// True while a non-blocking read-triggered background flush is scheduled or
     /// running for this layout so concurrent reads never spawn duplicate tasks.
     #[cfg(feature = "module")]
@@ -324,8 +333,13 @@ pub(crate) struct LayoutLocks {
     /// written anew or gone.
     #[cfg(feature = "module")]
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
+    /// Whether the last pass or round could not work the queue off for this device's own trouble.
+    pub(crate) queue_fails: std::sync::atomic::AtomicBool,
     /// The waiting puts that failed since this process began, by request.
     pub(crate) trouble: Mutex<HashMap<String, put::Trouble>>,
+    /// The files that waiting puts are sent from and that were read whole since this process
+    /// began, each with the content it had and as it was then ([`unsent`]).
+    pub(crate) proven: Mutex<HashMap<(PathBuf, String), FileSample>>,
 }
 
 /// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to
@@ -410,6 +424,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
+                look: Mutex::new(()),
                 #[cfg(feature = "module")]
                 bg_flush: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "module")]
@@ -418,7 +433,9 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 live: Mutex::new(HashMap::new()),
                 #[cfg(feature = "module")]
                 bringing: Mutex::new(HashMap::new()),
+                queue_fails: std::sync::atomic::AtomicBool::new(false),
                 trouble: Mutex::new(HashMap::new()),
+                proven: Mutex::new(HashMap::new()),
             })
         })
         .clone()
@@ -458,8 +475,12 @@ pub struct Files {
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
     /// Whether the devices' logs are not there ([`Files::without_logs`]).
     logs_hidden: bool,
+    /// Whether no pass runs over this store ([`Files::without_passes`]).
+    passless: bool,
     /// This is for whoever is not the person ([`Files::behind`]).
     lesser: bool,
+    /// The door attached by [`Files::behind`] or [`Files::view_behind`].
+    door: Option<keeper_private::Door>,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -491,7 +512,7 @@ impl Files {
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
-        local::finish_rejoin(layout, &local)?;
+        local::refuse_opening_left(layout, &local)?;
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
@@ -509,12 +530,16 @@ impl Files {
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
+        #[cfg(test)]
+        meanwhile::happens();
+        let cache = Cache::open(&layout.cache_dir)?;
+        local::refuse_left_meanwhile(layout, &membership)?;
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),
                 domain: source.database.clone(),
             },
-            cache: Cache::open(&layout.cache_dir)?,
+            cache,
             queue,
             membership,
             local,
@@ -529,7 +554,9 @@ impl Files {
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
             logs_hidden: false,
+            passless: false,
             lesser: false,
+            door: None,
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -596,6 +623,15 @@ impl Files {
         self
     }
 
+    /// For a program that runs no write-back passes of its own: what a pass does first after
+    /// a stop of the system, looking at each file in the drives' folders, it does before it
+    /// sends something.
+    #[must_use]
+    pub fn without_passes(mut self) -> Self {
+        self.passless = true;
+        self
+    }
+
     /// For whoever calls over the socket: the drives without what is marked
     /// private, by its path or by its id, and without a list, a count or a history
     /// that says anything of it.
@@ -603,9 +639,39 @@ impl Files {
     pub fn behind(mut self, door: &keeper_private::Door) -> Self {
         self.source = door.source(&self.at.server, &self.source);
         self.lesser = true;
+        self.door = Some(door.clone());
         self
     }
 
+    /// A view of this same opened store through `door`, sharing its local store
+    /// and layout locks so maintenance can run on the full store while reads
+    /// and choices see only what `door` lets out.
+    #[must_use]
+    pub fn view_behind(&self, door: &keeper_private::Door) -> Self {
+        Self {
+            at: self.at.clone(),
+            source: door.source(&self.at.server, &self.source),
+            transfer: self.transfer.clone(),
+            cache: self.cache.clone(),
+            queue: self.queue.clone(),
+            receipt_wait: self.receipt_wait,
+            layout: self.layout.clone(),
+            local: Arc::clone(&self.local),
+            membership: self.membership.clone(),
+            probes: self.probes.clone(),
+            locks: Arc::clone(&self.locks),
+            fetch_budget: self.fetch_budget,
+            cache_ceiling: self.cache_ceiling,
+            marks: self.marks.clone(),
+            facts: self.facts.clone(),
+            logs_hidden: self.logs_hidden,
+            passless: self.passless,
+            lesser: true,
+            door: Some(door.clone()),
+            #[cfg(test)]
+            seam: writeback::Seam::default(),
+        }
+    }
     /// How long a commit waits for its receipt to reach the replica before
     /// it is left in the queue as sent (default 10 s).
     #[must_use]
@@ -626,35 +692,162 @@ impl Files {
         &self.cache
     }
 
-    /// Writes `bytes` into the domain's cache under their SHA-256 content id so
-    /// a [`Files::put_by`] call (including one queued while offline) has a
-    /// durable source file to upload and flush later.
+    /// Keeps `bytes` in the domain's cache under their content id, where the cache keeps a
+    /// body: a put of them ([`Files::put_by`]) that is queued while offline finds them there at
+    /// its flush. Written beside it, then renamed into place, and on the disk with its name
+    /// before the queue speaks of it, as nobody else may have it. A body that is there already
+    /// may be one nobody needs ([`Files::tidy`]): it is the put's first, and only then looked for.
     pub fn stage_bytes(&self, bytes: &[u8]) -> Result<PathBuf, FilesError> {
         use sha2::{Digest as _, Sha256};
 
+        let fail = |error: std::io::Error| FilesError::storage("stage", &error);
         let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
         let path = self.cache.path(&content_id)?;
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         self.local.forget_brought(&content_id)?;
-        if let Some(kept) = self.cache.valid(&content_id, size)? {
-            return Ok(kept);
+        if self.cache.valid(&content_id, size)?.is_some() {
+            // Kept by somebody who was cut off, or not told that it is on the disk.
+            let kept = std::fs::File::options().write(true).open(&path);
+            kept.and_then(|file| file.sync_all()).map_err(fail)?;
+        } else {
+            // Of its own: the same text may be kept twice at one moment.
+            let staging = path.with_extension(format!("{}.inline", ulid::Ulid::new()));
+            let placed = std::fs::File::create_new(&staging).and_then(|mut file| {
+                std::io::Write::write_all(&mut file, bytes)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&staging, &path)
+            });
+            if let Err(error) = placed {
+                let _ = std::fs::remove_file(&staging);
+                return Err(fail(error));
+            }
         }
-        let staging = path.with_extension("staged");
-        std::fs::write(&staging, bytes).map_err(|error| FilesError::storage("stage", &error))?;
-        std::fs::rename(&staging, &path).map_err(|error| FilesError::storage("stage", &error))?;
+        // The cache's own folder may be new as well.
+        for dir in path.ancestors().skip(1).take(2) {
+            crate::local::sync_dir(dir)?;
+        }
         Ok(path)
     }
 
     /// The puts waiting for their commit, oldest first.
     pub fn pending(&self) -> Result<Vec<queue::Pending>, FilesError> {
-        let mut pending = self.queue.load()?;
-        if self.lesser {
-            pending.retain(|put| {
-                let place = serde_json::to_value(put).unwrap_or_default();
-                self.source.replica.lets_out(&place)
-            });
+        let pending = self.queue.load()?;
+        if !self.lesser {
+            return Ok(pending);
         }
-        Ok(pending)
+        let mut kept = Vec::with_capacity(pending.len());
+        for put in pending {
+            if self.pending_is_visible(&put)? {
+                kept.push(put);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Whether a queued put may be surfaced through a restricted view.
+    ///
+    /// Checks replica metadata visibility and, for taggable filenames, verifies
+    /// the actual queued bytes (without following symbolic links) fail-closed
+    /// when the content is not yet known open under the shared tag rule.
+    pub(crate) fn pending_is_visible(&self, put: &queue::Pending) -> Result<bool, FilesError> {
+        if !self.lesser {
+            return Ok(true);
+        }
+        let Ok(place) = serde_json::to_value(put) else {
+            return Ok(false);
+        };
+        if !self.source.replica.lets_out(&place)? {
+            return Ok(false);
+        }
+        let (parent_id, name) = put.place();
+        if let Ok(Some(parent)) = self.entry(parent_id) {
+            if let Ok((drive, parent_path)) = self.path_of(&parent) {
+                let full_path = if parent_path.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{parent_path}/{name}")
+                };
+                if !self
+                    .source
+                    .replica
+                    .lets_out(&serde_json::json!({ "drive": drive, "path": full_path }))?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if !keeper_private::can_hold_a_tag(name) {
+            return Ok(self
+                .door
+                .as_ref()
+                .is_none_or(|door| !door.is_content_known_private(&put.content_id)));
+        }
+        let max_bytes = keeper_private::max_bytes_for(name);
+        if put.size > max_bytes {
+            return Ok(false);
+        }
+        let open =
+            match &put.body {
+                Some(queue::PendingBody::Source(source_path)) => self.source_bytes_are_open(
+                    &put.drive,
+                    source_path,
+                    name,
+                    &put.content_id,
+                    max_bytes,
+                ),
+                Some(queue::PendingBody::Placement { .. }) | None => {
+                    if self.door.as_ref().is_some_and(|door| {
+                        door.is_content_open(name, &put.content_id, Some(put.size))
+                    }) {
+                        true
+                    } else if let Ok(cached) = self.cache.path(&put.content_id) {
+                        self.source_bytes_are_open(
+                            &put.drive,
+                            &cached,
+                            name,
+                            &put.content_id,
+                            max_bytes,
+                        )
+                    } else {
+                        false
+                    }
+                }
+            };
+        Ok(open)
+    }
+
+    fn source_bytes_are_open(
+        &self,
+        drive: &str,
+        source_path: &Path,
+        name: &str,
+        content_id: &str,
+        max_bytes: u64,
+    ) -> bool {
+        use sha2::{Digest as _, Sha256};
+
+        let bytes = if let Some(rel) = self
+            .local
+            .folder_binding(drive)
+            .ok()
+            .and_then(|binding| binding.folder)
+            .and_then(|folder| {
+                source_path
+                    .strip_prefix(&folder)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .map(str::to_owned)
+            }) {
+            self.local_disk_bytes_in_drive(drive, &rel, max_bytes)
+        } else {
+            read_regular_no_follow(source_path, max_bytes)
+        };
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+        digest == content_id && keeper_private::judge_bytes(name, &bytes)
     }
 
     /// Subscribe each drive the head names (its `files_drive` value); the
@@ -721,4 +914,14 @@ impl Files {
     fn client_scope(&self) -> String {
         client_scope(&self.source.actor, &self.source.client)
     }
+}
+
+/// Open a regular file at `path` once without following a final symbolic link
+/// or reparse point, and read at most `limit` bytes from the same handle.
+fn read_regular_no_follow(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let (file, _, sample) = crate::folder::open_path_no_follow(path).ok()?;
+    if sample.size > limit {
+        return None;
+    }
+    crate::folder::read_bounded(file, limit).ok()
 }

@@ -54,6 +54,12 @@ pub trait Secrets: Send + Sync {
     }
     fn set(&self, key: &str, value: &str) -> Result<(), SecretError>;
     fn delete(&self, key: &str) -> Result<(), SecretError>;
+    /// Whether this store is backed by `crate::linux_secrets` on the
+    /// desktop session bus (so [`crate::daemon_hq::DaemonHq`] should run the
+    /// D-Bus keyring change watcher, while test doubles spawn no watcher).
+    fn is_linux_secret_service(&self) -> bool {
+        false
+    }
 }
 
 /// This install's store: the debug build's test file when named, else the
@@ -105,6 +111,9 @@ mod linux {
         }
         fn delete(&self, key: &str) -> Result<(), SecretError> {
             linux_secrets::delete(key).map_err(SecretError)
+        }
+        fn is_linux_secret_service(&self) -> bool {
+            true
         }
     }
 }

@@ -84,6 +84,8 @@ mod okf_files;
 pub mod launchd;
 #[cfg(target_os = "linux")]
 pub mod linux_secrets;
+#[cfg(target_os = "macos")]
+mod macos_open_probe;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod manifest;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -319,14 +321,22 @@ impl WireHost for LiveHost {
         place: &keeper_runtime_api::Addressed,
         input: &serde_json::Value,
         changes: bool,
-    ) -> bool {
+    ) -> Result<bool, keeper_runtime_api::Unsettled> {
         self.now().names_private(place, input, changes)
+    }
+    fn settled(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        was: Option<&keeper_runtime_api::Settled>,
+        patience: std::time::Duration,
+    ) -> Result<keeper_runtime_api::Settled, keeper_runtime_api::Unsettled> {
+        self.now().settled(place, was, patience)
     }
     fn without_private(
         &self,
         place: &keeper_runtime_api::Addressed,
         answer: serde_json::Value,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<Option<serde_json::Value>, keeper_runtime_api::Unsettled> {
         self.now().without_private(place, answer)
     }
     fn actor(&self, domain: &DomainRef) -> Option<String> {
@@ -635,6 +645,8 @@ mod tests;
 mod tests_account_settings;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_addresses;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_after_stop;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_arrivals_here;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

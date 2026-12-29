@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use keeper_ports::{
-    BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
+    Arrears, BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
     ReplicaError, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal, WindowBase, WindowState,
 };
 use rusqlite::types::ValueRef;
@@ -31,6 +31,10 @@ pub struct Tables {
     pub coming: Mutex<Vec<(String, Value)>>,
     /// The server answers no round.
     pub is_unheard: AtomicBool,
+    /// What [`Replica::arrears`] says: more is known to come.
+    pub is_behind: AtomicBool,
+    /// What [`Replica::arrears`] says: initial server check is still in flight.
+    pub is_asking: AtomicBool,
     state: watch::Sender<ReplicaState>,
 }
 
@@ -72,6 +76,8 @@ impl Tables {
             ungranted: Mutex::default(),
             coming: Mutex::default(),
             is_unheard: AtomicBool::new(false),
+            is_behind: AtomicBool::new(false),
+            is_asking: AtomicBool::new(false),
             state: watch::Sender::new(ReplicaState {
                 link: LinkState::Connected,
                 outbox: 0,
@@ -279,6 +285,15 @@ impl Replica for Tables {
             self.put(&table, row);
         }
         Ok(true)
+    }
+    fn arrears(&self) -> Arrears {
+        let behind = self.is_behind.load(Ordering::SeqCst);
+        let asking = self.is_asking.load(Ordering::SeqCst);
+        Arrears {
+            behind,
+            asking,
+            turn: u64::from(behind),
+        }
     }
     fn state(&self) -> ReplicaState {
         *self.state.borrow()

@@ -30,7 +30,7 @@ use keeper_notes::NotesError;
 use keeper_recorder::destination::{
     destination_profile_vms, effective_path_template, effective_recording_destination,
     read_capture_sources, read_recording_settings, resolve_destination_dir, write_capture_sources,
-    write_recording_settings, DestinationProfileTable, RecordingDestination,
+    write_recording_settings, DestinationProfileTable, MissedDestination, RecordingDestination,
 };
 #[cfg(desktop)]
 use keeper_recorder::destination::{
@@ -1547,6 +1547,7 @@ pub async fn recording_start(
     if cfg!(target_os = "macos") {
         start = settled(&state, start).await?;
     }
+    start = bound_for(&state.platform, start).await?;
     let warning = start.warning.clone();
     let recorder = Arc::clone(&state.recorder);
     let quiet = start.quiet.clone();
@@ -1557,6 +1558,60 @@ pub async fn recording_start(
         keeper_recordings::recording::notify_recording_warning(&*state.platform, &warning);
     }
     Ok(started)
+}
+
+/// How long a start waits for the drives to be listed. It records into the plain folder
+/// then: a recording that begins elsewhere is worth more than one that does not begin.
+const DRIVES_WITHIN: Duration = Duration::from_secs(3);
+
+/// Where this start records into, settled before there is a session. keeper's window has
+/// just opened, a hotkey is pressed, and who holds the drives has not listed them yet: that
+/// is waited for, because "not listed" is not "not there". A recording that goes into the
+/// plain folder although it belongs into a drive says so from its first moment.
+pub(crate) async fn bound_for(
+    platform: &Arc<dyn Platform>,
+    mut start: SessionStart,
+) -> Result<SessionStart, IpcError> {
+    if start.destination.is_some() {
+        return Ok(start);
+    }
+    let data_dir = platform.data_dir().map_err(to_ipc_error)?;
+    let resolve = || {
+        let (data_dir, platform) = (data_dir.clone(), Arc::clone(platform));
+        off_async_runtime(move || {
+            let table = || destination_profile_table(&platform);
+            #[cfg(desktop)]
+            let are_all = crate::files_drives::are_listed();
+            let destination = effective_recording_destination(&data_dir, &table);
+            // Another drive is open, and the chosen one may be on its way.
+            #[cfg(desktop)]
+            if destination.missed == Some(MissedDestination::NotHere) && !are_all {
+                return RecordingDestination {
+                    missed: Some(MissedDestination::NotListed),
+                    ..destination
+                };
+            }
+            destination
+        })
+    };
+    let until = tokio::time::Instant::now() + DRIVES_WITHIN;
+    let mut destination = resolve().await?;
+    while destination.missed == Some(MissedDestination::NotListed)
+        && tokio::time::Instant::now() < until
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        destination = resolve().await?;
+    }
+    if let Some(missed) = destination.missed {
+        let sentence = missed.sentence(&destination.root);
+        tracing::warn!(target: "keeper::recording", ?missed, "{sentence}");
+        start.warning = Some(match start.warning.take() {
+            Some(other) => format!("{other}. {sentence}"),
+            None => sentence,
+        });
+    }
+    start.destination = Some(destination);
+    Ok(start)
 }
 
 /// What this start records, settled once and before there is a session: the switches as
@@ -1658,6 +1713,33 @@ pub(crate) struct SessionStart {
     pub writers: Option<Writers>,
     /// What the person has to know of this session from its first moment.
     pub warning: Option<String>,
+}
+
+#[cfg(test)]
+impl SessionStart {
+    /// Sound from the microphone, and nothing else said.
+    pub(crate) fn nothing_asked() -> Self {
+        Self {
+            target: Some(RecordingTargetVm::AudioOnly),
+            system_audio: None,
+            microphone_enabled: Some(true),
+            microphone_device_id: None,
+            camera_enabled: Some(false),
+            camera_device_id: None,
+            meta_title: None,
+            meta_participants: None,
+            meta_note: None,
+            meta_tags: None,
+            meta_custom: None,
+            note: None,
+            destination: None,
+            audio_extension: "m4a",
+            pause: None,
+            quiet: QuietAlarm::default(),
+            writers: None,
+            warning: None,
+        }
+    }
 }
 
 /// One session at a time, and the next one only once the last one's files are written.
@@ -2841,10 +2923,13 @@ pub(crate) fn effective_destination_dir(data_dir: &Path, platform: &Arc<dyn Plat
 /// machine where sync works at all).
 #[cfg(desktop)]
 fn destination_profile_table(_platform: &Arc<dyn Platform>) -> DestinationProfileTable {
-    Ok(crate::files_drives::held()
-        .iter()
-        .filter_map(files_destination_row)
-        .collect())
+    // Asked before the drives themselves: those that come in between are among them.
+    let are_all = crate::files_drives::are_listed();
+    let held = crate::files_drives::held();
+    if held.is_empty() && !are_all {
+        return Err("keeper does not see its drives yet".to_owned());
+    }
+    Ok(held.iter().filter_map(files_destination_row).collect())
 }
 
 /// A `keeper-files` drive as a recordings destination: its `recordings`
@@ -2884,6 +2969,7 @@ pub(crate) fn drive_destination(
         kind: RecordingDestinationKind::Profile,
         profile_id: Some(row.id),
         profile_name: Some(row.name),
+        missed: None,
     })
 }
 
@@ -2928,6 +3014,8 @@ pub(crate) fn recover_orphaned_recordings_impl(state: &AppState) {
     let Ok(data_dir) = handles.platform.data_dir() else {
         return;
     };
+    // What is looked into here is not again as the drives are listed.
+    unseen_roots(&handles.platform);
     let looked = repair(state, &data_dir, Repair::Start, &BTreeSet::new());
     // Story 42.1: the same pass, for the index — and since the archive followed
     // every recordings root, for EVERY root, not only the one recordings land
@@ -2955,6 +3043,51 @@ pub(crate) fn recover_orphaned_recordings_impl(state: &AppState) {
         // crash left, once the registry has listed and indexed them.
         finish_recovered_notes(&looked.finished, true);
         crate::note_recording_ipc::sweep_stale_tags(crate::note_recording_ipc::VAULT_WAIT);
+    });
+}
+
+/// The recordings roots this process has looked into for what a crash left.
+static ROOTS_SEEN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Those of the recordings roots that are new to it.
+pub(crate) fn unseen_roots(platform: &Arc<dyn Platform>) -> Vec<PathBuf> {
+    let plans = recordings_index_plans(platform).unwrap_or_default();
+    let mut seen = plain_lock(&ROOTS_SEEN);
+    let mut roots: Vec<PathBuf> = plans.into_iter().map(|plan| plan.root).collect();
+    roots.retain(|root| seen.insert(root.clone()));
+    roots
+}
+
+/// The drives are others than before, and at first that is each time keeper starts: they
+/// are listed only after [`recover_orphaned_recordings_impl`] ran. What that does is done
+/// now for the recordings of those it did not see.
+pub(crate) fn recordings_drives_changed(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    let app = app.clone();
+    // A thread of its own, as at the start: it may come back to a session for a long time.
+    std::thread::spawn(move || {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let handles = RecordingsIndexHandles::of(&state);
+        let Ok(data_dir) = handles.platform.data_dir() else {
+            return;
+        };
+        let roots = unseen_roots(&handles.platform);
+        if roots.is_empty() {
+            return;
+        }
+        let trigger = RecordingsIndexTrigger::because("a drive that holds recordings was listed");
+        spawn_recordings_index_rebuild(&state, trigger);
+        let nothing = BTreeSet::new();
+        let mut later = crate::unfinished_recordings::Look::default();
+        for root in &roots {
+            let looked =
+                repair_and_tell(&state, &handles, &data_dir, Repair::Below(root), &nothing);
+            later.waits |= looked.waits;
+            later.hindered.extend(looked.hindered);
+        }
+        come_back_to_the_unfinished(&state, &handles, &data_dir, later);
     });
 }
 
@@ -2994,11 +3127,14 @@ fn repair(
     let resting = crate::unfinished_recordings::resting(data_dir, now);
     let records = |folder: &Path| plain_lock(&state.reserved_recording_folders).contains(folder);
     let left_alone = |folder: &Path| resting.contains(folder) || records(folder);
+    // Without a name of its own it takes no session that has one for its own.
+    let device = device_ulid(data_dir).unwrap_or_default();
     let asked = |records| Asked {
         locks: &locks,
         records,
         // The Mac's recorder is a program of its own.
         outlives: cfg!(target_os = "macos"),
+        device: Some(&device),
     };
     let mut looked = crate::unfinished_recordings::Look::default();
     // First those that are known by their own folders, wherever they are.
@@ -3209,8 +3345,8 @@ fn run_recordings_index_rebuild(handles: &RecordingsIndexHandles, trigger: Recor
             plans.iter().map(RecordingsRootPlan::known).collect();
         // A refresh that walked no root, or could not rebuild one, has not
         // matched the index to the folders, so it must not count as the day's
-        // reconcile.
-        let walked = !plans.is_empty();
+        // reconcile. Nor has one that did not know the drives.
+        let walked = !plans.is_empty() && destination_profile_table(&handles.platform).is_ok();
         let sink = |step: RecordingsIndexStep| match step {
             RecordingsIndexStep::Rebuild { plan, probe } => {
                 let mut request = keeper_recordings::archive_recordings::RebuildRequest::new(

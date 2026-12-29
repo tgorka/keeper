@@ -7,8 +7,8 @@ import type { AgentSessionRowVm, JobCommandVm, JobsVm, JobVm } from "@/lib/ipc/c
 const DAY_MS = 24 * 60 * 60_000;
 /** The server keeps every job, so a failure of long ago is history, not something to look at. */
 const FAILED_LISTED_MS = 7 * DAY_MS;
-/** The flag of Jobs speaks of what failed in the last day; its stone lists the rest of the week. */
-export const FAILED_SAID_MS = DAY_MS;
+/** The flag of Jobs and the notices speak of what failed in the last day; its stone lists the rest of the week. */
+const FAILED_SAID_MS = DAY_MS;
 
 /** What the server's kinds do, as a person would say it. */
 const JOB_NAME: Readonly<Record<string, string>> = {
@@ -72,6 +72,18 @@ export function failedJobs(jobs: JobsVm | null, nowMs: number): ListedJob[] {
   return jobsIn(jobs, ({ state }) => state === "failed" || state === "dead").filter(
     ({ atMs }) => nowMs - atMs < FAILED_LISTED_MS,
   );
+}
+
+/** Those that still ask for a look: a day at most, and none that the same job has made good since. */
+export const failuresToSay = (jobs: JobsVm | null, nowMs: number): ListedJob[] =>
+  failedJobs(jobs, nowMs).filter(
+    ({ job, atMs }) => job.madeGood !== true && nowMs - atMs < FAILED_SAID_MS,
+  );
+
+/** When the first of those is told no longer though nobody says a word; `null` where none is told. */
+export function quietAtMs(jobs: JobsVm | null, nowMs: number): number | null {
+  const ends = failuresToSay(jobs, nowMs).map(({ atMs }) => atMs + FAILED_SAID_MS);
+  return ends.length === 0 ? null : Math.min(...ends);
 }
 
 /** Why it failed: the worker's sentence, else its code. */

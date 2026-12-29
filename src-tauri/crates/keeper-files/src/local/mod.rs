@@ -31,6 +31,9 @@
 //! later call refuses with one sentence; materialized files stay in their
 //! folders as plain files.
 
+pub(crate) mod boot;
+pub(crate) mod held;
+pub(crate) mod laid_by;
 pub mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -63,6 +66,45 @@ use crate::tree::{Folders, Listed};
 use crate::{Files, FilesError, Layout, Target};
 
 pub use store::{DriveRow, FolderBinding, LocalStore, MarkCleanup, PendingRow, Row, Seen};
+
+/// Per-drive post-stop state lazily cached across a pin sweep, keyed by each entry's
+/// resolved drive (not the pin's originating drive) so cross-drive moves respect the
+/// destination drive's post-stop state.
+struct SweepDriveState {
+    unwalked: bool,
+    held_rows: HashSet<String>,
+}
+
+struct SweepCache<'a> {
+    files: &'a Files,
+    by_drive: std::collections::HashMap<String, SweepDriveState>,
+}
+
+impl<'a> SweepCache<'a> {
+    fn new(files: &'a Files) -> Self {
+        Self {
+            files,
+            by_drive: std::collections::HashMap::new(),
+        }
+    }
+
+    fn state(&mut self, drive: &str) -> Result<&SweepDriveState, FilesError> {
+        if !self.by_drive.contains_key(drive) {
+            let state = SweepDriveState {
+                unwalked: self.files.local.is_unwalked(drive)?,
+                held_rows: self.files.local.held_rows(drive)?,
+            };
+            self.by_drive.insert(drive.to_owned(), state);
+        }
+        self.by_drive
+            .get(drive)
+            .ok_or_else(|| FilesError::Row(format!("sweep cache missing {drive}")))
+    }
+
+    fn invalidate(&mut self, drive: &str) {
+        self.by_drive.remove(drive);
+    }
+}
 
 /// The release window a drive has when none is set: `keeper-sync`'s default.
 pub const DEFAULT_RELEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -273,7 +315,9 @@ pub struct RoundReport {
     pub scheduled: Vec<DriveRelease>,
 }
 
-/// A drive's card (UX-DR-E119-6): its folder, mode and what it holds here.
+/// A drive's card (UX-DR-E119-6): its folder, mode, what it holds here, and
+/// (`held`) what the drive's folder has to check since the system stopped and
+/// what came back.
 #[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -292,6 +336,9 @@ pub struct DriveCardVm {
     /// What write-back is doing in the drive's folder (119.2): filled in by
     /// the shell from the domain's [`crate::writeback::WriteBack`] cards.
     pub write_back: Option<crate::writeback::WriteBackVm>,
+    // What the drive's folder has to check since the system stopped, and what came back.
+    #[ts(optional = nullable)]
+    pub held: Option<crate::after_stop::HeldVm>,
 }
 
 fn local(refusal: LocalRefusal) -> FilesError {
@@ -447,7 +494,8 @@ fn file_len(path: &Path) -> Option<u64> {
 fn dir_id_at(path: &Path) -> Option<store::FolderId> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+    let dev = held::dev_of_metadata(path, &meta);
+    meta.is_dir().then(|| (dev, meta.ino()))
 }
 
 #[cfg(not(unix))]
@@ -460,15 +508,15 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 static FAIL_SYNC_DIRS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// Test-only guard injecting a deterministic `sync_dir` failure for `dir` until dropped.
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 pub(crate) struct FailDirSyncGuard(PathBuf);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 impl FailDirSyncGuard {
     pub(crate) fn on(dir: &Path) -> Self {
         let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -480,7 +528,7 @@ impl FailDirSyncGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 impl Drop for FailDirSyncGuard {
     fn drop(&mut self) {
         FAIL_SYNC_DIRS
@@ -492,7 +540,7 @@ impl Drop for FailDirSyncGuard {
 
 /// Durably fsync directory `dir` so renames/unlinks inside it survive power loss.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), FilesError> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "module"))]
     {
         let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if FAIL_SYNC_DIRS
@@ -533,8 +581,12 @@ pub(crate) fn sync_dir_if_exists(dir: &Path) -> Result<(), FilesError> {
 
 /// Delete leftover staging/handoff files beside `layout.queue_file` for a confirmed single-domain
 /// departure, preserving `files-queue.json.lock` (and any active per-request `.lock` file) so
-/// cross-process `flock` inodes stay stable.
-fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError> {
+/// cross-process `flock` inodes stay stable. A late `.handoff` whose put is already in `laid-by/`
+/// is moved into `laid-by/` rather than deleted (failing closed on lookup error).
+fn purge_single_domain_queue_sidecars(
+    layout: &Layout,
+    store: &LocalStore,
+) -> Result<(), FilesError> {
     remove_file(&layout.queue_file.with_added_extension("tmp"))?;
     if let (Some(dir), Some(name)) = (
         layout.queue_file.parent(),
@@ -542,6 +594,7 @@ fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError>
     ) {
         let prefix = format!("{name}.");
         let main_lock = format!("{name}.lock");
+        let laid = laid_by::LaidBy::of_store(layout, store);
         if let Ok(read) = std::fs::read_dir(dir) {
             for item in read.flatten() {
                 let file = item.file_name();
@@ -549,10 +602,13 @@ fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError>
                 if !file.starts_with(&prefix) {
                     continue;
                 }
-                if file.ends_with(".handoff")
-                    || file.ends_with(".json.tmp")
-                    || file.ends_with(".tmp")
-                {
+                if file.ends_with(".handoff") {
+                    if laid.has_put_for_handoff(&item.path())? {
+                        laid.take_handoff(&item.path())?;
+                    } else {
+                        remove_file(&item.path())?;
+                    }
+                } else if file.ends_with(".json.tmp") || file.ends_with(".tmp") {
                     remove_file(&item.path())?;
                 } else if file.ends_with(".lock") && file != main_lock {
                     crate::queue::try_remove_unused_lock(&item.path(), &layout.queue_file);
@@ -629,6 +685,8 @@ struct DraftCleanupInfo {
     domain: Option<String>,
     membership: Option<i64>,
     ambiguous_owner: bool,
+    /// It holds something that the server may not have.
+    unsent: bool,
 }
 
 enum DraftCleanupRead {
@@ -684,6 +742,7 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
         crate::live_draft::DraftRead::Absent => DraftCleanupRead::Missing,
         crate::live_draft::DraftRead::Unreadable => DraftCleanupRead::Unreadable,
         crate::live_draft::DraftRead::Open(draft) => DraftCleanupRead::Present(DraftCleanupInfo {
+            unsent: draft.holds_unsent(),
             entry_id: draft.entry_id,
             domain: draft.domain,
             membership: draft.membership,
@@ -718,19 +777,14 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
         opened_at_ms: i64,
         #[allow(dead_code)]
         opened_by_actor: String,
-        #[allow(dead_code)]
         synced_text: String,
         #[serde(default)]
-        #[allow(dead_code)]
         ground_is_sure: bool,
         #[serde(default)]
-        #[allow(dead_code)]
         sent: Vec<CompleteDraftStep>,
-        #[allow(dead_code)]
         text: String,
         #[allow(dead_code)]
         crdt: String,
-        #[allow(dead_code)]
         commits: Vec<String>,
         #[serde(default)]
         domain: Option<String>,
@@ -778,6 +832,9 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
     }
     match serde_json::from_slice::<CompleteLiveDraft>(&bytes) {
         Ok(draft) => DraftCleanupRead::Present(DraftCleanupInfo {
+            unsent: !draft.ground_is_sure
+                || draft.text != draft.synced_text
+                || !(draft.sent.is_empty() && draft.commits.is_empty()),
             entry_id: draft.entry_id,
             domain: draft.domain,
             membership: draft.membership,
@@ -1291,11 +1348,15 @@ fn purge_domain_drafts(
                     kept_any = true;
                     continue;
                 }
-                if is_copy {
-                    remove_file(&path.with_extension("words"))?;
-                    remove_file(&path)?;
+                // What the server may not have is on no other device: it is laid by.
+                if is_copy || info.unsent {
+                    if !laid_by::LaidBy::of_store(layout, store).take_draft(&path)? {
+                        kept_any = true;
+                    }
                 } else {
                     remove_file(&path)?;
+                }
+                if is_json {
                     crate::queue::try_remove_unused_lock(&path.with_added_extension("lock"), &path);
                 }
             }
@@ -1311,17 +1372,27 @@ fn purge_domain_drafts(
         }
     }
     if clean_orphans && !is_shared && !words_files.is_empty() {
+        let laid_by = laid_by::LaidBy::of_store(layout, store);
         if let Ok(entries) = crate::queue::Queue::new(layout.queue_file.clone()).load_raw() {
             let queued_paths: std::collections::HashSet<PathBuf> = entries
                 .into_iter()
                 .filter_map(|pending| match pending.body {
-                    Some(crate::queue::PendingBody::Source(path)) => Some(path),
+                    Some(crate::queue::PendingBody::Source(path)) => {
+                        Some(laid_by::abs_or_self(&path))
+                    }
                     _ => None,
                 })
                 .collect();
             for path in words_files {
-                if !path.with_extension("copy").exists() && !queued_paths.contains(&path) {
-                    remove_file(&path)?;
+                let abs = laid_by::abs_or_self(&path);
+                if !path.with_extension("copy").exists() && !queued_paths.contains(&abs) {
+                    if laid_by.holds_words(&path) {
+                        if !laid_by.take_words_no_clobber(&path)? {
+                            kept_any = true;
+                        }
+                    } else {
+                        remove_file(&path)?;
+                    }
                 } else {
                     kept_any = true;
                 }
@@ -1355,7 +1426,13 @@ fn purge_for_departure_locked(
     store: &LocalStore,
     generation: i64,
 ) -> Result<(), FilesError> {
+    // Preserve post-stop hold state (`held`, `unsure`, `unwalked`, and domain-scoped post-stop
+    // meta keys) before `finish_purge_rows` calls `delete_domain_rows`.
+    laid_by::LaidBy::of_store(layout, store).take_after_stop(store)?;
     if !is_shared_layout(layout, store) {
+        // The cache has the bytes of what waits to be sent.
+        crate::queue::Queue::new(layout.queue_file.clone())
+            .lay_by_locked(store, Some(generation))?;
         remove_tree(&layout.cache_dir)?;
         remove_tree(&layout.plans_dir)?;
     }
@@ -1380,7 +1457,7 @@ fn purge_for_departure_locked(
         !is_shared_now,
     )?;
     if !is_shared_now {
-        purge_single_domain_queue_sidecars(layout)?;
+        purge_single_domain_queue_sidecars(layout, store)?;
     }
     // Always verify directory durability for both queue and live-drafts directories before
     // dropping ownership rows (including on retries that encounter already-marked files).
@@ -1404,6 +1481,8 @@ fn fence_cleanup_locked(
     store: &LocalStore,
     generation: i64,
 ) -> Result<(), FilesError> {
+    // Preserve post-stop hold state before `finish_fence_rows` calls `delete_domain_rows`.
+    laid_by::LaidBy::of_store(layout, store).take_after_stop(store)?;
     let is_shared = is_shared_layout(layout, store);
     let queue = crate::queue::Queue::new(layout.queue_file.clone());
     queue.purge_domain_entries_locked(
@@ -1428,29 +1507,175 @@ fn fence_cleanup_locked(
     Ok(())
 }
 
-/// Finish any pending or legacy interrupted departure purge and clear the `left` marker under the
-/// cross-process lifecycle lock before a rejoined domain writes or reads its queue/drafts.
-pub(crate) fn finish_rejoin(
-    layout: &Layout,
-    store: &std::sync::Arc<LocalStore>,
-) -> Result<(), FilesError> {
-    if store.purge_pending()?.is_none()
-        && store.fence_pending()?.is_none()
-        && store.left()?.is_none()
-    {
-        return Ok(());
-    }
-    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
-    let generation = if let Some(d) = store.fence_pending()? {
+/// Finish what an interrupted departure left undone, under `files-queue.json.lock` held by the
+/// caller; the generation that was finished, `None` when nothing waited.
+fn finish_pending_locked(layout: &Layout, store: &LocalStore) -> Result<Option<i64>, FilesError> {
+    if let Some(d) = store.fence_pending()? {
         let current = store.departures()?;
         fence_cleanup_locked(layout, store, current)?;
         store.finish_fence_rows(d)?;
-        current
+        Ok(Some(current))
     } else if let Some(d) = store.purge_pending()? {
         let current = store.departures()?;
         purge_for_departure_locked(layout, store, current)?;
         store.finish_purge_rows(d)?;
-        current
+        Ok(Some(current))
+    } else {
+        Ok(None)
+    }
+}
+
+fn refuse_left(store: &LocalStore) -> Result<(), FilesError> {
+    match store.left()? {
+        Some(domain) => Err(local(LocalRefusal::Left { domain })),
+        None => Ok(()),
+    }
+}
+
+/// Refuse to open a domain that was left. Whoever opens one may have looked it up before the
+/// departure, so an opening is no rejoin and never clears the `left` marker: only [`clear_left`]
+/// does. What an interrupted departure left undone is finished all the same.
+pub(crate) fn refuse_opening_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
+    if store.purge_pending()?.is_some() || store.fence_pending()?.is_some() {
+        let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+        finish_pending_locked(layout, store)?;
+    }
+    if store.left()?.is_some() {
+        // Also what a transfer left that could not tell whether the domain was left.
+        sweep_left(layout, store)?;
+    }
+    refuse_left(store)
+}
+
+fn has_queue_sidecars(layout: &Layout) -> bool {
+    let (Some(dir), Some(name)) = (
+        layout.queue_file.parent(),
+        layout.queue_file.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    let prefix = format!("{name}.");
+    std::fs::read_dir(dir).is_ok_and(|read| {
+        read.flatten().any(|item| {
+            let file = item.file_name();
+            let file = file.to_string_lossy();
+            file.starts_with(&prefix)
+                && (file.ends_with(".handoff")
+                    || file.ends_with(".json.tmp")
+                    || file.ends_with(".tmp"))
+        })
+    })
+}
+
+/// Delete the directories that somebody who began before the departure made again after it. Whose
+/// they are is asked again under the lock: a rejoin takes the marker off under it, and then they
+/// are the member's, as they are another domain's that shares them.
+fn sweep_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
+    let came_back = [
+        &layout.cache_dir,
+        &layout.plans_dir,
+        &layout.queue_file,
+        &layout.live_drafts_dir(),
+    ];
+    if !layout.local_db.is_file()
+        || (!came_back.into_iter().any(|path| path.exists()) && !has_queue_sidecars(layout))
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::meanwhile::happens();
+    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+    if store.left()?.is_none() {
+        return Ok(());
+    }
+    store.clear_ended_whole()?;
+    if is_shared_layout(layout, store) {
+        // Keep shared cache/plans and sibling entries untouched, while hiding any entries or
+        // drafts of this still-left domain (including gen-`departures` files left behind if a
+        // prior `give_back` crashed before `clear_left_if_generation`).
+        let queue = crate::queue::Queue::new(layout.queue_file.clone());
+        let drafts = layout.live_drafts_dir();
+        queue.purge_domain_entries_locked(store, true, None, false, false, &drafts)?;
+        if let Err(error) = purge_domain_drafts(layout, store, true, None, false, false) {
+            tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+        }
+        return Ok(());
+    }
+    // While `store.left()` is set under `files-queue.json.lock`, no active membership at
+    // `departures` exists: lay by ALL entries and drafts of this domain (including any stamped
+    // with `departures` by an interrupted `give_back`) before wiping `cache/`.
+    lay_by_late(layout, store, None)?;
+    purge_single_domain_queue_sidecars(layout, store)?;
+    remove_tree(&layout.cache_dir)?;
+    remove_tree(&layout.plans_dir)
+}
+
+/// Lay by what was written into the queue or a draft for this domain (`stale_before = None` takes
+/// all entries/drafts of `store.domain()` while the domain is still left; `Some(generation)` takes
+/// only earlier generations during rejoin). The caller holds `files-queue.json.lock`, and the
+/// domain has `layout` to itself.
+fn lay_by_late(
+    layout: &Layout,
+    store: &LocalStore,
+    stale_before: Option<i64>,
+) -> Result<(), FilesError> {
+    let queue = crate::queue::Queue::new(layout.queue_file.clone());
+    queue.lay_by_locked(store, stale_before)?;
+    let drafts = layout.live_drafts_dir();
+    queue.purge_domain_entries_locked(store, false, stale_before, false, true, &drafts)?;
+    if let Err(error) = purge_domain_drafts(layout, store, false, stale_before, false, true) {
+        // One that does not read stays where it is, and stands in nobody's way.
+        tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+    }
+    Ok(())
+}
+
+/// Refuse an opening whose domain was left while it made its directories: `membership` was read
+/// before that. A departure marks first and deletes after, so one that is not marked yet finds
+/// what was made here.
+pub(crate) fn refuse_left_meanwhile(
+    layout: &Layout,
+    membership: &crate::Membership,
+) -> Result<(), FilesError> {
+    if membership.is_held()? {
+        return Ok(());
+    }
+    let store = membership.local();
+    sweep_left(layout, store)?;
+    Err(local(LocalRefusal::Left {
+        domain: store.domain().to_owned(),
+    }))
+}
+
+/// Finish any pending or legacy interrupted departure purge and clear the `left` marker under the
+/// cross-process lifecycle lock before a rejoined domain writes or reads its queue/drafts. Only
+/// for whoever knows from the server that the domain is this person's again.
+fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<(), FilesError> {
+    let laid_by = laid_by::LaidBy::of_store(layout, store);
+    if store.purge_pending()?.is_none()
+        && store.fence_pending()?.is_none()
+        && store.left()?.is_none()
+    {
+        if laid_by.path_exists() {
+            // It could not all be given back before, or somebody late laid it by since.
+            // Match initial rejoin: a storage failure in `laid-by/` must never lock the person
+            // out of an already-open domain.
+            let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+            let membership = crate::Membership::now(store)?;
+            if membership.is_held()? {
+                if let Err(error) = laid_by.give_back(store, membership.departures()) {
+                    tracing::warn!(
+                        %error,
+                        "files: what was laid by of a domain was not all given back"
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+    let generation = if let Some(finished) = finish_pending_locked(layout, store)? {
+        finished
     } else if let Some(d) = store.upgrade_legacy_left()? {
         // Legacy `30232adf5` wrote the same `left` marker for both `leave` and shared-layout
         // `fence_left`: bump `departures` to 1 and perform only the domain-scoped purge below
@@ -1458,6 +1683,41 @@ pub(crate) fn finish_rejoin(
         d
     } else {
         store.departures()?
+    };
+    // Restore and durably retire (or mark bound drives unwalked and quarantine if malformed) any
+    // laid-by post-stop hold snapshot BEFORE clearing `left`, independently of late queue/draft
+    // handling, so a domain never opens fail-open without its post-stop holds.
+    laid_by.restore_after_stop(store)?;
+    // The domain is the person's again, and what they wrote before goes out like any other work of
+    // theirs. A failure keeps nobody out of the domain: it stays laid by until the next time.
+    let given_back = (|| {
+        if is_shared_layout(layout, store) {
+            let queue = crate::queue::Queue::new(layout.queue_file.clone());
+            let drafts = layout.live_drafts_dir();
+            queue.purge_domain_entries_locked(
+                store,
+                true,
+                Some(generation),
+                false,
+                false,
+                &drafts,
+            )?;
+            if let Err(error) =
+                purge_domain_drafts(layout, store, true, Some(generation), false, false)
+            {
+                tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+            }
+        } else {
+            lay_by_late(layout, store, Some(generation))?;
+        }
+        laid_by.give_back(store, generation)
+    })();
+    let give_back_ok = match given_back {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "files: what was laid by of a domain was not all given back");
+            false
+        }
     };
     if !store.clear_left_if_generation(generation)? && store.left()?.is_some() {
         return Err(local(LocalRefusal::Left {
@@ -1468,19 +1728,27 @@ pub(crate) fn finish_rejoin(
     let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
     let _ = queue.purge_stale_locked(&layout.live_drafts_dir());
     #[cfg(feature = "module")]
-    crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale_locked(&queue);
+    if give_back_ok {
+        crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale_locked(&queue);
+    }
+    #[cfg(not(feature = "module"))]
+    let _ = give_back_ok;
     Ok(())
 }
 
 /// Delete this device's state of a domain the person left (114.5's "left",
-/// DF/AD-13): the cache directory, the upload plans, the waiting puts and
-/// their handoffs, and its rows of `materialized`, `pins` and `pending`; the
-/// store remembers the domain was left, so every later call refuses with
+/// DF/AD-13): the cache directory, the upload plans and its rows of
+/// `materialized`, `pins` and `pending`; the store remembers the domain was
+/// left, so every later call refuses with
 /// [`keeper_files_api::local::LEFT_SENTENCE`]. Files in a drive's folder stay
 /// where they are.
+///
+/// What the person wrote and had not sent is not deleted: the waiting puts with
+/// their bytes and the live drafts are laid by ([`waiting_of_left`]), closed to
+/// everybody, until [`clear_left`] gives them back.
 pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
     // A domain this device never opened for files has nothing here; nothing
-    // is created for it.
+    // is created for it, not even a mark: its name would stay on the disk.
     if !layout.local_db.parent().is_some_and(Path::is_dir) {
         return Ok(());
     }
@@ -1524,7 +1792,19 @@ pub fn has_left(layout: &Layout, server: &str, domain: &str) -> bool {
             .is_ok_and(|left| left.is_some())
 }
 
-/// Clear a recorded departure when this device rejoins the domain (119.1).
+/// How many changes this device keeps laid by of `domain`, which it left before they were sent.
+#[must_use]
+pub fn waiting_of_left(layout: &Layout, server: &str, domain: &str) -> u32 {
+    let laid_by = laid_by::LaidBy::of(layout, server, domain);
+    if laid_by.is_there() {
+        laid_by.count()
+    } else {
+        0
+    }
+}
+
+/// Clear a recorded departure when this device rejoins the domain (119.1), and give back what was
+/// laid by of it.
 ///
 /// # Errors
 ///
@@ -1534,14 +1814,53 @@ pub fn clear_left(layout: &Layout, server: &str, domain: &str) -> Result<(), Fil
         return Ok(());
     }
     let store = std::sync::Arc::new(LocalStore::open(&layout.local_db, server, domain)?);
-    finish_rejoin(layout, &store)?;
-    let membership = crate::Membership::now(&store)?;
-    let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
-    let _ = queue.purge_stale(&layout.live_drafts_dir());
-    #[cfg(feature = "module")]
-    crate::live_draft::LiveDrafts::new(layout, &store, membership).purge_stale(&queue);
-    Ok(())
+    finish_rejoin(layout, &store)
 }
+
+/// Whether nothing a person wrote can wait in the files state of `layout`: there is no queue,
+/// whatever would be in it, and no file at all among the drafts, the plans and the cache, where
+/// bytes are staged before they are queued. What cannot be looked at may hold something.
+#[must_use]
+pub fn nothing_waits(layout: &Layout) -> bool {
+    matches!(layout.queue_file.try_exists(), Ok(false))
+        && [
+            &layout.live_drafts_dir(),
+            &layout.plans_dir,
+            &layout.cache_dir,
+        ]
+        .into_iter()
+        .all(|dir| holds_no_file(dir))
+}
+
+fn holds_no_file(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir()) && holds_no_file(&entry.path())
+            })
+        }),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Delete what is here of a domain that this device left, if anything came back or its departure
+/// was interrupted: a transfer that was killed, or could not tell that the domain was left, leaves
+/// what it wrote, and nobody opens such a domain again. Nothing of a domain without the mark.
+///
+/// # Errors
+///
+/// Returns [`FilesError::Storage`] on SQLite or filesystem failure.
+pub fn sweep(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
+    if !layout.local_db.is_file() {
+        return Ok(());
+    }
+    let store = LocalStore::open(&layout.local_db, server, domain)?;
+    match refuse_opening_left(layout, &store) {
+        Err(FilesError::Local(LocalRefusal::Left { .. })) => Ok(()),
+        looked => looked,
+    }
+}
+
 fn remove_tree(path: &Path) -> Result<(), FilesError> {
     match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -1567,10 +1886,44 @@ impl Files {
 
     /// Refuse every call once the person left the domain.
     pub(crate) fn guard_left(&self) -> Result<(), FilesError> {
-        match self.local.left()? {
-            Some(domain) => Err(local(LocalRefusal::Left { domain })),
-            None => Ok(()),
+        refuse_left(&self.local)
+    }
+
+    /// Refuse the body `content_id` that came after the domain was left, and delete what its
+    /// transfer made again. Bodies that domains share stay, as they do at the departure itself.
+    ///
+    /// # Errors
+    ///
+    /// [`LocalRefusal::Left`]; or the store cannot say whether the domain was left. Then the body,
+    /// which may be a member's, stays; of a domain that was left [`sweep`] deletes it.
+    pub(crate) fn refuse_late_body(&self, content_id: &str) -> Result<(), FilesError> {
+        let store = std::fs::metadata(&self.layout.local_db);
+        if store.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            // Every copy of the server's was deleted, and nobody else says whose it is.
+            self.clear_away(content_id);
+        } else if !self.sweep_if_left()? {
+            return Ok(());
         }
+        Err(local(LocalRefusal::Left {
+            domain: self.at.domain.clone(),
+        }))
+    }
+
+    /// Whether the domain was left; then what a transfer made again since goes. Also when the time
+    /// of a search is over, on whose thread neither could be asked.
+    pub(crate) fn sweep_if_left(&self) -> Result<bool, FilesError> {
+        let (layout, store) = (&self.layout, &*self.local);
+        let sweep = || {
+            if store.left()?.is_none() {
+                return Ok(false);
+            }
+            sweep_left(layout, store).map(|()| true)
+        };
+        if !keeper_private::under_deadline() {
+            return sweep();
+        }
+        std::thread::scope(|scope| scope.spawn(sweep).join())
+            .unwrap_or_else(|_| Err(FilesError::Storage("the sweep ended early".to_owned())))
     }
 
     /// The device's local store of this domain.
@@ -2141,7 +2494,27 @@ impl Files {
         self.materialize_listed(&entry, listed, progress)
     }
 
-    fn materialize_listed(
+    pub(crate) fn materialize_listed(
+        &self,
+        entry: &Entry,
+        listed: Listed,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Materialized, FilesError> {
+        self.materialize_listed_inner(entry, listed, progress)
+    }
+
+    /// Recovery fetch after a stop: publishing onto an absent path uses the
+    /// same atomic no-clobber primitive (`publish_if_absent`) as normal fetches.
+    pub(crate) fn materialize_recovered(
+        &self,
+        entry: &Entry,
+        listed: Listed,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Materialized, FilesError> {
+        self.materialize_listed_inner(entry, listed, progress)
+    }
+
+    fn materialize_listed_inner(
         &self,
         entry: &Entry,
         listed: Listed,
@@ -2370,9 +2743,25 @@ impl Files {
         }
         // The row's time is taken before the bytes are published: a write to
         // the path after publication is later than it, never within it, so a
-        // server folder's check (119.6) can tell the two apart.
+        // server folder's check (119.6) can tell the two apart. When the path
+        // was empty, never overwrite a save that landed after the last read.
         let published_at = self.now();
-        dir.rename_over(tmp, &dir, leaf).map_err(io("publish"))?;
+        let published = match before {
+            None => dir.publish_if_absent(tmp, &dir, leaf),
+            Some(_) => dir.rename_over(tmp, &dir, leaf),
+        };
+        match published {
+            Ok(()) => {}
+            Err(error) if before.is_none() && error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = dir.remove_file(tmp);
+                let mut settled = flight.clone();
+                settled.fetch_tmp = None;
+                settled.fetch_done = None;
+                self.ledger(&settled, &generation)?;
+                return Err(local(LocalRefusal::Modified { path }));
+            }
+            Err(error) => return Err(io("publish")(error)),
+        }
         #[cfg(test)]
         if let Some(hook) = &self.seam.published {
             hook(self);
@@ -2424,7 +2813,15 @@ impl Files {
         self.local.set_entry_pinned(&entry.id, true)?;
         let mut report = Pinned::of(listed.clone());
         let labelled = self.labelled_entries()?;
-        self.fetch_under(&entry, listed, false, &labelled, &mut report, progress)?;
+        self.fetch_under(
+            &entry,
+            listed,
+            false,
+            None,
+            &labelled,
+            &mut report,
+            progress,
+        )?;
         Ok(report)
     }
 
@@ -2453,11 +2850,13 @@ impl Files {
         self.local.set_pin_rules_anew(drive, rules, &chosen)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_under(
         &self,
         root: &Entry,
         listed: Listed,
         from_sweep: bool,
+        mut sweep_cache: Option<&mut SweepCache<'_>>,
         labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
@@ -2476,18 +2875,28 @@ impl Files {
                     }
                 }
                 Kind::File => {
-                    self.fetch_one(&entry, listed, from_sweep, labelled, report, progress)?;
+                    self.fetch_one(
+                        &entry,
+                        listed,
+                        from_sweep,
+                        sweep_cache.as_deref_mut(),
+                        labelled,
+                        report,
+                        progress,
+                    )?;
                 }
             }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_one(
         &self,
         entry: &Entry,
         listed: Listed,
         from_sweep: bool,
+        mut sweep_cache: Option<&mut SweepCache<'_>>,
         labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
@@ -2495,6 +2904,7 @@ impl Files {
         if entry.lifecycle != Lifecycle::Live {
             return Ok(());
         }
+        let drive = listed.entry.drive.clone();
         let path = listed.path.clone();
         // A labelled entry is never pinned or fetched here (ruling 56): a
         // device with no label holds none of it, whatever pins its path.
@@ -2502,9 +2912,28 @@ impl Files {
             report.left_out.push(path);
             return Ok(());
         }
+        let dest = self.local_path(&drive, &path)?;
+        // Until the first walk after a stop finishes on a write-back drive, do not fetch
+        // missing files or recreate missing folders (which would overwrite recorded folder
+        // inodes before renamed folders are recognized). Existing matching files may still
+        // be adopted, and pull-only `keep` fetches missing files safely without write-back.
+        // On a write-back drive, entries still unsure or held after a stop are handled by
+        // `after_stop` (so `sync_pins` never recreates a renamed folder or fetches over a
+        // held file behind write-back's back). Both checks use per-drive cached state keyed
+        // by each entry's current resolved drive.
+        if from_sweep {
+            if let Some(cache) = sweep_cache.as_deref_mut() {
+                let state = cache.state(&drive)?;
+                if state.unwalked && std::fs::symlink_metadata(&dest).is_err() {
+                    return Ok(());
+                }
+                if state.held_rows.contains(&entry.id) {
+                    return Ok(());
+                }
+            }
+        }
         // Already here as the manifest names it: nothing to read or fetch.
         if let Some(row) = self.local.row(&entry.id)? {
-            let dest = self.local_path(&listed.entry.drive, &path)?;
             if row.fetch_tmp.is_none()
                 && entry.content_id.as_deref() == Some(row.content_id.as_str())
                 && file_len(&dest) == entry.size
@@ -2515,7 +2944,7 @@ impl Files {
                 && row.fetch_tmp.is_none()
                 && std::fs::symlink_metadata(&dest).is_err()
                 && self.local.seen(&entry.id)?.is_some_and(|seen| {
-                    seen.drive == listed.entry.drive
+                    seen.drive == drive
                         && crate::writeback::fold_path(&seen.path)
                             == crate::writeback::fold_path(&path)
                         && entry.content_id.as_deref() == Some(seen.content_id.as_str())
@@ -2530,9 +2959,28 @@ impl Files {
                     report.arrived.push(path);
                 }
             }
-            Err(FilesError::Local(refusal)) => report.refused.push(refusal),
+            Err(FilesError::Local(refusal)) => {
+                if matches!(
+                    refusal,
+                    LocalRefusal::Looking { .. } | LocalRefusal::ToCheck { .. }
+                ) {
+                    if let Some(cache) = sweep_cache {
+                        cache.invalidate(&drive);
+                    }
+                }
+                report.refused.push(refusal);
+            }
             Err(FilesError::Labelled(path)) => report.left_out.push(path),
             Err(FilesError::Storage(error)) => return Err(FilesError::Storage(error)),
+            Err(error)
+                if matches!(
+                    &error,
+                    FilesError::Replica(keeper_ports::ReplicaError::Remote { code, .. })
+                        if code == keeper_private::BEHIND
+                ) =>
+            {
+                return Err(error);
+            }
             Err(other) => report.failed.push((path, other.to_string())),
         }
         Ok(())
@@ -2541,7 +2989,7 @@ impl Files {
     /// Fetch every pinned file of every drive with a folder that is not here
     /// yet (the other device's new file under a pinned folder among them).
     pub fn sync_pins(&self, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Pinned>, FilesError> {
-        self.sync_pins_in(None, progress)
+        self.sync_pins_in(None, true, progress)
     }
 
     /// [`Self::sync_pins`], of `only` when it names a drive: no other
@@ -2549,25 +2997,41 @@ impl Files {
     pub(crate) fn sync_pins_in(
         &self,
         only: Option<&str>,
+        skip_unwalked: bool,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Pinned>, FilesError> {
         self.guard_left()?;
         let mut reports = Vec::new();
         let labelled = self.labelled_entries()?;
+        let mut sweep_cache = skip_unwalked.then(|| SweepCache::new(self));
         for drive in self.local.drives()? {
             let Some(folder) = drive.folder.as_deref() else {
                 continue;
             };
             if drive.drive == DOMAIN_WIDE
                 || only.is_some_and(|only| only != drive.drive)
+                || self.awaits_file_list(&drive.drive)?
                 || self.generation_of(&drive.drive, folder)?.is_none()
             {
                 continue;
             }
-            let mut roots: Vec<String> = self.local.pins(&drive.drive)?;
-            if !self.pin_rule_set(&drive.drive)?.is_empty() {
-                if let Ok(found) = self.drive(&drive.drive) {
-                    roots = vec![found.root_id];
+            let drive_pins = self.local.pins(&drive.drive)?;
+            let drive_pin_set: HashSet<String> = drive_pins.iter().cloned().collect();
+            let rules = self.pin_rule_set(&drive.drive)?;
+            let mut roots: Vec<String> = drive_pins;
+            if !rules.is_empty() {
+                match self.drive(&drive.drive) {
+                    Ok(found) => roots = vec![found.root_id],
+                    Err(error)
+                        if matches!(
+                            &error,
+                            FilesError::Replica(keeper_ports::ReplicaError::Remote { code, .. })
+                                if code == keeper_private::BEHIND
+                        ) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => {}
                 }
             }
             for id in roots {
@@ -2576,15 +3040,26 @@ impl Files {
                     continue;
                 };
                 let listed = self.listed(&entry)?;
+                if only.is_some_and(|only| only != listed.entry.drive) {
+                    continue;
+                }
                 let mut report = Pinned::of(listed.clone());
-                if self.local.pins(&drive.drive)?.contains(&id) {
-                    self.fetch_under(&entry, listed, true, &labelled, &mut report, progress)?;
+                if drive_pin_set.contains(&id) {
+                    self.fetch_under(
+                        &entry,
+                        listed,
+                        true,
+                        sweep_cache.as_mut(),
+                        &labelled,
+                        &mut report,
+                        progress,
+                    )?;
                 } else {
-                    let rules = self.pin_rule_set(&drive.drive)?;
                     self.fetch_ruled(
                         &drive.drive,
                         &entry,
                         listed,
+                        sweep_cache.as_mut(),
                         &rules,
                         &labelled,
                         &mut report,
@@ -2606,6 +3081,7 @@ impl Files {
         drive: &str,
         root: &Entry,
         listed: Listed,
+        mut sweep_cache: Option<&mut SweepCache<'_>>,
         rules: &RuleSet,
         labelled: &HashSet<String>,
         report: &mut Pinned,
@@ -2630,7 +3106,15 @@ impl Files {
                     }
                     Kind::File => {
                         if rules.source_of(&path, child.size) == PinSource::Rule {
-                            self.fetch_one(&child, child_listed, true, labelled, report, progress)?;
+                            self.fetch_one(
+                                &child,
+                                child_listed,
+                                true,
+                                sweep_cache.as_deref_mut(),
+                                labelled,
+                                report,
+                                progress,
+                            )?;
                         }
                     }
                 }
@@ -2645,7 +3129,15 @@ impl Files {
                     && rules.source_of(&path, file.size) == PinSource::Rule
                 {
                     let listed = self.listed_at(&file, drive.to_owned(), path.to_string());
-                    self.fetch_one(&file, listed, true, labelled, report, progress)?;
+                    self.fetch_one(
+                        &file,
+                        listed,
+                        true,
+                        sweep_cache.as_deref_mut(),
+                        labelled,
+                        report,
+                        progress,
+                    )?;
                 }
             }
         }
@@ -2853,6 +3345,9 @@ impl Files {
         pass_open: &mut Option<OpenProbe>,
     ) -> Result<Option<DriveRelease>, FilesError> {
         let name = drive.drive.clone();
+        if self.awaits_file_list(&name)? {
+            return Ok(None);
+        }
         let mut report = DriveRelease {
             drive: name.clone(),
             declined: None,
@@ -2906,8 +3401,9 @@ impl Files {
         let mut cursor = drive.cursor.clone();
         let mut folders = Folders::default();
         let pins = self.drive_pins(&name)?;
+        let held = self.local.held_rows(&name)?;
         for row in rows[start..].iter().chain(rows[..start].iter()) {
-            if row.fetch_tmp.is_some() {
+            if row.fetch_tmp.is_some() || held.contains(&row.entry_id) {
                 continue;
             }
             // Its clock is asked first, as if nothing pinned it: a pinned file
@@ -2971,7 +3467,11 @@ impl Files {
     /// drive whose slot has come runs its pass.
     pub fn on_round(&self) -> Result<RoundReport, FilesError> {
         self.guard_left()?;
-        let _ = self.flush_for_sync(self.transfer.is_some())?;
+        if let Err(error) = self.flush_for_sync(self.transfer.is_some()) {
+            // What a stop left waits for the look, and not for the queue.
+            self.mend_after_a_stop()?;
+            return Err(error);
+        }
         self.on_round_after_flush()
     }
 
@@ -2979,6 +3479,7 @@ impl Files {
     /// ran [`Files::flush`] so the queue is not flushed twice.
     pub(crate) fn on_round_after_flush(&self) -> Result<RoundReport, FilesError> {
         self.guard_left()?;
+        self.mend_after_a_stop()?;
         self.follow_remote()?;
         let pins = self.sync_pins(&mut |_| {})?;
         let edge = self.release(Trigger::Edge)?;
@@ -3083,7 +3584,11 @@ impl Files {
         let mode_sentence = (read_setting(row.release_setting.as_deref())
             == ReleaseGate::Unreadable)
             .then(|| Declined::Unreadable.sentence().to_owned());
-        let (materialized, materialized_bytes, pinned) = self.local.drive_card_stats(drive)?;
+        let (materialized, materialized_bytes, pinned) = if self.lesser {
+            self.visible_drive_card_stats(drive)?
+        } else {
+            self.local.drive_card_stats(drive)?
+        };
         let error = self
             .local
             .left()?
@@ -3100,7 +3605,234 @@ impl Files {
             warning: None,
             error,
             write_back: None,
+            held: self.held_files(drive)?,
         })
+    }
+
+    /// Compute `(materialized, materialized_bytes, pinned)` strictly over entries
+    /// visible through this restricted view, failing closed on hidden, unknown,
+    /// unreadable, symlinked, or locally tagged private files.
+    fn visible_drive_card_stats(&self, drive: &str) -> Result<(u32, u64, u32), FilesError> {
+        let mut mat_count: u32 = 0;
+        let mut mat_bytes: u64 = 0;
+        let mut visible_mat_ids = HashSet::new();
+        let mut all_mat_complete = HashSet::new();
+        for row in self.local.rows(drive)? {
+            if row.fetch_tmp.is_some() {
+                continue;
+            }
+            all_mat_complete.insert(row.entry_id.clone());
+            let Some(entry) = self.entry(&row.entry_id)? else {
+                continue;
+            };
+            if !self.source.replica.lets_out(&serde_json::json!({
+                "drive": drive,
+                "entry_id": row.entry_id,
+                "content_id": row.content_id,
+            }))? {
+                continue;
+            }
+            let Ok((entry_drive, path)) = self.path_of(&entry) else {
+                continue;
+            };
+            if entry_drive != drive
+                || !self
+                    .source
+                    .replica
+                    .lets_out(&serde_json::json!({ "drive": drive, "path": path }))?
+            {
+                continue;
+            }
+            let size = row.size_bytes.unwrap_or(0);
+            if !self.local_disk_is_open(drive, &path, size)? {
+                continue;
+            }
+            mat_count = mat_count.saturating_add(1);
+            mat_bytes = mat_bytes.saturating_add(size);
+            visible_mat_ids.insert(row.entry_id);
+        }
+
+        let mut pin_count: u32 = 0;
+        for entry_id in self.local.pins(drive)? {
+            if all_mat_complete.contains(&entry_id) {
+                if visible_mat_ids.contains(&entry_id) {
+                    pin_count = pin_count.saturating_add(1);
+                }
+                continue;
+            }
+            let Some(entry) = self.entry(&entry_id)? else {
+                continue;
+            };
+            let Ok((entry_drive, path)) = self.path_of(&entry) else {
+                continue;
+            };
+            if entry_drive != drive
+                || !self.source.replica.lets_out(&serde_json::json!({
+                    "drive": drive,
+                    "entry_id": entry_id,
+                    "path": path,
+                    "content_id": entry.content_id,
+                }))?
+            {
+                continue;
+            }
+            if entry.kind == Kind::File && !self.local_disk_if_present_is_open(drive, &path)? {
+                continue;
+            }
+            pin_count = pin_count.saturating_add(1);
+        }
+        Ok((mat_count, mat_bytes, pin_count))
+    }
+
+    /// Filter a [`Pinned`] report to only items visible through this view;
+    /// returns `Ok(None)` when the pinned entry itself is hidden.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] when local folder bindings cannot be read.
+    pub fn filter_pinned(&self, mut pinned: Pinned) -> Result<Option<Pinned>, FilesError> {
+        if !self.lesser {
+            return Ok(Some(pinned));
+        }
+        let drive = pinned.entry.entry.drive.clone();
+        if !self.source.replica.lets_out(&serde_json::json!({
+            "drive": drive,
+            "entry_id": pinned.entry.entry.id,
+            "path": pinned.entry.path,
+            "content_id": pinned.entry.entry.content_id,
+        }))? {
+            return Ok(None);
+        }
+        if pinned.entry.entry.kind == Kind::File
+            && !self.local_disk_if_present_is_open(&drive, &pinned.entry.path)?
+        {
+            return Ok(None);
+        }
+        let mut arrived = Vec::with_capacity(pinned.arrived.len());
+        for path in pinned.arrived {
+            if self.round_path_visible(&drive, &path, true)? {
+                arrived.push(path);
+            }
+        }
+        let mut failed = Vec::with_capacity(pinned.failed.len());
+        for (path, reason) in pinned.failed {
+            if self.round_path_visible(&drive, &path, false)?
+                && self
+                    .source
+                    .replica
+                    .lets_out(&serde_json::json!({ "sentence": reason }))?
+            {
+                failed.push((path, reason));
+            }
+        }
+        let mut left_out = Vec::with_capacity(pinned.left_out.len());
+        for path in pinned.left_out {
+            if self.round_path_visible(&drive, &path, false)? {
+                left_out.push(path);
+            }
+        }
+        let mut refused = Vec::with_capacity(pinned.refused.len());
+        for item in pinned.refused {
+            if self.local_refusal_is_visible(&drive, &item)? {
+                refused.push(item);
+            }
+        }
+        pinned.arrived = arrived;
+        pinned.failed = failed;
+        pinned.left_out = left_out;
+        pinned.refused = refused;
+        Ok(Some(pinned))
+    }
+
+    /// Filter a [`DriveRelease`] report to only paths and refusals visible
+    /// through this view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] when local folder bindings cannot be read.
+    pub fn filter_drive_release(
+        &self,
+        mut release: DriveRelease,
+    ) -> Result<DriveRelease, FilesError> {
+        if !self.lesser {
+            return Ok(release);
+        }
+        let drive = release.drive.clone();
+        let mut released = Vec::with_capacity(release.released.len());
+        for path in release.released {
+            if self.round_path_visible(&drive, &path, false)? {
+                released.push(path);
+            }
+        }
+        let mut refused = Vec::with_capacity(release.refused.len());
+        for item in release.refused {
+            if self.local_refusal_is_visible(&drive, &item)? {
+                refused.push(item);
+            }
+        }
+        if let Some(sentence) = &release.sentence {
+            if !self
+                .source
+                .replica
+                .lets_out(&serde_json::json!({ "sentence": sentence }))?
+            {
+                release.sentence = None;
+            }
+        }
+        release.released = released;
+        release.refused = refused;
+        Ok(release)
+    }
+
+    fn round_path_visible(
+        &self,
+        drive: &str,
+        path: &str,
+        require_disk: bool,
+    ) -> Result<bool, FilesError> {
+        if !self
+            .source
+            .replica
+            .lets_out(&serde_json::json!({ "drive": drive, "path": path }))?
+        {
+            return Ok(false);
+        }
+        if require_disk {
+            self.local_disk_is_open(drive, path, 0)
+        } else {
+            self.local_disk_if_present_is_open(drive, path)
+        }
+    }
+
+    fn local_refusal_is_visible(
+        &self,
+        drive: &str,
+        refusal: &LocalRefusal,
+    ) -> Result<bool, FilesError> {
+        let Ok(value) = serde_json::to_value(refusal) else {
+            return Ok(false);
+        };
+        if !self.source.replica.lets_out(&value)? {
+            return Ok(false);
+        }
+        let path = match refusal {
+            LocalRefusal::AlreadyVirtual { path }
+            | LocalRefusal::Modified { path }
+            | LocalRefusal::ToCheck { path }
+            | LocalRefusal::Pinned { path, .. }
+            | LocalRefusal::UnprovenOnRemote { path }
+            | LocalRefusal::Open { path }
+            | LocalRefusal::OpenUnknown { path }
+            | LocalRefusal::NoSpace { path, .. }
+            | LocalRefusal::OverBudget { path, .. } => Some(path.as_str()),
+            LocalRefusal::Looking { .. }
+            | LocalRefusal::NoFolder { .. }
+            | LocalRefusal::Left { .. } => None,
+        };
+        match path {
+            Some(path) => self.round_path_visible(drive, path, false),
+            None => Ok(true),
+        }
     }
 
     /// Total bytes of fetched, not-pinned files this device currently holds for

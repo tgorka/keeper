@@ -331,8 +331,8 @@ and home do not exist in there.
 ## What is different on Linux
 
 - **Shortcuts use Alt where the Mac uses ⌘** (owner ruling, 2026-12-14):
-  `Alt+K` search (the palette without a River), `Alt+1`…`Alt+8` views, `Alt+Shift+F` search, `Alt+?` the
-  cheat sheet. A Mac chord with ⌘⌥ becomes `Ctrl+Alt+…` (`Ctrl+Alt+N` new
+  `Alt+K` search (the palette without a River), `Alt+1`…`Alt+8` views, `Alt+Shift+F` search, `Alt+Shift+B` the
+  side menu, shown or hidden, `Alt+?` the cheat sheet. A Mac chord with ⌘⌥ becomes `Ctrl+Alt+…` (`Ctrl+Alt+N` new
   note), because ⌥ *is* Alt and `Alt+N` is already New Chat. Super is never
   bound (Hyprland owns it); AltGr never fires a shortcut, so Polish letters
   type. Text editing keeps Linux's Ctrl conventions (Ctrl+C/V/X/Z/A,
@@ -340,7 +340,8 @@ and home do not exist in there.
   modifier is decided once: Rust's `PlatformVm.desktop.chord`, read by
   `src/lib/chord.ts`; every label comes from Rust (`chord_label`).
 - **No menu bar.** Every menu item is in the search behind `>` (`Alt+K`), in
-  the palette (Options › Commands) and the cheat sheet (`Alt+?`).
+  the palette (Options › Commands) and the cheat sheet (`Alt+?`). keeper's own
+  side menu is hidden until you ask for it ([river.md](river.md)).
 - **Window.** Under a tiling compositor (Hyprland, sway, niri, river) keeper
   draws no title bar; elsewhere the window keeps its normal decorations. The
   minimum width stays 960 px — the layout's floor — so on a 1920-wide screen a

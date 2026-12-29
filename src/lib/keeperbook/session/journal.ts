@@ -599,7 +599,11 @@ const between = (ends: ReadonlySet<number>, before: number, after: number): bool
 /** Whether `next` is typing that goes on in the very box, and from the very words, that `act` left. */
 function typedAfter(act: PageAct, next: PageAct): boolean {
   const plain = (one: PageAct) =>
-    one.rows === undefined && one.meta === undefined && one.elements.length === 1;
+    one.rows === undefined &&
+    one.meta === undefined &&
+    one.moved === undefined &&
+    one.movedFrom === undefined &&
+    one.elements.length === 1;
   if (!plain(act) || !plain(next)) return false;
   const [[was], [now]] = [act.elements, next.elements];
   const box = was.id === now.id && was.after?.line.startsWith("<div") === true;

@@ -75,8 +75,11 @@ async function openedAt(node: string, given: JourneyShell | null = shell) {
 }
 
 const AT = { button: 0, clientX: 300, clientY: 400 };
-/** When the last press was made. A test says it, as a query for a role may take longer than a press. */
-let at = 1_000;
+/**
+ * When the last press was made. A test says it, as a query for a role may take longer than a press: by
+ * a clock far ahead of the page's, for which no press is made before the row came.
+ */
+let at = 1e9;
 /**
  * A press as a browser sends it, the `detail`th in a row, 200 ms after the one before it when `soon`,
  * else long after.

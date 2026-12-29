@@ -15,7 +15,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
-import { SYNC_CONFLICT_LEAD } from "@/components/sync/conflict-copies";
+import { SYNC_CONFLICT_LEAD, SYNC_CONFLICT_LEAD_LEFT } from "@/components/sync/conflict-copies";
 import {
   filesReadonlyList,
   filesReadonlyRoots,
@@ -35,15 +35,17 @@ import {
   putFixture,
   queueFixture,
   SYNC_SERVER,
+  versionThere,
 } from "@/test/drives-sync-fixture";
 import { homeVm } from "@/test/home-vm";
-import { SAID_MS } from "./followed";
+import { followedStore, SAID_MS } from "./followed";
 import { publishedStore, showPlaces } from "./published";
 import { requestedNodeStore } from "./requested-place";
 import { SYNC_EVERY_MS, syncSignal } from "./signals";
 import { SyncPlace, syncVm } from "./sync";
 import { syncSettings } from "./sync-settings";
 import { NOT_READ, type SyncRead } from "./sync-state";
+import { versionsWith } from "./two-versions";
 
 /** What every keeper but a Mac's answers a question to its own graph with. */
 const NO_GRAPH = {
@@ -68,7 +70,8 @@ const row = (title: string) => place()?.face.rows.find((one) => one.title === ti
 const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 
 describe("syncVm", () => {
-  const vmOf = (read: Partial<SyncRead>) => syncVm({ ...NOT_READ, ...read }, [], () => null);
+  const vmOf = (read: Partial<SyncRead>) =>
+    syncVm({ ...NOT_READ, ...read }, [], () => null, { versions: versionsWith([]) });
 
   it("says that it is loading before the first answer, and is not there where no drive is kept in step", () => {
     expect(vmOf({})?.reading).toMatchObject({ text: "Loading", unknown: "yet" });
@@ -82,27 +85,33 @@ describe("syncVm", () => {
     expect(vm?.face.empty).not.toContain("No drive");
   });
 
-  it("lists a file in two versions under its drive, leading to it on the map", () => {
+  it("lists a file in two versions under its drive, with its versions under it", () => {
     const original = {
       title: "Harbor project brief",
       link: BRIEF_NODE,
       folderLink: null,
       entry: null,
+      there: [
+        versionThere("10-projects/harbor/brief.md", { link: BRIEF_NODE, mtimeMs: 7 }),
+        versionThere(BRIEF),
+      ],
     };
     const vm = vmOf({ vm: conflicted(BRIEF), originals: { [BRIEF_KEY]: original } });
     expect(vm?.reading).toMatchObject({ tone: "warn", text: "1 conflict" });
     expect(vm?.face.rows.map(({ title, detail }) => [title, detail])).toEqual([
       ["tgdrive", "Up to date"],
       ["neuradrive", "1 conflict"],
-      ["Harbor project brief", "Two versions, in 10-projects/harbor"],
+      ["Harbor project brief", "Kept its name, in 10-projects/harbor"],
+      ["The version that was on mac2", "Beside Harbor project brief"],
     ]);
-    // It stands under its drive, and does not look like one.
-    expect(vm?.face.rows.map(({ inset }) => inset ?? false)).toEqual([false, false, true]);
+    // Each stands under what it belongs to, and does not look like that.
+    expect(vm?.face.rows.map(({ inset }) => inset ?? false)).toEqual([false, false, true, 2]);
     expect(vm?.face.rows[2]).toMatchObject({
       target: { to: "file", link: BRIEF_NODE },
       drive: { domain: "neuradrive", server: SYNC_SERVER },
-      atMs: Date.UTC(2026, 11, 21, 10, 15),
+      atMs: 7,
     });
+    expect(vm?.face.rows[3].atMs).toBe(Date.UTC(2026, 11, 21, 10, 15));
     expect(vm?.ties).toEqual([{ link: BRIEF_NODE, verb: "Two versions" }]);
     expect(vm?.face.links[0]).toMatchObject({
       verb: "Two versions",
@@ -138,18 +147,49 @@ describe("syncVm", () => {
     const twice = { ...NOT_READ, vm: conflicted(BRIEF) };
     expect(lead(twice)).toBe(SYNC_CONFLICT_LEAD);
     expect(SYNC_CONFLICT_LEAD).toMatch(/both versions are kept/);
+    // Where the file itself is gone, nothing over its copy speaks of deleting that.
+    const gone = { title: "brief.md", link: null, folderLink: null, entry: null };
+    const left = (there: string[]) => ({
+      ...twice,
+      originals: { [BRIEF_KEY]: { ...gone, there: there.map((path) => versionThere(path)) } },
+    });
+    expect(lead(left([BRIEF]))).toBe(SYNC_CONFLICT_LEAD_LEFT);
+    expect(SYNC_CONFLICT_LEAD_LEFT).not.toMatch(/delete/);
+    expect(lead(left(["10-projects/harbor/brief.md", BRIEF]))).toBe(SYNC_CONFLICT_LEAD);
     // On the stone of a drive without any, nothing is said of another's.
     expect(lead(twice, ["tgdrive"])).not.toBe(SYNC_CONFLICT_LEAD);
     expect(lead({ ...NOT_READ, vm: conflicted() })).toBe(twice.vm.serverSentence);
     expect(lead({ ...twice, failed: "keeper did not answer." })).toBe("keeper did not answer.");
   });
 
-  it("leads to the folder where the file has no node, and draws no edge to it", () => {
-    const folderLink = "keeper://d/neuradrive/node/n-harbor";
-    const original = { title: "brief.md", link: null, folderLink, entry: null };
+  it("opens a file that has no node all the same, and draws no edge to it", () => {
+    const there = [versionThere("10-projects/harbor/brief.md")];
+    const original = { title: "brief.md", link: null, folderLink: null, entry: null, there };
     const vm = vmOf({ vm: conflicted(BRIEF), originals: { [BRIEF_KEY]: original } });
-    expect(vm?.face.rows[2].target).toEqual({ to: "node", link: folderLink });
+    expect(vm?.face.rows[2].target).toMatchObject({ to: "elsewhere" });
     expect(vm?.ties).toEqual([]);
+  });
+
+  it("lists the newest three files in two versions, and where the rest is", () => {
+    const copy = (n: number) => `plans/week ${n}.sync-conflict-2026122${n}-101500-ana.9f8e7d6c.md`;
+    const go = { open: vi.fn(), back: vi.fn(), leave: vi.fn() };
+    const read = { ...NOT_READ, vm: conflicted(...[1, 2, 3, 4, 5].map(copy)) };
+    const versions = versionsWith([]);
+    const rows = syncVm(read, [], () => null, { go, versions })?.face.rows ?? [];
+    expect(rows.filter(({ inset }) => inset === true).map(({ title }) => title)).toEqual([
+      "week 5.md",
+      "week 4.md",
+      "week 3.md",
+      "2 more files in two versions",
+    ]);
+    const { target } = rows[rows.length - 1];
+    if (target?.to === "elsewhere") target.run();
+    expect(go.open).toHaveBeenCalledExactlyOnceWith(
+      { domain: "neuradrive", drive: "main", file: null, conflicts: true },
+      "conflicts:neuradrive/main",
+    );
+    // Before that code is here the drive's own row says how many there are.
+    expect(syncVm(read, [], () => null, { go })?.face.rows).toHaveLength(2);
   });
 
   it("lists a refused file with its reason, and the first twenty of many", () => {
@@ -187,10 +227,15 @@ describe("Sync on one drive's node (E05-REQ-07)", () => {
   const at = [{ domain: "alpha", server: SYNC_SERVER, node: "a-sync" }];
 
   it("has no row and no word of another drive", () => {
-    const vm = syncVm(read, [], run, { at });
+    const vm = syncVm(read, [], run, { at, versions: versionsWith([]) });
     expect(vm?.folders).toEqual(["keeper://d/alpha/node/a-sync"]);
     expect(vm?.reading.text).toBe("1 conflict");
-    expect(vm?.face.rows.map(({ drive }) => drive?.domain)).toEqual(["alpha", "beta", "beta"]);
+    expect(vm?.face.rows.map(({ drive }) => drive?.domain)).toEqual([
+      "alpha",
+      "beta",
+      "beta",
+      "beta",
+    ]);
     const alone = vm?.within?.(["alpha"]);
     expect(alone?.reading).toMatchObject({ tone: "quiet", text: "Up to date" });
     expect(alone?.face.rows.map(({ title, detail }) => [title, detail])).toEqual([
@@ -295,6 +340,26 @@ describe("what this device keeps of each drive (E05-REQ-04)", () => {
       "Release in alpha",
     ]);
   });
+
+  it("routes drive rows from a folder's within to Sync's own stone and computes more from undrilled drives", () => {
+    const open = vi.fn();
+    const go = { open, back: vi.fn(), leave: vi.fn() };
+    const vm = syncVm(read, [], () => null, {
+      open: { domain: "alpha", drive: "main", file: null },
+      go,
+    });
+    expect(vm?.face.crumb).toBe("alpha");
+    const sub = vm?.within?.(["alpha"]);
+    expect(sub?.more).toBe(true);
+    const drive = sub?.face.rows.find(({ id }) => id === "drive:alpha/main");
+    expect(drive?.target).toMatchObject({ to: "place", id: "sync", own: true });
+    if (drive?.target?.to === "place") drive.target.first?.();
+    expect(open).toHaveBeenCalledWith(
+      { domain: "alpha", drive: "main", file: null, conflicts: false },
+      "drive:alpha/main",
+    );
+    expect(vm?.within?.(["alpha", "beta"])?.more).toBe(false);
+  });
 });
 
 describe("SyncPlace", () => {
@@ -312,6 +377,8 @@ describe("SyncPlace", () => {
     publishedStore.setState({ places: [] });
     showPlaces(["sync"]);
     primaryViewStore.getState().setView("home");
+    // Its code comes once a map has drawn, and there is none here.
+    followedStore.setState({ versions: versionsWith([]) });
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -319,9 +386,7 @@ describe("SyncPlace", () => {
   });
 
   const entry = (path: string, node: { id: string; title: string; lifecycle?: string } | null) => ({
-    id: `e:${path}`,
-    name: path.slice(path.lastIndexOf("/") + 1),
-    path,
+    ...versionThere(path).entry,
     node: node === null ? null : { lifecycle: "active", kind: "Resource", ...node },
   });
   /** The drive's listings, by folder. */
@@ -428,11 +493,17 @@ describe("SyncPlace", () => {
     });
     render(<SyncPlace />);
     await later(0);
-    expect(row("Harbor project brief")?.target).toEqual({ to: "file", link: BRIEF_NODE });
+    expect(row("Harbor project brief")?.target).toMatchObject({ to: "file", link: BRIEF_NODE });
     expect(graphNodeOfEntry).not.toHaveBeenCalled();
     // The same conflicts are looked up once, however often the overview is read.
     await later(SYNC_EVERY_MS * 3);
     expect(filesReadonlyList).toHaveBeenCalledTimes(1);
+    // With another copy of the file it is another question.
+    vi.mocked(filesSyncOverview).mockResolvedValue(
+      conflicted(BRIEF, BRIEF.replace("101500", "111500")),
+    );
+    await later(SYNC_EVERY_MS);
+    expect(filesReadonlyList).toHaveBeenCalledTimes(2);
   });
 
   it("asks the graph for a file the listing does not mark, then for its folder", async () => {
@@ -453,7 +524,12 @@ describe("SyncPlace", () => {
     });
     render(<SyncPlace />);
     await later(0);
-    expect(row("a.md")?.target).toEqual({ to: "node", link: "keeper://d/neuradrive/node/n-notes" });
+    // The file itself opens all the same; its folder is where a notice of it leads.
+    expect(row("a.md")?.target).toMatchObject({ to: "elsewhere" });
+    expect(syncSignal.get().originals["neuradrive/main/notes/a.md"]).toMatchObject({
+      link: null,
+      folderLink: "keeper://d/neuradrive/node/n-notes",
+    });
     expect(place()?.ties).toEqual([]);
     // It is looked for again after a minute, not with every read: a node may have been made.
     vi.mocked(graphNodeOfEntry).mockClear();
@@ -462,7 +538,10 @@ describe("SyncPlace", () => {
     const node = { id: "n-a", title: "A", lifecycle: "active" };
     vi.mocked(graphNodeOfEntry).mockResolvedValue({ node } as never);
     await later(60_000);
-    expect(row("A")?.target).toEqual({ to: "file", link: "keeper://d/neuradrive/node/n-a" });
+    expect(row("A")?.target).toMatchObject({
+      to: "file",
+      link: "keeper://d/neuradrive/node/n-a",
+    });
   });
 
   it.each([

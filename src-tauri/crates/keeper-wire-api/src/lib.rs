@@ -42,8 +42,61 @@ pub fn is_call_id(id: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z'))
 }
 
+/// The most bytes of a T3 conversation's id ([`is_t3_thread`]): as many as
+/// keeper reads of one from T3 itself. T3 nests them, one of a delegated
+/// conversation holding its parent's.
+pub const T3_THREAD_MAX_BYTES: usize = 512;
+
+/// Whether `id` has the shape of a T3 conversation's id: at most
+/// [`T3_THREAD_MAX_BYTES`] ASCII letters, digits and `-._~:%`, beginning with a
+/// letter or a digit. What has another shape is not handed on, whatever it is:
+/// it may be anybody's text.
+#[must_use]
+pub fn is_t3_thread(id: &str) -> bool {
+    id.len() <= T3_THREAD_MAX_BYTES
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'%')
+        })
+}
+
 /// A fresh call id.
 #[must_use]
 pub fn new_call_id() -> String {
     ulid::Ulid::new().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_t3_thread_is_a_short_word_of_few_letters() {
+        for id in [
+            "a",
+            "0b7c2f4e-1111-4222-8333-944455556666",
+            "thread:delegated%3Amcp%3Alaunch_1.2~x",
+            &"a".repeat(T3_THREAD_MAX_BYTES),
+        ] {
+            assert!(is_t3_thread(id), "{id}");
+        }
+        for id in [
+            "",
+            " a",
+            "a ",
+            "a b",
+            "-a",
+            "%3A",
+            "a/b",
+            "a\nb",
+            "a\0",
+            "a\u{202e}b",
+            "w\u{105}tek",
+            "a=b",
+            "\"a\"",
+            &"a".repeat(T3_THREAD_MAX_BYTES + 1),
+        ] {
+            assert!(!is_t3_thread(id), "{id:?}");
+        }
+    }
 }

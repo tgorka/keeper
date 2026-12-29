@@ -72,16 +72,17 @@
 //! (A2UI/AD-6).
 
 use std::collections::{HashMap, VecDeque};
-use std::future::Future as _;
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use keeper_app_api::{DomainVm, DomainsVm};
 use keeper_runtime_api::{
     runtime_only, stream_error, Addressed, BoxStream, Caller, DomainRef, Door, EdgeFacts, Effect,
     ErrorCode, Facts, Fixed, Gate, Handler, Hosted, Kind, Listener, OpError, OpenProposals,
-    OperationSpec, Private, ProposalForm, ProposalMade, Reply, Scope, WireHost, WirePolicy,
-    WriteMode,
+    OperationSpec, Private, ProposalForm, ProposalMade, Reply, Scope, Settled, Unsettled, WireHost,
+    WirePolicy, WriteMode,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -179,6 +180,11 @@ pub mod reason {
     pub const PRIVATE: &str = "private";
     /// An operation that cannot leave out what is marked private.
     pub const READS_PRIVATE: &str = "reads_private";
+    /// This device does not hold yet all that the server has told it of the
+    /// domain, so what is marked private in it cannot be told.
+    pub const STILL_FETCHING: &str = "still_fetching";
+    /// Something was marked private while the call was answered.
+    pub const MARKS_MOVED: &str = "marks_moved";
     /// A module hosted in keeper's window while no window is attached
     /// (KD/AD-5).
     pub const WINDOW_CLOSED: &str = "window_closed";
@@ -322,11 +328,19 @@ impl WireHost for ClosedHost {
     fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(NoFacts)
     }
-    fn names_private(&self, _: &Addressed, _: &Value, _: bool) -> bool {
-        true
+    fn names_private(&self, _: &Addressed, _: &Value, _: bool) -> Result<bool, Unsettled> {
+        Err(Unsettled::Behind)
     }
-    fn without_private(&self, _: &Addressed, _: Value) -> Option<Value> {
-        None
+    fn settled(
+        &self,
+        _: &Addressed,
+        _: Option<&Settled>,
+        _: Duration,
+    ) -> Result<Settled, Unsettled> {
+        Err(Unsettled::Behind)
+    }
+    fn without_private(&self, _: &Addressed, _: Value) -> Result<Option<Value>, Unsettled> {
+        Err(Unsettled::Behind)
     }
     fn actor(&self, _: &DomainRef) -> Option<String> {
         None
@@ -484,8 +498,93 @@ pub struct WireDispatcher {
     runtime: Runtime,
     host: Arc<dyn WireHost>,
     node_context: bool,
+    patience: Duration,
     table: Arc<Mutex<Table>>,
     limits: Arc<Mutex<Limits>>,
+    /// The T3 conversation the connection's client was started in, as it said
+    /// ([`WireDispatcher::from_t3`]).
+    t3_thread: Option<Arc<str>>,
+    waiting: Waiting,
+}
+
+/// `Scope::App` operations declaring `Private::LeavesOut` or `Private::Proposes`
+/// whose per-place settlement is explicitly handled by `WireDispatcher`.
+pub(crate) const APP_MULTI_PLACE: &[&str] = &["notes.vaults"];
+
+/// `Scope::Domain` operations that read only local device metadata on disk and
+/// never touch the domain's synced replica.
+const DISK_ONLY_DOMAIN_OPS: &[&str] = &["accounts.domains"];
+
+/// Whether an operation addressing a domain or vault must wait for that place's
+/// replica to settle before running (every non-`NotReached` domain/vault op
+/// except pure disk-only operations).
+fn needs_settled(spec: &OperationSpec) -> bool {
+    !matches!(spec.private, Private::NotReached) && !DISK_ONLY_DOMAIN_OPS.contains(&spec.id)
+}
+
+/// How many calls wait at a time for one domain of which more is to come.
+const WAITING: usize = 32;
+
+/// How many calls wait for each place.
+#[derive(Clone, Default)]
+struct Waiting(Arc<Mutex<HashMap<String, usize>>>);
+
+/// One of them, until it is dropped.
+struct Waits {
+    of: Waiting,
+    place: String,
+}
+
+impl Waiting {
+    fn enter(&self, place: &Addressed) -> Option<Waits> {
+        let place = match place {
+            Addressed::Domain(domain) => format!("{} {}", domain.server, domain.domain),
+            Addressed::Vault(vault) => vault.clone(),
+        };
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = all.entry(place.clone()).or_default();
+        if *waiting >= WAITING {
+            return None;
+        }
+        *waiting += 1;
+        Some(Waits {
+            of: self.clone(),
+            place,
+        })
+    }
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        let mut all = self.of.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(waiting) = all.get_mut(&self.place) {
+            *waiting -= 1;
+            if *waiting == 0 {
+                all.remove(&self.place);
+            }
+        }
+    }
+}
+
+/// How long a call waits until this device holds all it was told of: a round with
+/// the server takes a fraction of a second, and the wire gives a query thirty.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 8_000 });
+
+/// How often a stream looks whether its place is whole again.
+const STREAM_LOOK: Duration = Duration::from_millis(200);
+/// How often a read is made again, at most, while marks go on coming.
+const READS: usize = 3;
+
+fn panicked() -> OpError {
+    OpError::new(ErrorCode::Internal, "handler", "panicked")
+}
+
+fn unsettled(why: Unsettled) -> OpError {
+    let reason = match why {
+        Unsettled::Behind => reason::STILL_FETCHING,
+        Unsettled::Moved => reason::MARKS_MOVED,
+    };
+    OpError::new(ErrorCode::Unavailable, reason, reason)
 }
 
 fn refused(reason: &str) -> OpError {
@@ -539,9 +638,20 @@ impl WireDispatcher {
             runtime,
             host,
             node_context: false,
+            patience: PATIENCE,
             table: Arc::new(Mutex::new(Table::default())),
             limits: Arc::new(Mutex::new(Limits::default())),
+            t3_thread: None,
+            waiting: Waiting::default(),
         }
+    }
+
+    /// Override how long a call waits for a behind replica to settle before
+    /// answering `still_fetching`.
+    #[must_use]
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
     }
 
     /// Opt in to HQ-reviewed memory proposals on a standalone node. This is
@@ -563,8 +673,11 @@ impl WireDispatcher {
             runtime,
             host: Arc::clone(&self.host),
             node_context: self.node_context,
+            patience: self.patience,
             table: Arc::clone(&self.table),
             limits: Arc::clone(&self.limits),
+            t3_thread: self.t3_thread.clone(),
+            waiting: self.waiting.clone(),
         }
     }
 
@@ -578,8 +691,24 @@ impl WireDispatcher {
             runtime: self.runtime.clone(),
             host,
             node_context: self.node_context,
+            patience: self.patience,
             table: Arc::clone(&self.table),
             limits: Arc::clone(&self.limits),
+            t3_thread: self.t3_thread.clone(),
+            waiting: self.waiting.clone(),
+        }
+    }
+
+    /// The same dispatcher for the calls of a connection whose client was
+    /// started in the T3 conversation `t3_thread`, by its own word
+    /// (A2UI/AD-19). A `present` handler is told it, and nothing else reads it:
+    /// no step of a call looks at it, and a call sent again answers what the
+    /// first did, whichever conversation it comes from.
+    #[must_use]
+    pub fn from_t3(&self, t3_thread: Option<Arc<str>>) -> Self {
+        Self {
+            t3_thread,
+            ..self.clone()
         }
     }
 
@@ -893,22 +1022,27 @@ impl WireDispatcher {
         } else {
             self.reach(&policy, spec, &input)?
         };
-        if spec.private == Private::Refuses {
-            return Err(refused(reason::READS_PRIVATE));
-        }
         // A group's domain is read, never changed, and no proposal is made
         // to it either (D-52).
         if spec.effect == Effect::Write && domain.as_ref().is_some_and(|d| !self.own(&policy, d)) {
             return Err(refused(reason::GROUP_READ_ONLY));
         }
         // What is marked private: nobody here hears of it, and only the person
-        // changes it.
+        // changes it. Settle before `Private::Refuses` too so a behind drive
+        // never answers anything other than `still_fetching`.
         let mut private = false;
         let mut gated = false;
         let place = addressed(spec, domain.as_ref(), &input);
+        let mut settled = None;
         if let Some(place) = &place {
+            settled = self.settled(spec, place, None).await?;
+            if spec.private == Private::Refuses {
+                return Err(refused(reason::READS_PRIVATE));
+            }
             private = self.names_private(spec, place, &input).await?
                 || self.changes_private_note(door, spec, place, &input).await?;
+        } else if spec.private == Private::Refuses {
+            return Err(refused(reason::READS_PRIVATE));
         }
         if private {
             if spec.effect != Effect::Write {
@@ -975,6 +1109,7 @@ impl WireDispatcher {
             change_bytes,
             gated,
             place,
+            settled,
             private,
         };
         // 8 & 9. Limits and the idempotency table, then the handler.
@@ -1028,7 +1163,27 @@ impl WireDispatcher {
                 let task = tokio::spawn(async move {
                     let answer = if defer_reach {
                         match this.shown(&policy, spec, &sent).await {
-                            Ok(()) => this.run(target, sent, &made, &policy, guard).await,
+                            Ok(shown_place) => {
+                                let mut made = made;
+                                if let Some((place, was)) = shown_place {
+                                    made.place = Some(place);
+                                    made.settled = was;
+                                }
+                                let answer = this.run(target, sent, &made, &policy, guard).await;
+                                if let (Some(place), Some(was)) =
+                                    (&made.place, made.settled.clone())
+                                {
+                                    match this.settled(spec, place, Some(was)).await {
+                                        Ok(Some(now)) if now.is_broken => {
+                                            Err(unsettled(Unsettled::Behind))
+                                        }
+                                        Ok(_) => answer,
+                                        Err(err) => Err(err),
+                                    }
+                                } else {
+                                    answer
+                                }
+                            }
                             Err(err) => Err(err),
                         }
                     } else {
@@ -1182,7 +1337,103 @@ impl WireDispatcher {
         let (host, place, input) = (Arc::clone(&self.host), place.clone(), input.clone());
         tokio::task::spawn_blocking(move || host.names_private(&place, &input, changes))
             .await
-            .map_err(|_| OpError::new(ErrorCode::Internal, "handler", "panicked"))
+            .map_err(|_| OpError::new(ErrorCode::Internal, "handler", "panicked"))?
+            .map_err(unsettled)
+    }
+
+    /// [`WireHost::settled`] of `domain`, for what answers beside this dispatcher.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be told.
+    pub fn settled_in(
+        &self,
+        domain: &DomainRef,
+        was: Option<&Settled>,
+        patience: Duration,
+    ) -> Result<Settled, Unsettled> {
+        let place = Addressed::Domain(domain.clone());
+        self.host.settled(&place, was, patience)
+    }
+
+    /// [`WireHost::without_private`] of `domain`, for what answers beside this dispatcher.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be told yet.
+    pub fn without_private_in(
+        &self,
+        domain: &DomainRef,
+        answer: Value,
+    ) -> Result<Option<Value>, Unsettled> {
+        let place = Addressed::Domain(domain.clone());
+        self.host.without_private(&place, answer)
+    }
+
+    /// What is marked private in `place` once this device holds all it was told of,
+    /// for an operation whose answer goes by that.
+    async fn settled(
+        &self,
+        spec: &OperationSpec,
+        place: &Addressed,
+        was: Option<Settled>,
+    ) -> Result<Option<Settled>, OpError> {
+        if !needs_settled(spec) {
+            return Ok(None);
+        }
+        let look = |patience| {
+            let (host, place, was) = (Arc::clone(&self.host), place.clone(), was.clone());
+            async move {
+                let look = move || host.settled(&place, was.as_ref(), patience);
+                tokio::task::spawn_blocking(look)
+                    .await
+                    .map_err(|_| panicked())
+            }
+        };
+        match look(Duration::ZERO).await? {
+            // Few wait for one domain, so that the others' calls find room.
+            Err(Unsettled::Behind) => {
+                let Some(_waits) = self.waiting.enter(place) else {
+                    return Err(unsettled(Unsettled::Behind));
+                };
+                look(self.patience).await?
+            }
+            looked => looked,
+        }
+        .map(Some)
+        .map_err(unsettled)
+    }
+
+    /// What `read` answers, of rows in which nothing was marked meanwhile: what was
+    /// read before a mark came is no answer any more, and is read again.
+    async fn read<F: Future<Output = Reply>>(
+        &self,
+        spec: &OperationSpec,
+        made: &Made,
+        read: impl Fn() -> F,
+    ) -> Reply {
+        let (Some(place), Some(mut was)) = (&made.place, made.settled.clone()) else {
+            return read().await;
+        };
+        let mut answer = read().await;
+        for left in (0..READS).rev() {
+            match self.settled(spec, place, Some(was.clone())).await {
+                Ok(Some(now)) if !now.is_broken => return answer,
+                // Refused each time: whether this one is whole nobody can say.
+                Ok(Some(_)) if left == 0 => break,
+                Ok(Some(now)) => was = now,
+                Ok(None) => return answer,
+                Err(error) if left == 0 || error.reason == reason::STILL_FETCHING => {
+                    return Err(error)
+                }
+                Err(_) => match self.settled(spec, place, None).await? {
+                    Some(now) => was = now,
+                    None => return answer,
+                },
+            }
+            answer = read().await;
+        }
+        Err(unsettled(Unsettled::Behind))
     }
 
     /// Whether `input` changes a note of a vault that is private by where it lies.
@@ -1221,14 +1472,161 @@ impl WireDispatcher {
         policy: &WirePolicy,
         spec: &OperationSpec,
         input: &Value,
-    ) -> Result<(), OpError> {
+    ) -> Result<Option<(Addressed, Option<Settled>)>, OpError> {
         let domain = self.reach(policy, spec, input)?;
         if let Some(place) = addressed(spec, domain.as_ref(), input) {
+            let was = self.settled(spec, &place, None).await?;
             if self.names_private(spec, &place, input).await? {
                 return Err(refused(reason::PRIVATE));
             }
+            return Ok(Some((place, was)));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// `notes.vaults` is `Scope::App` over multiple vaults: snapshot each
+    /// reachable vault's marks before reading, re-verify after reading (retrying
+    /// when a mark moves or is broken mid-read), and never stall healthy vaults
+    /// behind a behind one.
+    async fn read_vaults<F: Future<Output = Reply>>(
+        &self,
+        spec: &OperationSpec,
+        read: impl Fn() -> F,
+    ) -> Reply {
+        let mut last_unsettled = Unsettled::Behind;
+        for left in (0..READS).rev() {
+            let host = Arc::clone(&self.host);
+            let before: HashMap<String, Result<Settled, Unsettled>> =
+                tokio::task::spawn_blocking(move || {
+                    host.vaults()
+                        .into_iter()
+                        .map(|id| {
+                            let res =
+                                host.settled(&Addressed::Vault(id.clone()), None, Duration::ZERO);
+                            (id, res)
+                        })
+                        .collect()
+                })
+                .await
+                .map_err(|_| OpError::new(ErrorCode::Internal, "handler", "panicked"))?;
+
+            let answer = read().await?;
+            let mut value = answer;
+            let Some(vaults) = value.get_mut("vaults").and_then(Value::as_array_mut) else {
+                return Ok(value);
+            };
+            let entries = std::mem::take(vaults);
+            let host = Arc::clone(&self.host);
+            let (kept, mut behind_ids, retry, retry_cause) =
+                tokio::task::spawn_blocking(move || {
+                    let mut kept = Vec::with_capacity(entries.len());
+                    let mut behind_ids = Vec::new();
+                    let mut retry = false;
+                    let mut saw_broken = false;
+                    let mut saw_moved = false;
+                    let had_before = !before.is_empty();
+                    for entry in entries {
+                        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let place = Addressed::Vault(id.to_owned());
+                        match before.get(id) {
+                            Some(Ok(was)) => {
+                                match host.settled(&place, Some(was), Duration::ZERO) {
+                                    Ok(now) if !now.is_broken => kept.push(entry),
+                                    Ok(_) => {
+                                        retry = true;
+                                        saw_broken = true;
+                                    }
+                                    Err(Unsettled::Moved) => {
+                                        retry = true;
+                                        saw_moved = true;
+                                    }
+                                    Err(Unsettled::Behind) => behind_ids.push(id.to_owned()),
+                                }
+                            }
+                            Some(Err(pre_err)) => {
+                                match host.settled(&place, None, Duration::ZERO) {
+                                    // Settled while `read` ran: re-read so counts reflect a settled moment.
+                                    Ok(_) => {
+                                        retry = true;
+                                        if matches!(pre_err, Unsettled::Moved) {
+                                            saw_moved = true;
+                                        } else {
+                                            saw_broken = true;
+                                        }
+                                    }
+                                    Err(Unsettled::Moved) => {
+                                        retry = true;
+                                        saw_moved = true;
+                                    }
+                                    Err(Unsettled::Behind) => behind_ids.push(id.to_owned()),
+                                }
+                            }
+                            None => match host.settled(&place, None, Duration::ZERO) {
+                                // When `host.vaults()` was populated, a vault that appeared after
+                                // the pre-read snapshot has no pre-read `was`; retry once so it is
+                                // read under a full pre+post settled bracket. Keep the fallback
+                                // when `host.vaults()` is empty (minimal test hosts).
+                                Ok(now) if !now.is_broken && !had_before => kept.push(entry),
+                                Ok(_) => {
+                                    retry = true;
+                                    saw_broken = true;
+                                }
+                                Err(Unsettled::Moved) => {
+                                    retry = true;
+                                    saw_moved = true;
+                                }
+                                Err(Unsettled::Behind) => behind_ids.push(id.to_owned()),
+                            },
+                        }
+                    }
+                    if kept.is_empty() && behind_ids.is_empty() {
+                        for (id, res) in &before {
+                            if matches!(res, Err(Unsettled::Behind)) {
+                                behind_ids.push(id.clone());
+                            }
+                        }
+                    }
+                    let retry_cause = if saw_broken || !saw_moved {
+                        Unsettled::Behind
+                    } else {
+                        Unsettled::Moved
+                    };
+                    (kept, behind_ids, retry, retry_cause)
+                })
+                .await
+                .map_err(|_| OpError::new(ErrorCode::Internal, "handler", "panicked"))?;
+
+            if retry {
+                last_unsettled = retry_cause;
+                if left > 0 {
+                    continue;
+                }
+                return Err(unsettled(last_unsettled));
+            }
+            if !kept.is_empty() {
+                *vaults = kept;
+                return Ok(value);
+            }
+            if let Some(first_behind) = behind_ids.drain(..).next() {
+                match self
+                    .settled(spec, &Addressed::Vault(first_behind), None)
+                    .await
+                {
+                    Ok(Some(_)) if left > 0 => continue,
+                    Ok(Some(_)) => return Err(unsettled(Unsettled::Behind)),
+                    Ok(None) => {
+                        *vaults = kept;
+                        return Ok(value);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            *vaults = kept;
+            return Ok(value);
+        }
+        Err(unsettled(last_unsettled))
     }
 
     /// `answer` as it goes out: without what is marked private. Of a change that
@@ -1241,6 +1639,9 @@ impl WireDispatcher {
                 Err(error) => Err(OpError::new(error.code, error.reason, reason::PRIVATE)),
             };
         }
+        if spec.id == "notes.vaults" {
+            return answer;
+        }
         let leaves = matches!(spec.private, Private::LeavesOut | Private::Proposes);
         let place = match &made.place {
             // What is shown takes its place in the rate before its domain is reached.
@@ -1251,15 +1652,23 @@ impl WireDispatcher {
             return answer;
         };
         let (host, value) = (Arc::clone(&self.host), value.clone());
-        let looked = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             // An answer to a change that is itself about something private is
-            // sealed: it is done, whatever may be said of it.
+            // sealed: it is done, whatever may be said of it. Likewise, if a
+            // write already committed and the replica fell behind or marks
+            // moved right after, seal rather than falsely refusing the write.
             let seal = if writes { sealed(value.clone()) } else { None };
-            host.without_private(&place, value).or(seal)
+            match host.without_private(&place, value) {
+                Ok(Some(filtered)) => Ok(filtered),
+                Ok(None) => seal.ok_or_else(|| refused(reason::PRIVATE)),
+                Err(Unsettled::Behind | Unsettled::Moved) if writes => {
+                    Ok(seal.unwrap_or(Value::Null))
+                }
+                Err(error) => Err(unsettled(error)),
+            }
         })
         .await
-        .map_err(|_| OpError::new(ErrorCode::Internal, "handler", "panicked"))?;
-        looked.ok_or_else(|| refused(reason::PRIVATE))
+        .map_err(|_| OpError::new(ErrorCode::Internal, "handler", "panicked"))?
     }
 
     /// Run `spec`'s handler on `input` as a wire caller; a proposal's answer
@@ -1282,12 +1691,22 @@ impl WireDispatcher {
         let caller = Caller::Wire { door: made.door };
         let answer = match &entry.handler {
             Handler::Read(handler) => {
-                handler(runtime_only::context(caller, runtime_only::read()), input).await
+                let read = || {
+                    let caller = Caller::Wire { door: made.door };
+                    let context = runtime_only::context(caller, runtime_only::read());
+                    handler(context, input.clone())
+                };
+                if spec.id == "notes.vaults" {
+                    self.read_vaults(spec, read).await
+                } else {
+                    self.read(spec, made, read).await
+                }
             }
             // Admitted by step 4 only under `wire.surfaces` (A2UI/AD-8).
             Handler::Present(handler) => {
+                let told = self.t3_thread.clone();
                 handler(
-                    runtime_only::context(caller, runtime_only::present()),
+                    runtime_only::presented(caller, runtime_only::present(), told),
                     input,
                 )
                 .await
@@ -1467,11 +1886,10 @@ impl WireDispatcher {
             return stream_error(refused(reason::READS_PRIVATE));
         }
         let place = match self.reach(&policy, spec, &input) {
-            Ok(domain) => addressed(spec, domain.as_ref(), &input)
-                .filter(|_| spec.private == Private::LeavesOut),
+            Ok(domain) => addressed(spec, domain.as_ref(), &input).filter(|_| needs_settled(spec)),
             Err(error) => return stream_error(error),
         };
-        if spec.private == Private::Refuses {
+        if spec.private == Private::Refuses && place.is_none() {
             return stream_error(refused(reason::READS_PRIVATE));
         }
         let Some(Handler::Stream(handler)) = self
@@ -1495,10 +1913,34 @@ impl WireDispatcher {
             outcome = "OK",
             "wire stream"
         );
-        let inner = handler(
-            runtime_only::context(Caller::Wire { door }, runtime_only::read()),
-            input.clone(),
-        );
+        let (open, inner, catch_up_more) = if let Some(ref place) = place {
+            let settled_now = spec.private != Private::Refuses && probe_settled(&*self.host, place);
+            if settled_now {
+                (
+                    None,
+                    Some(handler(
+                        runtime_only::context(Caller::Wire { door }, runtime_only::read()),
+                        input.clone(),
+                    )),
+                    None,
+                )
+            } else {
+                let more = match (spec.id, place) {
+                    ("graph.watch", Addressed::Domain(domain)) => Some(domain.domain.clone()),
+                    _ => None,
+                };
+                (Some(Arc::clone(handler)), None, more)
+            }
+        } else {
+            (
+                None,
+                Some(handler(
+                    runtime_only::context(Caller::Wire { door }, runtime_only::read()),
+                    input.clone(),
+                )),
+                None,
+            )
+        };
         let mut check = tokio::time::interval(std::time::Duration::from_millis(STREAM_RECHECK_MS));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut reached = Reached {
@@ -1506,13 +1948,15 @@ impl WireDispatcher {
             door,
             spec,
             input,
+            open,
             inner,
+            catch_up_more,
             check,
             place,
             looking: None,
             ended: false,
         };
-        // Nothing is told before it is known whether it may be.
+        // Nothing is told or opened before it is known whether the place is settled.
         reached.look(None);
         Box::pin(reached)
     }
@@ -1534,13 +1978,31 @@ impl WireDispatcher {
     }
 }
 
+/// Non-blocking zero-patience probe for whether `place` is settled right now.
+fn probe_settled(host: &dyn WireHost, place: &Addressed) -> bool {
+    let multi = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let probe = || host.settled(place, None, Duration::ZERO).is_ok();
+    if multi {
+        tokio::task::block_in_place(probe)
+    } else {
+        probe()
+    }
+}
+
 /// A wire stream under step 10.
 struct Reached {
     dispatcher: WireDispatcher,
     door: Door,
     spec: &'static OperationSpec,
     input: Value,
-    inner: BoxStream<'static, Reply>,
+    /// Deferred until the initial settlement gate passes so no stream handler
+    /// reads a behind replica before `Reached::look(None)` completes.
+    open: Option<keeper_runtime_api::StreamFn>,
+    inner: Option<BoxStream<'static, Reply>>,
+    /// When `graph.watch` opened while behind, emit one catch-up `more: true`
+    /// tick once settled and opened so the caller knows changes occurred meanwhile.
+    catch_up_more: Option<String>,
     check: tokio::time::Interval,
     /// Whose private things are left out of it, where it could say any.
     place: Option<Addressed>,
@@ -1557,12 +2019,69 @@ impl Reached {
             return;
         };
         let (host, input) = (Arc::clone(&self.dispatcher.host), self.input.clone());
-        self.looking = Some(tokio::task::spawn_blocking(move || {
-            if host.names_private(&place, &input, false) {
-                return Err(refused(reason::PRIVATE));
+        let refuses = self.spec.private == Private::Refuses;
+        let goes_by_marks = !matches!(
+            self.spec.private,
+            Private::CarriesNone | Private::NotReached
+        );
+        self.looking = Some(tokio::spawn(async move {
+            // It says nothing meanwhile and goes on afterwards: to end it would
+            // look like the end of what it follows. Both the check and the filter
+            // run on one settled moment, repeating if a mark arrives meanwhile.
+            loop {
+                let (host, place, input, event) = (
+                    Arc::clone(&host),
+                    place.clone(),
+                    input.clone(),
+                    event.clone(),
+                );
+                let step = tokio::task::spawn_blocking(move || {
+                    let was = match host.settled(&place, None, Duration::ZERO) {
+                        Ok(was) => was,
+                        Err(_) => return Ok(None),
+                    };
+                    if refuses {
+                        return Err(refused(reason::READS_PRIVATE));
+                    }
+                    let filtered = if goes_by_marks {
+                        match host.names_private(&place, &input, false) {
+                            Ok(true) => return Err(refused(reason::PRIVATE)),
+                            Ok(false) => {}
+                            Err(_) => return Ok(None),
+                        }
+                        match event {
+                            Some(event) => match host.without_private(&place, event) {
+                                Ok(filtered) => filtered,
+                                Err(_) => return Ok(None),
+                            },
+                            None => None,
+                        }
+                    } else {
+                        event
+                    };
+                    match host.settled(&place, Some(&was), Duration::ZERO) {
+                        Ok(now) if !now.is_broken => {}
+                        _ => return Ok(None),
+                    }
+                    Ok(Some(filtered))
+                });
+                match step.await {
+                    Ok(Ok(Some(filtered))) => return Ok(filtered),
+                    // Behind or marks moved during the look: wait without holding a thread.
+                    Ok(Ok(None)) => tokio::time::sleep(STREAM_LOOK).await,
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(panicked()),
+                }
             }
-            Ok(event.and_then(|event| host.without_private(&place, event)))
         }));
+    }
+}
+
+impl Drop for Reached {
+    fn drop(&mut self) {
+        if let Some(looking) = &self.looking {
+            looking.abort();
+        }
     }
 }
 
@@ -1600,7 +2119,33 @@ impl futures_core::Stream for Reached {
                     }
                 }
             }
-            match std::task::ready!(this.inner.as_mut().poll_next(cx)) {
+            if this.inner.is_none() {
+                if let Some(open) = this.open.take() {
+                    this.inner = Some(open(
+                        runtime_only::context(
+                            Caller::Wire { door: this.door },
+                            runtime_only::read(),
+                        ),
+                        this.input.clone(),
+                    ));
+                    if let Some(domain) = this.catch_up_more.take() {
+                        return Poll::Ready(Some(Ok(serde_json::json!({
+                            "domain": domain,
+                            "revision": "0",
+                            "changed": [],
+                            "more": true,
+                        }))));
+                    }
+                } else {
+                    this.ended = true;
+                    return Poll::Ready(None);
+                }
+            }
+            let Some(inner) = this.inner.as_mut() else {
+                this.ended = true;
+                return Poll::Ready(None);
+            };
+            match std::task::ready!(inner.as_mut().poll_next(cx)) {
                 Some(item) => {
                     if let Some(error) = this.dispatcher.ended_by(this.door, this.spec, &this.input)
                     {
@@ -1609,6 +2154,14 @@ impl futures_core::Stream for Reached {
                     }
                     match item {
                         Ok(event) if this.place.is_some() => this.look(Some(event)),
+                        Err(error)
+                            if this.place.as_ref().is_some_and(|place| {
+                                error.reason == reason::STILL_FETCHING
+                                    || !probe_settled(&*this.dispatcher.host, place)
+                            }) =>
+                        {
+                            this.look(None);
+                        }
                         item => {
                             this.ended = item.is_err();
                             return Poll::Ready(Some(item));
@@ -1636,6 +2189,8 @@ struct Made {
     gated: bool,
     /// What it addresses, where something in it may be marked private.
     place: Option<Addressed>,
+    /// What was marked private there before the handler ran, where it matters.
+    settled: Option<Settled>,
     /// It touches something marked private.
     private: bool,
 }

@@ -92,6 +92,11 @@ fn op_error(error: RoomsError) -> OpError {
         RoomsError::NotFound => OpError::new(ErrorCode::NotFound, "not_found", error.to_string()),
         RoomsError::Refused { code, sentence } => OpError::new(ErrorCode::Refused, code, sentence),
         RoomsError::Offline => OpError::new(ErrorCode::Unavailable, "offline", error.to_string()),
+        RoomsError::Replica(keeper_ports::ReplicaError::Remote { code, message, .. })
+            if code == keeper_private::BEHIND =>
+        {
+            OpError::new(ErrorCode::Unavailable, code, message)
+        }
         RoomsError::Replica(err) => {
             OpError::new(ErrorCode::Unavailable, "replica", err.to_string())
         }
@@ -153,7 +158,8 @@ fn follow_stream(
                     return false;
                 };
                 let _ = rooms.sync_windows(Rooms::now_ms());
-                !rooms.is_member(id).unwrap_or(false)
+                // What cannot be read now says nothing of them having left.
+                rooms.is_member(id).is_ok_and(|is_member| !is_member)
             }
         };
 
@@ -280,11 +286,11 @@ impl Module for RoomsModule {
             },
         );
 
-        let held = Arc::clone(&self.bindings);
+        let read_by = self.read_by();
         bindings.read(
             "rooms.preview_addressees",
-            move |_: CallContext<Read>, input: RoomPreviewAddresseesInput| {
-                let held = Arc::clone(&held);
+            move |context: CallContext<Read>, input: RoomPreviewAddresseesInput| {
+                let held = read_by(context.caller());
                 async move {
                     blocking(&held, move |b| {
                         let rooms = binding_of(b, &input.target)?;

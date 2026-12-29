@@ -10,13 +10,17 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use keeper_a2ui_api::{
-    ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PeerId, PortError, RemoteCallback,
-    SnapshotRow, StateBackend, StoredSurface, SurfaceRow, TypedOwner,
+    A2uiPanelOrigin, ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PanelOrigins, PeerId,
+    PortError, RemoteCallback, SavedWord, SnapshotRow, StateBackend, StoredSurface, SurfaceRow,
+    TypedOwner,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Map, Value};
 
+use crate::origin;
+
+mod copies;
 mod kept;
 
 /// The directory under the data directory, and the file in it.
@@ -162,6 +166,27 @@ const MIGRATIONS: &[&str] = &[
         count INTEGER NOT NULL,
         PRIMARY KEY (owner_server, owner_person)
     ) STRICT;",
+    // v9 (Story 2.2, A2UI/AD-19): who drew a panel, as it was told, as JSON; no
+    // row of before has one, and none is not known. And what a saved state says
+    // of that whose content stands there, `{}` where it says nothing. A kept
+    // state's stand in `kept_content` ([`KEPT_CONTENT_LATER`]).
+    "ALTER TABLE surface ADD COLUMN origin TEXT;
+    ALTER TABLE surface ADD COLUMN saved_origin TEXT;",
+];
+
+/// The columns `kept_content` got after v7's table: the first six in builds of v7
+/// itself before it was released, the last two in v9. They are added wherever they are
+/// missing, and not by a step: a file whose `kept_content` is lost to damage has to
+/// open all the same.
+const KEPT_CONTENT_LATER: [(&str, &str); 8] = [
+    ("raw_has_snapshot", "INTEGER"),
+    ("raw_delta_count", "INTEGER"),
+    ("raw_digest", "BLOB"),
+    ("undo_epoch", "INTEGER"),
+    ("undo_definition_rev", "INTEGER"),
+    ("undo_revision", "INTEGER"),
+    ("origin", "TEXT"),
+    ("saved_origin", "TEXT"),
 ];
 
 /// How long a statement waits for another connection.
@@ -237,7 +262,8 @@ impl std::fmt::Debug for LocalSqliteBackend {
 
 impl LocalSqliteBackend {
     /// Open (creating) `<data_dir>/a2ui/a2ui.db` and bring its schema up to
-    /// date; a new database gets its peer id here, once.
+    /// date, a copy of an older one left beside it first ([`copies`]); a new
+    /// database gets its peer id here, once.
     ///
     /// # Errors
     /// [`PortError::Storage`]: the file cannot be opened or migrated, or it
@@ -264,6 +290,10 @@ impl LocalSqliteBackend {
              PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;",
         )
         .map_err(storage)?;
+        let applied = version(&conn)?;
+        if (1..MIGRATIONS.len()).contains(&applied) {
+            copies::leave(&conn, &dir, applied)?;
+        }
         migrate(&mut conn)?;
         // A crash may have come between a removal and the cut after it.
         let log_owed = AtomicBool::new(!cut_the_log(&conn));
@@ -278,6 +308,10 @@ impl LocalSqliteBackend {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
     }
 
     fn conn(&self) -> Result<MutexGuard<'_, Connection>, PortError> {
@@ -302,9 +336,11 @@ impl LocalSqliteBackend {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let mut removed_any = false;
+        let mut just_kept = kept::JustKept::default();
         for change in changes {
-            removed_any |= apply(&tx, change, arrived, created_ms)?;
+            removed_any |= apply(&tx, change, arrived, created_ms, &mut just_kept)?;
         }
+        kept::trim(&tx, &just_kept)?;
         if let Some(guard) = guard {
             guard()?;
         }
@@ -328,6 +364,7 @@ impl LocalSqliteBackend {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let removed = kept::remove(&tx, kept_id, owner)?;
+        copies::are_unwanted(&tx)?;
         if let Some(guard) = guard {
             guard()?;
         }
@@ -347,6 +384,7 @@ impl LocalSqliteBackend {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let removed = kept::remove_of(&tx, panel_id, owner)?;
+        copies::are_unwanted(&tx)?;
         if let Some(guard) = guard {
             guard()?;
         }
@@ -535,10 +573,9 @@ fn cut_the_log(conn: &Connection) -> bool {
     cut
 }
 
-/// Ensure a schema-v7 `kept_content` table created by an earlier dev build of
-/// this branch carries all optional metadata columns added before release.
-/// Skipped if `kept_content` itself is absent (damage recovery).
-fn ensure_v7_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError> {
+/// Ensure `kept_content` has every column of [`KEPT_CONTENT_LATER`]. Skipped if
+/// the table itself is absent (damage recovery).
+fn ensure_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError> {
     let existing: BTreeSet<String> = {
         let mut stmt = tx
             .prepare("PRAGMA table_info(kept_content)")
@@ -553,14 +590,7 @@ fn ensure_v7_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError>
     if existing.is_empty() {
         return Ok(());
     }
-    for (column, ddl) in [
-        ("raw_has_snapshot", "INTEGER"),
-        ("raw_delta_count", "INTEGER"),
-        ("raw_digest", "BLOB"),
-        ("undo_epoch", "INTEGER"),
-        ("undo_definition_rev", "INTEGER"),
-        ("undo_revision", "INTEGER"),
-    ] {
+    for (column, ddl) in KEPT_CONTENT_LATER {
         if !existing.contains(column) {
             tx.execute(
                 &format!("ALTER TABLE kept_content ADD COLUMN {column} {ddl}"),
@@ -572,28 +602,31 @@ fn ensure_v7_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError>
     Ok(())
 }
 
+/// How many of [`MIGRATIONS`] a file has.
+fn version(conn: &Connection) -> Result<usize, PortError> {
+    let applied: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(storage)?;
+    usize::try_from(applied).map_err(storage)
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), PortError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage)?;
-    let applied: i64 = tx
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(storage)?;
-    let applied = usize::try_from(applied).map_err(storage)?;
+    let applied = version(&tx)?;
     if applied > MIGRATIONS.len() {
         return Err(PortError::Storage(format!(
             "a2ui.db schema version {applied} is newer than this keeper's {}",
             MIGRATIONS.len()
         )));
     }
-    if applied >= 7 {
-        ensure_v7_kept_content_columns(&tx)?;
-    }
-    if applied == MIGRATIONS.len() {
-        return tx.commit().map_err(storage);
-    }
     for step in &MIGRATIONS[applied..] {
         tx.execute_batch(step).map_err(storage)?;
+    }
+    ensure_kept_content_columns(&tx)?;
+    if applied == MIGRATIONS.len() {
+        return tx.commit().map_err(storage);
     }
     if applied == 0 {
         tx.execute(
@@ -602,6 +635,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
         )
         .map_err(storage)?;
     }
+    copies::begin_anew(&tx, applied)?;
     let version = i64::try_from(MIGRATIONS.len()).map_err(storage)?;
     tx.pragma_update(None, "user_version", version)
         .map_err(storage)?;
@@ -610,7 +644,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
 
 const SURFACE_COLUMNS: &str = "surface_id, title, definition_rev, definition, revision, \
      owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored, panel_id, restored, \
-     unread_restore";
+     unread_restore, origin, saved_origin";
 
 /// A text column of a surface; its bytes may be none of UTF-8, and then it reads
 /// with replacement characters and `whole` turns false.
@@ -627,6 +661,45 @@ fn text(
         }
         _ => row.get(column),
     }
+}
+
+/// The value of `column` as it lies there. A query without that column is a fault
+/// of this code and not of the data, and fails in every test.
+fn at<'r>(row: &'r rusqlite::Row<'_>, column: &str) -> rusqlite::Result<ValueRef<'r>> {
+    let read = row.get_ref(column);
+    debug_assert!(
+        !matches!(read, Err(rusqlite::Error::InvalidColumnName(_))),
+        "the query has no column {column}"
+    );
+    read
+}
+
+/// Who drew a panel, as `origin` and `saved_origin` of a row have it. They are
+/// not among the texts that have to be read: where one cannot be, that is not
+/// known, and the panel is drawn. What stood there from a saved state is still
+/// from one then.
+fn told_origins(row: &rusqlite::Row<'_>) -> PanelOrigins {
+    let read = |column: &str| match at(row, column) {
+        Ok(ValueRef::Text(bytes)) => std::str::from_utf8(bytes).ok().and_then(origin::of_text),
+        _ => None,
+    };
+    let from_saved = !matches!(at(row, "saved_origin"), Ok(ValueRef::Null) | Err(_));
+    PanelOrigins {
+        own: read("origin"),
+        saved: from_saved.then(|| SavedWord(read("saved_origin"))),
+    }
+}
+
+/// `origins` as the two columns have them.
+fn stored_origins(origins: &PanelOrigins) -> Result<(Option<String>, Option<String>), PortError> {
+    let text = |origin: &A2uiPanelOrigin| serde_json::to_string(origin).map_err(storage);
+    let own = origins.own.as_ref().map(text).transpose()?;
+    let saved = match &origins.saved {
+        Some(SavedWord(Some(word))) => Some(text(word)?),
+        Some(SavedWord(None)) => Some("{}".to_owned()),
+        None => None,
+    };
+    Ok((own, saved))
 }
 
 /// A surface's row, and whether every text of it could be read.
@@ -646,6 +719,7 @@ fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SurfaceRow, bool)> 
         panel_id: text(row, 10, &mut whole)?.unwrap_or_default(),
         restored: row.get::<_, i64>(11)? != 0,
         unread_restore: from_sql(row.get(12)?),
+        origins: told_origins(row),
     };
     Ok((read, whole))
 }
@@ -800,7 +874,8 @@ fn folds_own(tx: &Transaction<'_>, surface_id: &str, covered: usize) -> Result<b
 }
 
 /// Apply `change`; `arrived` marks the blobs it stores as a replica's, and
-/// a delta it appends records `created_ms`. Returns `true` when the change
+/// a delta it appends records `created_ms`; `just_kept` gathers the states it keeps
+/// for [`kept::trim`]. Returns `true` when the change
 /// removed or replaced data whose old pages should be checkpointed out of the
 /// WAL.
 fn apply(
@@ -808,12 +883,14 @@ fn apply(
     change: &Change,
     arrived: bool,
     created_ms: Option<u64>,
+    just_kept: &mut kept::JustKept,
 ) -> Result<bool, PortError> {
     match change {
         Change::PutSurface(row) => {
+            let (origin, saved_origin) = stored_origins(&row.origins)?;
             tx.prepare_cached(&format!(
                 "INSERT INTO surface ({SURFACE_COLUMNS}, definition_arrived) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
                  ON CONFLICT (surface_id) DO UPDATE SET \
                  definition_arrived = CASE WHEN surface.definition IS excluded.definition \
                  AND surface.title IS excluded.title \
@@ -826,7 +903,8 @@ fn apply(
                  last_active_ms = excluded.last_active_ms, action_seq = excluded.action_seq, \
                  epoch = excluded.epoch, wire_authored = excluded.wire_authored, \
                  panel_id = excluded.panel_id, restored = excluded.restored, \
-                 unread_restore = excluded.unread_restore"
+                 unread_restore = excluded.unread_restore, origin = excluded.origin, \
+                 saved_origin = excluded.saved_origin"
             ))
             .and_then(|mut stmt| {
                 stmt.execute(params![
@@ -843,6 +921,8 @@ fn apply(
                     row.panel_id,
                     i64::from(row.restored),
                     to_sql(row.unread_restore),
+                    origin,
+                    saved_origin,
                     i64::from(arrived),
                 ])
             })
@@ -945,13 +1025,15 @@ fn apply(
             )
             .map_err(storage)?;
         }
-        Change::KeepState(state) => kept::keep(tx, state)?,
+        Change::KeepState(state) => kept::keep(tx, state, just_kept)?,
         Change::TakeKept { kept_id, owner } => kept::take(tx, kept_id, owner)?,
         Change::RemoveKept { kept_id, owner } => {
             let _ = kept::remove(tx, kept_id, owner)?;
+            copies::are_unwanted(tx)?;
         }
         Change::RemoveKeptOf { panel_id, owner } => {
             let _ = kept::remove_of(tx, panel_id, owner)?;
+            copies::are_unwanted(tx)?;
         }
         Change::RemoveLeft { surface_id, owner } => {
             kept::ensure_left_removable(tx, surface_id, owner)?;
@@ -959,6 +1041,7 @@ fn apply(
             tx.execute("DELETE FROM surface WHERE surface_id = ?1", [surface_id])
                 .map_err(storage)?;
             kept::left_is_removed(tx)?;
+            copies::are_unwanted(tx)?;
         }
         Change::ExpireKept { now_ms } => kept::expire(tx, *now_ms)?,
         Change::PutTyped {
@@ -1082,11 +1165,16 @@ impl StateBackend for LocalSqliteBackend {
     /// one that moved to another page before that. Only a rewrite of the whole
     /// file followed by a clean WAL truncation has none of it.
     fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        // One that cannot be removed holds the rest of it up no longer than its answer.
+        let unwanted = copies::let_go_of_unwanted(&conn, self.dir());
+        if let Err(error) = copies::grow_old(&mut conn, self.dir(), now_ms) {
+            tracing::warn!(%error, "a2ui: the copies of a2ui.db were not looked at");
+        }
         let due = kept::wipe_due(&conn, now_ms)?;
         let log_owed = self.log_owed.load(Ordering::SeqCst);
         if !due && !log_owed {
-            return Ok(());
+            return unwanted;
         }
         if !cut_the_log(&conn) {
             self.log_owed.store(true, Ordering::SeqCst);
@@ -1111,7 +1199,7 @@ impl StateBackend for LocalSqliteBackend {
         } else {
             self.log_owed.store(false, Ordering::SeqCst);
         }
-        Ok(())
+        unwanted
     }
 
     fn floors(&self) -> Result<Floors, PortError> {
@@ -1172,7 +1260,7 @@ impl StateBackend for LocalSqliteBackend {
     fn on_remote(&self, _callback: RemoteCallback) {}
 }
 
-/// Take a store's file back to schema `version` (5, 6 or 7), with everything in
+/// Take a store's file back to schema `version` (5 to 8), with everything in
 /// it: what a keeper of before left. Its columns are held against those that
 /// version's own steps make.
 #[cfg(test)]
@@ -1191,8 +1279,18 @@ pub(crate) fn back_to(version: usize, data_dir: &Path) {
         before.execute_batch(step).expect("a step");
     }
     let conn = Connection::open(data_dir.join(DIR).join(FILE)).expect("the file");
-    conn.execute_batch("DROP TABLE kept_typed_dropped; DROP TABLE kept_typed; DROP TABLE typed;")
+    conn.execute_batch(
+        "ALTER TABLE surface DROP COLUMN origin; ALTER TABLE surface DROP COLUMN saved_origin; \
+         ALTER TABLE kept_content DROP COLUMN origin; \
+         ALTER TABLE kept_content DROP COLUMN saved_origin;",
+    )
+    .expect("back to v8");
+    if version < 8 {
+        conn.execute_batch(
+            "DROP TABLE kept_typed_dropped; DROP TABLE kept_typed; DROP TABLE typed;",
+        )
         .expect("back to v7");
+    }
     if version < 7 {
         conn.execute_batch(
             "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept; \
@@ -1233,6 +1331,15 @@ mod tests {
             panel_id: "0123456789abcdef0123456789abcdef".to_owned(),
             restored: true,
             unread_restore: 7,
+            origins: PanelOrigins {
+                own: Some(A2uiPanelOrigin {
+                    told_by: keeper_a2ui_api::A2uiToldBy::T3,
+                    agent: Some("Sedge".to_owned()),
+                    t3_environment: None,
+                    t3_thread: Some("thread-1".to_owned()),
+                }),
+                saved: Some(SavedWord(None)),
+            },
         }
     }
 

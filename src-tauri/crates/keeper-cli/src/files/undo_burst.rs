@@ -2287,6 +2287,7 @@ impl Undoing<'_> {
             .iter()
             .flat_map(|item| item.ops.clone())
             .collect();
+        self.files.refuse_if_looking(&ops)?;
         let descriptor = if step.reverse {
             "files.reverse"
         } else {
@@ -2631,6 +2632,12 @@ fn judged_again(
     }
     step.items.retain(|item| !stay.contains(&item.entity));
     step.reverse &= step.items.len() == before;
+    let step_ops: Vec<WireOp> = step
+        .items
+        .iter()
+        .flat_map(|item| item.ops.iter().cloned())
+        .collect();
+    undoing.files.refuse_if_looking(&step_ops)?;
     if step.items.len() != before && step.items.len() != 1 {
         return Ok(Judged::Go);
     }
@@ -3030,7 +3037,16 @@ fn opened(args: &Args, undo: &UndoArgs, printer: &Printer) -> Result<Ending, Val
         opening: super::Opening::with_file(PathBuf::new(), args.opening.wait),
     };
     let source = open(&own, &token, &[])?;
-    let ending = with_source(args, undo, printer, &source, device.as_deref(), span, &own);
+    let ending = with_source(
+        args,
+        undo,
+        printer,
+        &source,
+        &token,
+        device.as_deref(),
+        span,
+        &own,
+    );
     source.replica.close();
     source.replica.join();
     let place = private.path().to_owned();
@@ -3095,11 +3111,13 @@ fn is_private(dir: &Path) -> bool {
         && std::fs::read(&marker).is_ok_and(|says| says == PRIVATE_SAYS.as_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn with_source(
     args: &Args,
     undo: &UndoArgs,
     printer: &Printer,
     source: &Source,
+    token: &str,
     device: Option<&str>,
     span: Span,
     own: &Args,
@@ -3118,9 +3136,45 @@ fn with_source(
     };
     arrived(source, &files, &undo.drive, wait)?;
     receipts_here(source, wait)?;
+    let door = crate::shut::door_over(
+        &own.state,
+        &args.url,
+        std::slice::from_ref(source),
+        Some(token),
+    );
+    let was = crate::shut::whole(&door, &args.url, source, None)
+        .map_err(|e| failure(&e.reason, &e.detail))?;
+    let files = files.behind(&door);
+    let guarded = door.source(&args.url, source);
+    let finish = |mut ending: Ending| -> Result<Ending, Value> {
+        let now = crate::shut::whole(&door, &args.url, source, Some(&was))
+            .map_err(|e| failure(&e.reason, &e.detail))?;
+        if !was.is_unbroken(&now) {
+            return Err(failure(
+                keeper_private::BEHIND,
+                keeper_private::BEHIND_SENTENCE,
+            ));
+        }
+        let filtered = door
+            .without(&args.url, source, ending.answer)
+            .map_err(|error| match error {
+                keeper_ports::ReplicaError::Remote { code, message, .. }
+                    if code == keeper_private::BEHIND =>
+                {
+                    failure(&code, &message)
+                }
+                other => failure("replica", &other.to_string()),
+            })?
+            .ok_or_else(|| {
+                let refused = crate::shut::refused();
+                failure(&refused.reason, &refused.detail)
+            })?;
+        ending.answer = filtered;
+        Ok(ending)
+    };
     let failed = |error: FilesError| files_failure(&error);
     let key = drive_key(&args.database, &undo.drive);
-    let mut rows = Rows::new(source);
+    let mut rows = Rows::new(&guarded);
     let Some(device) = device else {
         let all = bursts(&files, &mut rows, &key, span, undo.at_least).map_err(failed)?;
         let all: Vec<(Seen, String)> = all
@@ -3130,7 +3184,7 @@ fn with_source(
                 (seen, name)
             })
             .collect();
-        return Ok(Ending {
+        return finish(Ending {
             answer: json!({
                 "ok": true,
                 "at": files.at(),
@@ -3155,9 +3209,17 @@ fn with_source(
 
     let burst = read_burst(&files, &mut rows, &key, device, span).map_err(failed)?;
     caught_up(source, &burst, wait)?;
-    let mut rows = Rows::new(source);
+    let mut rows = Rows::new(&guarded);
     let unsent = Unsent::read(&files, args).map_err(failed)?;
-    let mut plan = planned(&unsent, source, &mut rows, burst, device, span).map_err(failed)?;
+    let mut plan = planned(&unsent, &guarded, &mut rows, burst, device, span).map_err(failed)?;
+    let now = crate::shut::whole(&door, &args.url, source, Some(&was))
+        .map_err(|e| failure(&e.reason, &e.detail))?;
+    if !was.is_unbroken(&now) {
+        return Err(failure(
+            keeper_private::BEHIND,
+            keeper_private::BEHIND_SENTENCE,
+        ));
+    }
     let person = is_person(printer);
     if !person {
         plan.without_names();
@@ -3179,14 +3241,14 @@ fn with_source(
         EXIT_LEFT_ALONE
     };
     if plan.steps.is_empty() {
-        return Ok(Ending {
+        return finish(Ending {
             answer,
             words: format!("{shown}\nThere is nothing to undo. Nothing was changed."),
             code: settled,
         });
     }
     if !person {
-        return Ok(Ending {
+        return finish(Ending {
             answer,
             words: format!(
                 "{shown}\nNothing was changed: there is no terminal to ask at. Run it at one to \
@@ -3196,7 +3258,7 @@ fn with_source(
         });
     }
     if !confirmed(&format!("{shown}{}", question(&undo.drive, &plan))) {
-        return Ok(Ending {
+        return finish(Ending {
             answer,
             words: "Nothing was changed.".to_owned(),
             code: EXIT_DEFERRED,
@@ -3204,7 +3266,7 @@ fn with_source(
     }
     let undoing = Undoing {
         files: &files,
-        source,
+        source: &guarded,
         unsent: &unsent,
     };
     let outcome = self::undo(&undoing, &plan);

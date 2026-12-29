@@ -391,7 +391,15 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
         }
     } else {
         match answer.get("code").and_then(Value::as_str) {
-            Some("offline" | "storage" | "replica" | "client.error" | "unreadable") => EXIT_FAILURE,
+            Some(
+                "offline"
+                | "storage"
+                | "replica"
+                | "client.error"
+                | "unreadable"
+                | keeper_private::BEHIND
+                | "marks_moved",
+            ) => EXIT_FAILURE,
             _ => EXIT_CONFIG,
         }
     }

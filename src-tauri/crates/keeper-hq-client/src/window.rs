@@ -185,11 +185,21 @@ impl Hq {
         inner.authorization.removed && refused
     }
 
+    /// Why this device has nothing of `database` to read: its copy does not open,
+    /// or there is none.
+    #[must_use]
+    pub fn no_copy(&self, database: &str) -> String {
+        self.unopened(database).map_or_else(
+            || format!("This device holds no copy of {database}."),
+            str::to_owned,
+        )
+    }
+
     pub(crate) fn source(&self, database: &str) -> Result<Source, HqError> {
         self.sources()
             .into_iter()
             .find(|source| source.database == database)
-            .ok_or_else(|| HqError::Sentence(format!("This device holds no copy of {database}.")))
+            .ok_or_else(|| HqError::Sentence(self.no_copy(database)))
     }
 
     /// Ticks whenever a replica's rows, a replica or an opened session
@@ -442,21 +452,28 @@ impl Hq {
         let refusals = self.refusals();
         let mut view = view_now(&source, &key.session_id, &opened, &refusals, now_ms)
             .map_err(HqError::Sentence)?;
-        // Said under a message sent again without the note (§ 9.1a).
+        // Said under a message sent again without the note (§ 9.1a); never
+        // overwrite a refused message's refusal sentence if the resend itself
+        // was also refused.
         if let Ok(data_dir) = self.data_dir() {
             let withheld = send::withheld(&crate::databases::root(&data_dir), &key.database);
             for message in &mut view.messages {
-                if let Some(sentence) = withheld.get(&message.id) {
-                    message.note = Some(sentence.clone());
+                if message.state != Some(timeline::AgentMessageStateVm::Refused) {
+                    if let Some(sentence) = withheld.get(&message.id) {
+                        message.note = Some(sentence.clone());
+                    }
                 }
             }
         }
-        if let Some(session) = timeline::session_row(&source, &key.session_id) {
-            view.drives = drives::view(&source, &key.session_id, &session, &self.sources());
+        let session = timeline::session_row(&source, &key.session_id);
+        if let Some(session) = &session {
+            view.drives = drives::view(&source, &key.session_id, session, &self.sources());
         }
         let stale = self.cards.draw(&source, &mut view.approvals_mut());
         self.look_at_cards(stale);
-        view.label = self.session_label(&source, &key.session_id);
+        if session.is_some() {
+            view.label = self.session_label(&source, &key.session_id);
+        }
         // Ticked drives this person has not been shown the warning for on
         // this device, read beside the chips from the same selection.
         if let Some(drives) = view.drives.as_mut() {
@@ -590,19 +607,24 @@ impl Hq {
         // Its cards may offer a grant: whether the agent serves the person
         // now is asked of the server again (R10911-10).
         self.recheck_grants();
-        let held = self.source(&key.database).ok().and_then(|source| {
-            timeline::session_row(&source, &key.session_id).map(|session| (source, session))
-        });
-        let Some((source, session)) = held else {
+        let Ok(source) = self.source(&key.database) else {
             return Err(self.not_here(&key.database));
         };
+        let held = timeline::session_row(&source, &key.session_id);
+        if held.is_none()
+            && sessions::refused_session(&source, &key.session_id, sessions::now_ms()).is_none()
+        {
+            return Err(self.not_here(&key.database));
+        }
         let fetch = {
             let mut views = lock(&self.views);
             let opened = views.entry(key.clone()).or_default();
             opened.streams += 1;
-            session.archived && !opened.remote.fetched && !opened.remote.loading
+            held.as_ref().is_some_and(|session| {
+                session.archived && !opened.remote.fetched && !opened.remote.loading
+            })
         };
-        if fetch {
+        if let Some(session) = held.filter(|_| fetch) {
             self.fetch_remote(key.clone(), source, session);
         }
         self.touch();
@@ -621,6 +643,9 @@ impl Hq {
             // Nothing syncs, so what is not here does not come.
             return HqError::Sentence("This conversation is not on this device.".to_owned());
         };
+        if let Some(copy) = inner.unopened.get(database) {
+            return HqError::Sentence(copy.said.to_owned());
+        }
         if inner.authorization.removed {
             return HqError::Sentence(phase_sentence(HqPhase::Removed, Some(server.host()), 0));
         }

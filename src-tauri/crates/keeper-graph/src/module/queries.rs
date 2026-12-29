@@ -298,10 +298,27 @@ impl GraphFacade {
         if source.database != target.domain {
             return Err(context_unavailable());
         }
-        tokio::task::spawn_blocking(move || call(&source))
-            .await
-            .map_err(|_| context_unavailable())?
-            .ok_or_else(context_unavailable)
+        let gated = self.door.is_some();
+        tokio::task::spawn_blocking(move || {
+            if gated && source.replica.arrears().behind {
+                return Err(OpError::new(
+                    ErrorCode::Unavailable,
+                    keeper_private::BEHIND,
+                    keeper_private::BEHIND_SENTENCE,
+                ));
+            }
+            match call(&source) {
+                Some(value) => Ok(value),
+                None if gated && source.replica.arrears().behind => Err(OpError::new(
+                    ErrorCode::Unavailable,
+                    keeper_private::BEHIND,
+                    keeper_private::BEHIND_SENTENCE,
+                )),
+                None => Err(context_unavailable()),
+            }
+        })
+        .await
+        .map_err(|_| context_unavailable())?
     }
 
     pub async fn context_map(&self, _: &Read, input: api::ContextMapInput) -> Reply {

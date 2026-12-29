@@ -78,6 +78,10 @@ pub struct DomainAnswer {
     /// Whether its graph takes the address of a place in a program; absent for no.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub program_locators: bool,
+    /// Whether its server knows a saved panel for outside content; absent for no,
+    /// and then no panel is saved to its drive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_panels_outside: bool,
     /// `null` until the domain's directory is on this device.
     pub members: Option<Vec<DomainMemberAnswer>>,
 }
@@ -91,8 +95,19 @@ pub struct LeftDomainAnswer {
     pub kind: DomainKind,
     pub unsent: u32,
     pub graph_intents: u32,
+    /// Changes to files, notes and pages laid by on this device; absent for none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unsent_files: u32,
     pub kept: bool,
+    /// Its copy did not open when it was left; absent for no.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unopened: bool,
     pub left_at_ms: i64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 /// `accounts.domains`' answer: the person's domains as the device last showed

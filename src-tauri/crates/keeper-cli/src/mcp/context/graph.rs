@@ -8,7 +8,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, Tool, ToolAnnotations};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{object, valid_id, ContextDoor};
+use super::{object, valid_id, ContextDoor, ContextError};
 
 const MAP: &str = "context_map";
 const QUERY: &str = "context_query";
@@ -72,7 +72,10 @@ fn exact<T: for<'de> Deserialize<'de> + Serialize>(row: &Value) -> Option<T> {
 }
 
 impl ContextDoor {
-    pub(super) async fn graph(&self, request: CallToolRequestParams) -> Option<CallToolResult> {
+    pub(super) async fn graph(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResult, ContextError> {
         let mut args = request.arguments.unwrap_or_default();
         if args.contains_key("target")
             || args.contains_key("execution_id")
@@ -82,7 +85,7 @@ impl ContextDoor {
                         .is_some_and(|s| s.trim().is_empty() || s.contains(char::is_control))
             })
         {
-            return None;
+            return Err(ContextError::Unavailable);
         }
         let target = Target {
             server: self.server.as_str().to_owned(),
@@ -101,37 +104,39 @@ impl ContextDoor {
                 .as_str()
                 .is_some_and(|c| asked.is_none() || !valid_id(c))
         {
-            return None;
+            return Err(ContextError::Unavailable);
         }
 
         let (row, requested_revision) = match request.name.as_ref() {
             MAP => {
-                let map = ContextMapInput::deserialize(&input).ok()?;
+                let map =
+                    ContextMapInput::deserialize(&input).map_err(|_| ContextError::Unavailable)?;
                 match map.root {
                     None if map.depth.unwrap_or(0) == 0 => {}
                     Some(_) if asked.is_some() && matches!(map.depth, None | Some(1..=2)) => {}
-                    _ => return None,
+                    _ => return Err(ContextError::Unavailable),
                 }
                 let row = self.bound_call("graph.context_map", input).await?;
-                let answer = exact::<ContextMapAnswer>(&row)?;
+                let answer = exact::<ContextMapAnswer>(&row).ok_or(ContextError::Unavailable)?;
                 if answer.matched_nodes > 64
                     || answer.nodes.len() > answer.matched_nodes as usize
                     || answer.nodes.len() > map.limit.unwrap_or(DEFAULT_LIMIT) as usize
                 {
-                    return None;
+                    return Err(ContextError::Unavailable);
                 }
                 (row, map.revision)
             }
             QUERY => {
-                let query = ContextQueryInput::deserialize(&input).ok()?;
+                let query = ContextQueryInput::deserialize(&input)
+                    .map_err(|_| ContextError::Unavailable)?;
                 if query.template != "related" || !matches!(query.direction.as_str(), "out" | "in")
                 {
-                    return None;
+                    return Err(ContextError::Unavailable);
                 }
                 let row = self.bound_call("graph.context_query", input).await?;
-                let answer = exact::<ContextQueryAnswer>(&row)?;
+                let answer = exact::<ContextQueryAnswer>(&row).ok_or(ContextError::Unavailable)?;
                 if answer.rows.len() > query.limit.unwrap_or(DEFAULT_LIMIT) as usize {
-                    return None;
+                    return Err(ContextError::Unavailable);
                 }
                 for edge in &answer.rows {
                     let (root, neighbour) = if query.direction == "out" {
@@ -143,24 +148,28 @@ impl ContextDoor {
                         || root != &query.root
                         || neighbour != &edge.node_id
                     {
-                        return None;
+                        return Err(ContextError::Unavailable);
                     }
                 }
                 (row, Some(query.revision))
             }
-            _ => return None,
+            _ => return Err(ContextError::Unavailable),
         };
-        let revision = row["revision"].as_str()?;
+        let revision = row["revision"].as_str().ok_or(ContextError::Unavailable)?;
         if row["domain"] != self.binding.domain
             || !valid_revision(revision)
             || requested_revision.is_some_and(|r| r != revision)
-            || match row["coverage"].as_str()? {
+            || match row["coverage"].as_str().ok_or(ContextError::Unavailable)? {
                 "complete" => !row["continuation"].is_null(),
-                "partial" => !valid_id(row["continuation"].as_str()?),
+                "partial" => !valid_id(
+                    row["continuation"]
+                        .as_str()
+                        .ok_or(ContextError::Unavailable)?,
+                ),
                 _ => true,
             }
         {
-            return None;
+            return Err(ContextError::Unavailable);
         }
         let check = ContextCheckInput {
             target,
@@ -171,6 +180,10 @@ impl ContextDoor {
         // user-selected fields accompany the revision back to the daemon.
         let result = super::super::answer(row);
         let decision = self.bound_call("graph.context_check", json!(check)).await?;
-        (decision == json!({"allowed":true})).then_some(result)
+        if decision == json!({"allowed":true}) {
+            Ok(result)
+        } else {
+            Err(ContextError::Unavailable)
+        }
     }
 }
