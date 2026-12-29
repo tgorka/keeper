@@ -931,13 +931,22 @@ describe("what follows a saved panel (D-125)", () => {
     const viewGate = new Promise<void>((resolve) => {
       releaseView = resolve;
     });
-    let holdOnce = true;
+    let markEntered!: () => void;
+    const enteredView = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    let gated = false;
     const origA = a.graph.client.call.bind(a.graph.client);
     const slowA = {
       ...a.graph.client,
       call: async (op: string, input: unknown) => {
-        if (op === "graph.view_node" && holdOnce) {
-          holdOnce = false;
+        if (
+          op === "graph.view_node" &&
+          !gated &&
+          (input as { readonly node?: string } | null)?.node === remembered
+        ) {
+          gated = true;
+          markEntered();
           await viewGate;
         }
         return origA(op as never, input as never);
@@ -948,20 +957,14 @@ describe("what follows a saved panel (D-125)", () => {
       a.place,
       FOLDER,
       [entry],
-      pageFiles(
-        slowA,
-        { server: MEMORY_SERVER, domain: "harbor" },
-        {
-          get: a.drive.shell.filesReadonlyGet,
-          text: a.drive.shell.filesReadonlyText,
-          bytes: async () => new ArrayBuffer(0),
-        },
-      ),
+      pageFiles(slowA, { server: MEMORY_SERVER, domain: "harbor" }, readsOf(a.drive)),
     );
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await enteredView;
     setPrincipalForTest(null);
     releaseView();
     await pending;
+    expect(knownNodeOf(a.place, entry)).toBeNull();
+    setPrincipalForTest("ann");
     expect(knownNodeOf(a.place, entry)).toBe(remembered);
 
     // 2) A save follow-up (revive: false) that finishes after a concurrent Undo wrote revive: true leaves the Undo entry owed.
@@ -1006,5 +1009,43 @@ describe("what follows a saved panel (D-125)", () => {
       ),
     );
     expect(owedOf(bEntry)).toMatchObject({ entry: bEntry, revive: true });
+  });
+
+  it("scopes remembered queued node ids by signed-in person so another person cannot see or evict them", async () => {
+    const { drive, graph, place, follow } = begin();
+    const entry = drive.write("harbor", `${FOLDER}/2026-06-18-0605-Queued.panel.json`, text());
+    oweNode(entry, []);
+    // Queue without settle() so files.ls still reports node = null and Ann's created_node lives in queuedNodes.
+    await follow([entry]);
+    const { knownNodeOf } = await import("@/lib/stores/a2ui/panel-nodes");
+    const annNode = knownNodeOf(place, entry);
+    expect(annNode).not.toBeNull();
+
+    // Ben signs in on the same shared drive: cannot read Ann's queuedNodes entry, and even a NOT_FOUND on
+    // Ben's graph during Ben's follow-up cannot evict Ann's remembered node id.
+    setPrincipalForTest("ben");
+    expect(knownNodeOf(place, entry)).toBeNull();
+    const orig = graph.client.call.bind(graph.client);
+    const benNotFound = {
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (
+          op === "graph.view_node" &&
+          (input as { readonly node?: string } | null)?.node === annNode
+        ) {
+          throw Object.assign(new Error("not found"), { code: "NOT_FOUND", retryable: false });
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client;
+    await panelFollows(
+      benNotFound,
+      place,
+      FOLDER,
+      [entry],
+      pageFiles(benNotFound, { server: MEMORY_SERVER, domain: "harbor" }, readsOf(drive)),
+    );
+    setPrincipalForTest("ann");
+    expect(knownNodeOf(place, entry)).toBe(annNode);
   });
 });

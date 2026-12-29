@@ -83,6 +83,8 @@ export interface DriveGroup {
   readonly states: readonly FileState[];
   /** The panel's folder there; `null` where it has none yet. */
   readonly folder: string | null;
+  /** Whether the panel's folder node in the graph is no longer active (e.g. archived by the person). */
+  readonly folderArchived: boolean;
   /** Why it could not be read. */
   readonly failed: string | null;
 }
@@ -126,13 +128,19 @@ async function driveGroup(
       const folders = await everyFolder(files, place);
       const states = folders.flatMap((folder) => folder.states);
       states.sort((a, b) => (b.at?.getTime() ?? 0) - (a.at?.getTime() ?? 0));
-      return { place, states, folder: null, failed: null };
+      return { place, states, folder: null, folderArchived: false, failed: null };
     }
     const found = await folderOf(files, place, panelId, title);
-    return { place, states: found?.states ?? [], folder: found?.path ?? null, failed: null };
+    return {
+      place,
+      states: found?.states ?? [],
+      folder: found?.path ?? null,
+      folderArchived: found?.folderArchived ?? false,
+      failed: null,
+    };
   } catch (error: unknown) {
     logSaved("a2ui.saved_files", error);
-    return { place, states: [], folder: null, failed: whyNotRead(error) };
+    return { place, states: [], folder: null, folderArchived: false, failed: whyNotRead(error) };
   }
 }
 
@@ -157,6 +165,8 @@ export function usePanelStates(
   // The last reading of each part counts, whichever answers first; nothing runs after unmount.
   const asked = useRef({ device: 0, drives: 0 });
   const mounted = useRef(false);
+  const surface = useRef(surfaceId);
+  surface.current = surfaceId;
   const name = useRef(title);
   name.current = title;
   const { readDevice, reload } = useMemo(() => {
@@ -205,7 +215,7 @@ export function usePanelStates(
       if (mounted.current && mine === asked.current.drives) {
         tell(there);
         void followUp(coreClient(), there.drives ?? [])
-          .then((done) => (done ? reload() : undefined))
+          .then((done) => (done && surface.current === surfaceId ? reload() : undefined))
           .catch((error: unknown) => logSaved("a2ui.nodes", error));
       }
       const read = { ...here, ...there };
@@ -222,6 +232,7 @@ export function usePanelStates(
         void reload();
         return;
       }
+      asked.current.drives += 1;
       setStates((was) =>
         was.drives === null
           ? was

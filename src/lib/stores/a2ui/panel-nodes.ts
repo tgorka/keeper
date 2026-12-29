@@ -22,7 +22,7 @@ import {
   pageFiles,
   refusalOf,
 } from "@/lib/keeperbook/session/page-files";
-import { type Owner, ownerNow } from "@/lib/keeperbook/session/principal";
+import { type Owner, ownerNow, principalNow } from "@/lib/keeperbook/session/principal";
 import { isUntold, OUTSIDE_TITLE, owedOf, paid } from "@/lib/stores/a2ui/nodes-owed";
 import {
   ABOUT_MAX,
@@ -153,23 +153,28 @@ type Graph = ReturnType<typeof graphOf>;
 
 /**
  * Nodes created by `add_entry` that may still be waiting in `keeper-graph`'s local queue before `files.ls`
- * (`kg_file_refs`) reflects them: keyed by place and entry id, in memory alone.
+ * (`kg_file_refs`) reflects them: keyed by person, place and entry id, in memory alone.
  */
 const MOST_KNOWN = 500;
 const queuedNodes = new Map<string, string>();
-const queuedKey = (place: DrivePlace, entryId: string) => `${placeKey(place)} ${entryId}`;
+const queuedKey = (principal: string, place: DrivePlace, entryId: string) =>
+  `${principal} ${placeKey(place)} ${entryId}`;
 
-function rememberNode(place: DrivePlace, entryId: string, nodeId: string): void {
-  const key = queuedKey(place, entryId);
+function rememberNode(principal: string, place: DrivePlace, entryId: string, nodeId: string): void {
+  const key = queuedKey(principal, place, entryId);
   queuedNodes.delete(key);
   queuedNodes.set(key, nodeId);
   const [oldest] = queuedNodes.keys();
   if (queuedNodes.size > MOST_KNOWN && oldest !== undefined) queuedNodes.delete(oldest);
 }
 
-/** The node id this window last saw created or synced for `entryId` on `place`, if any. */
-export const knownNodeOf = (place: DrivePlace, entryId: string): string | null =>
-  queuedNodes.get(queuedKey(place, entryId)) ?? null;
+/** The node id this window last saw created or synced for `entryId` on `place` for `principal`, if any. */
+export const knownNodeOf = (
+  place: DrivePlace,
+  entryId: string,
+  principal: string | null = principalNow(),
+): string | null =>
+  principal === null ? null : (queuedNodes.get(queuedKey(principal, place, entryId)) ?? null);
 
 /** Standing `.panel.md` proposals per `(principal, place, path)` so follow-ups do not re-propose unchanged states. */
 const proposedPages = new Map<string, { readonly revision: string; readonly body: string }>();
@@ -210,10 +215,11 @@ async function nodeFor(
   entry: FileEntry,
   title: string,
   says: Says,
+  principal: string,
   revive = false,
 ): Promise<NodeFound | null> {
   let node = entry.node;
-  if (node !== null) rememberNode(place, entry.id, node.id);
+  if (node !== null) rememberNode(principal, place, entry.id, node.id);
   if (node?.lifecycle === "merged") return { id: node.id, active: false };
   if (node !== null && node.lifecycle !== "active" && !revive) {
     return { id: node.id, active: false };
@@ -222,12 +228,12 @@ async function nodeFor(
   let id: string | null = null;
   let told: Awaited<ReturnType<Graph["told"]>> = null;
   if (node === null) {
-    const remembered = knownNodeOf(place, entry.id);
+    const remembered = knownNodeOf(place, entry.id, principal);
     if (remembered !== null) {
       const seen = await graph.told(remembered);
       if (!graph.still()) return null;
       if (seen === null) {
-        queuedNodes.delete(queuedKey(place, entry.id));
+        queuedNodes.delete(queuedKey(principal, place, entry.id));
       } else if (seen.lifecycle === "merged") {
         return { id: remembered, active: false };
       } else if (seen.lifecycle === "active") {
@@ -249,14 +255,14 @@ async function nodeFor(
     const made = await graph.edit({ kind: "add_entry", entry_id: entry.id, said });
     if (made === null) return null;
     if (made.node !== null) {
-      rememberNode(place, entry.id, made.node);
+      rememberNode(principal, place, entry.id, made.node);
       id = made.node;
     } else if (node !== null) {
       id = node.id;
     } else {
       const fresh = await freshNode(files, place, entry);
       if (fresh === null) return null;
-      rememberNode(place, entry.id, fresh.id);
+      rememberNode(principal, place, entry.id, fresh.id);
       if (fresh.lifecycle === "merged") return { id: fresh.id, active: false };
       if (fresh.lifecycle !== "active" && !revive) return { id: fresh.id, active: false };
       id = fresh.id;
@@ -490,6 +496,7 @@ async function followOnce(
   if (owner.principal === null || !owner.still() || !place.writable) {
     return { page: false, nodes: false };
   }
+  const principal = owner.principal;
   const { drive } = place;
   const files = guardFiles(rawFiles, owner.still);
   const graph = graphOf(core, place, owner.still);
@@ -521,7 +528,9 @@ async function followOnce(
     const title = shownName(folder.slice(folder.lastIndexOf("/") + 1));
     // The folder first: what lies in it is held by its node.
     const folderNode =
-      dir === undefined ? null : await nodeFor(graph, files, place, dir, title, "Panel", false);
+      dir === undefined
+        ? null
+        : await nodeFor(graph, files, place, dir, title, "Panel", principal, false);
     if (!owner.still()) return { page: false, nodes: false };
     if (folderNode === null) return { page, nodes: false };
     if (!folderNode.active) {
@@ -529,8 +538,8 @@ async function followOnce(
       // cause way() to mint a second unmarked Collection node). Undo still revives a state that already has a node.
       for (const entry of wanted) {
         if (!owner.still()) return { page: false, nodes: false };
-        const owed = owedOf(entry.id, owner.principal);
-        const existingId = entry.node?.id ?? knownNodeOf(place, entry.id);
+        const owed = owedOf(entry.id, principal);
+        const existingId = entry.node?.id ?? knownNodeOf(place, entry.id, principal);
         const revive = owed?.revive === true;
         if (revive && existingId !== null) {
           const seen = await graph.told(existingId);
@@ -543,6 +552,7 @@ async function followOnce(
               entry,
               readFileName(entry.name).name,
               "Panel state",
+              principal,
               true,
             );
             if (!owner.still()) return { page: false, nodes: false };
@@ -552,9 +562,9 @@ async function followOnce(
             }
           }
         }
-        const latest = owedOf(entry.id, owner.principal);
+        const latest = owedOf(entry.id, principal);
         if (owner.still() && page && latest !== undefined && (revive || !latest.revive)) {
-          paid(entry.id, owner.principal);
+          paid(entry.id, principal);
         }
       }
       return { page, nodes };
@@ -562,12 +572,14 @@ async function followOnce(
     const own = pageName(folder.slice(folder.lastIndexOf("/") + 1));
     const text = listed.find((one) => !one.dir && fold(one.name) === fold(own));
     const pageNode =
-      text === undefined ? null : await nodeFor(graph, files, place, text, title, "Panel", false);
+      text === undefined
+        ? null
+        : await nodeFor(graph, files, place, text, title, "Panel", principal, false);
     if (!owner.still()) return { page: false, nodes: false };
     nodes = pageNode !== null;
     for (const entry of wanted) {
       if (!owner.still()) return { page: false, nodes: false };
-      const owed = owedOf(entry.id, owner.principal);
+      const owed = owedOf(entry.id, principal);
       const revive = owed?.revive === true;
       const node = await nodeFor(
         graph,
@@ -576,6 +588,7 @@ async function followOnce(
         entry,
         readFileName(entry.name).name,
         "Panel state",
+        principal,
         revive,
       );
       if (!owner.still()) return { page: false, nodes: false };
@@ -653,10 +666,10 @@ async function applyNodeChange(
   entryId?: string,
   folder?: string,
 ): Promise<boolean> {
-  if (!owner.still()) return false;
+  if (owner.principal === null || !owner.still()) return false;
   let id = node;
   if (id === null && entryId !== undefined) {
-    id = knownNodeOf(place, entryId);
+    id = knownNodeOf(place, entryId, owner.principal);
     if (id === null && folder !== undefined) {
       const listed =
         (await pageFiles(
@@ -671,7 +684,7 @@ async function applyNodeChange(
       if (!owner.still()) return false;
       const found = listed.find((one) => one.id === entryId)?.node;
       if (found?.lifecycle === "active") {
-        rememberNode(place, entryId, found.id);
+        rememberNode(owner.principal, place, entryId, found.id);
         id = found.id;
       }
     }

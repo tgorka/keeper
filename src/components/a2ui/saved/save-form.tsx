@@ -156,8 +156,10 @@ export function SaveForm({
   const [secluded, setSecluded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  /** Drives the list does not read: the panel's folder there, `null` where it has none. */
-  const [looked, setLooked] = useState<Readonly<Record<string, string | null>>>({});
+  /** Drives looked up while the form is open: folder path and whether its node is archived; `null` if none. */
+  const [looked, setLooked] = useState<
+    Readonly<Record<string, { readonly path: string; readonly folderArchived: boolean } | null>>
+  >({});
   /** Counts the questions, so that each new one gets the focus. */
   const [turn, setTurn] = useState(0);
   const typed = hasTyped(surfaceId);
@@ -358,23 +360,49 @@ export function SaveForm({
   const place =
     asked.kind === "ask" ? (asked.places.find((one) => placeKey(one) === chosen) ?? null) : null;
   const group = states.drives?.find((one) => place && placeKey(one.place) === chosen);
-  const known = group?.folder ?? looked[chosen] ?? null;
-  const named = useNamedNodes(asked.kind === "ask" ? asked.components : null, place);
-  const toLook = place !== null && states.drives !== null && !group && !(chosen in looked);
-  // A drive this device did not save to yet may hold a folder of this panel all the same.
+  const lookedHere = chosen in looked ? looked[chosen] : undefined;
+  const known = (lookedHere !== undefined ? lookedHere?.path : group?.folder) ?? null;
+  const folderArchived =
+    lookedHere !== undefined
+      ? (lookedHere?.folderArchived ?? false)
+      : (group?.folderArchived ?? false);
+  const graphPlace = place !== null && !folderArchived ? place : null;
+  const named = useNamedNodes(asked.kind === "ask" ? asked.components : null, graphPlace);
+  const toLook =
+    place !== null &&
+    states.drives !== null &&
+    !(chosen in looked) &&
+    (!group || (group.folder !== null && place.hasGraph));
+  // A drive this device did not save to yet may hold a folder of this panel all the same, and a known folder's
+  // node may have been archived since the list was last read.
   // biome-ignore lint/correctness/useExhaustiveDependencies: once for each drive that is chosen
   useEffect(() => {
     if (!toLook || place === null || panelId === null) return;
     let live = true;
-    folderOf(filesOf(coreClient(), place), place, panelId, title)
-      .catch((error: unknown) => {
+    folderOf(filesOf(coreClient(), place), place, panelId, title).then(
+      (found) => {
+        if (live) {
+          setLooked((was) => ({
+            ...was,
+            [chosen]:
+              found === null ? null : { path: found.path, folderArchived: found.folderArchived },
+          }));
+        }
+      },
+      (error: unknown) => {
         // The save looks again, and does not go on where that fails.
         logSaved("a2ui.saved_files", error);
-        return null;
-      })
-      .then((found) => {
-        if (live) setLooked((was) => ({ ...was, [chosen]: found?.path ?? null }));
-      });
+        if (live) {
+          setLooked((was) => ({
+            ...was,
+            [chosen]:
+              group === undefined || group.folder === null
+                ? null
+                : { path: group.folder, folderArchived: group.folderArchived },
+          }));
+        }
+      },
+    );
     return () => {
       live = false;
     };
@@ -587,7 +615,11 @@ export function SaveForm({
                   : "keeper chooses no drive for you here."}
             </p>
             {drawnBy !== null && <p id={`${id}-origin`}>{drawnBy}</p>}
-            {place !== null && <p id={`${id}-graph`}>{graphSentence(place)}</p>}
+            {place !== null && (
+              <p id={`${id}-graph`}>
+                {graphSentence({ ...place, hasGraph: place.hasGraph && !folderArchived })}
+              </p>
+            )}
             <NamedNodes id={`${id}-nodes`} nodes={named} />
           </div>
         </div>

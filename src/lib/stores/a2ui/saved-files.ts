@@ -152,6 +152,8 @@ export interface PanelFolder {
   readonly path: string;
   /** Newest first. */
   readonly states: readonly FileState[];
+  /** Whether the folder's node in the graph is no longer active (e.g. archived by the person). */
+  readonly folderArchived: boolean;
 }
 
 /**
@@ -183,7 +185,11 @@ export async function folderOf(
       failed = error;
       continue;
     }
-    return { path: folder.path, states: states.map((one) => shown(place, one)) };
+    return {
+      path: folder.path,
+      states: states.map((one) => shown(place, one)),
+      folderArchived: folder.node !== null && folder.node.lifecycle !== "active",
+    };
   }
   // "None" is only said where every folder was read.
   if (failed !== null) throw failed;
@@ -199,9 +205,13 @@ export async function everyFolder(
   const found = await files.list({ drive, path: PANELS_FOLDER });
   const folders = (found ?? []).filter(({ dir }) => dir);
   const read = await Promise.all(
-    folders.map(async ({ path }) => {
+    folders.map(async ({ path, node }) => {
       const states = statesIn((await files.list({ drive, path })) ?? []);
-      return { path, states: states.map((one) => shown(place, one)) };
+      return {
+        path,
+        states: states.map((one) => shown(place, one)),
+        folderArchived: node !== null && node.lifecycle !== "active",
+      };
     }),
   );
   return read.filter(({ states }) => states.length > 0);

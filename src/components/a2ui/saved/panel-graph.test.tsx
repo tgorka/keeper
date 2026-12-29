@@ -55,7 +55,7 @@ import {
   MARSH,
 } from "../../../../dev/a2ui-saved-fixture";
 import { savedStatesCommand } from "./commands";
-import { forgetFollowUpsForTest } from "./use-panel-states";
+import { forgetFollowUpsForTest, usePanelStates } from "./use-panel-states";
 
 const REEDS = "01JQ0KF0000000000000000001";
 const TIDES = "01JQ0KF0000000000000000002";
@@ -628,15 +628,32 @@ describe("a saved panel in the graph, through the window", () => {
     folderNode.active = false;
     graph.settle();
 
-    await save("Dusk");
+    // The save form says nothing of the graph and lists no named nodes when the panel's folder node is archived.
+    await press("Save state");
+    const duskForm = await form();
+    await waitFor(() => {
+      expect(duskForm).toHaveTextContent("Beside it keeper writes a page of this panel.");
+      expect(duskForm).not.toHaveTextContent(/graph/i);
+      expect(within(duskForm).queryByText("Reed beds")).toBeNull();
+    });
+    fireEvent.change(within(duskForm).getByLabelText("State name"), { target: { value: "Dusk" } });
+    await press("Save state", duskForm);
+    await row("Dusk");
     await waitFor(() => expect(Object.values(drive.files("harbor")).join()).toContain("[Dusk]("));
     await waitFor(async () => expect(await row("Dusk")).not.toHaveTextContent(FOLLOWS));
     expect(graph.nodes.filter((one) => one.entry === folderEntry)).toHaveLength(1);
     expect(folderNode.active).toBe(false);
     expect(nodeOf("Dusk")).toBeUndefined();
 
-    // Refresh list so Dawn has its settled node, then Delete and Undo.
+    // Refresh list so Dawn has its settled node, then verify the form still omits graph copy after reload too.
     await press(/^Saved states/);
+    await press(/^Saved states/);
+    await press("Save state");
+    const afterReloadForm = await form();
+    expect(afterReloadForm).toHaveTextContent("Beside it keeper writes a page of this panel.");
+    expect(afterReloadForm).not.toHaveTextContent(/graph/i);
+    expect(within(afterReloadForm).queryByText("Reed beds")).toBeNull();
+    await press("Cancel", afterReloadForm);
     await press(/^Saved states/);
     await more("Dawn");
     await press("Delete");
@@ -967,5 +984,152 @@ describe("a saved panel in the graph, through the window", () => {
     );
     expect(nodeOf("SecretDawn")).toBeUndefined();
     expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
+  });
+
+  it("does not overwrite a new surface's list when an earlier surface's followUp finishes without unmounting", async () => {
+    const OTHER_SURFACE = "tide_log_surface";
+    store.agent.upsert(OTHER_SURFACE, {
+      title: "Tide log",
+      state: { level: 3 },
+      catalogId: KEEPER_GRAPH_CATALOG_ID,
+      components: [{ id: "root", component: "Text", text: "Low water" }],
+    });
+    resetA2uiAppForTest(store.transport);
+    startA2uiSurfaces();
+    const { deviceStates } = await import("@/lib/stores/a2ui/saved-states");
+    const { panelId: panelA } = await deviceStates(BIRDS_ID);
+    const { panelId: panelB } = await deviceStates(OTHER_SURFACE);
+    if (!panelA || !panelB) throw new Error("missing panel ids");
+
+    // Panel A has an owed state so startup followUp runs graph.edit; Panel B has a settled state already.
+    const entryA = drive.write(
+      "harbor",
+      "files/panels/Dawn-bird-count/2026-06-18-0600-Dawn.panel.json",
+      `${JSON.stringify({ format: 1, panel_id: panelA, state: {} })}\n`,
+    );
+    const { oweNode } = await import("@/lib/stores/a2ui/nodes-owed");
+    oweNode(entryA, []);
+    const entryB = drive.write(
+      "harbor",
+      "files/panels/Tide-log/2026-06-18-0700-Tide.panel.json",
+      `${JSON.stringify({ format: 1, panel_id: panelB, state: {} })}\n`,
+    );
+    graph.add({
+      id: "01JQ0KF0000000000000000090",
+      entry: drive.idAt("harbor", "files/panels/Tide-log") ?? null,
+      kind: "Collection",
+      title: "Tide log",
+      properties: { "okf:integrity": "untrusted", "okf:type": "Panel" },
+    });
+    graph.add({
+      id: "01JQ0KF0000000000000000091",
+      entry: entryB,
+      kind: "Resource",
+      title: "Tide",
+      properties: { "okf:integrity": "untrusted", "okf:type": "Panel state" },
+    });
+    graph.settle();
+
+    let releaseEdit!: () => void;
+    const editGate = new Promise<void>((resolve) => {
+      releaseEdit = resolve;
+    });
+    let markEnteredEdit!: () => void;
+    const enteredEdit = new Promise<void>((resolve) => {
+      markEnteredEdit = resolve;
+    });
+    let gated = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.edit" && !gated) {
+          gated = true;
+          markEnteredEdit();
+          await editGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    function Host({ surfaceId, title }: { surfaceId: string; title: string }) {
+      const states = usePanelStates(surfaceId, title, 0);
+      const names = states.drives?.flatMap((g) => g.states.map((s) => s.name)).join(",") ?? "";
+      return <div data-testid="host-states">{names}</div>;
+    }
+
+    const view = render(<Host surfaceId={BIRDS_ID} title={BIRDS_TITLE} />);
+    await waitFor(() => expect(screen.getByTestId("host-states")).toHaveTextContent("Dawn"));
+    await enteredEdit;
+    // Switch surfaceId in place without unmounting (as another host like Story 2.4 may do).
+    view.rerender(<Host surfaceId={OTHER_SURFACE} title="Tide log" />);
+    await waitFor(() => expect(screen.getByTestId("host-states")).toHaveTextContent("Tide"));
+    // Let surface A's followUp complete; it must NOT invoke A's stale reload() and overwrite B's list.
+    releaseEdit();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.getByTestId("host-states")).toHaveTextContent("Tide");
+    expect(screen.getByTestId("host-states")).not.toHaveTextContent("Dawn");
+  });
+
+  it("does not bring back 'Its node in the graph follows' when an in-flight reload finishes after sign-out", async () => {
+    const COVE = { ...HARBOR, name: "cove", displayName: "Cove" };
+    graph.setMood("refuse");
+    await strip();
+    await save("Dawn");
+    await waitFor(async () => expect(await row("Dawn")).toHaveTextContent(FOLLOWS));
+    // Close the list, add a second own drive Cove so reload() reads Harbor and Cove in parallel.
+    await press(/^Saved states/);
+    drive.setDomains([HARBOR, COVE]);
+
+    let releaseCove!: () => void;
+    const coveGate = new Promise<void>((resolve) => {
+      releaseCove = resolve;
+    });
+    let markCove!: () => void;
+    const coveEntered = new Promise<void>((resolve) => {
+      markCove = resolve;
+    });
+    let markHarbor!: () => void;
+    const harborDone = new Promise<void>((resolve) => {
+      markHarbor = resolve;
+    });
+    let coveGated = false;
+    let harborSeen = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls") {
+          const inp = input as { target?: { domain?: string }; path?: string };
+          if (inp?.target?.domain === "cove" && !coveGated) {
+            coveGated = true;
+            markCove();
+            await coveGate;
+          }
+          const res = await orig(op as never, input as never);
+          if (
+            inp?.target?.domain === "harbor" &&
+            !harborSeen &&
+            inp?.path?.includes("Dawn-bird-count")
+          ) {
+            harborSeen = true;
+            markHarbor();
+          }
+          return res;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    await press(/^Saved states/);
+    // Wait until Harbor's folderOf has evaluated nodeFollows: true and Cove's files.ls is paused.
+    await Promise.all([harborDone, coveEntered]);
+    await Promise.resolve();
+    // Sign out before the in-flight reload() resolves: onPrincipal(null) clears FOLLOWS and bumps asked.drives.
+    act(() => setPrincipalForTest(null));
+    expect(screen.queryByText(FOLLOWS)).toBeNull();
+    releaseCove();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.queryByText(FOLLOWS)).toBeNull();
   });
 });
