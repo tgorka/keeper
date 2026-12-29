@@ -62,6 +62,11 @@ export function SessionRowMenu({
   const handedOff = useRef(false);
   const refused = row.titleWrite.state === "refused" ? row.titleWrite : null;
   useEffect(() => {
+    if (row.notSent !== undefined && editing) {
+      setEditing(false);
+    }
+  }, [row.notSent, editing]);
+  useEffect(() => {
     if (editing) focusEditor(input.current);
   }, [editing]);
   const beginEditing = () => {
@@ -102,6 +107,10 @@ export function SessionRowMenu({
               className="flex min-w-0 flex-wrap gap-2 border-b p-3"
               onSubmit={(event) => {
                 event.preventDefault();
+                if (row.notSent !== undefined) {
+                  finishEditing();
+                  return;
+                }
                 void run(async () => {
                   await agentSessionRename(row, title);
                   finishEditing();
@@ -153,15 +162,22 @@ export function SessionRowMenu({
             }
           }}
         >
+          {row.notSent && (
+            <p className="px-2 py-1 text-destructive text-xs [overflow-wrap:anywhere]">
+              {row.notSent}
+            </p>
+          )}
           {refused && (
             <p className="px-2 py-1 text-destructive text-xs [overflow-wrap:anywhere]">
               {refused.sentence}
             </p>
           )}
-          <ContextMenuItem onSelect={beginEditing}>
-            <Pencil aria-hidden="true" />
-            {refused ? "Retry rename…" : "Rename…"}
-          </ContextMenuItem>
+          {!row.notSent && (
+            <ContextMenuItem onSelect={beginEditing}>
+              <Pencil aria-hidden="true" />
+              {refused ? "Retry rename…" : "Rename…"}
+            </ContextMenuItem>
+          )}
           <ContextMenuItem onSelect={() => void copy(row.sessionId)}>
             <Hash aria-hidden="true" />
             Copy id
@@ -174,69 +190,79 @@ export function SessionRowMenu({
             <Info aria-hidden="true" />
             Details
           </ContextMenuItem>
-          {/* The context window's Details sheet: every member may read it, so it has no gate. */}
-          <ContextMenuItem
-            onSelect={() => {
-              handedOff.current = true;
-              agentSessionsStore.getState().openContext(row);
-            }}
-          >
-            <Gauge aria-hidden="true" />
-            Context…
-          </ContextMenuItem>
-          {row.choosesDrives && (
-            <ContextMenuItem onSelect={() => agentSessionsStore.getState().openDrives(row)}>
-              <HardDrive aria-hidden="true" />
-              Drives…
-            </ContextMenuItem>
+          {!row.notSent && (
+            <>
+              {/* The context window's Details sheet: every member may read it, so it has no gate. */}
+              <ContextMenuItem
+                onSelect={() => {
+                  handedOff.current = true;
+                  agentSessionsStore.getState().openContext(row);
+                }}
+              >
+                <Gauge aria-hidden="true" />
+                Context…
+              </ContextMenuItem>
+              {row.choosesDrives && (
+                <ContextMenuItem onSelect={() => agentSessionsStore.getState().openDrives(row)}>
+                  <HardDrive aria-hidden="true" />
+                  Drives…
+                </ContextMenuItem>
+              )}
+              {row.choosesModel && (
+                <ContextMenuItem
+                  onSelect={() => {
+                    handedOff.current = true;
+                    agentSessionsStore.getState().openModel(row);
+                  }}
+                >
+                  <Cpu aria-hidden="true" />
+                  Model…
+                </ContextMenuItem>
+              )}
+              {/* Standing grants are listed and revoked in one place: Settings › Agents. */}
+              <ContextMenuItem
+                onSelect={() => {
+                  openSetting("always-allowed");
+                }}
+              >
+                <ShieldCheck aria-hidden="true" />
+                Always allowed…
+              </ContextMenuItem>
+              <ContextMenuSeparator />
+              {/* `/clean`, as the composer sends it: a new session that starts trusted and keeps the
+                  drives (Q109-17 b). An archived session refuses it, so it is not offered there. */}
+              {!row.archived && (
+                <ContextMenuItem
+                  onSelect={() =>
+                    void run(async () => {
+                      await runAgentCommand(
+                        { database: row.database, sessionId: row.sessionId },
+                        row.agentActor,
+                        "/clean",
+                      );
+                    })
+                  }
+                >
+                  <MessageSquarePlus aria-hidden="true" />
+                  Start fresh (trusted)
+                </ContextMenuItem>
+              )}
+              <ContextMenuItem
+                onSelect={() =>
+                  void run(() =>
+                    row.archived ? agentSessionUnarchive(row) : agentSessionArchive(row),
+                  )
+                }
+              >
+                {row.archived ? (
+                  <ArchiveRestore aria-hidden="true" />
+                ) : (
+                  <Archive aria-hidden="true" />
+                )}
+                {row.archived ? "Unarchive" : "Archive"}
+              </ContextMenuItem>
+            </>
           )}
-          {row.choosesModel && (
-            <ContextMenuItem
-              onSelect={() => {
-                handedOff.current = true;
-                agentSessionsStore.getState().openModel(row);
-              }}
-            >
-              <Cpu aria-hidden="true" />
-              Model…
-            </ContextMenuItem>
-          )}
-          {/* Standing grants are listed and revoked in one place: Settings › Agents. */}
-          <ContextMenuItem
-            onSelect={() => {
-              openSetting("always-allowed");
-            }}
-          >
-            <ShieldCheck aria-hidden="true" />
-            Always allowed…
-          </ContextMenuItem>
-          <ContextMenuSeparator />
-          {/* `/clean`, as the composer sends it: a new session that starts trusted and keeps the
-              drives (Q109-17 b). An archived session refuses it, so it is not offered there. */}
-          {!row.archived && (
-            <ContextMenuItem
-              onSelect={() =>
-                void run(async () => {
-                  await runAgentCommand(
-                    { database: row.database, sessionId: row.sessionId },
-                    row.agentActor,
-                    "/clean",
-                  );
-                })
-              }
-            >
-              <MessageSquarePlus aria-hidden="true" />
-              Start fresh (trusted)
-            </ContextMenuItem>
-          )}
-          <ContextMenuItem
-            onSelect={() =>
-              void run(() => (row.archived ? agentSessionUnarchive(row) : agentSessionArchive(row)))
-            }
-          >
-            {row.archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
-            {row.archived ? "Unarchive" : "Archive"}
-          </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
       {refused && (

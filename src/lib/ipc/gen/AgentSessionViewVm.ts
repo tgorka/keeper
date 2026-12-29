@@ -136,4 +136,9 @@ settings?: AgentSessionPickerVm,
  * The session's label, once read from the server: what it read of
  * other domains (120.2, [`crate::session_label`]).
  */
-label?: AgentSessionLabelVm, };
+label?: AgentSessionLabelVm, 
+/**
+ * The server refused this new conversation; absent for every session the
+ * replica holds. Carries the refusal sentence as the person reads it.
+ */
+notSent?: string, };

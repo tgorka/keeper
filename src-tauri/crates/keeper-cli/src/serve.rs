@@ -467,14 +467,48 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         let url = args.url.clone();
         let context = if args.node_context && own_sources.len() == 1 {
             let source = own_sources[0].clone();
-            keeper_hq_client::kce::Context::configured(move || Some((url.clone(), source.clone())))
+            let (door, server, of) = (door.clone(), url.clone(), source.clone());
+            let (door_filter, server_filter, of_filter) =
+                (door.clone(), server.clone(), of.clone());
+            let marks = move |was: Option<&keeper_hq_client::kce::Mark>, patience| {
+                let now = door.left_out(&server, &of, patience).ok()??;
+                let stands = was.is_none_or(|was| {
+                    let was = was.what.downcast_ref::<keeper_private::LeftOut>();
+                    was.is_some_and(|was| was.covers(&now))
+                });
+                stands.then(|| keeper_hq_client::kce::Mark {
+                    digest: now.digest(),
+                    what: Arc::new(now),
+                })
+            };
+            let without = move |answer: serde_json::Value| {
+                use keeper_hq_client::kce::NoAnswer;
+                match door_filter.without(&server_filter, &of_filter, answer) {
+                    Ok(filtered) => Ok(filtered),
+                    Err(keeper_ports::ReplicaError::Remote { code, .. })
+                        if code == keeper_private::BEHIND =>
+                    {
+                        Err(NoAnswer::StillFetching)
+                    }
+                    Err(_) => Err(NoAnswer::Unavailable),
+                }
+            };
+            let source = move || Some((url.clone(), source.clone()));
+            keeper_hq_client::kce::Context::configured_with_filter(source, marks, without)
         } else {
             None
         };
         if let Some(context) = context {
             keeper_wire::with_context(wire, move || {
                 let mut session = context.session();
-                Box::new(move |op, input| session.call(op, input))
+                Box::new(move |op, input| {
+                    use keeper_hq_client::kce::NoAnswer;
+                    use keeper_wire::NoContext;
+                    session.call(op, input).map_err(|why| match why {
+                        NoAnswer::StillFetching => NoContext::StillFetching,
+                        NoAnswer::Unavailable => NoContext::Unavailable,
+                    })
+                })
             })
         } else {
             wire

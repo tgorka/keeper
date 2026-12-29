@@ -83,7 +83,7 @@ fn human(view: &DomainsVm) -> String {
         lines.push(line);
     }
     for left in &view.left {
-        lines.push(if !left.kept {
+        let mut line = if !left.kept {
             format!(
                 "left {} ({}): its copy is deleted here",
                 left.display_name, left.name
@@ -101,7 +101,14 @@ fn human(view: &DomainsVm) -> String {
                  change(s), sent if it is listed again",
                 left.display_name, left.name, left.unsent, left.graph_intents
             )
-        });
+        };
+        if left.unsent_files > 0 {
+            line.push_str(&format!(
+                "; {} unsent change(s) to its files are put aside here, sent if it is listed again",
+                left.unsent_files
+            ));
+        }
+        lines.push(line);
     }
     lines.join("\n")
 }
@@ -200,12 +207,16 @@ mod tests {
             },
             5,
         );
+        view.count_unsent_files(|name| (name == "scratch").then_some(2));
         let text = human(&view);
         assert!(text.contains("replaces the git repository https://forge.example/tgdrive.git"));
         assert!(text.contains(
             "left crew (crew): its copy is kept here with 2 unsent write(s) and 1 graph change(s)"
         ));
-        assert!(text.contains("left scratch (scratch): its copy is deleted here"));
+        assert!(text.contains(
+            "left scratch (scratch): its copy is deleted here; 2 unsent change(s) to its files are \
+             put aside here, sent if it is listed again"
+        ));
         assert!(text.contains(
             "left lost (lost): its copy is kept here because its unsent changes could not be \
              counted"

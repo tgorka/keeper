@@ -1,6 +1,6 @@
 //! One launcher-bound selection, its evidence and an ephemeral highlight proposal.
 //! Presentation never approves a proposal or changes the underlying knowledge.
-use super::{evidence, object, ContextDoor, DomainTarget};
+use super::{evidence, object, ContextDoor, ContextError, DomainTarget};
 use keeper_files_api::{
     evidence::{is_memory_id, Packet, Request, MAX_HITS},
     live_view::{Failure, Intent, PresentInput, Presentation, Reply, Selection, SelectionInput},
@@ -114,7 +114,7 @@ impl ContextDoor {
         }
     }
 
-    async fn selection(&self, expected: Option<&str>) -> Option<Reply<Selection>> {
+    async fn selection(&self, expected: Option<&str>) -> Result<Reply<Selection>, ContextError> {
         let input = SelectionInput {
             target: self.view_domain(),
             execution_id: self.binding.execution_id.clone(),
@@ -123,39 +123,44 @@ impl ContextDoor {
         let row = self
             .bound_call("files.view_selection", json!(input))
             .await?;
-        let reply = Selection::checked(&row, expected, now_ms()?)?;
+        let now = now_ms().ok_or(ContextError::Unavailable)?;
+        let reply = Selection::checked(&row, expected, now).ok_or(ContextError::Unavailable)?;
         if let Reply::Accepted(s) = &reply {
             if self.view_target.get_or_init(|| s.target.clone()) != &s.target {
                 self.closed
                     .store(true, std::sync::atomic::Ordering::Release);
-                return None;
+                return Err(ContextError::Unavailable);
             }
         }
-        Some(reply)
+        Ok(reply)
     }
 
-    pub(super) async fn view(&self, call: CallToolRequestParams) -> Option<CallToolResult> {
-        let action = parse(call)?;
+    pub(super) async fn view(
+        &self,
+        call: CallToolRequestParams,
+    ) -> Result<CallToolResult, ContextError> {
+        let action = parse(call).ok_or(ContextError::Unavailable)?;
         let expected = match &action {
             Action::Select(id) => id.as_deref(),
             Action::Assemble(id, _) => Some(id.as_str()),
             Action::Present(intent) => {
-                if intent.expires_at_ms <= now_ms()? {
-                    return Some(refused(Failure::Expired));
+                if intent.expires_at_ms <= now_ms().ok_or(ContextError::Unavailable)? {
+                    return Ok(refused(Failure::Expired));
                 }
                 Some(intent.revision.as_str())
             }
         };
         let selected = match self.selection(expected).await? {
             Reply::Accepted(s) => s,
-            Reply::Refused { status } => return Some(refused(status)),
+            Reply::Refused { status } => return Ok(refused(status)),
         };
         let result = match action {
-            Action::Select(_) => Some(CallToolResult::structured(json!(selected))),
+            Action::Select(_) => Ok(CallToolResult::structured(json!(selected))),
             Action::Assemble(_, request) => self.evidence_request(request, Some(&selected)).await,
             Action::Present(intent) => {
-                if let Some(status) = intent.refusal(&selected, now_ms()?) {
-                    return Some(refused(status));
+                let now = now_ms().ok_or(ContextError::Unavailable)?;
+                if let Some(status) = intent.refusal(&selected, now) {
+                    return Ok(refused(status));
                 }
                 let input = PresentInput {
                     target: self.view_domain(),
@@ -163,16 +168,20 @@ impl ContextDoor {
                     intent,
                 };
                 let row = self.bound_call("files.view_present", json!(input)).await?;
-                let receipt = input.intent.receipt(&row, &selected, now_ms()?)?;
-                return Some(CallToolResult::structured(json!(receipt)));
+                let now = now_ms().ok_or(ContextError::Unavailable)?;
+                let receipt = input
+                    .intent
+                    .receipt(&row, &selected, now)
+                    .ok_or(ContextError::Unavailable)?;
+                return Ok(CallToolResult::structured(json!(receipt)));
             }
         };
         // A changed selection can itself cause evidence release to fail.
         // Recheck even on refusal, preserving it only for the same selection.
         match self.selection(Some(&selected.revision)).await? {
             Reply::Accepted(current) if current == selected => result,
-            Reply::Accepted(_) => Some(refused(Failure::Stale)),
-            Reply::Refused { status } => Some(refused(status)),
+            Reply::Accepted(_) => Ok(refused(Failure::Stale)),
+            Reply::Refused { status } => Ok(refused(status)),
         }
     }
 }

@@ -83,9 +83,13 @@ impl ShowHost {
         caller: &Caller,
         input: WindowShowInput,
     ) -> Result<WindowShowOutput, OpError> {
-        let by = match caller {
-            Caller::Wire { door: Door::Mcp } => WindowShowBy::Mcp,
-            Caller::Wire { door: Door::Cli } => WindowShowBy::Cli,
+        let (by, relayed) = match caller {
+            Caller::Wire { door: Door::Mcp } => {
+                (WindowShowBy::Mcp, keeper_runtime::Relayed::Wire(Door::Mcp))
+            }
+            Caller::Wire { door: Door::Cli } => {
+                (WindowShowBy::Cli, keeper_runtime::Relayed::Wire(Door::Cli))
+            }
             Caller::Wire { door: Door::Web } => {
                 return Err(OpError::new(
                     ErrorCode::Refused,
@@ -93,10 +97,10 @@ impl ShowHost {
                     keeper_runtime::reason::SURFACES_REFUSED,
                 ));
             }
-            Caller::Local(_) => WindowShowBy::Local,
+            Caller::Local(_) => (WindowShowBy::Local, keeper_runtime::Relayed::Local),
         };
         validate_show_input(&input)?;
-        let kind = verify_target(local, &input).await?;
+        let kind = verify_target(local, relayed, &input).await?;
         let Some(deliver) = self.deliver() else {
             return Err(crate::shell::window_closed());
         };
@@ -131,6 +135,7 @@ fn not_found() -> OpError {
 
 async fn verify_target(
     local: &LocalDispatcher,
+    relayed: keeper_runtime::Relayed,
     input: &WindowShowInput,
 ) -> Result<WindowShowKind, OpError> {
     let target = json!({
@@ -139,7 +144,11 @@ async fn verify_target(
     });
     if let Some(node) = &input.node {
         match local
-            .call("graph.view_node", json!({ "target": target, "node": node }))
+            .relayed(
+                relayed,
+                "graph.view_node",
+                json!({ "target": target, "node": node }),
+            )
             .await
         {
             Ok(_) => return Ok(WindowShowKind::Node { node: node.clone() }),
@@ -155,13 +164,13 @@ async fn verify_target(
                 "a plain relative path within the domain",
             ));
         }
-        return verify_path(local, &target, path).await;
+        return verify_path(local, relayed, &target, path).await;
     }
     if let Some(search) = &input.search {
         // Confirm `target` is bound on this device (for local callers too; wire
         // callers already passed step 6's `visible()`).
         match local
-            .call("graph.vocabulary", json!({ "target": target }))
+            .relayed(relayed, "graph.vocabulary", json!({ "target": target }))
             .await
         {
             Ok(_) => {
@@ -175,7 +184,8 @@ async fn verify_target(
     }
     if let Some(cypher) = &input.cypher {
         let checked = match local
-            .call(
+            .relayed(
+                relayed,
                 "graph.cypher",
                 json!({ "target": target, "query": cypher, "check": true }),
             )
@@ -203,11 +213,12 @@ async fn verify_target(
 
 async fn verify_path(
     local: &LocalDispatcher,
+    relayed: keeper_runtime::Relayed,
     target: &Value,
     path: &str,
 ) -> Result<WindowShowKind, OpError> {
     let drives_answer = match local
-        .call("files.drives", json!({ "target": target }))
+        .relayed(relayed, "files.drives", json!({ "target": target }))
         .await
     {
         Ok(value) => value,
@@ -230,8 +241,15 @@ async fn verify_path(
             if let Some(cursor) = after.as_deref() {
                 input["after"] = json!(cursor);
             }
-            let Ok(listing) = local.call("files.ls", input).await else {
-                break;
+            let listing = match local.relayed(relayed, "files.ls", input).await {
+                Ok(listing) => listing,
+                Err(err)
+                    if err.reason == keeper_runtime::reason::STILL_FETCHING
+                        || err.reason == keeper_runtime::reason::MARKS_MOVED =>
+                {
+                    return Err(err);
+                }
+                Err(_) => break,
             };
             let Some(entries) = listing.get("entries").and_then(Value::as_array) else {
                 break;
@@ -470,6 +488,8 @@ mod tests {
         surfaces: Mutex<bool>,
         web: Mutex<bool>,
         held: Vec<DomainRef>,
+        behind: Mutex<bool>,
+        post_broken: Mutex<bool>,
     }
 
     impl TestHost {
@@ -481,6 +501,8 @@ mod tests {
                     server: "https://hq.example".to_owned(),
                     domain: "alpha".to_owned(),
                 }],
+                behind: Mutex::new(false),
+                post_broken: Mutex::new(false),
             }
         }
     }
@@ -511,15 +533,30 @@ mod tests {
             _: &keeper_runtime_api::Addressed,
             input: &serde_json::Value,
             _: bool,
-        ) -> bool {
-            input["node"] == "n-private" || input["path"] == "docs/private.md"
+        ) -> Result<bool, keeper_runtime_api::Unsettled> {
+            Ok(input["node"] == "n-private" || input["path"] == "docs/private.md")
+        }
+        fn settled(
+            &self,
+            _: &keeper_runtime_api::Addressed,
+            was: Option<&keeper_runtime_api::Settled>,
+            _: std::time::Duration,
+        ) -> Result<keeper_runtime_api::Settled, keeper_runtime_api::Unsettled> {
+            if *self.behind.lock().unwrap() {
+                return Err(keeper_runtime_api::Unsettled::Behind);
+            }
+            let mut out = keeper_runtime_api::Settled::nothing();
+            if was.is_some() && *self.post_broken.lock().unwrap() {
+                out.is_broken = true;
+            }
+            Ok(out)
         }
         fn without_private(
             &self,
             _: &keeper_runtime_api::Addressed,
             answer: serde_json::Value,
-        ) -> Option<serde_json::Value> {
-            Some(answer)
+        ) -> Result<Option<serde_json::Value>, keeper_runtime_api::Unsettled> {
+            Ok(Some(answer))
         }
         fn actor(&self, _: &DomainRef) -> Option<String> {
             None
@@ -843,5 +880,135 @@ mod tests {
             !events[0].bring_forward,
             "shared WindowOpens budget suppresses bringing keeper forward"
         );
+    }
+
+    #[tokio::test]
+    async fn behind_and_post_broken_refuse_and_subcalls_run_as_wire_caller() {
+        let (wire, host, delivered, _) = setup(true);
+        let wire = wire.with_patience(Duration::from_millis(20));
+
+        // While behind, window.show refuses with still_fetching and delivers nothing.
+        *host.behind.lock().unwrap() = true;
+        let err = wire
+            .call(
+                Door::Mcp,
+                "b1",
+                WINDOW_SHOW,
+                json!({ "target": alpha(), "node": "n-alpha" }),
+            )
+            .await
+            .expect_err("behind refuses");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.reason, reason::STILL_FETCHING);
+        assert!(delivered.lock().unwrap().is_empty());
+
+        // When post-read settlement reports is_broken, window.show refuses with still_fetching.
+        *host.behind.lock().unwrap() = false;
+        *host.post_broken.lock().unwrap() = true;
+        let err = wire
+            .call(
+                Door::Mcp,
+                "b2",
+                WINDOW_SHOW,
+                json!({ "target": alpha(), "path": "docs/plan.md" }),
+            )
+            .await
+            .expect_err("post broken refuses");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.reason, reason::STILL_FETCHING);
+
+        // Verify ShowHost relays internal reads as Caller::Wire and propagates still_fetching
+        // from files.ls in verify_path instead of turning it into not_found.
+        struct CheckingFiles {
+            saw_wire: Arc<Mutex<Vec<keeper_runtime_api::Caller>>>,
+            fail_ls_behind: Arc<Mutex<bool>>,
+        }
+        impl Module for CheckingFiles {
+            fn manifest(&self) -> Manifest {
+                Manifest {
+                    id: "files",
+                    requires: &[],
+                    operations: FILES_OPS,
+                    contributions: &FAKE_FILES_CONTRIBUTIONS,
+                }
+            }
+            fn bind(&self, bindings: &mut Bindings) {
+                let saw = Arc::clone(&self.saw_wire);
+                bindings.read("files.drives", move |ctx: CallContext<Read>, _: Value| {
+                    let saw = Arc::clone(&saw);
+                    async move {
+                        saw.lock().unwrap().push(ctx.caller().clone());
+                        Ok(json!({ "drives": [{ "name": "notes" }] }))
+                    }
+                });
+                let saw = Arc::clone(&self.saw_wire);
+                let fail_behind = Arc::clone(&self.fail_ls_behind);
+                bindings.read("files.ls", move |ctx: CallContext<Read>, _: Value| {
+                    let saw = Arc::clone(&saw);
+                    let fail_behind = Arc::clone(&fail_behind);
+                    async move {
+                        saw.lock().unwrap().push(ctx.caller().clone());
+                        if *fail_behind.lock().unwrap() {
+                            return Err(OpError::new(
+                                ErrorCode::Unavailable,
+                                reason::STILL_FETCHING,
+                                "still fetching",
+                            ));
+                        }
+                        Ok(json!({
+                            "folder": { "id": "f-docs", "name": "docs" },
+                            "entries": [{ "id": "e-1", "name": "plan.md" }]
+                        }))
+                    }
+                });
+            }
+        }
+
+        let saw_wire = Arc::new(Mutex::new(Vec::new()));
+        let fail_ls_behind = Arc::new(Mutex::new(true));
+        let opens = WindowOpens::new(Limits::default());
+        let show = Arc::new(ShowHost::new(
+            opens,
+            Some(Arc::new(|_| Box::pin(async { Ok(()) }))),
+        ));
+        let local_slot = Arc::new(OnceLock::new());
+        let (rt, local) = Runtime::build(
+            AppInfo {
+                version: "0.0.0-test".to_owned(),
+                build: "test".to_owned(),
+                snapshot_digest: "0000".to_owned(),
+                module_digests: std::collections::BTreeMap::new(),
+                domains: Vec::new(),
+                reserved_actions: Vec::new(),
+            },
+            vec![
+                app_module(),
+                Arc::new(FakeGraph),
+                Arc::new(CheckingFiles {
+                    saw_wire: Arc::clone(&saw_wire),
+                    fail_ls_behind: Arc::clone(&fail_ls_behind),
+                }),
+                Arc::new(WindowModule::show_only(Arc::clone(&local_slot), show)),
+            ],
+        )
+        .expect("runtime");
+        let _ = local_slot.set(local.downgrade());
+        let wire2 = rt.wire_dispatcher(Arc::new(TestHost::new(true)));
+        let err = wire2
+            .call(
+                Door::Mcp,
+                "b3",
+                WINDOW_SHOW,
+                json!({ "target": alpha(), "path": "docs/plan.md" }),
+            )
+            .await
+            .expect_err("files.ls still_fetching must propagate");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.reason, reason::STILL_FETCHING);
+        let callers = saw_wire.lock().unwrap();
+        assert_eq!(callers.len(), 2);
+        assert!(callers
+            .iter()
+            .all(|c| *c == keeper_runtime_api::Caller::Wire { door: Door::Mcp }));
     }
 }

@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/accounts.json` these types were generated from. */
-export const MODULE_DIGEST = "0267d6779b3143b43657e6d777b4daae21d093a788d027f33f7e78a3002e7681";
+export const MODULE_DIGEST = "65d5bbfb3dce54573b420896afe81ae92feb1a1aa2a2d2b63db3865f8a1db836";
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -115,7 +115,15 @@ export type LeftDomainAnswer = {
   kind: DomainKind;
   leftAtMs: number;
   name: string;
+  /**
+   * Its copy did not open when it was left; absent for no.
+   */
+  unopened?: boolean;
   unsent: number;
+  /**
+   * Changes to files, notes and pages laid by on this device; absent for none.
+   */
+  unsentFiles?: number;
 };
 
 /** Every `accounts.*` operation of the catalogue, by id: its kind, effect, input and output. */

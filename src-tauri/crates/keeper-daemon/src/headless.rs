@@ -369,6 +369,14 @@ impl Facts for BoundFacts {
     }
 }
 
+#[cfg(feature = "native-kce")]
+fn no_context(why: keeper_hq_client::kce::NoAnswer) -> keeper_wire::NoContext {
+    match why {
+        keeper_hq_client::kce::NoAnswer::StillFetching => keeper_wire::NoContext::StillFetching,
+        keeper_hq_client::kce::NoAnswer::Unavailable => keeper_wire::NoContext::Unavailable,
+    }
+}
+
 impl WireHost for DaemonHost {
     fn policy(&self) -> WirePolicy {
         self.store.policy()
@@ -398,7 +406,7 @@ impl WireHost for DaemonHost {
         place: &keeper_runtime_api::Addressed,
         input: &serde_json::Value,
         changes: bool,
-    ) -> bool {
+    ) -> Result<bool, keeper_runtime_api::Unsettled> {
         if let keeper_runtime_api::Addressed::Vault(vault) = place {
             // Plain local-only vaults (not backed by a synced drive) have no
             // graph nodes or drive folders; the shell's OpenVaults enforces
@@ -406,19 +414,32 @@ impl WireHost for DaemonHost {
             // (`files-*`) always go through the live host and fail closed if
             // unbound or unreadable.
             if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
-                return false;
+                return Ok(false);
             }
         }
         self.live().names_private(place, input, changes)
+    }
+    fn settled(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        was: Option<&keeper_runtime_api::Settled>,
+        patience: std::time::Duration,
+    ) -> Result<keeper_runtime_api::Settled, keeper_runtime_api::Unsettled> {
+        if let keeper_runtime_api::Addressed::Vault(vault) = place {
+            if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+                return Ok(keeper_runtime_api::Settled::nothing());
+            }
+        }
+        self.live().settled(place, was, patience)
     }
     fn without_private(
         &self,
         place: &keeper_runtime_api::Addressed,
         answer: serde_json::Value,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<Option<serde_json::Value>, keeper_runtime_api::Unsettled> {
         if let keeper_runtime_api::Addressed::Vault(vault) = place {
             if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
-                return Some(answer);
+                return Ok(Some(answer));
             }
         }
         self.live().without_private(place, answer)
@@ -1609,10 +1630,41 @@ impl Headless {
                 let link = backend.domain_link(&scope.domain)?;
                 (link.server == scope.server).then_some((link.server, link.source))
             };
-            if let Some(context) = keeper_hq_client::kce::Context::configured(source) {
+            let (settings, host) = (Arc::clone(&store), wire.clone());
+            let marks = move |was: Option<&keeper_hq_client::kce::Mark>, patience| {
+                let policy = settings.policy();
+                let [scope] = policy.domains.as_slice() else {
+                    return None;
+                };
+                let was = was.map(|was| keeper_runtime_api::Settled {
+                    what: Arc::clone(&was.what),
+                    is_broken: false,
+                });
+                let settled = host.settled_in(scope, was.as_ref(), patience).ok()?;
+                // A domain that is not bound yet says nothing of what is marked in it.
+                let left_out = settled.what.downcast_ref::<keeper_private::LeftOut>()?;
+                Some(keeper_hq_client::kce::Mark {
+                    digest: left_out.digest(),
+                    what: Arc::clone(&settled.what),
+                })
+            };
+            let (settings_filter, host_filter) = (Arc::clone(&store), wire.clone());
+            let without = move |answer: serde_json::Value| {
+                let policy = settings_filter.policy();
+                let [scope] = policy.domains.as_slice() else {
+                    return Err(keeper_hq_client::kce::NoAnswer::Unavailable);
+                };
+                match host_filter.without_private_in(scope, answer) {
+                    Ok(filtered) => Ok(filtered),
+                    Err(_) => Err(keeper_hq_client::kce::NoAnswer::StillFetching),
+                }
+            };
+            if let Some(context) =
+                keeper_hq_client::kce::Context::configured_with_filter(source, marks, without)
+            {
                 keeper_wire::with_context(catalogue, move || {
                     let mut session = context.session();
-                    Box::new(move |op, input| session.call(op, input))
+                    Box::new(move |op, input| session.call(op, input).map_err(no_context))
                 })
             } else {
                 catalogue

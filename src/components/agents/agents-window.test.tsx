@@ -1068,6 +1068,72 @@ describe("the session header's instance line (106.5)", () => {
   });
 });
 
+describe("refused new conversation", () => {
+  it("marks a refused new conversation as not sent and opens it to its message", async () => {
+    const sentence =
+      "Not sent. The agents server could not tell at that moment whether you may write here. Copy the text to send it again.";
+    draw();
+    await waitFor(() => expect(mock.list).not.toBeNull());
+    act(() =>
+      mock.list?.({
+        ops: [
+          {
+            op: "reset",
+            rows: [
+              {
+                ...row("alpha"),
+                sessionId: "refused.1",
+                title: "plan the weekly review",
+                displayName: "assistant · plan the weekly review",
+                attention: undefined,
+                notSent: sentence,
+              },
+            ],
+          },
+        ],
+        total: 1,
+      }),
+    );
+    const button = screen.getByRole("button", {
+      name: /assistant · plan the weekly review.*, not sent$/,
+    });
+    expect(within(button).getByText("Not sent")).toBeInTheDocument();
+    fireEvent.click(button);
+    await waitFor(() => expect(mock.views.has("alpha")).toBe(true));
+    act(() =>
+      mock.views.get("alpha")?.(
+        view("alpha", {
+          sessionId: "refused.1",
+          title: "plan the weekly review",
+          displayName: "assistant · plan the weekly review",
+          readOnly: true,
+          archived: false,
+          notSent: sentence,
+          messages: [
+            {
+              id: "m-refused",
+              role: "person",
+              authorActor: "ana",
+              mine: true,
+              authorName: "Ana",
+              body: "plan the weekly review",
+              createdAtMs: 1780000000000,
+              state: "refused",
+              note: sentence,
+            },
+          ],
+        }),
+      ),
+    );
+    expect(screen.getByText("plan the weekly review")).toBeInTheDocument();
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+    expect(
+      screen.getByText("This conversation was not sent. Copy your text to start a new one."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+  });
+});
+
 describe("in a room over the river", () => {
   it("cancels New session on Escape and Back via room.within before closing the room", async () => {
     const onLeave = vi.fn();

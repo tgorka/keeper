@@ -4784,7 +4784,9 @@ fn words_wait_until_the_queue_can_be_written() {
     );
 }
 
-/// Left, joined again and written in: only what was there before the leaving is over.
+/// Left, joined again and written in: while left nothing stays in `live-drafts/`; on rejoin the
+/// unsent pre-departure draft comes back under a new generation-1 name while the departed session
+/// writes nothing more, and a fresh session writes new drafts cleanly.
 #[test]
 fn a_domain_that_is_joined_again_has_drafts_again() {
     let server = world();
@@ -4798,21 +4800,38 @@ fn a_domain_that_is_joined_again_has_drafts_again() {
     replica.close();
     replica.join();
     files.leave().expect("leave");
+    assert!(!tablet.keeps_a_draft(), "laid by while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        1
+    );
     keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("clear");
+    assert_eq!(
+        tablet.drafts("json").len(),
+        1,
+        "pre-departure unsent draft returns under generation 1"
+    );
     session.end();
-    assert!(!tablet.keeps_a_draft());
+    assert_eq!(
+        tablet.drafts("json").len(),
+        1,
+        "departed session writes nothing more"
+    );
     drop(session);
     drop(page);
     drop(files);
     server.set_offline(&tablet.token, false);
     let files = tablet.start(&server);
     let page = open(&files);
+    assert!(text(&page).contains("FIRST"));
     away(&server, &tablet, &page);
     append(&page, "SECOND");
     assert!(tablet.keeps_a_draft());
 }
 
-/// The person leaves the domain while a copy is put into the queue, in which another file waits.
+/// The person leaves the domain while a copy is put into the queue, in which another file waits:
+/// nothing is sent while left (and `pending` is empty), and once the server lists the domain again
+/// what waited is given back and arrives once.
 #[test]
 fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     let mut drive = Drive::new();
@@ -4856,6 +4875,17 @@ fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     drive.files.settle_live_drafts().expect("settle");
     assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
     let queue = drive.files.pending().expect("pending");
+    assert!(queue.is_empty(), "nothing in queue while left: {queue:?}");
+    assert!(
+        !drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "another.txt"),
+        "nothing sent while left"
+    );
+    assert!(keeper_files::local::waiting_of_left(&layout, SERVER, "alpha") >= 1);
     keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
@@ -4865,14 +4895,16 @@ fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     )
     .expect("rejoin");
     let reports = fresh.flush().expect("flush");
-    assert!(
-        !drive
-            .world
-            .server
-            .entries()
-            .iter()
-            .any(|entry| entry.name == "another.txt"),
-        "left queue {queue:?}, sent after rejoin {reports:?}"
+    let arrived = drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .filter(|entry| entry.name == "another.txt")
+        .count();
+    assert_eq!(
+        arrived, 1,
+        "what waited before leaving arrives once on rejoin: {reports:?}"
     );
 }
 
@@ -5087,6 +5119,16 @@ fn another_process_may_leave_while_copies_are_put_in_the_queue() {
     let settled = drive.files.settle_live_drafts();
     assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
     let queue = drive.files.pending().expect("pending");
+    assert!(queue.is_empty(), "settled {settled:?}, queue {queue:?}");
+    assert!(
+        !drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "review.txt"),
+        "nothing sent while left"
+    );
     keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
@@ -5095,14 +5137,16 @@ fn another_process_may_leave_while_copies_are_put_in_the_queue() {
         &layout,
     )
     .expect("rejoin");
-    let reports = fresh.flush();
-    assert!(
-        !drive
-            .world
-            .server
-            .entries()
-            .iter()
-            .any(|entry| entry.name == "review.txt"),
+    let reports = fresh.flush().expect("flush");
+    let arrived = drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .filter(|entry| entry.name == "review.txt")
+        .count();
+    assert_eq!(
+        arrived, 1,
         "settled {settled:?}, queue {queue:?}, reports {reports:?}"
     );
 }
@@ -5301,9 +5345,10 @@ fn a_copy_nobody_can_say_anything_of_holds_up_nobody() {
     assert_eq!(drive.copies().len(), 1);
 }
 
-/// Blocker 1: Process A has unsent edits, Process B leaves, and the store's membership table is
-/// unreadable when A closes. Even if A's fallback recreates a draft file on disk, it carries
-/// generation 0 and is rejected and purged on rejoin — never recovered or sent.
+/// Process A has unsent edits, Process B leaves, and the store's membership table is
+/// unreadable when A closes. Even if A's fallback recreates a draft file on disk with
+/// generation 0, sweeping while left lays it aside (nothing reaches the server) and
+/// rejoin gives the unsent pre-departure edits back cleanly at generation 1.
 #[test]
 fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     let server = world();
@@ -5337,30 +5382,40 @@ fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     conn.execute_batch("ALTER TABLE away RENAME TO meta")
         .expect("restore meta");
     drop(conn);
-    // Rejoin at generation 1: departed words must be purged and never sent or recovered.
-    server.set_offline(&tablet.token, false);
-    keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("joined again");
-    let fresh = tablet.start(&server);
+    // While left, sweeping lays the late generation-0 unsent draft aside and nothing reaches the server.
+    keeper_files::local::sweep(&tablet.layout(), SERVER, "alpha").expect("swept");
     assert!(
         !tablet.keeps_a_draft(),
-        "stale generation-0 draft not purged on rejoin"
+        "late generation-0 draft is laid by while left"
     );
-    assert_eq!(fresh.settle_live_drafts().expect("settle"), 0);
-    assert!(fresh.flush().expect("flush").is_empty());
-    let reopened = open(&fresh);
-    assert!(!text(&reopened).contains("DEPARTED_SECRET"));
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        1
+    );
     assert!(
         server
             .live_text(PAGE)
             .is_none_or(|t| !t.contains("DEPARTED_SECRET")),
-        "departed words reached server"
+        "nothing sent while left"
+    );
+    // Rejoin at generation 1: the unsent pre-departure words are given back cleanly.
+    server.set_offline(&tablet.token, false);
+    keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("joined again");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        0
+    );
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    assert!(
+        text(&reopened).contains("DEPARTED_SECRET"),
+        "unsent pre-departure edits survive rejoin"
     );
 }
 
-/// Blocker 2: Departure commits `mark_left` and increments `departures`, then the process is
-/// killed before deleting `files-queue.json` or `live-drafts/` (or filesystem cleanup fails).
-/// Legacy unstamped files and generation-0 files surviving on disk are all purged on rejoin
-/// and never replayed.
+/// Departure commits `mark_left` and increments `departures`, then the process is killed
+/// before filesystem cleanup runs. Sweeping lays both legacy unstamped and generation-0
+/// unsent queue/draft entries aside while left, and rejoin restores and delivers each once.
 #[test]
 fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let drive = Drive::new();
@@ -5394,8 +5449,8 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let mut raw_q: Vec<Value> =
         serde_json::from_slice(&std::fs::read(&layout.queue_file).expect("queue")).expect("json");
     let mut legacy_q = raw_q[0].clone();
-    legacy_q["request_id"] = json!("01LEGACY000000000000000000");
-    legacy_q["op"]["entry_id"] = json!("01LEGACYENTRY0000000000000");
+    legacy_q["request_id"] = json!("01J00000000000000000000001");
+    legacy_q["op"]["entry_id"] = json!("01J00000000000000000000002");
     legacy_q["op"]["name"] = json!("legacy-stale.txt");
     legacy_q.as_object_mut().expect("obj").remove("membership");
     raw_q.push(legacy_q);
@@ -5413,8 +5468,64 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         .expect("mark_left");
     assert!(layout.queue_file.exists());
     assert!(!drive.drafts("json").is_empty());
-    // 5. The server lists it again (generation 1): all stale queue & drafts are purged.
+    // While still left, sweeping finishes the interrupted departure: queue and drafts are laid by
+    // out of sight and nothing is sent.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("swept");
+    assert!(!layout.queue_file.exists());
+    assert!(drive.drafts("json").is_empty());
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        4
+    );
+    // 5. The server lists it again (generation 1): what waited is given back stamped for gen 1 and
+    //    sent once.
     keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        0
+    );
+    let returned_drafts: Vec<Value> = drive
+        .drafts("json")
+        .into_iter()
+        .map(|p| serde_json::from_slice(&std::fs::read(p).expect("read")).expect("json"))
+        .collect();
+    assert_eq!(
+        returned_drafts.len(),
+        2,
+        "both gen-0 and legacy drafts return stamped for gen 1"
+    );
+    assert!(returned_drafts.iter().all(|d| d["membership"] == json!(1)));
+    assert!(returned_drafts.iter().any(|d| d["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("STALE_DRAFT"))));
+    assert!(returned_drafts.iter().any(|d| d["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("LEGACY_DRAFT"))));
+    let rejoined_files = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(transfer(&drive.world, drive.state.path())),
+        &layout,
+    )
+    .expect("rejoin files")
+    .with_receipt_wait(Duration::from_millis(500));
+    assert_eq!(rejoined_files.pending().expect("pending").len(), 2);
+    rejoined_files.flush().expect("flush");
+    assert!(rejoined_files
+        .pending()
+        .expect("pending after flush")
+        .is_empty());
+    let entries = drive.world.server.entries();
+    assert_eq!(entries.iter().filter(|e| e.name == "stale.txt").count(), 1);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.name == "legacy-stale.txt")
+            .count(),
+        1
+    );
+    drop(rejoined_files);
+
     let token = drive
         .live
         .add_actor("ana", "tab-2", "person", "owner", "Ana");
@@ -5435,21 +5546,63 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         Some(transfer(&drive.world, drive.state.path())),
         &layout,
     )
-    .expect("rejoin");
-    assert!(fresh.pending().expect("pending").is_empty());
-    assert_eq!(fresh.settle_live_drafts().expect("settle"), 0);
-    assert!(fresh.flush().expect("flush").is_empty());
-    assert!(drive.drafts("json").is_empty());
+    .expect("rejoin live");
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
-    assert!(!text(&page).contains("STALE_DRAFT"));
-    assert!(!text(&page).contains("LEGACY_DRAFT"));
-    assert!(drive
-        .world
-        .server
-        .entries()
-        .iter()
-        .all(|entry| entry.name != "stale.txt" && entry.name != "legacy-stale.txt"));
+    assert!(text(&page).contains("STALE_DRAFT"));
+}
+
+/// Regression test for B2: an open `LiveSession` calling `suspend()` or `end()` in the window
+/// AFTER `mark_left_and_purge()` committed in SQLite and BEFORE `purge_domain_drafts()` ran
+/// must release its lock without unlinking the unsent draft, so departure lays it by and rejoin
+/// recovers every unsent word.
+#[test]
+fn open_live_session_closing_mid_leave_never_deletes_unsent_draft() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "MID_LEAVE_WORDS");
+    // Flush the unsent draft onto disk while still a member (holding `self.draft_place`).
+    page.lock().expect("session").suspend();
+    assert!(tablet.keeps_a_draft(), "unsent draft written before leave");
+    // Simulate `leave()` having committed `mark_left()` in SQLite BEFORE `purge_domain_drafts()`
+    // has moved the draft into `laid-by/`.
+    let layout = tablet.layout();
+    keeper_files::local::LocalStore::open(&layout.local_db, SERVER, "alpha")
+        .expect("store")
+        .mark_left()
+        .expect("mark_left");
+    // Active session observes departure during `suspend()` and `end()`: MUST NOT delete draft!
+    page.lock().expect("session").suspend();
+    assert!(
+        tablet.keeps_a_draft(),
+        "close_departed on suspend must not delete an unsent draft before leave lays it by"
+    );
+    page.lock().expect("session").end();
+    assert!(
+        tablet.keeps_a_draft(),
+        "close_departed on end must not delete an unsent draft before leave lays it by"
+    );
+    drop(page);
+    drop(files);
+    // Completing the interrupted departure lays the draft by out of sight.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("sweep");
+    assert!(!tablet.keeps_a_draft(), "laid by while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        1
+    );
+    // Rejoin gives the unsent draft back intact.
+    server.set_offline(&tablet.token, false);
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("rejoin");
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    assert!(
+        text(&reopened).contains("MID_LEAVE_WORDS"),
+        "unsent draft survived open session closing mid-leave"
+    );
 }
 
 /// Blocker 3A: Two writers open the same entry over the same folder before either has a draft,
@@ -5790,26 +5943,29 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
     .expect("reopen after legacy left");
 
     assert!(!keeper_files::local::has_left(&layout, SERVER, "alpha"));
-    assert!(!layout.queue_file.exists(), "legacy queue was not purged");
     assert!(
         stale_plan.exists(),
         "legacy domain-scoped upgrade preserves shared plans/"
     );
-    assert!(
-        drive.drafts("json").is_empty(),
-        "legacy draft was not purged"
+    // Story 1.7: legacy unsent queue and draft are restamped to generation 1 on rejoin (never lost).
+    let pending = fresh.pending().expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].membership, Some(1));
+    assert_eq!(drive.drafts("json").len(), 1);
+    fresh.flush().expect("flush");
+    assert_eq!(
+        drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .filter(|entry| entry.name == "legacy-put.txt")
+            .count(),
+        1
     );
-    assert!(fresh.pending().expect("pending").is_empty());
-    assert!(fresh.flush().expect("flush").is_empty());
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
-    assert!(!text(&page).contains("LEGACY_DRAFT_WORDS"));
-    assert!(drive
-        .world
-        .server
-        .entries()
-        .iter()
-        .all(|entry| entry.name != "legacy-put.txt"));
+    assert!(text(&page).contains("LEGACY_DRAFT_WORDS"));
     // Verify `departures` was bumped to >= 1 in SQLite so any late unstamped file stays rejected.
     let conn = rusqlite::Connection::open(&layout.local_db).expect("db check");
     let dep: String = conn
@@ -5982,6 +6138,14 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
         source0.replica.close();
         source0.replica.join();
         reg_files.leave().expect("leave");
+        assert!(
+            tablet.drafts("json").is_empty(),
+            "draft is laid by while left"
+        );
+        assert_eq!(
+            keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+            1
+        );
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
         }
@@ -5989,9 +6153,12 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
     });
     server.set_offline(&tablet.token, false);
 
+    // Pre-departure unsent draft came back under generation 1.
+    let drafts_after_rejoin = tablet.drafts("json");
+    assert_eq!(drafts_after_rejoin.len(), 1);
+
     // Now `LiveRegistry::hold` rebinds the same actor onto a fresh replica for generation 1:
-    // the pre-departure session MUST close and be evicted rather than stamping departed in-memory
-    // edits as verified generation-1 work!
+    // the pre-departure session MUST close and be evicted rather than writing a second draft!
     let source1 = tablet.source(&server);
     tokio::task::block_in_place(|| {
         live.hold(SERVER, std::slice::from_ref(&source1));
@@ -6002,9 +6169,10 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
         "pre-departure session must be evicted from LiveRegistry after leave+rejoin"
     );
     tokio::task::block_in_place(|| live.suspend());
-    assert!(
-        tablet.drafts("json").is_empty(),
-        "departed session must not write a generation-1 draft"
+    assert_eq!(
+        tablet.drafts("json"),
+        drafts_after_rejoin,
+        "departed session must not write a new generation-1 draft"
     );
     drop(follow);
     drop(reg_files);
@@ -6012,10 +6180,7 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
     tokio::task::block_in_place(|| {
         let fresh = tablet.over(source1);
         let reopened = open(&fresh);
-        assert!(!text(&reopened).contains("DEPARTED_IN_MEMORY"));
-        assert!(server
-            .live_text(PAGE)
-            .is_none_or(|t| !t.contains("DEPARTED_IN_MEMORY")));
+        assert!(text(&reopened).contains("DEPARTED_IN_MEMORY"));
     });
 }
 
@@ -6810,6 +6975,15 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     );
     std::fs::remove_dir(&layout.queue_file).expect("unblock");
     std::fs::rename(saved, &layout.queue_file).expect("restore");
+    // While still left, sweeping finishes the pending fence and lays `departed.txt` by cleanly;
+    // the user's file stays in place and nothing is sent.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("finish fence while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        1
+    );
+    assert!(path.is_file(), "source file beside state stays in place");
+    // On rejoin, the waiting upload is returned and arrives once (never Dropped(SourceGone)).
     keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let rejoined = Files::new(
         SERVER,
@@ -6819,9 +6993,20 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     )
     .expect("rejoin");
     let reports = rejoined.flush().expect("flush");
+    assert_eq!(reports.len(), 1, "expected 1 accepted put: {reports:?}");
     assert!(
-        reports.is_empty(),
-        "fence failure allowed departed upload: {reports:?}"
+        matches!(reports[0].outcome, PutOutcome::Accepted),
+        "rejoined upload must succeed: {reports:?}"
+    );
+    assert_eq!(
+        drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .filter(|e| e.name == "departed.txt")
+            .count(),
+        1
     );
 }
 
@@ -6909,11 +7094,12 @@ impl Stopped {
     }
 }
 
-/// `beta`'s purge after its departure looks whether another domain is here, removes `cache/` and
-/// `plans/` where none is, looks once more, and then goes through the queue and the drafts. `alpha`
-/// publishes its first stamped draft when so many of those `looks` have found nobody, and before
-/// any draft is removed: the purge reads the queue in each look and once more behind them, and is
-/// stopped there. It keeps `alpha`'s draft.
+/// `beta`'s purge after its departure looks whether another domain is here, lays waiting puts by
+/// while `cache/` is still there, removes `cache/` and `plans/` where nobody else is here, looks
+/// once more, and then goes through the queue and the drafts. `alpha` publishes its first stamped
+/// draft when so many of those `looks` have found nobody, and before any draft is removed: the
+/// purge reads the queue in each look, once to lay waiting puts by, and once more behind them, and
+/// is stopped there. It keeps `alpha`'s draft.
 #[cfg(unix)]
 fn purge_meets_a_first_draft_after(looks: usize) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -6944,6 +7130,10 @@ fn purge_meets_a_first_draft_after(looks: usize) {
         let stop = QueueStop::for_the_next(&l);
         let purge = scope.spawn(|| keeper_files::local::clear_left(&l, SERVER, "beta"));
         let mut purging = stop.met("the purge is in its first look");
+        // Before removing `cache/` and `plans/`, the purge reads the queue to lay waiting puts by.
+        let stop = QueueStop::for_the_next(&l);
+        purging.go_on();
+        purging = stop.met("the purge lays waiting puts by");
         let mut draft = None;
         for (look, next) in ["is in its second look", "goes through the queue"]
             .into_iter()

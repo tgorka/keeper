@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use keeper_ports::transfer::{PlacementPlan, StagedPut, UploadTarget};
 use serde::{Deserialize, Serialize};
 
+use crate::local::laid_by::LaidBy;
 use crate::FilesError;
 
 /// What a waiting put writes.
@@ -521,8 +522,8 @@ impl Queue {
         }
     }
 
-    /// Written only as long as the domain is held: what waited when it was left goes nowhere, also
-    /// not when the domain is joined again.
+    /// Written only as long as the domain is held: what waited when it was left is laid by, and goes
+    /// out when the domain is joined again ([`crate::local::clear_left`]).
     #[must_use]
     pub(crate) fn of(mut self, membership: crate::Membership) -> Self {
         self.membership = Some(membership);
@@ -702,6 +703,24 @@ impl Queue {
         Ok(all)
     }
 
+    /// Every entry stored in the queue file without membership filtering, refusing symlinks.
+    pub(crate) fn load_raw_nofollow(&self) -> Result<Vec<Pending>, FilesError> {
+        let Some(bytes) = crate::local::laid_by::read_nofollow_optional(&self.file)? else {
+            return Ok(Vec::new());
+        };
+        let mut all: Vec<Pending> = serde_json::from_slice(&bytes)
+            .map_err(|error| FilesError::Storage(format!("queue: {error}")))?;
+        let state = self.file.parent().unwrap_or(Path::new(""));
+        for pending in &mut all {
+            if let Some(PendingBody::Source(file)) = &mut pending.body {
+                if let Some(now) = moved_with_the_app(file, state, &std::env::temp_dir()) {
+                    *file = now;
+                }
+            }
+        }
+        Ok(all)
+    }
+
     fn layout_for_check(&self) -> crate::Layout {
         let state_dir = self
             .file
@@ -790,7 +809,43 @@ impl Queue {
         Ok(self.filter_loaded(all))
     }
 
+    /// Lay by what waits of `store`'s domain (when `stale_before` is `Some(generation)`, only
+    /// entries from before `generation`; when `None`, every entry owned by `store.domain()` while
+    /// the domain is still marked left), with the bytes in the cache, which goes next. The caller
+    /// holds [`QueueLock`], and the domain has this queue to itself. The puts themselves are taken
+    /// out by [`Self::purge_domain_entries_locked`].
+    pub(crate) fn lay_by_locked(
+        &self,
+        store: &crate::local::LocalStore,
+        stale_before: Option<i64>,
+    ) -> Result<(), FilesError> {
+        let mut waiting = self.load_raw()?;
+        waiting.retain(|put| {
+            !put.ambiguous_owner
+                && put.domain.as_deref().is_none_or(|d| d == store.domain())
+                && stale_before
+                    .is_none_or(|generation| crate::membership_is_stale(put.membership, generation))
+        });
+        if !waiting.is_empty() {
+            store.clear_ended_whole()?;
+        }
+        LaidBy::of_store(&self.layout_for_check(), store).take_puts(&waiting, false)
+    }
+
+    /// Lay by the puts of an earlier membership that are found in the queue of this one: somebody
+    /// late wrote them. The cache is this membership's, so their bytes are copied out of it.
+    fn lay_stale_by(&self, stale: &[Pending]) -> Result<(), FilesError> {
+        if stale.is_empty() {
+            return Ok(());
+        }
+        self.membership.as_ref().map_or(Ok(()), |membership| {
+            membership.local().clear_ended_whole()?;
+            LaidBy::of_store(&self.layout_for_check(), membership.local()).take_puts(stale, true)
+        })
+    }
+
     /// Purge entries owned by `store.domain()` while the caller already holds [`QueueLock`].
+    /// They are laid by first.
     /// When `stale_before` is `Some(generation)`, removes only entries with
     /// `membership_is_stale(entry.membership, generation)`; when `None` (during `fence_left`),
     /// removes all entries positively owned by `store.domain()`.
@@ -876,6 +931,10 @@ impl Queue {
         if removed.is_empty() && !marked_ambiguous {
             return Ok(0);
         }
+        if !removed.is_empty() {
+            store.clear_ended_whole()?;
+        }
+        LaidBy::of_store(&self.layout_for_check(), store).take_puts(&removed, is_shared)?;
         if keep.is_empty() && !is_shared {
             match std::fs::remove_file(&self.file) {
                 Ok(()) => {}
@@ -933,6 +992,7 @@ impl Queue {
         if stale.is_empty() {
             return Ok(0);
         }
+        self.lay_stale_by(&stale)?;
         let combined: Vec<Pending> = other_domains.into_iter().chain(newer).chain(mine).collect();
         if combined.is_empty() && !is_shared {
             match std::fs::remove_file(&self.file) {
@@ -1030,6 +1090,7 @@ impl Queue {
                 entry.membership = Some(current);
             }
         }
+        self.lay_stale_by(&stale)?;
         let combined: Vec<Pending> = other_domains.into_iter().chain(newer).chain(mine).collect();
         self.write_atomic(combined.iter(), self.membership.as_ref())?;
         if !stale.is_empty() {
@@ -1066,19 +1127,26 @@ impl Queue {
     }
 
     fn cleanup_stale(&self, stale: &[Pending], drafts_dir: &std::path::Path) {
+        let abs_drafts = crate::local::laid_by::abs_or_self(drafts_dir);
         for entry in stale {
             let handoff = self.handoff(&entry.request_id);
             let _ = Self::release_handoff(&handoff);
             try_remove_unused_lock(&self.request_lock_path(&entry.request_id), &handoff);
-            if let Some(PendingBody::Source(path)) = &entry.body {
-                if path.starts_with(drafts_dir) {
-                    let _ = std::fs::remove_file(path);
+            // Unlanded puts' `.words` sources are handled exclusively by `LaidBy::take_puts`
+            // (`take_no_clobber`): never unlink a `.words` file that `take_no_clobber` preserved
+            // on collision or that still belongs to an active `.copy`.
+            if entry.landed {
+                if let Some(PendingBody::Source(path)) = &entry.body {
+                    let abs_path = crate::local::laid_by::abs_or_self(path);
+                    if abs_path.starts_with(&abs_drafts) && !path.with_extension("copy").exists() {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
             }
         }
     }
 
-    fn write_atomic<'a>(
+    pub(crate) fn write_atomic<'a>(
         &self,
         pending: impl IntoIterator<Item = &'a Pending>,
         membership: Option<&crate::Membership>,
@@ -1614,10 +1682,31 @@ mod tests {
         );
         let m1 = crate::Membership::now(&store1).expect("m1");
         assert!(m1.departures() >= 1);
-        let q1 = Queue::new(layout.queue_file.clone()).of(m1);
+        let q1 = Queue::new(layout.queue_file.clone()).of(m1.clone());
+        let loaded = q1.load().expect("load gen 1");
+        // Story 1.7: puts accepted before `leave()` survive into the rejoined generation, restamped
+        // and without duplicates; a departed handle (`q0`) still cannot write after rejoin.
         assert!(
-            q1.load().expect("load gen 1").is_empty(),
-            "gen 0 entries leaked into gen 1"
+            loaded.iter().any(|p| p.request_id == "gen0-seed"),
+            "pre-departure waiting put must survive rejoin: {loaded:?}"
+        );
+        let ids: std::collections::HashSet<&str> =
+            loaded.iter().map(|p| p.request_id.as_str()).collect();
+        assert_eq!(ids.len(), loaded.len(), "duplicate entries after rejoin");
+        assert!(
+            loaded
+                .iter()
+                .all(|p| p.membership == Some(m1.departures())
+                    && p.domain.as_deref() == Some("alpha")),
+            "returned entries must be stamped for the new generation: {loaded:?}"
+        );
+        assert!(
+            q0.mutate(|all| {
+                all.push(pending("after-rejoin-departed", "late.txt"));
+                Ok((true, ()))
+            })
+            .is_err(),
+            "departed gen-0 queue handle must still refuse writes after rejoin"
         );
         // No leftover `.json.tmp` staging files after concurrent mutations.
         let leftover_tmp: Vec<_> = std::fs::read_dir(layout.queue_file.parent().expect("dir"))

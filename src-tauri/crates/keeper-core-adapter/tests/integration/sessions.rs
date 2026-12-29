@@ -398,3 +398,152 @@ async fn follow_delivers_a_message_written_during_its_first_read() {
         .expect("ok");
     assert_eq!(event["message"]["id"], "gap");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_sessions_and_messages_stay_out_of_local_api() {
+    let (world, _host, d) = setup(&[TGDRIVE]).await;
+    let at = days_ago(0) - 60_000;
+    let mut ops = session("live", at, None);
+    ops.push(message("m-sent", "live", true, at + 1_000));
+    world.write(TGDRIVE, ops);
+
+    // Journal one refused plain message in `live` and one refused new
+    // conversation `refused-chat` directly in the replica outcome table.
+    let path = world.replica_path(TGDRIVE);
+    let journal = |commit: &str, rows: &[(&str, Value)]| {
+        let operations: Vec<Value> = rows
+            .iter()
+            .map(|(table, values)| {
+                json!({
+                    "table": table,
+                    "rowId": values["id"].as_str().expect("id"),
+                    "op": "upsert",
+                    "baseVersion": null,
+                    "values": values,
+                    "insert": false,
+                })
+            })
+            .collect();
+        let results = json!([{
+            "status": "error",
+            "rejection": {
+                "clientCommitId": commit,
+                "opIndex": 0,
+                "code": "sync.scope_revoked",
+                "message": "scope revoked",
+                "retryable": false,
+                "details": null,
+                "operation": null,
+            }
+        }]);
+        let conn = rusqlite::Connection::open(&path).expect("db");
+        conn.execute(
+            "INSERT INTO _syncular_commit_outcomes(client_commit_id, status, resolution, \
+             recorded_at_ms, results_json, operations_json) \
+             VALUES (?1, 'rejected', 'active', 1, ?2, ?3)",
+            rusqlite::params![
+                commit,
+                results.to_string(),
+                Value::Array(operations).to_string()
+            ],
+        )
+        .expect("journal");
+    };
+
+    let month = keeper_hq_client::sessions::month(at + 2_000);
+    journal(
+        "c-refused-msg",
+        &[(
+            "messages",
+            json!({
+                "id": "m-refused",
+                "session_id": "live",
+                "page_key": keeper_hq_client::sessions::page_key("live", &month),
+                "role": "person",
+                "body": "never reached server",
+                "created_at_ms": at + 2_000,
+                "author_actor": ANA,
+                "author_client": "ana.1",
+            }),
+        )],
+    );
+    journal(
+        "c-refused-session",
+        &[
+            (
+                "sessions",
+                json!({
+                    "id": "refused-chat",
+                    "title": "not sent chat",
+                    "status": "open",
+                    "agent_actor": "nixie",
+                    "created_by_actor": ANA,
+                    "created_by_client": "ana.1",
+                    "parent_session": null,
+                    "invite": "[]",
+                    "archived": false,
+                    "created_at_ms": at + 3_000,
+                    "last_activity_ms": at + 3_000,
+                    "author_actor": ANA,
+                    "author_client": "ana.1",
+                }),
+            ),
+            (
+                "messages",
+                json!({
+                    "id": "m-refused-chat",
+                    "session_id": "refused-chat",
+                    "page_key": keeper_hq_client::sessions::page_key("refused-chat", &month),
+                    "role": "person",
+                    "body": "unsent first line",
+                    "created_at_ms": at + 3_000,
+                    "author_actor": ANA,
+                    "author_client": "ana.1",
+                }),
+            ),
+        ],
+    );
+
+    let list = call(&d, "sessions.list", json!({"target": target(TGDRIVE)}))
+        .await
+        .expect("listed");
+    assert_eq!(
+        ids(&list, "sessions", "id"),
+        ["live"],
+        "sessions.list must not expose refused new conversations as active sessions"
+    );
+
+    let read_live = call(
+        &d,
+        "sessions.read",
+        json!({"target": target(TGDRIVE), "session": "live"}),
+    )
+    .await
+    .expect("read live");
+    assert_eq!(
+        ids(&read_live, "messages", "id"),
+        ["m-sent"],
+        "sessions.read must not expose refused messages as sent messages"
+    );
+
+    let read_refused = call(
+        &d,
+        "sessions.read",
+        json!({"target": target(TGDRIVE), "session": "refused-chat"}),
+    )
+    .await
+    .expect_err("refused new conversation is NOT_FOUND");
+    assert_eq!(read_refused.code, ErrorCode::NotFound);
+
+    let mut follow_refused = d.watch(
+        Door::Cli,
+        "sessions.follow",
+        json!({"target": target(TGDRIVE), "session": "refused-chat"}),
+    );
+    let err = tokio::time::timeout(Duration::from_secs(2), follow_refused.next())
+        .await
+        .expect("ends promptly")
+        .expect("item")
+        .expect_err("refused new conversation cannot be followed");
+    assert_eq!(err.code, ErrorCode::NotFound);
+}

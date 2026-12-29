@@ -1,7 +1,7 @@
 # syncular-client — keeper's vendored copy
 
 This directory is `syncular-client` **0.97.0**, the Rust client of the Syncular
-sync engine, exactly as crates.io serves it, plus four changes. keeper uses it
+sync engine, exactly as crates.io serves it, plus five changes. keeper uses it
 through `[patch.crates-io]` in `src-tauri/Cargo.toml` (story 115.6).
 
 - upstream: <https://github.com/syncular/syncular> (`rust/crates/client`)
@@ -96,9 +96,32 @@ Cost: five small reads in each round, and two small writes for each request that
 
 Test: `keeper-replica/tests/integration/withdrawn.rs`.
 
+## The fifth change: the replica knows that it is behind
+
+In `src/client.rs` and `src/native_transport.rs`, each part marked `keeper:`.
+
+- An answer of a pull that moves rows writes the marker `keeperArrears` into `_syncular_meta`, in the
+  transaction of its first rows. `has_arrears` reads it, also after a restart; `note_arrears` and
+  `clear_arrears` are the host's. A schema change at open on a previously synced copy, a doubted
+  total withdrawal (`client.withdrawal_doubted`), and a schema-floor stop from either a pull or a
+  live delta write it too.
+- `set_before_rows` names what is called before rows of a pull or live delta are written. A live
+  delta marks `keeperArrears` inside its coalesced transaction so a split across row batches never
+  commits partial rows unmarked, clears it in the final commit when clean, and keeps it committed
+  atomically with any applied rows on drop or error (rolling back only if writing the marker itself
+  fails); `HostTransport::set_on_frame` shows inbound frames to the host before they can be drained,
+  and the host notes any frame that it does not apply.
+- `is_catching_up` says whether a unit has rows still to come.
+
+Why: rows of one server commit can be readable here before those of the next, and upstream tells of
+that only while it runs, by its report at the end. keeper has to know at any moment, and after a
+restart, whether what it holds is all that the server had.
+
+Test: `keeper-replica/tests/integration/behind.rs`.
 ## Removal
 
 Delete this directory and its `[patch.crates-io]` entry, then run
 `cargo update -p syncular-client`, as soon as a Syncular release names the
 closure's error type (or otherwise compiles in keeper's graph), lets a host keep the image
-off the disk, leaves a replica it refused to open as it was and tells a failed read from a withdrawal.
+off the disk, leaves a replica it refused to open as it was, tells a failed read from a withdrawal
+and tells that more is to come.

@@ -126,7 +126,8 @@ fn classify(code: &str) -> ErrorCode {
         | "offline"
         | "graph_unavailable"
         | "purge_pending"
-        | keeper_private::UNREAD => ErrorCode::Unavailable,
+        | keeper_private::UNREAD
+        | keeper_private::BEHIND => ErrorCode::Unavailable,
         "unauthorised" | "forbidden" | "refused" | "not_fenced" | "approval_required"
         | "private" => ErrorCode::Refused,
         "unknown_request" | "unknown_domain" | "not_found" => ErrorCode::NotFound,

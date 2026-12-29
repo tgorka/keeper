@@ -4464,6 +4464,251 @@ async fn a_rejoined_domain_clears_its_left_files_marker_and_keeps_pinned_files()
     hq.shutdown().await;
 }
 
+/// Story 1.7, step 1: a waiting file save is laid by when the server omits the domain (even though
+/// the replica copy is deleted with `kept = false`), persists in `domains.json` across a restart
+/// while the domain stays omitted, and is returned to the queue once the server lists it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_file_save_is_laid_by_across_restart_and_returned_on_rejoin() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    use keeper_files::queue::{Pending, PendingOp, Queue};
+
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    let only_maki = || described(&[entry("makidrive", General)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let _store = keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew")
+        .expect("local store");
+    drop(_store);
+
+    // Stage one waiting put with its cached body, plus an unrelated cached body of another file.
+    let waiting_hex = "a".repeat(64);
+    let other_hex = "b".repeat(64);
+    let waiting_bytes = b"unsent file bytes";
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("cache dir");
+    let waiting_cache = layout.cache_dir.join("sha256").join(&waiting_hex);
+    let other_cache = layout.cache_dir.join("sha256").join(&other_hex);
+    std::fs::write(&waiting_cache, waiting_bytes).expect("write waiting body");
+    std::fs::write(&other_cache, b"other cached body").expect("write other body");
+    let pending = Pending {
+        request_id: "01WAITING00000000000000000".to_owned(),
+        drive: "notes".to_owned(),
+        op: PendingOp::Create {
+            entry_id: "01ENTRY0000000000000000000".to_owned(),
+            parent_id: "root".to_owned(),
+            name: "mine.md".to_owned(),
+        },
+        content_id: format!("sha256:{waiting_hex}"),
+        size: waiting_bytes.len() as u64,
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: true,
+        landed: false,
+        domain: Some("crew".to_owned()),
+        membership: Some(0),
+        ambiguous_owner: false,
+        again: None,
+        typed: false,
+        unseen_holder: None,
+    };
+    Queue::new(layout.queue_file.clone())
+        .save(std::slice::from_ref(&pending))
+        .expect("save queue");
+
+    // 1. Server omits `crew`: replica is deleted (`kept == false`), other cache body goes, waiting
+    //    save is laid by and reported on `domains.left`.
+    *lock(&world.routes.discovery) = Some(Ok(only_maki()));
+    until("crew left with unsent file", || {
+        hq.domains()
+            .borrow()
+            .left
+            .iter()
+            .any(|left| left.name == "crew" && left.unsent_files == 1)
+    })
+    .await;
+    let left_entry = hq
+        .domains()
+        .borrow()
+        .left
+        .iter()
+        .find(|left| left.name == "crew")
+        .cloned()
+        .expect("crew in left");
+    assert!(!left_entry.kept, "replica copy had no outbox/graph writes");
+    assert_eq!(left_entry.unsent_files, 1);
+    assert!(!databases::replica(&world.data_dir(), &server, "crew", "ana").exists());
+    assert!(!layout.cache_dir.exists());
+    assert!(!layout.queue_file.exists());
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        1
+    );
+    hq.shutdown().await;
+
+    // 2. Restart while `crew` is still omitted: `domains.left` still reports `unsent_files == 1`,
+    //    and the waiting save remains laid by through rediscoveries.
+    let opener2 = Arc::new(Unlinked::default());
+    let hq2 = real_hq(&world, Arc::clone(&opener2) as Arc<dyn Opener>);
+    hq2.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq2.start().await.expect("restart");
+    until("makidrive linked after restart", || {
+        linked(&hq2, "makidrive")
+    })
+    .await;
+    let asked = world.routes.discovered.load(Ordering::SeqCst);
+    until("two more discoveries while absent", || {
+        world.routes.discovered.load(Ordering::SeqCst) >= asked + 2
+    })
+    .await;
+    let left_after_restart = hq2
+        .domains()
+        .borrow()
+        .left
+        .iter()
+        .find(|left| left.name == "crew")
+        .cloned()
+        .expect("crew stays in left after restart");
+    assert!(!left_after_restart.kept);
+    assert_eq!(left_after_restart.unsent_files, 1);
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        1
+    );
+    assert!(!layout.queue_file.exists());
+
+    // 3. Server lists `crew` again: `clear_left` returns the queue entry (restamped for gen 1) and
+    //    its cached body, and clears `crew` from `domains.left`.
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+    until("crew rejoined and queue returned", || {
+        linked(&hq2, "crew")
+            && !keeper_files::local::has_left(&layout, &server_name, "crew")
+            && layout.queue_file.is_file()
+            && hq2
+                .domains()
+                .borrow()
+                .left
+                .iter()
+                .all(|left| left.name != "crew")
+    })
+    .await;
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        0
+    );
+    let returned = Queue::new(layout.queue_file.clone())
+        .load()
+        .expect("returned queue");
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0].request_id, pending.request_id);
+    assert_eq!(returned[0].membership, Some(1));
+    assert_eq!(
+        std::fs::read(&waiting_cache).expect("returned body"),
+        waiting_bytes
+    );
+    assert!(!other_cache.exists(), "unrelated cached body stayed gone");
+    hq2.shutdown().await;
+}
+
+/// M1 + Story 1.7: a domain that leaves with BOTH an unsent replica outbox write (`kept = true`)
+/// AND waiting file puts reports both `kept = true`, `unsent = 1`, and `unsent_files = 1` on
+/// `domains.left` immediately on departure and keeps the replica copy untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn left_domain_with_both_kept_replica_and_unsent_files_reports_both() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    use keeper_files::queue::{Pending, PendingOp, Queue};
+
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &["ana"])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    let only_maki = || described(&[entry("makidrive", General)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    assert_eq!(hq.replica("crew").expect("held").state().outbox, 1);
+
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let _store = keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew")
+        .expect("local store");
+    drop(_store);
+    let waiting_hex = "c".repeat(64);
+    let waiting_bytes = b"kept-and-waiting";
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("cache dir");
+    std::fs::write(
+        layout.cache_dir.join("sha256").join(&waiting_hex),
+        waiting_bytes,
+    )
+    .expect("write body");
+    let pending = Pending {
+        request_id: "01BOTH00000000000000000000".to_owned(),
+        drive: "notes".to_owned(),
+        op: PendingOp::Create {
+            entry_id: "01BOTHENTRY000000000000000".to_owned(),
+            parent_id: "root".to_owned(),
+            name: "both.md".to_owned(),
+        },
+        content_id: format!("sha256:{waiting_hex}"),
+        size: waiting_bytes.len() as u64,
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: true,
+        landed: false,
+        domain: Some("crew".to_owned()),
+        membership: Some(0),
+        ambiguous_owner: false,
+        again: None,
+        typed: false,
+        unseen_holder: None,
+    };
+    Queue::new(layout.queue_file.clone())
+        .save(std::slice::from_ref(&pending))
+        .expect("save queue");
+
+    *lock(&world.routes.discovery) = Some(Ok(only_maki()));
+    until("crew left with both kept and unsent_files", || {
+        hq.domains().borrow().left.iter().any(|left| {
+            left.name == "crew" && left.kept && left.unsent == 1 && left.unsent_files == 1
+        })
+    })
+    .await;
+    assert!(
+        databases::replica(&world.data_dir(), &server, "crew", "ana").exists(),
+        "kept replica copy stays on disk"
+    );
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        1
+    );
+    hq.shutdown().await;
+}
+
 /// A domain whose files were never opened leaves nothing on the disk, so nothing there says that
 /// it was left. Whoever looked it up before and opens its files only then makes their state anew:
 /// the next discovery makes up for the departure.
@@ -5965,6 +6210,136 @@ async fn mark_holder_failed_publishes_failed_before_start_and_recovers_on_start(
         .expect("start succeeds once preflight finishes");
     assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Nobody));
     hq.shutdown().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_new_conversation_opens_through_hq_with_its_message() {
+    let world = World::new();
+    let (hq, opener) = spoken_world(&world, &["beta"]).await;
+    let at = sessions::now_ms();
+    let path = opener.path("beta");
+    journal_refused(
+        &path,
+        "c-hq-new",
+        "sync.scope_revoked",
+        &[
+            (
+                "sessions",
+                "upsert",
+                serde_json::json!({
+                    "id": "ana.1.9", "title": "not sent chat", "status": "open",
+                    "agent_actor": "nixie", "created_by_actor": "ana", "created_by_client": "ana.1",
+                    "parent_session": null, "invite": "[]", "archived": false,
+                    "created_at_ms": at, "last_activity_ms": at,
+                    "author_actor": "ana", "author_client": "ana.1"
+                }),
+            ),
+            (
+                "messages",
+                "upsert",
+                serde_json::json!({
+                    "id": "m-hq-new", "session_id": "ana.1.9",
+                    "page_key": sessions::page_key("ana.1.9", &sessions::month(at)),
+                    "role": "person", "body": "keep my words",
+                    "created_at_ms": at, "author_actor": "ana", "author_client": "ana.1"
+                }),
+            ),
+        ],
+    );
+    let key = sessions::AgentSessionRef {
+        database: "beta".to_owned(),
+        session_id: "ana.1.9".to_owned(),
+    };
+    let listed = hq
+        .sessions()
+        .into_iter()
+        .find(|r| r.session_id == "ana.1.9")
+        .expect("refused new conversation listed");
+    assert_eq!(
+        listed.not_sent.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        )
+    );
+    hq.open_session(&key)
+        .expect("a refused new conversation opens through Hq");
+    let view = hq.session_view(&key).expect("session_view");
+    assert!(view.read_only && !view.archived);
+    assert_eq!(view.not_sent, listed.not_sent);
+    assert_eq!(view.messages.len(), 1);
+    assert_eq!(view.messages[0].body, "keep my words");
+    assert_eq!(
+        view.messages[0].state,
+        Some(timeline::AgentMessageStateVm::Refused)
+    );
+    assert_eq!(
+        view.messages[0].note.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        )
+    );
+    hq.close_session(&key);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_resend_without_focus_keeps_its_refusal_sentence() {
+    let world = World::new();
+    let (hq, opener) = spoken_world(&world, &["beta"]).await;
+    let key = hq
+        .new_session("beta", "nixie", "hello", None, None)
+        .expect("a session");
+    let source = hq.source("beta").expect("a source");
+    let at = sessions::now_ms();
+    let path = opener.path("beta");
+    let RowOp::Upsert { values, .. } = sessions::person_message(
+        &source,
+        &key.session_id,
+        "m-resent-refused",
+        "focus stripped then refused",
+        Some(inbox_focus("tgdrive").metadata()),
+        at,
+    ) else {
+        unreachable!("a message is an upsert");
+    };
+    journal_refused(
+        &path,
+        "c-focus-first",
+        "hq.focus.audience",
+        &[("messages", "upsert", Value::Object(values.clone()))],
+    );
+    // Resend strips focus and records `m-resent-refused` in focus-withheld.json.
+    hq.resend_withheld("beta");
+    // Simulate the resent commit also being refused on the server: remove the
+    // optimistic row and journal the standing refusal under the same message id.
+    let conn = rusqlite::Connection::open(&path).expect("opens");
+    conn.execute("DELETE FROM messages WHERE id = 'm-resent-refused'", [])
+        .expect("removes optimistic row");
+    drop(conn);
+    let mut stripped = values;
+    stripped.insert("metadata".to_owned(), Value::Null);
+    journal_refused(
+        &path,
+        "c-resent-refused",
+        "sync.scope_revoked",
+        &[("messages", "upsert", Value::Object(stripped))],
+    );
+
+    let view = hq.session_view(&key).expect("session_view");
+    let refused = view
+        .messages
+        .iter()
+        .find(|m| m.id == "m-resent-refused")
+        .expect("refused message shown");
+    assert_eq!(refused.state, Some(timeline::AgentMessageStateVm::Refused));
+    assert_eq!(
+        refused.note.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        ),
+        "focus-withheld note must never overwrite a refused message's refusal sentence"
+    );
 }
 
 #[tokio::test]

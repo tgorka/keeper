@@ -99,6 +99,7 @@ pub(crate) fn a_drive(replica: &Path, more: &[Value]) {
 /// for tests that seed unit states themselves or exercise arriving drives.
 pub(crate) fn a_drive_unpulled(replica: &Path, more: &[Value]) {
     directory_synced(replica);
+    crate::test_support::graph_synced(replica, DB);
     let db = rusqlite::Connection::open(replica).expect("the replica");
     insert(
         &db,
@@ -1430,9 +1431,16 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
         ..source.clone()
     };
     let server = target()["server"].as_str().expect("an address").to_owned();
-    let engine =
-        keeper_hq_client::kce::Context::configured(move || Some((server.clone(), lent.clone())))
-            .expect("installed");
+    let engine = keeper_hq_client::kce::Context::configured(
+        move || Some((server.clone(), lent.clone())),
+        |_, _| {
+            Some(keeper_hq_client::kce::Mark {
+                what: Arc::new(()),
+                digest: String::new(),
+            })
+        },
+    )
+    .expect("installed");
 
     let core = core();
     let shell: Arc<dyn Shell> = Ports::over(Some(Arc::clone(&hq)));
