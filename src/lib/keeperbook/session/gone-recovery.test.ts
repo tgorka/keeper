@@ -6,8 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import { parsePage } from "../format";
 import type { PageSessionState } from "../types";
-import type { FakeDrive } from "./fake-drive";
-import type { FollowLink, Link } from "./link";
+import { type FakeDrive, TARGET } from "./fake-drive";
+import { ownerOf } from "./journal-store";
+import { type FollowLink, type Link, OFFLINE_AFTER_MS } from "./link";
+import { PAGE_MAX_BYTES } from "./page-files";
 import { band, page, pid, stroke, strokeElement, words } from "./page-fixture";
 import { TIMES } from "./page-session";
 import { Device, pass, type Window, write } from "./windows";
@@ -512,5 +514,473 @@ describe("an open page whose file seems gone looks again when the row is back (K
 
     expect(statesDuringClose).toEqual([]);
     expect(drive.count("files.put")).toBe(0);
+  });
+
+  it("never resurrects or recreates a journal if discard() runs while join() is in flight", async () => {
+    const release = drive.hold("files.live_join");
+    const session = await window.open();
+    await pass(50);
+    expect(drive.count("files.live_join")).toBe(1);
+
+    const leavesBefore = drive.count("files.live_leave");
+    await session.discard();
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+
+    release();
+    await pass(1_000);
+
+    expect(drive.count("files.live_leave")).toBeGreaterThan(leavesBefore);
+    expect(drive.watched("p1")).toBe(false);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+    expect(device.disk.work).toBe(0);
+    expect(device.disk.kept).toEqual([]);
+  });
+
+  it("never resurrects or recreates a journal if discard() runs while save() is in flight", async () => {
+    drive.knowsLive = false;
+    const session = await window.open();
+    await pass(0);
+
+    write(session, "mine");
+    const release = drive.hold("files.put");
+    await pass(TIMES.quiet + 100);
+    expect(drive.count("files.put")).toBe(1);
+
+    const discarding = session.discard();
+    await pass(10);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false });
+
+    release();
+    await discarding;
+    await pass(TIMES.look * 2);
+
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+    expect(device.disk.work).toBe(0);
+    expect(device.disk.kept).toEqual([]);
+  });
+
+  it("never resurrects or adopts orphans if discard() runs while adoptLate() is in flight", async () => {
+    drive.knowsLive = false;
+    const session = await window.open();
+    await pass(0);
+
+    // Seed an orphan journal on disk from a dead window, then hold files.versions inside unlanded().
+    const owner = ownerOf("me", TARGET.server, TARGET.domain, "p1");
+    const orphanId = `${owner}\ndead-writer`;
+    const orphanAct = {
+      elements: [
+        { id: pid("late"), before: null, after: { band: pid("b1"), line: stroke("late") } },
+      ],
+    };
+    await device.disk.write({
+      heads: [
+        {
+          id: orphanId,
+          owner,
+          principal: "me",
+          server: TARGET.server,
+          domain: TARGET.domain,
+          entryId: "p1",
+          writer: "dead-writer",
+          title: "One",
+          place: { drive: "main", path: PATH },
+          unborn: false,
+          gone: false,
+          mark: pid("b1"),
+          handed: [{ g: 1, since: 0, contentId: "sha256:orphan", how: "waiting" }],
+          live: 0,
+          within: 0,
+          erased: {},
+          strays: [],
+          changedMs: Date.now(),
+        },
+      ],
+      acts: [{ journal: orphanId, g: 1, by: "dead-writer", n: 1, act: orphanAct }],
+    });
+
+    const release = drive.hold("files.versions");
+    await pass(TIMES.look + 10);
+    expect(drive.count("files.versions")).toBe(1);
+
+    await session.discard();
+    release();
+    await pass(TIMES.look + 1_000);
+
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+    expect(session.model.text).not.toContain(stroke("late"));
+    expect(drive.count("files.put")).toBe(0);
+    // Orphan lock must be released cleanly after adoptLate aborts on discard.
+    const lock = await device.locks.take("dead-writer");
+    expect(lock).not.toBeNull();
+    lock?.();
+  });
+
+  it("releases a live session via files.live_leave if close() runs while recovery join() is in flight", async () => {
+    const session = await window.open();
+    await pass(0);
+
+    drive.files.delete("p1");
+    drive.follow("p1", { refused_code: "files_live.entry_deleted" });
+    drive.live.delete("p1");
+    await pass(100);
+    expect(session.state).toMatchObject({ notice: "deleted", live: false });
+
+    // Row returns, hold files.live_join mid-recovery, then close the session before join settles.
+    restoreRow(having(first, "theirs"), 2);
+    const releaseJoin = drive.hold("files.live_join");
+    const joinsBefore = drive.count("files.live_join");
+    const leavesBefore = drive.count("files.live_leave");
+    await pass(TIMES.look + 10);
+    expect(drive.count("files.live_join")).toBe(joinsBefore + 1);
+
+    const closing = session.close();
+    await pass(1_000);
+    await closing;
+
+    const afterClose: PageSessionState[] = [];
+    session.subscribe((s) => afterClose.push(s));
+    releaseJoin();
+    await pass(1_000);
+
+    expect(drive.count("files.live_leave")).toBeGreaterThan(leavesBefore);
+    expect(drive.watched("p1")).toBe(false);
+    expect(afterClose).toEqual([]);
+  });
+
+  it("stays in gone on a strictly older revision until the replica catches up", async () => {
+    const session = await window.open();
+    await pass(0);
+
+    // Save rev 2 cleanly to drive so the journal is empty and page revision is "2".
+    write(session, "saved2");
+    await pass(TIMES.file + TIMES.look + 1_000);
+    const rev2Text = onDrive();
+    expect(rev2Text).toContain(stroke("saved2"));
+    expect(drive.files.get("p1")?.revision).toBe(2);
+    expect(device.disk.work).toBe(0);
+
+    // Enter gone: disk journal persists rev 2 text.
+    drive.files.delete("p1");
+    drive.follow("p1", { refused_code: "files_live.entry_deleted" });
+    drive.live.delete("p1");
+    await pass(100);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false });
+    expect(device.disk.kept).toHaveLength(1);
+
+    // Lagging replica returns strictly older rev 1 (missing saved2): must stay in gone!
+    restoreRow(first, 1);
+    await pass(TIMES.look + 100);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+    expect(session.model.text).toContain(stroke("saved2"));
+    expect(device.disk.kept).toHaveLength(1);
+
+    // Replica catches up to rev 3 with remote edit: now recovers cleanly keeping saved2 and theirs.
+    const rev3Text = having(rev2Text, "theirs");
+    restoreRow(rev3Text, 3, [
+      { revision: 1, text: first },
+      { revision: 2, text: rev2Text },
+      { revision: 3, text: rev3Text },
+    ]);
+    const { domainsMoved } = await import("@/lib/domains-moved");
+    domainsMoved();
+    await pass(1_000);
+
+    expect(session.state).toMatchObject({
+      live: true,
+      writable: true,
+      save: "saved",
+      notice: null,
+    });
+    expect(session.model.text).toContain(stroke("saved2"));
+    expect(session.model.text).toContain(stroke("theirs"));
+    expect(liveText()).toContain(stroke("saved2"));
+    expect(liveText()).toContain(stroke("theirs"));
+    expect(device.disk.work).toBe(0);
+  });
+
+  it("stays cleanly in gone if files.get returns a directory at the entry id", async () => {
+    drive.knowsLive = false;
+    const baseClient = window.client;
+    const rawCall = baseClient.call as (op: string, input: unknown) => Promise<unknown>;
+    let returnDir = false;
+    const wrappedClient = {
+      ...baseClient,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.get" && returnDir) {
+          return {
+            entry: {
+              id: "p1",
+              name: "One.page.html",
+              drive: "main",
+              path: PATH,
+              kind: "dir",
+              revision: "2",
+            },
+          };
+        }
+        return rawCall(op, input);
+      },
+    } as unknown as CoreClient;
+
+    const session = await window.open("p1", { client: wrappedClient });
+    await pass(0);
+
+    drive.files.delete("p1");
+    await pass(TIMES.look + 100);
+    expect(session.state.notice).toBe("deleted");
+
+    returnDir = true;
+    const { domainsMoved } = await import("@/lib/domains-moved");
+    domainsMoved();
+    await pass(100);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false });
+
+    returnDir = false;
+    restoreRow(first, 1);
+    domainsMoved();
+    await pass(100);
+    expect(session.state).toMatchObject({ writable: true, save: "saved", notice: null });
+  });
+
+  it("stays cleanly in gone without error flashes on transient non-NOT_FOUND probe errors", async () => {
+    drive.knowsLive = false;
+    let failBlobText = false;
+    const reads = {
+      ...drive.reads,
+      text: async (domain: string, id: string, contentId?: string) => {
+        if (failBlobText) {
+          throw { code: "NOT_FOUND", reason: "not_cached", message: "missing blob" };
+        }
+        return drive.reads.text(domain, id, contentId);
+      },
+    };
+    const session = await window.open("p1", { reads });
+    await pass(0);
+
+    // Queue a typed word edit whose put answer was lost, so confirmLanded() needs files.versions.
+    drive.losesAnswers = true;
+    session.model.apply({ kind: "text", id: pid("t1"), html: "red ink" });
+    await pass(TIMES.quiet + 200);
+    drive.losesAnswers = false;
+
+    // Enter gone.
+    drive.files.delete("p1");
+    await pass(TIMES.look + 100);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false });
+
+    const seenNotices: PageSessionState["notice"][] = [];
+    session.subscribe((s) => seenNotices.push(s.notice));
+    const { domainsMoved } = await import("@/lib/domains-moved");
+
+    // 1. UNAVAILABLE (offline)
+    drive.onCall = (op) => {
+      if (op === "files.get") {
+        throw { code: "UNAVAILABLE", reason: "offline", message: "offline", retryable: true };
+      }
+    };
+    domainsMoved();
+    await pass(50);
+    expect(session.state.notice).toBe("deleted");
+
+    // 2. FORBIDDEN
+    drive.onCall = (op) => {
+      if (op === "files.get") {
+        throw { code: "PERMISSION_DENIED", reason: "forbidden", message: "forbidden" };
+      }
+    };
+    domainsMoved();
+    await pass(50);
+    expect(session.state.notice).toBe("deleted");
+
+    // 3. files.get succeeds, but blob text read fails (missing blob)
+    drive.onCall = null;
+    restoreRow(first, 1);
+    failBlobText = true;
+    domainsMoved();
+    await pass(50);
+    expect(session.state.notice).toBe("deleted");
+
+    // 4. files.versions fails while handed typed words require history verification
+    failBlobText = false;
+    drive.onCall = (op) => {
+      if (op === "files.versions") {
+        throw { code: "UNAVAILABLE", reason: "offline", message: "no versions", retryable: true };
+      }
+    };
+    for (let i = 0; i < 8; i += 1) {
+      domainsMoved();
+      await pass(50);
+    }
+    expect(session.state.notice).toBe("deleted");
+    expect(seenNotices).toEqual([]);
+
+    // Once transient errors clear, recovers cleanly and preserves the typed words.
+    drive.onCall = null;
+    domainsMoved();
+    await pass(TIMES.quiet + 500);
+    expect(session.state).toMatchObject({ writable: true, save: "saved", notice: null });
+    expect(onDrive()).toContain("red ink");
+  });
+
+  it("transitions an editor downgraded to reader while gone into role_lost without losing strokes", async () => {
+    const session = await window.open();
+    await pass(0);
+
+    drive.offline = true;
+    drive.follow("p1");
+    write(session, "mine");
+    await pass(200);
+
+    drive.offline = false;
+    drive.files.delete("p1");
+    drive.follow("p1", { refused_code: "files_live.entry_deleted" });
+    drive.live.delete("p1");
+    await pass(100);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false });
+
+    // Row returns, but user is now a reader.
+    drive.role = "reader";
+    restoreRow(having(first, "theirs"), 2);
+    await pass(TIMES.look + 1_000);
+
+    expect(session.state).toMatchObject({
+      live: true,
+      writable: false,
+      save: "read_only",
+      notice: "role_lost",
+    });
+    expect(session.model.text).toContain(stroke("mine"));
+    expect(session.model.text).toContain(stroke("theirs"));
+    expect(liveText() + onDrive()).not.toContain(pid("mine"));
+    expect(device.disk.elements).toContain(pid("mine"));
+  });
+
+  it("re-enters gone immediately when a flapping row vanishes before join() and accepts a new trigger", async () => {
+    const session = await window.open();
+    await pass(0);
+
+    drive.files.delete("p1");
+    drive.follow("p1", { refused_code: "files_live.entry_deleted" });
+    drive.live.delete("p1");
+    await pass(100);
+    expect(session.state.notice).toBe("deleted");
+
+    // Row returns for probeGone(), then vanishes right before files.live_join runs!
+    restoreRow(having(first, "theirs"), 2);
+    let flapOnce = true;
+    drive.onCall = (op) => {
+      if (op === "files.live_join" && flapOnce) {
+        flapOnce = false;
+        drive.files.delete("p1");
+      }
+    };
+    await pass(TIMES.look + 100);
+
+    // Must promptly re-enter gone instead of staying falsely writable.
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false, live: false });
+
+    // Row comes back for good and domainsMoved fires immediately -> not dropped, recovers at once!
+    drive.onCall = null;
+    restoreRow(having(first, "theirs"), 2);
+    const { domainsMoved } = await import("@/lib/domains-moved");
+    domainsMoved();
+    await pass(500);
+
+    expect(session.state).toMatchObject({
+      live: true,
+      writable: true,
+      save: "saved",
+      notice: null,
+    });
+    expect(liveText()).toContain(stroke("theirs"));
+  });
+
+  it("suppresses backoff and passive focus/visibility probes while offline or unpaired", async () => {
+    drive.knowsLive = false;
+    let tell: (link: Link) => void = () => {};
+    const follow: FollowLink = (told) => {
+      tell = (link) => told(() => link);
+      tell(true);
+      return () => {};
+    };
+    const session = await window.open("p1", { follow });
+    await pass(0);
+
+    drive.files.delete("p1");
+    await pass(TIMES.look + 100);
+    expect(session.state.notice).toBe("deleted");
+
+    // Explicitly offline (after OFFLINE_AFTER_MS debounce): zero timer or focus/visibility probes.
+    tell(false);
+    await pass(OFFLINE_AFTER_MS + 100);
+    drive.calls.length = 0;
+
+    globalThis.window.dispatchEvent(new Event("focus"));
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await pass(60 * 60_000);
+    expect(drive.count("files.get")).toBe(0);
+
+    // Explicitly unpaired ("apart"): zero timer or focus/visibility probes.
+    tell("apart");
+    globalThis.window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await pass(60 * 60_000);
+    expect(drive.count("files.get")).toBe(0);
+
+    // Reconnect while still deleted, let backoff advance, and verify passive focus does not reset it to 15s.
+    tell(true);
+    await pass(100); // immediate probe on link return -> goneTries becomes 1 (30s)
+    await pass(TIMES.look * 2 + 100); // 30s probe -> goneTries becomes 2 (60s)
+    drive.calls.length = 0;
+    globalThis.window.dispatchEvent(new Event("focus"));
+    await pass(100); // 1 passive probe -> goneTries becomes 3 (120s), NOT reset to 15s
+    expect(drive.count("files.get")).toBe(1);
+    await pass(TIMES.look * 4); // 60s later: still no timer probe because backoff is 120s
+    expect(drive.count("files.get")).toBe(1);
+
+    // Row returns and link transitions from offline back to reading -> recovers immediately.
+    tell(false);
+    await pass(OFFLINE_AFTER_MS + 100);
+    restoreRow(first, 1);
+    tell("reading");
+    await pass(100);
+    expect(session.state).toMatchObject({ writable: true, save: "saved", notice: null });
+  });
+
+  it("recomputes tooLarge when a returned file shrank back under PAGE_MAX_BYTES", async () => {
+    drive.knowsLive = false;
+    const huge = page([band("b1", words("t1", "x".repeat(PAGE_MAX_BYTES - 50))), band("b2")]);
+    drive.file("p1", PATH, huge);
+
+    const session = await window.open();
+    await pass(0);
+
+    // One stroke pushes the page over PAGE_MAX_BYTES.
+    write(session, "mine");
+    await pass(TIMES.quiet + 100);
+    expect(session.state).toMatchObject({ notice: "too_large", save: "full" });
+
+    // Row disappears -> enters gone.
+    drive.files.delete("p1");
+    await pass(TIMES.look + 100);
+    expect(session.state).toMatchObject({ notice: "deleted", writable: false });
+
+    // Row returns at rev 2 trimmed well below PAGE_MAX_BYTES: tooLarge clears and mine saves.
+    const trimmed = page([band("b1", words("t1", "short")), band("b2")]);
+    restoreRow(trimmed, 2, [
+      { revision: 1, text: huge },
+      { revision: 2, text: trimmed },
+    ]);
+    await pass(TIMES.look + TIMES.quiet + 500);
+
+    expect(session.state).toMatchObject({
+      writable: true,
+      save: "saved",
+      notice: null,
+    });
+    expect(onDrive()).toContain("short");
+    expect(onDrive()).toContain(stroke("mine"));
+    expect(device.disk.work).toBe(0);
   });
 });
