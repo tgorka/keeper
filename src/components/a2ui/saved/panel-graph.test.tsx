@@ -1682,4 +1682,90 @@ describe("a saved panel in the graph, through the window", () => {
     expect(document.body.textContent ?? "").not.toMatch(/AnnSlotState|AnnSlotRenamed|AnnVault/);
     view.unmount();
   });
+
+  it("asks nothing and keeps nothing when a reopened or looking SaveForm is closed before failure", async () => {
+    const { deviceStates } = await import("@/lib/stores/a2ui/saved-states");
+    // 1) Reopened SaveForm closed (Cancel) before the earlier save rejects: no keepHere(), no second toast.
+    const view = await strip();
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let markPut!: () => void;
+    const enteredPut = new Promise<void>((resolve) => {
+      markPut = resolve;
+    });
+    let gatedPut = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" && !gatedPut) {
+          gatedPut = true;
+          markPut();
+          await putGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    await press("Save state");
+    const firstAsk = await form();
+    fireEvent.change(within(firstAsk).getByLabelText("State name"), {
+      target: { value: "RejectMe" },
+    });
+    await press("Save state", firstAsk);
+    await enteredPut;
+    // Close Form A while files.put is in flight, then revoke write access so files.put rejects and
+    // question() would fall back to keepHere() if called after Form B is closed.
+    const bar = screen.getByRole("group", { name: "This panel’s state" });
+    await press("Save state", bar);
+    drive.setDomains([{ ...HARBOR, writable: false, refuses: "files.not_editor" }]);
+    // Reopen SaveForm (Form B claims watchSave and shows "Saving…"), then press Cancel to unmount Form B.
+    await press("Save state", bar);
+    expect(await screen.findByText("Saving…")).toBeInTheDocument();
+    await press("Cancel");
+    expect(screen.queryByText("Saving…")).toBeNull();
+    // Release files.put so it rejects: Form A reports the error once; closed Form B keeps nothing and fires no second toast.
+    releasePut();
+    expect(
+      await screen.findByText("This state was not saved. You may not write to this drive."),
+    ).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect((await deviceStates(BIRDS_ID)).states).toHaveLength(0);
+    expect(screen.queryByText(/Kept on this device/)).toBeNull();
+
+    // 2) Cancelling SaveForm while savePlaces (accounts.domains) is still in flight keeps nothing when no drive is writable.
+    let releaseDomains!: () => void;
+    const domainsGate = new Promise<void>((resolve) => {
+      releaseDomains = resolve;
+    });
+    let markDomains!: () => void;
+    const enteredDomains = new Promise<void>((resolve) => {
+      markDomains = resolve;
+    });
+    let gatedDomains = false;
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "accounts.domains" && !gatedDomains) {
+          gatedDomains = true;
+          markDomains();
+          await domainsGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    await press("Save state");
+    expect(await screen.findByText("Looking for a place…")).toBeInTheDocument();
+    await enteredDomains;
+    await press("Cancel");
+    expect(screen.queryByText("Looking for a place…")).toBeNull();
+    releaseDomains();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect((await deviceStates(BIRDS_ID)).states).toHaveLength(0);
+    expect(screen.queryByText(/Kept on this device/)).toBeNull();
+    view.unmount();
+  });
 });

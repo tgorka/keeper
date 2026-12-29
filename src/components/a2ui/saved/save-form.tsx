@@ -9,7 +9,7 @@
  * A save of which nobody knows the end is looked for as this opens, and asked about before there is another
  * (`save-open.tsx`). It is sent again by a press alone.
  */
-import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -171,7 +171,7 @@ export function SaveForm({
   const { reload, panelId } = states;
 
   const alive = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
@@ -188,6 +188,7 @@ export function SaveForm({
    * where there is none. `earlier` is what is known of the save before.
    */
   const keep = async (why: string | null, earlier: string | null, owner: Owner) => {
+    if (!owner.still() || !alive.current) return;
     const { id: kept, withoutTyped, gaveWay } = await keepHere(surfaceId);
     if (!owner.still()) return;
     if (why === null) keptInstead(surfaceId);
@@ -209,7 +210,7 @@ export function SaveForm({
 
   /** Asks where it goes; where no drive takes it there is no question. */
   const question = async (earlier: string | null, owner: Owner = ownerNow()) => {
-    if (!owner.still()) return;
+    if (!owner.still() || !alive.current) return;
     show({ kind: "looking", what: LOOKING });
     let none: WhyNoDrive;
     if (owner.principal === null) {
@@ -217,10 +218,10 @@ export function SaveForm({
     } else {
       try {
         const { places, why } = await savePlaces(coreClient());
-        if (!owner.still()) return;
+        if (!owner.still() || !alive.current) return;
         if (why === null) {
           const question = await askedPlace(places);
-          if (!owner.still()) return;
+          if (!owner.still() || !alive.current) return;
           const { place } = question;
           show(
             { kind: "ask", places, question, earlier, components: snapshot() },
@@ -230,7 +231,7 @@ export function SaveForm({
         }
         none = why;
       } catch (error: unknown) {
-        if (!owner.still()) return;
+        if (!owner.still() || !alive.current) return;
         logSaved("a2ui.save_places", error);
         none = "unread";
       }
@@ -290,12 +291,18 @@ export function SaveForm({
   const lookFor = async (open: OpenSave, kept: boolean, owner: Owner) => {
     const end = await askAgain(filesOf(coreClient(), open.place), open, false);
     if (!owner.still()) return;
-    if (end.kind === "unknown") return show({ ...end, kind: "open", kept, why: null });
+    if (end.kind === "unknown") {
+      return alive.current ? show({ ...end, kind: "open", kept, why: null }) : undefined;
+    }
     if (end.kind !== "saved") return tell(end, null, owner);
     letSaveBe(surfaceId);
     if (kept) follows(end, owner);
     // Where this device was their last word, they are about another state now.
-    return kept ? question(isSaved(end), owner) : tell(end, null, owner);
+    return kept
+      ? alive.current
+        ? question(isSaved(end), owner)
+        : undefined
+      : tell(end, null, owner);
   };
 
   /** `Send again`: only where the file may still go to its drive; else it is looked for alone. */
@@ -368,7 +375,8 @@ export function SaveForm({
         return null;
       });
       if (!owner.still() || !mine()) return;
-      return end === null ? question(null, owner) : tell(end, null, owner);
+      if (end === null) return alive.current ? question(null, owner) : undefined;
+      return tell(end, null, owner);
     })();
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: each new question gets the focus once
@@ -448,7 +456,10 @@ export function SaveForm({
     if (!owner.still()) return null;
     if (!("same" in now)) {
       const { places, question } = now;
-      if (!alive.current) sayLate(questionSentence(question, to.label));
+      if (!alive.current) {
+        sayLate(questionSentence(question, to.label));
+        return null;
+      }
       // With no drive left, the ones there were stay to be chosen: a press asks again.
       const asks = places.length > 0 ? places : shown;
       show({
