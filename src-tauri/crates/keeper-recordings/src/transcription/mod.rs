@@ -32,6 +32,7 @@ pub mod contacts;
 pub mod corrections;
 pub mod dictionary;
 pub mod engine;
+pub mod forget;
 pub mod hear;
 pub mod media;
 pub use keeper_notes::transcription::{model, render, words};
@@ -51,14 +52,16 @@ pub use contacts::{
     ContactMatchKind, ContactPage, ContactProposal,
 };
 pub use corrections::{
-    add_speaker, assign_speaker, edit_utterance, insert_utterance_after, merge_speakers,
-    reassign_utterance, rename_speaker_label, split_utterance, CorrectionError,
+    add_speaker, assign_speaker, edit_utterance, forget_person_in_transcript,
+    insert_utterance_after, merge_speakers, reassign_utterance, rename_speaker_label,
+    split_utterance, CorrectionError, TranscriptForgetCounts,
 };
 pub use dictionary::DictionarySuggestion;
 pub use engine::{
     AsrOutput, AsrToken, AudioTrackInfo, DiarOutput, DiarSegment, DiarSpeaker, EngineError,
     EngineUnavailable, SpeechEngine, TrackSelect, TranscriptionLanguage,
 };
+pub use forget::{forget_person_in_drive, ForgetError, ForgetReport};
 pub use model::{
     AppliedTerm, Candidate, ClipRef, EngineStamp, MatchStatus, PartTrack, SourceKind, SourcePart,
     Speaker, Transcript, TranscriptSource, Utterance, TRANSCRIPT_VERSION,

@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use keeper_recordings::transcription::{
-    execute_bank_plan, load_contact_pages, propose_contact_matches, Bank, BankError,
-    ContactLoadError,
+    execute_bank_plan, forget_person_in_drive, load_contact_pages, propose_contact_matches, Bank,
+    BankError, ContactLoadError, ForgetError,
 };
 use serde_json::{json, Value};
 
@@ -53,6 +53,11 @@ enum Verb {
     },
     /// Remove a confirmed contact link from a voices-bank person.
     UnlinkContact {
+        /// Voices-bank person id (ULID).
+        person_id: String,
+    },
+    /// Forget a person across the voices bank and every transcript on this drive (AD-9).
+    Forget {
         /// Voices-bank person id (ULID).
         person_id: String,
     },
@@ -190,6 +195,25 @@ fn run(args: Args) -> Result<(Value, String), (u8, &'static str, String)> {
             };
             Ok((value, human))
         }
+        Verb::Forget { person_id } => {
+            let report =
+                forget_person_in_drive(drive, &args.voices, &person_id).map_err(forget_err)?;
+            let human = format!(
+                "forgot {}: deleted {} bank file(s), scrubbed {} of {} transcript(s) ({} speaker(s), {} vector(s), {} candidate(s))",
+                report.person_id,
+                report.bank_files_deleted,
+                report.transcripts_scrubbed,
+                report.transcripts_scanned,
+                report.speakers_cleared,
+                report.vectors_removed,
+                report.candidates_removed
+            );
+            let value = json!({
+                "ok": true,
+                "report": report,
+            });
+            Ok((value, human))
+        }
     }
 }
 
@@ -257,6 +281,16 @@ fn contact_err(error: ContactLoadError) -> (u8, &'static str, String) {
     match error {
         ContactLoadError::Io { .. } => (EXIT_FAILURE, "io", error.to_string()),
         ContactLoadError::Path(_) => (EXIT_CONFIG, "contacts", error.to_string()),
+    }
+}
+
+fn forget_err(error: ForgetError) -> (u8, &'static str, String) {
+    match error {
+        ForgetError::Bank(bank_error) => bank_err(bank_error),
+        ForgetError::Path(_) => (EXIT_CONFIG, "usage", error.to_string()),
+        ForgetError::Io { .. } | ForgetError::Transcript { .. } => {
+            (EXIT_FAILURE, "forget", error.to_string())
+        }
     }
 }
 
@@ -419,5 +453,17 @@ mod tests {
                 EXIT_CONFIG
             );
         }
+
+        // 6. Forget removes Ada from bank and scrubs transcripts
+        let (forgot, human_forgot) = run(make(Verb::Forget {
+            person_id: ada.id.clone(),
+        }))
+        .expect("forget");
+        assert_eq!(forgot["report"]["personId"], ada.id);
+        assert_eq!(forgot["report"]["bankFilesDeleted"], 1);
+        assert!(human_forgot.contains("forgot"));
+        let (after_forget, _) = run(make(Verb::Status)).expect("status after forget");
+        assert_eq!(after_forget["stats"]["people"], 0);
+        assert_eq!(after_forget["stats"]["tombstones"], 1);
     }
 }

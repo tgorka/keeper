@@ -707,6 +707,119 @@ impl Bank {
         self.guarded(plan)
     }
 
+    /// Every person id belonging to `id` for forget/scrub purposes: `id` itself
+    /// plus every tombstoned id whose `merged_into` chain ends at `id`
+    /// (cycle-safe), so older transcripts and stray bank files under merged-away
+    /// ids are scrubbed too (`AD-9`, `E02-REQ-07`).
+    pub fn ids_for_forget(&self, id: &str) -> HashSet<String> {
+        let merged: HashMap<&str, &str> = self
+            .tombstones
+            .iter()
+            .filter_map(|t| Some((t.id.as_str(), t.merged_into.as_deref()?)))
+            .collect();
+        let mut out = HashSet::new();
+        out.insert(id.to_owned());
+        for tombstone in &self.tombstones {
+            let mut current = tombstone.id.as_str();
+            let mut seen = HashSet::new();
+            while let Some(&next) = merged.get(current) {
+                if next == id {
+                    out.insert(tombstone.id.clone());
+                    break;
+                }
+                if !seen.insert(current) {
+                    break;
+                }
+                current = next;
+            }
+        }
+        out
+    }
+
+    /// Idempotent biometric forget plan (`AD-9`, `E02-REQ-06`, `E02-REQ-07`):
+    /// works for a live person OR an already-tombstoned id (including breaking a
+    /// `merged_into` tombstone if forgotten directly), and sweeps both loaded
+    /// bank entries and any stray resurrected files on disk under `id` and any
+    /// id merged into `id` (never following symlinks).
+    pub fn forget_person(&self, id: &str) -> Result<BankPlan, BankError> {
+        if !is_plain_segment(id) {
+            return Err(BankError::UnknownPerson(id.to_owned()));
+        }
+        let is_live = self.person(id).is_some();
+        let existing_tombstone = self.tombstones.iter().find(|t| t.id == id);
+        if !is_live && existing_tombstone.is_none() {
+            return Err(BankError::UnknownPerson(id.to_owned()));
+        }
+
+        let ids = self.ids_for_forget(id);
+        let mut plan = BankPlan::default();
+        if is_live || existing_tombstone.is_some_and(|t| t.merged_into.is_some()) {
+            plan.writes.push(tombstone_write(id, None)?);
+        }
+
+        let mut delete_set: HashSet<String> = HashSet::new();
+        let mut add_delete = |rel: String| {
+            if delete_set.insert(rel.clone()) {
+                plan.deletes.push(BankDelete { rel_path: rel });
+            }
+        };
+
+        for fid in &ids {
+            if is_plain_segment(fid) {
+                add_delete(person_path(fid));
+            }
+        }
+        for clip in self.clips.iter().filter(|clip| ids.contains(&clip.person)) {
+            if let Some(rec) = record_file(clip) {
+                add_delete(rec);
+            }
+            add_delete(clip.rel_path.clone());
+        }
+        for sample in self
+            .samples
+            .iter()
+            .filter(|sample| ids.contains(&sample.person))
+        {
+            add_delete(self.sample_file(sample));
+        }
+        // Also sweep any stray files on disk under `clips/<fid>/` or
+        // `embeddings/<model>/<fid>/` (for instance files synced back after a
+        // prior tombstone that `Bank::load` ignored). Never follow symlinks.
+        for fid in &ids {
+            if !is_plain_segment(fid) {
+                continue;
+            }
+            for rel in list_plain_files_under(&self.root, &format!("{CLIPS_DIR}/{fid}")) {
+                add_delete(rel);
+            }
+            let emb_root = self.root.join(EMBEDDINGS_DIR);
+            if let Ok(models) = std::fs::read_dir(&emb_root) {
+                for entry in models.flatten() {
+                    let Ok(model_name) = entry.file_name().into_string() else {
+                        continue;
+                    };
+                    if !is_plain_segment(&model_name) || model_name.starts_with('.') {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        continue;
+                    }
+                    for rel in list_plain_files_under(
+                        &self.root,
+                        &format!("{EMBEDDINGS_DIR}/{model_name}/{fid}"),
+                    ) {
+                        add_delete(rel);
+                    }
+                }
+            }
+        }
+
+        self.guarded(plan)
+    }
+
     /// Two people are one: `from`'s clips and embeddings move to `into`, its
     /// name becomes an alias, and `from` is tombstoned as merged into `into`
     /// — so what another device still files under `from` counts as `into`'s.
@@ -1481,6 +1594,40 @@ fn list_dirs(dir: &Path, warnings: &mut Vec<String>) -> Vec<String> {
         .collect();
     dirs.sort();
     dirs
+}
+
+/// List non-symlink, non-hidden regular files directly inside `<root>/<rel_dir>`
+/// as `root`-relative `/`-separated paths. Never follows symlinks.
+fn list_plain_files_under(root: &Path, rel_dir: &str) -> Vec<String> {
+    let mut dir = root.to_path_buf();
+    for segment in rel_dir.split('/') {
+        dir.push(segment);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            _ => return Vec::new(),
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_plain_segment(&name) || name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        out.push(format!("{rel_dir}/{name}"));
+    }
+    out.sort();
+    out
 }
 
 fn read_entries(dir: &Path, warnings: &mut Vec<String>) -> Vec<(String, bool)> {

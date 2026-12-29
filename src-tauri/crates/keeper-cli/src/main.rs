@@ -135,8 +135,8 @@ mod cli {
         /// What the machine that hears a drive's recordings asks of the drive.
         /// In-process alone, with a token file.
         Transcripts(super::transcripts::Args),
-        /// Local voices bank status, read-only contact-link proposals, and
-        /// explicit contact link confirmation/unlinking on an explicit drive.
+        /// Local voices bank status, contact-link proposals/confirmations, and
+        /// one-command biometric forget on an explicit drive.
         Voices(super::voices::Args),
         /// Test-only verbs; not part of keeper-cli's surface.
         #[command(subcommand, hide = true)]
