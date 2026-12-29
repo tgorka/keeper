@@ -779,6 +779,413 @@ fn opened_by_others(server: &LiveTestServer, other: &Tablet) -> (Files, SharedSe
     (files, page)
 }
 
+/// The app is left while the replica is in a round that its server does not answer. The system may
+/// end the app before that is over: the draft is on the disk by then, with what was typed last, and
+/// names the edit once it could be handed over.
+#[test]
+fn the_draft_does_not_wait_for_the_network() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let (_, page) = files.join_live(PAGE, None, Duration::from_secs(60));
+    let page = page.expect("a session");
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    away_unseen(&server, &tablet, replica.as_ref());
+    act(&page, 1, false);
+    assert_eq!(faults.writes.load(Ordering::SeqCst), 0, "not handed over");
+    faults.in_a_round.store(true, Ordering::SeqCst);
+    let left = std::thread::spawn({
+        let page = Arc::clone(&page);
+        move || page.lock().expect("session").suspend()
+    });
+    until("it hands the edit over", || {
+        faults.writes.load(Ordering::SeqCst) == 1
+    });
+    let draft = tablet.drafts("json").pop();
+    let draft = draft.map(|draft| std::fs::read(draft).expect("reads"));
+    faults.in_a_round.store(false, Ordering::SeqCst);
+    left.join().expect("left");
+    let draft = draft.expect("a draft while the edit still waits to be handed over");
+    let draft: Value = serde_json::from_slice(&draft).expect("json");
+    once(draft["text"].as_str().expect("text"), "act 1.");
+
+    let drafts = tablet.drafts("json");
+    assert_eq!(drafts.len(), 1);
+    let draft = std::fs::read(&drafts[0]).expect("reads");
+    let draft: Value = serde_json::from_slice(&draft).expect("json");
+    assert_eq!(draft["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(draft["sent"].as_array().map(Vec::len), Some(1));
+}
+
+/// Everything typed was handed over already: leaving writes the draft, and no commit that says
+/// nothing. A page that ever took something out had one more at each leaving.
+#[test]
+fn leaving_hands_over_nothing_where_nothing_is_new() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let page = open(&files);
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    away_unseen(&server, &tablet, replica.as_ref());
+    // The acts it holds are written over the ones from before, which takes those out.
+    act(&page, 1, true);
+    act(&page, 2, true);
+    let before = faults.writes.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        page.lock().expect("session").suspend();
+    }
+    assert_eq!(faults.writes.load(Ordering::SeqCst), before);
+    let drafts = tablet.drafts("json");
+    assert_eq!(drafts.len(), 1);
+    let draft = std::fs::read(&drafts[0]).expect("reads");
+    let draft: Value = serde_json::from_slice(&draft).expect("json");
+    assert_eq!(draft["commits"].as_array().map(Vec::len), Some(2));
+    once(draft["text"].as_str().expect("text"), "act 2.");
+}
+
+/// With two open pages in one [`LiveRegistry`], `LiveRegistry::suspend()` writes BOTH pages'
+/// drafts before handing either page's pending edit over to a replica: a domain stuck in a
+/// network round during Pass 2 never prevents another open page's draft from reaching disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_writes_every_open_pages_draft_before_waiting_for_any_network() {
+    const PAGE_TWO: &str = "e-page-2";
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    server.add_file(PAGE_TWO, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let live: Arc<LiveRegistry> = Arc::default();
+    let local = bound(&source, &live, tablet.layout());
+    let at = json!({"server": SERVER, "domain": "alpha"});
+    let mut joined_pages = Vec::new();
+    for entry_id in [PAGE, PAGE_TWO] {
+        let joined = local
+            .call(
+                "files.live_join",
+                json!({"target": at, "entry_id": entry_id}),
+            )
+            .await
+            .expect("joins");
+        assert_eq!(joined["status"], "live");
+        let version = joined["doc_version"].as_u64().expect("version");
+        let end = u32::try_from(
+            joined["text"]
+                .as_str()
+                .expect("text")
+                .encode_utf16()
+                .count(),
+        )
+        .expect("length");
+        joined_pages.push((entry_id, version, end));
+    }
+    assert_eq!(live.open(), 2);
+
+    away_unseen(&server, &tablet, source.replica.as_ref());
+    for ((entry_id, version, end), words) in joined_pages
+        .into_iter()
+        .zip(["<p>words on page one.</p>\n", "<p>words on page two.</p>\n"])
+    {
+        let answer = local
+            .call(
+                "files.live_edit",
+                json!({
+                    "target": at,
+                    "entry_id": entry_id,
+                    "base_version": version,
+                    "client_edit_id": 1,
+                    "splices": [{"from": end, "to": end, "insert": words}],
+                    "flush": false,
+                }),
+            )
+            .await
+            .expect("edit accepted");
+        assert_eq!(answer["accepted"], true);
+        assert_eq!(answer["flushed"], false);
+    }
+    assert_eq!(
+        faults.writes.load(Ordering::SeqCst),
+        0,
+        "neither handed over"
+    );
+    assert!(
+        tablet.drafts("json").is_empty(),
+        "neither draft written yet"
+    );
+
+    faults.in_a_round.store(true, Ordering::SeqCst);
+    let left = std::thread::spawn({
+        let live = Arc::clone(&live);
+        move || live.suspend()
+    });
+    until("the first page hands its edit over", || {
+        faults.writes.load(Ordering::SeqCst) == 1
+    });
+    let while_blocked: Vec<Value> = tablet
+        .drafts("json")
+        .into_iter()
+        .map(|path| serde_json::from_slice(&std::fs::read(path).expect("reads")).expect("json"))
+        .collect();
+    faults.in_a_round.store(false, Ordering::SeqCst);
+    left.join().expect("left");
+
+    assert_eq!(
+        while_blocked.len(),
+        2,
+        "both open pages must have drafts on disk before either waits on mutate"
+    );
+    let text_of = |drafts: &[Value], entry_id: &str| -> String {
+        drafts
+            .iter()
+            .find(|draft| draft["entry_id"].as_str() == Some(entry_id))
+            .and_then(|draft| draft["text"].as_str())
+            .expect("draft for page")
+            .to_owned()
+    };
+    once(&text_of(&while_blocked, PAGE), "words on page one.");
+    once(&text_of(&while_blocked, PAGE_TWO), "words on page two.");
+
+    let after: Vec<Value> = tablet
+        .drafts("json")
+        .into_iter()
+        .map(|path| serde_json::from_slice(&std::fs::read(path).expect("reads")).expect("json"))
+        .collect();
+    assert_eq!(after.len(), 2);
+    for entry_id in [PAGE, PAGE_TWO] {
+        let draft = after
+            .iter()
+            .find(|draft| draft["entry_id"].as_str() == Some(entry_id))
+            .expect("draft after suspend");
+        assert_eq!(draft["commits"].as_array().map(Vec::len), Some(1));
+        assert_eq!(draft["sent"].as_array().map(Vec::len), Some(1));
+    }
+}
+
+/// Shared harness for edits arriving on one open page between Pass 1 (`suspend_draft`) and Pass 2
+/// (`suspend_push`) of [`LiveRegistry::suspend`] while another page is blocked in `mutate`.
+async fn interleaved_edit_between_suspend_passes(flush_interleaved: bool) {
+    let server_1 = LiveTestServer::start("alpha");
+    let server_2 = LiveTestServer::start("beta");
+    server_1.add_file(PAGE, A_PAGE);
+    server_2.add_file(PAGE, A_PAGE);
+    let tablet_1 = Tablet::new(&server_1, "person-a", "tab-1");
+    let tablet_2 = Tablet::new(&server_2, "person-a", "tab-2");
+    let (source_1, faults_1, _world_1) = with_faults(tablet_1.source(&server_1));
+    let (source_2, faults_2, _world_2) = with_faults(tablet_2.source(&server_2));
+    let live: Arc<LiveRegistry> = Arc::default();
+    let binding = |domain: &str, source: &Source, layout: Layout| FilesBinding {
+        server: SERVER.to_owned(),
+        domain: domain.to_owned(),
+        open: Arc::new({
+            let source = source.clone();
+            move || {
+                Files::new(SERVER, source.clone(), None, &layout).map_err(|error| error.to_string())
+            }
+        }),
+    };
+    let module = FilesModule::new(vec![
+        binding("alpha", &source_1, tablet_1.layout()),
+        binding("beta", &source_2, tablet_2.layout()),
+    ])
+    .over_live(Arc::clone(&live))
+    .editing();
+    let info = keeper_runtime::AppInfo {
+        version: "0.0.0".to_owned(),
+        build: "test".to_owned(),
+        snapshot_digest: String::new(),
+        module_digests: BTreeMap::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let local = Runtime::build(info, vec![Arc::new(module)])
+        .expect("the module starts")
+        .1;
+
+    let mut joined = Vec::new();
+    for domain in ["alpha", "beta"] {
+        let at = json!({"server": SERVER, "domain": domain});
+        let answer = local
+            .call("files.live_join", json!({"target": at, "entry_id": PAGE}))
+            .await
+            .expect("joins");
+        assert_eq!(answer["status"], "live");
+        let version = answer["doc_version"].as_u64().expect("version");
+        let end = u32::try_from(
+            answer["text"]
+                .as_str()
+                .expect("text")
+                .encode_utf16()
+                .count(),
+        )
+        .expect("length");
+        joined.push((domain, version, end));
+    }
+    assert_eq!(live.open(), 2);
+
+    if flush_interleaved {
+        // Stay Connected so the interleaved `flush: true` hits `OWED_GRACE` (skipping a draft on
+        // `Keep::Flushed`), while keeping the served row from advancing.
+        faults_1.row_stays_away(source_1.replica.as_ref(), PAGE, true);
+        faults_2.row_stays_away(source_2.replica.as_ref(), PAGE, true);
+    } else {
+        away_unseen(&server_1, &tablet_1, source_1.replica.as_ref());
+        away_unseen(&server_2, &tablet_2, source_2.replica.as_ref());
+    }
+
+    // Give both pages an initial unpushed edit so whichever page Pass 2 visits first blocks in
+    // `mutate()`, leaving the other guaranteed between Pass 1 and Pass 2.
+    let mut versions = BTreeMap::new();
+    let mut ends = BTreeMap::new();
+    for (domain, version, end) in joined {
+        let at = json!({"server": SERVER, "domain": domain});
+        let words = format!("<p>initial on {domain}.</p>\n");
+        let answer = local
+            .call(
+                "files.live_edit",
+                json!({
+                    "target": at,
+                    "entry_id": PAGE,
+                    "base_version": version,
+                    "client_edit_id": 1,
+                    "splices": [{"from": end, "to": end, "insert": words}],
+                    "flush": false,
+                }),
+            )
+            .await
+            .expect("first edit");
+        assert_eq!(answer["accepted"], true);
+        assert_eq!(answer["flushed"], false);
+        versions.insert(domain, answer["doc_version"].as_u64().expect("v2"));
+        ends.insert(
+            domain,
+            end + u32::try_from(words.encode_utf16().count()).expect("len"),
+        );
+    }
+
+    faults_1.in_a_round.store(true, Ordering::SeqCst);
+    faults_2.in_a_round.store(true, Ordering::SeqCst);
+    let left = std::thread::spawn({
+        let live = Arc::clone(&live);
+        move || live.suspend()
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while faults_1.writes.load(Ordering::SeqCst) == 0 && faults_2.writes.load(Ordering::SeqCst) == 0
+    {
+        assert!(Instant::now() < deadline, "one page enters Pass 2 mutate");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (first_faults, second_domain, second_tablet, second_faults) =
+        if faults_1.writes.load(Ordering::SeqCst) == 1 {
+            (&faults_1, "beta", &tablet_2, &faults_2)
+        } else {
+            (&faults_2, "alpha", &tablet_1, &faults_1)
+        };
+    assert_eq!(
+        second_faults.writes.load(Ordering::SeqCst),
+        0,
+        "second page has not entered Pass 2 yet"
+    );
+
+    let read_draft = |tablet: &Tablet| -> String {
+        let drafts = tablet.drafts("json");
+        assert_eq!(drafts.len(), 1, "one draft for second page");
+        let draft: Value =
+            serde_json::from_slice(&std::fs::read(&drafts[0]).expect("reads")).expect("json");
+        draft["text"].as_str().expect("text").to_owned()
+    };
+
+    let at_b = json!({"server": SERVER, "domain": second_domain});
+    let version_b = versions[second_domain];
+    let end_b = ends[second_domain];
+    let interleaved = if flush_interleaved {
+        "<p>interleaved trace b.</p>\n"
+    } else {
+        "<p>interleaved trace a.</p>\n"
+    };
+    if !flush_interleaved {
+        // Flush the first edit on the second page so `last_edit_at` resets to `None` and the
+        // interleaved `flush: false` edit cannot trip the 250 ms coalesce window under load.
+        second_faults.in_a_round.store(false, Ordering::SeqCst);
+        let flush_first = local
+            .call(
+                "files.live_edit",
+                json!({
+                    "target": at_b,
+                    "entry_id": PAGE,
+                    "base_version": version_b,
+                    "client_edit_id": 2,
+                    "splices": [],
+                    "flush": true,
+                }),
+            )
+            .await
+            .expect("flush first edit");
+        assert_eq!(flush_first["accepted"], true);
+        assert_eq!(flush_first["flushed"], true);
+        assert_eq!(second_faults.writes.load(Ordering::SeqCst), 1);
+        second_faults.in_a_round.store(true, Ordering::SeqCst);
+    } else {
+        second_faults.in_a_round.store(false, Ordering::SeqCst);
+    }
+    let answer = local
+        .call(
+            "files.live_edit",
+            json!({
+                "target": at_b,
+                "entry_id": PAGE,
+                "base_version": version_b,
+                "client_edit_id": 3,
+                "splices": [{"from": end_b, "to": end_b, "insert": interleaved}],
+                "flush": flush_interleaved,
+            }),
+        )
+        .await
+        .expect("interleaved edit");
+    assert_eq!(answer["accepted"], true);
+    assert_eq!(answer["flushed"], flush_interleaved);
+    assert!(
+        !read_draft(second_tablet).contains(interleaved),
+        "interleaved edit (flush={flush_interleaved}) must not have written a draft yet"
+    );
+
+    first_faults.in_a_round.store(false, Ordering::SeqCst);
+    if !flush_interleaved {
+        until("second page enters Pass 2 mutate", || {
+            second_faults.writes.load(Ordering::SeqCst) == 2
+        });
+        let text_while_b_blocked = read_draft(second_tablet);
+        second_faults.in_a_round.store(false, Ordering::SeqCst);
+        left.join().expect("left");
+        once(&text_while_b_blocked, interleaved);
+    } else {
+        left.join().expect("left");
+        assert_eq!(
+            second_faults.writes.load(Ordering::SeqCst),
+            1,
+            "only the interleaved flush pushed; Pass 2 sends no extra commit"
+        );
+        once(&read_draft(second_tablet), interleaved);
+    }
+}
+
+/// Trace A: an unflushed edit arriving on Session B between Pass 1 and Pass 2 has its draft
+/// written by `suspend_push` before Session B can block in `mutate()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unflushed_edit_between_suspend_passes_is_kept_before_push() {
+    interleaved_edit_between_suspend_passes(false).await;
+}
+
+/// Trace B: an edit flushed on Session B while `LinkState::Connected` within `OWED_GRACE` between
+/// Pass 1 and Pass 2 leaves `pending_local_edits == false`, yet `suspend_push` still writes its
+/// draft before `LiveRegistry::suspend()` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flushed_edit_within_grace_between_suspend_passes_is_kept() {
+    interleaved_edit_between_suspend_passes(true).await;
+}
+
 /// What the disk once showed stays known: the app is left a second time, with more typed, and now
 /// the disk does not answer. The draft from then on names what was typed since, and not the act that
 /// was seen to have arrived; also where everything had, and no draft was left.
@@ -3104,6 +3511,10 @@ struct Both {
 struct Faults {
     /// Nothing can be written into the outbox.
     no_writes: AtomicBool,
+    /// The replica is in a round that its server does not answer: a write waits for the end of it.
+    in_a_round: AtomicBool,
+    /// How many writes were asked for.
+    writes: AtomicUsize,
     /// What waits in the outbox cannot be read.
     no_outbox: AtomicBool,
     /// The server took a commit, and its row has not come back.
@@ -3157,6 +3568,10 @@ impl Both {
 
 impl Replica for Both {
     fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.faults.writes.fetch_add(1, Ordering::SeqCst);
+        while self.faults.in_a_round.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Faults::check(&self.faults.no_writes)?;
         self.live.mutate(ops)
     }

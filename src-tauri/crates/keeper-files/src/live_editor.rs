@@ -2944,17 +2944,51 @@ impl LiveSession {
         }
     }
 
-    /// The app is being left and may be killed: everything typed goes into the outbox, and what
-    /// the server has not taken is kept as a draft, both on the disk when this returns.
+    /// The app is being left and may be killed: what the server has not taken is kept as a draft,
+    /// and everything typed goes into the outbox, both on the disk when this returns. The draft
+    /// goes first. A replica in the middle of a round takes an edit only after it, and a server
+    /// that does not answer makes that longer than a phone gives an app that was left.
     pub fn suspend(&mut self) {
+        self.suspend_draft();
+        self.suspend_push();
+    }
+
+    /// Pass 1 of [`Self::suspend`]: keep the draft on disk without waiting on the replica's writer
+    /// thread.
+    pub(crate) fn suspend_draft(&mut self) {
         if self.is_departed_or_closed() {
             if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
                 self.close_departed();
             }
             return;
         }
-        let _ = self.push(Vec::new());
         self.keep_owed(Keep::Now);
+    }
+
+    /// Pass 2 of [`Self::suspend`]: hand any pending local edits over to the outbox and refresh
+    /// the draft so it names the new commit. If another edit arrived after Pass 1 released this
+    /// session's lock, keep its draft before blocking on `push()` (or before returning when that
+    /// edit flushed within `OWED_GRACE`).
+    pub(crate) fn suspend_push(&mut self) {
+        if self.is_departed_or_closed() {
+            if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+                self.close_departed();
+            }
+            return;
+        }
+        if !self
+            .draft_kept
+            .is_some_and(|(version, _)| version == self.doc_version)
+            && !self.everything_arrived()
+            && !self.all_seen_on_disk()
+        {
+            self.keep_owed(Keep::Now);
+        }
+        if self.pending_local_edits {
+            let _ = self.push(Vec::new());
+            // From here on it names the edit: whether that arrived is asked of its commit.
+            self.keep_owed(Keep::Now);
+        }
     }
 
     /// The app is in front again. The server may have closed the file meanwhile, and nobody
@@ -3371,6 +3405,8 @@ impl LiveSession {
             }
         }
         self.sent.push(edit);
+        // The draft on the disk does not name this commit yet.
+        self.draft_kept = self.draft_kept.map(|(_, at)| (0, at));
     }
 
     /// [`Self::sent_over_served`] as a draft has them; `text` is the session's now. While the server
