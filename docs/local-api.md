@@ -622,6 +622,14 @@ same, and so is `keeper-cli --state`, which runs in its own process. keeper's wi
   there; a folder that is listed, a file or a version that is asked for has a few more brought from
   the server. `files.ls` says in `unread` how many files of the folder it does not list for that,
   never which.
+- **A drive that is still being fetched is not told from.** While keeper knows that the server has
+  more of a domain than is on this device, it cannot tell which notes are marked. A call waits for the
+  rest for a few seconds and then answers `UNAVAILABLE` (`still_fetching`, retryable), which is no
+  answer about what the drive holds. It holds for that one domain, and across a restart in the middle
+  of a download. Where something is marked while a call is answered, it says `UNAVAILABLE`
+  (`marks_moved`). A server that cannot be reached is no sign of more: what was whole before is
+  answered from as ever. A stream says nothing meanwhile and goes on afterwards. keeper's window
+  waits for none of this.
 - **A change that touches a private note** (writing, moving, merging, untagging, deleting, restoring
   a private historical revision, creating a note inside a private vault role folder or destination
   folder or from a private explicit or default template, or moving a folder it lies in) is a

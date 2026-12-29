@@ -732,11 +732,17 @@ impl Files {
 
     /// The puts waiting for their commit, oldest first.
     pub fn pending(&self) -> Result<Vec<queue::Pending>, FilesError> {
-        let mut pending = self.queue.load()?;
-        if self.lesser {
-            pending.retain(|put| self.pending_is_visible(put));
+        let pending = self.queue.load()?;
+        if !self.lesser {
+            return Ok(pending);
         }
-        Ok(pending)
+        let mut kept = Vec::with_capacity(pending.len());
+        for put in pending {
+            if self.pending_is_visible(&put)? {
+                kept.push(put);
+            }
+        }
+        Ok(kept)
     }
 
     /// Whether a queued put may be surfaced through a restricted view.
@@ -744,15 +750,15 @@ impl Files {
     /// Checks replica metadata visibility and, for taggable filenames, verifies
     /// the actual queued bytes (without following symbolic links) fail-closed
     /// when the content is not yet known open under the shared tag rule.
-    pub(crate) fn pending_is_visible(&self, put: &queue::Pending) -> bool {
+    pub(crate) fn pending_is_visible(&self, put: &queue::Pending) -> Result<bool, FilesError> {
         if !self.lesser {
-            return true;
+            return Ok(true);
         }
         let Ok(place) = serde_json::to_value(put) else {
-            return false;
+            return Ok(false);
         };
-        if !self.source.replica.lets_out(&place) {
-            return false;
+        if !self.source.replica.lets_out(&place)? {
+            return Ok(false);
         }
         let (parent_id, name) = put.place();
         if let Ok(Some(parent)) = self.entry(parent_id) {
@@ -765,44 +771,50 @@ impl Files {
                 if !self
                     .source
                     .replica
-                    .lets_out(&serde_json::json!({ "drive": drive, "path": full_path }))
+                    .lets_out(&serde_json::json!({ "drive": drive, "path": full_path }))?
                 {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
         if !keeper_private::can_hold_a_tag(name) {
-            return self
+            return Ok(self
                 .door
                 .as_ref()
-                .is_none_or(|door| !door.is_content_known_private(&put.content_id));
+                .is_none_or(|door| !door.is_content_known_private(&put.content_id)));
         }
         let max_bytes = keeper_private::max_bytes_for(name);
         if put.size > max_bytes {
-            return false;
+            return Ok(false);
         }
-        match &put.body {
-            Some(queue::PendingBody::Source(source_path)) => self.source_bytes_are_open(
-                &put.drive,
-                source_path,
-                name,
-                &put.content_id,
-                max_bytes,
-            ),
-            Some(queue::PendingBody::Placement { .. }) | None => {
-                if self
-                    .door
-                    .as_ref()
-                    .is_some_and(|door| door.is_content_open(name, &put.content_id, Some(put.size)))
-                {
-                    return true;
+        let open =
+            match &put.body {
+                Some(queue::PendingBody::Source(source_path)) => self.source_bytes_are_open(
+                    &put.drive,
+                    source_path,
+                    name,
+                    &put.content_id,
+                    max_bytes,
+                ),
+                Some(queue::PendingBody::Placement { .. }) | None => {
+                    if self.door.as_ref().is_some_and(|door| {
+                        door.is_content_open(name, &put.content_id, Some(put.size))
+                    }) {
+                        true
+                    } else if let Ok(cached) = self.cache.path(&put.content_id) {
+                        self.source_bytes_are_open(
+                            &put.drive,
+                            &cached,
+                            name,
+                            &put.content_id,
+                            max_bytes,
+                        )
+                    } else {
+                        false
+                    }
                 }
-                let Ok(cached) = self.cache.path(&put.content_id) else {
-                    return false;
-                };
-                self.source_bytes_are_open(&put.drive, &cached, name, &put.content_id, max_bytes)
-            }
-        }
+            };
+        Ok(open)
     }
 
     fn source_bytes_are_open(

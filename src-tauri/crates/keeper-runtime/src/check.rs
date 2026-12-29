@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use keeper_runtime_api::{
-    Bindings, Effect, Handler, Kind, Manifest, Module, OperationSpec, ProposalForm,
+    Bindings, Effect, Handler, Kind, Manifest, Module, OperationSpec, Private, ProposalForm, Scope,
 };
 
 use crate::error::StartError;
@@ -78,6 +78,16 @@ pub(crate) fn validate(
             // every follower tells the boundary from an event.
             if spec.kind == Kind::Stream && takes_the_boundary_key(&(spec.output)()) {
                 return Err(StartError::ReservedOutput {
+                    module: mod_id.to_string(),
+                    id: spec.id.to_string(),
+                });
+            }
+
+            if spec.scope == Scope::App
+                && matches!(spec.private, Private::LeavesOut | Private::Proposes)
+                && !crate::wire::APP_MULTI_PLACE.contains(&spec.id)
+            {
+                return Err(StartError::UnresolvedAppScope {
                     module: mod_id.to_string(),
                     id: spec.id.to_string(),
                 });

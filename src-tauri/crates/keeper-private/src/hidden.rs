@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use keeper_graph_protocol::private::{is_private, judge, Judged};
 use keeper_paths::names::name_fold;
+use sha2::{Digest as _, Sha256};
 
 use crate::judged::{Judgements, MOST, PANEL_MAX_BYTES};
 use crate::rows::{Entry, Rows, RowsMeta};
@@ -173,6 +174,43 @@ pub(crate) struct Hidden {
     pub(crate) of_entry: HashMap<String, Vec<String>>,
     /// Judgement-independent snapshot metadata shared from `Rows`.
     pub(crate) meta: Arc<RowsMeta>,
+}
+
+impl Hidden {
+    /// The sum of what is left out, each with its kind.
+    pub(crate) fn digest(&self) -> String {
+        let mut all: Vec<(u8, &str)> = Vec::new();
+        for (kind, ids) in [
+            (0, &self.nodes),
+            (1, &self.entries),
+            (2, &self.contents),
+            (3, &self.marks),
+            (4, &self.tags),
+            (5, &self.veiled),
+            (6, &self.rooms),
+        ] {
+            all.extend(ids.iter().map(|id| (kind, id.as_str())));
+        }
+        all.sort_unstable();
+        let mut sum = Sha256::new();
+        for (kind, id) in all {
+            sum.update([kind]);
+            sum.update(id.as_bytes());
+            sum.update([0]);
+        }
+        hex::encode(sum.finalize())
+    }
+
+    /// Whether all that `now` leaves out is left out here, too.
+    pub(crate) fn covers(&self, now: &Hidden) -> bool {
+        now.nodes.is_subset(&self.nodes)
+            && now.entries.is_subset(&self.entries)
+            && now.contents.is_subset(&self.contents)
+            && now.marks.is_subset(&self.marks)
+            && now.tags.is_subset(&self.tags)
+            && now.veiled.is_subset(&self.veiled)
+            && now.rooms.is_subset(&self.rooms)
+    }
 }
 
 /// What leads to what, by number.

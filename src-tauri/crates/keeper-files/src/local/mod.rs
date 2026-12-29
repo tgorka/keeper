@@ -2803,6 +2803,15 @@ impl Files {
             }
             Err(FilesError::Labelled(path)) => report.left_out.push(path),
             Err(FilesError::Storage(error)) => return Err(FilesError::Storage(error)),
+            Err(error)
+                if matches!(
+                    &error,
+                    FilesError::Replica(keeper_ports::ReplicaError::Remote { code, .. })
+                        if code == keeper_private::BEHIND
+                ) =>
+            {
+                return Err(error);
+            }
             Err(other) => report.failed.push((path, other.to_string())),
         }
         Ok(())
@@ -2841,8 +2850,18 @@ impl Files {
             let rules = self.pin_rule_set(&drive.drive)?;
             let mut roots: Vec<String> = drive_pins;
             if !rules.is_empty() {
-                if let Ok(found) = self.drive(&drive.drive) {
-                    roots = vec![found.root_id];
+                match self.drive(&drive.drive) {
+                    Ok(found) => roots = vec![found.root_id],
+                    Err(error)
+                        if matches!(
+                            &error,
+                            FilesError::Replica(keeper_ports::ReplicaError::Remote { code, .. })
+                                if code == keeper_private::BEHIND
+                        ) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => {}
                 }
             }
             for id in roots {
@@ -3437,7 +3456,7 @@ impl Files {
                 "drive": drive,
                 "entry_id": row.entry_id,
                 "content_id": row.content_id,
-            })) {
+            }))? {
                 continue;
             }
             let Ok((entry_drive, path)) = self.path_of(&entry) else {
@@ -3447,7 +3466,7 @@ impl Files {
                 || !self
                     .source
                     .replica
-                    .lets_out(&serde_json::json!({ "drive": drive, "path": path }))
+                    .lets_out(&serde_json::json!({ "drive": drive, "path": path }))?
             {
                 continue;
             }
@@ -3480,7 +3499,7 @@ impl Files {
                     "entry_id": entry_id,
                     "path": path,
                     "content_id": entry.content_id,
-                }))
+                }))?
             {
                 continue;
             }
@@ -3508,7 +3527,7 @@ impl Files {
             "entry_id": pinned.entry.entry.id,
             "path": pinned.entry.path,
             "content_id": pinned.entry.entry.content_id,
-        })) {
+        }))? {
             return Ok(None);
         }
         if pinned.entry.entry.kind == Kind::File
@@ -3528,7 +3547,7 @@ impl Files {
                 && self
                     .source
                     .replica
-                    .lets_out(&serde_json::json!({ "sentence": reason }))
+                    .lets_out(&serde_json::json!({ "sentence": reason }))?
             {
                 failed.push((path, reason));
             }
@@ -3582,7 +3601,7 @@ impl Files {
             if !self
                 .source
                 .replica
-                .lets_out(&serde_json::json!({ "sentence": sentence }))
+                .lets_out(&serde_json::json!({ "sentence": sentence }))?
             {
                 release.sentence = None;
             }
@@ -3601,7 +3620,7 @@ impl Files {
         if !self
             .source
             .replica
-            .lets_out(&serde_json::json!({ "drive": drive, "path": path }))
+            .lets_out(&serde_json::json!({ "drive": drive, "path": path }))?
         {
             return Ok(false);
         }
@@ -3620,7 +3639,7 @@ impl Files {
         let Ok(value) = serde_json::to_value(refusal) else {
             return Ok(false);
         };
-        if !self.source.replica.lets_out(&value) {
+        if !self.source.replica.lets_out(&value)? {
             return Ok(false);
         }
         let path = match refusal {

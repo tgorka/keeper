@@ -2073,9 +2073,9 @@ impl Files {
 
     /// Whether a local row (`seen`, `unsure`, or `held`) may be shown through a
     /// restricted view.
-    fn seen_is_visible(&self, seen: &Seen, include_content: bool) -> bool {
+    fn seen_is_visible(&self, seen: &Seen, include_content: bool) -> Result<bool, FilesError> {
         if !self.lesser {
-            return true;
+            return Ok(true);
         }
         let mut place = serde_json::Map::new();
         place.insert("drive".to_owned(), json!(seen.drive));
@@ -2086,7 +2086,7 @@ impl Files {
         if include_content && !seen.content_id.is_empty() {
             place.insert("content_id".to_owned(), json!(seen.content_id));
         }
-        self.source.replica.lets_out(&Value::Object(place))
+        Ok(self.source.replica.lets_out(&Value::Object(place))?)
     }
 
     /// Open the regular file at `path` below `bound` once without following
@@ -2195,7 +2195,7 @@ impl Files {
         if hold.why == HeldWhy::Unread {
             return Ok(false);
         }
-        if !self.seen_is_visible(&hold.file, true) {
+        if !self.seen_is_visible(&hold.file, true)? {
             return Ok(false);
         }
         match hold.why {
@@ -2221,7 +2221,7 @@ impl Files {
         if !self.lesser {
             return Ok(true);
         }
-        if !self.seen_is_visible(seen, true) {
+        if !self.seen_is_visible(seen, true)? {
             return Ok(false);
         }
         self.local_disk_is_open(&seen.drive, &seen.path, seen.size)
@@ -2241,7 +2241,7 @@ impl Files {
         if !self
             .source
             .replica
-            .lets_out(&json!({ "drive": drive, "path": target }))
+            .lets_out(&json!({ "drive": drive, "path": target }))?
         {
             return Err(FilesError::Private);
         }
@@ -2392,7 +2392,7 @@ impl Files {
                 if !self
                     .source
                     .replica
-                    .lets_out(&json!({ "drive": drive, "path": target }))
+                    .lets_out(&json!({ "drive": drive, "path": target }))?
                 {
                     return Err(FilesError::Private);
                 }

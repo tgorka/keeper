@@ -713,7 +713,7 @@ pub fn op_error(error: &FilesError) -> OpError {
             ErrorCode::Unavailable
         }
         FilesError::Replica(ReplicaError::Remote { code, .. })
-            if code == keeper_private::UNREAD =>
+            if code == keeper_private::UNREAD || code == keeper_private::BEHIND =>
         {
             ErrorCode::Unavailable
         }
@@ -735,6 +735,11 @@ pub fn op_error(error: &FilesError) -> OpError {
     let detail = match error {
         FilesError::Replica(ReplicaError::Rejected { code, message })
             if code == keeper_private::CODE =>
+        {
+            message.clone()
+        }
+        FilesError::Replica(ReplicaError::Remote { code, message, .. })
+            if code == keeper_private::BEHIND =>
         {
             message.clone()
         }
@@ -1346,7 +1351,7 @@ fn told_of(
             return Vec::new();
         }
     }
-    told.retain(|answer| view.source.replica.lets_out(answer));
+    told.retain(|answer| view.source.replica.lets_out(answer).unwrap_or(false));
     told
 }
 
@@ -1412,6 +1417,13 @@ fn call_read_flushing(
             }
         }
         (Err(e), has_cleanups) => {
+            if matches!(
+                &e,
+                FilesError::Replica(ReplicaError::Remote { code, .. })
+                    if code == keeper_private::BEHIND
+            ) {
+                return Err(op_error(&e));
+            }
             if !matches!(has_cleanups, Ok(false)) {
                 let _ = maintenance.flush();
             }
@@ -1475,17 +1487,30 @@ impl For {
         match asked {
             Asked::Nothing => {}
             Asked::Folder(at) => {
-                let folder = files
-                    .resolve(at)
-                    .ok()
-                    .filter(|entry| entry.kind == Kind::Dir);
-                let count = folder.and_then(|folder| {
-                    let server = &files.at().server;
-                    door.unread_in(server, &files.source, Some(&folder.id)).ok()
-                });
-                unread = count
-                    .filter(|count| *count > 0)
-                    .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
+                let raw = files.source.clone();
+                let behind = files.view_behind(door);
+                let folder = match behind.resolve(at) {
+                    Ok(entry) if entry.kind == Kind::Dir => Some(entry),
+                    Err(FilesError::Replica(error)) if matches!(&error, ReplicaError::Remote { code, .. } if code == keeper_private::BEHIND) =>
+                    {
+                        return Err(op_error(&FilesError::Replica(error)));
+                    }
+                    _ => None,
+                };
+                if let Some(folder) = folder {
+                    let server = &behind.at().server;
+                    match door.unread_in(server, &raw, Some(&folder.id)) {
+                        Ok(count) if count > 0 => {
+                            unread = Some(u32::try_from(count).unwrap_or(u32::MAX));
+                        }
+                        Err(error) if matches!(&error, ReplicaError::Remote { code, .. } if code == keeper_private::BEHIND) =>
+                        {
+                            return Err(op_error(&FilesError::Replica(error)));
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok((Some(behind), unread));
             }
             Asked::Versions(pairs) => {
                 for (at, first) in pairs {
@@ -1534,9 +1559,18 @@ fn admit_historical_revisions(
     at: &Target,
     first: &[String],
 ) -> Result<(), OpError> {
+    door.ensure_settled(&files.at().server, &files.source)
+        .map_err(|error| op_error(&FilesError::Replica(error)))?;
     let entry = match files.file_ever(at) {
         Ok(entry) => entry,
         Err(error) => {
+            if matches!(
+                &error,
+                FilesError::Replica(ReplicaError::Remote { code, .. })
+                    if code == keeper_private::BEHIND
+            ) {
+                return Err(op_error(&error));
+            }
             tracing::debug!(code = %code_of(&error), "files: older versions were not read");
             return Ok(());
         }
@@ -1544,6 +1578,13 @@ fn admit_historical_revisions(
     let history = match files.versions_and_revisions(&entry, first) {
         Ok(found) => found,
         Err(error) => {
+            if matches!(
+                &error,
+                FilesError::Replica(ReplicaError::Remote { code, .. })
+                    if code == keeper_private::BEHIND
+            ) {
+                return Err(op_error(&error));
+            }
             tracing::debug!(code = %code_of(&error), "files: older versions were not read");
             if !first.is_empty() {
                 return Err(op_error(&error));
@@ -1649,13 +1690,26 @@ async fn opened<F>(
 where
     F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
 {
+    opened_asked(bindings, target, whom, Asked::Nothing, verb).await
+}
+
+async fn opened_asked<F>(
+    bindings: &Arc<Vec<FilesBinding>>,
+    target: DomainTarget,
+    whom: For,
+    asked: Asked,
+    verb: F,
+) -> Result<Value, OpError>
+where
+    F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
+{
     let bindings = Arc::clone(bindings);
     tokio::task::spawn_blocking(move || {
         let binding = chosen(&bindings, &target)?;
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
-        let (files, _) = whom.open(files, &Asked::Nothing)?;
+        let (files, _) = whom.open(files, &asked)?;
         verb(&files)
     })
     .await
@@ -1925,16 +1979,37 @@ impl Module for FilesModule {
                             return Err(context_unavailable());
                         })?
                         tokio::task::spawn_blocking(move || {
-                            let input: $input = $decode(raw)?;
-                            let binding = chosen(&held, &input.target).ok()?;
-                            let files = (binding.open)().ok()?;
-                            let (files, _) = whom.open(files, &Asked::Nothing).ok()?;
-                            query(&files, &input)
+                            let input: $input = $decode(raw).ok_or_else(context_unavailable)?;
+                            let binding =
+                                chosen(&held, &input.target).map_err(|_| context_unavailable())?;
+                            let files = (binding.open)().map_err(|_| context_unavailable())?;
+                            let gated = whom.0.is_some();
+                            let (files, _) = match whom.open(files, &Asked::Nothing) {
+                                Ok(opened) => opened,
+                                Err(err) if err.reason == keeper_private::BEHIND => return Err(err),
+                                Err(_) => return Err(context_unavailable()),
+                            };
+                            if gated && files.source.replica.arrears().behind {
+                                return Err(OpError::new(
+                                    ErrorCode::Unavailable,
+                                    keeper_private::BEHIND,
+                                    keeper_private::BEHIND_SENTENCE,
+                                ));
+                            }
+                            match query(&files, &input) {
+                                Some(value) => Ok(value),
+                                None if gated && files.source.replica.arrears().behind => {
+                                    Err(OpError::new(
+                                        ErrorCode::Unavailable,
+                                        keeper_private::BEHIND,
+                                        keeper_private::BEHIND_SENTENCE,
+                                    ))
+                                }
+                                None => Err(context_unavailable()),
+                            }
                         })
                         .await
-                        .ok()
-                        .flatten()
-                        .ok_or_else(context_unavailable)
+                        .map_err(|_| context_unavailable())?
                     }
                 });
             }};
@@ -2077,7 +2152,8 @@ impl Module for FilesModule {
             }
         });
         // A wire caller may not directly restore a private or unreadable
-        // historical revision of a currently open file.
+        // historical revision of a currently open file; both `files.restore`
+        // and `files.copy` read history through `Door` for non-local callers.
         let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.restore",
@@ -2100,6 +2176,7 @@ impl Module for FilesModule {
                                 &at,
                                 std::slice::from_ref(&input.revision),
                             )?;
+                            return versions::restore(&files.view_behind(&door), &input);
                         }
                         versions::restore(files, &input)
                     })
@@ -2107,7 +2184,26 @@ impl Module for FilesModule {
                 }
             },
         );
-        bind!(write, Write, "files.copy", CopyInput, versions::copy);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
+        bindings.write(
+            "files.copy",
+            move |ctx: CallContext<Write>, input: CopyInput| {
+                let (held, door) = (Arc::clone(&held), door.clone());
+                let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
+                async move {
+                    let target = input.target.clone();
+                    blocking(&held, target, run_round, whom, move |files| {
+                        if wire {
+                            versions::copy(&files.view_behind(&door), &input)
+                        } else {
+                            versions::copy(files, &input)
+                        }
+                    })
+                    .await
+                }
+            },
+        );
         bind_read!(
             "files.old_versions",
             OldVersionsInput,
@@ -7091,5 +7187,75 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.reason, keeper_private::CODE);
         assert_eq!(err.detail, keeper_private::SENTENCE);
+    }
+
+    /// `Caller::Local` context calls keep working while a drive is behind; wire
+    /// callers receive `still_fetching`.
+    #[tokio::test]
+    async fn local_context_check_succeeds_while_behind_and_wire_is_refused() {
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::Door as WireDoor;
+        use keeper_testkit::scripted::Scripted;
+        use keeper_testkit::tables::Tables;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::Ordering;
+
+        let tables = Arc::new(Tables::new());
+        tables.is_behind.store(true, Ordering::SeqCst);
+        let remote = Arc::new(Scripted::new(Arc::clone(&tables) as _));
+        let yes = json!({"allowed": true});
+        remote.set_answer(
+            "files.context_check:",
+            vec![yes.as_object().expect("object").clone()],
+        );
+        let server = "https://example.test";
+        let domain = "work";
+        let state = tempfile::tempdir().expect("state");
+        let state_path = state.path().to_path_buf();
+        let remote_for_open = Arc::clone(&remote);
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(move || {
+                let source = Source {
+                    database: domain.to_owned(),
+                    replica: Arc::clone(&remote_for_open) as _,
+                    actor: "owner".to_owned(),
+                    client: "device".to_owned(),
+                };
+                Files::new(server, source, None, &crate::Layout::under(&state_path))
+                    .map_err(|e| e.to_string())
+            }),
+        }]);
+        let door = module.door(Some(&state.path().join("private.db")));
+        let module = module.behind(door);
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_rt, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+        let input = json!({
+            "target": {"server": server, "domain": domain},
+            "execution_id": "run",
+            "entry_id": "entry",
+            "revision": "1",
+            "content_id": format!("sha256:{:x}", Sha256::digest(b"text")),
+        });
+        let ok = local
+            .call("files.context_check", input.clone())
+            .await
+            .expect("Caller::Local context_check must not be blocked while behind");
+        assert_eq!(ok, yes);
+        let err = local
+            .relayed(Relayed::Wire(WireDoor::Cli), "files.context_check", input)
+            .await
+            .expect_err("Caller::Wire context_check must refuse while behind");
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert_eq!(err.reason, keeper_private::BEHIND);
     }
 }

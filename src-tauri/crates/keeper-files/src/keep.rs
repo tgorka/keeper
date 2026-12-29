@@ -452,6 +452,15 @@ impl Files {
                 (Some(seen), _) if seen.drive == drive => seen.path,
                 (_, Some(entry)) => match self.path_of(entry) {
                     Ok((at, path)) if at == drive => path,
+                    Err(error)
+                        if matches!(
+                            &error,
+                            FilesError::Replica(keeper_ports::ReplicaError::Remote { code, .. })
+                                if code == keeper_private::BEHIND
+                        ) =>
+                    {
+                        return Err(error);
+                    }
                     _ => continue,
                 },
                 _ => continue,
