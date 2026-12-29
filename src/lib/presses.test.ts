@@ -45,7 +45,7 @@ it("forgets what was held once the window itself is left", () => {
   expect(heldSince(Date.now())).toBe(false);
 });
 
-it("asks of a pointer's click when it was made, and of nothing that is held", () => {
+it("asks of a click when it was made, and of a pointer's nothing that is held", () => {
   const movedAt = Date.now();
   const made = performance.now() + 20;
   fireEvent.pointerDown(document.body, { pointerId: 7 });
@@ -61,5 +61,8 @@ it("asks of a pointer's click when it was made, and of nothing that is held", ()
   expect(meantForAnother(movedAt)).toBe(true);
   fireEvent.pointerUp(document.body, { pointerId: 7 });
   vi.advanceTimersByTime(RIPE_MS);
-  expect(meantForAnother(movedAt, { detail: 0, timeStamp: made })).toBe(false);
+  // A key's click is of when the hand made it too, however late a busy page hears it.
+  expect(meantForAnother(movedAt, { detail: 0, timeStamp: made })).toBe(true);
+  expect(meantForAnother(movedAt, { detail: 0, timeStamp: made + RIPE_MS })).toBe(false);
+  expect(meantForAnother(movedAt, { detail: 0, timeStamp: 0 })).toBe(false);
 });

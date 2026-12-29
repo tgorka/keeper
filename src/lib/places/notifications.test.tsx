@@ -41,6 +41,7 @@ import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { proposedChangesStore, resetChangesForTest } from "@/lib/stores/proposed-changes";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import {
   askedTextsStore,
@@ -56,6 +57,7 @@ import {
   studyFixture,
 } from "../../../dev/proposed-texts-fixture";
 import { docFixture, placesPort } from "../../../dev/river-places-fixture";
+import { waiting } from "./changes";
 import { NO_SOURCE } from "./device-source";
 import type { NoticeSignals } from "./notices";
 import { NotificationsPlace, notificationsVm, SEEN_NOTE } from "./notifications";
@@ -396,6 +398,40 @@ describe("NotificationsPlace", () => {
     expect(rows()).toEqual([["An agent asks: ask a1", false]]);
     act(() => approve([approval("a1", "s1"), approval("a3", "s3")]));
     expect(place()?.reading.text).toBe("1 new");
+  });
+
+  it("says the number of changes that the Changes stone says: without one decided here, with one nobody confirmed", async () => {
+    const change = (proposalId: string) =>
+      ({
+        proposalId,
+        revision: "1",
+        status: "open",
+        domain: "tgdrive",
+        madeAtMs: 1,
+      }) as WireProposalVm;
+    const entries = ["p1", "p2", "p3"].map(change);
+    vi.mocked(wireProposalsSubscribe).mockImplementation(async (hear) => {
+      hear({ entries });
+      return "changes";
+    });
+    render(<NotificationsPlace kept={placesPort([], docFixture())} />);
+    await later(0);
+    const says = () => rows()?.map(([title]) => title);
+    expect(says()).toContain("3 changes wait for you");
+    const answer = (confirmed: "yes" | "coming") => ({ decision: "approve" as const, confirmed });
+    act(() =>
+      proposedChangesStore.setState({
+        decided: { "p1/1": answer("yes"), "p2/1": answer("coming") },
+      }),
+    );
+    expect(says()).toContain("2 changes wait for you");
+    expect(
+      waiting({
+        proposals: { value: { entries }, failed: null },
+        answers: proposedChangesStore.getState(),
+      }),
+    ).toHaveLength(2);
+    act(() => resetChangesForTest());
   });
 
   it("answers a sentence when keeper would not keep it", async () => {

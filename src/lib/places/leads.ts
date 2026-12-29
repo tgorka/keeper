@@ -5,9 +5,10 @@
  */
 import type { PlaceTarget } from "@/components/graph-journey/places/contract";
 import { goToView } from "@/lib/go-to-view";
+import { openChange } from "@/lib/open-change";
 import { openDraft } from "@/lib/open-draft";
 import { openEntry } from "@/lib/open-entry";
-import { openChanges, openProposedTexts, openSetting } from "@/lib/open-setting";
+import { openProposedTexts, openSetting } from "@/lib/open-setting";
 import type { SettingsSectionId } from "@/lib/settings-categories";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import type { PrimaryView } from "@/lib/stores/primary-view";
@@ -19,8 +20,6 @@ export type Lead =
   | { to: "place"; id: string }
   | { to: "session"; database: string; sessionId: string }
   | { to: "section"; section: SettingsSectionId }
-  /** The changes a program proposed, at the first of these that is open. */
-  | { to: "changes"; ids: readonly string[] }
   /** Where the texts a model proposed for a folder are read and decided (E02-REQ-06, D-85). */
   | {
       to: "texts";
@@ -32,6 +31,8 @@ export type Lead =
     }
   /** Where a program's draft is read whole and sent; with no id, where all that wait are. */
   | { to: "drafts"; id: string | null }
+  /** Where a proposed change is read whole and decided; with no id, where all that wait are. */
+  | { to: "changes"; id: string | null }
   | { to: "files"; domain: string; drive: string; folder: string; entryId: string }
   | { to: "view"; view: PrimaryView };
 
@@ -47,14 +48,14 @@ function open(lead: Exclude<Lead, { to: "node" | "file" | "place" }>): void {
     case "section":
       openSetting(lead.section);
       return;
-    case "changes":
-      openChanges(lead.ids);
-      return;
     case "texts":
       openProposedTexts(lead);
       return;
     case "drafts":
       openDraft(lead.id);
+      return;
+    case "changes":
+      openChange(lead.id);
       return;
     case "files": {
       const { domain, drive, folder, entryId } = lead;

@@ -4,4 +4,9 @@ import type { WireProposalVm } from "./WireProposalVm";
 /**
  * The list (`wire_proposals_subscribe`'s channel).
  */
-export type WireProposalsVm = { entries: Array<WireProposalVm>, };
+export type WireProposalsVm = { entries: Array<WireProposalVm>, 
+/**
+ * Why the list could not be read just now; `entries` are the last that
+ * were.
+ */
+failed?: string, };

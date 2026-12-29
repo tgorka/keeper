@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toCompanionSettings } from "@/components/agents-inside/settings-door";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { openCompanionSettings } from "@/components/workspace/companion-load";
+import { openChanges } from "@/lib/open-setting";
 import { riverFailureStore } from "@/lib/room/river-state";
 import { accountsStore } from "@/lib/stores/accounts";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
@@ -114,10 +115,9 @@ describe("leadTo (E02-REQ-05 & E02-REQ-06)", () => {
     expect(settingsUiStore.getState().reveal).toEqual({ section: "about", focusId: null });
   });
 
-  it("routes the changes that wait to the first of them, and asks for nothing where the person stays", () => {
+  it("routes openChanges to the first of them, and asks for nothing where the person stays", () => {
     const run = () => {
-      const target = leadTo({ to: "changes", ids: ["p1", "p2"] });
-      if (target.to === "elsewhere") target.run();
+      openChanges(["p1", "p2"]);
     };
     const release = holdViewDoor(() => {});
     try {
