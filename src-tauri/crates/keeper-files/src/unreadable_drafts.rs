@@ -896,7 +896,7 @@ pub fn save_unreadable_draft(
             if entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| keeper_paths::names::same_entry_folded(name, &out_name))
+                .is_ok_and(|name| keeper_paths::names::same_entry_folded(name, &out_name))
             {
                 return Err(FilesError::Exists(out_name));
             }
