@@ -2575,3 +2575,114 @@ fn refused_mention_and_reused_session_id_stay_isolated() {
     );
     assert!(view.not_sent.is_none());
 }
+
+#[test]
+fn sequential_refused_creations_and_split_pick_creation_stay_accurate() {
+    let w = world();
+    let current = now();
+    let at = current - 30_000;
+    let path = w._dir.path().join("alpha.sqlite");
+
+    // Two sequential refused top-level creations sharing the same session id at
+    // the exact same millisecond (first is older by journal seq, second is newer).
+    journal_refused_commit(
+        &path,
+        "c-seq-older",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.5", "title": "first attempt", "status": "open",
+                       "agent_actor": NIXIE, "parent_session": null,
+                       "created_at_ms": at, "last_activity_ms": at,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-seq-older", "session_id": "dev1.5",
+                       "page_key": sessions::page_key("dev1.5", &sessions::month(at)),
+                       "role": "person", "body": "first attempt body",
+                       "created_at_ms": at, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+    journal_refused_commit(
+        &path,
+        "c-seq-newer",
+        "hq.v3.not_allowed",
+        "denied",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.5", "title": "", "status": "open",
+                       "agent_actor": STEWARD, "parent_session": null,
+                       "created_at_ms": at, "last_activity_ms": at,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-seq-newer", "session_id": "dev1.5",
+                       "page_key": sessions::page_key("dev1.5", &sessions::month(at)),
+                       "role": "person", "body": "second attempt body",
+                       "created_at_ms": at, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+
+    let (view, _) = timeline::view(
+        &w.alpha,
+        "dev1.5",
+        &Opened::default(),
+        &HashMap::new(),
+        current,
+    )
+    .expect("newer refused creation opens");
+    let bodies: Vec<&str> = view.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(
+        bodies,
+        ["second attempt body"],
+        "an older refused creation at the same ms must not leak into the newer refused view"
+    );
+    assert_eq!(view.agent_actor, STEWARD);
+
+    // A 3-commit pick creation where the `sessions` commit succeeded (held in
+    // replica) and the separate `messages` commit was refused at the same ms.
+    w.alpha
+        .replica
+        .mutate(session("dev1.6", NIXIE, at, false, None))
+        .expect("pick creation session succeeded");
+    journal_refused_commit(
+        &path,
+        "c-pick-msg-refused",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "messages",
+            json!({"id": "m-pick-refused", "session_id": "dev1.6",
+                   "page_key": sessions::page_key("dev1.6", &sessions::month(at)),
+                   "role": "person", "body": "first message of split pick",
+                   "created_at_ms": at, "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    let (pick_view, newest) = timeline::view(
+        &w.alpha,
+        "dev1.6",
+        &Opened::default(),
+        &HashMap::new(),
+        current,
+    )
+    .expect("held split-pick session opens");
+    assert_eq!(newest, None);
+    assert_eq!(
+        pick_view
+            .messages
+            .iter()
+            .map(|m| m.body.as_str())
+            .collect::<Vec<_>>(),
+        ["first message of split pick"]
+    );
+}

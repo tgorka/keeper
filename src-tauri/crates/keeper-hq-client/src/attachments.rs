@@ -725,6 +725,31 @@ pub struct RefusedMessage {
     pub rejection: Rejection,
 }
 
+/// Which refused commits belong to the view asking for `session_id`'s
+/// refused messages.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RefusalScope<'a> {
+    /// An existing session held by the replica. Skips every commit that
+    /// carries a `sessions` creation row (`agent_actor`) — those belonged to
+    /// an earlier refused creation or `@mention` whose id was reused — and
+    /// applies the `session_created_ms` floor only when this replica holds a
+    /// refused creation commit for `session_id` (so cross-device clock skew
+    /// on ordinary sessions never hides a refused message).
+    ExistingSession { session_created_ms: i64 },
+    /// A refused top-level new conversation identified by its creation
+    /// commit. Includes that exact creation commit's message (never an older
+    /// refused creation sharing the same id) plus any separate refused
+    /// message commits written at or after `created_at_ms` (e.g. 3-commit
+    /// creation with a model/effort pick).
+    RefusedCreation {
+        commit_id: &'a str,
+        created_at_ms: i64,
+    },
+    /// Only separate refused message commits (no `sessions` creation row) at
+    /// or after `min_created_at_ms`.
+    SeparateMessages { min_created_at_ms: i64 },
+}
+
 /// The person's messages of `session_id` written on this device whose commit
 /// the server refused, its refusal standing and no older than 30 days: both
 /// plain messages and messages with files (each chip with its reason; a file
@@ -732,19 +757,39 @@ pub struct RefusedMessage {
 /// files *blocked* by it). Control rows and refused `@mention` child threads
 /// are never returned.
 pub fn refused_messages(source: &Source, session_id: &str, now_ms: i64) -> Vec<RefusedMessage> {
-    refused_messages_for(source, session_id, now_ms, true, None)
+    refused_messages_in(source, session_id, now_ms, None)
 }
 
-/// Like [`refused_messages`], with control over whether commits that also
-/// insert a `sessions` creation row (`agent_actor`) are included and a lower
-/// bound on `created_at_ms` so an earlier refused session whose id was later
-/// reused cannot leak its messages into a newer conversation.
+/// Like [`refused_messages`], narrowed by [`RefusalScope`] so reused session
+/// ids and sequential refused creations never leak messages across sessions.
 pub(crate) fn refused_messages_for(
     source: &Source,
     session_id: &str,
     now_ms: i64,
-    include_creations: bool,
-    min_created_at_ms: Option<i64>,
+    scope: RefusalScope<'_>,
+) -> Vec<RefusedMessage> {
+    refused_messages_in(source, session_id, now_ms, Some(scope))
+}
+
+fn has_refused_creation_for(source: &Source, session_id: &str) -> bool {
+    let Ok(commits) = source.replica.refused_commits("sessions") else {
+        return false;
+    };
+    commits.iter().any(|commit| {
+        commit.rows.iter().any(|(table, values)| {
+            table == "sessions"
+                && text(values, "id") == session_id
+                && opt_text(values, "agent_actor").is_some()
+                && text(values, "author_actor") == source.actor
+        })
+    })
+}
+
+fn refused_messages_in(
+    source: &Source,
+    session_id: &str,
+    now_ms: i64,
+    scope: Option<RefusalScope<'_>>,
 ) -> Vec<RefusedMessage> {
     let commits = match source.replica.refused_commits("messages") {
         Ok(commits) => commits,
@@ -752,6 +797,14 @@ pub(crate) fn refused_messages_for(
             tracing::debug!(database = %source.database, %error, "refused messages could not be read");
             return Vec::new();
         }
+    };
+    let min_created_at_ms = match scope {
+        Some(RefusalScope::ExistingSession { session_created_ms }) => {
+            has_refused_creation_for(source, session_id).then_some(session_created_ms)
+        }
+        Some(RefusalScope::RefusedCreation { created_at_ms, .. }) => Some(created_at_ms),
+        Some(RefusalScope::SeparateMessages { min_created_at_ms }) => Some(min_created_at_ms),
+        None => None,
     };
     let held = source.replica.upload_refusals();
     let refusals = UploadRefusals::new(&held);
@@ -766,13 +819,21 @@ pub(crate) fn refused_messages_for(
         if is_mention {
             continue;
         }
-        if !include_creations {
-            let is_creation = commit.rows.iter().any(|(table, values)| {
-                table == "sessions" && opt_text(values, "agent_actor").is_some()
-            });
-            if is_creation {
+        let is_creation = commit.rows.iter().any(|(table, values)| {
+            table == "sessions" && opt_text(values, "agent_actor").is_some()
+        });
+        match scope {
+            Some(RefusalScope::ExistingSession { .. } | RefusalScope::SeparateMessages { .. })
+                if is_creation =>
+            {
                 continue;
             }
+            Some(RefusalScope::RefusedCreation { commit_id, .. })
+                if is_creation && commit.commit_id != commit_id =>
+            {
+                continue;
+            }
+            _ => {}
         }
         let files: Vec<&Map<String, Value>> = commit
             .rows

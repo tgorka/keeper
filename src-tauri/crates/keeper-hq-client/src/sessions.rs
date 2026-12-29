@@ -701,6 +701,7 @@ fn title_write(source: &Source, id: &str, refused: &[RefusedCommit]) -> AgentSes
 /// refused, still standing and within the 30-day window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RefusedSession {
+    pub commit_id: String,
     pub id: String,
     pub title: String,
     pub agent_actor: String,
@@ -772,8 +773,9 @@ fn refused_sessions_from(
                         source,
                         &id,
                         now_ms,
-                        true,
-                        Some(created_at_ms),
+                        crate::attachments::RefusalScope::SeparateMessages {
+                            min_created_at_ms: created_at_ms,
+                        },
                     )
                     .into_iter()
                     .filter(|m| !text(&m.values, "body").trim().is_empty())
@@ -783,6 +785,7 @@ fn refused_sessions_from(
                 .unwrap_or_default()
         };
         out.push(RefusedSession {
+            commit_id: commit.commit_id.clone(),
             id,
             title,
             agent_actor,
@@ -811,9 +814,9 @@ pub(crate) fn refused_session(
         return None;
     }
     let commits = source.replica.refused_commits("sessions").ok()?;
-    refused_sessions_from(source, &commits, |_| false, now_ms)
+    refused_sessions_from(source, &commits, |id| id != session_id, now_ms)
         .into_iter()
-        .find(|session| session.id == session_id)
+        .next()
 }
 
 /// Rows for refused new conversations in `source`, to append to the list.

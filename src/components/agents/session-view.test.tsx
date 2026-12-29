@@ -1447,4 +1447,29 @@ describe("refused new conversation", () => {
     expect(screen.queryByRole("button", { name: /People/i })).toBeNull();
     expect(screen.queryByRole("group", { name: "Model and effort" })).toBeNull();
   });
+
+  it("shows the refusal note without the empty-session placeholder when no message was written", async () => {
+    const sentence = "Not sent. The agents server refused it: hq.v3.not_allowed: denied.";
+    render(
+      <TooltipProvider>
+        <SessionView target={{ database: "beta", sessionId: "refused.2" }} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(mock.view).not.toBeNull());
+    act(() =>
+      mock.view?.({
+        ...vm,
+        sessionId: "refused.2",
+        readOnly: true,
+        archived: false,
+        complete: true,
+        notSent: sentence,
+        note: sentence,
+        messages: [],
+        items: [],
+      }),
+    );
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+    expect(screen.queryByText("No messages in this session yet.")).toBeNull();
+  });
 });

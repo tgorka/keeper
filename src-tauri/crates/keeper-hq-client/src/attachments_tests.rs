@@ -1405,7 +1405,21 @@ fn a_plain_message_the_server_refused_stays_shown_in_place_with_its_text_and_sen
         "active",
     );
 
-    let (view, _) = timeline::view(
+    // A refused plain message newer than every held message must still appear
+    // in place without advancing `newest_ms` (which drives `mark_read`).
+    journal_refusal_detail(
+        dir.path(),
+        "c-newest-refused",
+        &[(
+            "messages",
+            plain_row("m-newest-refused", "dev1.1", "newer than held", at + 15),
+        )],
+        "sync.scope_revoked",
+        "scope revoked",
+        "active",
+    );
+
+    let (view, newest) = timeline::view(
         &alpha,
         "dev1.1",
         &Opened::default(),
@@ -1413,6 +1427,11 @@ fn a_plain_message_the_server_refused_stays_shown_in_place_with_its_text_and_sen
         at + 20,
     )
     .expect("a view");
+    assert_eq!(
+        newest,
+        Some(at + 10),
+        "refused messages must never advance newest_ms / read_until"
+    );
     let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -1422,9 +1441,22 @@ fn a_plain_message_the_server_refused_stays_shown_in_place_with_its_text_and_sen
             "m-forbidden",
             "m-other",
             "m-forbidden-other",
-            "m-after"
+            "m-after",
+            "m-newest-refused",
         ],
         "each plain refusal sits in its chronological place"
+    );
+    let item_ids: Vec<&str> = view
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            timeline::AgentTimelineItemVm::Message { message_id } => Some(message_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        item_ids, ids,
+        "timeline items place every refused message in chronological order"
     );
 
     let revoked = &view.messages[1];
@@ -1710,4 +1742,130 @@ fn an_old_or_resolved_refusal_is_not_shown() {
     .expect("a view");
     let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["m-exact-edge", "m-recent"]);
+}
+
+#[test]
+fn a_refused_message_held_in_an_earlier_unloaded_month_is_not_shown_twice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = open(dir.path());
+    let day = 86_400_000_i64;
+    // Two different calendar months separated by 10 days (still within the 30-day refusal window).
+    // 2026-11-28T00:00:00Z -> 2026-12-08T00:00:00Z.
+    let earlier_month = 1_795_824_000_000_i64;
+    let newer_month = earlier_month + 10 * day;
+    assert_ne!(sessions::month(earlier_month), sessions::month(newer_month));
+    seed_session(&alpha, "dev1.1", earlier_month - 1_000, false);
+
+    // Hold m-earlier in the earlier month, plus a later message in the newer
+    // month so the default 1-month window loads only the newer month.
+    let held_earlier = plain_row(
+        "m-earlier",
+        "dev1.1",
+        "already held last month",
+        earlier_month,
+    );
+    alpha
+        .replica
+        .mutate(vec![
+            upsert("messages", held_earlier.clone()),
+            upsert(
+                "messages",
+                plain_row("m-now", "dev1.1", "this month", newer_month),
+            ),
+        ])
+        .expect("held");
+    // Journal a standing refusal under the same id as the earlier-month row.
+    journal_refusal_detail(
+        dir.path(),
+        "c-earlier-dup",
+        &[("messages", held_earlier)],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+
+    let (view, _) = timeline::view(
+        &alpha,
+        "dev1.1",
+        &Opened::default(),
+        &Default::default(),
+        newer_month + 1_000,
+    )
+    .expect("a view");
+    let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["m-earlier", "m-now"],
+        "a refused message already held in an earlier month must not appear twice"
+    );
+    assert_eq!(view.messages[0].state, Some(AgentMessageStateVm::Waiting));
+}
+
+#[test]
+fn cross_device_clock_skew_does_not_hide_a_refused_message() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha = open(dir.path());
+    let at = 1_792_000_000_000_i64;
+    // Another device with a clock 5 s ahead created session `other.1`.
+    seed_session(&alpha, "other.1", at + 5_000, false);
+    let blob = sha256(b"skew-file");
+
+    // This device sends a plain message and an attachment message stamped
+    // earlier than `session.created_ms` by its own slightly slower clock.
+    journal_refusal_detail(
+        dir.path(),
+        "c-skew-plain",
+        &[(
+            "messages",
+            plain_row(
+                "m-skew-plain",
+                "other.1",
+                "plain under clock skew",
+                at + 1_000,
+            ),
+        )],
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+    );
+    journal_refusal_detail(
+        dir.path(),
+        "c-skew-attach",
+        &[
+            (
+                "messages",
+                plain_row(
+                    "m-skew-attach",
+                    "other.1",
+                    "file under clock skew",
+                    at + 2_000,
+                ),
+            ),
+            (
+                "attachments",
+                json!({"id": "a-skew", "session_id": "other.1", "message_id": "m-skew-attach",
+                       "blob_ref": format!(r#"{{"blobId":"{blob}","byteLength":9}}"#),
+                       "name": "skew.txt", "mime": "text/plain", "size": 9,
+                       "created_at_ms": at + 2_000, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+        "blob.too_large",
+        "too large",
+        "active",
+    );
+
+    let (view, _) = timeline::view(
+        &alpha,
+        "other.1",
+        &Opened::default(),
+        &Default::default(),
+        at + 10_000,
+    )
+    .expect("a view");
+    let ids: Vec<&str> = view.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["m-skew-plain", "m-skew-attach"],
+        "cross-device clock skew must not drop refused plain or attachment messages"
+    );
 }

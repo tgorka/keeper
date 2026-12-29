@@ -62,6 +62,11 @@ export function SessionRowMenu({
   const handedOff = useRef(false);
   const refused = row.titleWrite.state === "refused" ? row.titleWrite : null;
   useEffect(() => {
+    if (row.notSent !== undefined && editing) {
+      setEditing(false);
+    }
+  }, [row.notSent, editing]);
+  useEffect(() => {
     if (editing) focusEditor(input.current);
   }, [editing]);
   const beginEditing = () => {
@@ -102,6 +107,10 @@ export function SessionRowMenu({
               className="flex min-w-0 flex-wrap gap-2 border-b p-3"
               onSubmit={(event) => {
                 event.preventDefault();
+                if (row.notSent !== undefined) {
+                  finishEditing();
+                  return;
+                }
                 void run(async () => {
                   await agentSessionRename(row, title);
                   finishEditing();

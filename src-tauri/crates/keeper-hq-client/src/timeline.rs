@@ -73,9 +73,8 @@ pub enum AgentMessageStateVm {
     Sent,
     /// The agent's turn names it.
     Taken,
-    /// The server refused the commit that carried it (an attachment's
-    /// refusal, [`AgentAttachmentVm::sentence`]); nothing of it reached the
-    /// session.
+    /// The server refused the commit that carried it (a plain message or a
+    /// message with files); nothing of it reached the session.
     Refused,
 }
 
@@ -121,8 +120,9 @@ pub struct AgentMessageVm {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<AgentAttachmentVm>>", optional)]
     pub attachments: Vec<AgentAttachmentVm>,
-    /// A quiet line keeper says under this device's message: the note the
-    /// person was in was not sent with it (contract § 9.1a).
+    /// A quiet line keeper says under this device's message: why a plain
+    /// message was refused, or that the note the person was in was not sent
+    /// with it (contract § 9.1a).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub note: Option<String>,
@@ -659,6 +659,9 @@ pub fn view(
     for message in &mut messages {
         message.attachments = chips.remove(&message.id).unwrap_or_default();
     }
+    // Read-point advancement counts only messages actually in the replica,
+    // never a refused local write.
+    let newest_ms = messages.last().map(|m| m.created_at_ms);
     if !session.archived {
         refused(
             source,
@@ -666,11 +669,11 @@ pub fn view(
             &directory,
             &mut messages,
             now_ms,
-            false,
-            Some(session.created_ms),
+            attachments::RefusalScope::ExistingSession {
+                session_created_ms: session.created_ms,
+            },
         );
     }
-    let newest_ms = messages.last().map(|m| m.created_at_ms);
     let approvals = approvals::of_session(source, session_id, &directory, refusals, now_ms);
     // A turn whose request waits reads so on its fold line, naming whom it
     // waits for; this person first.
@@ -789,8 +792,10 @@ fn refused_session_view(
         &directory,
         &mut messages,
         now_ms,
-        true,
-        Some(session.created_at_ms),
+        attachments::RefusalScope::RefusedCreation {
+            commit_id: &session.commit_id,
+            created_at_ms: session.created_at_ms,
+        },
     );
     let items = messages
         .iter()
@@ -1135,16 +1140,9 @@ fn refused(
     directory: &HashMap<String, String>,
     messages: &mut Vec<AgentMessageVm>,
     now_ms: i64,
-    include_creations: bool,
-    min_created_at_ms: Option<i64>,
+    scope: attachments::RefusalScope<'_>,
 ) {
-    for refused in attachments::refused_messages_for(
-        source,
-        session_id,
-        now_ms,
-        include_creations,
-        min_created_at_ms,
-    ) {
+    for refused in attachments::refused_messages_for(source, session_id, now_ms, scope) {
         let Some(id) = opt_text(&refused.values, "id") else {
             continue;
         };

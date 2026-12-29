@@ -6026,3 +6026,63 @@ async fn a_refused_new_conversation_opens_through_hq_with_its_message() {
     );
     hq.close_session(&key);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_resend_without_focus_keeps_its_refusal_sentence() {
+    let world = World::new();
+    let (hq, opener) = spoken_world(&world, &["beta"]).await;
+    let key = hq
+        .new_session("beta", "nixie", "hello", None, None)
+        .expect("a session");
+    let source = hq.source("beta").expect("a source");
+    let at = sessions::now_ms();
+    let path = opener.path("beta");
+    let RowOp::Upsert { values, .. } = sessions::person_message(
+        &source,
+        &key.session_id,
+        "m-resent-refused",
+        "focus stripped then refused",
+        Some(inbox_focus("tgdrive").metadata()),
+        at,
+    ) else {
+        unreachable!("a message is an upsert");
+    };
+    journal_refused(
+        &path,
+        "c-focus-first",
+        "hq.focus.audience",
+        &[("messages", "upsert", Value::Object(values.clone()))],
+    );
+    // Resend strips focus and records `m-resent-refused` in focus-withheld.json.
+    hq.resend_withheld("beta");
+    // Simulate the resent commit also being refused on the server: remove the
+    // optimistic row and journal the standing refusal under the same message id.
+    let conn = rusqlite::Connection::open(&path).expect("opens");
+    conn.execute("DELETE FROM messages WHERE id = 'm-resent-refused'", [])
+        .expect("removes optimistic row");
+    drop(conn);
+    let mut stripped = values;
+    stripped.insert("metadata".to_owned(), Value::Null);
+    journal_refused(
+        &path,
+        "c-resent-refused",
+        "sync.scope_revoked",
+        &[("messages", "upsert", Value::Object(stripped))],
+    );
+
+    let view = hq.session_view(&key).expect("session_view");
+    let refused = view
+        .messages
+        .iter()
+        .find(|m| m.id == "m-resent-refused")
+        .expect("refused message shown");
+    assert_eq!(refused.state, Some(timeline::AgentMessageStateVm::Refused));
+    assert_eq!(
+        refused.note.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        ),
+        "focus-withheld note must never overwrite a refused message's refusal sentence"
+    );
+}

@@ -452,12 +452,16 @@ impl Hq {
         let refusals = self.refusals();
         let mut view = view_now(&source, &key.session_id, &opened, &refusals, now_ms)
             .map_err(HqError::Sentence)?;
-        // Said under a message sent again without the note (§ 9.1a).
+        // Said under a message sent again without the note (§ 9.1a); never
+        // overwrite a refused message's refusal sentence if the resend itself
+        // was also refused.
         if let Ok(data_dir) = self.data_dir() {
             let withheld = send::withheld(&crate::databases::root(&data_dir), &key.database);
             for message in &mut view.messages {
-                if let Some(sentence) = withheld.get(&message.id) {
-                    message.note = Some(sentence.clone());
+                if message.state != Some(timeline::AgentMessageStateVm::Refused) {
+                    if let Some(sentence) = withheld.get(&message.id) {
+                        message.note = Some(sentence.clone());
+                    }
                 }
             }
         }
