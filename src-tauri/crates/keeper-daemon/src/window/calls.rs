@@ -1310,13 +1310,14 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 id,
                 destination,
             } = read_args(args)?;
+            let data_dir = host.data_dir.clone();
             blocking_with(host, move |hq| {
                 if !keeper_hq_client::routes::is_database_name(&domain) {
                     return Err(retry("not a valid domain name".to_owned()));
                 }
                 if let Ok(files) = ports::open_files_here(&hq, &domain) {
                     return files
-                        .save_unreadable_draft(&id, &destination)
+                        .save_unreadable_draft(&id, &destination, Some(data_dir.as_path()))
                         .map_err(|error| retry(error.to_string()));
                 }
                 let Some((server, state)) = hq.safe_files_state(&domain) else {
@@ -1329,6 +1330,7 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     &id,
                     &destination,
                     None,
+                    Some(data_dir.as_path()),
                 )
                 .map_err(|error| retry(error.to_string()))
             })
@@ -2317,14 +2319,12 @@ fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSy
                 let is_said = hq.removed() || hq.unopened(&name).is_some();
                 let error = if is_said { link.sentence.clone() } else { error };
                 tracing::info!(target: "keeper::daemon", domain = %name, %error, "files: a domain's sync is not read");
-                let mut vm = sync_view::unreadable_domain(&name, &display_name, writes, link, error);
+                let mut vm =
+                    sync_view::unreadable_domain(&name, &display_name, writes, link, error);
                 if let Some((server, state)) = hq.safe_files_state(&name) {
-                    vm.unreadable_drafts = unreadable_drafts::inventory_in(
-                        &Layout::under(&state),
-                        &server,
-                        &name,
-                    )
-                    .unwrap_or_default();
+                    vm.unreadable_drafts =
+                        unreadable_drafts::inventory_in(&Layout::under(&state), &server, &name)
+                            .unwrap_or_default();
                 }
                 vm
             }

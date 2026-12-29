@@ -751,11 +751,14 @@ fn export_file_name(
 /// `destination`, without overwriting existing files and without modifying or deleting the source
 /// file inside keeper's data.
 ///
+/// `destination` must be an absolute path outside keeper's state directory and (when supplied)
+/// outside `refused_root` (keeper's data directory).
+///
 /// # Errors
 ///
 /// Refuses invalid/traversal ids, symlinks, `.kseal`-companioned files, readable valid drafts,
-/// files over [`MAX_UNREADABLE_DRAFT_BYTES`], missing/non-folder/inside-state destinations, or
-/// destination filename collisions.
+/// files over [`MAX_UNREADABLE_DRAFT_BYTES`], relative/missing/non-folder/inside-keeper
+/// destinations, or destination filename collisions.
 pub fn save_unreadable_draft(
     layout: &Layout,
     server: &str,
@@ -763,8 +766,14 @@ pub fn save_unreadable_draft(
     id: &str,
     destination: &Path,
     suggested_path: Option<&str>,
+    refused_root: Option<&Path>,
 ) -> Result<SavedUnreadableDraftVm, FilesError> {
     let (place, file_name, kind) = parse_id(id)?;
+    if !destination.is_absolute() {
+        return Err(FilesError::PathRefused(
+            "Pick a full folder path so keeper knows where to save the copy.".to_owned(),
+        ));
+    }
     let source_dir = dir_for_place(layout, server, domain, place);
     let fail = |error: std::io::Error| FilesError::storage("save unreadable draft", &error);
 
@@ -842,46 +851,99 @@ pub fn save_unreadable_draft(
             destination.display()
         )));
     }
+    let mut forbidden_roots: Vec<&Path> = Vec::new();
     if let Some(state_dir) = layout
         .local_db
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
     {
-        if let Ok(canonical_state) = state_dir.canonicalize() {
-            if canonical_dest.starts_with(&canonical_state) {
-                return Err(FilesError::PathRefused(
-                    "Pick a folder outside keeper's own data.".to_owned(),
-                ));
-            }
+        forbidden_roots.push(state_dir);
+    }
+    if let Some(root) = refused_root.filter(|p| !p.as_os_str().is_empty()) {
+        forbidden_roots.push(root);
+    }
+    for root in forbidden_roots {
+        let inside = match root.canonicalize() {
+            Ok(canonical_root) => canonical_dest.starts_with(&canonical_root),
+            Err(_) => root.is_absolute() && canonical_dest.starts_with(root),
+        };
+        if inside {
+            return Err(FilesError::PathRefused(
+                "Pick a folder outside keeper's own data.".to_owned(),
+            ));
         }
     }
 
     let out_name = export_file_name(domain, id, kind, suggested_path);
-    match keeper_folder::files_write::collides(&canonical_dest, &out_name) {
-        Ok(true) => {
-            return Err(FilesError::Exists(out_name));
-        }
-        Ok(false) => {}
-        Err(refusal) => return Err(FilesError::Storage(refusal.to_string())),
-    }
-
     let target = canonical_dest.join(&out_name);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
-    }
-    let mut out = opts.open(&target).map_err(fail)?;
-    if let Err(error) = out.write_all(&damaged.bytes).and_then(|()| out.sync_all()) {
+        use rustix::fs::{fsync, open, openat, unlinkat, AtFlags, Dir, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let dest_dir_fd = open(
+            &canonical_dest,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| fail(std::io::Error::from(errno)))?;
+
+        for entry in Dir::read_from(&dest_dir_fd).map_err(fail)? {
+            let entry = entry.map_err(fail)?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| keeper_paths::names::same_entry_folded(name, &out_name))
+            {
+                return Err(FilesError::Exists(out_name));
+            }
+        }
+
+        let out_fd = openat(
+            &dest_dir_fd,
+            &out_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|errno| {
+            if errno == Errno::EXIST {
+                FilesError::Exists(out_name.clone())
+            } else {
+                fail(std::io::Error::from(errno))
+            }
+        })?;
+        let mut out = std::fs::File::from(out_fd);
+        if let Err(error) = out.write_all(&damaged.bytes).and_then(|()| out.sync_all()) {
+            drop(out);
+            let _ = unlinkat(&dest_dir_fd, &out_name, AtFlags::empty());
+            return Err(fail(error));
+        }
         drop(out);
-        let _ = std::fs::remove_file(&target);
-        return Err(fail(error));
+        fsync(&dest_dir_fd).map_err(|errno| fail(std::io::Error::from(errno)))?;
     }
-    drop(out);
-    crate::local::sync_dir(&canonical_dest)?;
+
+    #[cfg(not(unix))]
+    {
+        match keeper_folder::files_write::collides(&canonical_dest, &out_name) {
+            Ok(true) => {
+                return Err(FilesError::Exists(out_name));
+            }
+            Ok(false) => {}
+            Err(refusal) => return Err(FilesError::Storage(refusal.to_string())),
+        }
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut out = opts.open(&target).map_err(fail)?;
+        if let Err(error) = out.write_all(&damaged.bytes).and_then(|()| out.sync_all()) {
+            drop(out);
+            let _ = std::fs::remove_file(&target);
+            return Err(fail(error));
+        }
+        drop(out);
+        crate::local::sync_dir(&canonical_dest)?;
+    }
 
     let byte_len = u64::try_from(damaged.bytes.len()).unwrap_or(damaged.byte_len);
     let size = bytes_text(byte_len);
@@ -895,8 +957,151 @@ pub fn save_unreadable_draft(
     })
 }
 
+/// Confirm `dir` already exists as a real (non-symlink) directory. Returns `Ok(false)` on
+/// `NotFound` so deletion never creates missing directories or lock files on disk, and fails
+/// closed (`Err(PathRefused)`) on symlinks or non-directories.
+fn ensure_real_existing_dir(dir: &Path) -> Result<bool, FilesError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(
+            FilesError::PathRefused("live drafts folder is not a real directory".to_owned()),
+        ),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(FilesError::storage("delete unreadable draft", &error)),
+    }
+}
+
+/// Confirm the queue parent and every directory leading to the target live-drafts folder already
+/// exist as real (non-symlink) directories before acquiring `files-queue.json.lock`.
+fn ensure_target_dirs_exist(
+    layout: &Layout,
+    server: &str,
+    domain: &str,
+    place: DraftPlace,
+) -> Result<bool, FilesError> {
+    if let Some(queue_parent) = layout
+        .queue_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        if !ensure_real_existing_dir(queue_parent)? {
+            return Ok(false);
+        }
+    }
+    match place {
+        DraftPlace::Active => ensure_real_existing_dir(&layout.live_drafts_dir()),
+        DraftPlace::LaidBy => {
+            let laid_dir = LaidBy::of(layout, server, domain).live_drafts_dir();
+            if let Some(domain_dir) = laid_dir.parent() {
+                if let Some(laid_root) = domain_dir.parent() {
+                    if !ensure_real_existing_dir(laid_root)? {
+                        return Ok(false);
+                    }
+                }
+                if !ensure_real_existing_dir(domain_dir)? {
+                    return Ok(false);
+                }
+            }
+            ensure_real_existing_dir(&laid_dir)
+        }
+    }
+}
+
+/// Acquire an existing per-draft `.lock` inside `dir_fd` without creating one, verifying
+/// `O_NOFOLLOW`, regular-file type, and `(st_dev, st_ino)` stability across `try_lock()`.
+#[cfg(unix)]
+fn try_lock_existing_in_dir(
+    dir_fd: &std::os::fd::OwnedFd,
+    lock_name: &OsStr,
+) -> Result<Option<(std::fs::File, rustix::fs::Stat)>, FilesError> {
+    use rustix::fs::{fstat, openat, statat, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    const MAX_LOCK_RETRIES: usize = 8;
+
+    for _ in 0..MAX_LOCK_RETRIES {
+        let lstat = match statat(dir_fd, lock_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(errno) => {
+                return Err(FilesError::storage(
+                    "live draft lock",
+                    &std::io::Error::from(errno),
+                ));
+            }
+        };
+        if FileType::from_raw_mode(lstat.st_mode) != FileType::RegularFile {
+            return Err(FilesError::PathRefused(
+                "live draft lock is not a regular file".to_owned(),
+            ));
+        }
+        let fd = match openat(
+            dir_fd,
+            lock_name,
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(errno) => {
+                return Err(FilesError::storage(
+                    "live draft lock",
+                    &std::io::Error::from(errno),
+                ));
+            }
+        };
+        let file = std::fs::File::from(fd);
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(FilesError::Storage(
+                    "That draft is currently open in a live session, so keeper did not delete it."
+                        .to_owned(),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                return Ok(None);
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(FilesError::storage("live draft lock", &error));
+            }
+        }
+        let fst = fstat(&file).map_err(|errno| {
+            FilesError::storage("live draft lock", &std::io::Error::from(errno))
+        })?;
+        let now_st = match statat(dir_fd, lock_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => {
+                drop(file);
+                continue;
+            }
+            Err(errno) => {
+                return Err(FilesError::storage(
+                    "live draft lock",
+                    &std::io::Error::from(errno),
+                ));
+            }
+        };
+        if FileType::from_raw_mode(fst.st_mode) == FileType::RegularFile
+            && fst.st_dev == lstat.st_dev
+            && fst.st_ino == lstat.st_ino
+            && fst.st_dev == now_st.st_dev
+            && fst.st_ino == now_st.st_ino
+        {
+            return Ok(Some((file, fst)));
+        }
+        drop(file);
+    }
+    Err(FilesError::Storage(
+        "That draft lock changed while keeper checked it, so keeper did not delete it.".to_owned(),
+    ))
+}
+
 /// Check without creating a lock file whether an existing per-draft `.lock` sidecar is currently
 /// held by an active live session.
+#[cfg(not(unix))]
 fn check_not_actively_locked(
     dir: &Path,
     file_name: &str,
@@ -906,11 +1111,6 @@ fn check_not_actively_locked(
     let lock_path = dir.join(lock_name);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
-    }
     let file = match opts.open(&lock_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -938,7 +1138,8 @@ fn check_not_actively_locked(
 ///
 /// Re-verifies under `files-queue.json.lock` that the file is a regular, non-symlinked,
 /// non-sealed file that STILL fails `LiveDraft` parsing before unlinking. Refuses to delete valid
-/// readable drafts, symlinks, sealed files, or temporarily unreadable (`EACCES`) files.
+/// readable drafts, symlinks, sealed files, or temporarily unreadable (`EACCES`) files. Never
+/// creates directories or lock files when the domain's live-drafts folder does not exist.
 ///
 /// Returns `Ok(true)` if deleted, `Ok(false)` if it was already gone.
 ///
@@ -953,6 +1154,9 @@ pub fn delete_unreadable_draft(
     id: &str,
 ) -> Result<bool, FilesError> {
     let (place, file_name, kind) = parse_id(id)?;
+    if !ensure_target_dirs_exist(layout, server, domain, place)? {
+        return Ok(false);
+    }
     let _queue_lock = crate::queue::lock_queue_file(&layout.queue_file)?;
     let target_dir = dir_for_place(layout, server, domain, place);
     let fail = |error: std::io::Error| FilesError::storage("delete unreadable draft", &error);
@@ -962,21 +1166,24 @@ pub fn delete_unreadable_draft(
         return Ok(false);
     }
 
-    let draft_lock = if place == DraftPlace::Active && kind == UnreadableDraftKind::Draft {
-        check_not_actively_locked(&target_dir, file_name)?
-    } else {
-        None
-    };
-
     #[cfg(unix)]
     {
         use keeper_ports::sealed::{open_folder, LinkedFolder};
-        use rustix::fs::{statat, unlinkat, AtFlags};
+        use rustix::fs::{fsync, statat, unlinkat, AtFlags};
         use rustix::io::Errno;
 
         let Some(dir_fd) = open_folder(&target_dir, LinkedFolder::Refused).map_err(fail)? else {
             return Ok(false);
         };
+
+        let mut lock_name = std::ffi::OsString::from(file_name);
+        lock_name.push(".lock");
+        let draft_lock = if place == DraftPlace::Active && kind == UnreadableDraftKind::Draft {
+            try_lock_existing_in_dir(&dir_fd, &lock_name)?
+        } else {
+            None
+        };
+
         let (check, prev_stat) = check_file_in_dir(&dir_fd, file_name, true, false);
         let damaged = match check {
             FileCheck::Missing => return Ok(false),
@@ -1019,10 +1226,38 @@ pub fn delete_unreadable_draft(
             Err(Errno::NOENT) => return Ok(false),
             Err(errno) => return Err(fail(std::io::Error::from(errno))),
         }
+
+        // Unlink the unused per-draft `.lock` through `dir_fd` while still holding our verified
+        // lock, only after confirming neither `file_name` nor any `.kseal` companion exists.
+        if let Some((lock_file, lock_stat)) = draft_lock {
+            let draft_gone = matches!(
+                statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW),
+                Err(Errno::NOENT)
+            );
+            let no_sealed = matches!(
+                has_sealed_companion_in(&dir_fd, OsStr::new(file_name)),
+                Ok(false)
+            );
+            let same_lock = matches!(
+                statat(&dir_fd, &lock_name, AtFlags::SYMLINK_NOFOLLOW),
+                Ok(st) if st.st_dev == lock_stat.st_dev && st.st_ino == lock_stat.st_ino
+            );
+            if draft_gone && no_sealed && same_lock {
+                let _ = unlinkat(&dir_fd, &lock_name, AtFlags::empty());
+            }
+            drop(lock_file);
+        }
+
+        fsync(&dir_fd).map_err(|errno| fail(std::io::Error::from(errno)))?;
     }
 
     #[cfg(not(unix))]
     {
+        let draft_lock = if place == DraftPlace::Active && kind == UnreadableDraftKind::Draft {
+            check_not_actively_locked(&target_dir, file_name)?
+        } else {
+            None
+        };
         let damaged = match check_file_in_dir(&target_dir, file_name, true, false) {
             FileCheck::Missing => return Ok(false),
             FileCheck::NotRegularOrSealed => {
@@ -1049,17 +1284,17 @@ pub fn delete_unreadable_draft(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(fail(error)),
         }
+        drop(draft_lock);
+        if place == DraftPlace::Active && kind == UnreadableDraftKind::Draft {
+            let json_path = target_dir.join(file_name);
+            let mut lock_name = std::ffi::OsString::from(file_name);
+            lock_name.push(".lock");
+            let lock_path = target_dir.join(lock_name);
+            crate::queue::try_remove_unused_lock(&lock_path, &json_path);
+        }
+        crate::local::sync_dir_if_exists(&target_dir)?;
     }
 
-    drop(draft_lock);
-    if place == DraftPlace::Active && kind == UnreadableDraftKind::Draft {
-        let json_path = target_dir.join(file_name);
-        let mut lock_name = std::ffi::OsString::from(file_name);
-        lock_name.push(".lock");
-        let lock_path = target_dir.join(lock_name);
-        crate::queue::try_remove_unused_lock(&lock_path, &json_path);
-    }
-    crate::local::sync_dir_if_exists(&target_dir)?;
     if place == DraftPlace::LaidBy {
         LaidBy::of(layout, server, domain).prune_if_empty();
     }
@@ -1072,10 +1307,16 @@ impl Files {
     /// the domain's replica or local store. `.copy` files never resolve to a single file and
     /// name only the domain.
     ///
+    /// Restricted (`self.lesser`) handles always fail closed (`Ok(Vec::new())`) because unreadable
+    /// draft bytes may hold `#private` words added before truncation.
+    ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] if the live-drafts folder cannot be inspected safely.
     pub fn unreadable_drafts(&self) -> Result<Vec<UnreadableDraftVm>, FilesError> {
+        if self.lesser {
+            return Ok(Vec::new());
+        }
         let mut items = inventory_in(&self.layout, &self.at.server, &self.at.domain)?;
         let needs_hash_lookup = items.iter().any(|item| {
             item.kind == UnreadableDraftKind::Draft
@@ -1094,37 +1335,27 @@ impl Files {
                 }
             }
         }
-        let mut visible = Vec::with_capacity(items.len());
-        for mut item in items {
+        for item in &mut items {
             if item.kind == UnreadableDraftKind::Draft {
                 if let Some(eid) = item.entry_id.clone() {
                     if let Some((drive, path)) = self.resolve_entry_place(&eid) {
-                        if self.lesser && !self.unreadable_place_visible(&drive, &eid, &path) {
-                            continue;
-                        }
                         item.drive = Some(drive);
                         item.path = Some(path);
                         item.sentence = UNREADABLE_DRAFT_FILE_SENTENCE.to_owned();
-                    } else if self.lesser {
-                        continue;
                     }
-                } else if self.lesser {
-                    continue;
                 }
-            } else if self.lesser {
-                continue;
             }
-            visible.push(item);
         }
-        visible.sort_by(|a, b| {
+        items.sort_by(|a, b| {
             let a_copy = matches!(a.kind, UnreadableDraftKind::Copy);
             let b_copy = matches!(b.kind, UnreadableDraftKind::Copy);
             (a_copy, &a.drive, &a.path, &a.id).cmp(&(b_copy, &b.drive, &b.path, &b.id))
         });
-        Ok(visible)
+        Ok(items)
     }
 
     /// Damaged `.json` live drafts matching `entry_id` on this device, enriched with `(drive, path)`.
+    /// Restricted (`self.lesser`) handles always fail closed (`Ok(Vec::new())`).
     ///
     /// # Errors
     ///
@@ -1133,6 +1364,9 @@ impl Files {
         &self,
         entry_id: &str,
     ) -> Result<Vec<UnreadableDraftVm>, FilesError> {
+        if self.lesser {
+            return Ok(Vec::new());
+        }
         let mut items = inventory_for_entry_in(
             &self.layout,
             &self.at.server,
@@ -1143,16 +1377,7 @@ impl Files {
         if items.is_empty() {
             return Ok(items);
         }
-        let resolved = self.resolve_entry_place(entry_id);
-        if self.lesser {
-            let Some((drive, path)) = resolved.as_ref() else {
-                return Ok(Vec::new());
-            };
-            if !self.unreadable_place_visible(drive, entry_id, path) {
-                return Ok(Vec::new());
-            }
-        }
-        if let Some((drive, path)) = resolved {
+        if let Some((drive, path)) = self.resolve_entry_place(entry_id) {
             for item in &mut items {
                 item.drive = Some(drive.clone());
                 item.path = Some(path.clone());
@@ -1162,7 +1387,8 @@ impl Files {
     }
 
     /// Save one verified unreadable draft or copy (`id`) as it is into `destination`, keeping the
-    /// damaged file untouched inside keeper's data.
+    /// damaged file untouched inside keeper's data. Restricted (`self.lesser`) handles always fail
+    /// closed.
     ///
     /// # Errors
     ///
@@ -1171,17 +1397,18 @@ impl Files {
         &self,
         id: &str,
         destination: &Path,
+        refused_root: Option<&Path>,
     ) -> Result<SavedUnreadableDraftVm, FilesError> {
-        let matched = self
-            .unreadable_drafts()?
-            .into_iter()
-            .find(|item| item.id == id);
-        if self.lesser && matched.is_none() {
+        if self.lesser {
             return Err(FilesError::NotFound(
                 "That unreadable draft is no longer on this device.".to_owned(),
             ));
         }
-        let suggested = matched.and_then(|item| item.path);
+        let suggested = self
+            .unreadable_drafts()?
+            .into_iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.path);
         save_unreadable_draft(
             &self.layout,
             &self.at.server,
@@ -1189,16 +1416,18 @@ impl Files {
             id,
             destination,
             suggested.as_deref(),
+            refused_root,
         )
     }
 
     /// Delete one specific verified unreadable draft or copy (`id`) on explicit user action.
+    /// Restricted (`self.lesser`) handles always fail closed (`Ok(false)`).
     ///
     /// # Errors
     ///
     /// See [`delete_unreadable_draft`].
     pub fn delete_unreadable_draft(&self, id: &str) -> Result<bool, FilesError> {
-        if self.lesser && !self.unreadable_drafts()?.iter().any(|item| item.id == id) {
+        if self.lesser {
             return Ok(false);
         }
         delete_unreadable_draft(&self.layout, &self.at.server, &self.at.domain, id)
@@ -1252,17 +1481,6 @@ impl Files {
             }
         }
         None
-    }
-
-    fn unreadable_place_visible(&self, drive: &str, entry_id: &str, path: &str) -> bool {
-        self.source
-            .replica
-            .lets_out(&serde_json::json!({
-                "drive": drive,
-                "entry_id": entry_id,
-                "path": path,
-            }))
-            .unwrap_or(false)
     }
 }
 
@@ -1450,7 +1668,7 @@ mod tests {
         let export_dir = dir.path().join("exported");
         std::fs::create_dir_all(&export_dir).expect("mkdir export");
         let saved = reopened
-            .save_unreadable_draft(&draft_name, &export_dir)
+            .save_unreadable_draft(&draft_name, &export_dir, None)
             .expect("save truncated draft");
         assert_eq!(saved.byte_len, truncated_bytes.len() as u64);
         assert!(saved.file_name.starts_with("diary.md-unreadable-draft-"));
@@ -1467,7 +1685,7 @@ mod tests {
 
         // Trying to save into the same folder a second time refuses rather than overwriting.
         assert!(reopened
-            .save_unreadable_draft(&draft_name, &export_dir)
+            .save_unreadable_draft(&draft_name, &export_dir, None)
             .is_err());
 
         // Trying to delete a valid readable draft via the damaged-delete API is REFUSED.
@@ -1502,6 +1720,7 @@ mod tests {
             DOMAIN,
             &draft_name,
             &export_after_leave,
+            None,
             None,
         )
         .expect("save after leave");
@@ -1543,7 +1762,7 @@ mod tests {
             "a\0b.json",
         ] {
             assert!(
-                save_unreadable_draft(&layout, SERVER, DOMAIN, bad, &dest, None).is_err(),
+                save_unreadable_draft(&layout, SERVER, DOMAIN, bad, &dest, None, None).is_err(),
                 "save must refuse {bad:?}"
             );
             assert!(
@@ -1557,8 +1776,16 @@ mod tests {
         std::fs::create_dir_all(&drafts_dir).expect("mkdir drafts");
         std::fs::write(drafts_dir.join("broken.json"), b"{cut").expect("write broken");
         assert!(
-            save_unreadable_draft(&layout, SERVER, DOMAIN, "broken.json", &drafts_dir, None)
-                .is_err(),
+            save_unreadable_draft(
+                &layout,
+                SERVER,
+                DOMAIN,
+                "broken.json",
+                &drafts_dir,
+                None,
+                None
+            )
+            .is_err(),
             "destination inside keeper state must be refused"
         );
     }
@@ -1590,11 +1817,13 @@ mod tests {
             .expect("inventory")
             .is_empty());
         assert!(
-            save_unreadable_draft(&layout, SERVER, DOMAIN, "linked.json", &dest, None).is_err()
+            save_unreadable_draft(&layout, SERVER, DOMAIN, "linked.json", &dest, None, None)
+                .is_err()
         );
         assert!(delete_unreadable_draft(&layout, SERVER, DOMAIN, "linked.json").is_err());
         assert!(
-            save_unreadable_draft(&layout, SERVER, DOMAIN, "sealed.json", &dest, None).is_err()
+            save_unreadable_draft(&layout, SERVER, DOMAIN, "sealed.json", &dest, None, None)
+                .is_err()
         );
         assert!(delete_unreadable_draft(&layout, SERVER, DOMAIN, "sealed.json").is_err());
         assert_eq!(std::fs::read(&outside).expect("outside"), b"not a draft");
@@ -1645,7 +1874,7 @@ mod tests {
 
         let dest = dir.path().join("out");
         std::fs::create_dir_all(&dest).expect("mkdir out");
-        let saved = save_unreadable_draft(&layout, SERVER, DOMAIN, &found[0].id, &dest, None)
+        let saved = save_unreadable_draft(&layout, SERVER, DOMAIN, &found[0].id, &dest, None, None)
             .expect("save laid-by");
         assert_eq!(std::fs::read(&saved.path).expect("read saved"), payload);
 
@@ -1655,5 +1884,152 @@ mod tests {
         assert!(inventory_in(&layout, SERVER, DOMAIN)
             .expect("after delete")
             .is_empty());
+    }
+
+    #[test]
+    fn lesser_view_fails_closed_for_public_entry_unreadable_drafts() {
+        struct OpenTexts;
+        impl keeper_private::Texts for OpenTexts {
+            fn here(&self, _at: keeper_private::At<'_>, _c: &str, _m: u64) -> Option<Vec<u8>> {
+                Some(b"public note\n".to_vec())
+            }
+            fn fetch(
+                &self,
+                _at: keeper_private::At<'_>,
+                _c: &str,
+                _s: u64,
+                _m: u64,
+            ) -> Option<Vec<u8>> {
+                Some(b"public note\n".to_vec())
+            }
+        }
+
+        let (dir, layout, _server, _replica, files, entry_id) = setup_files();
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("mkdir drafts");
+        let draft_name = format!(
+            "{}-{}.json",
+            sha256_hex(entry_id.as_bytes()),
+            ulid::Ulid::new()
+        );
+        let draft_path = drafts_dir.join(&draft_name);
+        let payload = format!(
+            "{{\"entry_id\":\"{entry_id}\",\"domain\":\"{DOMAIN}\",\"text\":\"#private words"
+        );
+        std::fs::write(&draft_path, payload.as_bytes()).expect("write truncated draft");
+
+        let export_dir = dir.path().join("out");
+        std::fs::create_dir_all(&export_dir).expect("mkdir out");
+
+        let door = keeper_private::Door::new(None, Arc::new(OpenTexts));
+        let limited = files.view_behind(&door);
+
+        assert!(limited
+            .unreadable_drafts()
+            .expect("lesser inventory")
+            .is_empty());
+        assert!(limited
+            .unreadable_drafts_for_entry(&entry_id)
+            .expect("lesser entry inventory")
+            .is_empty());
+        assert!(limited
+            .save_unreadable_draft(&draft_name, &export_dir, None)
+            .is_err());
+        assert!(!limited
+            .delete_unreadable_draft(&draft_name)
+            .expect("lesser delete"));
+
+        // Full handle still sees the intact damaged draft on disk.
+        assert!(draft_path.is_file());
+        assert_eq!(files.unreadable_drafts().expect("full inventory").len(), 1);
+    }
+
+    #[test]
+    fn delete_on_nonexistent_domain_creates_no_directories_or_locks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nonexistent_state = dir.path().join("never-joined").join("ana.files");
+        let layout = Layout::under(&nonexistent_state);
+
+        let deleted = delete_unreadable_draft(&layout, SERVER, "neverjoined", "missing.json")
+            .expect("nonexistent domain returns Ok(false)");
+        assert!(!deleted);
+        assert!(
+            !nonexistent_state.exists(),
+            "deleting on a nonexistent domain must not create state directories"
+        );
+        assert!(
+            !dir.path().join("never-joined").exists(),
+            "deleting on a nonexistent domain must not create parent directories or lock files"
+        );
+    }
+
+    #[test]
+    fn relative_and_data_dir_destinations_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("keeper-data");
+        let state_dir = data_dir
+            .join("hq")
+            .join("servers")
+            .join("s1")
+            .join(DOMAIN)
+            .join("ana.files");
+        let layout = Layout::under(&state_dir);
+        let _ = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("mkdir drafts");
+        std::fs::write(drafts_dir.join("cut.json"), b"{\"text\":\"words").expect("write cut");
+
+        let sibling_domain = data_dir.join("hq").join("servers").join("s1").join("other");
+        let unsaved = data_dir.join("unsaved-files");
+        std::fs::create_dir_all(&sibling_domain).expect("mkdir sibling");
+        std::fs::create_dir_all(&unsaved).expect("mkdir unsaved");
+
+        // Relative destination must be refused.
+        assert!(save_unreadable_draft(
+            &layout,
+            SERVER,
+            DOMAIN,
+            "cut.json",
+            Path::new("relative-export"),
+            None,
+            Some(&data_dir),
+        )
+        .is_err());
+
+        // Destinations anywhere inside keeper's data_dir must be refused.
+        for forbidden in [&data_dir, &sibling_domain, &unsaved] {
+            assert!(
+                save_unreadable_draft(
+                    &layout,
+                    SERVER,
+                    DOMAIN,
+                    "cut.json",
+                    forbidden,
+                    None,
+                    Some(&data_dir),
+                )
+                .is_err(),
+                "must refuse destination inside keeper data_dir: {}",
+                forbidden.display()
+            );
+        }
+
+        // An absolute destination outside keeper's data_dir succeeds.
+        let outside = dir.path().join("exports");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let saved = save_unreadable_draft(
+            &layout,
+            SERVER,
+            DOMAIN,
+            "cut.json",
+            &outside,
+            None,
+            Some(&data_dir),
+        )
+        .expect("export outside data_dir");
+        assert_eq!(
+            std::fs::read(&saved.path).expect("read saved"),
+            b"{\"text\":\"words"
+        );
     }
 }

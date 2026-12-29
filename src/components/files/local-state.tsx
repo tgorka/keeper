@@ -298,11 +298,7 @@ export function DriveCard({
     />
   );
   const unreadable = (
-    <UnreadableDrafts
-      domain={card.domain}
-      drafts={card.unreadableDrafts}
-      onChanged={onChanged}
-    />
+    <UnreadableDrafts domain={card.domain} drafts={card.unreadableDrafts} onChanged={onChanged} />
   );
   const faults = (
     <>

@@ -35,7 +35,7 @@ const saveDraft = vi.mocked(filesUnreadableDraftSave);
 const deleteDraft = vi.mocked(filesUnreadableDraftDelete);
 
 const TRUNCATED_DRAFT: UnreadableDraftVm = {
-  id: "a".repeat(64) + "-01JTESTDRAFT.json",
+  id: `${"a".repeat(64)}-01JTESTDRAFT.json`,
   domain: "tgdrive",
   kind: "draft",
   drive: "notes",
@@ -103,15 +103,9 @@ describe("UnreadableDrafts", () => {
     expect(screen.getByText("256 B")).toBeInTheDocument();
 
     // Save the truncated draft as it is: leaves it untouched and shows confirmation status.
-    fireEvent.click(
-      screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: diary.md` }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: diary.md` }));
     await waitFor(() =>
-      expect(saveDraft).toHaveBeenCalledWith(
-        "tgdrive",
-        TRUNCATED_DRAFT.id,
-        "/Users/ana/Recovered",
-      ),
+      expect(saveDraft).toHaveBeenCalledWith("tgdrive", TRUNCATED_DRAFT.id, "/Users/ana/Recovered"),
     );
     expect(screen.getByRole("status")).toHaveTextContent(
       "Saved as diary.md-unreadable-draft-abcd1234.txt (142 B). The copy in keeper stays until you delete it.",
@@ -149,22 +143,16 @@ describe("UnreadableDrafts", () => {
 
   it("treats cancelling the folder picker as a no-op and surfaces save or delete failures as alerts", async () => {
     pickFolder.mockResolvedValueOnce(null);
-    render(
-      <UnreadableDrafts domain="tgdrive" drafts={[TRUNCATED_DRAFT]} onChanged={vi.fn()} />,
-    );
+    render(<UnreadableDrafts domain="tgdrive" drafts={[TRUNCATED_DRAFT]} onChanged={vi.fn()} />);
 
-    fireEvent.click(
-      screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: diary.md` }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: diary.md` }));
     await waitFor(() => expect(pickFolder).toHaveBeenCalledTimes(1));
     expect(saveDraft).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();
 
     pickFolder.mockResolvedValueOnce("/Users/ana/Recovered");
     saveDraft.mockRejectedValueOnce({ code: "internal", message: "Folder is read-only." });
-    fireEvent.click(
-      screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: diary.md` }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: diary.md` }));
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent("Folder is read-only."),
     );
@@ -173,9 +161,7 @@ describe("UnreadableDrafts", () => {
       code: "internal",
       message: "That file can now be read as a live draft, so keeper did not delete it.",
     });
-    fireEvent.click(
-      screen.getByRole("button", { name: `${UNREADABLE_DELETE_LABEL}: diary.md` }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_DELETE_LABEL}: diary.md` }));
     fireEvent.click(
       screen.getByRole("button", { name: `${UNREADABLE_DELETE_CONFIRM_LABEL}: diary.md` }),
     );

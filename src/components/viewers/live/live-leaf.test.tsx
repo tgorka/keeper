@@ -1096,7 +1096,7 @@ describe("LeafViewer live co-editing integration", () => {
   it("shows a non-blocking banner when opening a live file with an unreadable draft, lets the person save it as is, and deletes it only on confirmation", async () => {
     const entryId = leafEntryId("f-2026-0");
     const damaged = {
-      id: "0123456789abcdef".repeat(4) + "-cut.json",
+      id: `${"0123456789abcdef".repeat(4)}-cut.json`,
       domain: RIVER_DOMAIN.domain,
       kind: "draft" as const,
       drive: "notes",
@@ -1107,9 +1107,7 @@ describe("LeafViewer live co-editing integration", () => {
       sentence:
         "keeper holds words for this file that it cannot read. You can save them as they are and delete them when you no longer need them.",
     };
-    vi.mocked(filesUnreadableDrafts)
-      .mockResolvedValueOnce([damaged])
-      .mockResolvedValueOnce([]);
+    vi.mocked(filesUnreadableDrafts).mockResolvedValueOnce([damaged]).mockResolvedValueOnce([]);
     vi.mocked(openFolder).mockResolvedValue("/Users/ana/Saved");
     vi.mocked(filesUnreadableDraftSave).mockResolvedValue({
       path: "/Users/ana/Saved/roadmap.md-unreadable-draft-1234abcd.txt",
@@ -1140,7 +1138,13 @@ describe("LeafViewer live co-editing integration", () => {
           };
         }
         if (op === "files.live_leave") {
-          return { text: "# Roadmap\n", saved_text: "# Roadmap\n", dirty: false, closed: true, message: null };
+          return {
+            text: "# Roadmap\n",
+            saved_text: "# Roadmap\n",
+            dirty: false,
+            closed: true,
+            message: null,
+          };
         }
         if (op === "files.live_presence") return { ok: true };
         return {};
@@ -1166,9 +1170,7 @@ describe("LeafViewer live co-editing integration", () => {
     expect(filesUnreadableDraftDelete).not.toHaveBeenCalled();
 
     // Save as is: exports verbatim and keeps the banner/draft intact.
-    fireEvent.click(
-      screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: roadmap.md` }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: roadmap.md` }));
     await waitFor(() =>
       expect(filesUnreadableDraftSave).toHaveBeenCalledWith(
         RIVER_DOMAIN.domain,
@@ -1180,9 +1182,7 @@ describe("LeafViewer live co-editing integration", () => {
     expect(filesUnreadableDraftDelete).not.toHaveBeenCalled();
 
     // Explicit delete removes the damaged draft and clears the banner.
-    fireEvent.click(
-      screen.getByRole("button", { name: `${UNREADABLE_DELETE_LABEL}: roadmap.md` }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_DELETE_LABEL}: roadmap.md` }));
     fireEvent.click(
       screen.getByRole("button", { name: `${UNREADABLE_DELETE_CONFIRM_LABEL}: roadmap.md` }),
     );

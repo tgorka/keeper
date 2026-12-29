@@ -203,66 +203,66 @@ function Page({
     <NativeInkProvider>
       <PageClipboardContext value={clipboard}>
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {location !== null && (
+          {fileFrame === undefined && location !== null && (
             <UnreadableDraftBanner domain={location.domain} entryId={location.entryId} />
           )}
           <KeeperbookPage
-          ref={handle}
-          session={session}
-          notebookName={at === null ? null : notebookOf(at.path)}
-          account={account ?? undefined}
-          onClose={onBack}
-          fromRiver={fromRiver}
-          fileFrame={fileFrame}
-          reading={reading}
-          onHolds={onHolds}
-          onNewPage={
-            beside === null || reading
-              ? undefined
-              : async ({ template, title }) => {
-                  const shelf = keeperbookShelf();
-                  // The right may have gone since it was offered.
-                  const now = await newPagePlace(shelf, beside.place, lies()?.path ?? "");
-                  if (now === null) {
-                    throw new ShelfFailure("failed", "You can only read this notebook.");
+            ref={handle}
+            session={session}
+            notebookName={at === null ? null : notebookOf(at.path)}
+            account={account ?? undefined}
+            onClose={onBack}
+            fromRiver={fromRiver}
+            fileFrame={fileFrame}
+            reading={reading}
+            onHolds={onHolds}
+            onNewPage={
+              beside === null || reading
+                ? undefined
+                : async ({ template, title }) => {
+                    const shelf = keeperbookShelf();
+                    // The right may have gone since it was offered.
+                    const now = await newPagePlace(shelf, beside.place, lies()?.path ?? "");
+                    if (now === null) {
+                      throw new ShelfFailure("failed", "You can only read this notebook.");
+                    }
+                    const { place, notebook } = now;
+                    const name = title ?? undefined;
+                    await show(await shelf.createPage(notebook ?? place, notebook, template, name));
                   }
-                  const { place, notebook } = now;
-                  const name = title ?? undefined;
-                  await show(await shelf.createPage(notebook ?? place, notebook, template, name));
-                }
-          }
-          onRename={
-            place === null || at === null || reading
-              ? undefined
-              : async (title, over) => {
-                  const path = lies()?.path ?? at.path;
-                  const told = asked.current;
-                  // What the person was shown last stands for both names as they were then.
-                  const seen =
-                    told?.shown === over
-                      ? told.names
-                      : { title: over, file: path.slice(path.lastIndexOf("/") + 1) };
-                  const entry = entryAt(session as OpenedPage, place, path);
-                  const names = await keeperbookShelf().rename(entry, title, seen);
-                  asked.current = null;
-                  if (names === null) return null;
-                  const renamed = names.title !== null && names.title !== seen.title;
-                  const shown = renamed ? (names.title ?? "") : pageTitle(names.file ?? "");
-                  asked.current = { shown, names };
-                  return shown;
-                }
-          }
-          onSaveCopy={
-            place === null || reading
-              ? undefined
-              : async () => {
-                  const { title } = session.model.doc.meta;
-                  const copy = await keeperbookShelf().saveCopy(session, place, title);
-                  if (copy === null) return nowhere();
-                  await show(copy);
-                }
-          }
-        />
+            }
+            onRename={
+              place === null || at === null || reading
+                ? undefined
+                : async (title, over) => {
+                    const path = lies()?.path ?? at.path;
+                    const told = asked.current;
+                    // What the person was shown last stands for both names as they were then.
+                    const seen =
+                      told?.shown === over
+                        ? told.names
+                        : { title: over, file: path.slice(path.lastIndexOf("/") + 1) };
+                    const entry = entryAt(session as OpenedPage, place, path);
+                    const names = await keeperbookShelf().rename(entry, title, seen);
+                    asked.current = null;
+                    if (names === null) return null;
+                    const renamed = names.title !== null && names.title !== seen.title;
+                    const shown = renamed ? (names.title ?? "") : pageTitle(names.file ?? "");
+                    asked.current = { shown, names };
+                    return shown;
+                  }
+            }
+            onSaveCopy={
+              place === null || reading
+                ? undefined
+                : async () => {
+                    const { title } = session.model.doc.meta;
+                    const copy = await keeperbookShelf().saveCopy(session, place, title);
+                    if (copy === null) return nowhere();
+                    await show(copy);
+                  }
+            }
+          />
         </div>
       </PageClipboardContext>
     </NativeInkProvider>

@@ -1070,6 +1070,12 @@ impl Hq {
             .map(|pairing| pairing.actor_id.clone())
     }
 
+    /// Keeper's platform data directory on this device, if readable.
+    #[must_use]
+    pub fn data_dir_path(&self) -> Option<PathBuf> {
+        self.platform.data_dir().ok()
+    }
+
     fn paired_owner_of(inner: &Inner) -> PairedOwner {
         // Not read yet, not readable, or being changed: that is another thing than nobody.
         if inner.actor_switch_fenced

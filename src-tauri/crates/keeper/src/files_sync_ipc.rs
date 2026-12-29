@@ -258,9 +258,10 @@ pub async fn files_unreadable_draft_save(
             return Err("not a valid domain name".to_owned());
         }
         let dest = PathBuf::from(destination);
+        let refused_root = hq.data_dir_path();
         if let Ok(files) = crate::files_readonly_ipc::open_here(&hq, &domain) {
             return files
-                .save_unreadable_draft(&id, &dest)
+                .save_unreadable_draft(&id, &dest, refused_root.as_deref())
                 .map_err(|error| error.to_string());
         }
         let Some((server, state)) = hq.safe_files_state(&domain) else {
@@ -273,6 +274,7 @@ pub async fn files_unreadable_draft_save(
             &id,
             &dest,
             None,
+            refused_root.as_deref(),
         )
         .map_err(|error| error.to_string())
     })

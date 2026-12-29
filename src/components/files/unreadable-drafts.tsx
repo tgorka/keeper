@@ -133,7 +133,9 @@ export function UnreadableDrafts({
   return (
     <div
       data-slot="unreadable-drafts"
-      className={compact ? "flex flex-col gap-1.5" : "flex flex-col gap-1.5 border-border border-t pt-2"}
+      className={
+        compact ? "flex flex-col gap-1.5" : "flex flex-col gap-1.5 border-border border-t pt-2"
+      }
     >
       <p className="font-medium text-foreground">{UNREADABLE_DRAFTS_HEADING}</p>
       <ul aria-label={listLabel} className="flex flex-col gap-2">
