@@ -740,3 +740,58 @@ fn preflight_recognizes_own_migration_run_lock_and_blocks_foreign_lock() {
         with_replacement.blockers
     );
 }
+
+#[test]
+fn preflight_classifies_a2ui_store_schema_copies_and_cookies_without_blockers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path();
+    std::fs::create_dir_all(data_dir.join("a2ui")).expect("a2ui dir");
+    std::fs::create_dir_all(data_dir.join("localstorage")).expect("localstorage dir");
+    write_plain_sqlite_stub(&data_dir.join("a2ui/a2ui.db"), 4096);
+    std::fs::write(data_dir.join("a2ui/a2ui.db-wal"), b"wal").expect("a2ui.db-wal");
+    std::fs::write(data_dir.join("a2ui/a2ui.db-shm"), b"shm").expect("a2ui.db-shm");
+    std::fs::write(data_dir.join("a2ui/a2ui.db.v8"), b"SQLite format 3\0").expect("v8 copy");
+    std::fs::write(data_dir.join("a2ui/a2ui.db.v8.part"), b"part").expect("v8 part");
+    std::fs::write(
+        data_dir.join("a2ui/a2ui.db.v8.part-journal"),
+        b"part-journal",
+    )
+    .expect("v8 part-journal");
+    std::fs::write(data_dir.join("cookies"), b"keeper_a2ui_save_place=[]").expect("cookies");
+
+    let cfg = PreflightConfig::new(data_dir, Direction::Forward);
+    let env = StubEnvProbe {
+        holders: HolderScan::default(),
+        warnings: Vec::new(),
+    };
+    let report = run_preflight_with(&cfg, &FixedSpaceProbe::uniform(100 * ONE_GIB), &env);
+    assert!(
+        report.may_proceed(),
+        "D-118 preflight must accept a2ui.db, schema-step copies, cookies, and localstorage: {:?}",
+        report.blockers
+    );
+    assert!(
+        report
+            .inventory
+            .convertible_databases
+            .contains(&"a2ui/a2ui.db".to_owned()),
+        "{:?}",
+        report.inventory.convertible_databases
+    );
+    for expected in [
+        "a2ui/a2ui.db.v8",
+        "a2ui/a2ui.db.v8.part",
+        "a2ui/a2ui.db.v8.part-journal",
+        "cookies",
+        "localstorage",
+    ] {
+        assert!(
+            report
+                .inventory
+                .folder_entries
+                .contains(&expected.to_owned()),
+            "missing {expected} in {:?}",
+            report.inventory.folder_entries
+        );
+    }
+}

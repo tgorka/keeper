@@ -649,3 +649,41 @@ fn store_manifest_keeps_window_recovery_data_separate_from_the_session_lock() {
         assert!(matches!(lock.close, Close::Plain(_)), "{path}");
     }
 }
+
+#[test]
+fn store_manifest_classifies_a2ui_saved_states_and_cookies() {
+    let find = |path: &str| {
+        STORES
+            .iter()
+            .find(|s| s.path == path)
+            .unwrap_or_else(|| panic!("missing manifest entry for {path}"))
+    };
+
+    let db = find("a2ui/a2ui.db");
+    assert_eq!(db.owner, Owner::Daemon);
+    assert_eq!(db.kind, Kind::Database);
+    assert_eq!(db.recovery, Recovery::Unsent);
+    assert_eq!(db.write, Write::SqliteWal);
+    assert_eq!(db.close, Close::Database);
+
+    let copy = find("a2ui/a2ui.db.v*");
+    assert_eq!(copy.owner, Owner::Daemon);
+    assert_eq!(copy.kind, Kind::Bodies);
+    assert_eq!(copy.recovery, Recovery::Local);
+    assert_eq!(copy.write, Write::Replace);
+    assert_eq!(copy.close, Close::Folder);
+
+    let cookies = find("cookies");
+    assert_eq!(cookies.owner, Owner::Shell);
+    assert_eq!(cookies.kind, Kind::Webview);
+    assert_eq!(cookies.recovery, Recovery::Local);
+    assert_eq!(cookies.write, Write::Browser);
+    assert_eq!(cookies.close, Close::Folder);
+
+    let localstorage = find("localstorage/");
+    assert_eq!(localstorage.owner, Owner::Shell);
+    assert_eq!(localstorage.kind, Kind::Webview);
+    assert_eq!(localstorage.recovery, Recovery::Unsent);
+    assert_eq!(localstorage.write, Write::Browser);
+    assert_eq!(localstorage.close, Close::Folder);
+}

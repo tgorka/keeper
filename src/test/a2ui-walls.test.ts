@@ -671,3 +671,24 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     ]);
   });
 });
+
+describe("D-118 / D-125: every cookie and browser storage key of saved panels is listed", () => {
+  const LISTED_A2UI_COOKIES = ["keeper_a2ui_nodes_owed", "keeper_a2ui_save_place"];
+
+  it("declares only the listed keeper_a2ui_* cookies and never touches document.cookie or Web Storage directly", () => {
+    const files = tree();
+    const cookies = new Set<string>();
+    const directStorage: string[] = [];
+    for (const [file, text] of files) {
+      if (!walled(file)) continue;
+      for (const found of text.matchAll(/["'](keeper_a2ui_[a-z0-9_]+)["']/g)) {
+        if (found[1] !== undefined) cookies.add(found[1]);
+      }
+      if (/\b(?:document\.cookie|localStorage|sessionStorage)\b/.test(text)) {
+        directStorage.push(file);
+      }
+    }
+    expect([...cookies].sort()).toEqual(LISTED_A2UI_COOKIES);
+    expect(directStorage).toEqual([]);
+  });
+});

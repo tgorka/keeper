@@ -185,12 +185,17 @@ pub static STORES: &[Store] = &[
         "note_approval",
         "wire_proposals",
     ]),
+    // Live agent panels, locally kept last states (`kept*`), and per-account unsent
+    // typed text (`typed`, `kept_typed`): Unsent because typed text and locally kept
+    // states live nowhere else (D-125).
     daemon("a2ui", "a2ui/a2ui.db", Database, Unsent, SqliteWal, Close::Database).opened_by(&[
         "a2ui_store::open",
         "keeper_a2ui::compose",
         "LocalSqliteBackend",
     ]),
-    // A copy left before the schema of that one was stepped, for the way back (D-125).
+    // A copy left before the schema of `a2ui/a2ui.db` was stepped, for the way back,
+    // including its in-progress `.part` / `.part-journal` staging files: holds no
+    // unsent typed text and expires after 14 days or on `kept_remove` (D-125).
     daemon("a2ui", "a2ui/a2ui.db.v*", Bodies, Local, Replace, Folder),
     daemon(WIRE, "wire/wire.sock", Socket, Rebuildable, Bind, Plain("serve requests while closed")),
     shell("wire/key.sock", Socket, Rebuildable, Bind, Plain("hand over the key that opens the rest")).by(Owner::KeyKeeper),
@@ -272,7 +277,10 @@ pub static STORES: &[Store] = &[
     shell("device-source/program/", Bodies, Unsent, External, Folder).by(Owner::DeviceProgram),
 
     // WebKitGTK shares the app data root. Drafts and the journal live in
-    // local storage and IndexedDB. Other platforms can put these elsewhere.
+    // local storage and IndexedDB; on Linux (`tauri://localhost`, no cookie jar),
+    // `cookie-writer.ts` also stores UI cookies under `localStorage["keeper.cookies"]`,
+    // including `keeper_a2ui_save_place` and `keeper_a2ui_nodes_owed` (D-125).
+    // Other platforms can put these elsewhere.
     shell("localstorage/", Webview, Unsent, Browser, Folder),
     shell("databases/indexeddb/", Webview, Unsent, Browser, Folder),
     shell("storage/", Webview, Unsent, Browser, Folder),
@@ -286,6 +294,10 @@ pub static STORES: &[Store] = &[
     shell("resourcemonitorthrottler/", Webview, Rebuildable, Browser, Folder),
     shell("icondatabase/", Webview, Rebuildable, Browser, Folder),
     shell("mediakeys/", Webview, Local, Browser, Folder),
+    // Small UI cookies on platforms with a cookie jar, including the saved-panel
+    // device cookies `keeper_a2ui_save_place` (last drives + reader-id digest) and
+    // `keeper_a2ui_nodes_owed` (per-signed-in-person hash + entry/node ids owed to
+    // the graph); neither holds titles, names, or panel values (D-125).
     shell("cookies", Webview, Local, Browser, Folder),
     shell("hsts-storage.sqlite", Webview, Rebuildable, Browser, Folder),
     shell("companion/window/", Webview, Unsent, Browser, Folder).by(Owner::CompanionWindow),
@@ -556,5 +568,50 @@ mod tests {
             qtmp.path,
             "hq/servers/*/*/*.files/files-queue.json.*.json.tmp"
         );
+    }
+
+    #[test]
+    fn a2ui_saved_states_stores_and_cookies_are_classified() {
+        let db = find_store("a2ui/a2ui.db", false).expect("a2ui.db");
+        assert_eq!(db.owner, Owner::Daemon);
+        assert_eq!(db.kind, Kind::Database);
+        assert_eq!(db.recovery, Recovery::Unsent);
+        assert_eq!(db.write, Write::SqliteWal);
+        assert_eq!(db.close, Close::Database);
+        for sidecar in ["a2ui/a2ui.db-wal", "a2ui/a2ui.db-shm"] {
+            let owner = find_sqlite_sidecar_owner(sidecar).expect(sidecar);
+            assert_eq!(owner.path, "a2ui/a2ui.db");
+        }
+
+        for copy in [
+            "a2ui/a2ui.db.v7",
+            "a2ui/a2ui.db.v8",
+            "a2ui/a2ui.db.v8.part",
+            "a2ui/a2ui.db.v8.part-journal",
+        ] {
+            let entry = find_store(copy, false).expect(copy);
+            assert_eq!(entry.path, "a2ui/a2ui.db.v*", "{copy}");
+            assert_eq!(entry.owner, Owner::Daemon, "{copy}");
+            assert_eq!(entry.kind, Kind::Bodies, "{copy}");
+            assert_eq!(entry.recovery, Recovery::Local, "{copy}");
+            assert_eq!(entry.write, Write::Replace, "{copy}");
+            assert_eq!(entry.close, Close::Folder, "{copy}");
+            // Must not be misclassified as an orphaned SQLite sidecar during preflight.
+            assert!(find_sqlite_sidecar_owner(copy).is_none(), "{copy}");
+        }
+
+        let cookies = find_store("cookies", false).expect("cookies");
+        assert_eq!(cookies.owner, Owner::Shell);
+        assert_eq!(cookies.kind, Kind::Webview);
+        assert_eq!(cookies.recovery, Recovery::Local);
+        assert_eq!(cookies.write, Write::Browser);
+        assert_eq!(cookies.close, Close::Folder);
+
+        let ls = find_store("localstorage", true).expect("localstorage");
+        assert_eq!(ls.owner, Owner::Shell);
+        assert_eq!(ls.kind, Kind::Webview);
+        assert_eq!(ls.recovery, Recovery::Unsent);
+        assert_eq!(ls.write, Write::Browser);
+        assert_eq!(ls.close, Close::Folder);
     }
 }
