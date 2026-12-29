@@ -2094,9 +2094,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(&dir.path().join("state"));
         let folder = dir.path().join("drive-a");
+        let other_folder = dir.path().join("drive-other");
         std::fs::create_dir_all(&folder).expect("mkdir");
+        std::fs::create_dir_all(&other_folder).expect("mkdir other");
         let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
         store.set_folder("main", &folder).expect("bind");
+        store
+            .set_folder("other", &other_folder)
+            .expect("bind other");
 
         let held_seen = Seen {
             entry_id: "e-held".to_owned(),
