@@ -4598,18 +4598,18 @@ async fn a_waiting_file_save_is_laid_by_across_restart_and_returned_on_rejoin() 
         linked(&hq2, "crew")
             && !keeper_files::local::has_left(&layout, &server_name, "crew")
             && layout.queue_file.is_file()
+            && hq2
+                .domains()
+                .borrow()
+                .left
+                .iter()
+                .all(|left| left.name != "crew")
     })
     .await;
     assert_eq!(
         keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
         0
     );
-    assert!(hq2
-        .domains()
-        .borrow()
-        .left
-        .iter()
-        .all(|left| left.name != "crew"));
     let returned = Queue::new(layout.queue_file.clone())
         .load()
         .expect("returned queue");
