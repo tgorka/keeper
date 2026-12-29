@@ -174,10 +174,13 @@ function removedContext(
       }
     }
   } else {
-    const at =
-      (caretToken === null ? -1 : lastTokenMatch(shownTokens, movedTokens, caretToken)) >= 0
-        ? lastTokenMatch(shownTokens, movedTokens, caretToken ?? shownTokens.length)
-        : lastTokenMatch(shownTokens, movedTokens);
+    let at = -1;
+    if (caretToken !== null) {
+      let limit = caretToken;
+      while (limit < shownTokens.length && /^<\/[a-z]+>$/i.test(shownTokens[limit])) limit += 1;
+      at = lastTokenMatch(shownTokens, movedTokens, limit);
+    }
+    if (at < 0) at = lastTokenMatch(shownTokens, movedTokens);
     if (at >= 0) {
       editStart = at;
       editEnd = at + movedTokens.length;

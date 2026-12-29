@@ -57,7 +57,7 @@ function charBefore(text: string, at: number): string {
   return text[at - 1];
 }
 
-const BLOCK_TAG = /<(?:br|\/?ul|\/?ol|\/?li)\b[^<>]*>/gi;
+const BLOCK_TAG = /<(?:br|\/?ul|\/?ol|\/?li|\/?div|\/?p)\b[^<>]*>/gi;
 
 /** Strips inline tags while turning line breaks and list tags into spaces so words across them stay separated. */
 const visibleText = (html: string): string => html.replace(BLOCK_TAG, " ").replace(/<[^<>]*>/g, "");
@@ -405,9 +405,9 @@ function placeRuns(runs: readonly OwnRun[], loose: readonly LooseWithBounds[]): 
     const blocks = coalesce(items.map(({ from, to }) => [from, to] as const));
     if (blocks.some(([a, b]) => splitsSpacedWord(text, a, b))) return null;
     if (items.some(({ run }) => run.restricted)) {
-      if (!coversSegment(text, blocks)) return null;
+      if (blocks.length !== 1 || !coversSegment(text, blocks)) return null;
       if (
-        items.some(({ run }) => run.midWordTail) &&
+        items.some((item) => item.run.midWordTail && item.from === blocks[0][0]) &&
         /[ \t\u00a0]/.test(text.slice(0, blocks[0][0]))
       ) {
         return null;

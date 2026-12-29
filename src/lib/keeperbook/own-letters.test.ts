@@ -731,4 +731,22 @@ describe("replaying a journal after a window dies with moved letters", () => {
     });
     expect(replayedSameBand).toContain("it is good");
   });
+
+  it("does not steal another writer's loose word across an uncovered space gap in multi-run rescue", () => {
+    // Trace 1 (midWordTail): Act 1 appends "is" to "<br>th", Act 2 inserts "hello" before "<br>".
+    // Peer removes "<br>this" while Bob added " is", leaving loose "hello is\n".
+    let own = typedOn(undefined, "<br>th", 0);
+    own = typedOn(own, "<br>this", 1);
+    own = typedOn(own, "hello<br>this", 2);
+    const rescuedMid = ownAmong(own, [{ text: "hello is\n", at: 0 }]);
+    expect(rescuedMid).toEqual({ html: "hello", cuts: [[0, 5]] });
+
+    // Trace 2 (shortSpaced, non-midWordTail): Act 1 appends "is" after "<br>Buy milk ",
+    // Act 2 inserts "hello" before "<br>". Loose "hello is\n" must rescue only "hello".
+    let ownShort = typedOn(undefined, "<br>Buy milk ", 0);
+    ownShort = typedOn(ownShort, "<br>Buy milk is", 1);
+    ownShort = typedOn(ownShort, "hello<br>Buy milk is", 2);
+    const rescuedShort = ownAmong(ownShort, [{ text: "hello is\n", at: 0 }]);
+    expect(rescuedShort).toEqual({ html: "hello", cuts: [[0, 5]] });
+  });
 });
