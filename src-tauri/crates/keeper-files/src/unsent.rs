@@ -10,12 +10,16 @@
 //! told of it but the person ([`Files::behind`]): these bytes were judged by
 //! nobody.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{MutexGuard, PoisonError};
 
 use keeper_files_api::rows::{Entry, Lifecycle};
+use keeper_folder::stability::FileSample;
 use keeper_ports::transfer::{DownloadReference, Progress};
 use serde::Serialize;
 
+use crate::put::is_one_file;
 use crate::queue::{Pending, PendingBody, PendingOp};
 use crate::{Fetched, Files, FilesError, Target};
 
@@ -32,8 +36,9 @@ pub struct Unsent {
 /// What waits here of a file.
 pub(crate) enum Waits {
     Nothing,
-    /// Bytes newer than the drive's, and where they lie.
-    Here(Unsent, PathBuf),
+    /// Bytes newer than the drive's, and where they lie. With [`NotShown::Lost`] where still
+    /// newer ones were saved over them and are gone.
+    Here(Unsent, PathBuf, Option<NotShown>),
     /// There may be newer ones, which cannot be shown.
     NotShown(NotShown),
 }
@@ -65,7 +70,8 @@ impl Waits {
     pub(crate) fn not_shown(&self) -> Option<NotShown> {
         match self {
             Self::NotShown(why) => Some(*why),
-            Self::Nothing | Self::Here(..) => None,
+            Self::Here(_, _, newer) => *newer,
+            Self::Nothing => None,
         }
     }
 }
@@ -76,7 +82,9 @@ pub(crate) enum Look {
     /// Read whole, and their digest compared.
     Whole,
     /// Only whether the file is as it was when it was queued: for a reader
-    /// that asks for one range of a film after another.
+    /// that asks for one range of a film after another. Of a file from before
+    /// this start of the system that proves nothing, for a stop may have left
+    /// it its size and its time without its bytes: it is read whole once.
     Quick,
 }
 
@@ -87,7 +95,15 @@ pub(crate) enum Look {
 /// anybody to open it by, and Keeperbook takes a picture that it can read by its
 /// entry for one that was sent. Its pictures are always made and never replaced.
 pub(crate) fn newest<'a>(waiting: &'a [Pending], entry_id: &str) -> Option<&'a Pending> {
-    waiting.iter().rev().find(|put| {
+    newest_first(waiting, entry_id).next()
+}
+
+/// [`newest`], and after it each it was saved over.
+pub(crate) fn newest_first<'a: 'b, 'b>(
+    waiting: &'a [Pending],
+    entry_id: &'b str,
+) -> impl Iterator<Item = &'a Pending> + 'b {
+    waiting.iter().rev().filter(move |put| {
         matches!(put.op, PendingOp::Replace { .. })
             && put.entry_id() == entry_id
             && put.conflict_of.is_none()
@@ -110,20 +126,40 @@ impl Files {
                 return Ok(Waits::NotShown(NotShown::Unknown));
             }
         };
-        let Some(put) = newest(&waiting, &entry.id)
-            .filter(|put| entry.content_id.as_deref() != Some(put.content_id.as_str()))
-        else {
+        let is_newer = |put: &&Pending| entry.content_id.as_ref() != Some(&put.content_id);
+        let Some(last) = newest(&waiting, &entry.id).filter(is_newer) else {
             return Ok(Waits::Nothing);
+        };
+        let left = self.newest_left(&waiting, &entry.id)?;
+        let is_last = left.is_some_and(|put| put.request_id == last.request_id);
+        let newer = (!is_last).then_some(NotShown::Lost);
+        let Some(put) = left.filter(is_newer) else {
+            return Ok(newer.map_or(Waits::Nothing, Waits::NotShown));
         };
         let unsent = Unsent {
             content_id: put.content_id.clone(),
             size: put.size,
         };
         Ok(match self.bytes_of_put(put, look)? {
-            Some(file) => Waits::Here(unsent, file),
+            Some(file) => Waits::Here(unsent, file, newer),
             None if self.is_lost(put)? => Waits::NotShown(NotShown::Lost),
             None => Waits::NotShown(NotShown::Waits),
         })
+    }
+
+    /// The newest of `waiting` that puts bytes into the file `entry_id` and has them still:
+    /// where the last is lost, the one it was saved over is the newest there is.
+    pub(crate) fn newest_left<'a>(
+        &self,
+        waiting: &'a [Pending],
+        entry_id: &str,
+    ) -> Result<Option<&'a Pending>, FilesError> {
+        for put in newest_first(waiting, entry_id) {
+            if !self.is_lost(put)? {
+                return Ok(Some(put));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether nothing is left of what `put` was to send: its file is gone or
@@ -138,13 +174,69 @@ impl Files {
     fn bytes_of_put(&self, put: &Pending, look: Look) -> Result<Option<PathBuf>, FilesError> {
         let cached = self.cache.path(&put.content_id)?;
         if let Some(PendingBody::Source(file)) = &put.body {
-            return Ok(holds(file, put, look, *file == cached).then(|| file.clone()));
+            let named = is_one_file(file, &cached);
+            return Ok(self
+                .has_bytes_of(file, put, look, named)?
+                .then(|| file.clone()));
         }
-        if holds(&cached, put, look, true) {
+        if self.has_bytes_of(&cached, put, look, true)? {
             return Ok(Some(cached));
         }
         let here = self.here_of(&put.drive, &put.op).map(|(_, file)| file);
-        Ok(here.filter(|file| holds(file, put, look, false)))
+        match here {
+            Some(file) if self.has_bytes_of(&file, put, look, false)? => Ok(Some(file)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether `file` holds the bytes of `put`. One that is `named` by them is
+    /// written once and whole, and only its use changes its time.
+    fn has_bytes_of(
+        &self,
+        file: &Path,
+        put: &Pending,
+        look: Look,
+        named: bool,
+    ) -> Result<bool, FilesError> {
+        let Ok(Some(sample)) = FileSample::of(file) else {
+            return Ok(false);
+        };
+        if sample.size != put.size {
+            return Ok(false);
+        }
+        let as_queued =
+            || named || (put.mtime_ms.is_some() && crate::put::mtime_ms(file) == put.mtime_ms);
+        if look == Look::Quick && as_queued() {
+            let key = (file.to_owned(), put.content_id.clone());
+            let was = self.proven().get(&key).copied();
+            let is_proven = match was {
+                Some(was) if named => was.inode == sample.inode,
+                Some(was) => was == sample,
+                None => !named && self.local.start()?.is_before(&sample),
+            };
+            if is_proven {
+                return Ok(true);
+            }
+        }
+        let holds = crate::cache::digest_file(file)
+            .is_ok_and(|(hex, _)| format!("sha256:{hex}") == put.content_id);
+        if holds {
+            self.note_read(file, &put.content_id, sample);
+        }
+        Ok(holds)
+    }
+
+    /// `file` was read whole and has `content_id`; it was as `before` when that began. Where it
+    /// is so still, its size and its time are enough from now on.
+    pub(crate) fn note_read(&self, file: &Path, content_id: &str, before: FileSample) {
+        if FileSample::of(file).ok().flatten() == Some(before) {
+            let key = (file.to_owned(), content_id.to_owned());
+            self.proven().insert(key, before);
+        }
+    }
+
+    pub(crate) fn proven(&self) -> MutexGuard<'_, HashMap<(PathBuf, String), FileSample>> {
+        (self.locks.proven.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The file `target` names as this device has it: what waits of it, else
@@ -161,8 +253,8 @@ impl Files {
         let Ok(entry) = self.file_at(target) else {
             return self.get(target, progress);
         };
-        let (unsent, file) = match self.unsent(&entry, Look::Whole)? {
-            Waits::Here(unsent, file) => (unsent, file),
+        let (unsent, file, not_shown) = match self.unsent(&entry, Look::Whole)? {
+            Waits::Here(unsent, file, newer) => (unsent, file, newer),
             other => {
                 let mut fetched = self.get(target, progress)?;
                 fetched.not_shown = other.not_shown();
@@ -179,7 +271,7 @@ impl Files {
             bytes_fetched: 0,
             grants: 0,
             unsent: Some(unsent),
-            not_shown: None,
+            not_shown,
         })
     }
 
@@ -193,19 +285,6 @@ impl Files {
         };
         self.may_hand_out(content_id, reference, path)
     }
-}
-
-/// Whether `file` holds the bytes of `put`. One that is `named` by them is
-/// written once and whole, and only its use changes its time.
-fn holds(file: &Path, put: &Pending, look: Look, named: bool) -> bool {
-    let is_whole = std::fs::metadata(file)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == put.size);
-    let as_queued =
-        || named || (put.mtime_ms.is_some() && crate::put::mtime_ms(file) == put.mtime_ms);
-    is_whole
-        && ((look == Look::Quick && as_queued())
-            || crate::cache::digest_file(file)
-                .is_ok_and(|(hex, _)| format!("sha256:{hex}") == put.content_id))
 }
 
 #[cfg(test)]

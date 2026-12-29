@@ -176,8 +176,11 @@ import type {
 } from "@/lib/ipc/client";
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
+import type { HeldLineVm } from "@/lib/ipc/gen/HeldLineVm";
+import type { HeldVm } from "@/lib/ipc/gen/HeldVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
@@ -197,6 +200,7 @@ import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
 import ANDROID_FACTS_FIXTURE from "./android-facts-fixture.json";
 import { calendarCall } from "./calendar-fixture";
+import { changesFixture } from "./changes-fixture";
 import { companionFake, companionLinked } from "./companion-fixture";
 import { drawInside, insideFake, manyThreads } from "./companion-inside-fixture";
 import { connectionsMockHandlers } from "./connections-fixture";
@@ -287,6 +291,14 @@ import {
 import { sourcesFake } from "./sources-fake";
 import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
+import {
+  isTwice,
+  twiceCopies,
+  twiceDeleteCall,
+  twiceEntries,
+  twiceLocal,
+  twiceText,
+} from "./two-versions-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
 
@@ -8906,7 +8918,48 @@ function mockDriveCard(domain: string, drive: string, folder: string | null) {
     writeBack: null,
   };
 }
-/** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions, 2 could not be sent. */
+/** What a drive has to check after the computer stopped, until somebody chooses. */
+const MOCK_TO_CHECK: { lines: HeldLineVm[] } = {
+  lines: [
+    { path: "Notes/2026-12-24.md", why: "differs", sentence: "Not as keeper left it." },
+    { path: "Notes/ideas.md", why: "differs", sentence: "Not as keeper left it." },
+    {
+      path: "Archive/2025/trip to the mountains.md",
+      why: "stray",
+      sentence: "The drive has moved or deleted this file.",
+    },
+    {
+      path: "Notes/shopping.md",
+      why: "back",
+      sentence: "Fetched again. If you had deleted it, delete it again.",
+    },
+  ],
+};
+function mockChoiceToken(lines: HeldLineVm[]): string {
+  return lines
+    .filter(({ why }) => why !== "back" && why !== "copy" && why !== "missing" && why !== "unread")
+    .map(({ path, why }) => `${path}:${why}`)
+    .sort()
+    .join("|");
+}
+function mockFilesToCheck(): HeldVm | null {
+  const { lines } = MOCK_TO_CHECK;
+  const back = lines.filter(({ why }) => why === "back").length;
+  return lines.length === 0
+    ? null
+    : {
+        toCheck: lines.length - back,
+        coming: 0,
+        missing: 0,
+        back,
+        unread: 0,
+        lines,
+        looking: null,
+        choiceToken: mockChoiceToken(lines),
+      };
+}
+
+/** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions (`&twice=`), 2 could not be sent. */
 const TROUBLE = {
   queue: {
     count: 38,
@@ -8930,10 +8983,6 @@ const TROUBLE = {
     problem: "failed" as const,
     sentence: "This file could not be sent. keeper tries again.",
   })),
-  conflicts: Array.from(
-    { length: 6 },
-    (_, at) => `Plans/week ${at + 1}.sync-conflict-20261221-1015${10 + at}-mac2.md`,
-  ),
 };
 
 function mockDrivesSync(): DrivesSyncVm {
@@ -9044,6 +9093,7 @@ function mockDrivesSync(): DrivesSyncVm {
             },
             card: {
               ...mockDriveCard("tgdrive", MOCK_OWN_NAME, "/Users/ana/Drives/tgdrive"),
+              held: mockFilesToCheck(),
               writeBack: {
                 domain: "tgdrive",
                 drive: MOCK_OWN_NAME,
@@ -9060,7 +9110,7 @@ function mockDrivesSync(): DrivesSyncVm {
                 // On the map (`?river=drives`) a file of it has two versions, to be followed there.
                 conflicts:
                   drivesSyncParam === "trouble"
-                    ? TROUBLE.conflicts
+                    ? twiceCopies()
                     : riverParam === "drives"
                       ? [MOCK_SURVEY_COPY]
                       : [],
@@ -9221,7 +9271,10 @@ const MOCK_READ_ONLY_WRITE =
         reason:
           "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
       };
-type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
+type MockReadOnlyEntry = Omit<
+  ReadOnlyListingVm["entries"][number],
+  "local" | "node" | "tags" | "revision"
+>;
 const MOCK_Q4_ENTRY = "01JGENTRY0000000000000000Q4";
 /** A file of the river's fixture, here so a conflict can lead to its stone. */
 const MOCK_SURVEY = "Work/Survey brief.md";
@@ -9372,9 +9425,11 @@ function madeNote(id: string, path: string, title: string, text: string) {
 }
 
 function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
-  return (MOCK_READ_ONLY_TREE[path] ?? []).map((entry) => ({
+  const listed = path === "Plans" ? twiceEntries() : (MOCK_READ_ONLY_TREE[path] ?? []);
+  return listed.map((entry) => ({
+    revision: "1",
     ...entry,
-    local: mockLocal(entry),
+    local: path === "Plans" ? twiceLocal(entry.path) : mockLocal(entry),
     node:
       entry.id === "ro-plan"
         ? {
@@ -9554,6 +9609,7 @@ function mockOpenListing(path: string): ReadOnlyListingVm {
     label: `${MOCK_OPEN.domain} · ${MOCK_OPEN.drive}`,
     path,
     entries: entries.map((entry) => ({
+      revision: "1",
       ...entry,
       local: mockLocal(entry),
       node: null,
@@ -9925,6 +9981,14 @@ const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => un
     return entry.path;
   },
   files_delete_plan: (payload): DeletePlanVm => {
+    if (isTwice(String(payload.path))) {
+      return {
+        question: `Delete “${String(payload.path).slice("Plans/".length)}”?`,
+        detail: `It is deleted from the drive “${String(payload.drive)}” on every device that holds it. The drive's history keeps the delete, so it can be reversed.`,
+        confirm: "Delete",
+        refusal: null,
+      };
+    }
     if (payload.path === "") {
       return payload.domain === MOCK_EMPTY.domain
         ? mockDriveDeletePlan(MOCK_EMPTY.drive, true)
@@ -10387,7 +10451,8 @@ const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> 
 // process holds the data directory), `unsupported` (a Linux shell: the section is absent), and
 // `proposals` — an open one, the four DR-12 cases (128 operations, an unresolved name, a 32 KiB
 // body, bidirectional characters in a title), an expired one, and `&decide=refused` for a
-// decision keeper-hq refuses. A viewing aid, never evidence.
+// decision keeper-hq refuses. `changes` has one of each sort for the Changes stone
+// (`changes-fixture.ts`). A viewing aid, never evidence.
 const wireParam = new URLSearchParams(window.location.search).get("wire") ?? "off";
 const wireDecideParam = new URLSearchParams(window.location.search).get("decide");
 const WIRE_SERVER = "https://agents.example.org";
@@ -10580,181 +10645,183 @@ const wireEntry = (id: string, over: Partial<WireProposalVm>): WireProposalVm =>
 });
 let wireProposals: WireProposalsVm = {
   entries:
-    wireParam === "proposals"
-      ? [
-          wireEntry("01J00000000000000000000001", {}),
-          wireEntry("01J00000000000000000000002", {
-            operations: Array.from({ length: 128 }, (_, i) =>
-              wireOp(
-                "create_node",
-                `Note ${i + 1}`,
-                `01J0000000000000000000${String(i).padStart(4, "0")}`,
+    wireParam === "changes"
+      ? changesFixture(wireEntry)
+      : wireParam === "proposals"
+        ? [
+            wireEntry("01J00000000000000000000001", {}),
+            wireEntry("01J00000000000000000000002", {
+              operations: Array.from({ length: 128 }, (_, i) =>
+                wireOp(
+                  "create_node",
+                  `Note ${i + 1}`,
+                  `01J0000000000000000000${String(i).padStart(4, "0")}`,
+                ),
               ),
-            ),
-            counts: [{ kind: "create_node", count: 128 }],
-          }),
-          wireEntry("01J00000000000000000000003", {
-            operations: [wireOp("archive_node", null, "01ARZ3NDEKTSV4RRFFQ69G5FAV")],
-            counts: [{ kind: "archive_node", count: 1 }],
-            approvable: false,
-          }),
-          wireEntry("01J00000000000000000000004", {
-            // As `wire_list` renders a body edit: the content named by its
-            // owner node's title, then the owner node; fields by name.
-            operations: [
-              {
-                kind: "update_content",
-                names: [
-                  { id: "01J0000000000000000000000B", title: "content of Long note" },
-                  { id: "01J0000000000000000000000D", title: "Long note" },
-                ],
-                values: [
-                  {
-                    field: "body",
-                    old: null,
-                    new: JSON.stringify({ inline_text: "x".repeat(32_768) }),
-                    generated: false,
-                  },
-                  {
-                    field: "expected_revision",
-                    old: null,
-                    new: JSON.stringify("3"),
-                    generated: false,
-                  },
-                ],
-                changedSinceProposed: false,
-              },
-            ],
-            counts: [{ kind: "update_content", count: 1 }],
-          }),
-          wireEntry("01J00000000000000000000005", {
-            operations: [
-              wireOp("create_node", "\u202Eevil.txt\u202C", "01J0000000000000000000000C"),
-            ],
-            counts: [{ kind: "create_node", count: 1 }],
-            gated: true,
-            door: "mcp",
-          }),
-          wireEntry("01J00000000000000000000006", {
-            status: "expired",
-            expiresAtMs: Date.now() - 1_000,
-            approvable: false,
-          }),
-          // A file put through the socket under propose (123.7), as
-          // `wire_list` renders it: the entry it creates and its folder.
-          wireEntry("01J00000000000000000000007", {
-            module: "files",
-            operations: [
-              {
-                kind: "create",
-                names: [
-                  { id: "01J0000000000000000000000E", title: "w.txt" },
-                  { id: "01J0000000000000000000000F", title: "A" },
-                ],
-                values: [
-                  { field: "name", old: null, new: JSON.stringify("w.txt"), generated: false },
-                  { field: "size", old: null, new: "25", generated: false },
-                ],
-                changedSinceProposed: false,
-              },
-            ],
-            counts: [{ kind: "create", count: 1 }],
-          }),
-          // A result an agent handed in (D-80): the file, and what approving it ties it to.
-          wireEntry("01J0000000000000000000000A", {
-            module: "files",
-            door: "mcp",
-            operations: [
-              {
-                kind: "create",
-                names: [
-                  { id: "01J0000000000000000000000G", title: "Ferry report.md" },
-                  { id: "01J0000000000000000000000H", title: "review" },
-                ],
-                values: [
-                  {
-                    field: "name",
-                    old: null,
-                    new: JSON.stringify("Ferry report.md"),
-                    generated: false,
-                  },
-                  { field: "size", old: null, new: "4210", generated: false },
-                ],
-                changedSinceProposed: false,
-              },
-            ],
-            counts: [{ kind: "create", count: 1 }],
-            handIn: {
-              place: { id: "01J0000000000000000000000J", title: "Trips" },
-              sources: [
-                { id: "01J0000000000000000000000K", title: "Ferry times" },
-                { id: "01J0000000000000000000000M", title: "Budget 2027" },
+              counts: [{ kind: "create_node", count: 128 }],
+            }),
+            wireEntry("01J00000000000000000000003", {
+              operations: [wireOp("archive_node", null, "01ARZ3NDEKTSV4RRFFQ69G5FAV")],
+              counts: [{ kind: "archive_node", count: 1 }],
+              approvable: false,
+            }),
+            wireEntry("01J00000000000000000000004", {
+              // As `wire_list` renders a body edit: the content named by its
+              // owner node's title, then the owner node; fields by name.
+              operations: [
+                {
+                  kind: "update_content",
+                  names: [
+                    { id: "01J0000000000000000000000B", title: "content of Long note" },
+                    { id: "01J0000000000000000000000D", title: "Long note" },
+                  ],
+                  values: [
+                    {
+                      field: "body",
+                      old: null,
+                      new: JSON.stringify({ inline_text: "x".repeat(32_768) }),
+                      generated: false,
+                    },
+                    {
+                      field: "expected_revision",
+                      old: null,
+                      new: JSON.stringify("3"),
+                      generated: false,
+                    },
+                  ],
+                  changedSinceProposed: false,
+                },
               ],
-            },
-          }),
-          // A file delete proposed through the socket (123.7), as
-          // `wire_list` renders it: the revision the proposal recorded and,
-          // while the file is still at it, that revision's content; the
-          // second file changed after it was proposed.
-          ...[false, true].map((changed, i) =>
-            wireEntry(`01J0000000000000000000000${8 + i}`, {
+              counts: [{ kind: "update_content", count: 1 }],
+            }),
+            wireEntry("01J00000000000000000000005", {
+              operations: [
+                wireOp("create_node", "\u202Eevil.txt\u202C", "01J0000000000000000000000C"),
+              ],
+              counts: [{ kind: "create_node", count: 1 }],
+              gated: true,
+              door: "mcp",
+            }),
+            wireEntry("01J00000000000000000000006", {
+              status: "expired",
+              expiresAtMs: Date.now() - 1_000,
+              approvable: false,
+            }),
+            // A file put through the socket under propose (123.7), as
+            // `wire_list` renders it: the entry it creates and its folder.
+            wireEntry("01J00000000000000000000007", {
               module: "files",
               operations: [
                 {
-                  kind: "delete",
-                  names: [{ id: `01J0000000000000000000001${i}`, title: `d${i}.txt` }],
-                  values: [
-                    {
-                      field: "path",
-                      old: null,
-                      new: JSON.stringify(`tgdrive/A/d${i}.txt`),
-                      generated: false,
-                    },
-                    { field: "revision", old: null, new: JSON.stringify("2"), generated: false },
-                    ...(changed
-                      ? []
-                      : [
-                          {
-                            field: "content_id",
-                            old: null,
-                            new: JSON.stringify(`sha256:${"ab".repeat(32)}`),
-                            generated: false,
-                          },
-                        ]),
+                  kind: "create",
+                  names: [
+                    { id: "01J0000000000000000000000E", title: "w.txt" },
+                    { id: "01J0000000000000000000000F", title: "A" },
                   ],
-                  changedSinceProposed: changed,
+                  values: [
+                    { field: "name", old: null, new: JSON.stringify("w.txt"), generated: false },
+                    { field: "size", old: null, new: "25", generated: false },
+                  ],
+                  changedSinceProposed: false,
                 },
               ],
-              counts: [{ kind: "delete", count: 1 }],
-              approvable: !changed,
+              counts: [{ kind: "create", count: 1 }],
             }),
-          ),
-          wireEntry("01J00000000000000000000010", {
-            operations: [
-              {
-                kind: "update_node",
-                names: [{ id: "01J0000000000000000000001A", title: "Plan" }],
-                values: [
+            // A result an agent handed in (D-80): the file, and what approving it ties it to.
+            wireEntry("01J0000000000000000000000A", {
+              module: "files",
+              door: "mcp",
+              operations: [
+                {
+                  kind: "create",
+                  names: [
+                    { id: "01J0000000000000000000000G", title: "Ferry report.md" },
+                    { id: "01J0000000000000000000000H", title: "review" },
+                  ],
+                  values: [
+                    {
+                      field: "name",
+                      old: null,
+                      new: JSON.stringify("Ferry report.md"),
+                      generated: false,
+                    },
+                    { field: "size", old: null, new: "4210", generated: false },
+                  ],
+                  changedSinceProposed: false,
+                },
+              ],
+              counts: [{ kind: "create", count: 1 }],
+              handIn: {
+                place: { id: "01J0000000000000000000000J", title: "Trips" },
+                sources: [
+                  { id: "01J0000000000000000000000K", title: "Ferry times" },
+                  { id: "01J0000000000000000000000M", title: "Budget 2027" },
+                ],
+              },
+            }),
+            // A file delete proposed through the socket (123.7), as
+            // `wire_list` renders it: the revision the proposal recorded and,
+            // while the file is still at it, that revision's content; the
+            // second file changed after it was proposed.
+            ...[false, true].map((changed, i) =>
+              wireEntry(`01J0000000000000000000000${8 + i}`, {
+                module: "files",
+                operations: [
                   {
-                    field: "description",
-                    old: null,
-                    new: JSON.stringify("Quarterly roadmap and delivery milestones."),
-                    generated: true,
-                  },
-                  {
-                    field: "description_source",
-                    old: null,
-                    new: JSON.stringify("01J0000000000000000000001B"),
-                    generated: true,
+                    kind: "delete",
+                    names: [{ id: `01J0000000000000000000001${i}`, title: `d${i}.txt` }],
+                    values: [
+                      {
+                        field: "path",
+                        old: null,
+                        new: JSON.stringify(`tgdrive/A/d${i}.txt`),
+                        generated: false,
+                      },
+                      { field: "revision", old: null, new: JSON.stringify("2"), generated: false },
+                      ...(changed
+                        ? []
+                        : [
+                            {
+                              field: "content_id",
+                              old: null,
+                              new: JSON.stringify(`sha256:${"ab".repeat(32)}`),
+                              generated: false,
+                            },
+                          ]),
+                    ],
+                    changedSinceProposed: changed,
                   },
                 ],
-                changedSinceProposed: false,
-              },
-            ],
-            counts: [{ kind: "update_node", count: 1 }],
-          }),
-        ]
-      : [],
+                counts: [{ kind: "delete", count: 1 }],
+                approvable: !changed,
+              }),
+            ),
+            wireEntry("01J00000000000000000000010", {
+              operations: [
+                {
+                  kind: "update_node",
+                  names: [{ id: "01J0000000000000000000001A", title: "Plan" }],
+                  values: [
+                    {
+                      field: "description",
+                      old: null,
+                      new: JSON.stringify("Quarterly roadmap and delivery milestones."),
+                      generated: true,
+                    },
+                    {
+                      field: "description_source",
+                      old: null,
+                      new: JSON.stringify("01J0000000000000000000001B"),
+                      generated: true,
+                    },
+                  ],
+                  changedSinceProposed: false,
+                },
+              ],
+              counts: [{ kind: "update_node", count: 1 }],
+            }),
+          ]
+        : [],
 };
 const wireWatchers = new Map<string, MockChannel<WireProposalsVm>>();
 const wireUnsupported = () =>
@@ -10869,9 +10936,13 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
  * `a2ui.*` calls the webview makes and `core_watch` for `a2ui.state_watch`, over 3.1a's in-memory
  * store, so the mirror, the opener and the `a2ui` panel run in the browser with no Rust.
  * `?a2ui=triage` has an agent draw the triage surface once the watch has opened, as a live create —
- * the opener shows it in a panel. Any other operation answers the runtime's unknown-operation error.
+ * the opener shows it in a panel. `&told=<JSON>` says who drew it, as Rust would (A2UI/AD-19), and
+ * `&slot=<slot>` has it ask for a slot of the journey's. Any other operation answers the runtime's
+ * unknown-operation error.
  */
-const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
+const a2uiAsked = new URLSearchParams(window.location.search);
+const a2uiParam = a2uiAsked.get("a2ui");
+const a2uiTold = a2uiAsked.get("told");
 
 /**
  * The River view's operations (journey E02 S2, S3) over the fixture drive
@@ -10920,6 +10991,7 @@ const RIVER_OPERATIONS = [
   "files.old_versions",
   "files.start_removal",
   "files.copy",
+  "files.delete",
   "graph.edit_version",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
@@ -10947,7 +11019,10 @@ const riverFake = riverTransport({
   linkedFiles: riverParam === "connections",
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
-    const versions = versionsCall(operation, input) ?? oldVersionsCall(operation, input);
+    const versions =
+      versionsCall(operation, input) ??
+      oldVersionsCall(operation, input) ??
+      twiceDeleteCall(operation, input);
     if (versions !== undefined) return versions;
     const run = operation === "graph.cypher" && asked.check !== true;
     if (operation === "graph.cypher" && target?.domain === RIVER_DOMAIN.domain) {
@@ -11429,7 +11504,20 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
-    if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
+    // What the window calls; an agent's own calls come from the panel's stand-in agent.
+    const asked: (keyof A2uiCalls)[] = [
+      "a2ui.action_emit",
+      "a2ui.state_get",
+      "a2ui.surface_delete",
+      "a2ui.typed_keep",
+      "a2ui.typed_get",
+      "a2ui.state_export",
+      "a2ui.state_check",
+      "a2ui.surface_restore",
+      "a2ui.state_keep",
+      "a2ui.kept_list",
+    ];
+    if (!(asked as string[]).includes(operation)) {
       return Promise.reject(unknownOperation());
     }
     return a2uiFake.transport.call(
@@ -11506,6 +11594,8 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
               components: TRIAGE_COMPONENTS,
               state: TRIAGE_STATE,
               title: TRIAGE_TITLE,
+              slot: a2uiAsked.get("slot") ?? undefined,
+              origin: a2uiTold === null ? undefined : (JSON.parse(a2uiTold) as A2uiPanelOrigin),
             });
           }, 300);
         }
@@ -11685,7 +11775,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     mockOpenLeafEntryId = entryId;
     const contentId = payload.contentId == null ? undefined : String(payload.contentId);
     const text =
-      versionBody(entryId, contentId) ?? mockLeafTexts.get(entryId) ?? riverLeafText(entryId);
+      versionBody(entryId, contentId) ??
+      twiceText(entryId) ??
+      mockLeafTexts.get(entryId) ??
+      riverLeafText(entryId);
     if (text === null) {
       return Promise.reject({
         code: "INVALID_ARGUMENT",
@@ -13470,6 +13563,22 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     }
     MOCK_FILES_LOCAL.here.add(String(payload.path ?? ""));
     return null;
+  },
+  files_held_choose: ({ path, choice, token }): number => {
+    if (
+      path === null &&
+      choice !== "read" &&
+      typeof token === "string" &&
+      token !== mockChoiceToken(MOCK_TO_CHECK.lines)
+    ) {
+      return 0;
+    }
+    const before = MOCK_TO_CHECK.lines.length;
+    MOCK_TO_CHECK.lines = MOCK_TO_CHECK.lines.filter(
+      (line) =>
+        (path !== null && path !== line.path) || (choice === "read") !== (line.why === "back"),
+    );
+    return before - MOCK_TO_CHECK.lines.length;
   },
   files_dehydrate: (payload): null => {
     MOCK_FILES_LOCAL.here.delete(String(payload.path ?? ""));

@@ -4,9 +4,37 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "946288eb2cb75f9372836994e8c4ad65c2d24833f2f803d0349a379b008be0bf";
+export const MODULE_DIGEST = "b1005f9c9993ef5f04176ae39b25aa8a1ffab3568bd2f12180bd28ce053b8e39";
 
 export type { A2uiBatchVm };
+
+/**
+ * What was told of a panel's origin. Where nothing was, there is none.
+ */
+export type A2uiPanelOrigin = {
+  /**
+   * What the agent calls itself: always its own word, whoever told the
+   * conversation. One line of plain text, at most `a2uiOriginNameMaxBytes`.
+   */
+  agent?: string | null;
+  /**
+   * The T3 environment that holds the conversation, where that is known.
+   */
+  t3_environment?: string | null;
+  /**
+   * The conversation's id in T3; there whenever `told_by` is `t3`.
+   */
+  t3_thread?: string | null;
+  /**
+   * Who told the conversation; `agent` where there is only a name.
+   */
+  told_by: A2uiToldBy;
+};
+
+/**
+ * Who told in which conversation a panel was drawn.
+ */
+export type A2uiToldBy = "t3" | "agent";
 
 /**
  * One action, as a caller reads it: data a person's click produced, never
@@ -99,6 +127,11 @@ export type KeptListInput = {
    * One panel's alone.
    */
   panel_id?: string | null;
+  /**
+   * The panel's alone that this surface shows, or showed until it went. Not
+   * together with `panel_id`.
+   */
+  surface_id?: string | null;
 };
 
 /**
@@ -115,6 +148,11 @@ export type KeptListOutput = {
    * person removes it.
    */
   left: Array<LeftPanel>;
+  /**
+   * The panel `surface_id` of the input is: the id its saved files hold.
+   * Absent where none was asked for, or nothing is known of that surface.
+   */
+  panel_id?: string | null;
   /**
    * How many kept states holding unsent typed text for the signed-in
    * account were dropped under a storage bound, so nothing typed vanishes
@@ -195,7 +233,7 @@ export type KeptRemoveOutput = {
 /**
  * Why keeper kept a panel's state by itself.
  */
-export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "replaced_by_person" | "restored_over" | "dismissed" | "deleted";
+export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "replaced_by_person" | "restored_over" | "dismissed" | "deleted" | "saved";
 
 /**
  * A stored panel keeper can neither draw nor keep.
@@ -261,9 +299,11 @@ export type SavedPanel = {
    */
   format: number;
   /**
-   * Who drew the panel, as it was told. keeper writes none yet.
+   * Who drew the panel, as it was told; absent, that is not known. A file's
+   * is what the file says: what no origin has is left out of it as it is
+   * read.
    */
-  origin?: Record<string, unknown> | null;
+  origin?: A2uiPanelOrigin | null;
   /**
    * The panel's own id, 32 lowercase hex characters, which a copy restored
    * from this file keeps. More than one panel may have it.
@@ -371,6 +411,12 @@ export type StateCheckOutput = {
  */
 export type StateExportInput = {
   /**
+   * Name the T3 conversation the panel was drawn in by its id, the person's
+   * alone to choose; off by default. Whoever reads the file reads the id, and
+   * one of a delegated task holds words of it.
+   */
+  include_conversation_id?: boolean | null;
+  /**
    * Include what the person had typed on this panel and not sent, the
    * person's alone to choose; off by default. Secret fields are never
    * written.
@@ -420,6 +466,32 @@ export type StateGetOutput = {
    * The value at the path; `null` where there is none.
    */
   value: unknown;
+};
+
+/**
+ * `a2ui.state_keep`'s input.
+ */
+export type StateKeepInput = {
+  surface_id: string;
+};
+
+/**
+ * `a2ui.state_keep`'s answer: the state is among the kept ones, with what the
+ * person typed on the panel and has not sent. The panel is as it was.
+ */
+export type StateKeepOutput = {
+  /**
+   * How many states the person had saved before gave way to it under a bound
+   * (`a2uiKept*`). Omitted for none, and where it cannot be told.
+   */
+  gave_way?: number;
+  /**
+   * When it was kept, in ms since the epoch.
+   */
+  kept_at_ms: number;
+  kept_id: string;
+  panel_id: string;
+  surface_id: string;
 };
 
 /**
@@ -499,6 +571,26 @@ export type SurfaceInput = {
 };
 
 /**
+ * What an agent says of itself as it draws a panel (`a2ui.surface_upsert`).
+ */
+export type SurfaceOriginInput = {
+  /**
+   * The name you go by, one line of at most `a2uiOriginNameMaxBytes`. One that
+   * holds your conversation's id is refused (`a2ui_origin`): say a name, the
+   * conversation is known.
+   */
+  agent?: string | null;
+  /**
+   * The T3 environment of `t3_thread`.
+   */
+  t3_environment?: string | null;
+  /**
+   * The T3 conversation you draw it in.
+   */
+  t3_thread?: string | null;
+};
+
+/**
  * `a2ui.surface_restore`'s input: `text` or `kept_id`, and perhaps `here`.
  */
 export type SurfaceRestoreInput = {
@@ -548,6 +640,12 @@ export type SurfaceUpsertInput = {
    * `root`; components of the named catalog only.
    */
   components: Array<Record<string, unknown>>;
+  /**
+   * Who you are and in which conversation you draw it. The person reads it
+   * at the panel as what you say, never as confirmed, and it gives no right.
+   * What was told first stays: a later upsert fills only what was not said.
+   */
+  origin?: SurfaceOriginInput | null;
   /**
    * The token the create answered; needed to replace a surface.
    */
@@ -720,6 +818,12 @@ export interface A2uiOperations {
     effect: "read";
     input: StateGetInput;
     output: StateGetOutput;
+  };
+  "a2ui.state_keep": {
+    kind: "command";
+    effect: "decide";
+    input: StateKeepInput;
+    output: StateKeepOutput;
   };
   "a2ui.state_patch": {
     kind: "command";

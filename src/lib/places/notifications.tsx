@@ -5,7 +5,7 @@
  * on the drives' nodes of the module `notifications`, on each with what is about that drive alone; what
  * is about no drive, as a new keeper, is on its own stone (graph-modules E05 S1).
  */
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useStore } from "zustand";
 import type {
   PlaceAct,
@@ -18,8 +18,10 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
+import type { JobsVm } from "@/lib/ipc/client";
 import { failureNoticesStore } from "@/lib/stores/failure-notices";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
+import { onlyWaiting, useProposedChanges } from "@/lib/stores/proposed-changes";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { useUpdateStore } from "@/lib/stores/update";
 import { deviceSourceSignal, NO_SOURCE } from "./device-source";
@@ -42,8 +44,10 @@ import {
 } from "./signals";
 import { syncReading } from "./sync-state";
 import { heardIn, jobsIn, settingsIn, syncIn } from "./within";
+import { quietAtMs } from "./work";
 
-export const SEEN_NOTE = "Seen is about you. What caused it stays until it is settled.";
+export const SEEN_NOTE =
+  "Seen is about you. What caused it stays until it is settled; a failed job is told here for a day at most.";
 
 /** The part of the map's port this feed needs: what was seen, and how to say that something was. */
 export type Kept = Pick<PlacesPort, "doc" | "change">;
@@ -223,6 +227,19 @@ export function notificationsVm(
 const NOWHERE: readonly NodeAt[] = [];
 const NO_FAULTS = [] as const;
 
+/** When the list was last to be drawn again because a failure had its day: jobs say nothing then. */
+function useDayOf(jobs: JobsVm | null): number {
+  const [day, setDay] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `day` starts the wait for the next one.
+  useEffect(() => {
+    const at = quietAtMs(jobs, Date.now());
+    if (at === null) return;
+    const timer = setTimeout(() => setDay(Date.now()), Math.max(0, at - Date.now()));
+    return () => clearTimeout(timer);
+  }, [jobs, day]);
+  return day;
+}
+
 export function NotificationsPlace({
   kept,
   at = NOWHERE,
@@ -230,7 +247,15 @@ export function NotificationsPlace({
   const settings = useSettingsHere("notifications");
   const agents = useAgentsRead();
   const approvals = useSignal(approvalsSignal);
-  const proposals = useSignal(proposalsSignal);
+  const proposed = useSignal(proposalsSignal);
+  const answers = useProposedChanges((state) => state.decided);
+  const proposals = useMemo(
+    () => ({
+      ...proposed,
+      value: proposed.value && onlyWaiting(proposed.value, { decided: answers }),
+    }),
+    [proposed, answers],
+  );
   const texts = useSignal(textsSignal);
   const drafts = useDraftsRead();
   const sync = useSignal(syncSignal);
@@ -242,6 +267,7 @@ export function NotificationsPlace({
   const faults = useHomeStore((state) => state.home?.faults ?? NO_FAULTS);
   const hidden = useHiddenViews();
   const seen = useSyncExternalStore(kept.doc.subscribe, kept.doc.get)?.seen ?? null;
+  const day = useDayOf(jobs.value);
   const vm = useMemo(() => {
     const signals = {
       agents,
@@ -265,7 +291,7 @@ export function NotificationsPlace({
         return syncErrorMessage(raw, "keeper could not keep that you have seen it.");
       }
     };
-    const now = { ...signals, hidden, nowMs: Date.now() };
+    const now = { ...signals, hidden, nowMs: Math.max(day, Date.now()) };
     return notificationsVm(now, seen, see, { at, settings });
   }, [
     agents,
@@ -285,6 +311,7 @@ export function NotificationsPlace({
     kept,
     at,
     settings,
+    day,
   ]);
   useEffect(() => publishPlace("notifications", vm), [vm]);
   useEffect(() => () => publishPlace("notifications", null), []);

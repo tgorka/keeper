@@ -187,7 +187,7 @@ export function AgentsWindow() {
                         }}
                         {...menuTarget.rowProps(key)}
                         type="button"
-                        aria-label={`${row.displayName}, ${row.handle}, ${row.database}, ${formatRoomTimestamp(row.lastActivityMs)}${row.archived ? ", archived" : ""}${agentAttentionLabel(row.attention)}`}
+                        aria-label={`${row.displayName}, ${row.handle}, ${row.database}, ${formatRoomTimestamp(row.lastActivityMs)}${row.archived ? ", archived" : ""}${row.notSent ? ", not sent" : ""}${agentAttentionLabel(row.attention)}`}
                         aria-current={
                           selected?.database === row.database &&
                           selected.sessionId === row.sessionId
@@ -225,6 +225,7 @@ export function AgentsWindow() {
                             {row.database}
                           </span>
                           {row.archived && <span>Archived</span>}
+                          {row.notSent && <span className="text-destructive">Not sent</span>}
                         </span>
                         {row.attention && <AgentAttentionMark state={row.attention} />}
                       </button>

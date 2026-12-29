@@ -520,6 +520,73 @@ pub(crate) mod desktop_tests {
         assert!(!failed.retryable);
     }
 
+    /// A2UI/AD-19 in the embedded app: its listener's dispatcher hands the
+    /// conversation a connection says on to the live runtime, and keeper adds the
+    /// environment of the T3 it is connected to.
+    #[tokio::test]
+    async fn a_conversation_comes_through_the_apps_own_listener() {
+        use keeper_testkit::companion::{FakeCompanionServer, Script};
+        use keeper_wire::Dispatch as _;
+
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let state = state_slot();
+        let settings = fill(state, dir.path());
+        settings.set("wire.surfaces", "on").expect("surfaces on");
+        settings
+            .set(crate::state::COMPANION_ENABLED, "1")
+            .expect("the companion on");
+        let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
+            .expect("the store opens");
+        let store = Arc::new(store);
+        assert!(slot.store.set(Arc::clone(&store)).is_ok());
+        let core = Core::start(Start {
+            build: "test-build".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: Some(slot),
+            state: Some(state),
+            companion: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+        })
+        .expect("the list starts");
+        let shell: Arc<dyn Shell> = Arc::new(Ports(None));
+        core.bind_if_changed(dir.path(), &shell).expect("binds");
+        let status = core
+            .local()
+            .call(keeper_companion_api::STATUS, json!({}))
+            .await
+            .expect("a status");
+        assert_eq!(status["connected"], true);
+
+        let listener = crate::LiveDispatch(Arc::new(core));
+        for (id, t3_thread) in [("in_t3", Some("thread-1")), ("not_told", None)] {
+            listener
+                .call_from(
+                    Door::Mcp,
+                    t3_thread.map(Arc::from),
+                    id,
+                    "a2ui.surface_upsert",
+                    upsert(id),
+                )
+                .await
+                .expect("drawn");
+        }
+        let mut shown = store
+            .watch(keeper_a2ui::Caller::Person, Default::default())
+            .expect("the person's window");
+        let mut origins = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let batch = shown.recv().await.expect("a panel");
+            origins.insert(batch.surface_id, json!(batch.origin));
+        }
+        assert_eq!(
+            json!(origins),
+            json!({
+                "in_t3": {"told_by": "t3", "t3_environment": "env-fake", "t3_thread": "thread-1"},
+                "not_told": null,
+            })
+        );
+    }
+
     /// Review (Neon) 3a, A2UI/AD-12: one store behind both doors. A surface
     /// an agent draws and patches over the socket is read by the person
     /// through the shell's `local()`; the person's patch is read back over
@@ -1533,4 +1600,68 @@ async fn a_phone_lists_app_and_files() {
         committed_for(&["app", "files", "link"])
     );
     assert_eq!(module_ids(&core.local()).await, ["app", "files", "link"]);
+}
+
+/// The workspace denies unsafe code, and this crate may lift that eight times: on the helpers by
+/// which a Mac is asked what is open (`macos_open_probe.rs`, the audited inventory in
+/// `docs/constraints-and-limitations.md`). A ninth, or one anywhere else, needs a decision first.
+#[test]
+fn only_eight_helpers_of_one_file_may_be_unsafe() {
+    const LINT: &str = concat!("unsafe", "_code");
+    const HELPERS: [&str; 8] = [
+        "clear_errno",
+        "last_errno",
+        "current_euid",
+        "proc_list_all_pids",
+        "proc_short_bsd_uid",
+        "proc_list_fds_size",
+        "proc_list_fds_fill",
+        "proc_fd_vnode_info",
+    ];
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut left = vec![here.to_owned()];
+    let mut lifted: Vec<(String, String)> = Vec::new();
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the crate's folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "target") {
+                    continue;
+                }
+                left.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let is_code = name.ends_with(".rs") || name == "Cargo.toml";
+            let Some(text) = is_code.then(|| std::fs::read_to_string(&path).unwrap()) else {
+                continue;
+            };
+            let is_comment = |line: &str| {
+                if name == "Cargo.toml" {
+                    line.starts_with('#')
+                } else {
+                    line.starts_with("//")
+                }
+            };
+            let mut lines = text.lines().map(str::trim).peekable();
+            while let Some(line) = lines.next() {
+                let attribute = line.starts_with("#[") || line.starts_with("#![");
+                if line.contains(LINT) && (attribute || !is_comment(line)) {
+                    let next = lines.peek().copied().unwrap_or_default();
+                    let function = next.strip_prefix("fn ").and_then(|f| f.split('(').next());
+                    let is_plain = line == format!("#[allow({LINT})]");
+                    let what = function.filter(|_| is_plain).unwrap_or(line);
+                    lifted.push((name.clone(), what.to_owned()));
+                }
+            }
+        }
+    }
+    lifted.sort();
+    let mut audited = HELPERS.map(|f| ("macos_open_probe.rs".to_owned(), f.to_owned()));
+    audited.sort();
+    assert_eq!(lifted, audited);
+    let library = include_str!("lib.rs");
+    assert!(library.contains("\n#[cfg(target_os = \"macos\")]\nmod macos_open_probe;\n"));
+    let manifest = include_str!("../Cargo.toml");
+    assert!(manifest.contains("\n[lints]\nworkspace = true\n"));
 }

@@ -23,6 +23,7 @@ import {
   wordsKey,
   wordsName,
 } from "@/components/approval/own-drafts";
+import { Coming } from "@/components/coming";
 import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
 import { Button } from "@/components/ui/button";
 import { FOCUS_RING } from "@/components/ui/focus-ring";
@@ -120,9 +121,10 @@ function OpenInApprovals({ onClick }: { onClick: () => void }) {
 
 function ProgramDraft({ row }: { row: string }) {
   const draft = useDrafted(({ drafts }) => drafts?.find(({ id }) => programRow(id) === row));
+  const read = useDrafted(({ drafts, failed }) => drafts !== null || failed !== null);
   // The card comes under the pointer only now, its code with it: no press from before is meant for it.
   useLayoutEffect(rowsMoved, []);
-  if (draft === undefined) return null;
+  if (draft === undefined) return read ? null : <Coming what="this draft" />;
   return (
     <>
       <DraftedCard draft={draft} />

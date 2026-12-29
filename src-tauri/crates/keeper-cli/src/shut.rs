@@ -13,16 +13,20 @@ use std::time::Duration;
 use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_files::{Files, Layout};
 use keeper_ports::{LinkState, Source, Unit};
-use keeper_private::{Door, CODE, SENTENCE, UNREAD};
+use keeper_private::{Door, LeftOut, CODE, SENTENCE, UNREAD};
 use keeper_runtime::{LocalDispatcher, Relayed};
 use keeper_runtime_api::{
-    Door as WireDoor, Effect, ErrorCode, OpError, OperationSpec, Private, ProposalForm, Reply,
-    Scope,
+    Door as WireDoor, Effect, ErrorCode, Kind, OpError, OperationSpec, Private, ProposalForm,
+    Reply, Scope,
 };
+use keeper_wire_api::{Code, WireError};
 use serde_json::{json, Value};
 
 /// Where the state keeps what each text said of itself (`keeper_private`).
 pub(crate) const PRIVATE_DB: &str = "private.db";
+
+/// How long a command waits for the rest of what the server told of.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 8_000 });
 
 /// The door of a state whose files `bindings` open: what each text says is kept
 /// beside its replicas.
@@ -229,9 +233,53 @@ pub(crate) fn refused() -> OpError {
     OpError::new(ErrorCode::Refused, CODE, SENTENCE)
 }
 
+/// The refusal a caller on the socket hears for `reason`, in its words.
+fn unavailable(reason: &str) -> OpError {
+    let said = WireError::fixed(Code::Unavailable, reason);
+    OpError::new(ErrorCode::Unavailable, reason, said.message)
+}
+
+/// What is left out of `source` once all that the server has told of is here: a refusal while it is
+/// not, and where something is left out by now that was not at `was`.
+pub(crate) fn whole(
+    door: &Door,
+    server: &str,
+    source: &Source,
+    was: Option<&LeftOut>,
+) -> Result<LeftOut, OpError> {
+    whole_within(door, server, source, was, PATIENCE)
+}
+
+fn whole_within(
+    door: &Door,
+    server: &str,
+    source: &Source,
+    was: Option<&LeftOut>,
+    wait: Duration,
+) -> Result<LeftOut, OpError> {
+    let now = door.left_out(server, source, wait);
+    let now = now.map_err(|error| unknown(&error))?;
+    let now = now.ok_or_else(|| unavailable(keeper_private::BEHIND))?;
+    if was.is_some_and(|was| !was.covers(&now)) {
+        return Err(unavailable("marks_moved"));
+    }
+    Ok(now)
+}
+
 /// Reads that go over a whole graph, whose completeness they prove: they run over
 /// it as it is, and only where that says nothing private.
 const WHOLE: [&str; 1] = ["graph.query"];
+
+/// `Scope::Domain` operations that read only local device metadata on disk and
+/// never touch the domain's synced replica.
+const DISK_ONLY_DOMAIN_OPS: &[&str] = &["accounts.domains"];
+
+/// How an operation's input addresses the domains this CLI process opened.
+enum TargetDomain {
+    Opened(Source),
+    NamedNotOpened,
+    Omitted,
+}
 
 /// One verb's way through the door.
 pub(crate) struct Shut {
@@ -257,40 +305,410 @@ impl Shut {
         if spec.private == Private::Undeclared {
             return Err(refused());
         }
-        let source = self.source(spec, &input);
-        let Some(source) = source.filter(|_| spec.private != Private::CarriesNone) else {
-            return dispatcher.call(id, input).await;
+        let relay = !WHOLE.contains(&id)
+            && matches!(spec.effect, Effect::Read | Effect::Present | Effect::Write);
+        let dispatch = |input: Value| async move {
+            if relay {
+                dispatcher
+                    .relayed(Relayed::Wire(WireDoor::Cli), id, input)
+                    .await
+            } else {
+                dispatcher.call(id, input).await
+            }
         };
+        if spec.scope == Scope::App && spec.private == Private::CarriesNone {
+            return dispatcher.call(id, input).await;
+        }
+        if DISK_ONLY_DOMAIN_OPS.contains(&id) {
+            return dispatch(input).await;
+        }
+        let source = match self.source(spec, &input) {
+            TargetDomain::Opened(source) => source,
+            TargetDomain::NamedNotOpened => return dispatch(input).await,
+            TargetDomain::Omitted => {
+                return self.call_over_all(dispatcher, spec, id, input).await;
+            }
+        };
+        let whole = |was: Option<LeftOut>| {
+            let (this, of) = (Arc::clone(&self), source.clone());
+            blocking(move || this.whole(&of, was.as_ref()))
+        };
+        let was = whole(None).await?;
         let (this, asked, of) = (Arc::clone(&self), input.clone(), source.clone());
         blocking(move || this.admit(spec, &of, &asked)).await?;
-        let reads = spec.effect == Effect::Read;
-        let relay = (reads && !WHOLE.contains(&id)) || id == "files.restore";
-        let answer = if relay {
-            let caller = Relayed::Wire(WireDoor::Cli);
-            dispatcher.relayed(caller, id, input).await?
-        } else {
-            dispatcher.call(id, input).await?
-        };
+        let reads = spec.kind == Kind::Query;
+        let reply = dispatch(input).await;
+        if reads {
+            let now = whole(Some(was.clone())).await?;
+            // It may have been put off for that, and say so in other words.
+            if !was.is_unbroken(&now) {
+                return Err(unavailable(keeper_private::BEHIND));
+            }
+        }
+        let mut answer = reply.map_err(keeper_files::module::sanitize_restricted_op_error)?;
+        keeper_files::module::sanitize_restricted_maintenance_value(&mut answer);
+        if spec.private == Private::CarriesNone {
+            return Ok(answer);
+        }
         blocking(move || {
             let told = self.door.without(&self.server, &source, answer);
-            match told.map_err(|error| unknown(&error))? {
-                Some(answer) => Ok(answer),
-                None if reads => Err(refused()),
-                // It is done, whatever may be said of it.
-                None => Ok(json!({"ok": true})),
+            match told {
+                Ok(Some(answer)) => Ok(answer),
+                Ok(None) if reads => Err(refused()),
+                // A write already committed: seal its answer even if marks
+                // moved or the replica fell behind right after commit.
+                Ok(None) => Ok(json!({"ok": true})),
+                Err(_) if !reads => Ok(json!({"ok": true})),
+                Err(error) => Err(unknown(&error)),
             }
         })
         .await
     }
 
-    /// The replica of the domain `input` addresses.
-    fn source(&self, spec: &OperationSpec, input: &Value) -> Option<Source> {
+    /// Run an operation that names none of the domains this command opened, over all of them: as a
+    /// caller on the socket reads, each domain without what is left out of it. One that is not whole
+    /// says so in its own part, and the others go on.
+    async fn call_over_all(
+        self: Arc<Self>,
+        dispatcher: &LocalDispatcher,
+        spec: &'static OperationSpec,
+        id: &str,
+        input: Value,
+    ) -> Reply {
+        if spec.kind != Kind::Query {
+            let (this, asked) = (Arc::clone(&self), input.clone());
+            blocking(move || {
+                for source in &this.sources {
+                    let _ = this.whole(source, None)?;
+                    this.admit(spec, source, &asked)?;
+                }
+                Ok(())
+            })
+            .await?;
+            let answer = if matches!(spec.effect, Effect::Write | Effect::Present) {
+                dispatcher
+                    .relayed(Relayed::Wire(WireDoor::Cli), id, input)
+                    .await?
+            } else {
+                dispatcher.call(id, input).await?
+            };
+            if spec.private == Private::CarriesNone {
+                return Ok(answer);
+            }
+            return blocking(move || {
+                self.sources.iter().try_fold(answer, |answer, source| {
+                    match self.door.without(&self.server, source, answer) {
+                        Ok(Some(answer)) => Ok(answer),
+                        // Write already committed: seal rather than refusing post-commit.
+                        Ok(None) | Err(_) => Ok(json!({"ok": true})),
+                    }
+                })
+            })
+            .await;
+        }
+        // Snapshot what is left out of each domain before the read so one behind domain never
+        // blocks or masks the others in a multi-domain listing. When multiple domains are open,
+        // probe with zero wait first so healthy domains do not stall behind a behind one; wait
+        // only when no domain is settled yet.
+        let this = Arc::clone(&self);
+        let before: Vec<(String, Result<LeftOut, OpError>)> = blocking(move || {
+            if this.sources.len() <= 1 {
+                return Ok(this
+                    .sources
+                    .iter()
+                    .map(|source| (source.database.clone(), this.whole(source, None)))
+                    .collect());
+            }
+            let probed: Vec<(String, Result<LeftOut, OpError>)> = this
+                .sources
+                .iter()
+                .map(|source| {
+                    let res = this
+                        .door
+                        .left_out(&this.server, source, Duration::ZERO)
+                        .map_err(|error| unknown(&error))
+                        .and_then(|opt| opt.ok_or_else(|| unavailable(keeper_private::BEHIND)));
+                    (source.database.clone(), res)
+                })
+                .collect();
+            if probed.iter().any(|(_, res)| res.is_ok()) {
+                return Ok(probed);
+            }
+            // No domain is settled yet: slice a single shared patience budget
+            // fairly across remaining sources so a behind domain never starves
+            // an offline domain's initial fallback wait.
+            let deadline = std::time::Instant::now() + PATIENCE;
+            let mut waited = Vec::with_capacity(this.sources.len());
+            for (idx, source) in this.sources.iter().enumerate() {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let remaining = u32::try_from(this.sources.len() - idx).unwrap_or(1).max(1);
+                let slice = left / remaining;
+                let res = this
+                    .door
+                    .left_out(&this.server, source, slice)
+                    .map_err(|error| unknown(&error))
+                    .and_then(|opt| opt.ok_or_else(|| unavailable(keeper_private::BEHIND)));
+                waited.push((source.database.clone(), res));
+            }
+            Ok(waited)
+        })
+        .await?;
+        // If every opened domain already failed the pre-read check after the
+        // shared patience budget, short-circuit without triggering another
+        // module-level wait.
+        if !before.is_empty() && before.iter().all(|(_, res)| res.is_err()) {
+            if id == "jobs.ls" {
+                let domains: Vec<Value> = before
+                    .into_iter()
+                    .filter_map(|(_, res)| res.err())
+                    .map(|error| {
+                        json!({
+                            "ok": false,
+                            "code": error.reason,
+                            "error": error.detail,
+                        })
+                    })
+                    .collect();
+                return Ok(json!({ "domains": domains }));
+            }
+            if let Some((_, Err(error))) = before.first() {
+                return Err(error.clone());
+            }
+        }
+        let caller = Relayed::Wire(WireDoor::Cli);
+        let answer = dispatcher.relayed(caller, id, input).await?;
+        blocking(move || {
+            let mut answer = answer;
+            let healthy_count = before.iter().filter(|(_, res)| res.is_ok()).count();
+            let post_wait = if healthy_count > 1 {
+                Duration::ZERO
+            } else {
+                PATIENCE
+            };
+            if let Some(domains) = answer.get_mut("domains").and_then(Value::as_array_mut) {
+                let aligned = domains.len() == self.sources.len();
+                for (idx, entry) in domains.iter_mut().enumerate() {
+                    if entry.get("ok").and_then(Value::as_bool) == Some(false) {
+                        if entry.get("code").and_then(Value::as_str) == Some(keeper_private::BEHIND)
+                        {
+                            continue;
+                        }
+                        let named = entry.get("domain").and_then(Value::as_str);
+                        let matched_before = named
+                            .and_then(|d| before.iter().find(|(name, _)| name == d))
+                            .or_else(|| aligned.then(|| &before[idx]));
+                        if let Some((_, Err(error))) = matched_before {
+                            *entry = json!({
+                                "ok": false,
+                                "code": error.reason,
+                                "error": error.detail,
+                            });
+                            continue;
+                        }
+                        if let Some((name, Ok(was))) = matched_before {
+                            let checked = match self.sources.iter().find(|s| &s.database == name) {
+                                Some(source) => self
+                                    .whole_within(source, Some(was), post_wait)
+                                    .and_then(|now| {
+                                        if !was.is_unbroken(&now) {
+                                            return Err(unavailable(keeper_private::BEHIND));
+                                        }
+                                        let taken = std::mem::replace(entry, Value::Null);
+                                        self.door
+                                            .without(&self.server, source, taken)
+                                            .map_err(|error| unknown(&error))?
+                                            .ok_or_else(refused)
+                                    }),
+                                None => Err(refused()),
+                            };
+                            match checked {
+                                Ok(filtered) => *entry = filtered,
+                                Err(error) => {
+                                    *entry = json!({
+                                        "ok": false,
+                                        "code": error.reason,
+                                        "error": error.detail,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        let taken = std::mem::replace(entry, Value::Null);
+                        let mut filtered = Some(taken);
+                        let mut failed: Option<OpError> = None;
+                        for (name, res) in &before {
+                            if res.is_err() {
+                                continue;
+                            }
+                            if let Some(source) = self.sources.iter().find(|s| &s.database == name)
+                            {
+                                let current = filtered.take().unwrap_or(Value::Null);
+                                match self.door.without(&self.server, source, current) {
+                                    Ok(Some(v)) => filtered = Some(v),
+                                    Ok(None) => break,
+                                    Err(error) => {
+                                        failed = Some(unknown(&error));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        *entry = match (filtered, failed) {
+                            (Some(v), None) => v,
+                            (_, Some(error)) => json!({
+                                "ok": false,
+                                "code": error.reason,
+                                "error": error.detail,
+                            }),
+                            _ => json!({
+                                "ok": false,
+                                "code": CODE,
+                                "error": SENTENCE,
+                            }),
+                        };
+                        continue;
+                    }
+                    let Some(domain) = entry.get("domain").and_then(Value::as_str) else {
+                        *entry = json!({
+                            "ok": false,
+                            "code": CODE,
+                            "error": SENTENCE,
+                        });
+                        continue;
+                    };
+                    let Some(source) = self.sources.iter().find(|s| s.database == domain) else {
+                        *entry = json!({
+                            "ok": false,
+                            "code": CODE,
+                            "error": SENTENCE,
+                        });
+                        continue;
+                    };
+                    let was = before
+                        .iter()
+                        .find(|(name, _)| name == domain)
+                        .map(|(_, res)| res.as_ref());
+                    let checked = match was {
+                        Some(Ok(was)) => {
+                            self.whole_within(source, Some(was), post_wait)
+                                .and_then(|now| {
+                                    if !was.is_unbroken(&now) {
+                                        return Err(unavailable(keeper_private::BEHIND));
+                                    }
+                                    let taken = std::mem::replace(entry, Value::Null);
+                                    self.door
+                                        .without(&self.server, source, taken)
+                                        .map_err(|error| unknown(&error))?
+                                        .ok_or_else(refused)
+                                })
+                        }
+                        Some(Err(error)) => Err(error.clone()),
+                        None => Err(unavailable(keeper_private::BEHIND)),
+                    };
+                    match checked {
+                        Ok(filtered) => *entry = filtered,
+                        Err(error) => {
+                            *entry = json!({
+                                "ok": false,
+                                "code": error.reason,
+                                "error": error.detail,
+                            });
+                        }
+                    }
+                }
+                if let Some(flush_err) = answer.get_mut("flush_error") {
+                    let mut filtered = std::mem::replace(flush_err, Value::Null);
+                    for source in &self.sources {
+                        let settled_ok = before
+                            .iter()
+                            .any(|(name, res)| name == &source.database && res.is_ok());
+                        if !settled_ok {
+                            continue;
+                        }
+                        match self.door.without(&self.server, source, filtered) {
+                            Ok(Some(v)) => filtered = v,
+                            _ => {
+                                filtered = Value::Null;
+                                break;
+                            }
+                        }
+                    }
+                    *flush_err = filtered;
+                    if answer.get("flush_error") == Some(&Value::Null) {
+                        if let Some(obj) = answer.as_object_mut() {
+                            obj.remove("flush_error");
+                        }
+                    }
+                }
+                return Ok(answer);
+            }
+            let named = answer
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let sources: Vec<&Source> = match named.as_deref() {
+                Some(domain) => {
+                    let matched: Vec<&Source> = self
+                        .sources
+                        .iter()
+                        .filter(|source| source.database == domain)
+                        .collect();
+                    if matched.is_empty() {
+                        return Err(refused());
+                    }
+                    matched
+                }
+                None => self.sources.iter().collect(),
+            };
+            sources.into_iter().try_fold(answer, |answer, source| {
+                let was = before
+                    .iter()
+                    .find(|(name, _)| name == &source.database)
+                    .ok_or_else(|| unavailable(keeper_private::BEHIND))?
+                    .1
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                let now = self.whole(source, Some(was))?;
+                if !was.is_unbroken(&now) {
+                    return Err(unavailable(keeper_private::BEHIND));
+                }
+                let told = self.door.without(&self.server, source, answer);
+                told.map_err(|error| unknown(&error))?.ok_or_else(refused)
+            })
+        })
+        .await
+    }
+
+    /// How `input` addresses the domains this command opened.
+    fn source(&self, spec: &OperationSpec, input: &Value) -> TargetDomain {
         let Scope::Domain(pointer) = spec.scope else {
-            return None;
+            return TargetDomain::Omitted;
         };
-        let domain = input.pointer(pointer)?.get("domain")?.as_str()?;
-        let mut sources = self.sources.iter();
-        sources.find(|source| source.database == domain).cloned()
+        let Some(domain) = input
+            .pointer(pointer)
+            .and_then(|v| v.get("domain"))
+            .and_then(Value::as_str)
+        else {
+            return TargetDomain::Omitted;
+        };
+        match self.sources.iter().find(|source| source.database == domain) {
+            Some(source) => TargetDomain::Opened(source.clone()),
+            None => TargetDomain::NamedNotOpened,
+        }
+    }
+
+    /// [`whole`], of one of its sources.
+    fn whole(&self, source: &Source, was: Option<&LeftOut>) -> Result<LeftOut, OpError> {
+        whole(&self.door, &self.server, source, was)
+    }
+
+    fn whole_within(
+        &self,
+        source: &Source,
+        was: Option<&LeftOut>,
+        wait: Duration,
+    ) -> Result<LeftOut, OpError> {
+        whole_within(&self.door, &self.server, source, was, wait)
     }
 
     /// Refuse what is about something private.
@@ -390,6 +808,9 @@ fn preview_error(verb_id: &str, preview_op: &str, error: &keeper_ports::ReplicaE
         keeper_ports::ReplicaError::Remote { code, message, .. } if code == UNREAD => {
             OpError::new(ErrorCode::Unavailable, UNREAD, message.clone())
         }
+        keeper_ports::ReplicaError::Remote { code, .. } if code == keeper_private::BEHIND => {
+            unavailable(keeper_private::BEHIND)
+        }
         keeper_ports::ReplicaError::NotSyncing
         | keeper_ports::ReplicaError::Unheard { .. }
         | keeper_ports::ReplicaError::Closed
@@ -424,6 +845,11 @@ fn preview_error(verb_id: &str, preview_op: &str, error: &keeper_ports::ReplicaE
 }
 
 fn unknown(error: &keeper_ports::ReplicaError) -> OpError {
+    if let keeper_ports::ReplicaError::Remote { code, .. } = error {
+        if code == keeper_private::BEHIND {
+            return unavailable(keeper_private::BEHIND);
+        }
+    }
     OpError::new(ErrorCode::Unavailable, "replica", error.to_string())
 }
 
@@ -439,6 +865,43 @@ async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy of which more is to come is not told from, and what is marked while a command runs
+    /// takes its answer back.
+    #[test]
+    fn a_command_waits_for_the_rest_of_a_copy() {
+        use std::sync::atomic::Ordering;
+        let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        let source = Source {
+            database: "mine".to_owned(),
+            replica: Arc::clone(&tables) as _,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let shut = Shut {
+            door: Door::unread(),
+            server: "https://hq.example".to_owned(),
+            sources: vec![source.clone()],
+        };
+        let was = shut.whole(&source, None).expect("whole");
+        tables.is_behind.store(true, Ordering::SeqCst);
+        let error = shut
+            .whole(&source, Some(&was))
+            .err()
+            .expect("more is to come");
+        assert_eq!(
+            (error.reason.as_str(), error.retryable),
+            ("still_fetching", true)
+        );
+        assert!(error.detail.contains("still fetching"), "{}", error.detail);
+        tables.is_behind.store(false, Ordering::SeqCst);
+        assert!(shut.whole(&source, Some(&was)).is_ok());
+        let node = json!({"id": "01J00000000000000000000001", "graph": "mine", "kind": "Note",
+            "title": "Kept", "description": "#private", "properties": {}, "lifecycle": "active"});
+        tables.put("kg_nodes", node);
+        let error = shut.whole(&source, Some(&was)).err().expect("a mark came");
+        assert_eq!(error.reason, "marks_moved");
+    }
 
     #[test]
     fn undeclared_operation_is_refused_at_runtime() {
@@ -483,6 +946,62 @@ mod tests {
             .expect_err("undeclared must fail closed");
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.reason, keeper_private::CODE);
+    }
+
+    #[test]
+    fn restricted_maintenance_sanitizer_strips_raw_errors_and_preserves_private() {
+        let mut value = json!({
+            "outcome": "created",
+            "flush_error": {
+                "ok": false,
+                "code": "storage",
+                "error": "storage: no free conflict name for secret-diary.md",
+                "detail": {"entry_id": "01J00000000000000000SECRET"}
+            },
+            "round_error": {
+                "ok": false,
+                "code": keeper_private::CODE,
+                "error": keeper_private::SENTENCE,
+                "detail": {"extra": "drop"}
+            },
+            "nested": {
+                "flushError": {
+                    "ok": false,
+                    "code": "row",
+                    "error": "entry 01J00000000000000000BROKEN missing"
+                },
+                "roundError": ["domain: secret-path.md failed"]
+            }
+        });
+        keeper_files::module::sanitize_restricted_maintenance_value(&mut value);
+        assert_eq!(
+            value["flush_error"],
+            json!({
+                "ok": false,
+                "code": "storage",
+                "error": "local storage operation failed"
+            })
+        );
+        assert_eq!(
+            value["round_error"],
+            json!({
+                "ok": false,
+                "code": keeper_private::CODE,
+                "error": keeper_private::SENTENCE
+            })
+        );
+        assert_eq!(
+            value["nested"]["flushError"],
+            json!({
+                "ok": false,
+                "code": "row",
+                "error": "replica row could not be read"
+            })
+        );
+        assert_eq!(
+            value["nested"]["roundError"],
+            json!(["maintenance operation failed"])
+        );
     }
 
     #[test]
@@ -1072,5 +1591,502 @@ mod tests {
             "warm_for_door must time out promptly across multiple connected domains, elapsed={:?}",
             started.elapsed()
         );
+    }
+
+    /// Across multiple domains with no `--domain`, one behind domain reports `still_fetching` in
+    /// its own entry while healthy domains go on; a write without `--domain` refuses while any
+    /// domain is behind.
+    #[tokio::test]
+    async fn call_over_all_isolates_behind_domain_on_read_and_refuses_on_write() {
+        use keeper_jobs::module::{JobsBinding, JobsModule};
+        use keeper_jobs::Jobs;
+        use keeper_runtime::{AppInfo, Runtime};
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = "https://hq.example";
+        let open_t = Arc::new(keeper_testkit::tables::Tables::new());
+        let behind_t = Arc::new(keeper_testkit::tables::Tables::new());
+        behind_t.is_behind.store(true, Ordering::SeqCst);
+
+        let open_src = Source {
+            database: "open".to_owned(),
+            replica: Arc::clone(&open_t) as _,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let behind_src = Source {
+            database: "behind".to_owned(),
+            replica: Arc::clone(&behind_t) as _,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let door = Door::unread();
+        let jobs = JobsModule::new(vec![
+            JobsBinding {
+                server: server.to_owned(),
+                jobs: Jobs::new(open_src.clone(), &dir.path().join("open.jobs")),
+            },
+            JobsBinding {
+                server: server.to_owned(),
+                jobs: Jobs::new(behind_src.clone(), &dir.path().join("behind.jobs")),
+            },
+        ])
+        .behind(&door);
+        let info = AppInfo {
+            version: String::new(),
+            build: String::new(),
+            snapshot_digest: String::new(),
+            module_digests: Default::default(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_rt, dispatcher) = Runtime::build(info, vec![Arc::new(jobs)]).expect("runtime");
+
+        let shut = Arc::new(Shut {
+            door,
+            server: server.to_owned(),
+            sources: vec![open_src, behind_src],
+        });
+
+        let started = std::time::Instant::now();
+        let listed = Arc::clone(&shut)
+            .call(&dispatcher, "jobs.ls", json!({}))
+            .await
+            .expect("jobs.ls across domains");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "multi-domain jobs.ls stalled behind a behind domain: {:?}",
+            started.elapsed()
+        );
+        let domains = listed["domains"].as_array().expect("domains array");
+        assert_eq!(domains.len(), 2);
+        assert_eq!(domains[0]["domain"], "open");
+        assert_eq!(domains[1]["ok"], false);
+        assert_eq!(domains[1]["code"], keeper_private::BEHIND);
+
+        let err = shut
+            .call(&dispatcher, "jobs.cancel", json!({"job_id": "01JOB"}))
+            .await
+            .expect_err("write across domains refuses while one is behind");
+        assert_eq!(err.reason, keeper_private::BEHIND);
+    }
+
+    /// When a write through `Shut::call` commits and the replica becomes behind
+    /// right after, `Shut::call` seals the reply instead of returning `still_fetching`.
+    #[tokio::test]
+    async fn committed_write_is_sealed_not_refused_when_replica_falls_behind_mid_write() {
+        use keeper_runtime::{AppInfo, Runtime};
+        use keeper_runtime_api::{
+            Bindings, CallContext, CliHint, Contributions, Kind, Manifest, Module, Write,
+        };
+        use std::sync::atomic::Ordering;
+
+        fn obj_schema() -> schemars::Schema {
+            schemars::json_schema!({"type": "object"})
+        }
+
+        static OPS: &[OperationSpec] = &[OperationSpec {
+            id: "shelf.write",
+            kind: Kind::Command,
+            effect: Effect::Write,
+            summary: "fixture",
+            scope: Scope::Domain("/target"),
+            private: Private::LeavesOut,
+            proposal: ProposalForm::None,
+            input: obj_schema,
+            output: obj_schema,
+            concise: &[],
+            page: None,
+            cli: CliHint {
+                words: &[],
+                positional: &[],
+            },
+            wire_forbid: &[],
+            wire_fix: &[],
+            to_proposal: None,
+            wire_refuse: None,
+            wire_gate: None,
+            vectors: &[],
+        }];
+
+        struct WriteFlip {
+            tables: Arc<keeper_testkit::tables::Tables>,
+        }
+        impl Module for WriteFlip {
+            fn manifest(&self) -> Manifest {
+                Manifest {
+                    id: "shelf",
+                    requires: &[],
+                    operations: OPS,
+                    contributions: &Contributions::NONE,
+                }
+            }
+            fn bind(&self, bindings: &mut Bindings) {
+                let tables = Arc::clone(&self.tables);
+                bindings.write("shelf.write", move |_: CallContext<Write>, _: Value| {
+                    tables.is_behind.store(true, Ordering::SeqCst);
+                    async move { Ok(json!({"ok": true, "note": "sensitive"})) }
+                });
+            }
+        }
+
+        let server = "https://hq.example";
+        let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        let src = Source {
+            database: "mine".to_owned(),
+            replica: Arc::clone(&tables) as _,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let info = AppInfo {
+            version: String::new(),
+            build: String::new(),
+            snapshot_digest: String::new(),
+            module_digests: Default::default(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_rt, dispatcher) = Runtime::build(
+            info,
+            vec![Arc::new(WriteFlip {
+                tables: Arc::clone(&tables),
+            })],
+        )
+        .expect("runtime");
+        let shut = Arc::new(Shut {
+            door: Door::unread(),
+            server: server.to_owned(),
+            sources: vec![src],
+        });
+        let out = shut
+            .call(
+                &dispatcher,
+                "shelf.write",
+                json!({"target": {"server": server, "domain": "mine"}}),
+            )
+            .await
+            .expect("committed write seals instead of returning still_fetching");
+        assert_eq!(out, json!({"ok": true}));
+    }
+
+    /// `Private::CarriesNone` domain ops (such as `rooms.preview_addressees`) still wait/refuse
+    /// when their domain is behind and run through `Relayed::Wire`, while an explicitly named
+    /// domain not opened by this CLI fails fast without stalling on unrelated behind domains.
+    #[tokio::test]
+    async fn call_gates_carries_none_domain_op_and_skips_unknown_domain_without_stalling() {
+        use keeper_runtime::{AppInfo, Runtime};
+        use keeper_runtime_api::{
+            Bindings, CallContext, Caller, CliHint, Contributions, Kind, Manifest, Module, Read,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Confirm the real catalogue operation has the exact shape modeled below.
+        let real_spec = keeper_rooms_api::OPERATIONS
+            .iter()
+            .find(|spec| spec.id == "rooms.preview_addressees")
+            .expect("rooms.preview_addressees in catalogue");
+        assert_eq!(real_spec.scope, Scope::Domain("/target"));
+        assert_eq!(real_spec.private, Private::CarriesNone);
+
+        fn obj_schema() -> schemars::Schema {
+            schemars::json_schema!({"type": "object"})
+        }
+
+        static OPS: &[OperationSpec] = &[OperationSpec {
+            id: "rooms.preview_addressees",
+            kind: Kind::Query,
+            effect: Effect::Read,
+            summary: "fixture",
+            scope: Scope::Domain("/target"),
+            private: Private::CarriesNone,
+            proposal: ProposalForm::None,
+            input: obj_schema,
+            output: obj_schema,
+            concise: &[],
+            page: None,
+            cli: CliHint {
+                words: &[],
+                positional: &[],
+            },
+            wire_forbid: &[],
+            wire_fix: &[],
+            to_proposal: None,
+            wire_refuse: None,
+            wire_gate: None,
+            vectors: &[],
+        }];
+
+        struct FixtureRooms {
+            saw_wire_caller: Arc<AtomicBool>,
+        }
+        impl Module for FixtureRooms {
+            fn manifest(&self) -> Manifest {
+                Manifest {
+                    id: "rooms",
+                    requires: &[],
+                    operations: OPS,
+                    contributions: &Contributions::NONE,
+                }
+            }
+            fn bind(&self, bindings: &mut Bindings) {
+                let saw_wire = Arc::clone(&self.saw_wire_caller);
+                bindings.read(
+                    "rooms.preview_addressees",
+                    move |ctx: CallContext<Read>, input: Value| {
+                        let saw_wire = Arc::clone(&saw_wire);
+                        async move {
+                            assert_eq!(
+                                ctx.caller(),
+                                &Caller::Wire {
+                                    door: WireDoor::Cli
+                                },
+                                "Shut must relay CarriesNone domain ops as Caller::Wire"
+                            );
+                            saw_wire.store(true, Ordering::SeqCst);
+                            let domain = input["target"]["domain"].as_str().unwrap_or("");
+                            if domain == "behind" {
+                                Ok(json!({"addressees": []}))
+                            } else {
+                                Err(OpError::new(
+                                    ErrorCode::NotFound,
+                                    "unknown_domain",
+                                    "unknown_domain",
+                                ))
+                            }
+                        }
+                    },
+                );
+            }
+        }
+
+        let server = "https://hq.example";
+        let behind_t = Arc::new(keeper_testkit::tables::Tables::new());
+        behind_t.is_behind.store(true, Ordering::SeqCst);
+
+        let behind_src = Source {
+            database: "behind".to_owned(),
+            replica: Arc::clone(&behind_t) as _,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let door = Door::unread();
+        let saw_wire_caller = Arc::new(AtomicBool::new(false));
+        let info = AppInfo {
+            version: String::new(),
+            build: String::new(),
+            snapshot_digest: String::new(),
+            module_digests: Default::default(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_rt, dispatcher) = Runtime::build(
+            info,
+            vec![Arc::new(FixtureRooms {
+                saw_wire_caller: Arc::clone(&saw_wire_caller),
+            })],
+        )
+        .expect("runtime");
+
+        let shut = Arc::new(Shut {
+            door,
+            server: server.to_owned(),
+            sources: vec![behind_src],
+        });
+
+        let err = Arc::clone(&shut)
+            .call(
+                &dispatcher,
+                "rooms.preview_addressees",
+                json!({"target": {"server": server, "domain": "behind"}, "room_id": "r1"}),
+            )
+            .await
+            .expect_err("CarriesNone domain op must refuse while behind");
+        assert_eq!(err.reason, keeper_private::BEHIND);
+        assert!(
+            !saw_wire_caller.load(Ordering::SeqCst),
+            "handler must not run while behind"
+        );
+
+        let started = std::time::Instant::now();
+        let err = Arc::clone(&shut)
+            .call(
+                &dispatcher,
+                "rooms.preview_addressees",
+                json!({"target": {"server": server, "domain": "unopened"}, "room_id": "r1"}),
+            )
+            .await
+            .expect_err(
+                "named unopened domain returns not_found without stalling on behind domain",
+            );
+        assert_ne!(err.reason, keeper_private::BEHIND);
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "unopened domain stalled for {:?}",
+            started.elapsed()
+        );
+
+        // Once settled, the op runs and receives Caller::Wire (never Caller::Local).
+        behind_t.is_behind.store(false, Ordering::SeqCst);
+        let ok = shut
+            .call(
+                &dispatcher,
+                "rooms.preview_addressees",
+                json!({"target": {"server": server, "domain": "behind"}, "room_id": "r1"}),
+            )
+            .await
+            .expect("CarriesNone domain op succeeds once settled");
+        assert_eq!(ok["addressees"], json!([]));
+        assert!(saw_wire_caller.load(Ordering::SeqCst));
+    }
+
+    /// When a multi-domain read returns `ok: false` entries and one domain
+    /// falls behind mid-read, that domain's entry preserves `still_fetching`
+    /// (never falsely `"private"`) and an unrelated healthy domain's error
+    /// entry stays untouched. When all domains are already behind, `jobs.ls`
+    /// short-circuits without dispatching again.
+    #[tokio::test]
+    async fn call_over_all_preserves_still_fetching_on_error_entry_when_domain_goes_behind() {
+        use keeper_runtime::{AppInfo, Runtime};
+        use keeper_runtime_api::{
+            Bindings, CallContext, CliHint, Contributions, Kind, Manifest, Module, Read,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn obj_schema() -> schemars::Schema {
+            schemars::json_schema!({"type": "object"})
+        }
+
+        static OPS: &[OperationSpec] = &[OperationSpec {
+            id: "jobs.ls",
+            kind: Kind::Query,
+            effect: Effect::Read,
+            summary: "fixture",
+            scope: Scope::Domain("/target"),
+            private: Private::LeavesOut,
+            proposal: ProposalForm::None,
+            input: obj_schema,
+            output: obj_schema,
+            concise: &[],
+            page: None,
+            cli: CliHint {
+                words: &[],
+                positional: &[],
+            },
+            wire_forbid: &[],
+            wire_fix: &[],
+            to_proposal: None,
+            wire_refuse: None,
+            wire_gate: None,
+            vectors: &[],
+        }];
+
+        struct FixtureJobs {
+            flip: Arc<keeper_testkit::tables::Tables>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Module for FixtureJobs {
+            fn manifest(&self) -> Manifest {
+                Manifest {
+                    id: "jobs",
+                    requires: &[],
+                    operations: OPS,
+                    contributions: &Contributions::NONE,
+                }
+            }
+            fn bind(&self, bindings: &mut Bindings) {
+                let flip = Arc::clone(&self.flip);
+                let calls = Arc::clone(&self.calls);
+                bindings.read("jobs.ls", move |_ctx: CallContext<Read>, _input: Value| {
+                    let flip = Arc::clone(&flip);
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        flip.is_behind.store(true, Ordering::SeqCst);
+                        Ok(json!({
+                            "domains": [
+                                {"ok": false, "code": "client.error", "error": "first failed"},
+                                {"ok": false, "code": "client.error", "error": "second failed"}
+                            ]
+                        }))
+                    }
+                });
+            }
+        }
+
+        let server = "https://hq.example";
+        let first_t = Arc::new(keeper_testkit::tables::Tables::new());
+        let second_t = Arc::new(keeper_testkit::tables::Tables::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let info = AppInfo {
+            version: String::new(),
+            build: String::new(),
+            snapshot_digest: String::new(),
+            module_digests: Default::default(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_rt, dispatcher) = Runtime::build(
+            info,
+            vec![Arc::new(FixtureJobs {
+                flip: Arc::clone(&first_t),
+                calls: Arc::clone(&calls),
+            })],
+        )
+        .expect("runtime");
+        let shut = Arc::new(Shut {
+            door: Door::unread(),
+            server: server.to_owned(),
+            sources: vec![
+                Source {
+                    database: "first".to_owned(),
+                    replica: Arc::clone(&first_t) as _,
+                    actor: "ana".to_owned(),
+                    client: "cli".to_owned(),
+                },
+                Source {
+                    database: "second".to_owned(),
+                    replica: Arc::clone(&second_t) as _,
+                    actor: "ana".to_owned(),
+                    client: "cli".to_owned(),
+                },
+            ],
+        });
+
+        let started = std::time::Instant::now();
+        let listed = Arc::clone(&shut)
+            .call(&dispatcher, "jobs.ls", json!({}))
+            .await
+            .expect("jobs.ls");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "post-read check must not stall healthy second domain: {:?}",
+            started.elapsed()
+        );
+        let domains = listed["domains"].as_array().expect("domains array");
+        assert_eq!(domains.len(), 2);
+        assert_eq!(
+            domains[0]["code"],
+            keeper_private::BEHIND,
+            "domain falling behind mid-read must stay still_fetching, not private: {domains:?}"
+        );
+        assert_eq!(
+            domains[1]["code"], "client.error",
+            "healthy domain's error entry must not be hit by another domain going behind: {domains:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // When every domain is already behind, call_over_all short-circuits
+        // without dispatching into the handler again.
+        second_t.is_behind.store(true, Ordering::SeqCst);
+        let all_behind = shut
+            .call(&dispatcher, "jobs.ls", json!({}))
+            .await
+            .expect("all-behind jobs.ls");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let domains = all_behind["domains"].as_array().expect("domains");
+        assert_eq!(domains.len(), 2);
+        assert_eq!(domains[0]["code"], keeper_private::BEHIND);
+        assert_eq!(domains[1]["code"], keeper_private::BEHIND);
     }
 }

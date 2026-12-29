@@ -21,6 +21,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { oldVersionsRig } from "./old-versions-fixture";
 import { leafEntryId, RIVER_DOMAIN, riverLeafText, riverViewNode } from "./river-fixture";
+import { twiceAt, twiceText } from "./two-versions-fixture";
 
 /** What `?versions=` asks for; `null` without it. */
 export const versionsParam: string | null =
@@ -69,7 +70,12 @@ function past(entry: string): Held[] {
   const had = HELD.get(entry);
   if (had !== undefined) return had;
   let made: Held[];
-  if (entry === leafEntryId(PICTURE)) {
+  const twice = twiceText(entry);
+  if (twice !== null) {
+    made = [
+      version(1, twice, { at_ms: twiceAt(entry), ...(/copy/.test(entry) ? { by: "bea" } : {}) }),
+    ];
+  } else if (entry === leafEntryId(PICTURE)) {
     made = [1, 2, 3].map((n) => version(n, picture(n), { size: 184_320 + n * 1_024 }));
   } else {
     const text = riverLeafText(entry) ?? "# A file\n\nOne line.\n";

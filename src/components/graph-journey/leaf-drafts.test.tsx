@@ -19,6 +19,7 @@ import { type Room, useRoom } from "@/lib/room/room";
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
 import { primaryViewStore, RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
+import { ripe } from "@/test/ripe";
 import { leafEntryId, RIVER_DOMAIN, RIVER_IDS, riverLeafText } from "../../../dev/river-fixture";
 import { riverTransport } from "../../../dev/river-transport";
 import { CHANGED_MEANWHILE, LeafViewer } from "./leaf-viewer";
@@ -409,7 +410,10 @@ describe("unsaved file drafts survive view switches, second files, and external 
     // Delete forgets the kept draft.
     fireEvent.click(screen.getByRole("button", { name: "Delete file" }));
     const deleteDialog = await screen.findByRole("dialog");
-    fireEvent.click(within(deleteDialog).getByRole("button", { name: "Delete" }));
+    const confirm = within(deleteDialog).getByRole("button", { name: "Delete" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    await ripe();
+    fireEvent.click(confirm);
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(leafDraftsStore.getState().listDrafts()).toHaveLength(0);
   });

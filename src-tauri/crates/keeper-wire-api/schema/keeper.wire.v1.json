@@ -73,6 +73,13 @@
               "null"
             ]
           },
+          "t3_thread": {
+            "description": "The T3 conversation the client was started in, as T3's environment told\nit (`T3CODE_THREAD_ID`): what keeper says of who drew a panel\n(A2UI/AD-19). Any process may send any value, so it proves nothing and\ndecides nothing, and one that is no such id reads as none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "wire": {
             "items": {
               "type": "string"

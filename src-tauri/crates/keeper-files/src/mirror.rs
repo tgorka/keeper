@@ -399,10 +399,14 @@ impl Files {
         let unlisted = loop {
             // Asked again every time: the target may have gone meanwhile.
             self.mirror_target(drive, to)?;
+            let canonical = self.drive(drive)?.name;
             let (steps, unlisted) = self.mirror_plan(to, list, &wanted, &mut marks)?;
             let mut moved = false;
             let mut some = false;
             for batch in batches(steps) {
+                if self.awaits_file_list(&canonical)? {
+                    return Err(self.no_file_list(&canonical));
+                }
                 match self.mirror_batch(&batch, &change_set, &mut up) {
                     Ok(Went::Through) => {}
                     Ok(Went::Moved) => {
@@ -468,6 +472,11 @@ impl Files {
                 "{drive} is the device log: nothing is brought into it"
             )));
         }
+        if let Ok(canonical) = self.drive(drive) {
+            if self.awaits_file_list(&canonical.name)? {
+                return Err(self.no_file_list(&canonical.name));
+            }
+        }
         let folder = self.resolve(&Target::Entry(to.to_owned()))?;
         if folder.kind != Kind::Dir {
             return Err(FilesError::NotAFolder(folder.id));
@@ -475,6 +484,9 @@ impl Files {
         let (held_by, path) = self.path_of(&folder)?;
         if held_by != self.drive(drive)?.name {
             return Err(FilesError::NotFound(format!("entry {to} in drive {drive}")));
+        }
+        if self.awaits_file_list(&held_by)? {
+            return Err(self.no_file_list(&held_by));
         }
         if folder.is_root() {
             return Err(FilesError::PathRefused(
@@ -551,6 +563,9 @@ impl Files {
         change_set: &str,
         up: &mut HashSet<String>,
     ) -> Result<Went, FilesError> {
+        for upload in batch.iter().filter_map(|step| step.upload.as_ref()) {
+            let _ = self.may_leave(&upload.file, upload.target())?;
+        }
         // A note its person wrote in keeper is theirs no longer (D-59).
         self.unmark_replaced(batch)?;
         let uploads: Vec<&Upload> = {
@@ -569,7 +584,9 @@ impl Files {
                     "the store is not reached; the same list continues".to_owned(),
                 ));
             };
-            match send_up(transfer.as_ref(), &uploads) {
+            let sent = send_up(transfer.as_ref(), &uploads);
+            self.sweep_after_upload();
+            match sent {
                 Ok(()) => up.extend(uploads.iter().map(|upload| upload.content_id.clone())),
                 Err(FilesError::Replica(ReplicaError::Remote { code, .. }))
                     if code == UNKNOWN_TARGET =>
@@ -589,6 +606,7 @@ impl Files {
         let receipt = loop {
             match self.deliver("files.change", &request_id, payload.clone())? {
                 Delivered::Receipt(receipt) => break receipt,
+                Delivered::Looking(why) => return Err(why),
                 Delivered::Unseen if unseen == LOOKS => {
                     return Err(FilesError::Unanswered(request_id));
                 }

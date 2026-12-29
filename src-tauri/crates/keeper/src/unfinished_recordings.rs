@@ -330,6 +330,7 @@ mod tests {
                     locks: &locks(data),
                     records,
                     outlives: false,
+                    device: None,
                 },
                 archived: &|_| archived,
             },

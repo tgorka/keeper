@@ -137,6 +137,7 @@ ts-rs = { workspace = true }
 # keeperd's keychain port and keeper's window's (story E05 S1, D-2 as the
 # security review amended it): one rule over the Secret Service and keyutils.
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus = { workspace = true }
 dbus-secret-service = { workspace = true }
 # The one keychain rule of keeper's window and keeperd (`src/linux_secrets.rs`,
 # E05 S1 security review): the Secret Service, and keyutils beside it.
@@ -144,6 +145,11 @@ keyring = { workspace = true, features = ["linux-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true }
+# macOS open-file probe for `keeper-files` (story 119.1, decision 2 (R2), D-42):
+# `libproc` (`proc_listpids`, `proc_pidinfo`, `proc_pidfdinfo`), reached only
+# from `macos_open_probe.rs` with audited function-level
+# `#[allow(unsafe_code)]` entries in `docs/constraints-and-limitations.md`.
+libc = "0.2"
 
 [build-dependencies]
 sha2 = { workspace = true }

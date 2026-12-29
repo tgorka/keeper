@@ -18,7 +18,7 @@ use keeper_wire_api::frame::{
     line, Close, DescribeOutput, Detail, Door, End, Event, Reply, ServerFrame, ServerHello,
     WireError, WIRE_V1,
 };
-use keeper_wire_api::{is_call_id, Code};
+use keeper_wire_api::{is_call_id, is_t3_thread, Code};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 /// A connection's read half, whatever the transport.
@@ -585,6 +585,7 @@ pub(crate) async fn serve_halves(
         read: BufReader::with_capacity(64 * 1024, read),
         hello: false,
         standing: None,
+        t3_thread: None,
     };
     // A drain runs beside the reader, which keeps answering new frames
     // `stopping` until the calls in flight are answered.
@@ -713,6 +714,8 @@ struct Reader {
     hello: bool,
     /// Its place among those that stay, once its `hello` named it one.
     standing: Option<ConnectionPlace>,
+    /// The T3 conversation its client says it was started in (A2UI/AD-19).
+    t3_thread: Option<Arc<str>>,
 }
 
 /// What a line was, framing-wise.
@@ -974,7 +977,8 @@ impl Reader {
         }
         match op_kind {
             Kind::Query => {
-                let work = dispatch.call(rt_door, &call_id, &operation, input);
+                let told = self.t3_thread.clone();
+                let work = dispatch.call_from(rt_door, told, &call_id, &operation, input);
                 self.spawn_query(call_id, place, deadline_ms, operation, work);
             }
             Kind::Command => self.spawn_command(
@@ -1088,6 +1092,13 @@ impl Reader {
                 self.standing = Some(ConnectionPlace(Arc::clone(standing)));
             }
         }
+        // Any text may stand there, so one of another shape is passed over like
+        // a field nobody knows, and none is logged.
+        self.t3_thread = frame
+            .get("t3_thread")
+            .and_then(Value::as_str)
+            .filter(|id| is_t3_thread(id))
+            .map(Arc::from);
         self.hello = true;
         // The launcher alone or closed state names no catalogue and no module (KD/AD-16, D-118).
         let (app_version, catalogue_digest, state) = match &self.conn.dispatch {
@@ -1265,6 +1276,7 @@ impl Reader {
         });
         let timer_guard = AbortOnDrop(timer.abort_handle());
         let conn = Arc::clone(&self.conn);
+        let t3_thread = self.t3_thread.clone();
         let id = call_id.clone();
         let task = tokio::spawn(async move {
             let _timer = timer_guard;
@@ -1283,7 +1295,9 @@ impl Reader {
                     _ => return,
                 }
             }
-            let answer = dispatch.call(door, &id, &operation, input).await;
+            let answer = dispatch
+                .call_from(door, t3_thread, &id, &operation, input)
+                .await;
             let answer = answer.map_err(|error| wire_error(conn.shared.person, &operation, &error));
             conn.decide(&id, generation, &reply_frame(&id, answer));
         });

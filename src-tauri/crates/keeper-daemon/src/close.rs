@@ -63,17 +63,15 @@ pub(crate) fn provider(hq: Option<Arc<Hq>>, window: Window) -> keeper_runtime::C
 
 fn counts(domain: DomainQueues, window: &Window) -> WaitingChanges {
     let layout = keeper_files::Layout::under(&domain.files);
-    // The saves whose bytes the server has not, each by its request. The folders are asked after
-    // the queue: a save on its way from one to the other is counted twice, and never in neither.
-    let puts = keeper_files::queue::Queue::new(layout.queue_file.clone()).load();
-    let queued: Option<Vec<String>> = puts.ok().map(|puts| {
-        let waiting = puts.into_iter().filter(|put| !put.landed);
-        waiting.map(|put| put.request_id).collect()
-    });
+    // The saves whose bytes the server has not, each by its request (including any still laid by
+    // from an interrupted rejoin, read before the active queue so none slips past while moving
+    // back). The folders are asked after the queue: a save on its way from one to the other is
+    // counted twice, and never in neither.
+    let queued = layout.waiting_file_requests().ok();
     let files = queued
         .as_ref()
         .and_then(|queued| u32::try_from(queued.len()).ok());
-    let requests: BTreeSet<String> = queued.into_iter().flatten().collect();
+    let requests: BTreeSet<String> = queued.unwrap_or_default();
     // What was written here for no server is in no drive.
     let folders = domain
         .name
@@ -97,7 +95,7 @@ fn counts(domain: DomainQueues, window: &Window) -> WaitingChanges {
         }),
         outbox: u32::try_from(domain.outbox).ok(),
         live_drafts: layout
-            .live_draft_count()
+            .waiting_live_draft_count()
             .ok()
             .and_then(|n| u32::try_from(n).ok()),
     }

@@ -793,6 +793,73 @@ async fn a_copy_that_does_not_open_stays_when_its_drive_is_left() {
     hq.shutdown().await;
 }
 
+/// A save waits beside a copy that does not open, its bytes in the cache. The drive is left, the
+/// server answers again and again without it, and keeper starts anew: nothing sweeps the save away.
+/// Once the copy is mended and the drive listed again it waits there as it did, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_beside_a_copy_that_does_not_open_outlives_that_its_drive_was_left() {
+    const TEXT: &[u8] = b"typed before the power went";
+    let (world, server, opener, whole) = with_a_damaged_alpha(|bytes| bytes.fill(0x5a));
+    let dir = world.data_dir();
+    let state = databases::files_state(&dir, &server, "alpha", "ana");
+    let layout = keeper_files::Layout::under(&state);
+    let hex = "a".repeat(64);
+    let body = layout.cache_dir.join("sha256").join(&hex);
+    let save = serde_json::json!([{
+        "request_id": "01J00000000000000000000077", "drive": "notes",
+        "op": {"op": "create", "entry_id": "01J00000000000000000000078",
+            "parent_id": "01J00000000000000000000001", "name": "typed.md"},
+        "content_id": format!("sha256:{hex}"), "size": TEXT.len(), "mtime_ms": null,
+        "body": body, "domain": "alpha", "membership": 0,
+    }]);
+    let save = serde_json::to_vec(&save).expect("encodes");
+    for (file, bytes) in [(&body, TEXT), (&layout.queue_file, &save[..])] {
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(file, bytes).expect("waits");
+    }
+    let is_there = || {
+        std::fs::read(&layout.queue_file).is_ok_and(|queue| queue == save)
+            && std::fs::read(&body).is_ok_and(|bytes| bytes == TEXT)
+    };
+    let answers = |more: usize| {
+        let routes = Arc::clone(&world.routes);
+        let asked = routes.discovered.load(Ordering::SeqCst);
+        until_asked_again("more answers", move || {
+            routes.discovered.load(Ordering::SeqCst) >= asked + more
+        })
+    };
+
+    for listed in [&["alpha", "beta"][..], &["beta"][..], &["beta"][..]] {
+        *lock(&world.routes.discovery) = Some(Ok(found(listed)));
+        let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.rediscovery_ms.store(100, Ordering::Relaxed);
+        hq.start().await.expect("starts");
+        until("the other one goes on", || linked(&hq, "beta")).await;
+        answers(3).await;
+        *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
+        answers(3).await;
+        assert!(is_there(), "it waits as it did");
+        hq.shutdown().await;
+    }
+
+    let path = databases::replica(&dir, &server, "alpha", "ana");
+    std::fs::write(&path, &whole).expect("mended");
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until_asked_again("it opens", || linked(&hq, "alpha")).await;
+    answers(2).await;
+    let source = hq.sources().into_iter().find(|s| s.database == "alpha");
+    let (at, _) = hq.files_state("alpha").expect("a place");
+    let files = keeper_files::Files::new(&at, source.expect("held"), None, &layout).expect("opens");
+    let waiting = files.pending().expect("the queue");
+    let names: Vec<&str> = waiting.iter().map(|put| put.request_id.as_str()).collect();
+    assert_eq!(names, ["01J00000000000000000000077"]);
+    assert!(is_there(), "with its bytes");
+    hq.shutdown().await;
+}
+
 /// Of the copy only its `-wal` is left. It is held all the same: a start tries it, and an answer
 /// without its drive deletes nothing beside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4004,6 +4071,7 @@ fn entry(
         store: None,
         delegated_keys: None,
         program_locators: false,
+        saved_panels_outside: false,
     }
 }
 
@@ -4442,6 +4510,403 @@ async fn a_rejoined_domain_clears_its_left_files_marker_and_keeps_pinned_files()
         "rejoined domain must clear its files left marker"
     );
     assert_eq!(std::fs::read(&pinned).expect("pinned"), b"pinned bytes");
+    hq.shutdown().await;
+}
+
+/// Story 1.7, step 1: a waiting file save is laid by when the server omits the domain (even though
+/// the replica copy is deleted with `kept = false`), persists in `domains.json` across a restart
+/// while the domain stays omitted, and is returned to the queue once the server lists it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_file_save_is_laid_by_across_restart_and_returned_on_rejoin() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    use keeper_files::queue::{Pending, PendingOp, Queue};
+
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    let only_maki = || described(&[entry("makidrive", General)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let _store = keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew")
+        .expect("local store");
+    drop(_store);
+
+    // Stage one waiting put with its cached body, plus an unrelated cached body of another file.
+    let waiting_hex = "a".repeat(64);
+    let other_hex = "b".repeat(64);
+    let waiting_bytes = b"unsent file bytes";
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("cache dir");
+    let waiting_cache = layout.cache_dir.join("sha256").join(&waiting_hex);
+    let other_cache = layout.cache_dir.join("sha256").join(&other_hex);
+    std::fs::write(&waiting_cache, waiting_bytes).expect("write waiting body");
+    std::fs::write(&other_cache, b"other cached body").expect("write other body");
+    let pending = Pending {
+        request_id: "01WAITING00000000000000000".to_owned(),
+        drive: "notes".to_owned(),
+        op: PendingOp::Create {
+            entry_id: "01ENTRY0000000000000000000".to_owned(),
+            parent_id: "root".to_owned(),
+            name: "mine.md".to_owned(),
+        },
+        content_id: format!("sha256:{waiting_hex}"),
+        size: waiting_bytes.len() as u64,
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: true,
+        landed: false,
+        domain: Some("crew".to_owned()),
+        membership: Some(0),
+        ambiguous_owner: false,
+        again: None,
+        typed: false,
+    };
+    Queue::new(layout.queue_file.clone())
+        .save(std::slice::from_ref(&pending))
+        .expect("save queue");
+
+    // 1. Server omits `crew`: replica is deleted (`kept == false`), other cache body goes, waiting
+    //    save is laid by and reported on `domains.left`.
+    *lock(&world.routes.discovery) = Some(Ok(only_maki()));
+    until("crew left with unsent file", || {
+        hq.domains()
+            .borrow()
+            .left
+            .iter()
+            .any(|left| left.name == "crew" && left.unsent_files == 1)
+    })
+    .await;
+    let left_entry = hq
+        .domains()
+        .borrow()
+        .left
+        .iter()
+        .find(|left| left.name == "crew")
+        .cloned()
+        .expect("crew in left");
+    assert!(!left_entry.kept, "replica copy had no outbox/graph writes");
+    assert_eq!(left_entry.unsent_files, 1);
+    assert!(!databases::replica(&world.data_dir(), &server, "crew", "ana").exists());
+    assert!(!layout.cache_dir.exists());
+    assert!(!layout.queue_file.exists());
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        1
+    );
+    hq.shutdown().await;
+
+    // 2. Restart while `crew` is still omitted: `domains.left` still reports `unsent_files == 1`,
+    //    and the waiting save remains laid by through rediscoveries.
+    let opener2 = Arc::new(Unlinked::default());
+    let hq2 = real_hq(&world, Arc::clone(&opener2) as Arc<dyn Opener>);
+    hq2.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq2.start().await.expect("restart");
+    until("makidrive linked after restart", || {
+        linked(&hq2, "makidrive")
+    })
+    .await;
+    let asked = world.routes.discovered.load(Ordering::SeqCst);
+    until("two more discoveries while absent", || {
+        world.routes.discovered.load(Ordering::SeqCst) >= asked + 2
+    })
+    .await;
+    let left_after_restart = hq2
+        .domains()
+        .borrow()
+        .left
+        .iter()
+        .find(|left| left.name == "crew")
+        .cloned()
+        .expect("crew stays in left after restart");
+    assert!(!left_after_restart.kept);
+    assert_eq!(left_after_restart.unsent_files, 1);
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        1
+    );
+    assert!(!layout.queue_file.exists());
+
+    // 3. Server lists `crew` again: `clear_left` returns the queue entry (restamped for gen 1) and
+    //    its cached body, and clears `crew` from `domains.left`.
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+    until("crew rejoined and queue returned", || {
+        linked(&hq2, "crew")
+            && !keeper_files::local::has_left(&layout, &server_name, "crew")
+            && layout.queue_file.is_file()
+            && hq2
+                .domains()
+                .borrow()
+                .left
+                .iter()
+                .all(|left| left.name != "crew")
+    })
+    .await;
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        0
+    );
+    let returned = Queue::new(layout.queue_file.clone())
+        .load()
+        .expect("returned queue");
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0].request_id, pending.request_id);
+    assert_eq!(returned[0].membership, Some(1));
+    assert_eq!(
+        std::fs::read(&waiting_cache).expect("returned body"),
+        waiting_bytes
+    );
+    assert!(!other_cache.exists(), "unrelated cached body stayed gone");
+    hq2.shutdown().await;
+}
+
+/// M1 + Story 1.7: a domain that leaves with BOTH an unsent replica outbox write (`kept = true`)
+/// AND waiting file puts reports both `kept = true`, `unsent = 1`, and `unsent_files = 1` on
+/// `domains.left` immediately on departure and keeps the replica copy untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn left_domain_with_both_kept_replica_and_unsent_files_reports_both() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    use keeper_files::queue::{Pending, PendingOp, Queue};
+
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &["ana"])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    let only_maki = || described(&[entry("makidrive", General)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    assert_eq!(hq.replica("crew").expect("held").state().outbox, 1);
+
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let _store = keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew")
+        .expect("local store");
+    drop(_store);
+    let waiting_hex = "c".repeat(64);
+    let waiting_bytes = b"kept-and-waiting";
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("cache dir");
+    std::fs::write(
+        layout.cache_dir.join("sha256").join(&waiting_hex),
+        waiting_bytes,
+    )
+    .expect("write body");
+    let pending = Pending {
+        request_id: "01BOTH00000000000000000000".to_owned(),
+        drive: "notes".to_owned(),
+        op: PendingOp::Create {
+            entry_id: "01BOTHENTRY000000000000000".to_owned(),
+            parent_id: "root".to_owned(),
+            name: "both.md".to_owned(),
+        },
+        content_id: format!("sha256:{waiting_hex}"),
+        size: waiting_bytes.len() as u64,
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: true,
+        landed: false,
+        domain: Some("crew".to_owned()),
+        membership: Some(0),
+        ambiguous_owner: false,
+        again: None,
+        typed: false,
+    };
+    Queue::new(layout.queue_file.clone())
+        .save(std::slice::from_ref(&pending))
+        .expect("save queue");
+
+    *lock(&world.routes.discovery) = Some(Ok(only_maki()));
+    until("crew left with both kept and unsent_files", || {
+        hq.domains().borrow().left.iter().any(|left| {
+            left.name == "crew" && left.kept && left.unsent == 1 && left.unsent_files == 1
+        })
+    })
+    .await;
+    assert!(
+        databases::replica(&world.data_dir(), &server, "crew", "ana").exists(),
+        "kept replica copy stays on disk"
+    );
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, &server_name, "crew"),
+        1
+    );
+    hq.shutdown().await;
+}
+
+/// A domain whose files were never opened leaves nothing on the disk, so nothing there says that
+/// it was left. Whoever looked it up before and opens its files only then makes their state anew:
+/// the next discovery makes up for the departure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_opening_that_comes_after_the_departure_is_taken_back() {
+    a_late_first_opening(false).await;
+}
+
+/// The same where the domain's replica was kept, as it holds what was never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_opening_beside_a_kept_copy_is_taken_back() {
+    a_late_first_opening(true).await;
+}
+
+/// The copy that was kept for what it holds unsent is damaged after the drive was left. Nobody has
+/// opened it since, so nothing says that it does not open: what waits beside it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_waits_beside_a_kept_copy_that_was_damaged_later_stays() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    graph_intent(&world, &server, "crew");
+    let both = described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    let replica = databases::replica(&world.data_dir(), &server, "crew", "ana");
+    assert!(replica.is_file(), "it is kept");
+
+    let state = databases::files_state(&world.data_dir(), &server, "crew", "ana");
+    let queue = state.join("files-queue.json");
+    std::fs::write(&replica, [0x5a; 9000]).expect("damaged");
+    std::fs::create_dir_all(&state).expect("mkdir");
+    std::fs::write(&queue, "[]").expect("waits");
+    let asked = world.routes.discovered.load(Ordering::SeqCst);
+    until("more answers", || {
+        world.routes.discovered.load(Ordering::SeqCst) >= asked + 3
+    })
+    .await;
+    assert!(queue.is_file(), "it waits there still");
+    hq.shutdown().await;
+}
+
+async fn a_late_first_opening(unsent: bool) {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let late = hq.sources().into_iter().find(|s| s.database == "crew");
+    let late = late.expect("looked up");
+    if unsent {
+        graph_intent(&world, &server, "crew");
+    }
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    let crew_dir = databases::server_dir(&world.data_dir(), &server).join("crew");
+    let replica = databases::replica(&world.data_dir(), &server, "crew", "ana");
+    if unsent {
+        assert!(replica.exists(), "it is kept");
+        assert!(!state_dir.exists(), "its files have no state");
+    } else {
+        until("nothing is named after it", || !crew_dir.exists()).await;
+    }
+
+    drop(keeper_files::Files::new(&server_name, late, None, &layout).expect("nothing says no"));
+    until("it is left, too", || {
+        keeper_files::local::has_left(&layout, &server_name, "crew") && !layout.cache_dir.exists()
+    })
+    .await;
+    let (_, maki_dir) = hq.files_state("makidrive").expect("files state");
+    let maki = keeper_files::Layout::under(&maki_dir);
+    assert!(!keeper_files::local::has_left(
+        &maki,
+        &server_name,
+        "makidrive"
+    ));
+    assert_eq!(replica.exists(), unsent, "what was never sent stays");
+    hq.shutdown().await;
+}
+
+/// The mark that a domain was left is taken off by its rejoin alone, never by whoever opens its
+/// files: where that fails once, the next discovery does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_that_cannot_take_the_left_marker_off_tries_again() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew").expect("a store");
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    let left = || keeper_files::local::has_left(&layout, &server_name, "crew");
+    assert!(left());
+
+    // A transfer that was killed left a body, and nobody opens the domain any more.
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("made again");
+    std::fs::write(layout.cache_dir.join("sha256/ab"), b"late").expect("a body");
+    until("it is swept", || !layout.cache_dir.exists()).await;
+    assert!(left());
+
+    // Its lock cannot be taken: a directory is where that file is.
+    let lock_file = layout.queue_file.with_added_extension("lock");
+    std::fs::remove_file(&lock_file).expect("the lock's file");
+    std::fs::create_dir(&lock_file).expect("a directory");
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+    until("crew rejoined", || linked(&hq, "crew")).await;
+    assert!(left(), "nothing took the marker off");
+
+    std::fs::remove_dir(&lock_file).expect("free again");
+    until("the marker is off", || !left()).await;
+    assert!(linked(&hq, "crew"));
+
+    // Another process of this device marks it, while the server lists it all the time.
+    keeper_files::local::leave(&layout, &server_name, "crew").expect("marked");
+    until("that marker is off, too", || !left()).await;
+    assert!(linked(&hq, "crew"));
     hq.shutdown().await;
 }
 
@@ -5751,6 +6216,16 @@ async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() 
         Some(HqHolderVm::Failed),
         "startup failure before reading holder must publish Failed instead of staying None"
     );
+    assert_eq!(
+        hq.status().borrow().phase,
+        HqPhase::KeyringClosed,
+        "keychain read failure at startup must publish KeyringClosed instead of NoServer/NotPaired"
+    );
+    assert_eq!(
+        hq.status().borrow().server.as_deref(),
+        Some(server.as_str()),
+        "configured server must remain populated while the keyring is closed"
+    );
 
     // Clear the keychain fault and trigger retry_failed() (as a resubscribing window does).
     fail_read.store(false, Ordering::SeqCst);
@@ -5763,6 +6238,7 @@ async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() 
         )
     })
     .await;
+    assert_eq!(hq.status().borrow().phase, HqPhase::Paired);
 
     hq.shutdown().await;
 }
@@ -5780,5 +6256,232 @@ async fn mark_holder_failed_publishes_failed_before_start_and_recovers_on_start(
         .await
         .expect("start succeeds once preflight finishes");
     assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Nobody));
+    hq.shutdown().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_new_conversation_opens_through_hq_with_its_message() {
+    let world = World::new();
+    let (hq, opener) = spoken_world(&world, &["beta"]).await;
+    let at = sessions::now_ms();
+    let path = opener.path("beta");
+    journal_refused(
+        &path,
+        "c-hq-new",
+        "sync.scope_revoked",
+        &[
+            (
+                "sessions",
+                "upsert",
+                serde_json::json!({
+                    "id": "ana.1.9", "title": "not sent chat", "status": "open",
+                    "agent_actor": "nixie", "created_by_actor": "ana", "created_by_client": "ana.1",
+                    "parent_session": null, "invite": "[]", "archived": false,
+                    "created_at_ms": at, "last_activity_ms": at,
+                    "author_actor": "ana", "author_client": "ana.1"
+                }),
+            ),
+            (
+                "messages",
+                "upsert",
+                serde_json::json!({
+                    "id": "m-hq-new", "session_id": "ana.1.9",
+                    "page_key": sessions::page_key("ana.1.9", &sessions::month(at)),
+                    "role": "person", "body": "keep my words",
+                    "created_at_ms": at, "author_actor": "ana", "author_client": "ana.1"
+                }),
+            ),
+        ],
+    );
+    let key = sessions::AgentSessionRef {
+        database: "beta".to_owned(),
+        session_id: "ana.1.9".to_owned(),
+    };
+    let listed = hq
+        .sessions()
+        .into_iter()
+        .find(|r| r.session_id == "ana.1.9")
+        .expect("refused new conversation listed");
+    assert_eq!(
+        listed.not_sent.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        )
+    );
+    hq.open_session(&key)
+        .expect("a refused new conversation opens through Hq");
+    let view = hq.session_view(&key).expect("session_view");
+    assert!(view.read_only && !view.archived);
+    assert_eq!(view.not_sent, listed.not_sent);
+    assert_eq!(view.messages.len(), 1);
+    assert_eq!(view.messages[0].body, "keep my words");
+    assert_eq!(
+        view.messages[0].state,
+        Some(timeline::AgentMessageStateVm::Refused)
+    );
+    assert_eq!(
+        view.messages[0].note.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        )
+    );
+    hq.close_session(&key);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_resend_without_focus_keeps_its_refusal_sentence() {
+    let world = World::new();
+    let (hq, opener) = spoken_world(&world, &["beta"]).await;
+    let key = hq
+        .new_session("beta", "nixie", "hello", None, None)
+        .expect("a session");
+    let source = hq.source("beta").expect("a source");
+    let at = sessions::now_ms();
+    let path = opener.path("beta");
+    let RowOp::Upsert { values, .. } = sessions::person_message(
+        &source,
+        &key.session_id,
+        "m-resent-refused",
+        "focus stripped then refused",
+        Some(inbox_focus("tgdrive").metadata()),
+        at,
+    ) else {
+        unreachable!("a message is an upsert");
+    };
+    journal_refused(
+        &path,
+        "c-focus-first",
+        "hq.focus.audience",
+        &[("messages", "upsert", Value::Object(values.clone()))],
+    );
+    // Resend strips focus and records `m-resent-refused` in focus-withheld.json.
+    hq.resend_withheld("beta");
+    // Simulate the resent commit also being refused on the server: remove the
+    // optimistic row and journal the standing refusal under the same message id.
+    let conn = rusqlite::Connection::open(&path).expect("opens");
+    conn.execute("DELETE FROM messages WHERE id = 'm-resent-refused'", [])
+        .expect("removes optimistic row");
+    drop(conn);
+    let mut stripped = values;
+    stripped.insert("metadata".to_owned(), Value::Null);
+    journal_refused(
+        &path,
+        "c-resent-refused",
+        "sync.scope_revoked",
+        &[("messages", "upsert", Value::Object(stripped))],
+    );
+
+    let view = hq.session_view(&key).expect("session_view");
+    let refused = view
+        .messages
+        .iter()
+        .find(|m| m.id == "m-resent-refused")
+        .expect("refused message shown");
+    assert_eq!(refused.state, Some(timeline::AgentMessageStateVm::Refused));
+    assert_eq!(
+        refused.note.as_deref(),
+        Some(
+            "Not sent. The agents server could not tell at that moment whether you may write here. \
+             Copy the text to send it again."
+        ),
+        "focus-withheld note must never overwrite a refused message's refusal sentence"
+    );
+}
+
+#[tokio::test]
+async fn keyring_closed_hides_offer_refuses_pairing_and_forget_and_recovers() {
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &["alpha"]);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    let hq = world.hq();
+
+    let link =
+        "keeper://agents/pair?server=https%3A%2F%2Fhq.example.org&code=0123456789ABCDEFGHJKMNPQ";
+    hq.offer_link(link).expect("offer stored before lock");
+    hq.mark_keyring_closed(
+        Some(server.clone()),
+        "could not read secret: the keyring is locked".to_owned(),
+    );
+
+    let status = hq.status().borrow().clone();
+    assert_eq!(status.phase, HqPhase::KeyringClosed);
+    assert_eq!(status.server.as_deref(), Some(server.as_str()));
+    assert_eq!(status.holder, Some(HqHolderVm::Failed));
+    assert_eq!(
+        status.offer, None,
+        "pairing offer hidden while keyring closed"
+    );
+    assert_eq!(status.sign_in.state, HqSignInState::Unavailable);
+    assert_eq!(status.sign_in.sentence, None);
+
+    assert!(
+        hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+        "pair_redeem must be refused while keyring is closed"
+    );
+    assert!(
+        hq.accept_offer().await.is_err(),
+        "accept_offer must be refused while keyring is closed"
+    );
+    assert!(
+        hq.forget().await.is_err(),
+        "forget must be refused while keyring is closed"
+    );
+    assert!(
+        world
+            .platform
+            .keychain_get(&keychain_key(&server))
+            .expect("keychain")
+            .is_some(),
+        "pairing must stay intact while keyring is closed"
+    );
+    assert!(
+        lock(&world.routes.redeemed).is_empty(),
+        "nothing sent to redeem while keyring is closed"
+    );
+
+    hq.start().await.expect("recovers once keyring unlocks");
+    let recovered = hq.status().borrow().clone();
+    assert_eq!(recovered.phase, HqPhase::Paired);
+    assert_eq!(recovered.server.as_deref(), Some(server.as_str()));
+    assert_eq!(
+        recovered.device.as_ref().map(|d| d.client_id.as_str()),
+        Some("ana.1")
+    );
+    hq.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_run_keychain_lock_keeps_in_memory_pairing_on_restart() {
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &["alpha"]);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
+    let hq = world.hq();
+
+    hq.start().await.expect("starts paired");
+    assert_eq!(hq.status().borrow().phase, HqPhase::Paired);
+    let client_before = hq
+        .status()
+        .borrow()
+        .device
+        .as_ref()
+        .map(|d| d.client_id.clone());
+
+    // Keyring locks/crashes mid-run: restart for the same server MUST keep
+    // using the in-memory pairing and never log the person out.
+    world
+        .platform
+        .fail_keychain_get
+        .store(true, Ordering::SeqCst);
+    hq.restart()
+        .await
+        .expect("mid-run restart keeps in-memory pairing");
+    let after = hq.status().borrow().clone();
+    assert_eq!(after.phase, HqPhase::Paired);
+    assert_eq!(after.server.as_deref(), Some(server.as_str()));
+    assert_eq!(
+        after.device.as_ref().map(|d| d.client_id.clone()),
+        client_before
+    );
     hq.shutdown().await;
 }

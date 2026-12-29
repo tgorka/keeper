@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use keeper_ports::transfer::{
     DownloadReference, Downloaded, FileTransfer, PlacementPlan, Progress, ScopedFileTransfer,
-    SignedUrl, StagedPut, TransferGrants, UploadAsk, UploadTarget, Uploaded,
+    SignedUrl, StagedPut, TransferGrants, UploadAsk, UploadGrant, UploadTarget, Uploaded,
 };
 use keeper_ports::{ReplicaError, StoreOrigin, StoreSlot};
 
@@ -209,6 +209,35 @@ impl ScopedFileTransfer for StoreTransfer {
             upload::Scope::Put(target, handoff),
             progress,
         )
+    }
+
+    fn holds(
+        &self,
+        content_id: &str,
+        size: u64,
+        target: UploadTarget<'_>,
+    ) -> Result<bool, ReplicaError> {
+        let ask = UploadAsk {
+            target: Some(target),
+            content_id,
+            size,
+            media_type: None,
+            part_bytes: 0,
+            parts: &[],
+        };
+        match self.grants.grant_upload(&ask) {
+            Ok(grant) => Ok(grant == UploadGrant::Present),
+            // Bytes that are not there are refused where they go in parts and none is named.
+            // A target that is not there is refused before anybody looks for them.
+            Err(ReplicaError::Remote { code, message, .. })
+                if self.config.part_size(size) > 0
+                    && code == "files.invalid_request"
+                    && !message.contains("target") =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn recover_put(

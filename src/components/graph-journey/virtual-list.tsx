@@ -21,6 +21,8 @@ import {
   useState,
 } from "react";
 
+import { came } from "./came";
+
 /** The most rows mounted at once. */
 export const MAX_MOUNTED = 30;
 /** Rows mounted above and below the ones in view. */
@@ -143,6 +145,13 @@ export interface VirtualListProps<T> {
   };
 }
 
+const markTop = (el: HTMLElement, at: { current: number }) => {
+  // What came above it pushed it down, with every row of it.
+  const { top } = el.getBoundingClientRect();
+  if (top !== at.current) came(el);
+  at.current = top;
+};
+
 export function VirtualList<T>(props: VirtualListProps<T>) {
   const { items, total, rowHeight, label, keyOf, renderRow, onNearEnd } = props;
   const local = useRef<HTMLDivElement>(null);
@@ -153,12 +162,16 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   const [height, setHeight] = useState(0);
   const [focusAt, setFocusAt] = useState<number | null>(null);
 
+  const topAt = useRef(Number.NaN);
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el === null) return;
     el.scrollTop = initial.current;
     setScrollTop(el.scrollTop);
-    const measure = () => setHeight(el.clientHeight);
+    const measure = () => {
+      setHeight(el.clientHeight);
+      markTop(el, topAt);
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
@@ -208,6 +221,8 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el === null) return;
+    // A short flex-grow:0 list pushed down by a growing banner/strip above changes top without resizing.
+    markTop(el, topAt);
     const was = laid.current;
     let top = el.scrollTop;
     if (moved) {
@@ -224,6 +239,25 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
         top = el.scrollTop;
       }
       setScrollTop(top);
+      // A visible row shifted, arrived into an empty list, or newly appeared in visible space.
+      let shifted = was.items.length === 0 && items.length > 0;
+      for (let i = was.rows.at(was.top); !shifted && i < was.items.length; i += 1) {
+        const y = was.rows.top(i) - was.top;
+        if (y > viewport) break;
+        const now = items[rows.at(y + top + 1)];
+        shifted = now === undefined || keyOf(now) !== keyOf(was.items[i]);
+      }
+      if (shifted) came(el);
+      else {
+        const wasEnd = was.rows.top(was.items.length);
+        for (let i = rows.at(top); i < items.length && rows.top(i) - top <= viewport; i += 1) {
+          const prevY = rows.top(i) - top + was.top;
+          const prev =
+            prevY + 1 >= 0 && prevY + 1 < wasEnd ? was.items[was.rows.at(prevY + 1)] : undefined;
+          if (prev !== undefined && keyOf(prev) === keyOf(items[i])) continue;
+          came(el.querySelector(`[data-index="${i}"]`));
+        }
+      }
     }
     laid.current = { items, rows, top };
     held.current = focused;

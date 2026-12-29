@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { SavedSearch } from "./contract";
 import { KeepSearch, type KeepSearchProps } from "./keep-search";
-import { newSearch } from "./kept-search";
+import { newSearch } from "./kept-search-stone";
 
 const harbor: SearchQuestion = { ...NO_QUESTION, text: "harbor" };
 const button = (name: string | RegExp) => screen.getByRole("button", { name });

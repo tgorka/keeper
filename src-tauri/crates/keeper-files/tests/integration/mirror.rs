@@ -1057,3 +1057,53 @@ fn a_list_that_does_not_read_is_refused() {
         assert!(!error.contains("private-name"), "{error}");
     }
 }
+
+/// `Files::mirror` fails closed with `NoFileList` when the drive's list is
+/// partial (folders present, files absent) or revoked, never sending creates or
+/// deletes judged against an incomplete tree.
+#[test]
+fn mirror_fails_closed_when_drive_list_is_partial_or_revoked() {
+    let world = World::new();
+    let runner = world.runner(&[&world.code]);
+    let _ = runner.done(&world, &world.list(&[world.put("a.txt", b"initial")]));
+    runner.replica.pull();
+
+    let unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    let list = parse(&json!({
+        "version": 1,
+        "complete": true,
+        "items": [world.put("a.txt", b"replacement")],
+    }));
+
+    // 1. Partial list: folder rows remain in SQLite while file rows are missing.
+    runner.replica.come_in_parts(&unit, false);
+    runner
+        .replica
+        .alter("DELETE FROM files_entries WHERE kind = 'file'");
+    let events = world.server.events().len();
+    let err = runner
+        .files
+        .mirror(DRIVE, &world.code, &list, world.stage.path())
+        .expect_err("partial mirror must fail closed");
+    assert!(
+        matches!(err, FilesError::NoFileList(_)),
+        "expected NoFileList on partial list, got {err:?}"
+    );
+    assert_eq!(world.server.events().len(), events, "zero ops sent");
+
+    // 2. Revoked list: fails closed with zero ops sent.
+    runner.replica.revoke(unit);
+    runner.replica.alter("DELETE FROM files_entries");
+    let err = runner
+        .files
+        .mirror(DRIVE, &world.code, &list, world.stage.path())
+        .expect_err("revoked mirror must fail closed");
+    assert!(
+        matches!(err, FilesError::NoFileList(_)),
+        "expected NoFileList on revoked list, got {err:?}"
+    );
+    assert_eq!(world.server.events().len(), events, "zero ops sent");
+}

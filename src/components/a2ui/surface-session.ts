@@ -37,7 +37,12 @@ import {
 import { A2UI_GRAPH_CATALOG_ID } from "@/lib/stores/a2ui-transport";
 
 /** The messages a keeper surface may carry; `callRendererFunction` is not one. */
-const ALLOWED_MESSAGES = ["createSurface", "updateComponents", "updateDataModel", "deleteSurface"];
+export const ALLOWED_MESSAGES = [
+  "createSurface",
+  "updateComponents",
+  "updateDataModel",
+  "deleteSurface",
+];
 
 export interface SurfaceRefusal {
   code: "CATALOG_REFUSED";

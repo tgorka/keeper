@@ -181,6 +181,8 @@ export function missingWords({ value: mine, failed }: Heard<MyDevices>): string 
       return missing("no agents server is set");
     case "refused":
       return missing("keeper will not contact the address of your agents server");
+    case "keyringClosed":
+      return missing("your desktop keyring is closed");
     case "notPaired":
       return missing("this device is not connected to your agents server");
     case "removed":
@@ -284,7 +286,11 @@ export function devicesVm({
     // It is no drive's: it stands where the person's own has the node, and is named beside no other.
     within: (domains) =>
       at.some(({ domain }) => domains.includes(domain))
-        ? { reading: place.reading, face: withSource(settingsIn(place.face, domains), source) }
+        ? {
+            reading: place.reading,
+            face: withSource(settingsIn(place.face, domains), source),
+            more: false,
+          }
         : null,
   };
 }

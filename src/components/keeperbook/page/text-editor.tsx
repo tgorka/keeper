@@ -12,8 +12,10 @@ import { workBegan } from "@/lib/draft-writes";
 import { KEPT } from "@/lib/field-marks";
 import { newElementId } from "@/lib/keeperbook/format";
 import { TEXT_SIZES } from "@/lib/keeperbook/page-style";
+import { decodeText, htmlTokens, sanitizeHtml } from "@/lib/keeperbook/sanitize";
 import { ELEMENT_ATTRIBUTE, type PageView } from "@/lib/keeperbook/tools";
 import { BAND_HEIGHT, type PageModel, type TextElement } from "@/lib/keeperbook/types";
+import { diffTokens } from "@/lib/keeperbook/words";
 import { cn } from "@/lib/utils";
 import { saysWhatItHolds } from "@/lib/work-at-close";
 import { ChromeButton } from "./chrome-button";
@@ -70,6 +72,152 @@ function caretAtPoint(root: HTMLElement, x: number, y: number): boolean {
   return true;
 }
 
+interface RemovedContext {
+  readonly prefix: readonly string[];
+  readonly suffix: readonly string[];
+}
+
+/** Maps a `flatText` caret offset to its token boundary in `htmlTokens(inner)`. */
+function tokenIndexAtCaret(tokens: readonly string[], flatOffset: number): number {
+  let seen = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (seen >= flatOffset) return i;
+    const tok = tokens[i];
+    if (tok.startsWith("<")) {
+      if (/^<br\b/i.test(tok) || (seen > 0 && /^<li\b/i.test(tok))) seen += 1;
+    } else if (tok.startsWith("&")) {
+      seen += decodeText(tok).length;
+    } else {
+      seen += tok.length;
+    }
+  }
+  return tokens.length;
+}
+
+const sameSlice = (a: readonly string[], start: number, b: readonly string[]): boolean =>
+  start >= 0 && start + b.length <= a.length && b.every((tok, i) => a[start + i] === tok);
+
+function lastTokenMatch(
+  haystack: readonly string[],
+  needle: readonly string[],
+  limit = haystack.length,
+): number {
+  if (needle.length === 0) return -1;
+  for (let i = Math.min(limit, haystack.length) - needle.length; i >= 0; i -= 1) {
+    if (sameSlice(haystack, i, needle)) return i;
+  }
+  return -1;
+}
+
+/**
+ * Prefix and suffix of a removed box still sitting in the DOM while composition continues into
+ * the replacement box holding `movedInner`. Uses `htmlTokens` so tags, entities, and surrogate
+ * pairs are never split, and anchors ambiguous edits to `caretFlatOffset` when available.
+ */
+function removedContext(
+  beforeInner: string,
+  shownInner: string,
+  movedInner: string,
+  caretFlatOffset: number | null,
+): RemovedContext {
+  const beforeTokens = htmlTokens(beforeInner);
+  const shownTokens = htmlTokens(shownInner);
+  const movedTokens = htmlTokens(movedInner);
+  const caretToken =
+    caretFlatOffset === null ? null : tokenIndexAtCaret(shownTokens, caretFlatOffset);
+  let editStart: number;
+  let editEnd: number;
+  if (beforeInner !== shownInner) {
+    let rawHead = 0;
+    while (
+      rawHead < beforeTokens.length &&
+      rawHead < shownTokens.length &&
+      beforeTokens[rawHead] === shownTokens[rawHead]
+    ) {
+      rawHead += 1;
+    }
+    let rawTail = 0;
+    while (
+      rawTail < beforeTokens.length &&
+      rawTail < shownTokens.length &&
+      beforeTokens[beforeTokens.length - 1 - rawTail] ===
+        shownTokens[shownTokens.length - 1 - rawTail]
+    ) {
+      rawTail += 1;
+    }
+    const shorter = Math.min(beforeTokens.length, shownTokens.length);
+    const minHead = Math.max(0, shorter - rawTail);
+    const maxHead = Math.min(rawHead, shorter);
+    let head = maxHead;
+    if (caretToken !== null && minHead < maxHead) {
+      const target =
+        shownTokens.length >= beforeTokens.length
+          ? caretToken - (shownTokens.length - beforeTokens.length)
+          : caretToken;
+      head = Math.max(minHead, Math.min(maxHead, target));
+    }
+    const tail = Math.min(rawTail, beforeTokens.length - head, shownTokens.length - head);
+    editStart = head;
+    editEnd = shownTokens.length - tail;
+    const edited = shownTokens.slice(editStart, editEnd);
+    if (
+      movedTokens.length > edited.length &&
+      sameSlice(movedTokens, movedTokens.length - edited.length, edited)
+    ) {
+      const extraLeft = movedTokens.slice(0, movedTokens.length - edited.length);
+      if (sameSlice(shownTokens, editStart - extraLeft.length, extraLeft)) {
+        editStart -= extraLeft.length;
+      }
+    } else if (movedTokens.length > edited.length && sameSlice(movedTokens, 0, edited)) {
+      const extraRight = movedTokens.slice(edited.length);
+      if (sameSlice(shownTokens, editEnd, extraRight)) {
+        editEnd += extraRight.length;
+      }
+    }
+  } else {
+    let at = -1;
+    if (caretToken !== null) {
+      let limit = caretToken;
+      while (limit < shownTokens.length && /^<\/[a-z]+>$/i.test(shownTokens[limit])) limit += 1;
+      at = lastTokenMatch(shownTokens, movedTokens, limit);
+    }
+    if (at < 0) at = lastTokenMatch(shownTokens, movedTokens);
+    if (at >= 0) {
+      editStart = at;
+      editEnd = at + movedTokens.length;
+    } else {
+      editStart = caretToken ?? shownTokens.length;
+      editEnd = editStart;
+    }
+  }
+  return { prefix: shownTokens.slice(0, editStart), suffix: shownTokens.slice(editEnd) };
+}
+
+function stripRemoved(words: BoxWords, removed: RemovedContext | null): BoxWords {
+  if (removed === null) return words;
+  const tokens = htmlTokens(words.inner);
+  const { prefix, suffix } = removed;
+  let front = 0;
+  while (front < prefix.length && front < tokens.length && tokens[front] === prefix[front]) {
+    front += 1;
+  }
+  let back = 0;
+  while (
+    back < suffix.length &&
+    back < tokens.length - front &&
+    tokens[tokens.length - 1 - back] === suffix[suffix.length - 1 - back]
+  ) {
+    back += 1;
+  }
+  return { ...words, inner: tokens.slice(front, tokens.length - back).join("") };
+}
+
+function addedInner(before: string, now: string): string {
+  return diffTokens(htmlTokens(before), htmlTokens(now))
+    .flatMap(({ insert }) => insert)
+    .join("");
+}
+
 export interface TextEditorProps {
   readonly box: EditedBox;
   readonly model: PageModel;
@@ -109,6 +257,8 @@ export function TextEditor(props: TextEditorProps) {
     /** The words when the keyboard began to compose, and whether somebody took the box away since. */
     before: null as BoxWords | null,
     gone: false,
+    /** Prefix and suffix of a removed box still in the DOM until composition ends. */
+    removed: null as RemovedContext | null,
     /** Where the caret stood when the keyboard went to the bar. */
     caret: null as CaretRange | null,
     ended: false,
@@ -156,7 +306,9 @@ export function TextEditor(props: TextEditorProps) {
     const { model: page, history: steps, onTouch, onHeight } = state.props;
     const now = page.doc.elements.get(state.element.id);
     if (state.onPage && now?.type === "text") {
-      const merged = mergeWords(state.shown, mine, splitWords(now.html));
+      const base = stripRemoved(state.shown, state.removed);
+      const curr = stripRemoved(mine, state.removed);
+      const merged = mergeWords(base, curr, splitWords(now.html));
       const html = joinWords(merged);
       state.shown = mine;
       if (html !== now.html) {
@@ -166,29 +318,58 @@ export function TextEditor(props: TextEditorProps) {
         );
         onTouch(now.id);
       }
-      if (!sameWords(merged, mine) && !state.composing) draw(merged);
+      if (!state.composing) {
+        state.removed = null;
+        if (!sameWords(merged, mine)) draw(merged);
+      }
     } else if (state.onPage && sameWords(mine, (state.gone ? state.before : null) ?? state.shown)) {
       // Somebody took the box away and nothing was written since: it stays away.
+      state.removed = null;
       state.ended = true;
       state.props.onDone();
       return;
-    } else if (mine.inner !== "") {
-      // The first letter makes the box. One that somebody took away meanwhile comes back under a new id.
-      const id = state.onPage ? newElementId() : state.element.id;
-      const made: TextElement = { ...state.element, id, rev: 1, html: joinWords(mine) };
-      const bottom = topOf(page.doc, made) + root.offsetHeight;
-      steps.typed(id, () =>
-        page.apply([{ kind: "add", elements: [made] }, ...growthFor(page.doc, bottom)]),
-      );
-      if (id !== state.element.id) state.props.onId(id);
-      state.element = made;
-      state.onPage = true;
-      state.gone = false;
-      state.shown = mine;
-      setElement(made);
-      onTouch(id);
     } else {
-      state.shown = mine;
+      const fresh: BoxWords =
+        state.removed === null
+          ? mine
+          : {
+              ...mine,
+              inner: sanitizeHtml(
+                addedInner(
+                  stripRemoved(state.before ?? state.shown, state.removed).inner,
+                  stripRemoved(mine, state.removed).inner,
+                ),
+              ),
+            };
+      if (fresh.inner !== "") {
+        // The first letter makes the box. One that somebody took away meanwhile comes back under a new id.
+        const oldId = state.element.id;
+        const id = state.onPage ? newElementId() : oldId;
+        const made: TextElement = { ...state.element, id, rev: 1, html: joinWords(fresh) };
+        const bottom = topOf(page.doc, made) + root.offsetHeight;
+        steps.typed(id, () =>
+          page.apply([{ kind: "add", elements: [made] }, ...growthFor(page.doc, bottom)]),
+        );
+        if (id !== oldId) {
+          onHeight(oldId, null);
+          state.props.onId(id);
+        }
+        state.element = made;
+        state.onPage = true;
+        state.gone = false;
+        state.removed = null;
+        state.shown = fresh;
+        setElement(made);
+        if (!sameWords(fresh, mine) && !state.composing) draw(fresh);
+        onTouch(id);
+      } else if (state.onPage) {
+        state.removed = null;
+        state.ended = true;
+        state.props.onDone();
+        return;
+      } else {
+        state.shown = mine;
+      }
     }
     onHeight(state.element.id, root.offsetHeight);
   }, [draw]);
@@ -251,15 +432,41 @@ export function TextEditor(props: TextEditorProps) {
       model.subscribe((change) => {
         setDoc(change.doc);
         const state = live.current;
-        if (state.ended || change.origin === "local" || !state.onPage) return;
+        if (state.ended || !state.onPage) return;
+        if (change.origin === "local") {
+          // Sent letters of this box went into a box of their own while a word was being composed: follow into it.
+          const oldId = state.element.id;
+          const movedTo = state.composing ? change.taken?.get(oldId) : undefined;
+          const next = movedTo === undefined ? undefined : change.doc.elements.get(movedTo);
+          if (next?.type !== "text") return;
+          const root = ref.current;
+          const caret = root === null ? null : (readCaret(root)?.end ?? null);
+          state.removed = removedContext(
+            state.before?.inner ?? state.shown.inner,
+            state.shown.inner,
+            splitWords(next.html).inner,
+            caret,
+          );
+          state.element = next;
+          state.gone = false;
+          state.before = state.shown;
+          setElement(next);
+          state.props.onHeight(oldId, null);
+          state.props.onId(next.id);
+          return;
+        }
         const now = change.doc.elements.get(state.element.id);
         // Taken back, or taken away by somebody. A word that is being composed is still written, in a new box.
-        if (now === undefined && state.composing) state.gone = true;
-        else if (now === undefined) {
+        if (now === undefined && state.composing) {
+          if (!state.gone && state.removed !== null) state.before = state.shown;
+          state.gone = true;
+        } else if (now === undefined) {
+          state.removed = null;
           state.ended = true;
           state.props.onDone();
         }
         if (now?.type !== "text") return;
+        state.gone = false;
         state.element = now;
         setElement(now);
         const root = ref.current;
@@ -325,6 +532,10 @@ export function TextEditor(props: TextEditorProps) {
         // The word is the keyboard's until it is done: nobody else can tell keeper of it.
         workBegan();
         live.current.composing = true;
+        live.current.removed = null;
+        live.current.gone =
+          live.current.onPage &&
+          live.current.props.model.doc.elements.get(live.current.element.id)?.type !== "text";
         live.current.before = { ...live.current.style, inner: readWords(root) };
       }),
       on("compositionend", () => {

@@ -10,6 +10,7 @@ import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphEditInput, ViewNode } from "@/lib/core/gen/operations";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { keepQuiet } from "@/lib/quiet";
+import { ripe } from "@/test/ripe";
 import {
   HOME_DOMAIN,
   HOME_IDS,
@@ -446,6 +447,7 @@ describe("a drive taken off the map", () => {
     const dialog = await screen.findByRole("dialog");
     const confirm = await within(dialog).findByRole("button", { name: "Delete" });
     await waitFor(() => expect(confirm).toBeEnabled());
+    await ripe();
     fireEvent.click(confirm);
     await waitFor(() => expect(title()).toBe("All drives"));
   });

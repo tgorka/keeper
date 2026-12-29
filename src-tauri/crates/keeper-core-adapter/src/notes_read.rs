@@ -15,29 +15,55 @@ use keeper_notes_api::{
 use keeper_runtime_api::OpError;
 
 use crate::not_found;
-use crate::notes::{vault_error, NotesVaults};
+use crate::notes::{vault_error, NotesVaults, VaultError};
 
 const DEFAULT_HISTORY: u32 = 50;
 
 /// `notes.vaults`: each id of `reached` (in its order) that the port names,
 /// with its name and its index's note count; an id the port does not hold
-/// (or whose index cannot be read) is left out.
-pub(crate) fn vaults(vaults: &dyn NotesVaults, reached: &[String]) -> VaultsAnswer {
+/// (or whose index cannot be read) is left out, except when every reachable
+/// vault is still fetching changes from the server.
+pub(crate) fn vaults(
+    vaults: &dyn NotesVaults,
+    reached: &[String],
+) -> Result<VaultsAnswer, OpError> {
     let mut out = Vec::with_capacity(reached.len());
+    let mut behind: Option<VaultError> = None;
+    let skip_behind = reached.len() > 1
+        && reached
+            .iter()
+            .any(|id| vaults.name(id).is_some() && !vaults.is_behind(id));
     for id in reached {
         let Some(name) = vaults.name(id) else {
             continue;
         };
-        let Ok(index) = vaults.index(id) else {
+        if (skip_behind || behind.is_some() || !out.is_empty()) && vaults.is_behind(id) {
+            behind.get_or_insert_with(|| {
+                VaultError::StillFetching(
+                    "keeper is still fetching changes of this drive from the server, so it cannot tell yet what is private in it. This is no answer about what the drive holds: ask again in a moment."
+                        .to_owned(),
+                )
+            });
             continue;
-        };
-        out.push(VaultInfo {
-            id: id.clone(),
-            name,
-            notes: saturating_u32(index.len()),
-        });
+        }
+        match vaults.index(id) {
+            Ok(index) => out.push(VaultInfo {
+                id: id.clone(),
+                name,
+                notes: saturating_u32(index.len()),
+            }),
+            Err(error @ VaultError::StillFetching(_)) => {
+                behind.get_or_insert(error);
+            }
+            Err(_) => continue,
+        }
     }
-    VaultsAnswer { vaults: out }
+    if out.is_empty() {
+        if let Some(error) = behind {
+            return Err(vault_error(error));
+        }
+    }
+    Ok(VaultsAnswer { vaults: out })
 }
 
 /// `notes.list`: the view's default lens over the vault's index.

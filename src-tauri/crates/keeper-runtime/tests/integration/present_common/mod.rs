@@ -274,15 +274,23 @@ impl WireHost for Host {
         _: &keeper_runtime_api::Addressed,
         _: &serde_json::Value,
         _: bool,
-    ) -> bool {
-        false
+    ) -> Result<bool, keeper_runtime_api::Unsettled> {
+        Ok(false)
+    }
+    fn settled(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        _: Option<&keeper_runtime_api::Settled>,
+        _: std::time::Duration,
+    ) -> Result<keeper_runtime_api::Settled, keeper_runtime_api::Unsettled> {
+        Ok(keeper_runtime_api::Settled::nothing())
     }
     fn without_private(
         &self,
         _: &keeper_runtime_api::Addressed,
         answer: serde_json::Value,
-    ) -> Option<serde_json::Value> {
-        Some(answer)
+    ) -> Result<Option<serde_json::Value>, keeper_runtime_api::Unsettled> {
+        Ok(Some(answer))
     }
     fn actor(&self, _: &DomainRef) -> Option<String> {
         None

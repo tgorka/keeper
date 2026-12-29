@@ -2,6 +2,7 @@ mod budget;
 mod facts;
 mod files;
 mod keep;
+mod left;
 mod listing_perf;
 #[cfg(feature = "module")]
 mod live_editor;
@@ -23,6 +24,7 @@ mod relying;
 mod reopened;
 mod review;
 mod sync_view;
+mod syncular_list;
 mod text;
 mod versions;
 mod writeback;

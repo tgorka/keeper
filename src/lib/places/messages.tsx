@@ -156,9 +156,19 @@ export function messagesVm({
         first: row.attention === "needsYou",
         id: `agent:${row.database}:${row.sessionId}`,
         title: row.agentName,
-        detail: row.attention === undefined ? name : `${SAYS[row.attention]}: ${name}`,
+        detail:
+          row.notSent !== undefined
+            ? `Not sent: ${name}`
+            : row.attention === undefined
+              ? name
+              : `${SAYS[row.attention]}: ${name}`,
         icon: "agent" as const,
-        tone: row.attention === undefined ? undefined : TONE[row.attention],
+        tone:
+          row.notSent !== undefined
+            ? "warn"
+            : row.attention === undefined
+              ? undefined
+              : TONE[row.attention],
         drive: { domain: row.database },
         atMs: row.lastActivityMs,
         fresh: isFresh(row),

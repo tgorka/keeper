@@ -245,8 +245,11 @@ impl StateHandle {
 pub(crate) fn a2ui_module(
     slot: A2uiSlot,
     owner: Option<keeper_a2ui::OwnerProvider>,
+    t3_environment: keeper_a2ui::T3Environment,
 ) -> Arc<dyn Module> {
-    let module = keeper_a2ui::A2uiModule::opening(slot.store).with_failure(slot.failed);
+    let module = keeper_a2ui::A2uiModule::opening(slot.store)
+        .with_failure(slot.failed)
+        .with_t3_environment(t3_environment);
     let module = match owner {
         Some(owner) => module.with_owner(owner),
         None => module,
@@ -266,7 +269,7 @@ pub(crate) fn extra_modules(
     show: &Arc<crate::window::ShowHost>,
 ) -> (Vec<Arc<dyn Module>>, Wired) {
     let mut extra: Vec<Arc<dyn Module>> = Vec::new();
-    extra.extend(a2ui.map(|slot| a2ui_module(slot, a2ui_owner)));
+    extra.extend(a2ui.map(|slot| a2ui_module(slot, a2ui_owner, companion.t3_environment())));
     extra.push(companion.module());
     extra.push(messages.module());
     let Some(state) = state else {
@@ -1117,6 +1120,18 @@ impl Dispatch for LiveDispatch {
     ) -> BoxFuture<'static, Reply> {
         let wire: WireDispatcher = self.0.call_dispatcher();
         Dispatch::call(&wire, door, call_id, operation, input)
+    }
+
+    fn call_from(
+        &self,
+        door: Door,
+        t3_thread: Option<Arc<str>>,
+        call_id: &str,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> BoxFuture<'static, Reply> {
+        let wire: WireDispatcher = self.0.call_dispatcher();
+        Dispatch::call_from(&wire, door, t3_thread, call_id, operation, input)
     }
 
     fn watch(&self, door: Door, operation: &str, input: serde_json::Value) -> Stream {

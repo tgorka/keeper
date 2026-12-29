@@ -56,7 +56,7 @@ const proposal = (proposalId: string, over: Partial<WireProposalVm> = {}) =>
     madeAtMs: NOW - HOUR,
     ...over,
   }) as WireProposalVm;
-const failedJob = (id: string, endedAtMs = NOW - HOUR) =>
+const failedJob = (id: string, endedAtMs = NOW - HOUR, over: Partial<JobVm> = {}) =>
   ({
     id,
     kind: "files.import",
@@ -64,6 +64,7 @@ const failedJob = (id: string, endedAtMs = NOW - HOUR) =>
     endedAtMs,
     updatedAtMs: endedAtMs,
     failure: { code: "x", sentence: "The folder moved." },
+    ...over,
   }) as JobVm;
 const jobs = (...all: JobVm[]): NoticeSignals["jobs"] => ({
   value: {
@@ -185,15 +186,17 @@ describe("what each cause says, and where it leads", () => {
       lead: { to: "section", section: "local-api" },
     });
   });
-  it("proposals wait together, where they are decided; a decided one does not", () => {
+  it("proposals wait together, and lead to Changes (or straight to the one open change); a decided one does not wait", () => {
     const entries = [proposal("p1"), proposal("p2"), proposal("p3", { status: "approved" })];
     const [notice] = of({ proposals: { value: { entries }, failed: null } });
     expect(notice).toMatchObject({
       title: "2 changes wait for you",
-      lead: { to: "section", section: "local-api" },
+      // Of several the person picks.
+      lead: { to: "changes", id: null },
     });
     const one = of({ proposals: { value: { entries: [proposal("p1")] }, failed: null } });
     expect(said(one)).toEqual(["1 change waits for you"]);
+    expect(one[0]).toMatchObject({ icon: "pencil", lead: { to: "changes", id: "p1" } });
   });
 
   it("a file in two versions leads to it on the map", () => {
@@ -225,6 +228,19 @@ describe("what each cause says, and where it leads", () => {
       ["plan.pdf could not be sent", { to: "place", id: "sync" }],
     ]);
     expect(notices[1].detail).toBe("The folder moved.");
+  });
+
+  it("a failed job is told for a day, and no longer once the same job succeeded", () => {
+    const day = 24 * HOUR;
+    const told = of({
+      jobs: jobs(
+        failedJob("today", NOW - day + 1),
+        failedJob("yesterday", NOW - day),
+        failedJob("again", NOW - HOUR, { madeGood: true }),
+        failedJob("gave-up", NOW - HOUR, { state: "dead", failure: null }),
+      ),
+    });
+    expect(told.map(({ id }) => id).sort()).toEqual(["job:gave-up", "job:today"]);
   });
 
   it("names a drive by its domain, in the row that stands for many of its files too", () => {
@@ -355,7 +371,8 @@ describe("what each cause says, and where it leads", () => {
 
 describe("the order", () => {
   it("is the newest day first, and what needs the person before the rest within a day", () => {
-    const yesterday = NOW - 24 * HOUR;
+    // The day before, and yet within the day a failed job is told for.
+    const yesterday = NOW - 23 * HOUR;
     const saved = (id: string, atMs: number) => ({
       id,
       title: id,

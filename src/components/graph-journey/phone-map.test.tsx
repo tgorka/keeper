@@ -22,7 +22,7 @@ import { placesFixture } from "../../../dev/river-places-fixture";
 import { growSearch } from "../../../dev/river-search-fixture";
 import { byQuery } from "./atlas";
 import type { PlacesDoc } from "./places/contract";
-import { newSearch } from "./places/kept-search";
+import { newSearch } from "./places/kept-search-stone";
 import { RIVER_MENU } from "./pressed";
 import { NO_QUESTION } from "./search-question";
 import type { JourneyShell, MapCornerProps } from "./shell-port";

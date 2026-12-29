@@ -31,6 +31,7 @@ import type {
   Vocabulary,
 } from "@/lib/core/gen/operations";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { itsTurn } from "@/test/letter-turn";
 import { readVocabulary } from "../../../dev/river-cypher-fixture";
 import {
   growRiver,
@@ -1200,12 +1201,14 @@ describe("acting on a row (E05-REQ-17)", () => {
     expect(row("f-harbor-review")).toHaveFocus();
     row(contract).focus();
     fireEvent.keyDown(row(contract), { key: "i" });
+    await itsTurn();
     expect(within(panel()).getByText("marina-contract.md")).toBeInTheDocument();
     expect(within(panel()).getByText("Not on the map")).toBeInTheDocument();
     fireEvent.click(within(panel()).getByRole("button", { name: "Open" }));
     expect(openLink).toHaveBeenCalledTimes(1);
     // The next I closes it; Escape would too, and the answer stands.
     fireEvent.keyDown(row(contract), { key: "i" });
+    await itsTurn();
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     fireEvent.keyDown(row(contract), { key: "i" });
     fireEvent.keyDown(row(contract), { key: "Escape" });

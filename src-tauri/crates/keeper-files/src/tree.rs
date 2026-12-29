@@ -20,6 +20,16 @@ use crate::graph::NodeMark;
 use crate::live_tree::Named;
 use crate::{Files, FilesError, Target};
 
+/// Whether a drive's file list (`files_entries`) is whole in this replica,
+/// still arriving (first pull or in parts), or unavailable (revoked, failed,
+/// fenced per-table, or not subscribed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileListState {
+    Whole,
+    Arriving,
+    Unavailable,
+}
+
 /// One listed entry: the contract's view model, its derived drive-relative
 /// path, its state on this device and its graph node and tags (119.1), and
 /// its `facts` from `files_facts` (122.6, G-26), absent when it has none.
@@ -49,6 +59,10 @@ pub struct Listed {
     /// two as one. The runner that wrote it finds it by its listing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_of: Option<String>,
+    /// The revision whose bytes this device has, where they are not the newest
+    /// one's: those are not here yet. Only for a person's listing.
+    #[serde(skip)]
+    pub behind: Option<String>,
 }
 
 /// A folder and its live entries, root excluded, ordered by fold then id.
@@ -554,6 +568,77 @@ impl Files {
         Ok(!state.pending.iter().any(|unit| unit == &key))
     }
 
+    /// Whether the list of `drive`'s files is whole here, still arriving, or unavailable.
+    pub(crate) fn file_list_state(&self, drive: &str) -> Result<FileListState, FilesError> {
+        let key = keeper_files_api::ids::drive_key(&self.at.domain, drive);
+        if !self.awaits_file_list_key(&key)? {
+            return Ok(FileListState::Whole);
+        }
+        let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
+        if self
+            .source
+            .replica
+            .revoked_units(&base)?
+            .iter()
+            .any(|unit| unit == &key)
+        {
+            return Ok(FileListState::Unavailable);
+        }
+        let unit = keeper_ports::Unit::of(crate::DRIVE_VARIABLE, &key);
+        if self.source.replica.awaited(&unit)? {
+            return Ok(FileListState::Arriving);
+        }
+        Ok(FileListState::Unavailable)
+    }
+
+    /// Whether the list of `drive`'s files is not whole here: the server took it away, or it is on its
+    /// way, for the first time or again, and comes in parts. What it does not name says nothing then: no
+    /// file on the disk is new, changed or gone by it.
+    pub(crate) fn awaits_file_list(&self, drive: &str) -> Result<bool, FilesError> {
+        let key = keeper_files_api::ids::drive_key(&self.at.domain, drive);
+        self.awaits_file_list_key(&key)
+    }
+
+    /// [`Self::awaits_file_list`] for a drive's scope key (`<domain>/<drive>`).
+    pub(crate) fn awaits_file_list_key(&self, key: &str) -> Result<bool, FilesError> {
+        let granted = self
+            .source
+            .replica
+            .granted("files_entries", crate::DRIVE_VARIABLE)?;
+        Ok(!granted.iter().any(|unit| unit == key))
+    }
+
+    /// Whether the domain's graph nodes (`kg_nodes`) are not whole here.
+    pub(crate) fn awaits_graph_nodes(&self) -> Result<bool, FilesError> {
+        let granted = self
+            .source
+            .replica
+            .granted("kg_nodes", crate::graph::GRAPH_VARIABLE)?;
+        Ok(!granted.iter().any(|unit| unit == &self.at.domain))
+    }
+
+    /// Standard error when an operation requires a drive's whole file list and it is not here.
+    pub(crate) fn no_file_list(&self, drive: &str) -> FilesError {
+        if matches!(self.file_list_state(drive), Ok(FileListState::Unavailable)) {
+            FilesError::NoFileList(format!(
+                "this credential no longer receives the file list for drive {drive}; \
+                 connect to keeper's local socket (without --state) or use a device \
+                 credential that syncs the drive"
+            ))
+        } else {
+            FilesError::NoFileList(format!(
+                "the file list for drive {drive} is not whole here yet; try again once it arrives"
+            ))
+        }
+    }
+
+    /// [`Self::no_file_list`] for a drive's scope key (`<domain>/<drive>`).
+    pub(crate) fn no_file_list_key(&self, key: &str) -> FilesError {
+        let prefix = format!("{}/", self.at.domain);
+        let drive = key.strip_prefix(&prefix).unwrap_or(key);
+        self.no_file_list(drive)
+    }
+
     /// Whether any user drive named in `files_head` lacks its synced file list
     /// (its root entry is absent from `files_entries` and its `files_drive` unit
     /// is revoked or ungranted and not pending).
@@ -689,6 +774,7 @@ impl Files {
             facts: None,
             outside: None,
             outside_of: None,
+            behind: None,
         }
     }
 
@@ -840,14 +926,21 @@ impl Files {
                     drive_pins.rules.source_of(&path, entry.size)
                 };
                 let mut listed = self.listed_at(entry, drive.clone(), path);
+                let here = mat_rows.get(&entry.id);
                 listed.local = self.local_state_of_listed(
                     &drive,
                     entry,
                     pinned,
-                    mat_rows.get(&entry.id),
+                    here,
                     ttl,
                     &mut materialized_complete,
                 )?;
+                listed.behind = here
+                    .filter(|row| {
+                        row.fetch_tmp.is_none()
+                            && Some(row.content_id.as_str()) != entry.content_id.as_deref()
+                    })
+                    .map(|row| row.revision.clone());
                 if let Some(note) = notes.remove(&entry.id) {
                     listed.node = note.node;
                     listed.tags = note.tags;

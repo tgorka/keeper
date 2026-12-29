@@ -29,8 +29,11 @@ afterEach(() => {
 });
 
 describe("contributed actions (124.1-AC9)", () => {
-  it("registers nothing at import", () => {
-    expect(Object.keys(contributedActionHandlers)).toEqual([]);
+  it("holds the modules' own actions and no other", () => {
+    expect(Object.keys(contributedActionHandlers)).toEqual([
+      "a2ui-save-state",
+      "a2ui-saved-states",
+    ]);
   });
 
   it("dispatches a contributed id to the handler bound in contributions/actions.ts", async () => {

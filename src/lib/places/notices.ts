@@ -30,7 +30,7 @@ import {
   serverOffline,
   versionsWords,
 } from "./sync-state";
-import { failedJobs, failureWords, jobName, sessionName } from "./work";
+import { failuresToSay, failureWords, jobName, sessionName } from "./work";
 
 export interface Notice {
   id: string;
@@ -150,11 +150,12 @@ function proposalNotices({ proposals }: NoticeSignals): Notice[] {
       covers: open.map(({ proposalId }) => `proposal:${proposalId}`),
       title: `${plural(open.length, "change", "changes")} ${open.length === 1 ? "waits" : "wait"} for you`,
       detail: `Proposed by a program on this computer, in ${domains.join(", ")}`,
-      icon: "check",
+      icon: "pencil",
       tone: "warn",
       atMs: Math.max(...open.map(({ madeAtMs }) => madeAtMs)),
       domain: domains.length === 1 ? domains[0] : null,
-      lead: { to: "section", section: "local-api" },
+      // One is opened; of several the person picks.
+      lead: { to: "changes", id: open.length === 1 ? open[0].proposalId : null },
       from: null,
     },
   ];
@@ -311,7 +312,7 @@ function jobNotices({ jobs, nowMs }: NoticeSignals): Notice[] {
     lead: { to: "section" as const, section: "jobs" as const },
     from: "activity" as const,
   };
-  const failed = failedJobs(jobs.value, nowMs).map(
+  const failed = failuresToSay(jobs.value, nowMs).map(
     ({ domain, job, atMs }): Notice => ({
       ...base,
       id: `job:${job.id}`,

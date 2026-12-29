@@ -10,8 +10,9 @@ use keeper_graph_protocol::inverse::{Preview, PreviewOutcome};
 use keeper_graph_protocol::is_ulid;
 use keeper_graph_protocol::vocabulary::EntityType;
 use keeper_ports::{
-    BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
-    ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase, WindowState,
+    Arrears, BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica,
+    ReplicaError, ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase,
+    WindowState,
 };
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
@@ -273,6 +274,62 @@ fn validate_history_page<'a>(
     Some((events.as_slice(), scanned_seq))
 }
 
+/// What was left out of a domain at one moment.
+#[derive(Clone)]
+pub struct LeftOut {
+    hidden: Arc<Hidden>,
+    /// [`Inner::refused`] at that moment.
+    refused: u64,
+}
+
+impl LeftOut {
+    /// Whether all that is left out `now` was left out then, too.
+    #[must_use]
+    pub fn covers(&self, now: &LeftOut) -> bool {
+        Arc::ptr_eq(&self.hidden, &now.hidden) || self.hidden.covers(&now.hidden)
+    }
+
+    /// Whether nothing was refused between the two for more being to come. A
+    /// refusal may have become an empty list, or another error, on its way.
+    #[must_use]
+    pub fn is_unbroken(&self, now: &LeftOut) -> bool {
+        self.refused == now.refused
+    }
+
+    /// A digest of all that is left out: the same one for the same, also in
+    /// another process.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        self.hidden.digest()
+    }
+}
+
+/// How long a reader waits for the rest of what the server told of, where nobody waited before it.
+const SETTLES: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
+/// How often it looks again.
+const LOOK: Duration = Duration::from_millis(10);
+
+/// Wait until `replica` holds all it was told of, `until` then at most, and say how it stands then;
+/// `None` while it does not. When `allow_asking_fallback` is true (a non-zero patience expired),
+/// a server that was not heard by then is one that cannot be reached: what was whole before counts.
+fn settles(
+    replica: &dyn Replica,
+    until: Instant,
+    allow_asking_fallback: bool,
+) -> Result<Option<Arrears>, ReplicaError> {
+    loop {
+        cancel::check()?;
+        let (now, is_late) = (replica.arrears(), Instant::now() >= until);
+        if !now.behind && (!now.asking || (allow_asking_fallback && is_late)) {
+            return Ok(Some(now));
+        }
+        if is_late {
+            return Ok(None);
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
 type Held = Arc<Mutex<Option<Kept>>>;
 type HistoryCacheKey = (String, String, String);
 
@@ -289,6 +346,8 @@ struct Inner {
     gone: Mutex<HashSet<String>>,
     /// When whoever opened this door stops waiting ([`Door::ends_at`]).
     ends: OnceLock<Instant>,
+    /// How often somebody was refused for more being to come, by server and domain.
+    refused: Mutex<HashMap<(String, String), u64>>,
     /// Notes a person let into one conversation. Nothing fills it
     /// ([`crate::ONE_NOTE_FOR_ONE_CONVERSATION`]).
     agreed: Vec<Agreement>,
@@ -322,6 +381,7 @@ impl Door {
                 history_roles: Mutex::default(),
                 away: Mutex::default(),
                 rests: Mutex::default(),
+                refused: Mutex::default(),
                 lost: Mutex::default(),
                 gone: Mutex::default(),
                 ends: OnceLock::new(),
@@ -583,7 +643,16 @@ impl Door {
     }
 
     /// What was just sent from here is mostly unread yet: read it for a moment, to tell of it.
-    fn read_sent(&self, server: &str, source: &Source, answer: &Value) -> Result<(), ReplicaError> {
+    /// `answer` has the reports as [`Door::without`] gets them.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn read_sent(
+        &self,
+        server: &str,
+        source: &Source,
+        answer: &Value,
+    ) -> Result<(), ReplicaError> {
         let sent = sent_ids(answer);
         if sent.is_empty() {
             return Ok(());
@@ -994,6 +1063,54 @@ impl Door {
         })
     }
 
+    /// What is left out of `source` once it holds all that the server has told it of, which is waited
+    /// for at most `patience`. `None` while it does not: a mark may be among what is missing.
+    ///
+    /// # Errors
+    /// The replica's rows could not be read.
+    pub fn left_out(
+        &self,
+        server: &str,
+        source: &Source,
+        patience: Duration,
+    ) -> Result<Option<LeftOut>, ReplicaError> {
+        let (until, replica, allow_fallback) = (
+            Instant::now() + patience,
+            source.replica.as_ref(),
+            !patience.is_zero(),
+        );
+        let mut tries = 0;
+        while let Some(before) = settles(replica, until, allow_fallback)? {
+            let refused = {
+                let key = (server.to_owned(), source.database.clone());
+                lock(&self.inner.refused).get(&key).copied().unwrap_or(0)
+            };
+            let hidden = self.inner.current_raw(server, &source.database, replica)?;
+            // Rows of two moments say nothing; a live change that came is the next look's.
+            let after = replica.arrears();
+            if !after.behind && after.turn == before.turn {
+                return Ok(Some(LeftOut { hidden, refused }));
+            }
+            tries += 1;
+            if tries >= AGAIN && Instant::now() >= until {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Wait until `source` holds all that the server has told it of, or refuse with
+    /// [`crate::BEHIND`]. Used where a read reaches the server directly before going through
+    /// [`Door::source`].
+    ///
+    /// # Errors
+    /// More is known to come than is here, or reading was cancelled.
+    pub fn ensure_settled(&self, server: &str, source: &Source) -> Result<(), ReplicaError> {
+        settles(source.replica.as_ref(), Instant::now() + SETTLES, true)?
+            .map(|_| ())
+            .ok_or_else(|| self.inner.is_behind(server, &source.database))
+    }
+
     /// See with what is left out of `source` now.
     fn look<T>(
         &self,
@@ -1014,9 +1131,45 @@ impl Door {
 }
 
 impl Inner {
-    /// What is left out of the rows as they are now, for what no statement
-    /// checks afterwards.
+    /// The refusal while more is known to come than is here.
+    fn is_behind(&self, server: &str, domain: &str) -> ReplicaError {
+        let key = (server.to_owned(), domain.to_owned());
+        *lock(&self.refused).entry(key).or_default() += 1;
+        ReplicaError::Remote {
+            code: crate::BEHIND.to_owned(),
+            message: crate::BEHIND_SENTENCE.to_owned(),
+            retryable: true,
+        }
+    }
+
+    /// What is left out of the rows once `replica` holds all the server has told it of; refuses
+    /// with [`crate::BEHIND`] while more is known to come, or when a change lands under the read.
+    /// Every read method on [`Door`] passes through this one check.
     fn current(
+        &self,
+        server: &str,
+        domain: &str,
+        replica: &dyn Replica,
+    ) -> Result<Arc<Hidden>, ReplicaError> {
+        let until = Instant::now() + SETTLES;
+        let mut tries = 0;
+        while let Some(before) = settles(replica, until, true)? {
+            let hidden = self.current_raw(server, domain, replica)?;
+            let after = replica.arrears();
+            if !after.behind && after.turn == before.turn {
+                return Ok(hidden);
+            }
+            tries += 1;
+            if tries >= AGAIN && Instant::now() >= until {
+                break;
+            }
+        }
+        Err(self.is_behind(server, domain))
+    }
+
+    /// What is left out of the rows as they stand right now, once the caller has checked
+    /// [`settles`] and will verify [`Arrears::turn`] afterwards.
+    fn current_raw(
         &self,
         server: &str,
         domain: &str,
@@ -1506,7 +1659,12 @@ fn without_notes(answer: &Value, left: &impl Fn(&str) -> bool) -> Option<Value> 
         }
         Value::Object(fields) => {
             let path = fields.get("path").and_then(Value::as_str);
-            // A tag is called by its path, too, and has a count.
+            // A tag is called by its path, too, and has a count; never let a private tag pass.
+            if fields.contains_key("count")
+                && path.is_some_and(keeper_graph_protocol::private::is_private)
+            {
+                return None;
+            }
             if path.is_some_and(left) && !fields.contains_key("count") {
                 return None;
             }
@@ -1860,22 +2018,59 @@ impl Lesser {
         Ok(rewritten)
     }
 
+    /// Wait until this replica holds all the server has told it of, or refuse with [`crate::BEHIND`].
+    fn settled(&self) -> Result<Arrears, ReplicaError> {
+        settles(self.inner.as_ref(), Instant::now() + SETTLES, true)?
+            .ok_or_else(|| self.door.is_behind(&self.server, &self.domain))
+    }
+
+    /// Run a non-SQL replica read once settled, retrying if the replica moved or fell behind
+    /// underneath it.
+    fn settled_read<T>(
+        &self,
+        mut read: impl FnMut() -> Result<T, ReplicaError>,
+    ) -> Result<T, ReplicaError> {
+        let until = Instant::now() + SETTLES;
+        let mut tries = 0;
+        while let Some(before) = settles(self.inner.as_ref(), until, true)? {
+            let value = read()?;
+            cancel::check()?;
+            let after = self.inner.arrears();
+            if !after.behind && after.turn == before.turn {
+                return Ok(value);
+            }
+            tries += 1;
+            if tries >= AGAIN && Instant::now() >= until {
+                break;
+            }
+        }
+        Err(self.door.is_behind(&self.server, &self.domain))
+    }
+
     /// Read `sql` through `read`, which answers with the revision its rows are
-    /// of, until that is the one what is left out was worked out for.
+    /// of, until that is the one what is left out was worked out for. Every
+    /// SQL read through [`Lesser`] waits for the replica to settle first.
     fn steady<T>(
         &self,
         sql: &str,
         read: impl Fn(&str) -> Result<(T, Option<String>), ReplicaError>,
     ) -> Result<T, ReplicaError> {
         cancel::check()?;
-        if !sql::concerns(sql) {
-            let (rows, _) = read(sql)?;
-            cancel::check()?;
-            return Ok(rows);
-        }
-        let mut moved = false;
+        let concerns = sql::concerns(sql);
+        let (mut moved, until) = (false, Instant::now() + SETTLES);
         for _ in 0..AGAIN {
-            cancel::check()?;
+            let Some(before) = settles(self.inner.as_ref(), until, true)? else {
+                return Err(self.door.is_behind(&self.server, &self.domain));
+            };
+            if !concerns {
+                let (rows, _) = read(sql)?;
+                cancel::check()?;
+                let after = self.inner.arrears();
+                if !after.behind && after.turn == before.turn {
+                    return Ok(rows);
+                }
+                continue;
+            }
             let (hidden, expected) =
                 self.door
                     .hidden(&self.server, &self.domain, self.inner.as_ref(), moved)?;
@@ -1884,12 +2079,18 @@ impl Lesser {
             cancel::check()?;
             let (rows, revision) = read(&rewritten)?;
             cancel::check()?;
-            if revision.is_none() || revision == expected {
+            // Rows of one change can be there before those of the next.
+            let after = self.inner.arrears();
+            let is_whole = !after.behind && after.turn == before.turn;
+            if is_whole && (revision.is_none() || revision == expected) {
                 return Ok(rows);
             }
-            moved = true;
+            moved = revision != expected;
         }
         cancel::check()?;
+        if self.inner.arrears().behind {
+            return Err(self.door.is_behind(&self.server, &self.domain));
+        }
         Err(moves())
     }
 
@@ -2488,14 +2689,22 @@ impl Lesser {
         Ok((!history.incomplete).then_some(history))
     }
 
-    /// Wait until the rows here are as new as the server's were when this was asked: a place or a
-    /// mark that has not come yet would let through what is private by now.
-    fn catch_up(&self, operation_id: &str) -> Result<(), ReplicaError> {
+    /// Whether the rows here are as new as the server's were when this was asked, once they had time.
+    fn is_caught_up(&self) -> Result<bool, ReplicaError> {
         let started = Instant::now();
         let is_late = || self.door.is_over() || started.elapsed() > CATCH_UP;
         let is_caught_up = self.inner.caught_up(&is_late)?;
         cancel::check()?;
-        if !is_caught_up {
+        Ok(is_caught_up)
+    }
+
+    /// Wait until the rows here are as new as the server's were when this was asked: a place or a
+    /// mark that has not come yet would let through what is private by now.
+    fn catch_up(&self, operation_id: &str) -> Result<(), ReplicaError> {
+        if !self.is_caught_up()? {
+            if self.inner.arrears().behind {
+                return Err(self.door.is_behind(&self.server, &self.domain));
+            }
             return Err(unread("this device is not as far as the server yet"));
         }
         // A one-shot command about files holds no ledger of the graph, and asks nothing of it.
@@ -2764,7 +2973,7 @@ impl Replica for Lesser {
     }
 
     fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
-        self.inner.presence(scope_key)
+        self.settled_read(|| self.inner.presence(scope_key))
     }
 
     fn commit_with_blobs(
@@ -2786,11 +2995,11 @@ impl Replica for Lesser {
     }
 
     fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
-        self.inner.fetch_blob(blob)
+        self.settled_read(|| self.inner.fetch_blob(blob))
     }
 
     fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
-        self.inner.cached_blob(blob)
+        self.settled_read(|| self.inner.cached_blob(blob))
     }
 
     fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
@@ -2803,24 +3012,30 @@ impl Replica for Lesser {
         row_id: &str,
         field: Option<&str>,
     ) -> Result<RowWrites, ReplicaError> {
-        self.inner.row_writes(table, row_id, field)
+        self.settled_read(|| self.inner.row_writes(table, row_id, field))
     }
 
     fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
-        self.inner.row_unheard(table, row_id)
+        self.settled_read(|| self.inner.row_unheard(table, row_id))
     }
 
     /// The values of a refused commit are rows, too: none of a table that may be
     /// the lesser one is told.
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
-        if TABLES.contains(&table) {
-            return Ok(Vec::new());
-        }
-        self.inner.refused_commits(table)
+        self.settled_read(|| {
+            if TABLES.contains(&table) {
+                return Ok(Vec::new());
+            }
+            self.inner.refused_commits(table)
+        })
     }
 
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         self.inner.granted(table, variable)
+    }
+
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        self.inner.awaited(unit)
     }
 
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
@@ -2850,6 +3065,7 @@ impl Replica for Lesser {
         params: Value,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         cancel::check()?;
+        self.settled()?;
         let rows = self.inner.remote_query(operation_id, params.clone())?;
         cancel::check()?;
         if matches!(
@@ -2859,7 +3075,13 @@ impl Replica for Lesser {
             return self.filter_preview_reversal(operation_id, &params, rows);
         }
         if rows.is_empty() {
+            self.settled()?;
             return Ok(rows);
+        }
+        // The server may know of a mark that has not come here: the answer is looked through with
+        // rows that are as new as it.
+        if !self.is_caught_up()? {
+            return Err(self.door.is_behind(&self.server, &self.domain));
         }
         let hidden = self
             .door
@@ -2943,6 +3165,10 @@ impl Replica for Lesser {
         self.inner.remote_command(operation_id, request_id, params)
     }
 
+    fn is_behind(&self) -> bool {
+        self.inner.is_behind()
+    }
+
     fn sync_now(&self) {
         self.inner.sync_now();
     }
@@ -2957,6 +3183,10 @@ impl Replica for Lesser {
         inner.wrapping_add(judged)
     }
 
+    fn arrears(&self) -> Arrears {
+        self.inner.arrears()
+    }
+
     /// The rows here move when its own move, and when a text was judged.
     fn state(&self) -> ReplicaState {
         let state = self.inner.state();
@@ -2967,20 +3197,17 @@ impl Replica for Lesser {
         }
     }
 
-    fn lets_out(&self, change: &Value) -> bool {
+    fn lets_out(&self, change: &Value) -> Result<bool, ReplicaError> {
         let hidden = self
             .door
-            .current(&self.server, &self.domain, self.inner.as_ref());
-        let tells = hidden.map(|hidden| {
-            let sight = Sight {
-                hidden: &hidden,
-                judged: &self.door.judged,
-                also: HashSet::new(),
-                from_elsewhere: false,
-            };
-            sight.tells(change) || marks(change)
-        });
-        tells.is_ok_and(|tells| !tells)
+            .current(&self.server, &self.domain, self.inner.as_ref())?;
+        let sight = Sight {
+            hidden: &hidden,
+            judged: &self.door.judged,
+            also: HashSet::new(),
+            from_elsewhere: false,
+        };
+        Ok(!(sight.tells(change) || marks(change)))
     }
 
     fn watch(&self) -> watch::Receiver<ReplicaState> {

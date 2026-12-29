@@ -1127,6 +1127,51 @@ fn a_redraw_elsewhere_leaves_the_restored_mark() {
     }
 }
 
+/// A panel that came from another device takes no click here: the agent there
+/// polls its own store and would never hear of it. The window learns that with the
+/// definition, after a restart and after a redraw there too; where the agent
+/// is, a click is taken as ever.
+#[test]
+fn nobody_hears_a_click_on_a_panel_from_another_device() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, true, true);
+    let mut b = device(&hub, "dev-b", &clock, true, true);
+    adopted(&clock, &a, &b, "orders", json!({"title": "x"}));
+    assert_eq!(drain(&mut a.watch())[0].unheard, None);
+    let mut n = 0;
+    let mut nobody = |b: &Device, when: &str| {
+        n += 1;
+        let refused = b.store.action_emit(emit("orders", &ulid(n)));
+        let refused = refused.expect_err("nobody listens");
+        assert_eq!(refused.reason(), Some(reason::UNHEARD), "{when}");
+        assert_eq!(refused.code(), Code::InvalidArgument);
+    };
+    let mut rx = b.watch();
+    let opening = only_batch(&mut rx, "orders");
+    assert_eq!((opening.unheard, opening.restored), (Some(true), None));
+    nobody(&b, "as it came");
+    a.store
+        .state_patch(Caller::Person, patch("orders", None, "/state/n", json!(1)))
+        .expect("patched on A");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(only_batch(&mut rx, "orders").unheard, None, "a state alone");
+    let mut again = upsert("orders");
+    again.components[2].insert("label".to_owned(), json!("Send now"));
+    a.store
+        .surface_upsert(Caller::Person, again)
+        .expect("redrawn on A");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(only_batch(&mut rx, "orders").unheard, Some(true));
+    nobody(&b, "redrawn there");
+    b.reopen(&clock);
+    assert_eq!(only_batch(&mut b.watch(), "orders").unheard, Some(true));
+    nobody(&b, "after a restart");
+    settle(&clock, &[&a, &b]);
+    assert!(hub.rows("a2ui_actions").is_empty(), "nothing was appended");
+    a.store.action_emit(emit("orders", &ulid(99))).expect("A's");
+}
+
 /// A copy the person dismisses is gone here at once, and the replica learns of
 /// it: the other device drops it too, and nothing brings it back. The same where
 /// a device dismisses what it only adopted; the one that holds its token keeps it
@@ -1282,6 +1327,7 @@ fn opens_whole_from(from: usize, cut: &str, mend: &str) {
 }
 
 mod kept;
+mod origin;
 
 /// splitmix64.
 struct Rng(u64);
@@ -3519,11 +3565,10 @@ fn an_undrawn_surface_takes_no_action() {
     let dir = tempfile::tempdir().expect("dir");
     let store = super::open(dir.path(), &clock);
     let id = "orders";
-    let known = catalog_definition(keeper_a2ui_api::CATALOG_ID, None, &upsert(id).components);
-    assert_eq!(
-        arrive_definition(&store, id, 1 << 20, 1, known),
-        Receipt::Applied
-    );
+    // Drawn here, so that an agent of this device hears of it.
+    store
+        .surface_upsert(Caller::Person, upsert(id))
+        .expect("drawn");
     let recorded = store
         .action_emit(emit(id, &ulid(9)))
         .expect("a drawn surface takes an action");
@@ -3531,7 +3576,7 @@ fn an_undrawn_surface_takes_no_action() {
         arrive_definition(
             &store,
             id,
-            1 << 20,
+            1 << 40,
             2,
             catalog_definition("keeper:a2ui/v2", None, &future_components()),
         ),

@@ -374,12 +374,23 @@ impl Drives {
                 if self.stopping.load(Ordering::Acquire) {
                     return;
                 }
+                let server_there = |wb: &WriteBack| {
+                    let link = hq.domain_link(&domain);
+                    let there = link.is_some_and(|link| {
+                        link.source.replica.state().link == LinkState::Connected
+                    });
+                    // The look after a stop needs more: an up-to-date list of the drive.
+                    there
+                        && (!wb.is_looking()
+                            || crate::ports::open_files(hq, &domain)
+                                .is_ok_and(|files| files.may_look_on().unwrap_or(false)))
+                };
                 let look = |wb: &mut WriteBack| {
                     let files = crate::ports::open_files(hq, &domain)?;
                     let looked = files.write_back(wb).map_err(|error| error.to_string());
                     looked.map(|_| ())
                 };
-                self.write_back_domain(&domain, &mut domains, look);
+                self.write_back_domain(&domain, &mut domains, server_there, look);
             }
             let now_ms = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
             let wait = next_write_back_wait(&domains, now_ms, self.every.1);
@@ -389,11 +400,13 @@ impl Drives {
         }
     }
 
-    /// `look` goes through the domain's folders once.
+    /// `look` goes through the domain's folders once; `server_there` says whether the server is
+    /// reachable (and ready for any post-stop look still under way).
     fn write_back_domain(
         &self,
         domain: &str,
         domains: &mut HashMap<String, (WriteBack, Option<Instant>)>,
+        server_there: impl Fn(&WriteBack) -> bool,
         look: impl Fn(&mut WriteBack) -> Result<(), String>,
     ) {
         let sweep = self.every.1;
@@ -405,7 +418,9 @@ impl Drives {
             (wb, None)
         });
         let now_ms = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
-        let due = self.take_wake(domain)
+        let there = server_there(wb);
+        let due = wb.note_the_server(there)
+            || self.take_wake(domain)
             || wb.wait(Duration::ZERO)
             || wb.next_settle_ms(now_ms).is_some_and(|at| at <= now_ms)
             || last.is_none_or(|at| at.elapsed() >= sweep);
@@ -466,6 +481,21 @@ impl Drives {
     }
 }
 
+/// Put what keeper wrote in the drives' folders on their disks and note that it is all
+/// there, once both drivers have stopped; without the note the next run of the system
+/// looks at the files once.
+pub fn end_whole(hq: &Hq, within: Duration) {
+    let until = Instant::now() + within;
+    for domain in held(hq) {
+        match crate::ports::open_files_here(hq, &domain) {
+            Ok(files) => files.end_whole(until.saturating_duration_since(Instant::now())),
+            Err(error) => {
+                tracing::debug!(target: "keeper::daemon", %error, "files: the end is not noted");
+            }
+        }
+    }
+}
+
 /// Every domain the agents server holds open here, by name (its replicas:
 /// a domain listed but not open has no drive to drive).
 fn held(hq: &Hq) -> Vec<String> {
@@ -507,6 +537,9 @@ fn next_write_back_wait(
         }
         let sweep_due = last.map_or(Duration::ZERO, |at| sweep.saturating_sub(at.elapsed()));
         wait = wait.min(sweep_due);
+        if wb.awaits_the_server() {
+            wait = wait.min(WRITE_BACK_TICK);
+        }
     }
     Some(wait)
 }
@@ -534,10 +567,15 @@ mod tests {
         for _ in 0..2 {
             let mut domains = HashMap::new();
             let during = std::cell::Cell::new(Some(0));
-            drives.write_back_domain("alpha", &mut domains, |_| {
-                during.set(unsent(&drives, "alpha"));
-                Ok(())
-            });
+            drives.write_back_domain(
+                "alpha",
+                &mut domains,
+                |_| false,
+                |_| {
+                    during.set(unsent(&drives, "alpha"));
+                    Ok(())
+                },
+            );
             assert_eq!(during.get(), None);
             assert_eq!(unsent(&drives, "alpha"), Some(0));
         }

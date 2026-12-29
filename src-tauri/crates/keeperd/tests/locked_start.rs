@@ -194,6 +194,19 @@ fn collect_digests(dir: &Path, out: &mut BTreeMap<PathBuf, [u8; 32]>) {
     }
 }
 
+/// Whether the log names `file` as what is wrong with the protection. On Linux it stands in a field of
+/// its own; elsewhere keeperd says it in the sentence of the error alone.
+fn names_file(lines: &[String], file: &str) -> bool {
+    lines.iter().any(|line| {
+        line.contains(&format!("file=\"{file}\""))
+            || line.contains(&format!("file={file}"))
+            || (!cfg!(target_os = "linux")
+                && line.contains("protection check requires recovery")
+                && (line.contains(&format!("the file '{file}'"))
+                    || line.contains(&format!("the {file} "))))
+    })
+}
+
 fn is_store_path(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal") {
@@ -818,9 +831,7 @@ async fn protected_start_is_locked_with_zero_stores_zero_network_and_cli_exit_5(
         "recovery keeperd must make zero network connections"
     );
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("file=\"envelope\"") || l.contains("file=envelope")),
+        names_file(&lines, "envelope"),
         "recovery diagnostics should name envelope (M2): {lines:?}"
     );
 }
@@ -909,9 +920,7 @@ async fn corrupt_unknown_version_or_foreign_latch_starts_in_recovery() {
         std::fs::write(&latch_file, b"KLAT\x01truncated").unwrap();
         let lines = assert_closed_daemon(&home, &["--service"], STATE_RECOVERY, 6, false).await;
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("file=\"latch\"") || l.contains("file=latch")),
+            names_file(&lines, "latch"),
             "corrupt latch diagnostics should name latch (M2): {lines:?}"
         );
     }
@@ -1172,6 +1181,41 @@ async fn unprotected_start_is_unchanged_inv_2() {
     assert!(!keeper_paths::protection::latch_folder(&home.data())
         .unwrap()
         .exists());
+}
+
+/// A sudden stop may leave a store whose first page never reached the disk. Beside a plain `keeper.db`
+/// it is damaged and not encrypted: `keeperd` starts as ever, and leaves the file as it is. The store
+/// of the panels is opened at every start and has a test of its own (`keeperd.rs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_store_beside_a_plain_core_stops_no_start() {
+    let stores = [
+        "archive.db",
+        "sync.db",
+        "hq/servers/s/d/ana.sqlite",
+        "hq/servers/s/d/ana.search",
+    ];
+    for store in stores {
+        let home = Home::new();
+        let conn = rusqlite::Connection::open(home.data().join("keeper.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO settings(key, value) VALUES ('daemon.mode', 'daemon');",
+        )
+        .unwrap();
+        drop(conn);
+        let damaged = home.data().join(store);
+        std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+        std::fs::write(&damaged, [0_u8; 8192]).unwrap();
+
+        let mut daemon = Keeperd::wait_ready(&home, &[], None);
+        let client = Client::connect(&home.data(), "plain-test").await.unwrap();
+        let state = client.server_hello().state.clone();
+        assert_eq!(state.as_deref(), Some("launcher"), "beside {store}");
+        drop(client);
+        let status = daemon.terminate();
+        assert_eq!(status.code(), Some(0), "{store}: {:?}", daemon.lines());
+        assert_eq!(std::fs::read(&damaged).unwrap(), [0_u8; 8192], "{store}");
+    }
 }
 
 /// B1: a standalone `--state` directory holding ONLY an encrypted `wire/state.db`
@@ -1722,12 +1766,8 @@ async fn edge_cases_new_only_previous_only_unreadable_and_missing_wire_dir() {
             assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{raw}");
             let lines = daemon.lines();
             assert_eq!(daemon.terminate().code(), Some(0));
-            let quoted = format!("file=\"{expected_file}\"");
-            let bare = format!("file={expected_file}");
             assert!(
-                lines
-                    .iter()
-                    .any(|l| l.contains(&quoted) || l.contains(&bare)),
+                names_file(&lines, expected_file),
                 "unreadable {expected_file} diagnostic must name {expected_file} (M2): {lines:?}"
             );
         }

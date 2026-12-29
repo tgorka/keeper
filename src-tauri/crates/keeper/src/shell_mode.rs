@@ -622,13 +622,15 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     // keeperd's held drives (0.14.1 S1): every path reader of the window
     // (`files_drives::held`) reads them, kept current while attached. Any
     // change to the list kept, whoever reads it (this first read, the
-    // stream, a save's confirmation, a forget), rescans the notes vaults
-    // and session zones: `notes_vault::start` and `sessions_root::start` ran
+    // stream, a save's confirmation, a forget), rescans the notes vaults,
+    // the session zones and the recordings: `notes_vault::start`,
+    // `sessions_root::start` and `ipc::recover_orphaned_recordings` ran
     // before the first list arrived.
     let rescan = app.clone();
     crate::files_drives::daemon::keeperds::on_change(move || {
         crate::notes_vault::refresh(&rescan);
         crate::sessions_root::refresh(&rescan);
+        crate::ipc::recordings_drives_changed(&rescan);
         notify_report();
     });
     if let Err(error) = crate::files_drives::daemon::refresh_held().await {

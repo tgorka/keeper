@@ -102,6 +102,11 @@ fn no_graph(error: &ReplicaError) -> bool {
 
 /// Why a file was not read, for a person; the log has the rest.
 fn sentence(path: &str, error: &FilesError) -> String {
+    if let FilesError::Replica(ReplicaError::Remote { code, message, .. }) = error {
+        if code == keeper_private::BEHIND {
+            return message.clone();
+        }
+    }
     let away = matches!(
         error,
         FilesError::Offline(_) | FilesError::Unanswered(_) | FilesError::Replica(_)

@@ -236,7 +236,8 @@ impl Mark {
         if let Some(known) = known.as_ref().filter(|known| known.at == at) {
             return Ok((known.clone(), true));
         }
-        let (graphs, _) = crate::watch::signature(source).map_err(ReadError::Replica)?;
+        let (graphs, _) = crate::watch::signature(source)
+            .map_err(|unread| ReadError::Replica(unread.to_string()))?;
         let files = format!(
             "SELECT count(*) AS n, SUM(CAST(revision AS INTEGER) % {MODULUS}) AS r, \
              SUM(lifecycle = 'live') AS l FROM files_entries WHERE domain = ?1"

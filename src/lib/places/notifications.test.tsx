@@ -41,6 +41,7 @@ import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { proposedChangesStore, resetChangesForTest } from "@/lib/stores/proposed-changes";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import {
   askedTextsStore,
@@ -56,6 +57,7 @@ import {
   studyFixture,
 } from "../../../dev/proposed-texts-fixture";
 import { docFixture, placesPort } from "../../../dev/river-places-fixture";
+import { waiting } from "./changes";
 import { NO_SOURCE } from "./device-source";
 import type { NoticeSignals } from "./notices";
 import { NotificationsPlace, notificationsVm, SEEN_NOTE } from "./notifications";
@@ -398,6 +400,40 @@ describe("NotificationsPlace", () => {
     expect(place()?.reading.text).toBe("1 new");
   });
 
+  it("says the number of changes that the Changes stone says: without one decided here, with one nobody confirmed", async () => {
+    const change = (proposalId: string) =>
+      ({
+        proposalId,
+        revision: "1",
+        status: "open",
+        domain: "tgdrive",
+        madeAtMs: 1,
+      }) as WireProposalVm;
+    const entries = ["p1", "p2", "p3"].map(change);
+    vi.mocked(wireProposalsSubscribe).mockImplementation(async (hear) => {
+      hear({ entries });
+      return "changes";
+    });
+    render(<NotificationsPlace kept={placesPort([], docFixture())} />);
+    await later(0);
+    const says = () => rows()?.map(([title]) => title);
+    expect(says()).toContain("3 changes wait for you");
+    const answer = (confirmed: "yes" | "coming") => ({ decision: "approve" as const, confirmed });
+    act(() =>
+      proposedChangesStore.setState({
+        decided: { "p1/1": answer("yes"), "p2/1": answer("coming") },
+      }),
+    );
+    expect(says()).toContain("2 changes wait for you");
+    expect(
+      waiting({
+        proposals: { value: { entries }, failed: null },
+        answers: proposedChangesStore.getState(),
+      }),
+    ).toHaveLength(2);
+    act(() => resetChangesForTest());
+  });
+
   it("answers a sentence when keeper would not keep it", async () => {
     const port = placesPort([], docFixture());
     const kept = {
@@ -444,6 +480,31 @@ describe("NotificationsPlace", () => {
     await later(0);
     act(() => approve([]));
     expect(place()?.face.note).toBe(`${SEEN_NOTE} Not checked now: drafted messages.`);
+  });
+
+  it("lets a failed job go once its day is over, with no word of anybody", async () => {
+    const hour = 60 * 60_000;
+    const failed = {
+      id: "j1",
+      kind: "files.extract",
+      state: "failed",
+      endedAtMs: Date.now() - 23 * hour,
+      updatedAtMs: Date.now() - 23 * hour,
+      failure: null,
+    } as JobVm;
+    vi.mocked(jobsSubscribe).mockImplementation(async (hear) => {
+      const heard = { freshness: "current" as const, asOfMs: Date.now(), pending: [] };
+      hear({ domains: [{ domain: "alpha", jobs: [failed], ...heard }] });
+      return "jobs";
+    });
+    // Its flag is out of sight, so no other read draws the list again.
+    showPlaces([]);
+    render(<NotificationsPlace kept={placesPort([], docFixture())} />);
+    await later(0);
+    act(() => approve([]));
+    expect(rows()).toEqual([["Reading files failed", true]]);
+    await later(hour + 1);
+    expect(rows()).toEqual([]);
   });
 
   it("shares one read of the drives with the Sync place", async () => {

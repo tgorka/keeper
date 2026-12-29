@@ -336,8 +336,16 @@ describe("the recording device a program serves here", () => {
         at: [{ domain: "alpha", server: "https://hq.example", node: "a-dev" }],
       });
     const face = strip({ ...OMI, running })?.within?.(["alpha"])?.face;
-    // Its own line, and the computer's as it was.
+    // Its own line, and the computer's as it was — with no duplicated non-part source* rows or ids.
     expect(face?.lead).toMatch(/^Your devices/);
+    const allIds = face?.rows.map(({ id }) => id) ?? [];
+    expect(new Set(allIds).size).toBe(allIds.length);
+    expect(
+      face?.rows.filter(
+        ({ part, id }) => part === undefined && (id === "source" || id.startsWith("source:")),
+      ),
+    ).toEqual([]);
+    expect(strip({ ...OMI, running })?.within?.(["alpha"])?.more).toBe(false);
     const parts = (one: typeof face) => one?.rows.filter(({ part }) => part !== undefined);
     expect(parts(face)?.map(({ title, detail }) => [title, detail])).toEqual([
       ["Omi", "48 of 120 minutes copied, about 4 minutes left, 40%"],
@@ -348,6 +356,9 @@ describe("the recording device a program serves here", () => {
       ["Next", "in 2 hours"],
     ]);
     expect(parts(face)?.[0]?.tone).toBe("live");
+    for (const partRow of parts(face) ?? []) {
+      expect(partRow.target).toEqual({ to: "place", id: "devices", own: true });
+    }
     const idle = parts(strip(OMI)?.within?.(["alpha"])?.face);
     expect(idle?.slice(1, 4).map(({ title, detail }) => [title, detail])).toEqual([
       ["Bluetooth", "Let go on purpose, in reach 5 minutes ago"],
