@@ -1073,13 +1073,20 @@ impl Queue {
     }
 
     fn cleanup_stale(&self, stale: &[Pending], drafts_dir: &std::path::Path) {
+        let abs_drafts = crate::local::laid_by::abs_or_self(drafts_dir);
         for entry in stale {
             let handoff = self.handoff(&entry.request_id);
             let _ = Self::release_handoff(&handoff);
             try_remove_unused_lock(&self.request_lock_path(&entry.request_id), &handoff);
-            if let Some(PendingBody::Source(path)) = &entry.body {
-                if path.starts_with(drafts_dir) {
-                    let _ = std::fs::remove_file(path);
+            // Unlanded puts' `.words` sources are handled exclusively by `LaidBy::take_puts`
+            // (`take_no_clobber`): never unlink a `.words` file that `take_no_clobber` preserved
+            // on collision or that still belongs to an active `.copy`.
+            if entry.landed {
+                if let Some(PendingBody::Source(path)) = &entry.body {
+                    let abs_path = crate::local::laid_by::abs_or_self(path);
+                    if abs_path.starts_with(&abs_drafts) && !path.with_extension("copy").exists() {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
             }
         }

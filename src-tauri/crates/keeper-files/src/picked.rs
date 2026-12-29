@@ -674,7 +674,7 @@ impl Wanted {
 
 /// Add what the puts in `queue` read, whosever they are.
 fn read_by(queue: &Queue, wanted: &mut HashSet<Tail>) -> Result<(), FilesError> {
-    for pending in queue.load_raw()? {
+    for pending in queue.load_raw_nofollow()? {
         if let Some(PendingBody::Source(source)) = &pending.body {
             wanted.extend(source.ancestors().map(tail));
         }

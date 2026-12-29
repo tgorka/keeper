@@ -153,20 +153,55 @@ impl<'l> LaidBy<'l> {
 
     /// Lay the live draft at `path` by, or the conflict copy with its words. For `.json` drafts,
     /// a session writing on after it was laid by replaces the earlier copy of the same session's
-    /// file; for `.copy`/`.words`, an existing laid-by file with differing bytes is never
-    /// clobbered (returning `Ok(false)` so the caller keeps the active copy in place).
+    /// file (never touching any `.words` belonging to a `.copy` that shares the stem); for `.copy`
+    /// pairs, if either `.copy` or `.words` would clobber differing laid-by bytes, neither is
+    /// moved and `Ok(false)` is returned so both pairs stay intact without cross-wiring.
     pub(crate) fn take_draft(&self, path: &Path) -> Result<bool, FilesError> {
         let moved = if has_ending(path, "copy") {
-            let words_ok = self.take_no_clobber(&path.with_extension("words"))?;
+            let words = path.with_extension("words");
+            if self.would_clobber(path)? || self.would_clobber(&words)? {
+                tracing::warn!(
+                    "files: laid-by conflict copy pair for {} already exists with different bytes; preserving both pairs",
+                    path.display()
+                );
+                return Ok(false);
+            }
+            let words_ok = self.take_no_clobber(&words)?;
             let copy_ok = self.take_no_clobber(path)?;
             words_ok && copy_ok
         } else {
-            let _ = self.take_no_clobber(&path.with_extension("words"))?;
             self.take(path)?;
             true
         };
         self.sync()?;
         Ok(moved)
+    }
+
+    /// Whether moving regular file `path` into `laid-by/` would collide with an existing laid-by
+    /// regular file that holds different bytes.
+    fn would_clobber(&self, path: &Path) -> Result<bool, FilesError> {
+        let Some(below) = below(&self.from_state, path) else {
+            return Ok(false);
+        };
+        if !self.verify_active_parents_no_symlink(&below)? {
+            return Ok(false);
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(found) if found.file_type().is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(failed(error)),
+        }
+        let to = self.dir.join(&below);
+        match std::fs::symlink_metadata(&to) {
+            Ok(found) if found.file_type().is_file() => Ok(!files_have_same_bytes(path, &to)?),
+            Ok(_) => Err(FilesError::Storage(format!(
+                "laid by: {} is not a regular file",
+                to.display()
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(failed(error)),
+        }
     }
 
     /// Lay a `.words` file by without overwriting a different laid-by copy. Returns `Ok(true)` if
@@ -451,13 +486,15 @@ impl<'l> LaidBy<'l> {
             return Ok(());
         }
         let mut unlink_after_puts: Vec<PathBuf> = Vec::new();
-        for file in files_in(&self.to.cache_dir.join("sha256"))? {
-            if has_ending(&file, "tmp") {
-                remove_file(&file)?;
-                continue;
-            }
-            if self.publish_cache_back(&file)? {
-                unlink_after_puts.push(file);
+        if is_real_dir(&self.to.cache_dir) {
+            for file in files_in(&self.to.cache_dir.join("sha256"))? {
+                if has_ending(&file, "tmp") {
+                    remove_file(&file)?;
+                    continue;
+                }
+                if self.publish_cache_back(&file)? {
+                    unlink_after_puts.push(file);
+                }
             }
         }
         let (mut words_or_tmp, mut copies, mut drafts) = (Vec::new(), Vec::new(), Vec::new());
@@ -1796,5 +1833,147 @@ mod tests {
         );
         let other = queue.handoff("01OTHER0000000000000000000");
         assert!(!laid.has_put_for_handoff(&other).expect("other absent"));
+    }
+
+    /// Nit B regression 1: `Queue::cleanup_stale` must NEVER unlink an active `.words` file that
+    /// `LaidBy::take_puts` (`take_no_clobber`) preserved because `laid-by/` held differing bytes.
+    #[test]
+    fn cleanup_stale_never_deletes_active_words_preserved_by_take_puts_collision() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        let laid = LaidBy::of_store(&layout, &store);
+
+        let laid_drafts = laid.to.live_drafts_dir();
+        laid.make_sub(Path::new("live-drafts")).expect("make");
+        let laid_words = laid_drafts.join("c1.words");
+        std::fs::write(&laid_words, b"version-1-laid-by").expect("write laid words");
+
+        let active_drafts = layout.live_drafts_dir();
+        std::fs::create_dir_all(&active_drafts).expect("mkdir active");
+        let active_words = active_drafts.join("c1.words");
+        std::fs::write(&active_words, b"version-2-active").expect("write active words");
+
+        let put = sample_put(
+            "01REQ000000000000000000020",
+            "c1",
+            "sha256:aa",
+            Some(PendingBody::Source(abs_or_self(&active_words))),
+        );
+        let queue = Queue::new(layout.queue_file.clone());
+        queue.save(std::slice::from_ref(&put)).expect("save queue");
+
+        let _lock = crate::queue::lock_queue_file(&layout.queue_file).expect("lock");
+        let removed = queue
+            .purge_domain_entries_locked(&store, false, None, false, true, &active_drafts)
+            .expect("purge");
+        assert_eq!(removed, 1);
+        assert_eq!(
+            std::fs::read(&active_words).expect("active words preserved"),
+            b"version-2-active"
+        );
+        assert_eq!(
+            std::fs::read(&laid_words).expect("laid-by words preserved"),
+            b"version-1-laid-by"
+        );
+    }
+
+    /// Nit B regression 2: `take_draft` must never cross-wire `.copy`/`.words` on a one-sided
+    /// collision and must never move `.words` when laying by a `.json` draft sharing a stem.
+    #[test]
+    fn take_draft_never_cross_wires_copy_words_or_steals_words_for_json() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        let laid = LaidBy::of_store(&layout, &store);
+        let laid_drafts = laid.to.live_drafts_dir();
+        let active_drafts = layout.live_drafts_dir();
+        laid.make_sub(Path::new("live-drafts")).expect("make");
+        std::fs::create_dir_all(&active_drafts).expect("mkdir active");
+
+        // Case A: laid-by has cA.copy=V1 (no cA.words); active has cA.copy=V2 + cA.words=V2.
+        let laid_a_copy = laid_drafts.join("cA.copy");
+        let laid_a_words = laid_drafts.join("cA.words");
+        let active_a_copy = active_drafts.join("cA.copy");
+        let active_a_words = active_drafts.join("cA.words");
+        let v1_a = sample_draft("cA", "v1");
+        let v2_a = sample_draft("cA", "v2");
+        std::fs::write(&laid_a_copy, &v1_a).expect("laid a copy");
+        std::fs::write(&active_a_copy, &v2_a).expect("active a copy");
+        std::fs::write(&active_a_words, b"words-v2-a").expect("active a words");
+
+        assert!(!laid.take_draft(&active_a_copy).expect("case A"));
+        assert!(
+            !laid_a_words.exists(),
+            "must not move cA.words into laid-by"
+        );
+        assert_eq!(std::fs::read(&laid_a_copy).expect("laid a"), v1_a);
+        assert_eq!(std::fs::read(&active_a_copy).expect("active a"), v2_a);
+        assert_eq!(
+            std::fs::read(&active_a_words).expect("active a words intact"),
+            b"words-v2-a"
+        );
+
+        // Case B: laid-by has cB.words=V1 (no cB.copy); active has cB.copy=V2 + cB.words=V2.
+        let laid_b_copy = laid_drafts.join("cB.copy");
+        let laid_b_words = laid_drafts.join("cB.words");
+        let active_b_copy = active_drafts.join("cB.copy");
+        let active_b_words = active_drafts.join("cB.words");
+        let v2_b = sample_draft("cB", "v2");
+        std::fs::write(&laid_b_words, b"words-v1-b").expect("laid b words");
+        std::fs::write(&active_b_copy, &v2_b).expect("active b copy");
+        std::fs::write(&active_b_words, b"words-v2-b").expect("active b words");
+
+        assert!(!laid.take_draft(&active_b_copy).expect("case B"));
+        assert!(!laid_b_copy.exists(), "must not move cB.copy into laid-by");
+        assert_eq!(
+            std::fs::read(&laid_b_words).expect("laid b words"),
+            b"words-v1-b"
+        );
+        assert_eq!(std::fs::read(&active_b_copy).expect("active b copy"), v2_b);
+        assert_eq!(
+            std::fs::read(&active_b_words).expect("active b words intact"),
+            b"words-v2-b"
+        );
+
+        // Case C: active `.json` shares stem with active `.copy` + `.words`.
+        let shared_json = active_drafts.join("shared.json");
+        let shared_copy = active_drafts.join("shared.copy");
+        let shared_words = active_drafts.join("shared.words");
+        std::fs::write(&shared_json, sample_draft("shared", "json")).expect("json");
+        std::fs::write(&shared_copy, sample_draft("shared", "copy")).expect("copy");
+        std::fs::write(&shared_words, b"copy-words").expect("words");
+
+        assert!(laid.take_draft(&shared_json).expect("case C"));
+        assert!(!shared_json.exists(), "json laid by");
+        assert!(laid_drafts.join("shared.json").is_file());
+        assert!(shared_copy.is_file(), "active .copy untouched");
+        assert_eq!(
+            std::fs::read(&shared_words).expect("active .words untouched"),
+            b"copy-words"
+        );
+        assert!(!laid_drafts.join("shared.words").exists());
+    }
+
+    /// Medium regression: on an already-open domain with corrupt `laid-by/files-queue.json`,
+    /// `clear_left`'s fast path must log and return `Ok(())` rather than locking CLI/callers out.
+    #[test]
+    fn clear_left_fast_path_with_corrupt_laid_by_never_locks_out_open_domain() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        assert!(store.left().expect("left").is_none());
+
+        let laid = LaidBy::of_store(&layout, &store);
+        laid.make().expect("make");
+        std::fs::write(&laid.to.queue_file, b"{not valid json").expect("write corrupt");
+
+        assert_eq!(crate::local::waiting_of_left(&layout, SERVER, DOMAIN), 1);
+        crate::local::clear_left(&layout, SERVER, DOMAIN)
+            .expect("fast path must not lock out an open domain on corrupt laid-by");
+        assert!(
+            laid.to.queue_file.is_file(),
+            "corrupt laid-by file stays preserved"
+        );
     }
 }

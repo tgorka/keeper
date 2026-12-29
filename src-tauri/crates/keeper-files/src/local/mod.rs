@@ -1495,6 +1495,26 @@ pub(crate) fn refuse_opening_left(layout: &Layout, store: &LocalStore) -> Result
     refuse_left(store)
 }
 
+fn has_queue_sidecars(layout: &Layout) -> bool {
+    let (Some(dir), Some(name)) = (
+        layout.queue_file.parent(),
+        layout.queue_file.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    let prefix = format!("{name}.");
+    std::fs::read_dir(dir).is_ok_and(|read| {
+        read.flatten().any(|item| {
+            let file = item.file_name();
+            let file = file.to_string_lossy();
+            file.starts_with(&prefix)
+                && (file.ends_with(".handoff")
+                    || file.ends_with(".json.tmp")
+                    || file.ends_with(".tmp"))
+        })
+    })
+}
+
 /// Delete the directories that somebody who began before the departure made again after it. Whose
 /// they are is asked again under the lock: a rejoin takes the marker off under it, and then they
 /// are the member's, as they are another domain's that shares them.
@@ -1505,7 +1525,9 @@ fn sweep_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
         &layout.queue_file,
         &layout.live_drafts_dir(),
     ];
-    if !layout.local_db.is_file() || !came_back.into_iter().any(|path| path.exists()) {
+    if !layout.local_db.is_file()
+        || (!came_back.into_iter().any(|path| path.exists()) && !has_queue_sidecars(layout))
+    {
         return Ok(());
     }
     #[cfg(test)]
@@ -1583,10 +1605,17 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
     {
         if laid_by.is_there() {
             // It could not all be given back before, or somebody late laid it by since.
+            // Match initial rejoin: a storage failure in `laid-by/` must never lock the person
+            // out of an already-open domain.
             let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
             let membership = crate::Membership::now(store)?;
             if membership.is_held()? {
-                laid_by.give_back(store.domain(), membership.departures())?;
+                if let Err(error) = laid_by.give_back(store.domain(), membership.departures()) {
+                    tracing::warn!(
+                        %error,
+                        "files: what was laid by of a domain was not all given back"
+                    );
+                }
             }
         }
         return Ok(());
