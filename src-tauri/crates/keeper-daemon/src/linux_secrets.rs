@@ -61,7 +61,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use dbus_secret_service::{EncryptionType, SecretService};
 use keeper_core::platform::desktop::LastingSecret;
@@ -253,6 +253,155 @@ impl PromptGate {
     }
 }
 
+/// Rate-limits silent `org.freedesktop.Secret.Service.Unlock` attempts while
+/// the keyring stays locked so `keeperd` never churns `Prompt` objects in
+/// `gnome-keyring-daemon`, while re-arming immediately when:
+/// 1. a D-Bus keyring change/unlock/restart signal arrives ([`Self::note_changed`]),
+/// 2. any Secret Service operation succeeds unlocked ([`Self::note_unlocked`]), or
+/// 3. the `login` collection transitions from locked to unlocked (for the
+///    two-keyring desktop setup where `login` holds the saved password for a
+///    locked `default` keyring, even when no watcher thread is attached).
+struct SilentUnlockGate {
+    change_gen: AtomicU64,
+    attempted_gen: AtomicU64,
+    login_was_locked: AtomicBool,
+}
+
+impl SilentUnlockGate {
+    const fn new() -> Self {
+        Self {
+            change_gen: AtomicU64::new(1),
+            attempted_gen: AtomicU64::new(0),
+            login_was_locked: AtomicBool::new(false),
+        }
+    }
+
+    fn note_changed(&self) {
+        self.change_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn note_unlocked(&self) {
+        self.login_was_locked.store(false, Ordering::Release);
+        self.change_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Claim permission to run one silent `Service.Unlock` probe.
+    ///
+    /// Returns `true` at most once per `change_gen`, plus once immediately if
+    /// `login` transitioned from locked (`login_was_locked == true`) to
+    /// unlocked (`login_unlocked == true`).
+    fn try_claim(&self, login_unlocked: bool) -> bool {
+        if login_unlocked {
+            if self.login_was_locked.swap(false, Ordering::AcqRel) {
+                self.change_gen.fetch_add(1, Ordering::AcqRel);
+            }
+        } else {
+            self.login_was_locked.store(true, Ordering::Release);
+        }
+        let gen = self.change_gen.load(Ordering::Acquire);
+        loop {
+            let prev = self.attempted_gen.load(Ordering::Acquire);
+            if prev == gen {
+                return false;
+            }
+            if self
+                .attempted_gen
+                .compare_exchange_weak(prev, gen, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+}
+
+/// Result of attempting a non-interactive `org.freedesktop.Secret.Service.Unlock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilentUnlock {
+    /// At least one target unlocked silently (`prompt == "/"` and `unlocked`
+    /// non-empty) with zero user dialog.
+    Unlocked,
+    /// A real prompt object was returned (`prompt != "/"`), immediately
+    /// dismissed without calling `Prompt.Prompt`, or nothing unlocked.
+    PromptRequired,
+    /// Skipped by [`SilentUnlockGate`] (already attempted in this lock episode)
+    /// or no locked object paths were available.
+    Skipped,
+}
+
+/// Core silent-unlock protocol:
+/// - Calls `unlock()` -> `(unlocked_paths, prompt_path)`.
+/// - When `prompt != "/"`, immediately calls `dismiss(&prompt)` (best-effort,
+///   never calls `Prompt.Prompt`) and returns [`SilentUnlock::PromptRequired`].
+/// - When `prompt == "/"` and `!unlocked.is_empty()`, returns
+///   [`SilentUnlock::Unlocked`].
+/// - Otherwise returns [`SilentUnlock::PromptRequired`].
+fn run_silent_unlock<E>(
+    unlock: impl FnOnce() -> Result<(Vec<String>, String), E>,
+    dismiss: impl FnOnce(&str),
+) -> Result<SilentUnlock, E> {
+    let (unlocked, prompt) = unlock()?;
+    if prompt != "/" {
+        dismiss(&prompt);
+        return Ok(SilentUnlock::PromptRequired);
+    }
+    if !unlocked.is_empty() {
+        Ok(SilentUnlock::Unlocked)
+    } else {
+        Ok(SilentUnlock::PromptRequired)
+    }
+}
+
+/// Call `org.freedesktop.Secret.Service.Unlock` directly on our persistent
+/// D-Bus connection (zero `OpenSession`), immediately calling
+/// `org.freedesktop.Secret.Prompt.Dismiss` on the same connection if a prompt
+/// object (`prompt != "/"`) is created so no dialog is ever shown and no
+/// prompt object leaks in `gnome-keyring-daemon`.
+fn dbus_silent_unlock(targets: &[dbus::Path<'static>]) -> Result<SilentUnlock, dbus::Error> {
+    BUS_PROBE.with_retry(
+        dbus::blocking::Connection::new_session,
+        |err| err.name() != Some("org.freedesktop.Secret.Error.IsLocked"),
+        |conn| {
+            let service = dbus::blocking::Proxy::new(
+                SECRET_SERVICE_BUS_NAME,
+                "/org/freedesktop/secrets",
+                BUS_PROBE_TIMEOUT,
+                conn,
+            );
+            let objects: Vec<dbus::Path<'_>> = targets.iter().cloned().collect();
+            run_silent_unlock(
+                || {
+                    let (unlocked, prompt): (Vec<dbus::Path<'static>>, dbus::Path<'static>) =
+                        service.method_call(
+                            "org.freedesktop.Secret.Service",
+                            "Unlock",
+                            (objects,),
+                        )?;
+                    Ok((
+                        unlocked.into_iter().map(|p| p.to_string()).collect(),
+                        prompt.to_string(),
+                    ))
+                },
+                |prompt_path| {
+                    if let Ok(path) = dbus::Path::new(prompt_path) {
+                        let prompt_proxy = dbus::blocking::Proxy::new(
+                            SECRET_SERVICE_BUS_NAME,
+                            path,
+                            BUS_PROBE_TIMEOUT,
+                            conn,
+                        );
+                        let _: Result<(), dbus::Error> = prompt_proxy.method_call(
+                            "org.freedesktop.Secret.Prompt",
+                            "Dismiss",
+                            (),
+                        );
+                    }
+                },
+            )
+        },
+    )
+}
+
 /// Whether a `dbus-secret-service` error reports a locked keyring/item or
 /// dismissed unlock prompt. `dbus-secret-service 4.1.0` delivers
 /// `org.freedesktop.Secret.Error.IsLocked` inside `Error::Dbus(err)` rather
@@ -282,17 +431,38 @@ fn is_reconnectable(error: &dbus_secret_service::Error) -> bool {
     )
 }
 
-/// Whether the default collection exists and is currently locked. An encrypted
-/// binary login keyring (such as `gnome-keyring`'s default `login.keyring`)
-/// cannot even decrypt item attributes while locked, so `SearchItems` returns
-/// empty lists; checking `default.is_locked()` prevents reporting a locked
-/// login keyring as `Ok(None)` (unpaired).
-fn default_collection_is_locked(ss: &SecretService) -> Result<bool, dbus_secret_service::Error> {
+/// If the `default` collection exists and is currently locked, return its
+/// D-Bus object path; `Ok(None)` when unlocked or absent (`NoResult`). An
+/// encrypted binary login keyring cannot even decrypt item attributes while
+/// locked, so `SearchItems` returns empty lists; checking `default.is_locked()`
+/// prevents reporting a locked keyring as `Ok(None)` (unpaired).
+fn default_collection_locked_path(
+    ss: &SecretService,
+) -> Result<Option<dbus::Path<'static>>, dbus_secret_service::Error> {
     match ss.get_default_collection() {
-        Ok(collection) => collection.is_locked(),
-        Err(dbus_secret_service::Error::NoResult) => Ok(false),
+        Ok(collection) => {
+            if collection.is_locked()? {
+                Ok(Some(collection.path))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(dbus_secret_service::Error::NoResult) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether the `login` collection (`/org/freedesktop/secrets/collection/login`)
+/// currently exists and is unlocked (only checked on the locked path so the
+/// two-keyring case — `login` unlocked holding the password for a locked
+/// `Default_keyring` — can re-arm silent unlock even without a watcher).
+fn login_collection_unlocked(ss: &SecretService) -> bool {
+    let Ok(collections) = ss.get_all_collections() else {
+        return false;
+    };
+    collections
+        .iter()
+        .any(|c| c.path.ends_with("/login") && matches!(c.is_locked(), Ok(false)))
 }
 
 /// Format a read error from the Secret Service without leaking secret bytes,
@@ -360,17 +530,26 @@ fn upsert_with_unlock<I, C, E>(
 enum FastGet {
     Found(Vec<u8>),
     Missing,
-    Locked,
+    Locked {
+        targets: Vec<dbus::Path<'static>>,
+        login_unlocked: bool,
+    },
 }
 
 enum FastSet {
     Done,
-    NeedsPrompt,
+    NeedsPrompt {
+        targets: Vec<dbus::Path<'static>>,
+        login_unlocked: bool,
+    },
 }
 
 enum FastDelete {
     Done,
-    NeedsPrompt,
+    NeedsPrompt {
+        targets: Vec<dbus::Path<'static>>,
+        login_unlocked: bool,
+    },
 }
 
 /// The Secret Service under one service name, over one kept D-Bus connection
@@ -382,6 +561,7 @@ struct SecretServiceStore {
     service: &'static str,
     session: PersistentSession<SecretService>,
     prompt_gate: PromptGate,
+    silent_unlock_gate: SilentUnlockGate,
     seen: AtomicBool,
 }
 
@@ -391,6 +571,7 @@ impl SecretServiceStore {
             service,
             session: PersistentSession::new(),
             prompt_gate: PromptGate::new(),
+            silent_unlock_gate: SilentUnlockGate::new(),
             seen: AtomicBool::new(false),
         }
     }
@@ -420,6 +601,38 @@ impl SecretServiceStore {
     fn note_unlocked(&self) {
         self.note_seen();
         self.prompt_gate.note_unlocked();
+        self.silent_unlock_gate.note_unlocked();
+    }
+
+    fn note_keyring_changed(&self) {
+        self.silent_unlock_gate.note_changed();
+    }
+
+    /// Try a rate-limited silent `Service.Unlock` (never displays a dialog;
+    /// immediately calls `Prompt.Dismiss` if `prompt != "/"`). Called ONLY
+    /// after releasing `self.session`'s mutex.
+    fn try_silent_unlock(
+        &self,
+        targets: &[dbus::Path<'static>],
+        login_unlocked: bool,
+    ) -> SilentUnlock {
+        if targets.is_empty() || !self.silent_unlock_gate.try_claim(login_unlocked) {
+            return SilentUnlock::Skipped;
+        }
+        match dbus_silent_unlock(targets) {
+            Ok(SilentUnlock::Unlocked) => {
+                tracing::info!(
+                    "secrets: unlocked locked keyring collection silently without prompting"
+                );
+                self.note_unlocked();
+                SilentUnlock::Unlocked
+            }
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::debug!(%error, "secrets: silent keyring unlock did not complete");
+                SilentUnlock::PromptRequired
+            }
+        }
     }
 
     fn with_service_retry<T>(
@@ -461,14 +674,180 @@ impl SecretServiceStore {
             if let Some(item) = found.unlocked.first() {
                 return match item.get_secret() {
                     Ok(bytes) => Ok(FastGet::Found(bytes)),
-                    Err(ref error) if is_locked_error(error) => Ok(FastGet::Locked),
+                    Err(ref error) if is_locked_error(error) => {
+                        let mut targets = vec![item.path.clone()];
+                        if let Ok(Some(default_path)) = default_collection_locked_path(ss) {
+                            targets.push(default_path);
+                        }
+                        Ok(FastGet::Locked {
+                            targets,
+                            login_unlocked: login_collection_unlocked(ss),
+                        })
+                    }
                     Err(error) => Err(error),
                 };
             }
-            if !found.locked.is_empty() || default_collection_is_locked(ss)? {
-                return Ok(FastGet::Locked);
+            if !found.locked.is_empty() {
+                let mut targets: Vec<dbus::Path<'static>> =
+                    found.locked.iter().map(|i| i.path.clone()).collect();
+                if let Ok(Some(default_path)) = default_collection_locked_path(ss) {
+                    targets.push(default_path);
+                }
+                return Ok(FastGet::Locked {
+                    targets,
+                    login_unlocked: login_collection_unlocked(ss),
+                });
+            }
+            if let Some(default_path) = default_collection_locked_path(ss)? {
+                return Ok(FastGet::Locked {
+                    targets: vec![default_path],
+                    login_unlocked: login_collection_unlocked(ss),
+                });
             }
             Ok(FastGet::Missing)
+        })
+    }
+
+    /// Quiet lookup with one rate-limited silent `Service.Unlock` attempt when
+    /// locked (e.g., two-keyring desktop where `login` is unlocked and holds
+    /// the saved password for a locked `default` collection).
+    fn read_with_silent_unlock(&self, key: &str) -> Result<FastGet, String> {
+        match self.fast_get(key).map_err(worded_read_error)? {
+            FastGet::Locked {
+                targets,
+                login_unlocked,
+            } if self.try_silent_unlock(&targets, login_unlocked) == SilentUnlock::Unlocked => {
+                self.fast_get(key).map_err(worded_read_error)
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Non-prompting write on the persistent session.
+    fn fast_set(
+        &self,
+        key: &str,
+        value: &str,
+        stamp: Option<&str>,
+    ) -> Result<FastSet, dbus_secret_service::Error> {
+        self.with_service_retry(|ss| {
+            let attributes = self.attributes(key);
+            let found = ss.search_items(attributes.clone())?;
+            let mut stamped = attributes;
+            if let Some(stamp) = stamp {
+                stamped.insert(GENERATION, stamp);
+            }
+            if let Some(item) = found.unlocked.first() {
+                if let Err(error) = item.set_secret(value.as_bytes(), "text/plain") {
+                    if is_locked_error(&error) {
+                        let mut targets = vec![item.path.clone()];
+                        if let Ok(Some(default_path)) = default_collection_locked_path(ss) {
+                            targets.push(default_path);
+                        }
+                        return Ok(FastSet::NeedsPrompt {
+                            targets,
+                            login_unlocked: login_collection_unlocked(ss),
+                        });
+                    }
+                    return Err(error);
+                }
+                if stamp.is_some() {
+                    if let Err(error) = item.set_attributes(stamped) {
+                        if is_locked_error(&error) {
+                            let mut targets = vec![item.path.clone()];
+                            if let Ok(Some(default_path)) = default_collection_locked_path(ss) {
+                                targets.push(default_path);
+                            }
+                            return Ok(FastSet::NeedsPrompt {
+                                targets,
+                                login_unlocked: login_collection_unlocked(ss),
+                            });
+                        }
+                        return Err(error);
+                    }
+                }
+                return Ok(FastSet::Done);
+            }
+            if !found.locked.is_empty() {
+                let mut targets: Vec<dbus::Path<'static>> =
+                    found.locked.iter().map(|i| i.path.clone()).collect();
+                if let Ok(Some(default_path)) = default_collection_locked_path(ss) {
+                    targets.push(default_path);
+                }
+                return Ok(FastSet::NeedsPrompt {
+                    targets,
+                    login_unlocked: login_collection_unlocked(ss),
+                });
+            }
+            let collection = match ss.get_default_collection() {
+                Ok(collection) => collection,
+                Err(dbus_secret_service::Error::NoResult) => {
+                    return Ok(FastSet::NeedsPrompt {
+                        targets: Vec::new(),
+                        login_unlocked: false,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            if collection.is_locked()? {
+                return Ok(FastSet::NeedsPrompt {
+                    targets: vec![collection.path],
+                    login_unlocked: login_collection_unlocked(ss),
+                });
+            }
+            match collection.create_item(
+                &format!("keeper: {key}"),
+                stamped,
+                value.as_bytes(),
+                true,
+                "text/plain",
+            ) {
+                Ok(_) => Ok(FastSet::Done),
+                Err(ref error) if is_locked_error(error) => Ok(FastSet::NeedsPrompt {
+                    targets: vec![collection.path],
+                    login_unlocked: login_collection_unlocked(ss),
+                }),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    /// Non-prompting delete on the persistent session.
+    fn fast_delete(&self, key: &str) -> Result<FastDelete, dbus_secret_service::Error> {
+        self.with_service_retry(|ss| {
+            let found = ss.search_items(self.attributes(key))?;
+            let mut targets: Vec<dbus::Path<'static>> =
+                found.locked.iter().map(|i| i.path.clone()).collect();
+            let mut needs_prompt = !found.locked.is_empty();
+            if found.unlocked.is_empty() && found.locked.is_empty() {
+                if let Some(default_path) = default_collection_locked_path(ss)? {
+                    targets.push(default_path);
+                    needs_prompt = true;
+                }
+            }
+            for item in &found.unlocked {
+                match item.delete() {
+                    Ok(()) => {}
+                    Err(ref error) if is_locked_error(error) => {
+                        targets.push(item.path.clone());
+                        needs_prompt = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if needs_prompt {
+                if let Ok(Some(default_path)) = default_collection_locked_path(ss) {
+                    if !targets.contains(&default_path) {
+                        targets.push(default_path);
+                    }
+                }
+                Ok(FastDelete::NeedsPrompt {
+                    targets,
+                    login_unlocked: login_collection_unlocked(ss),
+                })
+            } else {
+                Ok(FastDelete::Done)
+            }
         })
     }
 
@@ -617,14 +996,14 @@ impl SecretServiceStore {
 
 impl Store for SecretServiceStore {
     fn get_quiet(&self, key: &str) -> Result<Option<String>, String> {
-        match self.fast_get(key).map_err(worded_read_error)? {
+        match self.read_with_silent_unlock(key)? {
             FastGet::Found(bytes) => {
                 self.note_unlocked();
                 String::from_utf8(bytes)
                     .map(Some)
                     .map_err(|_| "could not read secret: it is not text".to_owned())
             }
-            FastGet::Locked => {
+            FastGet::Locked { .. } => {
                 self.note_seen();
                 Err(LOCKED.to_owned())
             }
@@ -636,7 +1015,7 @@ impl Store for SecretServiceStore {
     }
 
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        match self.fast_get(key).map_err(worded_read_error)? {
+        match self.read_with_silent_unlock(key)? {
             FastGet::Found(bytes) => {
                 self.note_unlocked();
                 String::from_utf8(bytes)
@@ -647,7 +1026,7 @@ impl Store for SecretServiceStore {
                 self.note_unlocked();
                 Ok(None)
             }
-            FastGet::Locked => {
+            FastGet::Locked { .. } => {
                 self.note_seen();
                 if !self.prompt_gate.try_begin_prompt() {
                     return Err(LOCKED.to_owned());
@@ -659,59 +1038,26 @@ impl Store for SecretServiceStore {
 
     fn set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String> {
         let stamp = generation.map(|generation| generation.to_string());
-        let fast = self.with_service_retry(|ss| {
-            let attributes = self.attributes(key);
-            let found = ss.search_items(attributes.clone())?;
-            let mut stamped = attributes;
-            if let Some(stamp) = &stamp {
-                stamped.insert(GENERATION, stamp);
+        let mut fast = self
+            .fast_set(key, value, stamp.as_deref())
+            .map_err(worded_write_error)?;
+        if let FastSet::NeedsPrompt {
+            ref targets,
+            login_unlocked,
+        } = fast
+        {
+            if self.try_silent_unlock(targets, login_unlocked) == SilentUnlock::Unlocked {
+                fast = self
+                    .fast_set(key, value, stamp.as_deref())
+                    .map_err(worded_write_error)?;
             }
-            if let Some(item) = found.unlocked.first() {
-                if let Err(error) = item.set_secret(value.as_bytes(), "text/plain") {
-                    if is_locked_error(&error) {
-                        return Ok(FastSet::NeedsPrompt);
-                    }
-                    return Err(error);
-                }
-                if stamp.is_some() {
-                    if let Err(error) = item.set_attributes(stamped) {
-                        if is_locked_error(&error) {
-                            return Ok(FastSet::NeedsPrompt);
-                        }
-                        return Err(error);
-                    }
-                }
-                return Ok(FastSet::Done);
-            }
-            if !found.locked.is_empty() {
-                return Ok(FastSet::NeedsPrompt);
-            }
-            let collection = match ss.get_default_collection() {
-                Ok(collection) => collection,
-                Err(dbus_secret_service::Error::NoResult) => return Ok(FastSet::NeedsPrompt),
-                Err(error) => return Err(error),
-            };
-            if collection.is_locked()? {
-                return Ok(FastSet::NeedsPrompt);
-            }
-            match collection.create_item(
-                &format!("keeper: {key}"),
-                stamped,
-                value.as_bytes(),
-                true,
-                "text/plain",
-            ) {
-                Ok(_) => Ok(FastSet::Done),
-                Err(ref error) if is_locked_error(error) => Ok(FastSet::NeedsPrompt),
-                Err(error) => Err(error),
-            }
-        });
-        match fast.map_err(worded_write_error)? {
+        }
+        match fast {
             FastSet::Done => {
                 self.note_unlocked();
                 Ok(())
             }
-            FastSet::NeedsPrompt => {
+            FastSet::NeedsPrompt { .. } => {
                 self.note_seen();
                 if !self.prompt_gate.try_begin_prompt() {
                     return Err(LOCKED.to_owned());
@@ -740,36 +1086,22 @@ impl Store for SecretServiceStore {
     }
 
     fn delete(&self, key: &str) -> Result<(), String> {
-        let fast = self.with_service_retry(|ss| {
-            let found = ss.search_items(self.attributes(key))?;
-            let mut needs_prompt = !found.locked.is_empty();
-            if found.unlocked.is_empty()
-                && found.locked.is_empty()
-                && default_collection_is_locked(ss)?
-            {
-                needs_prompt = true;
+        let mut fast = self.fast_delete(key).map_err(worded_delete_error)?;
+        if let FastDelete::NeedsPrompt {
+            ref targets,
+            login_unlocked,
+        } = fast
+        {
+            if self.try_silent_unlock(targets, login_unlocked) == SilentUnlock::Unlocked {
+                fast = self.fast_delete(key).map_err(worded_delete_error)?;
             }
-            for item in &found.unlocked {
-                match item.delete() {
-                    Ok(()) => {}
-                    Err(ref error) if is_locked_error(error) => {
-                        needs_prompt = true;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(if needs_prompt {
-                FastDelete::NeedsPrompt
-            } else {
-                FastDelete::Done
-            })
-        });
-        match fast.map_err(worded_delete_error)? {
+        }
+        match fast {
             FastDelete::Done => {
                 self.note_unlocked();
                 Ok(())
             }
-            FastDelete::NeedsPrompt => {
+            FastDelete::NeedsPrompt { .. } => {
                 self.note_seen();
                 if !self.prompt_gate.try_begin_prompt() {
                     return Err(format!("could not delete secret: {LOCKED}"));
@@ -1049,6 +1381,192 @@ fn stores_for_call() -> (&'static dyn Store, Option<&'static dyn Store>) {
         );
     }
     (&KEYUTILS, None)
+}
+
+/// Reset the silent-unlock rate-limit latch after a D-Bus keyring change,
+/// collection unlock, or `org.freedesktop.secrets` restart signal. Does NOT
+/// reset [`PromptGate`] (interactive dialogs stay gated until an unlocked read
+/// or write actually succeeds).
+pub fn note_keyring_changed() {
+    SECRET_SERVICE.note_keyring_changed();
+}
+
+/// Whether an `org.freedesktop.DBus.Properties.PropertiesChanged` signal on a
+/// Secret Service collection indicates an unlock (`Locked` flipped to `false`
+/// or was invalidated).
+fn collection_properties_changed_unlocked(
+    interface_name: &str,
+    changed_properties: &dbus::arg::PropMap,
+    invalidated_properties: &[String],
+) -> bool {
+    if interface_name != "org.freedesktop.Secret.Collection" {
+        return false;
+    }
+    if let Some(locked) = dbus::arg::prop_cast::<bool>(changed_properties, "Locked") {
+        return !*locked;
+    }
+    invalidated_properties.iter().any(|prop| prop == "Locked")
+}
+
+/// Whether an `org.freedesktop.DBus.NameOwnerChanged` signal reports a new
+/// owner claiming `org.freedesktop.secrets` (daemon start or restart).
+fn name_owner_changed_for_secrets(name: &str, new_owner: &str) -> bool {
+    name == SECRET_SERVICE_BUS_NAME && !new_owner.is_empty()
+}
+
+/// Sleep up to `total` in short slices while checking `stop`, returning
+/// `false` as soon as `stop` becomes `true`.
+fn sleep_stoppable(stop: &AtomicBool, total: std::time::Duration) -> bool {
+    let slice = std::time::Duration::from_millis(250);
+    let mut waited = std::time::Duration::ZERO;
+    while waited < total {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = (total - waited).min(slice);
+        std::thread::sleep(step);
+        waited += step;
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+fn subscribe_keyring_signals(
+    conn: &dbus::blocking::Connection,
+    fire: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), dbus::Error> {
+    let cc_rule =
+        dbus::message::MatchRule::new_signal("org.freedesktop.Secret.Service", "CollectionChanged")
+            .with_path("/org/freedesktop/secrets")
+            .static_clone();
+    let fire_cc = Arc::clone(fire);
+    conn.add_match(cc_rule, move |(_path,): (dbus::Path<'static>,), _, _| {
+        fire_cc();
+        true
+    })?;
+
+    let cr_rule =
+        dbus::message::MatchRule::new_signal("org.freedesktop.Secret.Service", "CollectionCreated")
+            .with_path("/org/freedesktop/secrets")
+            .static_clone();
+    let fire_cr = Arc::clone(fire);
+    conn.add_match(cr_rule, move |(_path,): (dbus::Path<'static>,), _, _| {
+        fire_cr();
+        true
+    })?;
+
+    let props_rule = dbus::message::MatchRule::new_signal(
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+    )
+    .with_namespaced_path("/org/freedesktop/secrets/collection")
+    .static_clone();
+    let fire_props = Arc::clone(fire);
+    conn.add_match(
+        props_rule,
+        move |(interface, changed, invalidated): (String, dbus::arg::PropMap, Vec<String>),
+              _,
+              _| {
+            if collection_properties_changed_unlocked(&interface, &changed, &invalidated) {
+                fire_props();
+            }
+            true
+        },
+    )?;
+
+    let owner_rule =
+        dbus::message::MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged")
+            .with_path("/org/freedesktop/DBus")
+            .static_clone();
+    let fire_owner = Arc::clone(fire);
+    conn.add_match(
+        owner_rule,
+        move |(name, _old_owner, new_owner): (String, String, String), _, _| {
+            if name_owner_changed_for_secrets(&name, &new_owner) {
+                fire_owner();
+            }
+            true
+        },
+    )?;
+
+    Ok(())
+}
+
+/// Spawn one lightweight OS thread watching the Linux session bus for Secret
+/// Service unlock/change/restart signals (`CollectionChanged`,
+/// `CollectionCreated`, collection `PropertiesChanged` with `Locked=false`,
+/// and `NameOwnerChanged` for `org.freedesktop.secrets`).
+///
+/// Whenever a matching signal arrives, calls [`note_keyring_changed`] (re-arming
+/// silent `Service.Unlock`) and invokes `on_change` (e.g., waking
+/// `DaemonHq::retried()` immediately instead of waiting for backoff).
+///
+/// Returns `None` when no session bus is configured/present (or explicitly
+/// `"disabled:"`). Exits promptly once `stop` is set to `true`.
+pub fn spawn_change_watcher(
+    stop: Arc<AtomicBool>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let env = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+    if session_bus_disabled_in(env.as_deref()) {
+        return None;
+    }
+    if !session_bus_configured_in(env.as_deref()) && !default_user_bus_exists() {
+        return None;
+    }
+    let fire: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        note_keyring_changed();
+        on_change();
+    });
+    match std::thread::Builder::new()
+        .name("keeperd-keyring-watch".to_owned())
+        .spawn(move || {
+            let poll = std::time::Duration::from_millis(250);
+            let mut backoff = std::time::Duration::from_secs(1);
+            let max_backoff = std::time::Duration::from_secs(30);
+            while !stop.load(Ordering::Acquire) {
+                let conn = match dbus::blocking::Connection::new_session() {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            "secrets: keyring signal watcher could not connect to session bus"
+                        );
+                        if !sleep_stoppable(&stop, backoff) {
+                            return;
+                        }
+                        backoff = (backoff * 2).min(max_backoff);
+                        continue;
+                    }
+                };
+                if let Err(error) = subscribe_keyring_signals(&conn, &fire) {
+                    tracing::debug!(
+                        %error,
+                        "secrets: keyring signal watcher could not register D-Bus match rules"
+                    );
+                    if !sleep_stoppable(&stop, backoff) {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(max_backoff);
+                    continue;
+                }
+                backoff = std::time::Duration::from_secs(1);
+                while !stop.load(Ordering::Acquire) {
+                    if let Err(error) = conn.process(poll) {
+                        tracing::debug!(
+                            %error,
+                            "secrets: keyring signal watcher lost session bus connection"
+                        );
+                        break;
+                    }
+                }
+            }
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            tracing::warn!(%error, "secrets: could not start keyring signal watcher thread");
+            None
+        }
+    }
 }
 
 /// One lock per secret key. A read's move from keyutils (`get` old → `set`
@@ -2462,6 +2980,143 @@ mod tests {
     }
 
     #[test]
+    fn silent_unlock_protocol_unlocks_without_prompt_and_dismisses_when_prompt_needed() {
+        use std::cell::RefCell;
+
+        // Case A: prompt == "/" and unlocked non-empty -> SilentUnlock::Unlocked,
+        // dismiss is never called, and PromptGate stays untouched.
+        let gate = PromptGate::new();
+        let dismissed = RefCell::new(Vec::<String>::new());
+        let outcome = run_silent_unlock(
+            || {
+                Ok::<_, ()>((
+                    vec!["/org/freedesktop/secrets/collection/Default_keyring".to_owned()],
+                    "/".to_owned(),
+                ))
+            },
+            |path| dismissed.borrow_mut().push(path.to_owned()),
+        )
+        .expect("silent unlock");
+        assert_eq!(outcome, SilentUnlock::Unlocked);
+        assert!(dismissed.borrow().is_empty());
+        assert!(
+            !gate.is_prompted(),
+            "silent unlock must never consume PromptGate"
+        );
+
+        // Case B: prompt != "/" -> Prompt.Dismiss is called immediately with
+        // the prompt path (never Prompt.Prompt), returning PromptRequired.
+        let outcome = run_silent_unlock(
+            || Ok::<_, ()>((Vec::new(), "/org/freedesktop/secrets/prompt/p42".to_owned())),
+            |path| dismissed.borrow_mut().push(path.to_owned()),
+        )
+        .expect("prompt required");
+        assert_eq!(outcome, SilentUnlock::PromptRequired);
+        assert_eq!(
+            *dismissed.borrow(),
+            vec!["/org/freedesktop/secrets/prompt/p42".to_owned()]
+        );
+        assert!(!gate.is_prompted());
+
+        // Case C: prompt == "/" with empty unlocked list -> PromptRequired.
+        let outcome = run_silent_unlock(
+            || Ok::<_, ()>((Vec::new(), "/".to_owned())),
+            |path| dismissed.borrow_mut().push(path.to_owned()),
+        )
+        .expect("empty unlocked");
+        assert_eq!(outcome, SilentUnlock::PromptRequired);
+    }
+
+    #[test]
+    fn silent_unlock_gate_prevents_prompt_storm_and_rearms_on_signal_or_login_unlock() {
+        let gate = SilentUnlockGate::new();
+
+        // First locked observation (login locked) claims one silent-unlock try.
+        assert!(gate.try_claim(false));
+        // Repeated reads while login remains locked MUST NOT repeat Service.Unlock.
+        for _ in 0..20 {
+            assert!(!gate.try_claim(false));
+        }
+
+        // Two-keyring transition: user unlocks `login` -> immediately re-arms
+        // once so Default_keyring unlocks silently without waiting on a signal.
+        assert!(gate.try_claim(true));
+        // If Default_keyring still needed its own password (not stored in login),
+        // subsequent reads while login stays unlocked MUST NOT storm either.
+        for _ in 0..20 {
+            assert!(!gate.try_claim(true));
+        }
+
+        // A D-Bus change signal (`note_changed`) re-arms exactly once.
+        gate.note_changed();
+        assert!(gate.try_claim(true));
+        assert!(!gate.try_claim(true));
+
+        // Observing an unlocked Secret Service (`note_unlocked`) re-arms for a
+        // future lock episode.
+        gate.note_unlocked();
+        assert!(gate.try_claim(false));
+        assert!(!gate.try_claim(false));
+    }
+
+    #[test]
+    fn dbus_signal_classifiers_match_collection_unlock_and_secret_service_restart() {
+        use dbus::arg::{PropMap, RefArg, Variant};
+
+        let mut unlocked_map: PropMap = HashMap::new();
+        unlocked_map.insert(
+            "Locked".to_owned(),
+            Variant(Box::new(false) as Box<dyn RefArg>),
+        );
+        assert!(collection_properties_changed_unlocked(
+            "org.freedesktop.Secret.Collection",
+            &unlocked_map,
+            &[],
+        ));
+        assert!(!collection_properties_changed_unlocked(
+            "org.freedesktop.Secret.Item",
+            &unlocked_map,
+            &[],
+        ));
+
+        let mut locked_map: PropMap = HashMap::new();
+        locked_map.insert(
+            "Locked".to_owned(),
+            Variant(Box::new(true) as Box<dyn RefArg>),
+        );
+        assert!(!collection_properties_changed_unlocked(
+            "org.freedesktop.Secret.Collection",
+            &locked_map,
+            &[],
+        ));
+
+        let empty_map: PropMap = HashMap::new();
+        assert!(collection_properties_changed_unlocked(
+            "org.freedesktop.Secret.Collection",
+            &empty_map,
+            &["Locked".to_owned()],
+        ));
+        assert!(!collection_properties_changed_unlocked(
+            "org.freedesktop.Secret.Collection",
+            &empty_map,
+            &["Modified".to_owned()],
+        ));
+
+        assert!(name_owner_changed_for_secrets(
+            "org.freedesktop.secrets",
+            ":1.42"
+        ));
+        assert!(!name_owner_changed_for_secrets(
+            "org.freedesktop.secrets",
+            ""
+        ));
+        assert!(!name_owner_changed_for_secrets(
+            "org.example.Other",
+            ":1.42"
+        ));
+    }
+
+    #[test]
     fn closed_error_classifier_recognises_locked_and_unavailable() {
         assert!(is_closed_error(LOCKED));
         assert!(is_closed_error(KEYRING_UNAVAILABLE));
@@ -2488,6 +3143,54 @@ mod tests {
             .and_then(|raw| raw.parse().ok())
             .unwrap_or(1000);
 
+        if std::env::var_os("KEEPER_TEST_SEED_ONLY").is_some() {
+            set(&key, &expected).expect("seed secret in isolated Secret Service");
+            assert_eq!(
+                get_quiet(&key).expect("verify seeded secret").as_deref(),
+                Some(expected.as_str())
+            );
+            return;
+        }
+
+        if std::env::var_os("KEEPER_TEST_TWO_KEYRING_SILENT_UNLOCK").is_some() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let woke_cb = Arc::clone(&woke);
+            let watcher = spawn_change_watcher(
+                Arc::clone(&stop),
+                Arc::new(move || {
+                    woke_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .expect("watcher must spawn on isolated session bus");
+            // Give the watcher thread a moment to register match rules.
+            std::thread::sleep(Duration::from_millis(150));
+
+            let got = get_quiet(&key).expect(
+                "two-keyring get_quiet must silently unlock Default_keyring without prompting",
+            );
+            assert_eq!(got.as_deref(), Some(expected.as_str()));
+            assert!(
+                !SECRET_SERVICE.prompt_gate.is_prompted(),
+                "silent unlock must not consume PromptGate"
+            );
+
+            // Unlocking Default_keyring emits PropertiesChanged / CollectionChanged
+            // which must wake the D-Bus signal watcher promptly.
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while woke.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                woke.load(Ordering::SeqCst) >= 1,
+                "D-Bus signal watcher must fire on collection unlock"
+            );
+
+            stop.store(true, Ordering::Release);
+            watcher.join().expect("watcher thread exits cleanly");
+            return;
+        }
+
         if std::env::var_os("KEEPER_TEST_SKIP_SEED").is_none() {
             set(&key, &expected).expect("seed secret in isolated Secret Service");
         }
@@ -2511,11 +3214,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
             if std::env::var_os("KEEPER_TEST_EXPECT_LOCKED").is_some() {
-                let err = get_quiet(&key).expect_err("locked keyring must error, never Ok(None)");
-                assert_eq!(
-                    err, LOCKED,
-                    "expected LOCKED (not KEYRING_UNAVAILABLE) after locked restart, got: {err}"
-                );
+                // Repeat 5 quiet reads while locked: every call must return
+                // exact LOCKED, and SilentUnlockGate must prevent repeated
+                // Service.Unlock / Prompt churn after the first probe.
+                for i in 0..5 {
+                    let err =
+                        get_quiet(&key).expect_err("locked keyring must error, never Ok(None)");
+                    assert_eq!(
+                        err, LOCKED,
+                        "locked read {i} expected LOCKED (not KEYRING_UNAVAILABLE), got: {err}"
+                    );
+                }
             } else {
                 let after = get_quiet(&key).expect("reconnect once after keyring restart");
                 assert_eq!(after.as_deref(), Some(expected.as_str()));

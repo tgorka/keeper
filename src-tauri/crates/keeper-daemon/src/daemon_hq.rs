@@ -740,6 +740,13 @@ pub struct DaemonHq {
     /// Last time [`Self::wake_retry`] triggered a manual wake, bounded by
     /// [`WAKE_COOLDOWN`].
     last_wake: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// Stop flag for the Linux D-Bus Secret Service change watcher thread.
+    #[cfg(target_os = "linux")]
+    watcher_stop: Arc<AtomicBool>,
+    /// Handle for the Linux D-Bus Secret Service change watcher thread (only
+    /// spawned when `secrets.is_linux_secret_service()` is true).
+    #[cfg(target_os = "linux")]
+    watcher: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
     /// The credential check's backoff ([`RETRY_FIRST`], [`RETRY_MAX`]).
     retry: (Duration, Duration),
 }
@@ -850,6 +857,10 @@ impl DaemonHq {
             stopping: Arc::new(watch::channel(false).0),
             retry_wake: Arc::new(tokio::sync::Notify::new()),
             last_wake: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            watcher_stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            watcher: Arc::new(std::sync::Mutex::new(None)),
             retry: (RETRY_FIRST, RETRY_MAX),
         }
     }
@@ -881,6 +892,14 @@ impl DaemonHq {
     pub fn retry_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
         let this = self.clone();
         Arc::new(move || this.wake_retry())
+    }
+
+    /// Wake [`Self::retried`] immediately on a genuine D-Bus keyring unlock or
+    /// daemon-restart signal without being throttled by the manual Settings
+    /// cooldown (`tokio::sync::Notify::notify_one` coalesces bursts).
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn wake_retry_on_signal(&self) {
+        self.retry_wake.notify_one();
     }
 
     /// Read-only OIDC subject hash reader bound to this daemon's descriptor
@@ -939,6 +958,18 @@ impl DaemonHq {
             self.ready.store(true, Ordering::Release);
             ended();
             return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.secrets.is_linux_secret_service() {
+            let mut slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none() {
+                self.watcher_stop.store(false, Ordering::Release);
+                let wake = self.clone();
+                *slot = crate::linux_secrets::spawn_change_watcher(
+                    Arc::clone(&self.watcher_stop),
+                    Arc::new(move || wake.wake_retry_on_signal()),
+                );
+            }
         }
         let this = self.clone();
         let task = tokio::spawn(async move {
@@ -1095,6 +1126,18 @@ impl DaemonHq {
     /// after.
     pub async fn shutdown(&self) {
         self.stopping.send_replace(true);
+        #[cfg(target_os = "linux")]
+        {
+            self.watcher_stop.store(true, Ordering::Release);
+            let handle = self
+                .watcher
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(handle) = handle {
+                let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+            }
+        }
         *self.gate.lock().await = true;
         let task = self
             .task

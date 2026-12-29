@@ -1200,3 +1200,76 @@ async fn re_lock_between_preflight_and_start_loops_back_to_retry_and_recovers() 
     );
     hq.shutdown().await;
 }
+
+/// Story 0.6: a keyring change signal wakes `DaemonHq::retried()` immediately
+/// out of a long backoff (30s) so `KeyringClosed` recovers to `Paired` without
+/// waiting for the timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyring_change_signal_wakes_daemon_hq_immediately_out_of_long_backoff() {
+    use keeper_hq_client::vm::HqPhase;
+
+    let _warnings = capture();
+    let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    struct ToggleStore(Arc<std::sync::atomic::AtomicBool>);
+    impl Secrets for ToggleStore {
+        fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+            if !key.starts_with("agents-server/") {
+                return Ok(None);
+            }
+            if self.0.load(Ordering::SeqCst) {
+                paired()
+            } else {
+                silent()
+            }
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    let dir = private_dir();
+    let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
+        .unwrap()
+        .unwrap();
+    keeper_core::registry::set_agents_server_url(dir.path(), Some(&server)).unwrap();
+    let hq = DaemonHq::open_with(
+        dir.path(),
+        Arc::new(ToggleStore(Arc::clone(&unlocked))) as Arc<dyn Secrets>,
+        dir.path().join("account.toml"),
+    )
+    .with_retry(Duration::from_secs(30), Duration::from_secs(60));
+
+    hq.start(|| {});
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            hq.hq().status().borrow().phase == HqPhase::KeyringClosed
+        })
+        .await,
+        "must enter KeyringClosed"
+    );
+    // Let `retried()` enter its 30s sleep, then unlock and fire signal wake.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let began = std::time::Instant::now();
+    unlocked.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    crate::linux_secrets::note_keyring_changed();
+    hq.wake_retry_on_signal();
+
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            hq.hq().status().borrow().phase == HqPhase::Paired
+        })
+        .await,
+        "signal wake must recover immediately out of 30s backoff"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "must wake immediately, elapsed {:?}",
+        began.elapsed()
+    );
+    hq.shutdown().await;
+}
