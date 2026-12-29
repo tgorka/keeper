@@ -356,6 +356,9 @@ describe("the recording device a program serves here", () => {
       ["Next", "in 2 hours"],
     ]);
     expect(parts(face)?.[0]?.tone).toBe("live");
+    for (const partRow of parts(face) ?? []) {
+      expect(partRow.target).toEqual({ to: "place", id: "devices", own: true });
+    }
     const idle = parts(strip(OMI)?.within?.(["alpha"])?.face);
     expect(idle?.slice(1, 4).map(({ title, detail }) => [title, detail])).toEqual([
       ["Bluetooth", "Let go on purpose, in reach 5 minutes ago"],

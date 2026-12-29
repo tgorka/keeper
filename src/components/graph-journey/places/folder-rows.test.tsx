@@ -511,7 +511,9 @@ it("restores focus via VirtualList reveal past row 30 on an empty feature folder
   // Jump to the last row (item-44, past MAX_MOUNTED = 30) via End key, open it, then return via Back.
   const first = river().querySelector<HTMLElement>('[data-place-row="item-0"]');
   expect(first).not.toBeNull();
-  (first as HTMLElement).focus();
+  act(() => {
+    (first as HTMLElement).focus();
+  });
   fireEvent.keyDown(first as HTMLElement, { key: "End" });
   const row44 = await waitFor(() => {
     const el = river().querySelector<HTMLElement>('[data-place-row="item-44"]');

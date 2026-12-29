@@ -359,7 +359,7 @@ export function withSource(face: PlaceFace, source: SourceRead | null): PlaceFac
   const { device } = source.answer;
   // One line for all of it: what went wrong before how the last run went.
   const words = device?.running === null ? warned(device)[0]?.sentence : undefined;
-  const target = { to: "place" as const, id: "devices" };
+  const target = { to: "place" as const, id: "devices", own: true };
   const facts = device === null ? [] : factsOf(device, source.nowMs);
   return {
     ...face,

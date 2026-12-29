@@ -375,6 +375,18 @@ describe("click guard on list changes", () => {
     expect(isUnseen(screen.getByRole("button", { name: "Row 3" }), performance.now())).toBe(true);
   });
 
+  it("does not crash when a row appends into visible space while scrollTop sits within 1 px ahead", () => {
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(1_000);
+    const { rerender } = render(<List items={ROWS.slice(0, 2)} />);
+    vi.advanceTimersByTime(SEEN_MS + 100);
+    const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
+    scroller.scrollTop = 1;
+    rerender(<List items={ROWS.slice(0, 3)} />);
+    expect(isUnseen(screen.getByRole("button", { name: "Row 1" }), performance.now())).toBe(false);
+    expect(isUnseen(screen.getByRole("button", { name: "Row 3" }), performance.now())).toBe(true);
+  });
+
   it("marks the list unseen when its top shifts without resizing", () => {
     vi.useFakeTimers();
     vi.advanceTimersByTime(1_000);

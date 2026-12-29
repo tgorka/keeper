@@ -252,8 +252,9 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
         const wasEnd = was.rows.top(was.items.length);
         for (let i = rows.at(top); i < items.length && rows.top(i) - top <= viewport; i += 1) {
           const prevY = rows.top(i) - top + was.top;
-          if (prevY < wasEnd && keyOf(was.items[was.rows.at(prevY + 1)]) === keyOf(items[i]))
-            continue;
+          const prev =
+            prevY + 1 >= 0 && prevY + 1 < wasEnd ? was.items[was.rows.at(prevY + 1)] : undefined;
+          if (prev !== undefined && keyOf(prev) === keyOf(items[i])) continue;
           came(el.querySelector(`[data-index="${i}"]`));
         }
       }
