@@ -326,4 +326,60 @@ describe("the saved states of a panel on a drive", () => {
       setPrincipalForTest(null);
     }
   });
+
+  it("hides nodeFollows for put-away folders and states except when Undo revives an archived state node", async () => {
+    const { setPrincipalForTest } = await import("@/lib/stores/a2ui/memory-graph");
+    const { oweNode } = await import("@/lib/stores/a2ui/nodes-owed");
+    const { writeCookie } = await import("@/components/ui/cookie-writer");
+    setPrincipalForTest("ann");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+    try {
+      const { drive, files } = begin();
+      const entry = write(drive, "Dawn-bird-count", "2026-06-18-0712-First.panel.json", PANEL);
+      const folderId = drive.idAt("harbor", "files/panels/Dawn-bird-count");
+      let folderLifecycle: "active" | "archived" = "archived";
+      let stateNode: {
+        id: string;
+        title: string;
+        lifecycle: "active" | "archived" | "merged";
+      } | null = null;
+      drive.showNodes((id) => {
+        if (id === folderId)
+          return { id: "node-folder", title: "Dawn bird count", lifecycle: folderLifecycle };
+        if (id === entry) return stateNode ?? undefined;
+        return undefined;
+      });
+
+      // 1) Archived folder + save-owed (revive: false): neither folderOf nor everyFolder reports nodeFollows.
+      oweNode(entry, []);
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        false,
+      );
+      expect((await everyFolder(files, PLACE))[0]?.states[0]?.nodeFollows).toBe(false);
+
+      // 2) Active folder + archived state node + save-owed (revive: false): nodeFollows is false.
+      folderLifecycle = "active";
+      stateNode = { id: "node-state", title: "First", lifecycle: "archived" };
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        false,
+      );
+
+      // 3) Undo-owed (revive: true) on an archived state node keeps nodeFollows true even in an archived folder.
+      folderLifecycle = "archived";
+      oweNode(entry, [], { revive: true });
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        true,
+      );
+      expect((await everyFolder(files, PLACE))[0]?.states[0]?.nodeFollows).toBe(true);
+
+      // 4) Merged state node never reports nodeFollows, even with revive: true.
+      stateNode = { id: "node-state", title: "First", lifecycle: "merged" };
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        false,
+      );
+    } finally {
+      writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+      setPrincipalForTest(null);
+    }
+  });
 });

@@ -242,17 +242,24 @@ export function SaveForm({
     }
   };
 
+  const archivedAt = (at: DrivePlace): boolean => {
+    const key = placeKey(at);
+    if (key in looked) return looked[key]?.folderArchived ?? false;
+    return states.drives?.find((one) => placeKey(one.place) === key)?.folderArchived ?? false;
+  };
+
   /** The panel's page and its nodes, once the file is sent: nobody waits for them, and the row says that they follow. */
   const follows = (end: Exclude<SaveEnd, { kind: "unknown" }>, owner: Owner) => {
     if (!owner.still()) return;
+    const owesGraph = end.place.hasGraph && !archivedAt(end.place);
     const entry = end.kind === "saved" ? end.state.id : end.entry;
-    if (entry !== null && end.place.hasGraph) {
+    if (entry !== null && owesGraph) {
       oweNode(entry, end.about, { principal: owner.principal });
     }
     if (end.kind !== "saved" || owner.principal === null) return;
     const { path } = end.state;
     const folder = path.slice(0, path.lastIndexOf("/"));
-    const asked = end.place.hasGraph ? [end.state.id] : [];
+    const asked = owesGraph ? [end.state.id] : [];
     void panelFollows(coreClient(), end.place, folder, asked, undefined, owner).then(() =>
       owner.still() ? reload() : undefined,
     );
@@ -326,7 +333,7 @@ export function SaveForm({
       return;
     }
     // Record owed node under whoever initiated Send again before giving up on a principal switch.
-    if (end.kind !== "unknown" && end.place.hasGraph) {
+    if (end.kind !== "unknown" && end.place.hasGraph && !archivedAt(end.place)) {
       const entry = end.kind === "saved" ? end.state.id : end.entry;
       if (entry !== null) oweNode(entry, end.about, { principal: owner.principal });
     }
@@ -367,10 +374,7 @@ export function SaveForm({
   const group = states.drives?.find((one) => place && placeKey(one.place) === chosen);
   const lookedHere = chosen in looked ? looked[chosen] : undefined;
   const known = (lookedHere !== undefined ? lookedHere?.path : group?.folder) ?? null;
-  const folderArchived =
-    lookedHere !== undefined
-      ? (lookedHere?.folderArchived ?? false)
-      : (group?.folderArchived ?? false);
+  const folderArchived = place !== null && archivedAt(place);
   const graphPlace = place !== null && !folderArchived ? place : null;
   const named = useNamedNodes(asked.kind === "ask" ? asked.components : null, graphPlace);
   const toLook =
@@ -462,7 +466,7 @@ export function SaveForm({
       about: named.map((one) => one.id).filter((nodeId) => inFile.has(nodeId)),
     });
     // Record owed node under whoever initiated the save before remembering the place.
-    if (now.same.hasGraph && save.kind !== "unknown") {
+    if (now.same.hasGraph && !archivedAt(now.same) && save.kind !== "unknown") {
       const entry = save.kind === "saved" ? save.state.id : save.entry;
       if (entry !== null) oweNode(entry, save.about, { principal: owner.principal });
     }

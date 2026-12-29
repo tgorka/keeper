@@ -87,12 +87,17 @@ const newestFirst = (a: FileEntry, b: FileEntry): number =>
 const statesIn = (entries: readonly FileEntry[]): FileEntry[] =>
   entries.filter(({ dir, name }) => !dir && isSavedPanel(name)).sort(newestFirst);
 
-const shown = (place: DrivePlace, entry: FileEntry): FileState => {
+const shown = (place: DrivePlace, entry: FileEntry, folderArchived = false): FileState => {
   const { id, name, path, changedMs, revision, contentId, size, node } = entry;
   const told = readFileName(name);
   const at = told.at ?? (changedMs > 0 ? new Date(changedMs) : null);
   const link = linkOf(place, entry);
-  const nodeFollows = place.writable && place.hasGraph && owedOf(id) !== undefined;
+  const owed = place.writable && place.hasGraph ? owedOf(id) : undefined;
+  const away = node !== null && node.lifecycle !== "active";
+  // Undo (revive: true) can revive an archived state node even in an archived folder, never a merged one;
+  // ordinary saves never create or revive nodes in an archived folder or for a put-away state node.
+  const nodeFollows =
+    owed !== undefined && (owed.revive ? node?.lifecycle !== "merged" : !folderArchived && !away);
   const file = { id, path, revision, contentId, size, link, node, nodeFollows };
   return { from: "drive", place, name: told.name, at, ...file };
 };
@@ -195,11 +200,12 @@ export async function folderOf(
       failed = error;
       continue;
     }
+    const folderArchived = folder.node !== null && folder.node.lifecycle !== "active";
     return {
       path: folder.path,
-      states: states.map((one) => shown(place, one)),
+      states: states.map((one) => shown(place, one, folderArchived)),
       link: linkOf(place, folder),
-      folderArchived: folder.node !== null && folder.node.lifecycle !== "active",
+      folderArchived,
     };
   }
   // "None" is only said where every folder was read.
@@ -219,11 +225,12 @@ export async function everyFolder(
     folders.map(async (folder) => {
       const { path, node } = folder;
       const states = statesIn((await files.list({ drive, path })) ?? []);
+      const folderArchived = node !== null && node.lifecycle !== "active";
       return {
         path,
-        states: states.map((one) => shown(place, one)),
+        states: states.map((one) => shown(place, one, folderArchived)),
         link: linkOf(place, folder),
-        folderArchived: node !== null && node.lifecycle !== "active",
+        folderArchived,
       };
     }),
   );

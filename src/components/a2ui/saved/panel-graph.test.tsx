@@ -656,8 +656,29 @@ describe("a saved panel in the graph, through the window", () => {
     expect(afterReloadForm).toHaveTextContent("Beside it keeper writes a page of this panel.");
     expect(afterReloadForm).not.toHaveTextContent(/graph/i);
     expect(within(afterReloadForm).queryByText("Reed beds")).toBeNull();
-    await press("Cancel", afterReloadForm);
-    await press(/^Saved states/);
+    // Saving into an archived folder owes nothing even when the .panel.md put stays proposed (pending).
+    const origPut = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" && (input as { entry?: string })?.entry !== undefined) {
+          return { outcome: "proposed", entry_id: (input as { entry: string }).entry };
+        }
+        return origPut(op as never, input as never);
+      },
+    } as typeof graph.client);
+    fireEvent.change(within(afterReloadForm).getByLabelText("State name"), {
+      target: { value: "Noon" },
+    });
+    await press("Save state", afterReloadForm);
+    await row("Noon");
+    const noonPath = Object.keys(drive.states("harbor")).find((one) => one.includes("Noon")) ?? "";
+    const noonEntry = drive.idAt("harbor", noonPath) ?? "";
+    expect(noonEntry).not.toBe("");
+    const { owedOf } = await import("@/lib/stores/a2ui/nodes-owed");
+    expect(owedOf(noonEntry)).toBeUndefined();
+    expect(await row("Noon")).not.toHaveTextContent(FOLLOWS);
+    resetCoreClientForTest(graph.client);
     await more("Dawn");
     await press("Delete");
     await screen.findByText(/^“Dawn” is deleted from Harbor\.$/);
