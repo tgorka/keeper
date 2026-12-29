@@ -442,14 +442,24 @@ fn arrived_behind_its_draft(server: &LiveTestServer, tablet: &Tablet, more: bool
     let files = tablet.start(server);
     let page = open(&files);
     let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    // Let any initial sync finish so the owner thread is idle and Connected before pausing.
+    assert!(
+        replica.caught_up(&|| false).expect("caught up"),
+        "replica idle before edit"
+    );
     let end = u32::try_from(text(&page).encode_utf16().count()).expect("length");
-    let mut left = page.lock().expect("session");
-    let typed = left.edit(&[splice_at(end, &format!("<p>{FIRST}</p>\n"))], true);
-    assert!(typed.accepted);
-    left.suspend();
-    drop(left);
+    {
+        // Hold the server lock across edit + suspend so `FIRST` cannot arrive on disk before
+        // `suspend()` writes its draft, without breaking the link or triggering HTTP backoff.
+        let _paused = server.state.lock().expect("server");
+        let mut left = page.lock().expect("session");
+        let typed = left.edit(&[splice_at(end, &format!("<p>{FIRST}</p>\n"))], true);
+        assert!(typed.accepted);
+        left.suspend();
+    }
     // The page is not asked, for then it would look. Wait for the round to settle so no
     // follow-up round is in flight if `more` silences the server right after.
+    replica.sync_now();
     assert!(
         replica.caught_up(&|| false).expect("caught up"),
         "replica caught up"
@@ -672,7 +682,7 @@ fn a_page_on_the_screen_keeps_its_own_words() {
     assert!(device.drafts().is_empty());
 }
 
-/// Told to stop, it writes nothing more.
+/// Told to stop, it writes nothing more and leaves no stale warning on the drive's card.
 #[test]
 fn a_look_that_nobody_waits_for_writes_nothing() {
     let (_server, _tablet, device) = killed_with(LAST);
@@ -681,6 +691,13 @@ fn a_look_that_nobody_waits_for_writes_nothing() {
     assert_eq!(kept.expect("looks"), 0);
     assert!(device.drafts().is_empty());
     ended(source);
+
+    let drive = Drive::new();
+    let (source, _) = typed_in_a_drive(&drive);
+    let layout = Layout::under(drive.state.path());
+    let kept = keep_what_waits(SERVER, &source, &layout, &|| false);
+    assert_eq!(kept.expect("looks"), 0);
+    assert_eq!(drive.files.drive_card(DRIVE).expect("a card").warning, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +742,42 @@ fn words_that_cannot_be_kept_are_told_on_the_drives_card() {
     heard_again(&drive, &source, token);
     let _page = joined(&drive);
     assert_eq!(warning(), None, "somebody sees the file");
+}
+
+/// A restricted view behind a private door never leaks unjudged live-edited paths through the
+/// drive card's `not_kept` warning, while the full view still surfaces it.
+#[test]
+fn words_that_cannot_be_kept_are_hidden_behind_a_restricted_view() {
+    struct NoTexts;
+    impl keeper_private::Texts for NoTexts {
+        fn here(&self, _: keeper_private::At<'_>, _: &str, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+        fn fetch(&self, _: keeper_private::At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let drive = Drive::new();
+    let (source, _) = typed_in_a_drive(&drive);
+    let folder = drive.state.path().join("live-drafts");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::write(&folder, b"in the way").expect("blocked");
+    assert_eq!(look_at(&drive, &source), 0);
+
+    let full = drive.files.drive_card(DRIVE).expect("full card").warning;
+    assert!(
+        full.as_deref()
+            .is_some_and(|w| w.contains("notes/day.page.html")),
+        "full view shows the warning: {full:?}"
+    );
+    let door = keeper_private::Door::new(None, Arc::new(NoTexts));
+    let limited = drive.files.view_behind(&door);
+    assert_eq!(
+        limited.drive_card(DRIVE).expect("limited card").warning,
+        None,
+        "restricted view must not leak live-edited paths"
+    );
 }
 
 /// The same with a real replica that is opened over a full disk: it is linked all the same.

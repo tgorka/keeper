@@ -69,15 +69,22 @@ pub(crate) fn note_arrivals(source: &Source, drafts: &LiveDrafts, entry_id: &str
             "files: unreadable live draft kept untouched on this device"
         );
     }
-    for (mut owned, draft) in claimed.drafts {
+    let mut iter = claimed.drafts.into_iter();
+    while let Some((mut owned, draft)) = iter.next() {
         if drafts.left() {
             owned.release_lock_only();
+            for (rest, _) in iter {
+                rest.release_lock_only();
+            }
             return;
         }
         match less_what_arrived(source.replica.as_ref(), &draft) {
             Some(None) => {
                 if drafts.left() {
                     owned.release_lock_only();
+                    for (rest, _) in iter {
+                        rest.release_lock_only();
+                    }
                     return;
                 }
                 owned.remove();
@@ -86,6 +93,9 @@ pub(crate) fn note_arrivals(source: &Source, drafts: &LiveDrafts, entry_id: &str
                 if let Err(error) = drafts.save(&mut owned, &left) {
                     if drafts.left() {
                         owned.release_lock_only();
+                        for (rest, _) in iter {
+                            rest.release_lock_only();
+                        }
                         return;
                     }
                     tracing::warn!(%error, "files: a live draft was not brought up to date");
@@ -163,6 +173,8 @@ impl Files {
                 if let Some(answer) = taken {
                     drop(held);
                     self.flush_into(entry_id);
+                    // Whoever has the file before them sees what is in it.
+                    self.seen(entry_id);
                     return (answer, Some(session));
                 }
                 self.leave_live(entry_id, &session, Duration::ZERO);

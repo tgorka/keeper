@@ -1268,9 +1268,10 @@ impl LiveCrdtDoc {
 
     /// This document with `edits` in it. `None`: they are not of this document, or cannot be read.
     fn with(&self, edits: &[OnItsWay]) -> Option<(Self, Vec<Sent>)> {
-        let missed = self.misses_some();
-        let (all, sent) = self.under(edits)?;
-        (missed || !all.misses_some()).then_some((all, sent))
+        let clean =
+            Self::from_crdt_bytes(&self.encode_delta_since(&StateVector::default())).ok()?;
+        let (all, sent) = clean.under(edits)?;
+        (!all.misses_some()).then_some((all, sent))
     }
 
     /// [`Self::with`], also where an edit leans on what is not here: its letters are missing from
@@ -1574,22 +1575,47 @@ pub(crate) fn draft_of_what_waits(
     let unreadable = |_| FilesError::Row("a live file's document cannot be read".to_owned());
     let served = LiveCrdtDoc::from_crdt_bytes(&row.crdt).map_err(unreadable)?;
     let synced_text = served.text();
-    let Some((mut document, sent)) = served.with(&row.waiting) else {
-        return Ok(Waits::NoPlace);
-    };
-    let mut commits: Vec<String> = row.waiting.into_iter().map(|edit| edit.commit).collect();
     let before = before.filter(|before| {
         before.opened_at_ms == row.opened_at_ms && before.opened_by_actor == row.opened_by_actor
     });
-    if let Some(before) = before {
-        let whole = before.document().map(|before| before.encode_full_state());
-        document
-            .apply_remote_update(&whole.unwrap_or_default())
-            .map_err(unreadable)?;
-        let more = before.commits.iter().filter(|one| !commits.contains(one));
-        let more: Vec<String> = more.cloned().collect();
-        commits.extend(more);
+    let before_doc = before.and_then(LiveDraft::document);
+    let (mut document, sent, before_merged) =
+        if let Some((mut document, sent)) = served.with(&row.waiting) {
+            let merged = if let Some(doc) = &before_doc {
+                document
+                    .apply_remote_update(&doc.encode_delta_since(&StateVector::default()))
+                    .map_err(unreadable)?;
+                true
+            } else {
+                false
+            };
+            (document, sent, merged)
+        } else if let Some(doc) = &before_doc {
+            let mut base =
+                LiveCrdtDoc::from_crdt_bytes(&served.encode_delta_since(&StateVector::default()))
+                    .map_err(unreadable)?;
+            base.apply_remote_update(&doc.encode_delta_since(&StateVector::default()))
+                .map_err(unreadable)?;
+            if base.misses_some() {
+                return Ok(Waits::NoPlace);
+            }
+            let Some((document, _)) = base.with(&row.waiting) else {
+                return Ok(Waits::NoPlace);
+            };
+            (document, Vec::new(), true)
+        } else {
+            return Ok(Waits::NoPlace);
+        };
+    let mut commits: Vec<String> = row.waiting.into_iter().map(|edit| edit.commit).collect();
+    if before_merged {
+        if let Some(before) = before {
+            let more = before.commits.iter().filter(|one| !commits.contains(one));
+            let more: Vec<String> = more.cloned().collect();
+            commits.extend(more);
+        }
     }
+    document.undo.clear_all();
+    document.take_changes();
     Ok(Waits::Draft(Box::new(LiveDraft {
         entry_id: entry_id.to_owned(),
         actor: actor.to_owned(),
@@ -5320,6 +5346,256 @@ mod tests {
         for (letter, times) in [('A', 1), ('B', 2), ('C', 1)] {
             assert_eq!(merged.matches(letter).count(), times, "{merged}");
         }
+    }
+
+    /// Even when the served document already carries foreign unplaced updates from an earlier
+    /// opening, `with()` still rejects a waiting edit whose predecessor is missing.
+    #[test]
+    fn with_rejects_foreign_updates_when_base_already_has_missing_updates() {
+        let mut served = LiveCrdtDoc::from_seed_text("start\n");
+        let mut other = LiveCrdtDoc::from_seed_text("other\n");
+        let before1 = other.state_vector();
+        other
+            .apply_local_splices(&[LiveTextSplice {
+                from: 5,
+                to: 5,
+                insert: "1".to_owned(),
+            }])
+            .expect("edit 1");
+        let _e1 = other.encode_delta_since(&before1);
+        let before2 = other.state_vector();
+        other
+            .apply_local_splices(&[LiveTextSplice {
+                from: 6,
+                to: 6,
+                insert: "2".to_owned(),
+            }])
+            .expect("edit 2");
+        let foreign_base_update = other.encode_delta_since(&before2);
+        let before3 = other.state_vector();
+        other
+            .apply_local_splices(&[LiveTextSplice {
+                from: 7,
+                to: 7,
+                insert: "3".to_owned(),
+            }])
+            .expect("edit 3");
+        let foreign_waiting = OnItsWay {
+            before: Vec::new(),
+            commit: "c-foreign".to_owned(),
+            last: None,
+            update: other.encode_delta_since(&before3),
+        };
+        // Seed `served` with an unplaced foreign update so `served.misses_some()` is true.
+        served
+            .apply_remote_update(&foreign_base_update)
+            .expect("foreign pending");
+        assert!(served.misses_some());
+        assert!(
+            served
+                .with(std::slice::from_ref(&foreign_waiting))
+                .is_none(),
+            "foreign waiting edit must not pass just because served already had missing updates"
+        );
+        // Meanwhile, a legitimate edit built over `served` still integrates cleanly.
+        let mut valid = LiveCrdtDoc::from_crdt_bytes(&served.encode_full_state()).expect("copy");
+        let before_v = valid.state_vector();
+        valid
+            .apply_local_splices(&[LiveTextSplice {
+                from: 5,
+                to: 5,
+                insert: "ok".to_owned(),
+            }])
+            .expect("valid edit");
+        let valid_waiting = OnItsWay {
+            before: Vec::new(),
+            commit: "c-valid".to_owned(),
+            last: None,
+            update: valid.encode_delta_since(&before_v),
+        };
+        let (merged, _) = served
+            .with(std::slice::from_ref(&valid_waiting))
+            .expect("valid edit integrates cleanly");
+        assert_eq!(merged.text(), "startok\n");
+    }
+
+    /// `draft_of_what_waits` merges a valid prior draft before applying dependent outbox edits
+    /// (so `C2` depending on `E1` in `before` does not hit `Waits::NoPlace`), and skips `before`'s
+    /// commits when `before.document()` is unreadable/corrupt.
+    #[test]
+    fn draft_of_what_waits_merges_valid_before_and_skips_corrupt_before_commits() {
+        use keeper_ports::{Opener as _, ReplicaSpec};
+        use keeper_replica::SyncularOpener;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let entry = "01J0000000000000000000KB99";
+        let spec = ReplicaSpec {
+            database: "alpha".to_owned(),
+            path: dir.path().join("alpha.sqlite"),
+            client_id: Some("ana.dev".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        let replica = SyncularOpener.open(spec.clone()).expect("opens");
+        replica.close();
+        replica.join();
+
+        let served_doc = LiveCrdtDoc::from_seed_text("one\n");
+        let mut session =
+            LiveCrdtDoc::from_crdt_bytes(&served_doc.encode_full_state()).expect("copy");
+        // E1 lives only in `before` (not in `served_doc`, not in `row.waiting`).
+        session
+            .apply_local_splices(&[LiveTextSplice {
+                from: 4,
+                to: 4,
+                insert: "first\n".to_owned(),
+            }])
+            .expect("E1");
+        let before_crdt = hex::encode(session.encode_full_state());
+        let before_text = session.text();
+        let before_c2 = session.state_vector();
+        // C2 depends on E1 and sits alone in the outbox.
+        session
+            .apply_local_splices(&[LiveTextSplice {
+                from: 10,
+                to: 10,
+                insert: "second\n".to_owned(),
+            }])
+            .expect("C2");
+        let c2_update = session.encode_delta_since(&before_c2);
+
+        let conn = rusqlite::Connection::open(&spec.path).expect("sqlite");
+        for table in ["_syncular_base_files_live", "files_live"] {
+            conn.execute(
+                &format!(
+                    "INSERT INTO \"{table}\" (id, domain, live_key, drive_key, base_revision, \
+                     base_content_id, crdt, opened_by_actor, opened_at_ms, updated_at_ms, \
+                     author_actor, author_client, _syncular_version) \
+                     VALUES (?1, 'alpha', 'k', 'alpha/notes', '1', 'sha256:0', ?2, 'ben', 7, 7, \
+                     'ben', 'ben.1', 3)"
+                ),
+                rusqlite::params![entry, served_doc.encode_full_state()],
+            )
+            .expect("row");
+        }
+        drop(conn);
+
+        let replica = SyncularOpener.open(spec).expect("opens");
+        let Value::Object(values) =
+            json!({ "id": entry, "crdt": { "$bytes": hex::encode(&c2_update) } })
+        else {
+            unreachable!("literal object");
+        };
+        let c2_id = replica
+            .mutate(vec![RowOp::Patch {
+                table: LIVE_TABLE.to_owned(),
+                values,
+                base_version: None,
+            }])
+            .expect("outbox");
+
+        // Without `before`, C2 cannot integrate on its own.
+        assert!(matches!(
+            draft_of_what_waits(replica.as_ref(), entry, "ana", None).expect("checks"),
+            Waits::NoPlace
+        ));
+
+        // With valid `before` holding E1, E1 + C2 integrate cleanly and commits include both.
+        let valid_before = LiveDraft {
+            entry_id: entry.to_owned(),
+            actor: "ana".to_owned(),
+            opened_at_ms: 7,
+            opened_by_actor: "ben".to_owned(),
+            synced_text: "one\n".to_owned(),
+            ground_is_sure: true,
+            sent: Vec::new(),
+            text: before_text,
+            crdt: before_crdt,
+            commits: vec!["c-before".to_owned()],
+            domain: None,
+            membership: None,
+            membership_unverified: false,
+            ambiguous_owner: false,
+        };
+        let Waits::Draft(merged) =
+            draft_of_what_waits(replica.as_ref(), entry, "ana", Some(&valid_before))
+                .expect("draft")
+        else {
+            panic!("expected Waits::Draft when before holds predecessor E1");
+        };
+        assert_eq!(merged.text, "one\nfirst\nsecond\n");
+        assert!(merged.commits.contains(&c2_id));
+        assert!(merged.commits.contains(&"c-before".to_owned()));
+
+        // Now add an independent waiting edit over `served_doc` and pass a corrupt `before`:
+        // `before.commits` must NOT be carried over when `before.document()` is None.
+        let dir2 = tempfile::tempdir().expect("dir2");
+        let spec2 = ReplicaSpec {
+            database: "alpha".to_owned(),
+            path: dir2.path().join("alpha.sqlite"),
+            client_id: Some("ana.dev".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        let r2 = SyncularOpener.open(spec2.clone()).expect("opens");
+        r2.close();
+        r2.join();
+        let conn2 = rusqlite::Connection::open(&spec2.path).expect("sqlite");
+        for table in ["_syncular_base_files_live", "files_live"] {
+            conn2
+                .execute(
+                    &format!(
+                        "INSERT INTO \"{table}\" (id, domain, live_key, drive_key, base_revision, \
+                         base_content_id, crdt, opened_by_actor, opened_at_ms, updated_at_ms, \
+                         author_actor, author_client, _syncular_version) \
+                         VALUES (?1, 'alpha', 'k', 'alpha/notes', '1', 'sha256:0', ?2, 'ben', 7, 7, \
+                         'ben', 'ben.1', 3)"
+                    ),
+                    rusqlite::params![entry, served_doc.encode_full_state()],
+                )
+                .expect("row");
+        }
+        drop(conn2);
+        let r2 = SyncularOpener.open(spec2).expect("opens");
+        let mut ind = LiveCrdtDoc::from_crdt_bytes(&served_doc.encode_full_state()).expect("copy");
+        let sv0 = ind.state_vector();
+        ind.apply_local_splices(&[LiveTextSplice {
+            from: 4,
+            to: 4,
+            insert: "alone\n".to_owned(),
+        }])
+        .expect("edit");
+        let Value::Object(vals2) =
+            json!({ "id": entry, "crdt": { "$bytes": hex::encode(ind.encode_delta_since(&sv0)) } })
+        else {
+            unreachable!("literal object");
+        };
+        let c_alone = r2
+            .mutate(vec![RowOp::Patch {
+                table: LIVE_TABLE.to_owned(),
+                values: vals2,
+                base_version: None,
+            }])
+            .expect("outbox");
+        let corrupt_before = LiveDraft {
+            crdt: "not-valid-hex".to_owned(),
+            commits: vec!["c-corrupt".to_owned()],
+            ..valid_before
+        };
+        let Waits::Draft(d2) =
+            draft_of_what_waits(r2.as_ref(), entry, "ana", Some(&corrupt_before)).expect("draft")
+        else {
+            panic!("expected Waits::Draft");
+        };
+        assert_eq!(d2.text, "one\nalone\n");
+        assert_eq!(d2.commits, vec![c_alone]);
+
+        replica.close();
+        replica.join();
+        r2.close();
+        r2.join();
     }
 
     /// Whether an edit has arrived is asked of its own letters: not of its author's, of whom others

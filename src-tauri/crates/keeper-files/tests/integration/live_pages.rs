@@ -3566,7 +3566,10 @@ impl Faults {
 
 impl Both {
     fn live_table(sql: &str) -> bool {
-        sql.contains("files_live") || sql.contains("FROM actors")
+        sql.contains("files_live")
+            || sql.contains("FROM actors")
+            || sql.contains("kg_")
+            || sql.contains("files_entry_sources")
     }
 }
 

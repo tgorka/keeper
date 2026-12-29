@@ -59,6 +59,9 @@ pub fn keep_what_waits(
         .replica
         .query(&format!("SELECT id FROM {LIVE_TABLE} ORDER BY id"), &[])?
     {
+        if !still() {
+            return Ok(0);
+        }
         let Some(entry_id) = row.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -68,6 +71,9 @@ pub fn keep_what_waits(
         }
     }
     if waiting.is_empty() && !any_kept(layout) {
+        return Ok(0);
+    }
+    if !still() {
         return Ok(0);
     }
     let locks = crate::layout_locks(&layout.local_db);
@@ -81,26 +87,58 @@ pub fn keep_what_waits(
     let membership = Membership::now(&store)?;
     if !membership.is_held()? {
         // Nothing is written of a domain that was left.
-        for (entry_id, _) in &waiting {
-            not_kept(&locks).remove(entry_id);
-        }
+        clear_not_kept(&locks, &waiting);
         return Ok(0);
     }
     let drafts = LiveDrafts::new(layout, &store, membership);
+    let mut kept = 0;
+    let mut seen_waiting = BTreeSet::new();
+    // Protect entries with edits waiting in the outbox alone first so data-loss protection always
+    // precedes deduplication if the pre-link timeout ends the look early.
+    for (entry_id, commits) in &waiting {
+        if drafts.left() {
+            clear_not_kept(&locks, &waiting);
+            return Ok(0);
+        }
+        if !still() {
+            return Ok(kept);
+        }
+        seen_waiting.insert(entry_id.as_str());
+        if !is_open_here(&locks, entry_id) {
+            if let Ok(_alone) = drafts.alone(entry_id, &source.actor, Duration::ZERO) {
+                note_arrivals(source, &drafts, entry_id);
+            }
+        }
+        if drafts.left() {
+            clear_not_kept(&locks, &waiting);
+            return Ok(0);
+        }
+        match keep(source, &drafts, &locks, entry_id, commits) {
+            Ok(written) => {
+                not_kept(&locks).remove(entry_id);
+                kept += usize::from(written);
+                if drafts.left() {
+                    clear_not_kept(&locks, &waiting);
+                    return Ok(0);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(domain = %source.database, %entry_id, %error, "files: the last words of a live file got no draft");
+            }
+        }
+    }
+    // Then trim what already arrived out of drafts that have nothing waiting in the outbox.
     let of_theirs = drafts.all().into_iter();
     let of_theirs = of_theirs.filter(|draft| draft.actor == source.actor);
     for entry_id in of_theirs
         .map(|draft| draft.entry_id)
         .collect::<BTreeSet<_>>()
     {
-        if drafts.left() {
-            for (remaining, _) in &waiting {
-                not_kept(&locks).remove(remaining);
-            }
-            return Ok(0);
+        if seen_waiting.contains(entry_id.as_str()) {
+            continue;
         }
-        if !still() {
-            return Ok(0);
+        if drafts.left() || !still() {
+            break;
         }
         // A page open here or another keeper bringing it home looks at the row itself.
         if is_open_here(&locks, &entry_id) {
@@ -110,34 +148,14 @@ pub fn keep_what_waits(
             note_arrivals(source, &drafts, &entry_id);
         }
     }
-    let mut kept = 0;
-    for (entry_id, commits) in &waiting {
-        if drafts.left() {
-            for (remaining, _) in &waiting {
-                not_kept(&locks).remove(remaining);
-            }
-            break;
-        }
-        if !still() {
-            break;
-        }
-        match keep(source, &drafts, &locks, entry_id, commits) {
-            Ok(written) => {
-                not_kept(&locks).remove(entry_id);
-                kept += usize::from(written);
-                if drafts.left() {
-                    for (remaining, _) in &waiting {
-                        not_kept(&locks).remove(remaining);
-                    }
-                    break;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(domain = %source.database, %entry_id, %error, "files: the last words of a live file got no draft");
-            }
-        }
-    }
     Ok(kept)
+}
+
+fn clear_not_kept(locks: &LayoutLocks, waiting: &[(String, Vec<String>)]) {
+    let mut held = not_kept(locks);
+    for (entry_id, _) in waiting {
+        held.remove(entry_id);
+    }
 }
 
 fn is_open_here(locks: &LayoutLocks, entry_id: &str) -> bool {
@@ -166,38 +184,69 @@ fn keep(
     let Ok(_alone) = drafts.alone(entry_id, &source.actor, Duration::ZERO) else {
         return Ok(false);
     };
-    let claimed = drafts.of_actor_claimed(entry_id, &source.actor).drafts;
+    let found = drafts.of_actor_claimed(entry_id, &source.actor);
+    if found.unreadable > 0 {
+        tracing::warn!(
+            unreadable = found.unreadable,
+            entry_id,
+            "files: unreadable live draft kept untouched on this device"
+        );
+    }
+    let claimed = found.drafts;
     if claimed.is_empty() && drafts.has_actor_draft(entry_id, &source.actor) {
         // It is locked by a session that lives.
         return Ok(false);
     }
+    let release = |claimed: Vec<(crate::live_draft::OwnedDraft, crate::live_draft::LiveDraft)>| {
+        for (owned, _) in claimed {
+            owned.release_lock_only();
+        }
+    };
     // A draft is written after the commits it names.
     let names_all = |named: &Vec<String>| commits.iter().all(|commit| named.contains(commit));
     if claimed.iter().any(|(_, draft)| names_all(&draft.commits)) {
+        release(claimed);
         return Ok(false);
     }
     let before = claimed.first().map(|(_, draft)| draft);
-    let made = draft_of_what_waits(source.replica.as_ref(), entry_id, &source.actor, before)?;
-    let made = match made {
-        Waits::Nothing => return Ok(false),
-        Waits::NoPlace => {
+    let made = match draft_of_what_waits(source.replica.as_ref(), entry_id, &source.actor, before) {
+        Ok(Waits::Nothing) => {
+            release(claimed);
+            return Ok(false);
+        }
+        Ok(Waits::NoPlace) => {
+            release(claimed);
             return Err(FilesError::Row(
                 "what waits of it was made for another opening".to_owned(),
-            ))
+            ));
         }
-        Waits::Draft(made) => made,
+        Ok(Waits::Draft(made)) => made,
+        Err(error) => {
+            release(claimed);
+            return Err(error);
+        }
     };
     if drafts.left() {
+        release(claimed);
         return Ok(false);
     }
-    let mut place = drafts.claim_new_place(entry_id)?;
+    let mut place = match drafts.claim_new_place(entry_id) {
+        Ok(place) => place,
+        Err(error) => {
+            release(claimed);
+            return Err(error);
+        }
+    };
     match drafts.save(&mut place, &made) {
         Ok(SavedDraft::Verified) => {}
         // Written, and good for nothing before somebody can say whose it is.
         Ok(SavedDraft::Unverified) => {
-            return Err(FilesError::Storage("live draft: not verified".to_owned()))
+            release(claimed);
+            place.release_lock_only();
+            return Err(FilesError::Storage("live draft: not verified".to_owned()));
         }
         Err(error) => {
+            release(claimed);
             if drafts.left() {
                 place.release_lock_only();
                 return Ok(false);
@@ -207,11 +256,22 @@ fn keep(
         }
     }
     // One draft for one file, and the new one is on the disk.
-    for (owned, draft) in claimed {
+    let mut iter = claimed.into_iter();
+    while let Some((owned, draft)) = iter.next() {
+        if drafts.left() {
+            owned.release_lock_only();
+            for (rest, _) in iter {
+                rest.release_lock_only();
+            }
+            break;
+        }
         if made.has_all_of(&draft) {
             owned.remove();
+        } else {
+            owned.release_lock_only();
         }
     }
+    place.release_lock_only();
     Ok(true)
 }
 
@@ -230,7 +290,7 @@ impl Files {
 
     /// What the card of `drive` says of the files in it whose last words got no draft.
     pub(crate) fn not_kept_here(&self, drive: &str) -> Option<String> {
-        if self.local.left().ok().flatten().is_some() {
+        if self.lesser || self.local.left().ok().flatten().is_some() {
             return None;
         }
         let entries: Vec<String> = not_kept(&self.locks).iter().cloned().collect();

@@ -1451,6 +1451,9 @@ struct Owner {
     /// Opened to pull only ([`SyncularReplica::open_pull_only`]): every
     /// local write is refused, and no round runs with a commit waiting.
     pull_only: bool,
+    /// Whether `close()` has been called; once true, neither `let_go` nor
+    /// `publish` may treat the replica as open or connecting again.
+    closing: Arc<AtomicBool>,
     /// Optional live consent/exclusion policy checked on open, before every
     /// sync round/socket open, and on subscribe/set_window commands.
     exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
@@ -1638,6 +1641,7 @@ impl Owner {
             settle: None,
             withdrawn: HashMap::new(),
             pull_only: false,
+            closing: Arc::new(AtomicBool::new(false)),
             exclusion_policy,
             #[cfg(test)]
             inbound_binary_admitted: 0,
@@ -2961,8 +2965,10 @@ impl Owner {
     fn publish(&self) {
         let link = if !self.linked {
             LinkState::Local
-        } else if !self.transport.open.load(Ordering::SeqCst) && !self.schedule.refused {
+        } else if self.closing.load(Ordering::SeqCst) {
             LinkState::Closed
+        } else if !self.transport.open.load(Ordering::SeqCst) && !self.schedule.refused {
+            LinkState::Connecting
         } else {
             self.schedule.link(self.connected())
         };
@@ -2983,6 +2989,7 @@ impl Owner {
     }
 
     fn stop(&mut self) {
+        self.closing.store(true, Ordering::SeqCst);
         self.arrears.closes();
         self.transport.open.store(false, Ordering::SeqCst);
         self.client
@@ -3144,6 +3151,7 @@ impl ReaderPool {
 pub struct SyncularReplica {
     commands: Sender<Command>,
     gate: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
     /// Set once the owner has returned from [`Owner::stop`].
     stopped: Arc<AtomicBool>,
@@ -3317,6 +3325,7 @@ impl SyncularReplica {
                             Arc::clone(&owner.upload_refusals),
                             Arc::clone(&owner.superseded_waiting),
                             Arc::clone(&owner.behind),
+                            Arc::clone(&owner.closing),
                         )));
                         owner.run(inbox);
                         // `run` ends in `stop`; a fault unwinds past this.
@@ -3328,11 +3337,19 @@ impl SyncularReplica {
                 }
             })
             .map_err(|error| ReplicaError::Client(format!("owner thread: {error}")))?;
-        let (state, arrears, source_write_gen, upload_refusals, superseded_waiting, behind) =
-            opened.recv().map_err(|_| ReplicaError::Closed)??;
+        let (
+            state,
+            arrears,
+            source_write_gen,
+            upload_refusals,
+            superseded_waiting,
+            behind,
+            closing,
+        ) = opened.recv().map_err(|_| ReplicaError::Closed)??;
         Ok(SyncularReplica {
             commands,
             gate,
+            closing,
             thread: Mutex::new(Some(thread)),
             stopped,
             reader: ReaderPool::new(path),
@@ -4048,6 +4065,7 @@ impl Replica for SyncularReplica {
     }
 
     fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         self.arrears.closes();
         self.gate.store(false, Ordering::SeqCst);
         self.reader.clear();
@@ -5358,6 +5376,7 @@ pub(crate) mod tests {
         let replica = Arc::new(SyncularReplica {
             commands,
             gate: Arc::new(AtomicBool::new(true)),
+            closing: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(false)),
             reader: ReaderPool::new(spec.path.to_str().expect("UTF-8 path")),

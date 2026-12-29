@@ -46,7 +46,21 @@ fn open_within(
     }
     let replica = SyncularReplica::open_with_policy(spec.clone(), None, policy, false)?;
     let replica = Arc::new(replica);
-    if replica.state().outbox > 0 || host.has_more(&spec) {
+    let should_look = if replica.state().outbox > 0 {
+        true
+    } else {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.has_more(&spec))) {
+            Ok(more) => more,
+            Err(_) => {
+                tracing::error!(
+                    database = %spec.database,
+                    "checking whether to look at what waits failed; the replica is linked without it"
+                );
+                false
+            }
+        }
+    };
+    if should_look {
         let seen: Arc<dyn Replica> = replica.clone();
         wait_for(spec, seen, Arc::clone(host), silent, longest);
     }
@@ -104,9 +118,17 @@ fn wait_for(
 }
 
 impl SyncularReplica {
-    /// Open the gate of a replica that waited for its host.
+    /// Open the gate of a replica that waited for its host, unless it was already closed.
     fn let_go(&self) {
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
         self.gate.store(true, Ordering::SeqCst);
+        // If `close()` raced with `let_go()`, keep the gate shut.
+        if self.closing.load(Ordering::SeqCst) {
+            self.gate.store(false, Ordering::SeqCst);
+            return;
+        }
         // The owner sleeps until a command while its gate is shut.
         let _ = self.commands.send(Command::Wake);
     }
@@ -216,17 +238,58 @@ mod tests {
             std::thread::sleep(SHORT / 2);
             assert_eq!(seen.load(Ordering::SeqCst), 0, "it asked its server");
             assert!(replica.arrears().asking, "no round has ended yet");
+            assert_eq!(
+                replica.state().link,
+                LinkState::Connecting,
+                "pre-link hold never publishes terminal Closed"
+            );
             assert!(still());
         });
         let replica = opened(left(dir.path(), port, true), &host, LONGEST);
         assert_eq!(host.1.load(Ordering::SeqCst), 1);
+        assert_ne!(replica.state().link, LinkState::Closed);
         asks(&count);
         assert_eq!(replica.state().outbox, 1, "what waits still waits");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while replica.state().link == LinkState::Closed {
-            assert!(Instant::now() < deadline, "it says that it is closed");
-            std::thread::sleep(Duration::from_millis(5));
+        assert_ne!(replica.state().link, LinkState::Closed);
+    }
+
+    /// A host whose `has_more` panics does not prevent `let_go()` or fail `open()`.
+    #[test]
+    fn a_host_that_falls_in_has_more_still_links_the_replica() {
+        struct Falls;
+        impl BeforeLink for Falls {
+            fn has_more(&self, _: &ReplicaSpec) -> bool {
+                panic!("on purpose");
+            }
+            fn look(&self, _: &ReplicaSpec, _: &Arc<dyn Replica>, _: &dyn Fn() -> bool) {}
         }
+        let (port, count) = counting();
+        let dir = tempfile::tempdir().expect("dir");
+        let spec = left(dir.path(), port, false);
+        let host: Arc<dyn BeforeLink> = Arc::new(Falls);
+        let replica = open_within(spec, None, &host, SHORT, LONGEST).expect("opens");
+        assert_eq!(replica.state().outbox, 0);
+        asks(&count);
+    }
+
+    /// If the replica is closed during the pre-link look, `let_go()` keeps its gate shut.
+    #[test]
+    fn a_replica_closed_while_looking_stays_closed() {
+        let (port, count) = counting();
+        let dir = tempfile::tempdir().expect("dir");
+        let host = Host::new(move |replica, still| {
+            assert!(still());
+            replica.close();
+        });
+        let replica = opened(left(dir.path(), port, true), &host, LONGEST);
+        assert!(replica.join());
+        assert_eq!(replica.state().link, LinkState::Closed);
+        std::thread::sleep(SHORT);
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "a closed replica never contacts its server after let_go"
+        );
     }
 
     /// A host that falls, that hangs, or that never comes to an end holds nobody up for good.
