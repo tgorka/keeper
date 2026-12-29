@@ -2,7 +2,7 @@
  * keeper's bar at an agent's panel (D-125), end to end in the window: the real strip, slot, mirror and
  * renderer over the in-memory store and drive. What Rust does with a state is `keeper-a2ui`'s tests'.
  */
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const shell = vi.hoisted(() => ({
@@ -141,9 +141,13 @@ beforeEach(() => {
   drives(HARBOR, MARSH);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Taken down before the stores are emptied: a panel that still stands is drawn once more by
+  // that, outside of `act`, and React's last task may come when the window is gone already.
+  cleanup();
   resetA2uiAppForTest();
   resetCoreClientForTest();
+  await new Promise((done) => setTimeout(done));
 });
 
 describe("saving where no drive takes a panel", () => {
