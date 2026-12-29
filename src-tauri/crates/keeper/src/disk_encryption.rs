@@ -822,8 +822,8 @@ mod linux {
         let mount_point = unescape_mountinfo_field(fields[4]);
         let sep_rel = fields[6..].iter().position(|&field| field == "-")?;
         let sep = 6 + sep_rel;
-        let fstype = unescape_mountinfo_field(*fields.get(sep + 1)?);
-        let mount_source = unescape_mountinfo_field(*fields.get(sep + 2)?);
+        let fstype = unescape_mountinfo_field(fields.get(sep + 1)?);
+        let mount_source = unescape_mountinfo_field(fields.get(sep + 2)?);
         Some(MountEntry {
             major,
             minor,
@@ -931,10 +931,8 @@ mod linux {
             ("/dev/disk/by-uuid", val)
         } else if let Some(val) = source.strip_prefix("PARTUUID=") {
             ("/dev/disk/by-partuuid", val)
-        } else if let Some(val) = source.strip_prefix("LABEL=") {
-            ("/dev/disk/by-label", val)
         } else {
-            return None;
+            ("/dev/disk/by-label", source.strip_prefix("LABEL=")?)
         };
         if token.is_empty() || token == "." || token == ".." || token.contains('/') {
             return None;
@@ -1387,13 +1385,24 @@ mod tests {
     // Stand-in Linux sysfs/mountinfo harness
     // -----------------------------------------------------------------------
 
-    #[derive(Default)]
     struct FakeLinuxSys {
         mountinfo: Result<String, io::ErrorKind>,
         canonical: HashMap<PathBuf, PathBuf>,
         dev_nodes: HashMap<PathBuf, (u32, u32)>,
         blocks: HashMap<(u32, u32), BlockDeviceInfo>,
         btrfs_siblings: HashMap<(u32, u32), SysRead<Vec<(u32, u32)>>>,
+    }
+
+    impl Default for FakeLinuxSys {
+        fn default() -> Self {
+            Self {
+                mountinfo: Ok(String::new()),
+                canonical: HashMap::new(),
+                dev_nodes: HashMap::new(),
+                blocks: HashMap::new(),
+                btrfs_siblings: HashMap::new(),
+            }
+        }
     }
 
     impl FakeLinuxSys {
