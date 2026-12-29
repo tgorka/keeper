@@ -11,8 +11,8 @@
 //!   stacks over LUKS / `dm-crypt`, and data directories mounted on another
 //!   disk.
 //! - **macOS:** queries `/bin/df -P`, `/usr/bin/fdesetup status` (boot volume),
-//!   and `/usr/sbin/diskutil info` / `diskutil apfs list` (non-boot volumes),
-//!   all unprivileged and time-bounded.
+//!   and `/usr/sbin/diskutil info` (non-boot volumes), all unprivileged and
+//!   time-bounded.
 //! - **Windows:** queries the unprivileged Windows Shell property
 //!   `System.Volume.BitLockerProtection` for the volume root containing the
 //!   data directory (never `manage-bde`, which requires Administrator), time-
@@ -319,20 +319,30 @@ fn save_state(data_dir: &std::path::Path, state: &DiskEncryptionState) -> std::i
     std::fs::create_dir_all(data_dir)?;
     let tmp_path = data_dir.join(STATE_TMP_FILE);
     let final_path = data_dir.join(STATE_FILE);
-    if std::fs::symlink_metadata(&tmp_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to write disk encryption state through a symbolic link",
-        ));
+    match std::fs::symlink_metadata(&tmp_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write disk encryption state through a symbolic link",
+            ));
+        }
+        Ok(_) => {
+            // Remove any stale staged file so `create_new(true)` creates a
+            // fresh 0o600 file rather than inheriting older permissions.
+            std::fs::remove_file(&tmp_path)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let bytes = serde_json::to_vec(state)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
     }
     let mut file = opts.open(&tmp_path)?;
     file.write_all(&bytes)?;
@@ -384,14 +394,39 @@ fn probe_current_os(data_dir: &std::path::Path) -> DiskEncryptionStatus {
 }
 
 /// Canonicalize `path`, or its nearest existing ancestor if `path` has not been
-/// created yet.
-#[cfg(any(desktop, test))]
+/// created yet. Follows dangling symlinks before popping so a pre-created link
+/// pointing onto another disk resolves to that target's mount rather than the
+/// link's parent directory.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 fn canonicalize_existing(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 16;
+
     let mut current = path.to_path_buf();
+    let mut symlink_hops = 0;
     loop {
         match std::fs::canonicalize(&current) {
             Ok(resolved) => return Ok(resolved),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&current)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    if symlink_hops >= MAX_SYMLINK_HOPS {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "too many symbolic links while resolving data directory",
+                        ));
+                    }
+                    symlink_hops += 1;
+                    let target = std::fs::read_link(&current)?;
+                    current = if target.is_absolute() {
+                        target
+                    } else if let Some(parent) = current.parent() {
+                        parent.join(target)
+                    } else {
+                        target
+                    };
+                    continue;
+                }
                 if !current.pop() {
                     return Err(error);
                 }
@@ -461,11 +496,12 @@ fn run_command_with_timeout(
 #[cfg(any(target_os = "linux", test))]
 mod linux {
     use std::collections::{HashMap, HashSet};
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
 
-    use super::{canonicalize_existing, DiskEncryptionStatus};
+    use super::DiskEncryptionStatus;
 
     /// Maximum depth when walking `/sys/dev/block/<maj>:<min>/slaves/`.
     const MAX_SLAVE_DEPTH: usize = 32;
@@ -491,6 +527,7 @@ mod linux {
         pub(crate) loop_backing_file: SysRead<String>,
     }
 
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     impl BlockDeviceInfo {
         fn unreadable() -> Self {
             Self {
@@ -514,12 +551,14 @@ mod linux {
     }
 
     /// Real Linux sysfs/procfs reader, also constructible over a temp tree in tests.
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     pub(crate) struct SysfsReader {
         proc_mountinfo: PathBuf,
         sys_root: PathBuf,
         dev_nodes: HashMap<PathBuf, (u32, u32)>,
     }
 
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     impl SysfsReader {
         #[cfg(target_os = "linux")]
         pub(crate) fn system() -> Self {
@@ -544,13 +583,14 @@ mod linux {
         }
     }
 
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     impl LinuxSys for SysfsReader {
         fn read_mountinfo(&self) -> io::Result<String> {
             fs::read_to_string(&self.proc_mountinfo)
         }
 
         fn canonicalize_existing(&self, path: &Path) -> io::Result<PathBuf> {
-            canonicalize_existing(path)
+            super::canonicalize_existing(path)
         }
 
         fn block_dev_of_path(&self, path: &Path) -> io::Result<Option<(u32, u32)>> {
@@ -608,15 +648,28 @@ mod linux {
 
         fn btrfs_sibling_devices(&self, dev: (u32, u32)) -> SysRead<Vec<(u32, u32)>> {
             let btrfs_root = self.sys_root.join("fs").join("btrfs");
-            let Ok(entries) = fs::read_dir(&btrfs_root) else {
-                return SysRead::NotFound;
+            let entries = match fs::read_dir(&btrfs_root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return SysRead::NotFound,
+                Err(_) => return SysRead::Unreadable,
             };
-            for entry in entries.flatten() {
+            let mut saw_unreadable = false;
+            let mut saw_any_uuid_devices = false;
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    saw_unreadable = true;
+                    continue;
+                };
                 let devices_dir = entry.path().join("devices");
                 let dev_entries = match fs::read_dir(&devices_dir) {
                     Ok(entries) => entries,
-                    Err(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        saw_unreadable = true;
+                        continue;
+                    }
                 };
+                saw_any_uuid_devices = true;
                 let mut found = Vec::new();
                 let mut incomplete = false;
                 for dev_entry in dev_entries {
@@ -639,11 +692,19 @@ mod linux {
                         SysRead::Found(found)
                     };
                 }
+                if incomplete {
+                    saw_unreadable = true;
+                }
             }
-            SysRead::NotFound
+            if saw_unreadable || saw_any_uuid_devices {
+                SysRead::Unreadable
+            } else {
+                SysRead::NotFound
+            }
         }
     }
 
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     fn read_sys_trimmed(path: &Path) -> SysRead<String> {
         match fs::read_to_string(path) {
             Ok(text) => SysRead::Found(text.trim().to_owned()),
@@ -652,6 +713,7 @@ mod linux {
         }
     }
 
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     fn read_sys_slaves(slaves_dir: &Path) -> SysRead<Vec<(u32, u32)>> {
         let entries = match fs::read_dir(slaves_dir) {
             Ok(entries) => entries,
@@ -674,6 +736,7 @@ mod linux {
         SysRead::Found(out)
     }
 
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     fn read_sys_partition_parent(canonical: &Path) -> SysRead<(u32, u32)> {
         match fs::symlink_metadata(canonical.join("partition")) {
             Ok(_) => {}
@@ -1131,8 +1194,8 @@ mod macos {
         DiskEncryptionStatus::Unknown
     }
 
-    /// Parse `/usr/sbin/diskutil info <target>` or `diskutil apfs list <target>`
-    /// output for a non-boot volume's encryption flag.
+    /// Parse `/usr/sbin/diskutil info <target>` output for a non-boot volume's
+    /// encryption flag.
     pub(crate) fn parse_diskutil_encryption(output: &str) -> DiskEncryptionStatus {
         for line in output.lines() {
             let Some((raw_key, raw_val)) = line.split_once(':') else {
@@ -1143,6 +1206,12 @@ mod macos {
                 continue;
             }
             let val = raw_val.trim().to_ascii_lowercase();
+            if val.contains("converting")
+                || val.contains("encrypting")
+                || val.contains("decrypting")
+            {
+                return DiskEncryptionStatus::Unknown;
+            }
             if val == "yes" || val.starts_with("yes ") || val.starts_with("yes(") {
                 return DiskEncryptionStatus::Encrypted;
             }
@@ -1186,21 +1255,9 @@ mod macos {
                 parse_fdesetup_status(&out)
             });
         }
-        if let Some(info_out) = run_command_with_timeout(
-            Command::new("/usr/sbin/diskutil")
-                .arg("info")
-                .arg(&mount.filesystem),
-            TIMEOUT,
-        ) {
-            let status = parse_diskutil_encryption(&info_out);
-            if status != DiskEncryptionStatus::Unknown {
-                return status;
-            }
-        }
         run_command_with_timeout(
             Command::new("/usr/sbin/diskutil")
-                .arg("apfs")
-                .arg("list")
+                .arg("info")
                 .arg(&mount.filesystem),
             TIMEOUT,
         )
@@ -1238,9 +1295,10 @@ mod windows {
     }
 
     /// Map the Windows Shell `System.Volume.BitLockerProtection` integer code:
-    /// - `1` (On), `3` (Encrypting), `5` (Suspended / encrypted on disk) -> `Encrypted`
-    /// - `2` (Off), `6` (Off / waiting for activation without user key) -> `NotEncrypted`
-    /// - `0`, `4` (Decrypting), or any other / unparseable value -> `Unknown`
+    /// - `1` (On), `5` (Suspended / encrypted on disk), `6` (On, Locked) -> `Encrypted`
+    /// - `2` (Off) -> `NotEncrypted`
+    /// - `3` (Encrypting), `4` (Decrypting), `0`, `7`, `8` (waiting for
+    ///   activation / unknown), or any other / unparseable value -> `Unknown`
     pub(crate) fn parse_bitlocker_protection(output: &str) -> DiskEncryptionStatus {
         let line = output
             .lines()
@@ -1248,8 +1306,8 @@ mod windows {
             .find(|line| !line.is_empty())
             .unwrap_or("");
         match line.parse::<u32>() {
-            Ok(1 | 3 | 5) => DiskEncryptionStatus::Encrypted,
-            Ok(2 | 6) => DiskEncryptionStatus::NotEncrypted,
+            Ok(1 | 5 | 6) => DiskEncryptionStatus::Encrypted,
+            Ok(2) => DiskEncryptionStatus::NotEncrypted,
             _ => DiskEncryptionStatus::Unknown,
         }
     }
@@ -1479,6 +1537,13 @@ mod tests {
         assert_eq!(notice.id, "disk-encryption:1");
         assert_eq!(notice.title, NOTICE_TITLE);
         assert!(notice.detail.contains("LUKS"));
+
+        // Generic OS guidance (`OsFamily::Other`) stays plain and accurate.
+        let generic = build_notice(1, OsFamily::Other);
+        assert!(generic.detail.contains("disk encryption"));
+        assert!(!generic.detail.contains("LUKS"));
+        assert!(!generic.detail.contains("FileVault"));
+        assert!(!generic.detail.contains("BitLocker"));
     }
 
     #[test]
@@ -1615,7 +1680,8 @@ mod tests {
     #[test]
     fn linux_btrfs_on_luks_resolves_anonymous_device_via_mount_source() {
         let mut sys = FakeLinuxSys::with_mountinfo(
-            "27 1 0:38 /@home /home rw,relatime shared:1 - btrfs /dev/mapper/cryptroot rw,subvol=/@home\n",
+            "27 1 0:38 /@home /home rw,relatime shared:1 \
+             - btrfs /dev/mapper/cryptroot rw,subvol=/@home\n",
         );
         sys.add_dev_node("/dev/mapper/cryptroot", (254, 0));
         sys.add_dm(
@@ -1650,7 +1716,8 @@ mod tests {
     fn linux_lvm_on_luks_and_btrfs_on_lvm_on_luks_are_encrypted() {
         let mut sys = FakeLinuxSys::with_mountinfo(
             "25 1 254:1 / / rw,relatime shared:1 - ext4 /dev/mapper/vg0-root rw\n\
-             28 25 0:42 /@home /home rw,relatime shared:2 - btrfs /dev/mapper/vg0-home rw,subvol=/@home\n",
+             28 25 0:42 /@home /home rw,relatime shared:2 \
+             - btrfs /dev/mapper/vg0-home rw,subvol=/@home\n",
         );
         sys.add_dev_node("/dev/mapper/vg0-home", (254, 2));
         sys.add_plain_disk((259, 0), "nvme0n1");
@@ -1938,7 +2005,10 @@ mod tests {
         let mountinfo_path = root.path().join("mountinfo");
         std::fs::write(
             &mountinfo_path,
-            format!("27 1 0:38 /@data {mount_point} rw,relatime shared:1 - btrfs /dev/mapper/vg0-lv0 rw\n"),
+            format!(
+                "27 1 0:38 /@data {mount_point} rw,relatime shared:1 \
+                 - btrfs /dev/mapper/vg0-lv0 rw\n"
+            ),
         )
         .expect("write mountinfo");
 
@@ -1946,10 +2016,179 @@ mod tests {
         dev_nodes.insert(PathBuf::from("/dev/mapper/vg0-lv0"), (254, 1));
         let reader = SysfsReader::with_roots(mountinfo_path, sys_root, dev_nodes);
 
-        // Even if the final leaf directory hasn't been created yet, ancestor canonicalization works.
+        // Even if the leaf directory does not exist yet, ancestor canonicalization works.
         assert_eq!(
             probe_with(&reader, &data_dir.join("not-created-yet")),
             DiskEncryptionStatus::Encrypted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_sysfs_reader_checks_multiple_btrfs_filesystems_and_fails_closed() {
+        use std::os::unix::fs::symlink;
+
+        use super::linux::SysfsReader;
+
+        let root = tempfile::tempdir().expect("temp sysfs root");
+        let enc_dir = root.path().join("mnt-enc").join("keeper");
+        let mix_dir = root.path().join("mnt-mix").join("keeper");
+        let stale_dir = root.path().join("mnt-stale").join("keeper");
+        std::fs::create_dir_all(&enc_dir).expect("create enc dir");
+        std::fs::create_dir_all(&mix_dir).expect("create mix dir");
+        std::fs::create_dir_all(&stale_dir).expect("create stale dir");
+        let enc_mp = std::fs::canonicalize(root.path().join("mnt-enc"))
+            .expect("canon enc")
+            .to_str()
+            .expect("utf-8")
+            .to_owned();
+        let mix_mp = std::fs::canonicalize(root.path().join("mnt-mix"))
+            .expect("canon mix")
+            .to_str()
+            .expect("utf-8")
+            .to_owned();
+        let stale_mp = std::fs::canonicalize(root.path().join("mnt-stale"))
+            .expect("canon stale")
+            .to_str()
+            .expect("utf-8")
+            .to_owned();
+
+        let sys_root = root.path().join("sys");
+        let dev_block = sys_root.join("dev/block");
+        std::fs::create_dir_all(&dev_block).expect("dev/block");
+
+        // Three LUKS devices (dm-0, dm-1, dm-2) + one plain partition (sdb1 under sdb).
+        for (idx, uuid) in [
+            (0u32, "CRYPT-LUKS2-fs1-a"),
+            (1u32, "CRYPT-LUKS2-fs1-b"),
+            (2u32, "CRYPT-LUKS2-fs2-a"),
+            (9u32, "CRYPT-LUKS2-stale"),
+        ] {
+            let dm = sys_root.join(format!("devices/virtual/block/dm-{idx}"));
+            std::fs::create_dir_all(dm.join("dm")).expect("dm dir");
+            std::fs::create_dir_all(dm.join("slaves")).expect("slaves dir");
+            std::fs::write(dm.join("dev"), format!("254:{idx}\n")).expect("dm dev");
+            std::fs::write(dm.join("dm/uuid"), format!("{uuid}\n")).expect("dm uuid");
+            symlink(&dm, dev_block.join(format!("254:{idx}"))).expect("dm block link");
+        }
+
+        let sdb = sys_root.join("devices/pci0/block/sdb");
+        let sdb1 = sdb.join("sdb1");
+        std::fs::create_dir_all(sdb.join("slaves")).expect("sdb slaves");
+        std::fs::write(sdb.join("dev"), "8:16\n").expect("sdb dev");
+        std::fs::create_dir_all(&sdb1).expect("sdb1 dir");
+        std::fs::write(sdb1.join("dev"), "8:17\n").expect("sdb1 dev");
+        std::fs::write(sdb1.join("partition"), "1\n").expect("sdb1 partition");
+        symlink(&sdb, dev_block.join("8:16")).expect("8:16 link");
+        symlink(&sdb1, dev_block.join("8:17")).expect("8:17 link");
+
+        // Real kernels expose `/sys/fs/btrfs/features` with no `devices/` subdir.
+        std::fs::create_dir_all(sys_root.join("fs/btrfs/features")).expect("btrfs features");
+
+        // Filesystem 1: all-LUKS (dm-0 + dm-1).
+        let fs1_devs = sys_root.join("fs/btrfs/11111111-1111-1111-1111-111111111111/devices");
+        std::fs::create_dir_all(&fs1_devs).expect("fs1 devices");
+        symlink(
+            sys_root.join("devices/virtual/block/dm-0"),
+            fs1_devs.join("dm-0"),
+        )
+        .expect("fs1 dm-0");
+        symlink(
+            sys_root.join("devices/virtual/block/dm-1"),
+            fs1_devs.join("dm-1"),
+        )
+        .expect("fs1 dm-1");
+
+        // Filesystem 2: mixed LUKS (dm-2) + plain (sdb1).
+        let fs2_devs = sys_root.join("fs/btrfs/22222222-2222-2222-2222-222222222222/devices");
+        std::fs::create_dir_all(&fs2_devs).expect("fs2 devices");
+        symlink(
+            sys_root.join("devices/virtual/block/dm-2"),
+            fs2_devs.join("dm-2"),
+        )
+        .expect("fs2 dm-2");
+        symlink(&sdb1, fs2_devs.join("sdb1")).expect("fs2 sdb1");
+
+        let mountinfo_path = root.path().join("mountinfo");
+        std::fs::write(
+            &mountinfo_path,
+            format!(
+                "27 1 0:38 /@enc {enc_mp} rw,relatime - btrfs /dev/mapper/fs1-a rw\n\
+                 28 1 0:39 /@mix {mix_mp} rw,relatime - btrfs /dev/mapper/fs2-a rw\n\
+                 29 1 0:40 /@stale {stale_mp} rw,relatime - btrfs /dev/mapper/stale rw\n"
+            ),
+        )
+        .expect("write mountinfo");
+
+        let mut dev_nodes = HashMap::new();
+        dev_nodes.insert(PathBuf::from("/dev/mapper/fs1-a"), (254, 0));
+        dev_nodes.insert(PathBuf::from("/dev/mapper/fs2-a"), (254, 2));
+        dev_nodes.insert(PathBuf::from("/dev/mapper/stale"), (254, 9));
+        let reader = SysfsReader::with_roots(mountinfo_path, sys_root, dev_nodes);
+
+        assert_eq!(
+            probe_with(&reader, &enc_dir),
+            DiskEncryptionStatus::Encrypted
+        );
+        assert_eq!(
+            probe_with(&reader, &mix_dir),
+            DiskEncryptionStatus::NotEncrypted
+        );
+        // Stale mount_source (dm-9 absent from all mounted UUIDs) fails closed to Unknown.
+        assert_eq!(
+            probe_with(&reader, &stale_dir),
+            DiskEncryptionStatus::Unknown
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_existing_follows_dangling_symlink_and_save_state_hardens_tmp() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let root = tempfile::tempdir().expect("temp root");
+        let other_disk = root.path().join("other-disk");
+        std::fs::create_dir_all(&other_disk).expect("create other disk");
+        let canonical_other = std::fs::canonicalize(&other_disk).expect("canonical other");
+
+        // Pre-created dangling symlink pointing to a not-yet-created dir on another disk.
+        let dangling = root.path().join("data-link");
+        symlink(other_disk.join("keeper"), &dangling).expect("create dangling symlink");
+        assert_eq!(
+            canonicalize_existing(&dangling).expect("resolve dangling symlink"),
+            canonical_other
+        );
+
+        // Symlink loop terminates cleanly with an error instead of spinning.
+        let loop_a = root.path().join("loop-a");
+        let loop_b = root.path().join("loop-b");
+        symlink(&loop_b, &loop_a).expect("loop a");
+        symlink(&loop_a, &loop_b).expect("loop b");
+        assert!(canonicalize_existing(&loop_a).is_err());
+
+        // `save_state` removes any stale permissive `.tmp` and creates a fresh 0o600 file.
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+        let tmp = state_dir.join(STATE_TMP_FILE);
+        std::fs::write(&tmp, "stale").expect("seed stale tmp");
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod stale tmp");
+        save_state(&state_dir, &DiskEncryptionState::default()).expect("save state");
+        let mode = std::fs::metadata(state_dir.join(STATE_FILE))
+            .expect("stat state file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Symlink at `.tmp` is refused and never writes through to its target.
+        let victim = root.path().join("victim.txt");
+        std::fs::write(&victim, "untouched").expect("seed victim");
+        symlink(&victim, &tmp).expect("symlink tmp");
+        assert!(save_state(&state_dir, &DiskEncryptionState::default()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "untouched"
         );
     }
 
@@ -2024,6 +2263,18 @@ Filesystem   512-blocks      Used Available Capacity  Mounted on
             parse_diskutil_encryption(diskutil_corestorage),
             DiskEncryptionStatus::Encrypted
         );
+        for converting in [
+            "   FileVault:                 No (Converting)\n",
+            "   FileVault:                 Yes (Converting)\n",
+            "   Encrypted:                 Yes (Encrypting)\n",
+            "   Encrypted:                 No (Decrypting)\n",
+        ] {
+            assert_eq!(
+                parse_diskutil_encryption(converting),
+                DiskEncryptionStatus::Unknown,
+                "converting state {converting:?}"
+            );
+        }
         assert_eq!(
             parse_diskutil_encryption("   Device Identifier: disk5s1\n"),
             DiskEncryptionStatus::Unknown
@@ -2049,21 +2300,18 @@ Filesystem   512-blocks      Used Available Capacity  Mounted on
         assert_eq!(volume_root_from_path("relative\\path"), None);
         assert_eq!(volume_root_from_path("C:relative"), None);
 
-        for code in ["1\r\n", "3\n", " 5 "] {
+        for code in ["1\r\n", " 5 ", "6\n"] {
             assert_eq!(
                 parse_bitlocker_protection(code),
                 DiskEncryptionStatus::Encrypted,
                 "code {code:?}"
             );
         }
-        for code in ["2\r\n", "6\n"] {
-            assert_eq!(
-                parse_bitlocker_protection(code),
-                DiskEncryptionStatus::NotEncrypted,
-                "code {code:?}"
-            );
-        }
-        for code in ["0\n", "4\n", "7\n", "", "Access denied"] {
+        assert_eq!(
+            parse_bitlocker_protection("2\r\n"),
+            DiskEncryptionStatus::NotEncrypted
+        );
+        for code in ["0\n", "3\n", "4\n", "7\n", "8\n", "", "Access denied"] {
             assert_eq!(
                 parse_bitlocker_protection(code),
                 DiskEncryptionStatus::Unknown,
