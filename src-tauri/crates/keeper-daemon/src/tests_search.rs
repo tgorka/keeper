@@ -76,9 +76,10 @@ pub(crate) fn insert(replica: &rusqlite::Connection, table: &str, row: &Value) {
 }
 
 /// One drive `tg`: `notes/lease.md`, which has a node under the folder
-/// `Notes` of the graph, and `zapiski #1.txt`, which has none, and `more`.
+/// `Notes` of the graph, and `zapiski #1.txt`, which has none, and `more`,
+/// with its `files_domain` and `files_drive` units marked pulled.
 pub(crate) fn a_drive(replica: &Path, more: &[Value]) {
-    directory_synced(replica);
+    a_drive_unpulled(replica, more);
     let db = rusqlite::Connection::open(replica).expect("the replica");
     for scopes in [
         json!({"files_domain": DB}),
@@ -92,6 +93,13 @@ pub(crate) fn a_drive(replica: &Path, more: &[Value]) {
         )
         .expect("a drive unit");
     }
+}
+
+/// [`a_drive`] without seeding `files_domain`/`files_drive` in `_syncular_units`,
+/// for tests that seed unit states themselves or exercise arriving drives.
+pub(crate) fn a_drive_unpulled(replica: &Path, more: &[Value]) {
+    directory_synced(replica);
+    let db = rusqlite::Connection::open(replica).expect("the replica");
     insert(
         &db,
         "files_head",
