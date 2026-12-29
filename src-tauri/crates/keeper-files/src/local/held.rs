@@ -198,6 +198,10 @@ pub(crate) struct SeenRowSnapshot {
     pub(crate) size_bytes: i64,
     pub(crate) mtime_ns: String,
     pub(crate) inode: String,
+    /// Whether the server already held these bytes (from `materialized` before departure),
+    /// preserved so post-rejoin `look_at_rows` still recovers empty files and holds deleted ones.
+    #[serde(default)]
+    pub(crate) server_had: bool,
 }
 
 /// Serializable snapshot of a domain's post-stop hold state (`held`, `unsure`, `unwalked`, and
@@ -239,7 +243,12 @@ impl AfterStopSnapshot {
         for row in earlier.unsure {
             unsure.insert(row.entry_id.clone(), row);
         }
-        for row in std::mem::take(&mut self.unsure) {
+        for mut row in std::mem::take(&mut self.unsure) {
+            if let Some(prev) = unsure.get(&row.entry_id) {
+                if prev.content_id == row.content_id && prev.server_had {
+                    row.server_had = true;
+                }
+            }
             unsure.insert(row.entry_id.clone(), row);
         }
         self.unsure = unsure.into_values().collect();
@@ -762,6 +771,9 @@ impl LocalStore {
             )
             .and_then(|mut row| row.execute(params![self.server(), self.domain(), id]))
             .map_err(db_err)?;
+            tx.prepare_cached("DELETE FROM meta WHERE key = ?1")
+                .and_then(|mut row| row.execute(params![self.server_had_key(id)]))
+                .map_err(db_err)?;
         }
         for hold in holds {
             let file = &hold.file;
@@ -1168,6 +1180,30 @@ impl LocalStore {
         rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
+    fn server_had_key(&self, entry_id: &str) -> String {
+        format!("server_had:{}:{}:{entry_id}", self.server(), self.domain())
+    }
+
+    /// Whether a restored `unsure` row's bytes were already known to be on the server before
+    /// departure wiped `materialized`.
+    pub(crate) fn restored_server_had(
+        &self,
+        entry_id: &str,
+        content_id: &str,
+        inode: u64,
+    ) -> Result<bool, FilesError> {
+        let conn = self.conn()?;
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.server_had_key(entry_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(found.is_some_and(|saved| inode == 0 || saved == content_id))
+    }
+
     pub(super) fn after_stop_meta_prefixes(&self) -> [String; 5] {
         [
             format!("held_id:{}:{}:", self.server(), self.domain()),
@@ -1228,8 +1264,18 @@ impl LocalStore {
 
         let mut unsure_stmt = conn
             .prepare(
-                "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode \
-                 FROM unsure WHERE server = ?1 AND domain = ?2 ORDER BY drive, path",
+                "SELECT u.entry_id, u.drive, u.path, u.content_id, u.size_bytes, u.mtime_ns, u.inode, \
+                        (EXISTS ( \
+                            SELECT 1 FROM materialized AS m \
+                            WHERE m.server = u.server AND m.domain = u.domain AND m.entry_id = u.entry_id \
+                              AND (u.inode = '0' OR m.content_id = u.content_id) \
+                              AND NOT (m.local_origin <> 0 AND m.synced_at_ms IS NULL) \
+                        ) OR EXISTS ( \
+                            SELECT 1 FROM meta AS k \
+                            WHERE k.key = ('server_had:' || u.server || ':' || u.domain || ':' || u.entry_id) \
+                              AND (u.inode = '0' OR k.value = u.content_id) \
+                        )) AS server_had \
+                 FROM unsure AS u WHERE u.server = ?1 AND u.domain = ?2 ORDER BY u.drive, u.path",
             )
             .map_err(db_err)?;
         let unsure: Vec<SeenRowSnapshot> = unsure_stmt
@@ -1242,6 +1288,7 @@ impl LocalStore {
                     size_bytes: r.get(4)?,
                     mtime_ns: r.get(5)?,
                     inode: r.get(6)?,
+                    server_had: r.get::<_, i64>(7)? != 0,
                 })
             })
             .map_err(db_err)?
@@ -1296,6 +1343,8 @@ impl LocalStore {
         let same_run = !snap.run.is_empty() && super::boot::is(&snap.run);
         let prefixes = self.after_stop_meta_prefixes();
         let held_id_prefix = &prefixes[0];
+        let stop_dirid_prefix = &prefixes[2];
+        let stop_dirat_prefix = &prefixes[3];
         self.with_write(true, |conn| {
             let tx = to_write(conn)?;
             for row in &snap.held {
@@ -1360,6 +1409,16 @@ impl LocalStore {
                     ])
                 })
                 .map_err(db_err)?;
+                if row.server_had {
+                    tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")
+                        .and_then(|mut stmt| {
+                            stmt.execute(params![
+                                self.server_had_key(&row.entry_id),
+                                &row.content_id
+                            ])
+                        })
+                        .map_err(db_err)?;
+                }
             }
             for drive in &snap.unwalked {
                 tx.prepare_cached(
@@ -1377,7 +1436,16 @@ impl LocalStore {
                 } else {
                     key.clone()
                 };
-                tx.prepare_cached("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)")
+                // A reboot while left may have caused `note_run` to copy post-stop `dirid:`/`dirat:`
+                // into `stop_dirid:`/`stop_dirat:`; the laid-by snapshot carries the true pre-stop
+                // folder ids and must replace those shadowed keys.
+                let sql = if key.starts_with(stop_dirid_prefix) || key.starts_with(stop_dirat_prefix)
+                {
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)"
+                } else {
+                    "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)"
+                };
+                tx.prepare_cached(sql)
                     .and_then(|mut stmt| stmt.execute(params![restored_key, value]))
                     .map_err(db_err)?;
             }

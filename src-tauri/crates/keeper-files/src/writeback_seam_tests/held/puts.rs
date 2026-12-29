@@ -995,9 +995,9 @@ fn as_the_keeper_before_had_it(here: &Here) {
         .unwrap();
 }
 
-/// Meeting 1 (0.1 + laid-by): a file held "to check" after a stop stays held across
-/// `leave()` + reboot (including volume device renumbering and a rename while left) +
-/// `clear_left()`, and never goes up to the server unchecked.
+/// A file held "to check" after a stop stays held across `leave()` + reboot (including volume
+/// device renumbering and a rename while left) + `clear_left()`, and never goes up to the server
+/// unchecked.
 #[test]
 fn a_held_file_stays_held_across_leave_reboot_and_rejoin() {
     let mut here = Here::pinned(false);
@@ -1046,18 +1046,21 @@ fn a_held_file_stays_held_across_leave_reboot_and_rejoin() {
     crate::local::boot::seam::RENUMBERED.with(|r| r.set(0));
 }
 
-/// Meeting 1 (0.1 + laid-by, pre-look): if a domain leaves after a stop BEFORE the post-stop
-/// look finishes, both the uninspected rows (`unsure`/`unwalked`) and the waiting put are laid by;
-/// on rejoin the put stays held until the look inspects the torn file and finishes the walk.
+/// If a domain leaves after a stop before the post-stop look finishes, both the uninspected rows
+/// (`unsure`/`unwalked`, including server-had provenance for empty-file recovery) and the waiting
+/// put are laid by; on rejoin the put stays held until the look inspects torn/empty files and
+/// finishes the walk.
 #[test]
 fn an_unlooked_stop_and_waiting_put_stay_held_across_leave_and_rejoin() {
     let mut here = Here::pinned(false);
     let a = here.file("a.md", WHOLE);
+    let empty = here.file("e.md", WHOLE);
     let b = here.file("b.md", b"b");
     here.passes(2);
 
     let refused = here.refused("b.md", MINE);
     here.world.server.mend_validator();
+    fs::write(here.path("e.md"), b"").unwrap();
     here.cut("a.md", Left::Half);
 
     // Leave BEFORE running any pass: `unsure` and `unwalked` are still pending.
@@ -1079,10 +1082,14 @@ fn an_unlooked_stop_and_waiting_put_stay_held_across_leave_and_rejoin() {
     assert!(flushed[0].held, "restored put must wait for the look");
     assert!(asked.lock().unwrap().is_empty(), "nothing sent before look");
 
-    // Once passes run, `a.md` is caught and held (`Differs`), and `b.md`'s put goes out once.
+    // Once passes run, `a.md` is held (`Differs`), empty `e.md` recovers via preserved `server_had`
+    // provenance (`Back` with `WHOLE`), and `b.md`'s put goes out once.
     here.passes(4);
     assert_eq!(here.to_check(), ["a.md"]);
+    assert_eq!(here.back(), ["e.md"]);
+    assert_eq!(here.read("e.md").as_deref(), Some(WHOLE));
     assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+    assert_eq!(here.on_the_drive(&empty), Some(cid(WHOLE)));
     assert_eq!(here.on_the_drive(&b), Some(cid(MINE)));
     assert_eq!(here.queue(), Vec::new());
     let sent_mine: Vec<_> = asked
@@ -1095,10 +1102,10 @@ fn an_unlooked_stop_and_waiting_put_stay_held_across_leave_and_rejoin() {
     assert_eq!(sent_mine, [refused.request_id]);
 }
 
-/// Meeting 2 (0.1 + laid-by, sudden power loss while unsent work sits in `laid-by/`):
-/// both when cleanly left and when cut mid-`leave()` (`purge_pending`), the first start after
-/// the power cut inspects the folder before sending any restored put, holds torn files, and
-/// preserves a restored `Replace` put as a `last_copy` even though `leave()` wiped `seen`.
+/// Sudden power loss while unsent work sits in `laid-by/`: both when cleanly left and when cut
+/// mid-`leave()` (`purge_pending`), the first start after the power cut inspects the folder before
+/// sending any restored put, holds torn files, and preserves a restored `Replace` put as a
+/// `last_copy` even though `leave()` wiped `seen`.
 #[test]
 fn a_power_cut_while_waiting_in_laid_by_holds_and_protects_last_copy_on_rejoin() {
     // Sub-case A: cleanly left with a waiting Replace put in `laid-by/`, then sudden power cut.
@@ -1197,4 +1204,52 @@ fn a_power_cut_while_waiting_in_laid_by_holds_and_protects_last_copy_on_rejoin()
         assert_eq!(here.on_the_drive(&b), Some(cid(MINE)));
         assert_eq!(here.queue(), Vec::new());
     }
+}
+
+/// A restored `last_copy` entry is not forgotten by `forget_what_is_over()` while its waiting put
+/// still sits in `laid-by/` (for example after `restore_after_stop` succeeded and `puts_back`
+/// failed transiently before a later retry).
+#[test]
+fn last_copy_survives_flush_while_waiting_put_remains_laid_by() {
+    let mut here = Here::pinned(false);
+    let a = here.file("a.md", WHOLE);
+    here.passes(2);
+    here.refused("a.md", MINE);
+    here.cut("a.md", Left::Half);
+    here.passes(3);
+    assert_eq!(
+        here.dev.files.local.last_copies().unwrap(),
+        std::collections::HashSet::from([(a.clone(), cid(MINE))])
+    );
+
+    let layout = Layout::under(here.dev._state.path());
+    crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+    // Simulate `restore_after_stop` succeeding while `puts_back` failed transiently:
+    // put stays in `laid-by/`, `last_copy` is restored in SQLite, and `left` clears.
+    let store =
+        crate::local::LocalStore::open(&layout.local_db, "http://stand-in", DOMAIN).unwrap();
+    crate::local::laid_by::LaidBy::of_store(&layout, &store)
+        .restore_after_stop(&store)
+        .unwrap();
+    store.clear_left().unwrap();
+    here.restart();
+    assert!(here.queue().is_empty(), "put still sits in laid-by");
+
+    here.dev.files.flush_for_sync(true).unwrap();
+    assert_eq!(
+        here.dev.files.local.last_copies().unwrap(),
+        std::collections::HashSet::from([(a.clone(), cid(MINE))]),
+        "forget_what_is_over must preserve last_copy while put sits in laid-by"
+    );
+
+    // Once the put returns via fast-path `clear_left`, finishes, and leaves the queue,
+    // `last_copy` clears normally.
+    crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+    here.world.server.mend_validator();
+    for _ in 0..4 {
+        here.later(60 * MINUTE);
+        here.pass();
+    }
+    assert_eq!(here.queue(), Vec::new());
+    assert!(here.dev.files.local.last_copies().unwrap().is_empty());
 }

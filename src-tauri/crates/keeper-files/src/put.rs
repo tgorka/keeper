@@ -1341,9 +1341,14 @@ impl Files {
             return Ok(());
         }
         let waiting = self.queue.load_raw()?;
-        for copy in &last_copies {
-            if !waiting.iter().any(|put| put.as_copy() == *copy) {
-                self.local.forget_last_copy(copy)?;
+        let laid = crate::local::laid_by::LaidBy::of_store(&self.layout, &self.local);
+        if let Ok(laid_waiting) = laid.load_laid_queue() {
+            for copy in &last_copies {
+                if !waiting.iter().any(|put| put.as_copy() == *copy)
+                    && !laid_waiting.iter().any(|put| put.as_copy() == *copy)
+                {
+                    self.local.forget_last_copy(copy)?;
+                }
             }
         }
         let is_in = |id: &str| waiting.iter().any(|put| put.request_id == id);

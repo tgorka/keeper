@@ -1656,7 +1656,7 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
         && store.fence_pending()?.is_none()
         && store.left()?.is_none()
     {
-        if laid_by.is_there() {
+        if laid_by.path_exists() {
             // It could not all be given back before, or somebody late laid it by since.
             // Match initial rejoin: a storage failure in `laid-by/` must never lock the person
             // out of an already-open domain.
@@ -1684,6 +1684,10 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
     } else {
         store.departures()?
     };
+    // Restore and durably retire (or mark bound drives unwalked and quarantine if malformed) any
+    // laid-by post-stop hold snapshot BEFORE clearing `left`, independently of late queue/draft
+    // handling, so a domain never opens fail-open without its post-stop holds.
+    laid_by.restore_after_stop(store)?;
     // The domain is the person's again, and what they wrote before goes out like any other work of
     // theirs. A failure keeps nobody out of the domain: it stays laid by until the next time.
     let given_back = (|| {

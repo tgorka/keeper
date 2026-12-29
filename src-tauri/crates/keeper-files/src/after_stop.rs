@@ -1032,11 +1032,12 @@ impl Files {
 
     /// Whether the server had the bytes the file of `was` held.
     fn server_had(&self, was: &Seen) -> Result<bool, FilesError> {
-        let row = self.local.row(&was.entry_id)?;
-        Ok(row.is_some_and(|row| {
-            (was.inode == 0 || row.content_id == was.content_id)
-                && !(row.local_origin && row.synced_at_ms.is_none())
-        }))
+        if let Some(row) = self.local.row(&was.entry_id)? {
+            return Ok((was.inode == 0 || row.content_id == was.content_id)
+                && !(row.local_origin && row.synced_at_ms.is_none()));
+        }
+        self.local
+            .restored_server_had(&was.entry_id, &was.content_id, was.inode)
     }
 
     /// Take the empty file at `path` away, if nobody has it open and it is still the same,

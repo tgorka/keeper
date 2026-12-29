@@ -695,6 +695,7 @@ impl LocalStore {
             "stop_dirat",
             "held_id",
             "last_copy",
+            "server_had",
         ];
         for key in keys {
             let key = key.map_err(db_err)?;
@@ -1007,6 +1008,7 @@ impl LocalStore {
             format!("held_id:{}:{}:", self.server, self.domain),
             format!("last_copy:{}:{}:", self.server, self.domain),
             format!("own_save:{}:{}:", self.server, self.domain),
+            format!("server_had:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -1977,8 +1979,10 @@ impl LocalStore {
     /// cut — at `generation`. In one transaction `generation` replaces any
     /// recorded one, the marker identity goes until
     /// [`Self::set_marker_identity`] records the new marker's, and `drive`'s
-    /// `seen` rows go (no delete follows from a baseline older than the
-    /// binding). `false`, changing nothing, when the binding is complete.
+    /// `seen` rows go except those backing active `unsure` entries so the
+    /// post-stop look still inspects them against disk (no delete follows from
+    /// a baseline older than the binding). `false`, changing nothing, when the
+    /// binding is complete.
     ///
     /// # Errors
     ///
