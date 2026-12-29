@@ -5,7 +5,7 @@
  * Escape and the way back unwind the innermost first: the open state, then the list. The list keeps its row
  * and its scroll while a state is open.
  */
-import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useRef, useState, useSyncExternalStore } from "react";
 import type { HostLayout } from "@/components/a2ui/surface-host";
 import { onOwnerChange, principalEpoch } from "@/lib/keeperbook/session/principal";
 import { cn } from "@/lib/utils";
@@ -57,12 +57,8 @@ export default function SavedPane(props: StatesProps) {
   const { surfaceId, title, view, states, onView, onClose, onNotice, gate } = props;
   /** The row the list goes back to. */
   const [at, setAt] = useState<string | null>(null);
-  /** Bumps when who is signed in changes (startup settle, re-sign-in, switch, rotation) so SaveForm starts anew. */
-  const [ownerEpoch, setOwnerEpoch] = useState(principalEpoch);
-  useEffect(() => {
-    setOwnerEpoch(principalEpoch());
-    return onOwnerChange(() => setOwnerEpoch(principalEpoch()));
-  }, []);
+  /** Bumps on credential rotation (`clientId` change) for the same person so SaveForm starts anew. */
+  const ownerEpoch = useSyncExternalStore(onOwnerChange, principalEpoch);
   const listed = useRef<HTMLDivElement>(null);
   const back = useCallback(() => {
     if (view.kind === "read") onView({ kind: "list" });

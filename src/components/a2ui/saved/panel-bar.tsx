@@ -7,11 +7,21 @@
  * never in it; while it lies over the drawing nothing under it can be reached.
  */
 import { ChevronDown, ChevronUp } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
 import { BAR_CLASS, type PanelBarProps } from "@/components/a2ui/surface-host";
 import { Button } from "@/components/ui/button";
+import { onPrincipal, principalNow } from "@/lib/keeperbook/session/principal";
 import { shownName } from "@/lib/stores/a2ui/saved-names";
 import { savedIn } from "@/lib/stores/a2ui/saved-states";
 import { unsentOf } from "@/lib/stores/a2ui/unsent";
@@ -78,14 +88,17 @@ function subjectOf(drives: readonly DriveGroup[]): PanelSubject | null {
   return { title: shownName(one.folder.split("/").pop() ?? ""), link: one.link };
 }
 
-export default function PanelBar({
-  surfaceId,
-  name,
-  layout,
-  stage,
-  onCover,
-  dismiss,
-}: PanelBarProps) {
+/**
+ * Keyed by the signed-in person (`onPrincipal`): when another person or nobody is signed in, the entire bar
+ * with everything it opened (form, list, open state, notice) is taken down and begins anew. A different
+ * sign-in of the same person (`clientId` rotation) keeps the same principal and does not tear it down.
+ */
+export default function PanelBar(props: PanelBarProps) {
+  const who = useSyncExternalStore(onPrincipal, principalNow);
+  return <PanelBarForPerson key={who ?? ""} {...props} />;
+}
+
+function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }: PanelBarProps) {
   const entry = useA2uiSurfaceEntry(a2uiApp(), surfaceId);
   const [view, setView] = useState<SavedView | null>(null);
   const [notice, say] = useNotice();

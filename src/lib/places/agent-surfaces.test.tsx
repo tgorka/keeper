@@ -1389,14 +1389,17 @@ describe("Ask about this…", () => {
     releaseBen();
   });
 
-  it("clears the previous person's drive list and Ask about this… immediately on direct switch and sign-out", async () => {
+  it("tears down the bar, open state and Ask about this… immediately on direct switch and sign-out on the stone", async () => {
     asked.mockResolvedValue(true);
     const { drive } = await saved(true);
     expect(askable()).not.toBeNull();
     await press(/^Saved states/);
-    expect(await screen.findByRole("button", { name: /^First sweep/ })).toBeInTheDocument();
+    await act(async () =>
+      fireEvent.click(await screen.findByRole("button", { name: /^First sweep/ })),
+    );
+    await screen.findByText("Read only");
 
-    // Direct Ann -> Ben switch with Ben's reload gated: Ann's list and Ask about this… vanish immediately.
+    // Direct Ann -> Ben switch with Ben's reload gated: Ann's open SavedRead, list and Ask about this… vanish immediately.
     let releaseBen!: () => void;
     const benGate = new Promise<void>((resolve) => {
       releaseBen = resolve;
@@ -1410,14 +1413,19 @@ describe("Ask about this…", () => {
       },
     } as typeof drive.client);
     act(() => setPrincipalForTest("ben"));
+    expect(screen.queryByText("Read only")).toBeNull();
     expect(screen.queryByRole("button", { name: /^First sweep/ })).toBeNull();
     expect(askable()).toBeNull();
     releaseBen();
-    expect(await screen.findByRole("button", { name: /^First sweep/ })).toBeInTheDocument();
     await waitFor(() => expect(askable()).not.toBeNull());
+    // Ben's bar starts closed; opening Saved states shows Ben's own list.
+    expect(screen.queryByRole("button", { name: /^First sweep/ })).toBeNull();
+    await press(/^Saved states/);
+    expect(await screen.findByRole("button", { name: /^First sweep/ })).toBeInTheDocument();
 
-    // Sign-out clears Ask about this… and link on open drives too.
+    // Sign-out tears down the bar and clears Ask about this… too.
     act(() => setPrincipalForTest(null));
+    expect(screen.queryByRole("button", { name: /^First sweep/ })).toBeNull();
     expect(askable()).toBeNull();
   });
 });

@@ -34,6 +34,7 @@ import {
   type MemoryDomain,
   type MemoryDrive,
 } from "@/lib/stores/a2ui/memory-drive";
+import { setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
 import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
 import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
@@ -49,11 +50,14 @@ import {
   BIRDS_ID,
   BIRDS_TITLE,
   birds,
-  HARBOR,
-  MARSH,
+  HARBOR as FIXTURE_HARBOR,
+  MARSH as FIXTURE_MARSH,
 } from "../../../../dev/a2ui-saved-fixture";
 import { saveStateCommand } from "./commands";
 import { UNHEARD_SENTENCE } from "./panel-bar";
+
+const HARBOR: MemoryDomain = { ...FIXTURE_HARBOR, hasGraph: false };
+const MARSH: MemoryDomain = { ...FIXTURE_MARSH, hasGraph: false };
 
 const NOTE = "Two egrets flew back over the reeds.";
 
@@ -132,6 +136,7 @@ const saveNamed = async (name: string) => {
 };
 
 beforeEach(() => {
+  setPrincipalForTest("ann");
   resetPanelsStoreForTest();
   forgetFoldersForTest();
   forgetSavesForTest();
@@ -142,6 +147,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setPrincipalForTest(null);
   resetA2uiAppForTest();
   resetCoreClientForTest();
 });

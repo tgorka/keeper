@@ -18,7 +18,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
 vi.mock("@/lib/stores/wire-reach", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/stores/wire-reach")>()),
   readWireReach: async () =>
-    ["harbor", "marshwatch"].map((domain) => ({
+    ["harbor", "marshwatch", "annvault", "benvault"].map((domain) => ({
       server: "https://hq.example.org",
       domain,
       listed: true,
@@ -26,6 +26,7 @@ vi.mock("@/lib/stores/wire-reach", async (importOriginal) => ({
 }));
 
 import { KEEPER_GRAPH_CATALOG_ID } from "@/components/a2ui/graph-catalog-api";
+import { AgentSlot } from "@/components/graph-journey/agent-slot";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import { Toaster } from "@/components/ui/sonner";
@@ -45,8 +46,12 @@ import {
   createMemoryA2uiTransport,
   type MemoryA2uiTransport,
 } from "@/lib/stores/a2ui-memory-transport";
+import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import registry from "../../../../catalogue/shell-registry.json";
 import {
   BIRDS_COMPONENTS,
   BIRDS_ID,
@@ -56,7 +61,8 @@ import {
   MARSH,
 } from "../../../../dev/a2ui-saved-fixture";
 import { savedStatesCommand } from "./commands";
-import { forgetFollowUpsForTest, usePanelStates } from "./use-panel-states";
+import { sayBeside, sayLate, sayOver } from "./say";
+import { forgetFollowUpsForTest, rowLink, usePanelStates } from "./use-panel-states";
 
 const REEDS = "01JQ0KF0000000000000000001";
 const TIDES = "01JQ0KF0000000000000000002";
@@ -67,7 +73,7 @@ let drive: MemoryDrive;
 let graph: MemoryGraph;
 
 /** A window over the one drive and the one graph of `domain`. */
-function world(domain = HARBOR) {
+function world(domain = HARBOR, slot?: string) {
   store = createMemoryA2uiTransport();
   drive = createMemoryDrive([domain]);
   graph = createMemoryGraph(drive, domain.name);
@@ -82,6 +88,7 @@ function world(domain = HARBOR) {
   store.agent.upsert(BIRDS_ID, {
     ...{ title: BIRDS_TITLE, state: birds(2, 1, 8), catalogId: KEEPER_GRAPH_CATALOG_ID },
     components: [...drawn, { id: "named_nodes", component: "NodeList", nodes }],
+    ...(slot !== undefined && { slot }),
   });
   graph.add({ id: REEDS, title: "Reed beds" });
 }
@@ -285,12 +292,12 @@ describe("a saved panel in the graph, through the window", () => {
       },
     } as typeof graph.client);
     await strip();
-    // Nothing ran while nobody was known: only the initial reload (no follow-up reload), no node, cookie intact.
+    // Nothing ran while nobody was known: no drive read, no follow-up, no node, cookie intact.
     await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(domainReads).toBe(1);
+    expect(domainReads).toBe(0);
     expect(nodeOf("Dawn")).toBeUndefined();
     expect(document.cookie).toContain(REEDS);
-    // Mirrors settle to Ann: follow-up runs once and creates the node with Ann's owed edges.
+    // Mirrors settle to Ann: bar mounts anew for Ann, follow-up runs once and creates the node with Ann's owed edges.
     act(() => setPrincipalForTest("ann"));
     await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
     await waitFor(() => expect(graph.links).toHaveLength(2));
@@ -980,11 +987,8 @@ describe("a saved panel in the graph, through the window", () => {
     expect(nodeOf("SecretDawn")).toBeUndefined();
     expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
 
-    // Also when askAgain finds the file saved after Ann -> Ben switch: Ben gets no notice, page, node, or owed entry,
-    // and Ann's OpenSave is not cleared by letSaveBe(). Close Ben's remounted form first, switch to Ann and let
-    // onPrincipal("ann")'s reload settle, then arm the files.ls gate right before reopening SaveForm.
-    const bar = screen.getByRole("group", { name: "This panel’s state" });
-    await press("Save state", bar);
+    // Also when askAgain finds the file saved after Ann -> Ben switch: Ben's bar is already closed; switch back to
+    // Ann, let reload settle, arm files.ls gate right before reopening SaveForm, then switch Ann -> Ben mid-lookFor.
     drive.flush();
     act(() => setPrincipalForTest("ann"));
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -1003,7 +1007,7 @@ describe("a saved panel in the graph, through the window", () => {
         return orig(op as never, input as never);
       },
     } as typeof graph.client);
-    await press("Save state", bar);
+    await press("Save state");
     await waitFor(() => expect(enteredLs2).toBe(true));
     act(() => setPrincipalForTest("ben"));
     releaseLs2();
@@ -1014,8 +1018,7 @@ describe("a saved panel in the graph, through the window", () => {
     );
     expect(nodeOf("SecretDawn")).toBeUndefined();
     expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
-    // Close Ben's form before checking that Ann's OpenSave was not prematurely cleared by letSaveBe().
-    await press("Save state", bar);
+    // Ann's OpenSave was not prematurely cleared by letSaveBe() after switching to Ben.
     act(() => setPrincipalForTest("ann"));
     expect(saveOnItsWay(BIRDS_ID)).toMatchObject({ open: { name: "SecretDawn" } });
   });
@@ -1159,46 +1162,40 @@ describe("a saved panel in the graph, through the window", () => {
     // Wait until Harbor's folderOf has finished panelOf() -> shown() -> owedOf() (nodeFollows: true) while Cove pauses.
     await Promise.all([harborDone, coveEntered]);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    // Sign out before the in-flight reload() resolves: onPrincipal(null) clears FOLLOWS and bumps asked.drives.
+    // Sign out before the in-flight reload() resolves: bar tears down completely so Ann's rows vanish.
     act(() => setPrincipalForTest(null));
-    expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS);
+    expect(screen.queryByRole("button", { name: /^Dawn/ })).toBeNull();
+    expect(screen.queryByText(FOLLOWS)).toBeNull();
     releaseCove();
     await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(await row("Dawn")).not.toHaveTextContent(FOLLOWS);
+    expect(screen.queryByRole("button", { name: /^Dawn/ })).toBeNull();
+    expect(screen.queryByText(FOLLOWS)).toBeNull();
+    // Even opening the list while signed out reads no drives and shows none of Ann's rows.
+    await press(/^Saved states/);
+    expect(
+      await screen.findByText(/keeper sees no saved states of this panel on this device\./),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Dawn/ })).toBeNull();
   });
 
-  it("restarts SaveForm when identity settles at startup and when the same person re-signs in during a save", async () => {
-    // 1) At startup (mirrors pending): opening SaveForm while accounts.domains is pending does not stay stuck on
-    // "Looking for a place…" once identity settles.
+  it("remounts SaveForm on same-person rotation and tears down cleanly on sign-out and re-sign-in during a save", async () => {
+    // 1) At startup (mirrors pending): pressing Save state keeps on this device without reading drives;
+    // once mirrors settle to Ann, the bar starts anew for Ann and Save state opens the drive question.
     setPrincipalForTest(null);
     const orig = graph.client.call.bind(graph.client);
     const view = await strip();
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    let releaseFirstDomains!: () => void;
-    const firstDomainsGate = new Promise<void>((resolve) => {
-      releaseFirstDomains = resolve;
-    });
-    let gatedDomains = false;
-    resetCoreClientForTest({
-      ...graph.client,
-      call: async (op: string, input: unknown) => {
-        if (op === "accounts.domains" && !gatedDomains) {
-          gatedDomains = true;
-          await firstDomainsGate;
-        }
-        return orig(op as never, input as never);
-      },
-    } as typeof graph.client);
     await press("Save state");
-    expect(await screen.findByText("Looking for a place…")).toBeInTheDocument();
-    // Mirrors settle as Ann while the initial lookup is still pending: SaveForm remounts and opens the question.
+    expect(
+      await screen.findByText(/keeper is still asking the server which drives you have\./),
+    ).toBeInTheDocument();
     act(() => setPrincipalForTest("ann"));
-    releaseFirstDomains();
+    await press("Save state");
     const asked = await form();
     expect(asked).toHaveTextContent("Beside it keeper writes a page of this panel");
 
     // 2) Same person (clientId rotation, then sign-out + re-sign-in as Ann) during an in-flight drive save:
-    // SaveForm remounts, picks up saveOnItsWay, and delivers the final notice + page + nodes to Ann.
+    // clientId rotation keeps the bar open and remounts SaveForm; sign-out tears the bar down, and after
+    // re-sign-in reopening Save state picks up saveOnItsWay and delivers the final notice + page + nodes to Ann.
     let releasePut!: () => void;
     const putGate = new Promise<void>((resolve) => {
       releasePut = resolve;
@@ -1223,15 +1220,18 @@ describe("a saved panel in the graph, through the window", () => {
     fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: "Dawn" } });
     await press("Save state", asked);
     await enteredPut;
-    // Rotate clientId, then sign out and back in as the same person (Ann) before files.put finishes.
+    // Rotate clientId (same person): bar stays open, SaveForm remounts and stays on "Saving…".
     act(() => {
       hqHolderStore
         .getState()
         .setHolder({ kind: "person", server: MEMORY_SERVER, actorId: "ann", clientId: "ann-c2" });
     });
     expect(await screen.findByText("Saving…")).toBeInTheDocument();
+    // Sign out tears down the bar completely; re-signing in as Ann starts fresh, and Save state resumes "Saving…".
     act(() => setPrincipalForTest(null));
+    expect(screen.queryByText("Saving…")).toBeNull();
     act(() => setPrincipalForTest("ann"));
+    await press("Save state");
     expect(await screen.findByText("Saving…")).toBeInTheDocument();
     releasePut();
     expect(await screen.findByText(/“Dawn” is saved on Harbor\./)).toBeInTheDocument();
@@ -1269,13 +1269,14 @@ describe("a saved panel in the graph, through the window", () => {
     await press(/^Saved states/);
     await enteredLs;
     expect(await screen.findByText("Reading…")).toBeInTheDocument();
-    // Sign out while the first reload() still has drives === null: list leaves "Reading…" and shows count 0.
+    // Sign out while the first reload() still has drives === null: bar tears down and signed-out bar shows count 0.
     act(() => setPrincipalForTest(null));
+    expect(await screen.findByRole("button", { name: /^Saved states 0/ })).toBeInTheDocument();
+    await press(/^Saved states/);
     await waitFor(() => expect(screen.queryByText("Reading…")).toBeNull());
     expect(
       await screen.findByText(/keeper sees no saved states of this panel on this device\./),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Saved states 0/ })).toBeInTheDocument();
     releaseLs();
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(screen.queryByText("Reading…")).toBeNull();
@@ -1397,5 +1398,276 @@ describe("a saved panel in the graph, through the window", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(screen.queryByText(/LostDawn/)).toBeNull();
     expect(screen.queryByText(/Did “LostDawn” reach Marsh watch\?/)).toBeNull();
+  });
+
+  it("clears every Ann word across form, list, open state, notice, EveryPanel dialog and window toasts on Ann -> nobody -> Ben and Ann -> Ben", async () => {
+    const ANN_VAULT = { ...HARBOR, name: "annvault", displayName: "AnnVault" };
+    const BEN_VAULT = { ...HARBOR, name: "benvault", displayName: "BenVault" };
+    const ANN_WORDS = /AnnVault|AnnPrivateState|AnnSecretNote|AnnFolderName|AnnRenameDraft/;
+    const pageHasNoAnnWords = () => expect(document.body.textContent ?? "").not.toMatch(ANN_WORDS);
+
+    const setupAnnWorld = () => {
+      setPrincipalForTest("ann");
+      world(ANN_VAULT);
+      // Put a distinctive Ann value into the saved state, then neutralize the live panel afterwards
+      // so the live panel itself stays while Ann's saved state text is unmistakable.
+      store.agent.patch(BIRDS_ID, [{ path: "/state/about", value: "AnnSecretNote" }]);
+    };
+
+    const signOutOrgKeepingHq = () => {
+      // Simulate org-account sign-out while HQ domains still exist in the local store.
+      accountStore.getState().setSubscribedVm({
+        ...NO_ACCOUNT,
+        configured: true,
+        id: "org-1",
+        state: "signedOut",
+        revision: 2,
+      });
+    };
+
+    const switchToBen = () => {
+      drive.setDomains([BEN_VAULT]);
+      setPrincipalForTest("ben");
+    };
+
+    const restoreAnn = () => {
+      drive.setDomains([ANN_VAULT]);
+      setPrincipalForTest("ann");
+    };
+
+    setupAnnWorld();
+    const view = await strip();
+    await save("AnnPrivateState");
+    await waitFor(() => expect(nodeOf("AnnPrivateState")).toBeDefined());
+    graph.settle();
+    // Neutralize the live panel so only Ann's saved views carry AnnSecretNote; also keep a device copy.
+    act(() =>
+      store.agent.upsert(BIRDS_ID, {
+        title: BIRDS_TITLE,
+        state: birds(3, 1, 8),
+        catalogId: KEEPER_GRAPH_CATALOG_ID,
+        components: BIRDS_COMPONENTS,
+      }),
+    );
+    await store.transport.call("a2ui.state_keep", { surface_id: BIRDS_ID });
+    // Close the list first.
+    await press(/^Saved states/);
+
+    // Helper: open each of the 6 Ann views and verify Ann -> nobody -> Ben and Ann -> Ben leave zero Ann words.
+    const checkTransitions = async (openAnnView: () => Promise<void>, label: string) => {
+      // A) Ann -> nobody (org signedOut while AnnVault still in drive) -> Ben
+      act(restoreAnn);
+      await openAnnView();
+      expect(document.body.textContent ?? "", `${label}: Ann view shown`).toMatch(ANN_WORDS);
+
+      act(signOutOrgKeepingHq);
+      await waitFor(pageHasNoAnnWords);
+      // Even opening Saved states while signed out reveals zero Ann words (only device copy stays).
+      await press(/^Saved states/);
+      await waitFor(() => expect(screen.queryByText("Reading…")).toBeNull());
+      pageHasNoAnnWords();
+      expect(screen.getByText("Kept on this device")).toBeInTheDocument();
+      // Live panel stayed intact.
+      expect(screen.getByText("North hide")).toBeInTheDocument();
+
+      act(switchToBen);
+      await waitFor(pageHasNoAnnWords);
+      expect(screen.getByText("North hide")).toBeInTheDocument();
+
+      // B) Ann straight to Ben
+      act(restoreAnn);
+      await openAnnView();
+      expect(document.body.textContent ?? "", `${label}: Ann direct`).toMatch(ANN_WORDS);
+
+      act(switchToBen);
+      await waitFor(pageHasNoAnnWords);
+      expect(screen.getByText("North hide")).toBeInTheDocument();
+    };
+
+    // 1) SaveForm open (with Ann's drive, typed state name)
+    await checkTransitions(async () => {
+      await press("Save state");
+      const asked = await form();
+      fireEvent.change(within(asked).getByLabelText("State name"), {
+        target: { value: "AnnPrivateState" },
+      });
+    }, "SaveForm");
+
+    // 2) SavedList open (with Ann's drive group, state row, and RenameForm open with AnnRenameDraft)
+    await checkTransitions(async () => {
+      await press(/^Saved states/);
+      await row("AnnPrivateState");
+      await press(/^More for AnnPrivateState/);
+      await press("Rename…");
+      const input = await screen.findByLabelText("New name");
+      fireEvent.change(input, { target: { value: "AnnRenameDraft" } });
+    }, "SavedList");
+
+    // 3) SavedRead open (showing AnnPrivateState, AnnVault, and rendered drawing text AnnSecretNote)
+    await checkTransitions(async () => {
+      await press(/^Saved states/);
+      const item = await row("AnnPrivateState");
+      await act(async () => fireEvent.click(item));
+      expect((await screen.findAllByText("AnnSecretNote")).length).toBeGreaterThan(0);
+    }, "SavedRead");
+
+    // 4) NoticeLine open (bar notice after deleting AnnPrivateState, then Undo restores it before next check)
+    await checkTransitions(async () => {
+      await press(/^Saved states/);
+      await row("AnnPrivateState");
+      await press(/^More for AnnPrivateState/);
+      await press("Delete");
+      await screen.findByText(/“AnnPrivateState” is deleted from AnnVault\./);
+      // Re-add AnnPrivateState on the drive for subsequent rounds while leaving the NoticeLine visible.
+      const files = drive.states("annvault");
+      if (Object.keys(files).length === 0) {
+        const { text } = await store.transport.call("a2ui.state_export", { surface_id: BIRDS_ID });
+        const withSecret = text.replace("Birds seen along the reed bed", "AnnSecretNote");
+        drive.write(
+          "annvault",
+          "files/panels/Dawn-bird-count/2026-06-18-0800-AnnPrivateState.panel.json",
+          withSecret,
+        );
+      }
+    }, "NoticeLine");
+
+    // 5) EveryPanel dialog open (with AnnPrivateState opened to read inside the dialog)
+    await checkTransitions(async () => {
+      await act(async () => savedStatesCommand());
+      const dialog = await screen.findByRole("dialog");
+      const item = await within(dialog).findByRole("button", { name: /^AnnPrivateState/ });
+      await act(async () => fireEvent.click(item));
+      expect((await within(dialog).findAllByText("AnnSecretNote")).length).toBeGreaterThan(0);
+    }, "EveryPanel");
+
+    // 6) Window toasts (sayLate, sayOver, sayBeside) naming Ann's state/drive
+    await checkTransitions(async () => {
+      await act(async () => {
+        sayLate("“AnnPrivateState” is saved on AnnVault.");
+        await sayOver({ text: "“AnnPrivateState” is deleted from AnnVault." });
+        await sayBeside("AnnPrivateState", "copy_of_ann");
+      });
+      await screen.findByText("“AnnPrivateState” is saved on AnnVault.");
+    }, "Toasts");
+
+    // 7) Same-person clientId rotation keeps an open SavedRead mounted (not torn down).
+    act(restoreAnn);
+    await press(/^Saved states/);
+    await act(async () => fireEvent.click(await row("AnnPrivateState")));
+    expect((await screen.findAllByText("AnnSecretNote")).length).toBeGreaterThan(0);
+    act(() => {
+      hqHolderStore.getState().setHolder({
+        kind: "person",
+        server: MEMORY_SERVER,
+        actorId: "ann",
+        clientId: "ann-c2",
+      });
+    });
+    expect(screen.getByText("Read only")).toBeInTheDocument();
+    expect(screen.getAllByText("AnnSecretNote").length).toBeGreaterThan(0);
+
+    // 8) rowLink rejects a listing read with drivesBy === null even if a drive row holds a link.
+    const fakeState = {
+      from: "drive" as const,
+      id: "e1",
+      place: {
+        server: MEMORY_SERVER,
+        domain: "annvault",
+        drive: "annvault",
+        label: "AnnVault",
+        own: true,
+        readers: [],
+        writable: true,
+        hasGraph: true,
+      },
+      name: "AnnPrivateState",
+      at: null,
+      path: "files/panels/Dawn-bird-count/2026-06-18-0800-AnnPrivateState.panel.json",
+      revision: "1",
+      contentId: null,
+      size: 10,
+      link: "keeper://d/annvault/node/n1",
+      node: { id: "n1", title: "AnnPrivateState", lifecycle: "active" as const },
+      nodeFollows: false,
+    };
+    expect(
+      rowLink(
+        {
+          drives: [
+            {
+              place: fakeState.place,
+              states: [fakeState],
+              folder: "files/panels/Dawn-bird-count",
+              link: "keeper://d/annvault/node/f1",
+              folderArchived: false,
+              failed: null,
+            },
+          ],
+          drivesBy: null,
+        },
+        fakeState,
+      ),
+    ).toBeNull();
+
+    view.unmount();
+  });
+
+  it("tears down open saved state in a journey slot and suppresses in-flight rename/remove/restore notices across a switch", async () => {
+    const ANN_VAULT = { ...HARBOR, name: "annvault", displayName: "AnnVault" };
+    world(ANN_VAULT, JOURNEY_FINDER_AGENT_SLOT);
+    shellRegistryStore.setState({ registry: registry as never, failed: false });
+    store.agent.patch(BIRDS_ID, [{ path: "/state/about", value: "AnnSlotSecret" }]);
+    resetA2uiAppForTest(store.transport);
+    startA2uiSurfaces();
+    const view = render(
+      <>
+        <AgentSlot slot={JOURNEY_FINDER_AGENT_SLOT} resolver={{ resolve: async () => null }} />
+        <Toaster />
+      </>,
+    );
+    await screen.findByText("North hide");
+    await save("AnnSlotState");
+    await waitFor(() => expect(nodeOf("AnnSlotState")).toBeDefined());
+    graph.settle();
+
+    // Gate files.move (rename) so it resolves AFTER switching Ann -> Ben; no toast or notice leaks to Ben.
+    let releaseMove!: () => void;
+    const moveGate = new Promise<void>((resolve) => {
+      releaseMove = resolve;
+    });
+    let markMove!: () => void;
+    const enteredMove = new Promise<void>((resolve) => {
+      markMove = resolve;
+    });
+    let gatedMove = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.move" && !gatedMove) {
+          gatedMove = true;
+          markMove();
+          await moveGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    await press(/^More for AnnSlotState/);
+    await press("Rename…");
+    fireEvent.change(await screen.findByLabelText("New name"), {
+      target: { value: "AnnSlotRenamed" },
+    });
+    await press("Rename");
+    await enteredMove;
+
+    // Switch Ann -> Ben while rename is in flight: slot's bar tears down and releasing files.move fires no toast.
+    drive.setDomains([]);
+    act(() => setPrincipalForTest("ben"));
+    expect(document.body.textContent ?? "").not.toMatch(/AnnSlotState|AnnSlotRenamed|AnnVault/);
+    releaseMove();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(document.body.textContent ?? "").not.toMatch(/AnnSlotState|AnnSlotRenamed|AnnVault/);
+    view.unmount();
   });
 });

@@ -1,6 +1,7 @@
 /** What keeper says of a panel that is not where it was said from: in a notice over the window. */
 import { toast } from "sonner";
 import { goToView } from "@/lib/go-to-view";
+import { onPrincipal, principalNow } from "@/lib/keeperbook/session/principal";
 import { apart } from "@/lib/stores/a2ui/saved-names";
 import {
   deviceStates,
@@ -37,9 +38,45 @@ function once<Args extends unknown[]>(run: (...args: Args) => Promise<void>) {
   };
 }
 
+/** Notices over the window that name a saved state or a drive: dismissed whenever who is signed in changes. */
+const ownedToasts = new Set<string>();
+let toastSeq = 0;
+let watchingPrincipal = false;
+
+function watchPrincipal(): void {
+  if (watchingPrincipal) return;
+  watchingPrincipal = true;
+  onPrincipal(() => {
+    for (const id of [...ownedToasts]) toast.dismiss(id);
+    ownedToasts.clear();
+  });
+}
+
+function sayOwned(text: string, options: Parameters<typeof toast>[1] = {}): void {
+  watchPrincipal();
+  toastSeq += 1;
+  const id = `a2ui-saved-${toastSeq}`;
+  ownedToasts.add(id);
+  const clear = () => {
+    ownedToasts.delete(id);
+  };
+  toast(text, {
+    ...options,
+    id,
+    onDismiss: (shown) => {
+      clear();
+      options.onDismiss?.(shown);
+    },
+    onAutoClose: (shown) => {
+      clear();
+      options.onAutoClose?.(shown);
+    },
+  });
+}
+
 /** What is said of a save whose form was closed meanwhile, or whose panel is gone. */
 export function sayLate(text: string): void {
-  toast(text, { duration: UNDO_MS });
+  sayOwned(text, { duration: UNDO_MS });
 }
 
 /** How long a new panel may take until it is on the screen, and how often it is looked for. */
@@ -96,20 +133,32 @@ export async function wayTo(surfaceId: string): Promise<ShowAction | null> {
  * to its panel where that is not on the screen.
  */
 export async function sayOver({ text, undo, surfaceId }: Notice): Promise<void> {
+  const who = principalNow();
   if (undo) {
-    toast(text, { duration: UNDO_MS, action: { label: "Undo", onClick: once(undo) } });
+    sayOwned(text, {
+      duration: UNDO_MS,
+      action: {
+        label: "Undo",
+        onClick: once(async () => {
+          if (principalNow() === who) await undo();
+        }),
+      },
+    });
     return;
   }
   if (surfaceId !== undefined) broughtBack(surfaceId);
   const show = surfaceId === undefined ? null : await wayTo(surfaceId);
-  toast(text, { duration: UNDO_MS, ...(show && { action: show }) });
+  if (principalNow() !== who) return;
+  sayOwned(text, { duration: UNDO_MS, ...(show && { action: show }) });
 }
 
 /** `copy` was drawn beside; `name` is the state's. */
 export async function sayBeside(name: string, copy: string): Promise<void> {
+  const who = principalNow();
   broughtBack(copy);
   const show = await wayTo(copy);
-  toast(`“${apart(name)}” is restored beside.`, {
+  if (principalNow() !== who) return;
+  sayOwned(`“${apart(name)}” is restored beside.`, {
     description: "No agent is listening to the new panel.",
     ...(show && { action: show }),
   });

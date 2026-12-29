@@ -21,6 +21,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useStore } from "zustand";
 import { A2UI_SOURCE_BADGE, A2uiPanelContent, a2uiPanelName } from "@/components/a2ui/a2ui-panel";
@@ -451,16 +452,17 @@ function OpenSurface({
 }) {
   const { surfaceId } = entry;
   const name = nameOf(entry);
-  const [who, setWho] = useState(principalNow);
-  useEffect(() => {
-    setWho(principalNow());
-    return onPrincipal((next) => {
-      clearSubjects();
-      setWho(next);
-    });
-  }, []);
+  const who = useSyncExternalStore(onPrincipal, principalNow);
   const subject = useStore(a2uiStoneStore, ({ subjects }) => subjectFor(subjects, surfaceId, who));
   const [refused, setRefused] = useState<string | null>(null);
+  useEffect(
+    () =>
+      onPrincipal(() => {
+        clearSubjects();
+        setRefused(null);
+      }),
+    [],
+  );
   const [heading, badge] = [useId(), useId()];
   const box = useRef<HTMLElement>(null);
   useKeptScroll(

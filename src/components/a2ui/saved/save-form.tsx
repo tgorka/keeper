@@ -16,7 +16,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { coreClient } from "@/lib/core";
-import { type Owner, ownerNow } from "@/lib/keeperbook/session/principal";
+import { type Owner, ownerNow, principalSettled } from "@/lib/keeperbook/session/principal";
 import { oweNode } from "@/lib/stores/a2ui/nodes-owed";
 import { panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import { nodesNamed } from "@/lib/stores/a2ui/panel-page";
@@ -212,24 +212,28 @@ export function SaveForm({
     if (!owner.still()) return;
     show({ kind: "looking", what: LOOKING });
     let none: WhyNoDrive;
-    try {
-      const { places, why } = await savePlaces(coreClient());
-      if (!owner.still()) return;
-      if (why === null) {
-        const question = await askedPlace(places);
+    if (owner.principal === null) {
+      none = principalSettled() ? "not_connected" : "reading";
+    } else {
+      try {
+        const { places, why } = await savePlaces(coreClient());
         if (!owner.still()) return;
-        const { place } = question;
-        show(
-          { kind: "ask", places, question, earlier, components: snapshot() },
-          place === null ? "" : placeKey(place),
-        );
-        return;
+        if (why === null) {
+          const question = await askedPlace(places);
+          if (!owner.still()) return;
+          const { place } = question;
+          show(
+            { kind: "ask", places, question, earlier, components: snapshot() },
+            place === null ? "" : placeKey(place),
+          );
+          return;
+        }
+        none = why;
+      } catch (error: unknown) {
+        if (!owner.still()) return;
+        logSaved("a2ui.save_places", error);
+        none = "unread";
       }
-      none = why;
-    } catch (error: unknown) {
-      if (!owner.still()) return;
-      logSaved("a2ui.save_places", error);
-      none = "unread";
     }
     const why = whyNoDrive(none);
     try {
@@ -432,6 +436,7 @@ export function SaveForm({
     { places: shown, earlier }: Extract<Asked, { kind: "ask" }>,
     owner: Owner,
   ): Promise<SaveEnd | null> => {
+    if (owner.principal === null || !owner.still()) return null;
     const at = new Date();
     const { text } = await exported(surfaceId, {
       place: to,

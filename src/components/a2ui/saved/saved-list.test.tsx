@@ -31,6 +31,7 @@ import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { Toaster } from "@/components/ui/sonner";
 import { resetCoreClientForTest } from "@/lib/core";
 import { createMemoryDrive, MEMORY_SERVER, type MemoryDrive } from "@/lib/stores/a2ui/memory-drive";
+import { setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
 import { type DrivePlace, rememberPlace } from "@/lib/stores/a2ui/saved-places";
 import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
@@ -47,10 +48,13 @@ import {
   BIRDS_ID,
   BIRDS_TITLE,
   birds,
-  HARBOR,
-  MARSH,
+  HARBOR as FIXTURE_HARBOR,
+  MARSH as FIXTURE_MARSH,
 } from "../../../../dev/a2ui-saved-fixture";
 import { savedStatesCommand } from "./commands";
+
+const HARBOR = { ...FIXTURE_HARBOR, hasGraph: false };
+const MARSH = { ...FIXTURE_MARSH, hasGraph: false };
 
 const NOTE = "Two egrets flew back over the reeds.";
 const FOLDER = "files/panels/Dawn-bird-count";
@@ -146,6 +150,7 @@ const words = (text: string) => (content: string) =>
 const count = () => screen.getByRole("button", { name: /^Saved states/ }).textContent;
 
 beforeEach(() => {
+  setPrincipalForTest("ann");
   resetPanelsStoreForTest();
   forgetFoldersForTest();
   forgetMarksForTest();
@@ -161,6 +166,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setPrincipalForTest(null);
   resetA2uiAppForTest();
   resetCoreClientForTest();
 });

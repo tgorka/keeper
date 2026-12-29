@@ -6,12 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
-import {
-  onPrincipal,
-  ownerNow,
-  principalNow,
-  principalSettled,
-} from "@/lib/keeperbook/session/principal";
+import { ownerNow, principalNow, principalSettled } from "@/lib/keeperbook/session/principal";
 import { isUntold } from "@/lib/stores/a2ui/nodes-owed";
 import {
   everyFolder,
@@ -206,24 +201,31 @@ export function usePanelStates(
       const here = await readDevice();
       if (!mounted.current) return NOTHING_YET;
       let there: Pick<PanelStates, "drives" | "drivesFailed">;
-      try {
-        const client = coreClient();
-        // Without the panel's id no folder can be told for its own.
-        const known = surfaceId === null || here.panelId !== null;
-        const places = known ? await readPlaces(client) : [];
-        const drives = await Promise.all(
-          places.map((place) => driveGroup(client, place, here.panelId, name.current)),
-        );
-        there = { drives, drivesFailed: false };
-      } catch (error: unknown) {
-        logSaved("a2ui.saved_places", error);
-        there = { drives: [], drivesFailed: true };
+      if (who === null) {
+        // Nobody is signed in (or identity mirrors have not settled): read no drives; device states alone stay.
+        there = { drives: [], drivesFailed: false };
+      } else {
+        try {
+          const client = coreClient();
+          // Without the panel's id no folder can be told for its own.
+          const known = surfaceId === null || here.panelId !== null;
+          const places = known ? await readPlaces(client) : [];
+          const drives = await Promise.all(
+            places.map((place) => driveGroup(client, place, here.panelId, name.current)),
+          );
+          there = { drives, drivesFailed: false };
+        } catch (error: unknown) {
+          logSaved("a2ui.saved_places", error);
+          there = { drives: [], drivesFailed: true };
+        }
       }
       if (mounted.current && mine === asked.current.drives && principalNow() === who) {
         tell({ ...there, drivesBy: who });
-        void followUp(coreClient(), there.drives ?? [])
-          .then((done) => (done && surface.current === surfaceId ? reload() : undefined))
-          .catch((error: unknown) => logSaved("a2ui.nodes", error));
+        if (who !== null) {
+          void followUp(coreClient(), there.drives ?? [])
+            .then((done) => (done && surface.current === surfaceId ? reload() : undefined))
+            .catch((error: unknown) => logSaved("a2ui.nodes", error));
+        }
       }
       const read = { ...here, ...there, drivesBy: who };
       return { ...read, count: countOf(read) };
@@ -233,45 +235,9 @@ export function usePanelStates(
   useEffect(() => {
     mounted.current = true;
     void reload();
-    const stop = onPrincipal((who) => {
-      if (!mounted.current) return;
-      asked.current.drives += 1;
-      if (who !== null) {
-        // Never leave the previous person's drive list standing while the next person's reload is in flight.
-        setStates((was) => ({
-          ...was,
-          drives: null,
-          drivesBy: null,
-          drivesFailed: false,
-          count: null,
-        }));
-        void reload();
-        return;
-      }
-      setStates((was) => {
-        if (was.drives === null) {
-          const next = { ...was, drives: [], drivesBy: null, drivesFailed: false };
-          return { ...next, count: countOf(next) };
-        }
-        return {
-          ...was,
-          drivesBy: null,
-          drives: was.drives.map((group) => ({
-            ...group,
-            link: null,
-            states: group.states.map((one) =>
-              one.nodeFollows || one.link !== null
-                ? { ...one, link: null, nodeFollows: false }
-                : one,
-            ),
-          })),
-        };
-      });
-    });
     const mine = asked.current;
     return () => {
       mounted.current = false;
-      stop();
       mine.device += 1;
       mine.drives += 1;
     };
@@ -302,9 +268,12 @@ export function usePanelStates(
 export const rowKey = (row: SavedRow): string =>
   row.from === "device" ? `device:${row.id}` : `${placeKey(row.place)}:${row.id}`;
 
-/** Live node link of a drive row from the latest `states.drives` reading; `null` for device rows or while absent. */
-export function rowLink(states: Pick<PanelStates, "drives">, row: SavedRow): string | null {
-  if (row.from !== "drive" || states.drives === null) return null;
+/** Live node link of a drive row from the latest signed-in `states.drives` reading; `null` while absent or signed out. */
+export function rowLink(
+  states: Pick<PanelStates, "drives" | "drivesBy">,
+  row: SavedRow,
+): string | null {
+  if (row.from !== "drive" || states.drives === null || states.drivesBy === null) return null;
   const key = rowKey(row);
   for (const group of states.drives) {
     const found = group.states.find((one) => rowKey(one) === key);

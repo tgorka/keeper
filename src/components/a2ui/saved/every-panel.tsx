@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { onPrincipal } from "@/lib/keeperbook/session/principal";
 import { cn } from "@/lib/utils";
 import { useGate } from "./gate";
 import { NoticeLine, useNotice } from "./notice-line";
@@ -13,8 +14,13 @@ import { SavedRead } from "./saved-read";
 import { sayOver } from "./say";
 import { rowKey, rowLink, type SavedRow, usePanelStates } from "./use-panel-states";
 
-function EveryPanel({ onGone }: { onGone: () => void }) {
-  const [open, setOpen] = useState(true);
+function EveryPanelDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
   const [row, setRow] = useState<SavedRow | null>(null);
   const [at, setAt] = useState<string | null>(null);
   // Closed, it says nothing any more, though it stands a moment longer.
@@ -24,11 +30,8 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
   // Read when the key comes: the dialog's layer may hold the handler of an earlier drawing.
   const reading = useRef(false);
   reading.current = row !== null;
-  useEffect(() => {
-    if (!open) onGone();
-  }, [open, onGone]);
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className="group/pane flex h-[min(640px,80vh)] flex-col gap-3 overflow-hidden p-0 [--pane-ground:var(--popover)] sm:max-w-3xl"
         onEscapeKeyDown={(event) => {
@@ -78,7 +81,7 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
               surfaceId={null}
               onBack={() => setRow(null)}
               onDone={(notice) => {
-                setOpen(false);
+                onOpenChange(false);
                 if (notice !== null) void sayOver(notice);
               }}
             />
@@ -87,6 +90,25 @@ function EveryPanel({ onGone }: { onGone: () => void }) {
       </DialogContent>
     </Dialog>
   );
+}
+
+function EveryPanel({ onGone }: { onGone: () => void }) {
+  const [open, setOpen] = useState(true);
+  // When who is signed in changes, take the dialog down immediately with no fade-out leak.
+  const [cut, setCut] = useState(false);
+  useEffect(
+    () =>
+      onPrincipal(() => {
+        setCut(true);
+        setOpen(false);
+      }),
+    [],
+  );
+  useEffect(() => {
+    if (!open) onGone();
+  }, [open, onGone]);
+  if (cut) return null;
+  return <EveryPanelDialog open={open} onOpenChange={setOpen} />;
 }
 
 let shown = false;

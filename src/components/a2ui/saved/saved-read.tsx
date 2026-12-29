@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { coreClient } from "@/lib/core";
 import type { SavedPart, StateCheckOutput } from "@/lib/core/gen/modules/a2ui";
 import { FileRefusal } from "@/lib/keeperbook/session/page-files";
+import { type Owner, ownerNow, principalNow } from "@/lib/keeperbook/session/principal";
 import { isTooLarge, textOf, whyNotRead } from "@/lib/stores/a2ui/saved-files";
 import { apart } from "@/lib/stores/a2ui/saved-names";
 import {
@@ -281,13 +282,15 @@ export function SavedRead({
       alive.current = false;
     };
   }, []);
-  const act = async (what: "beside" | "here", run: () => Promise<void>) => {
+  const act = async (what: "beside" | "here", run: (owner: Owner) => Promise<void>) => {
     if (doing !== null) return;
+    const owner = ownerNow();
     setDoing(what);
     setRefused(null);
     try {
-      await gate.alone(run);
+      await gate.alone(() => run(owner));
     } catch (error: unknown) {
+      if (!owner.still()) return;
       logSaved("a2ui.surface_restore", error);
       const why = (what === "here" ? whyNotReplaced : whyNot)(
         error,
@@ -306,17 +309,18 @@ export function SavedRead({
     }
   };
   const beside = () =>
-    act("beside", async () => {
+    act("beside", async (owner) => {
       if (read.kind !== "read") return;
       // Asked before: the panel may go while its copy is drawn.
       const slot = surfaceId === null ? null : slotOfSurface(surfaceId);
       const { surface_id: copy } = await restoredBeside(read.source);
+      if (!owner.still()) return;
       if (slot !== null) holdBeside(copy, slot);
       void sayBeside(row.name, copy);
       onDone(null);
     });
   const inPlace = useCallback(
-    async (source: StateSource, target: string): Promise<Notice> => {
+    async (source: StateSource, target: string, owner: Owner): Promise<Notice | null> => {
       // What is not known to be gone is not said to be.
       const saved = async (otherwise: readonly string[]) => {
         try {
@@ -327,20 +331,26 @@ export function SavedRead({
         }
       };
       const before = await saved([]);
+      if (!owner.still()) return null;
       const { undo } = await restoredHere(source, target);
       const after = await saved(before);
+      if (!owner.still()) return null;
       const room = noLongerKept(before.filter((one) => !after.includes(one)).length);
       const done = `“${apart(row.name)}” is restored.`;
       if (!undo) return { text: done, surfaceId: target };
       const kept = "Your previous state is under Kept on this device.";
+      const by = owner.principal;
       return {
         text: [done, kept, room].filter((part) => part !== null).join(" "),
         surfaceId: target,
         undo: async () => {
+          if (principalNow() !== by) return;
           try {
             await restoredHere({ kept_id: undo }, target);
+            if (principalNow() !== by) return;
             onDone({ text: "Your previous state is back.", surfaceId: target });
           } catch (error: unknown) {
+            if (principalNow() !== by) return;
             logSaved("a2ui.surface_restore", error);
             onDone({ text: whyNotReplaced(error, "keeper could not bring it back.") });
           }
@@ -495,7 +505,10 @@ export function SavedRead({
                         aria-busy={doing === "here"}
                         aria-describedby={keeps}
                         onClick={() =>
-                          void act("here", async () => onDone(await inPlace(read.source, here)))
+                          void act("here", async (owner) => {
+                            const notice = await inPlace(read.source, here, owner);
+                            if (owner.still() && notice !== null) onDone(notice);
+                          })
                         }
                       >
                         Restore here
