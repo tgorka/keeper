@@ -962,7 +962,7 @@ impl DaemonHq {
         #[cfg(target_os = "linux")]
         if self.secrets.is_linux_secret_service() {
             let mut slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
-            if slot.is_none() {
+            if slot.is_none() && !*self.stopping.borrow() {
                 self.watcher_stop.store(false, Ordering::Release);
                 let wake = self.clone();
                 *slot = crate::linux_secrets::spawn_change_watcher(

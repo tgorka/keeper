@@ -301,7 +301,7 @@ impl SilentUnlockGate {
         let gen = self.change_gen.load(Ordering::Acquire);
         loop {
             let prev = self.attempted_gen.load(Ordering::Acquire);
-            if prev == gen {
+            if prev >= gen {
                 return false;
             }
             if self
@@ -368,7 +368,7 @@ fn dbus_silent_unlock(targets: &[dbus::Path<'static>]) -> Result<SilentUnlock, d
                 BUS_PROBE_TIMEOUT,
                 conn,
             );
-            let objects: Vec<dbus::Path<'_>> = targets.iter().cloned().collect();
+            let objects = targets.to_vec();
             run_silent_unlock(
                 || {
                     let (unlocked, prompt): (Vec<dbus::Path<'static>>, dbus::Path<'static>) =
@@ -3149,6 +3149,27 @@ mod tests {
                 get_quiet(&key).expect("verify seeded secret").as_deref(),
                 Some(expected.as_str())
             );
+            return;
+        }
+
+        if let Ok(target) = std::env::var("KEEPER_TEST_SEED_LOGIN_UNLOCK_FOR") {
+            let secret = std::env::var("KEEPER_TEST_LOGIN_UNLOCK_SECRET")
+                .expect("KEEPER_TEST_LOGIN_UNLOCK_SECRET must be set");
+            let label = std::env::var("KEEPER_TEST_LOGIN_UNLOCK_LABEL")
+                .unwrap_or_else(|_| "Unlock password for: Default keyring".to_owned());
+            let unique = format!("keyring:{target}");
+            let ss = SecretService::connect(EncryptionType::Plain)
+                .expect("connect to isolated Secret Service");
+            let login_path = dbus::Path::new("/org/freedesktop/secrets/collection/login")
+                .expect("valid collection path");
+            let login = dbus_secret_service::Collection::new(&ss, login_path);
+            let attrs = HashMap::from([
+                ("unique", unique.as_str()),
+                ("xdg:schema", "org.gnome.keyring.Note"),
+            ]);
+            login
+                .create_item(&label, attrs, secret.as_bytes(), true, "text/plain")
+                .expect("seed unlock password item in login collection");
             return;
         }
 
