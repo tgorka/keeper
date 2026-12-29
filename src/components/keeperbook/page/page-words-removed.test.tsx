@@ -659,4 +659,116 @@ describe("composing while another person removes the text box", () => {
     expect(tablet.model.doc.elements.has(strokeId)).toBe(false);
     expect(boxWords(tablet)).toEqual(["fresh"]);
   });
+
+  it("preserves surrogate pairs when composing an emoji before another emoji in a removed box", async () => {
+    const { peerDrive, tablet, peer } = await openPair("hi 😀");
+    const box = editBox("hi 😀");
+    // Place caret right before "😀" (after "hi ").
+    document.getSelection()?.collapse(box.firstChild, 3);
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    type(box, "😃");
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    // IME replaces "😃" with "😄" before the original "😀".
+    const node = box.firstChild as Text;
+    node.nodeValue = "hi 😄😀";
+    document.getSelection()?.collapse(node, 5);
+    fireEvent.input(box);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["😄"]);
+    expect(boxWords(peer)).toEqual(["😄"]);
+    expect(tablet.model.text).not.toContain("\uFFFD");
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("preserves HTML entities when composing before an ampersand in a removed box", async () => {
+    const { peerDrive, tablet, peer } = await openPair("a &amp; b");
+    const box = editBox("a & b");
+    // Place caret right before "&" (after "a ").
+    document.getSelection()?.collapse(box.firstChild, 2);
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    type(box, "<");
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    type(box, "x");
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["<x"]);
+    expect(boxWords(peer)).toEqual(["<x"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("anchors mid-box composition to the caret when the new word starts with the next word's letter", async () => {
+    const { peerDrive, tablet, peer } = await openPair("the table");
+    const box = editBox("the table");
+    // Place caret between "the " and "table".
+    document.getSelection()?.collapse(box.firstChild, 4);
+
+    fireEvent.compositionStart(box);
+    peerDrive.offline = true;
+    type(box, "t");
+    await pass(200);
+
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    await act(async () => {
+      peerDrive.back();
+    });
+    await pass(200);
+
+    for (const ch of "all ") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(boxWords(tablet)).toEqual(["tall"]);
+    expect(boxWords(peer)).toEqual(["tall"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
+
+  it("resets gone when the peer undoes removing the box before composition ends", async () => {
+    const { tablet, peer } = await openPair("Buy milk");
+    const box = editBox("Buy milk");
+
+    fireEvent.compositionStart(box);
+    // Peer removes the box cleanly while composition is open, then undoes the removal before compositionend.
+    peer.model.apply({ kind: "remove", ids: [BOX_ID] });
+    await pass(200);
+    peer.model.undo();
+    await pass(200);
+
+    for (const ch of " fresh") type(box, ch);
+    fireEvent.compositionEnd(box);
+    fireEvent.keyDown(box, { key: "Escape" });
+    await pass(200);
+
+    expect(textBoxes(tablet)).toHaveLength(1);
+    expect(textBoxes(tablet)[0].id).toBe(BOX_ID);
+    expect(boxWords(tablet)).toEqual(["Buy milk fresh"]);
+    expect(boxWords(peer)).toEqual(["Buy milk fresh"]);
+    expect(tablet.model.doc.unread.size).toBe(0);
+  });
 });

@@ -291,6 +291,155 @@ describe("only a window's own letters are taken from a removed box", () => {
     expect(alice.doc.elements.has(pid("s1"))).toBe(true);
     expect(alice.doc.unread.size).toBe(0);
   });
+
+  it("does not match inside HTML tags, attributes, or entities in loose text", () => {
+    const base = initial("Buy milk ");
+    // Alice types "mark", "done", "fresh", and "amp"; Carol sees them and removes the box while Bob leaves HTML loose.
+    for (const [typed, looseHtml] of [
+      ["mark", "<mark>urgent</mark>"],
+      ["done", '<ul class="todo"><li class="done">task</li></ul>'],
+      ["fresh", '<a href="https://example.org/fresh">link</a>'],
+      ["amp", "a &amp; b"],
+    ] as const) {
+      const alice = createPageModel(base);
+      alice.apply({ kind: "text", id: BOX_ID, html: `Buy milk ${typed}` });
+      alice.acceptRemote(removeLeaving(base, looseHtml));
+      expect(alice.takeIn?.() ?? []).toEqual([]);
+      expect(alice.text).toContain(looseHtml);
+    }
+
+    // When the real word also stands outside the tag, only the real word is cut and the tag stays intact.
+    const markModel = createPageModel(base);
+    markModel.apply({ kind: "text", id: BOX_ID, html: "Buy milk mark" });
+    markModel.acceptRemote(removeLeaving(base, "<mark>note</mark> mark"));
+    markModel.takeIn?.();
+    expect(boxWords(markModel)).toEqual(["mark"]);
+    expect(markModel.text).toContain("<mark>note</mark>");
+  });
+
+  it("treats line breaks and list tags as word separators for boundaries and mid-word checks", () => {
+    const base = initial("Buy milk ");
+    const alice = createPageModel(base);
+    const bob = createPageModel(base);
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milk hello" });
+    bob.apply({ kind: "text", id: BOX_ID, html: "Buy milk <br>world" });
+
+    // Both "hello" and "<br>world" land loose together as "hello<br>world"; <br> separates the words.
+    const merged = removeLeaving(base, "hello<br>world");
+    alice.acceptRemote(merged);
+    alice.takeIn?.();
+    bob.acceptRemote(alice.text);
+    bob.takeIn?.();
+    alice.acceptRemote(bob.text);
+    expect(boxWords(alice).sort()).toEqual(["hello", "world"]);
+    expect(boxWords(bob).sort()).toEqual(["hello", "world"]);
+    expect(alice.doc.unread.size).toBe(0);
+
+    // Typing a word right after Enter or a list item is not treated as a mid-word tail.
+    const enterBase = initial("Buy milk");
+    const afterEnter = createPageModel(enterBase);
+    afterEnter.apply({ kind: "text", id: BOX_ID, html: "Buy milk<br>world" });
+    afterEnter.acceptRemote(removeLeaving(enterBase, "<br>world bread"));
+    afterEnter.takeIn?.();
+    expect(boxWords(afterEnter)).toEqual(["world"]);
+
+    const listBase = initial("<ul><li>one</li></ul>");
+    const afterList = createPageModel(listBase);
+    afterList.apply({ kind: "text", id: BOX_ID, html: "<ul><li>one</li><li>two</li></ul>" });
+    afterList.acceptRemote(removeLeaving(listBase, "<li>two</li> bread"));
+    afterList.takeIn?.();
+    expect(boxWords(afterList)).toEqual(["two"]);
+  });
+
+  it("does not stop early on a mid-word tail act when a later act adds an unrestricted word", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    // Act 1 appends "s" directly to "milk" (mid-word tail), act 2 adds " fresh" (unrestricted).
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milks" });
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milks fresh" });
+
+    // Loose has "s fresh bread" (Bob also typed " bread"). Act 1 ("s fresh") is restricted and cannot match,
+    // so ownAmong must continue to act 2 (" fresh") and rescue it cleanly.
+    alice.acceptRemote(removeLeaving(base, "s fresh bread"));
+    alice.takeIn?.();
+    expect(boxWords(alice)).toEqual(["fresh"]);
+  });
+
+  it("rescues short words and lone partial sends when the loose line ends with a newline", () => {
+    const base = initial("Buy milk");
+    const shortModel = createPageModel(base);
+    shortModel.apply({ kind: "text", id: BOX_ID, html: "Buy milk ok" });
+    shortModel.acceptRemote(removeLeaving(base, " ok\n"));
+    shortModel.takeIn?.();
+    expect(boxWords(shortModel)).toEqual(["ok"]);
+    expect(shortModel.doc.unread.size).toBe(0);
+
+    const partial = createPageModel(base);
+    let typed = "Buy milk";
+    for (const ch of " fresh") {
+      typed += ch;
+      partial.apply({ kind: "text", id: BOX_ID, html: typed });
+    }
+    partial.acceptRemote(removeLeaving(base, "sh\n"));
+    partial.takeIn?.();
+    expect(boxWords(partial)).toEqual(["sh"]);
+    expect(partial.doc.unread.size).toBe(0);
+  });
+
+  it("coalesces overlapping loose spans when a box stood on multiple removed lines", () => {
+    const dupLine = `<div id="${BOX_ID}.copy" class="v" style="left:80px;top:10px;width:420px"></div>`;
+    const base = page([band("b1", words("t", "Buy milk"), dupLine), band("b2")]);
+    const alice = createPageModel(base);
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy foo milk" });
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy foo milk foo" });
+
+    // Both lines of BOX_ID are removed together leaving only one " foo" loose.
+    const removedBoth = alice.text.replace(
+      new RegExp(`<div id="${BOX_ID}(?:\\.[^"]*)?"[^>]*>[^\\n]*</div>\\n`, "g"),
+      (match) => (match.includes(".copy") ? "" : " foo"),
+    );
+    alice.acceptRemote(removedBoth);
+    alice.takeIn?.();
+    expect(boxWords(alice)).toEqual(["foo"]);
+    expect(alice.doc.unread.size).toBe(0);
+  });
+
+  it("does not split an NFD combining mark away from its base letter", () => {
+    const base = initial("Buy milk");
+    const alice = createPageModel(base);
+    alice.apply({ kind: "text", id: BOX_ID, html: "Buy milk cafe" });
+
+    // Carol saw Alice's " cafe" and removed the box while Bob typed NFD " cafe\u0301".
+    alice.acceptRemote(removeLeaving(alice.text, " cafe\u0301"));
+    expect(alice.takeIn?.() ?? []).toEqual([]);
+    expect(alice.text).toContain(" cafe\u0301");
+  });
+
+  it("keeps moveLeft scoped when the removed box's band was already closed", () => {
+    const t1 = pid("t1");
+    const t2 = pid("t2");
+    const base = page([
+      band("b1", words("t1", "Buy milk")),
+      band("b2"),
+      band("b3", words("t2", "Other")),
+    ]);
+    const alice = createPageModel(base);
+    alice.apply({ kind: "text", id: t1, html: "Buy milk fresh" });
+
+    // First remote change removes t1 and closes b1, leaving " fresh" loose at top level.
+    const closedB1 = alice.text.replace(
+      new RegExp(`<section id="${pid("b1")}">\\n[\\s\\S]*?</section>\\n`),
+      " fresh\n",
+    );
+    alice.acceptRemote(closedB1);
+
+    // Second remote change clears Alice's " fresh" while Bob's " fresh" lands loose in unrelated band b3.
+    const clearedAndBob = removeLeaving(closedB1.replace(" fresh\n", ""), " fresh\n", t2);
+    alice.acceptRemote(clearedAndBob);
+
+    expect(alice.takeIn?.() ?? []).toEqual([]);
+    expect(alice.text).toContain(" fresh\n");
+  });
 });
 
 describe("replaying a journal after a window dies with moved letters", () => {
@@ -515,5 +664,71 @@ describe("replaying a journal after a window dies with moved letters", () => {
     expect(boxes.map((one) => one.id)).toEqual([movedId]);
     expect(boxes.map((one) => plainWords(one.html))).toEqual(["fresh"]);
     expect(doc.unread.size).toBe(0);
+  });
+
+  it("cuts moved text on HTML token boundaries without corrupting markup tags during replay", () => {
+    const base = initial("Buy milk");
+    const leftBox: TextElement = {
+      type: "text",
+      id: "left-bbbbbbbbbb",
+      rev: 1,
+      band: pid("b1"),
+      x: 80,
+      y: 50,
+      w: 420,
+      ink: "ink",
+      size: "body",
+      html: "mark",
+    };
+    const beforeDoc = parsePage(removeLeaving(base, "<mark>note</mark> mark"));
+    const afterModel = createPageModel(removeLeaving(base, ""));
+    afterModel.apply({ kind: "add", elements: [leftBox] });
+    const act = actBetween(beforeDoc, afterModel.doc, [leftBox.id], ["mark"], [BOX_ID]);
+
+    const replayed = replay(removeLeaving(base, "<mark>note</mark> mark"), [act], {
+      mayBeThere: () => false,
+      writer: () => "w1",
+    });
+    expect(replayed).toContain("<mark>note</mark>");
+    expect(replayed).not.toContain("<>note</mark>");
+  });
+
+  it("does not strip short words out of a distant band or multi-word loose text during replay", () => {
+    const base = page([band("b1", words("t", "Buy milk")), band("b2"), band("b3"), band("b4")]);
+    const leftBox: TextElement = {
+      type: "text",
+      id: "left-cccccccccc",
+      rev: 1,
+      band: pid("b1"),
+      x: 80,
+      y: 50,
+      w: 420,
+      ink: "ink",
+      size: "body",
+      html: " is",
+    };
+    const beforeDoc = parsePage(removeLeaving(base, " is"));
+    const afterModel = createPageModel(removeLeaving(base, ""));
+    afterModel.apply({ kind: "add", elements: [leftBox] });
+    const act = actBetween(beforeDoc, afterModel.doc, [leftBox.id], [" is"], [BOX_ID]);
+
+    // b1 is already clean; Bob has "it is good" in distant band b4 (below b2): must not be touched.
+    const distantLoose = removeLeaving(base, "").replace(
+      `<section id="${pid("b4")}">\n</section>`,
+      `<section id="${pid("b4")}">\nit is good\n</section>`,
+    );
+    const replayedDistant = replay(distantLoose, [act], {
+      mayBeThere: () => false,
+      writer: () => "w1",
+    });
+    expect(replayedDistant).toContain("it is good");
+
+    // Even in the same band b1, short " is" must not be stripped out of Bob's "it is good".
+    const sameBandLoose = removeLeaving(base, "it is good\n");
+    const replayedSameBand = replay(sameBandLoose, [act], {
+      mayBeThere: () => false,
+      writer: () => "w1",
+    });
+    expect(replayedSameBand).toContain("it is good");
   });
 });

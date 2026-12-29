@@ -7,6 +7,7 @@ import {
   assemble,
   hasTraces,
   type Line,
+  NO_BAND,
   newElementId,
   parsePage,
   type Range,
@@ -32,6 +33,7 @@ import {
 } from "./ops";
 import {
   bandRange,
+  coalesce,
   type Loose,
   looseIn,
   lostFrom,
@@ -501,25 +503,35 @@ class Model implements PageModel {
         );
         if (keptLine) continue;
       }
-      const loose = lines.flatMap((line, i) => {
-        const isIts = line.tokens.some(
-          (token) => (token.t === "element" || token.t === "husk") && token.id === id,
-        );
-        const place = isIts && placeAfter(splices, starts[i], starts[i] + line.text.length);
-        return place === false ? [] : looseIn(next.lines, nextStarts, place);
-      });
+      const places = coalesce(
+        lines.flatMap((line, i) =>
+          line.tokens.some(
+            (token) => (token.t === "element" || token.t === "husk") && token.id === id,
+          )
+            ? [placeAfter(splices, starts[i], starts[i] + line.text.length)]
+            : [],
+        ),
+      );
+      const loose = places.flatMap((place) => looseIn(next.lines, nextStarts, place));
       const lost = lostFrom(own, wordsOf(now));
       let mine = ownAmong(lost, loose);
       if (mine === null) {
         // With rows and neighbours that went too the letters may have moved within the band's span in this change.
         const band = bandRange(lines, starts, box.band);
-        const [bandFrom, bandTo] =
-          band === null ? [0, next.text.length] : placeAfter(splices, band[0], band[1]);
-        const came = inserted.flatMap(([a, b]) => {
-          const [low, high] = [Math.max(a, bandFrom), Math.min(b, bandTo)];
-          return low < high ? looseIn(next.lines, nextStarts, [low, high]) : [];
-        });
-        mine = ownAmong(lost, came);
+        const span: Range | null =
+          band !== null
+            ? placeAfter(splices, band[0], band[1])
+            : doc.bands[0].id === NO_BAND
+              ? [0, next.text.length]
+              : null;
+        if (span !== null) {
+          const [bandFrom, bandTo] = span;
+          const came = inserted.flatMap(([a, b]) => {
+            const [low, high] = [Math.max(a, bandFrom), Math.min(b, bandTo)];
+            return low < high ? looseIn(next.lines, nextStarts, [low, high]) : [];
+          });
+          mine = ownAmong(lost, came);
+        }
       }
       if (mine === null || mine.cuts.some(([a, b]) => taken.some(([c, d]) => a < d && c < b)))
         continue;
@@ -598,7 +610,7 @@ class Model implements PageModel {
       }
     }
     if (shifted.length > 0 && next !== undefined) {
-      const { lines } = this.state;
+      const { doc, lines } = this.state;
       const [starts, nextStarts] = [lineStarts(lines), lineStarts(next.lines)];
       for (const one of shifted) {
         // When `pageSplices` re-lines loose text onto a neighbouring line (e.g. `</section>`), re-find it in the band.
@@ -606,9 +618,15 @@ class Model implements PageModel {
         if (now === undefined && hasTraces(next.text, one.box.id)) continue;
         const lost = lostFrom(one.lost, wordsOf(now));
         const band = bandRange(lines, starts, one.box.band);
-        const [bandFrom, bandTo] =
-          band === null ? [0, next.text.length] : placeAfter(splices, band[0], band[1]);
-        const mine = ownAmong(lost, looseIn(next.lines, nextStarts, [bandFrom, bandTo]));
+        // Stay scoped to the band if it exists, or to the cuts' own moved span if the band was already closed.
+        const ranges: Range[] =
+          band !== null
+            ? [placeAfter(splices, band[0], band[1])]
+            : doc.bands[0].id === NO_BAND
+              ? [[0, next.text.length]]
+              : coalesce(one.cuts.map(([a, b]) => placeAfter(splices, a, b)));
+        const loose = ranges.flatMap((range) => looseIn(next.lines, nextStarts, range));
+        const mine = ownAmong(lost, loose);
         if (mine === null || mine.cuts.some(([a, b]) => taken.some(([c, d]) => a < d && c < b))) {
           continue;
         }

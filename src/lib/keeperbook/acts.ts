@@ -25,7 +25,13 @@ import {
   sameContent,
   samePlace,
 } from "./ops";
-import { splitsSpacedWord } from "./own-letters";
+import {
+  coalesce,
+  coversSegment,
+  isShortSpaced,
+  splitsSpacedWord,
+  tokenBoundaries,
+} from "./own-letters";
 import { newElementId } from "./page-model";
 import { htmlTokens, sanitizeHtml } from "./sanitize";
 import type { PageDoc, PageElement, PageMeta, PageOp, TextSplice } from "./types";
@@ -588,11 +594,13 @@ interface LooseSegment {
   readonly text: string;
   readonly at: number;
   readonly band: string;
+  readonly boundaries: ReadonlySet<number>;
 }
 
 /**
  * Cuts all `moved` strings out of loose segments of `text` atomically: longest first, non-overlapping,
- * respecting spaced word boundaries, and scoped to `targetBands` (plus unbanded loose text) unless a target band is gone.
+ * respecting HTML token and spaced word boundaries, and scoped to `targetBands` (and bands above them)
+ * unless a target band is gone.
  */
 function withoutLooseAll(
   text: string,
@@ -614,7 +622,13 @@ function withoutLooseAll(
         if (token.t === "open") segBand = token.value;
         else if (token.t === "close" || token.t === "end") segBand = "";
       }
-      allSegments.push({ text: line.text.slice(from, to), at: start + from, band: segBand });
+      const segText = line.text.slice(from, to);
+      allSegments.push({
+        text: segText,
+        at: start + from,
+        band: segBand,
+        boundaries: tokenBoundaries(segText),
+      });
     }
     for (const token of line.tokens) {
       if (token.t === "open") {
@@ -632,19 +646,25 @@ function withoutLooseAll(
   if (allSegments.length === 0) return text;
 
   const pickCuts = (segments: readonly LooseSegment[]): Range[] | null => {
-    const placed: { readonly seg: number; readonly from: number; readonly to: number }[] = [];
+    const placed: {
+      readonly seg: number;
+      readonly from: number;
+      readonly to: number;
+      readonly short: boolean;
+    }[] = [];
     for (const piece of pieces) {
-      let chosen: { readonly seg: number; readonly from: number; readonly to: number } | null =
-        null;
-      let fallback: { readonly seg: number; readonly from: number; readonly to: number } | null =
-        null;
+      const short = isShortSpaced(piece);
+      let chosen: (typeof placed)[number] | null = null;
+      let fallback: (typeof placed)[number] | null = null;
       for (let s = 0; s < segments.length && chosen === null; s += 1) {
-        const segText = segments[s].text;
+        const { text: segText, boundaries } = segments[s];
         for (let i = segText.indexOf(piece); i !== -1; i = segText.indexOf(piece, i + 1)) {
           const end = i + piece.length;
+          if (!boundaries.has(i) || !boundaries.has(end)) continue;
           if (placed.some((p) => p.seg === s && i < p.to && p.from < end)) continue;
-          const cand = { seg: s, from: i, to: end };
-          if (!splitsSpacedWord(segText, i, end)) {
+          const cand = { seg: s, from: i, to: end, short };
+          const whole = coversSegment(segText, [[i, end]]);
+          if (!splitsSpacedWord(segText, i, end) && (!short || whole)) {
             chosen = cand;
             break;
           }
@@ -655,23 +675,18 @@ function withoutLooseAll(
       if (hit === null) return null;
       placed.push(hit);
     }
-    // Validate coalesced cuts per segment so no remaining spaced word is torn.
-    const bySeg = new Map<number, [number, number][]>();
-    for (const { seg, from, to } of placed) {
-      const list = bySeg.get(seg);
-      if (list === undefined) bySeg.set(seg, [[from, to]]);
-      else list.push([from, to]);
+    // Validate coalesced cuts per segment: no torn spaced words, and short spaced runs must cover the segment.
+    const bySeg = new Map<number, (typeof placed)[number][]>();
+    for (const item of placed) {
+      const list = bySeg.get(item.seg);
+      if (list === undefined) bySeg.set(item.seg, [item]);
+      else list.push(item);
     }
-    for (const [s, ranges] of bySeg) {
+    for (const [s, items] of bySeg) {
       const segText = segments[s].text;
-      ranges.sort((a, b) => a[0] - b[0]);
-      const merged: [number, number][] = [[ranges[0][0], ranges[0][1]]];
-      for (let i = 1; i < ranges.length; i += 1) {
-        const last = merged[merged.length - 1];
-        if (ranges[i][0] <= last[1]) last[1] = Math.max(last[1], ranges[i][1]);
-        else merged.push(ranges[i]);
-      }
+      const merged = coalesce(items.map(({ from, to }) => [from, to] as const));
       if (merged.some(([a, b]) => splitsSpacedWord(segText, a, b))) return null;
+      if (items.some(({ short }) => short) && !coversSegment(segText, merged)) return null;
     }
     return placed
       .map(({ seg, from, to }): Range => [segments[seg].at + from, segments[seg].at + to])
@@ -679,12 +694,16 @@ function withoutLooseAll(
   };
 
   // `below()` + `settle()` places `left-…` in the removed box's band or one or more bands below it.
-  // Prefer the target band and the band right above it, then any band at or above it, then all bands.
+  // Prefer the target band and the band right above it, then bands at or above it; only fall back to all bands if a target band is gone.
   const nearBands = new Set<string>(targetBands);
   let maxRow = -1;
+  let missingBand = false;
   for (const id of targetBands) {
     const row = presentIndex.get(id);
-    if (row === undefined) continue;
+    if (row === undefined) {
+      missingBand = true;
+      continue;
+    }
     if (row > maxRow) maxRow = row;
     if (row > 0) nearBands.add(presentOrder[row - 1]);
   }
@@ -699,7 +718,8 @@ function withoutLooseAll(
           (seg) =>
             seg.band === "" || (presentIndex.get(seg.band) ?? Number.POSITIVE_INFINITY) <= maxRow,
         );
-  const cuts = pickCuts(near) ?? pickCuts(atOrAbove) ?? pickCuts(allSegments);
+  const cuts =
+    pickCuts(near) ?? pickCuts(atOrAbove) ?? (missingBand ? pickCuts(allSegments) : null);
   if (cuts === null) return text;
   let out = "";
   let at = 0;

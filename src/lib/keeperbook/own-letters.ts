@@ -16,9 +16,26 @@ export interface OwnLetters {
 const SPACELESS_CHAR =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
-/** A letter or digit of a script that separates words by spaces. */
+/** A letter, digit, or combining mark of a script that separates words by spaces. */
 export const isSpacedWord = (ch: string): boolean =>
-  ch !== "" && /[\p{L}\p{N}]/u.test(ch) && !SPACELESS_CHAR.test(ch);
+  ch !== "" && /[\p{L}\p{N}\p{M}]/u.test(ch) && !SPACELESS_CHAR.test(ch);
+
+/** Whether `html` is a short (`<= 2` visible characters) run in a spaced script. */
+export function isShortSpaced(html: string): boolean {
+  const plain = plainWords(html);
+  return plain !== "" && !SPACELESS_CHAR.test(plain) && plain.length <= 2;
+}
+
+/** Character offsets that fall on `htmlTokens(text)` boundaries (never inside a tag, entity, or surrogate pair). */
+export function tokenBoundaries(text: string): ReadonlySet<number> {
+  const out = new Set<number>([0]);
+  let at = 0;
+  for (const tok of htmlTokens(text)) {
+    at += tok.length;
+    out.add(at);
+  }
+  return out;
+}
 
 function charAt(text: string, at: number): string {
   if (at >= text.length) return "";
@@ -40,15 +57,18 @@ function charBefore(text: string, at: number): string {
   return text[at - 1];
 }
 
-const stripTags = (html: string): string => html.replace(/<[^<>]*>/g, "");
+const BLOCK_TAG = /<(?:br|\/?ul|\/?ol|\/?li)\b[^<>]*>/gi;
+
+/** Strips inline tags while turning line breaks and list tags into spaces so words across them stay separated. */
+const visibleText = (html: string): string => html.replace(BLOCK_TAG, " ").replace(/<[^<>]*>/g, "");
 
 function firstEdgeChar(html: string): string {
-  const s = stripTags(html);
+  const s = visibleText(html);
   return s === "" ? "" : charAt(s, 0);
 }
 
 function lastEdgeChar(html: string): string {
-  const s = stripTags(html);
+  const s = visibleText(html);
   return s === "" ? "" : charBefore(s, s.length);
 }
 
@@ -62,6 +82,16 @@ export function splitsSpacedWord(text: string, from: number, to: number): boolea
     isSpacedWord(lastEdgeChar(cut)) &&
     isSpacedWord(firstEdgeChar(text.slice(to)));
   return left || right;
+}
+
+/** Whether everything in `text` outside `blocks` is whitespace (such as a trailing line break). */
+export function coversSegment(text: string, blocks: readonly Range[]): boolean {
+  if (blocks.length === 0) return false;
+  if (text.slice(0, blocks[0][0]).trim() !== "") return false;
+  for (let i = 0; i + 1 < blocks.length; i += 1) {
+    if (text.slice(blocks[i][1], blocks[i + 1][0]).trim() !== "") return false;
+  }
+  return text.slice(blocks[blocks.length - 1][1]).trim() === "";
 }
 
 /** The marks after the words became `now`; `act` is this window's own, `0` for what others did. */
@@ -199,6 +229,8 @@ export function lostFrom(own: OwnLetters, now: string | null): OwnLetters {
 
 interface OwnRun {
   readonly text: string;
+  readonly midWordTail: boolean;
+  readonly shortSpaced: boolean;
   /** Mid-word tail in the box or short (`<= 2`) in a spaced script: only matches a whole loose segment. */
   readonly restricted: boolean;
 }
@@ -217,7 +249,7 @@ function runsOf({ letters, typed }: OwnLetters, since: number): OwnRun[] {
         const before = lastEdgeChar(letters.slice(0, start).join(""));
         const midWordTail = isSpacedWord(before) && isSpacedWord(firstEdgeChar(text));
         const shortSpaced = !SPACELESS_CHAR.test(plain) && plain.length <= 2;
-        out.push({ text, restricted: midWordTail || shortSpaced });
+        out.push({ text, midWordTail, shortSpaced, restricted: midWordTail || shortSpaced });
       }
       start = -1;
     }
@@ -295,7 +327,8 @@ function expandTags(
   }
 }
 
-function coalesce(ranges: readonly Range[]): Range[] {
+/** Merges overlapping or touching ranges into sorted disjoint ranges. */
+export function coalesce(ranges: readonly Range[]): Range[] {
   if (ranges.length === 0) return [];
   const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
   const out: [number, number][] = [[sorted[0][0], sorted[0][1]]];
@@ -307,6 +340,19 @@ function coalesce(ranges: readonly Range[]): Range[] {
   return out;
 }
 
+interface LooseWithBounds {
+  readonly text: string;
+  readonly at: number;
+  readonly boundaries: ReadonlySet<number>;
+}
+
+function hasTokenMatch(seg: LooseWithBounds, needle: string): boolean {
+  for (let i = seg.text.indexOf(needle); i !== -1; i = seg.text.indexOf(needle, i + 1)) {
+    if (seg.boundaries.has(i) && seg.boundaries.has(i + needle.length)) return true;
+  }
+  return false;
+}
+
 interface Placed {
   readonly segIndex: number;
   readonly from: number;
@@ -315,10 +361,7 @@ interface Placed {
   readonly index: number;
 }
 
-function placeRuns(
-  runs: readonly OwnRun[],
-  loose: readonly { readonly text: string; readonly at: number }[],
-): Loose | null {
+function placeRuns(runs: readonly OwnRun[], loose: readonly LooseWithBounds[]): Loose | null {
   const placed: Placed[] = [];
   // Longest first, or a short run could take its letters out of a longer one.
   const order = runs
@@ -328,14 +371,17 @@ function placeRuns(
     let chosen: Placed | null = null;
     let fallback: Placed | null = null;
     for (let s = 0; s < loose.length && chosen === null; s += 1) {
-      const { text } = loose[s];
+      const { text, boundaries } = loose[s];
       const blocked = (x: number, y: number) =>
         placed.some((p) => p.segIndex === s && x < p.to && p.from < y);
       for (let i = text.indexOf(run.text); i !== -1; i = text.indexOf(run.text, i + 1)) {
-        if (blocked(i, i + run.text.length)) continue;
-        const [a, b] = expandTags(text, i, i + run.text.length, blocked);
+        const end = i + run.text.length;
+        if (!boundaries.has(i) || !boundaries.has(end) || blocked(i, end)) continue;
+        const [a, b] = expandTags(text, i, end, blocked);
         const candidate: Placed = { segIndex: s, from: a, to: b, run, index };
-        const whole = a === 0 && b === text.length;
+        const whole =
+          coversSegment(text, [[a, b]]) &&
+          (!run.midWordTail || !/[ \t\u00a0]/.test(text.slice(0, a)));
         if (!splitsSpacedWord(text, a, b) && (!run.restricted || whole)) {
           chosen = candidate;
           break;
@@ -347,7 +393,7 @@ function placeRuns(
     if (pick === null) return null;
     placed.push(pick);
   }
-  // Check coalesced cuts per segment: never tear a remaining spaced word, and short/mid-word runs must span the whole segment.
+  // Check coalesced cuts per segment: never tear a remaining spaced word, and short/mid-word runs must cover the segment.
   const bySeg = new Map<number, Placed[]>();
   for (const one of placed) {
     const list = bySeg.get(one.segIndex);
@@ -359,7 +405,13 @@ function placeRuns(
     const blocks = coalesce(items.map(({ from, to }) => [from, to] as const));
     if (blocks.some(([a, b]) => splitsSpacedWord(text, a, b))) return null;
     if (items.some(({ run }) => run.restricted)) {
-      if (blocks.length !== 1 || blocks[0][0] !== 0 || blocks[0][1] !== text.length) return null;
+      if (!coversSegment(text, blocks)) return null;
+      if (
+        items.some(({ run }) => run.midWordTail) &&
+        /[ \t\u00a0]/.test(text.slice(0, blocks[0][0]))
+      ) {
+        return null;
+      }
     }
   }
   const ordered = [...placed].sort((a, b) => a.index - b.index);
@@ -396,8 +448,12 @@ export function ownAmong(
     .sort((a, b) => a - b);
   if (acts.length === 0) return null;
 
-  const totalLoose = loose.reduce((sum, { text }) => sum + text.length, 0);
-  const minPlainLoose = Math.min(...loose.map(({ text }) => stripTags(text).length));
+  const segments: LooseWithBounds[] = loose.map((seg) => ({
+    ...seg,
+    boundaries: tokenBoundaries(seg.text),
+  }));
+  const totalLoose = segments.reduce((sum, { text }) => sum + text.length, 0);
+  const minTrimmedLoose = Math.min(...segments.map(({ text }) => visibleText(text).trim().length));
 
   const canFit = (since: number): boolean => {
     const runs = runsOf(own, since);
@@ -406,7 +462,7 @@ export function ownAmong(
     for (const { text } of runs) {
       len += text.length;
       if (len > totalLoose) return false;
-      if (!loose.some((seg) => seg.text.includes(text))) return false;
+      if (!segments.some((seg) => hasTokenMatch(seg, text))) return false;
     }
     return true;
   };
@@ -421,10 +477,12 @@ export function ownAmong(
 
   for (let k = low; k < acts.length; k += 1) {
     const runs = runsOf(own, acts[k]);
-    const found = placeRuns(runs, loose);
+    const found = placeRuns(runs, segments);
     if (found !== null) return found;
-    if (runs.length === 1 && runs[0].restricted && stripTags(runs[0].text).length < minPlainLoose) {
-      break;
+    if (runs.length === 1 && runs[0].restricted) {
+      const visible = visibleText(runs[0].text).trim();
+      const cannotUnrestrict = runs[0].shortSpaced || [...visible].every(isSpacedWord);
+      if (cannotUnrestrict && visible.length < minTrimmedLoose) break;
     }
   }
   return null;
