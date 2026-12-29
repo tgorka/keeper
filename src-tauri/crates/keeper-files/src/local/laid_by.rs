@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
+use super::held::AfterStopSnapshot;
 use super::store::LocalStore;
 use super::{remove_file, sync_dir_if_exists};
 use crate::queue::{Pending, PendingBody, Queue};
@@ -22,6 +23,8 @@ use crate::{FilesError, Layout};
 
 /// The folder beside a domain's files state in which it lies, one folder below for each domain.
 const LAID_BY: &str = "laid-by";
+/// Post-stop hold snapshot laid by beside a departed domain's unsent work.
+const AFTER_STOP: &str = "after-stop.json";
 
 fn failed(error: std::io::Error) -> FilesError {
     FilesError::storage("laid by", &error)
@@ -142,6 +145,100 @@ impl<'l> LaidBy<'l> {
             Err(error) => return Err(failed(error)),
         }
         Queue::new(self.to.queue_file.clone()).load_raw_nofollow()
+    }
+
+    fn after_stop_path(&self) -> PathBuf {
+        self.dir.join(AFTER_STOP)
+    }
+
+    /// Read `laid-by/<hash>/after-stop.json` without following symlinks at any directory or file
+    /// component below `from_state`.
+    fn load_after_stop(&self) -> Result<Option<AfterStopSnapshot>, FilesError> {
+        let laid_root = self.from_state.join(LAID_BY);
+        match std::fs::symlink_metadata(&laid_root) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(FilesError::Storage(
+                    "laid by: laid-by root is not a real directory".to_owned(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        }
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(FilesError::Storage(
+                    "laid by: domain folder is not a real directory".to_owned(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        }
+        let Some(bytes) = read_nofollow_optional(&self.after_stop_path())? else {
+            return Ok(None);
+        };
+        let snap: AfterStopSnapshot = serde_json::from_slice(&bytes).map_err(|error| {
+            FilesError::Storage(format!("laid by: after-stop snapshot: {error}"))
+        })?;
+        Ok(Some(snap))
+    }
+
+    /// Lay this domain's post-stop hold state (`held`, `unsure`, `unwalked`, and domain-scoped
+    /// post-stop `meta` keys) by into `laid-by/<hash>/after-stop.json` before `delete_domain_rows`
+    /// wipes it on departure. Merges with any earlier laid-by snapshot rather than discarding it.
+    pub(crate) fn take_after_stop(&self, store: &LocalStore) -> Result<(), FilesError> {
+        let Some(mut snap) = store.snapshot_after_stop()? else {
+            return Ok(());
+        };
+        store.clear_ended_whole()?;
+        if let Some(earlier) = self.load_after_stop()? {
+            let held_id_prefix = store.after_stop_meta_prefixes()[0].clone();
+            snap.merge_earlier(earlier, &held_id_prefix);
+        }
+        self.make()?;
+        let target = self.after_stop_path();
+        match std::fs::symlink_metadata(&target) {
+            Ok(found) if !found.file_type().is_file() => {
+                return Err(FilesError::Storage(format!(
+                    "laid by: {} is not a regular file",
+                    target.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error)),
+        }
+        let bytes = serde_json::to_vec_pretty(&snap).map_err(|error| {
+            FilesError::Storage(format!("laid by: after-stop snapshot: {error}"))
+        })?;
+        let mut staging = write_staged_file(&target, &bytes)?;
+        std::fs::rename(staging.path(), &target).map_err(failed)?;
+        staging.disarm();
+        self.sync()
+    }
+
+    /// Restore any laid-by post-stop hold snapshot into `store` before publishing queued puts or
+    /// reopening the domain. If the snapshot is present but unreadable/corrupt, fail closed by
+    /// marking every bound drive unwalked and returning an error so puts stay laid by.
+    fn restore_after_stop(&self, store: &LocalStore) -> Result<(), FilesError> {
+        match self.load_after_stop() {
+            Ok(None) => Ok(()),
+            Ok(Some(snap)) => {
+                store.restore_after_stop(&snap)?;
+                remove_file(&self.after_stop_path())?;
+                sync_dir_if_exists(&self.dir)?;
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "files: laid-by after-stop snapshot could not be read; holding bound drives for walk"
+                );
+                store.mark_bound_drives_unwalked()?;
+                Err(error)
+            }
+        }
     }
 
     /// Where the cache keeps `content_id`.
@@ -465,6 +562,8 @@ impl<'l> LaidBy<'l> {
     /// nobody reads any of it before all of it is there.
     ///
     /// Crash-safe copy-first order:
+    /// 0. Restore any `after-stop.json` post-stop hold snapshot into `store` (or mark bound drives
+    ///    unwalked and fail closed if corrupt) before any waiting put or draft is published.
     /// 1. Publish queue prerequisites (`cache/sha256/*`, `.words`, `.handoff`) via copy-first
     ///    while keeping every original in `laid-by/`.
     /// 2. Commit queued puts via `puts_back`, then immediately retire `laid-by/`'s queue, cache,
@@ -472,19 +571,21 @@ impl<'l> LaidBy<'l> {
     /// 3. Publish each `.copy` and `.json` draft and immediately retire its laid-by original on
     ///    success, so a `puts_back` error publishes zero drafts/copies and a partial draft failure
     ///    never leaves an already-published draft un-retired in `laid-by/`.
-    pub(crate) fn give_back(&self, domain: &str, departures: i64) -> Result<(), FilesError> {
-        self.give_back_with_hook(domain, departures, || Ok(()))
+    pub(crate) fn give_back(&self, store: &LocalStore, departures: i64) -> Result<(), FilesError> {
+        self.give_back_with_hook(store, departures, || Ok(()))
     }
 
     fn give_back_with_hook(
         &self,
-        domain: &str,
+        store: &LocalStore,
         departures: i64,
         before_puts_back: impl FnOnce() -> Result<(), FilesError>,
     ) -> Result<(), FilesError> {
         if !self.is_there() {
             return Ok(());
         }
+        let domain = store.domain();
+        self.restore_after_stop(store)?;
         let mut unlink_after_puts: Vec<PathBuf> = Vec::new();
         if is_real_dir(&self.to.cache_dir) {
             for file in files_in(&self.to.cache_dir.join("sha256"))? {
@@ -524,7 +625,9 @@ impl<'l> LaidBy<'l> {
             }
         }
         for file in files_in(&self.dir)? {
-            if has_ending(&file, "handoff") && self.publish_copy_no_clobber(&file)? {
+            if has_ending(&file, "tmp") {
+                remove_file(&file)?;
+            } else if has_ending(&file, "handoff") && self.publish_copy_no_clobber(&file)? {
                 unlink_after_puts.push(file);
             }
         }
@@ -1281,7 +1384,7 @@ mod tests {
 
         // Simulate crash in `give_back` after publishing queue prerequisites and right before
         // `puts_back`. Neither `.copy` nor `.json` drafts may have been published yet.
-        let crashed = laid.give_back_with_hook(DOMAIN, 1, || {
+        let crashed = laid.give_back_with_hook(&store, 1, || {
             Err(FilesError::Storage(
                 "simulated crash before puts_back".into(),
             ))
@@ -1384,7 +1487,7 @@ mod tests {
 
         // Simulate `give_back` completing and deleting `laid-by/`, then crashing before
         // `store.clear_left_if_generation(1)` commits (`store.left()` is still `Some`).
-        laid.give_back(DOMAIN, 1).expect("give_back");
+        laid.give_back(&store, 1).expect("give_back");
         assert!(!laid.is_there());
         assert!(store.left().expect("left").is_some());
         assert!(cache_file.is_file());
@@ -1479,7 +1582,7 @@ mod tests {
         assert_eq!(laid_alpha.count(), 2);
 
         // Crash after `give_back` before `clear_left_if_generation`.
-        laid_alpha.give_back(DOMAIN, 1).expect("give_back");
+        laid_alpha.give_back(&store_alpha, 1).expect("give_back");
         assert!(!laid_alpha.is_there());
         assert!(drafts_dir.join("alpha-01ULID-r1.json").is_file());
 
@@ -1515,7 +1618,7 @@ mod tests {
         crate::local::leave(&layout, SERVER, DOMAIN).expect("leave");
         let laid = LaidBy::of_store(&layout, &store);
         assert!(laid
-            .give_back_with_hook(DOMAIN, 1, || Err(FilesError::Storage(
+            .give_back_with_hook(&store, 1, || Err(FilesError::Storage(
                 "transient puts_back error".into()
             )))
             .is_err());
@@ -1525,14 +1628,14 @@ mod tests {
         );
 
         // Retry succeeds and retires the laid-by draft immediately.
-        laid.give_back(DOMAIN, 1).expect("give_back retry");
+        laid.give_back(&store, 1).expect("give_back retry");
         let active_draft = drafts_dir.join("note-01ULID-r1.json");
         assert!(active_draft.is_file());
         assert!(!laid.is_there());
 
         // Open domain consumes and removes the active draft; re-running give_back never replays it.
         std::fs::remove_file(&active_draft).expect("consume draft");
-        laid.give_back(DOMAIN, 1).expect("second give_back");
+        laid.give_back(&store, 1).expect("second give_back");
         assert!(!active_draft.exists());
     }
 
@@ -1656,7 +1759,7 @@ mod tests {
         std::fs::write(&laid_copy, sample_draft("occupied", "laid-by-copy"))
             .expect("write laid copy");
 
-        laid.give_back(DOMAIN, 2).expect("give_back");
+        laid.give_back(&store, 2).expect("give_back");
 
         // Both colliding drafts survived under distinct bounded filenames.
         let mut active_json_texts: Vec<String> = files_in(&active_drafts)
@@ -1789,7 +1892,7 @@ mod tests {
         std::fs::write(&stray_tmp, b"partial").expect("write tmp");
 
         // Rejoin while active cache already holds identical `<hex>` succeeds cleanly.
-        laid.give_back(DOMAIN, 1).expect("give_back");
+        laid.give_back(&store, 1).expect("give_back");
         assert!(!cache_dir.join(format!("{hex}.tmp")).exists());
         assert_eq!(
             std::fs::read(&cache_file).expect("cache intact"),
@@ -1974,6 +2077,176 @@ mod tests {
         assert!(
             laid.to.queue_file.is_file(),
             "corrupt laid-by file stays preserved"
+        );
+    }
+
+    /// Meeting 1 unit test: `after-stop.json` preserves `held`, `unsure` (+ `seen` on restore),
+    /// `unwalked`, `last_copy`, `own_save`, and `held_id:` across `leave()` + reboot + rejoin,
+    /// normalizing `held_id:` `dev -> 0` when the boot run changes and merging repeated departures.
+    #[test]
+    fn after_stop_snapshot_merges_and_normalizes_held_id_dev_across_reboot() {
+        use crate::after_stop::HeldWhy;
+        use crate::local::boot::seam::next_run;
+        use crate::local::held::Hold;
+        use crate::local::Seen;
+
+        next_run();
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let folder = dir.path().join("drive-a");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        store.set_folder("main", &folder).expect("bind");
+
+        let held_seen = Seen {
+            entry_id: "e-held".to_owned(),
+            drive: "main".to_owned(),
+            path: "a.md".to_owned(),
+            content_id: "sha256:11".to_owned(),
+            size: 12,
+            mtime_ns: 1234,
+            inode: 777,
+        };
+        let hold = Hold {
+            file: held_seen,
+            dev: 42,
+            why: HeldWhy::Differs,
+            failed: None,
+        };
+        store
+            .looked_at(&[], std::slice::from_ref(&hold))
+            .expect("record hold");
+        store
+            .set_own_save("e-own", Some("sha256:own"))
+            .expect("own_save");
+        // Seed an unsure row + unwalked drive + last_copy directly as note_run / look_at_rows do.
+        {
+            let conn = rusqlite::Connection::open(&layout.local_db).expect("db");
+            conn.execute(
+                "INSERT INTO unsure VALUES (?1, ?2, 'e-unsure', 'main', 'u.md', 'sha256:uu', 5, '99', '888')",
+                rusqlite::params![SERVER, DOMAIN],
+            )
+            .expect("unsure");
+            conn.execute(
+                "INSERT INTO unwalked VALUES (?1, ?2, 'main')",
+                rusqlite::params![SERVER, DOMAIN],
+            )
+            .expect("unwalked");
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, 'sha256:last')",
+                rusqlite::params![format!("last_copy:{SERVER}:{DOMAIN}:e-last")],
+            )
+            .expect("last_copy");
+        }
+
+        // Departure 1: snapshots after-stop state into `laid-by/<hash>/after-stop.json`.
+        crate::local::leave(&layout, SERVER, DOMAIN).expect("leave 1");
+        let laid = LaidBy::of_store(&layout, &store);
+        assert!(laid.after_stop_path().is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(laid.after_stop_path())
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "after-stop.json must be 0o600");
+        }
+        assert_eq!(
+            crate::local::waiting_of_left(&layout, SERVER, DOMAIN),
+            0,
+            "after-stop.json is not counted as an unsent put or draft"
+        );
+        assert!(store.holds("main").expect("holds").is_empty());
+        assert!(store.unsure("main").expect("unsure").is_empty());
+        assert!(!store.is_unwalked("main").expect("unwalked"));
+
+        // Reboot while left, seed a second unwalked drive, and run a second departure to verify merge.
+        next_run();
+        {
+            let conn = rusqlite::Connection::open(&layout.local_db).expect("db");
+            conn.execute(
+                "INSERT INTO unwalked VALUES (?1, ?2, 'other')",
+                rusqlite::params![SERVER, DOMAIN],
+            )
+            .expect("unwalked other");
+        }
+        crate::local::leave(&layout, SERVER, DOMAIN).expect("leave 2");
+
+        // Rejoin in a new boot run: everything merges and restores; `held_id:` dev normalizes to 0.
+        next_run();
+        crate::local::clear_left(&layout, SERVER, DOMAIN).expect("rejoin");
+        assert!(!laid.is_there(), "after-stop.json retired and dir removed");
+
+        let reopened = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("reopen");
+        let restored_holds = reopened.holds("main").expect("holds");
+        assert_eq!(restored_holds.len(), 1);
+        assert_eq!(restored_holds[0].file.path, "a.md");
+        assert_eq!(restored_holds[0].why, HeldWhy::Differs);
+        assert_eq!(reopened.unsure("main").expect("unsure").len(), 1);
+        assert_eq!(
+            reopened.seen("e-unsure").expect("seen").map(|s| s.path),
+            Some("u.md".to_owned()),
+            "matching seen row restored for unsure entry"
+        );
+        assert!(reopened.is_unwalked("main").expect("unwalked main"));
+        assert!(reopened.is_unwalked("other").expect("unwalked other"));
+        assert_eq!(
+            reopened.own_save("e-own").expect("own_save").as_deref(),
+            Some("sha256:own")
+        );
+        assert_eq!(
+            reopened.last_copies().expect("last_copies"),
+            vec![("e-last".to_owned(), "sha256:last".to_owned())]
+        );
+        let remembered = reopened.remembered_holds().expect("remembered");
+        assert_eq!(remembered.len(), 1);
+        assert_eq!(remembered[0].inode, 777);
+        assert_eq!(remembered[0].dev, 0, "dev normalized to 0 across reboot");
+    }
+
+    /// Meeting 1 fail-closed unit test: corrupt `after-stop.json` on rejoin marks every bound
+    /// drive `unwalked`, keeps waiting puts in `laid-by/`, and does not lock out the domain.
+    #[test]
+    fn corrupt_after_stop_snapshot_marks_bound_drives_unwalked_and_preserves_laid_by() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let folder = dir.path().join("drive-main");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        let store = LocalStore::open(&layout.local_db, SERVER, DOMAIN).expect("store");
+        store.set_folder("main", &folder).expect("bind");
+
+        let put = sample_put("01REQ000000000000000000099", "e99", "sha256:99", None);
+        Queue::new(layout.queue_file.clone())
+            .save(std::slice::from_ref(&put))
+            .expect("save queue");
+        crate::local::leave(&layout, SERVER, DOMAIN).expect("leave");
+
+        let laid = LaidBy::of_store(&layout, &store);
+        std::fs::write(laid.after_stop_path(), b"{corrupt after-stop json").expect("corrupt");
+
+        crate::local::clear_left(&layout, SERVER, DOMAIN)
+            .expect("corrupt after-stop.json must not lock out rejoin");
+        assert!(
+            store.is_unwalked("main").expect("unwalked"),
+            "bound drive marked unwalked fail-closed"
+        );
+        assert!(
+            laid.after_stop_path().is_file(),
+            "corrupt snapshot preserved in laid-by"
+        );
+        assert_eq!(
+            crate::local::waiting_of_left(&layout, SERVER, DOMAIN),
+            1,
+            "waiting put stayed safely in laid-by"
+        );
+        assert!(
+            Queue::new(layout.queue_file.clone())
+                .load_raw()
+                .expect("queue")
+                .is_empty(),
+            "put must not be published without its hold state"
         );
     }
 }

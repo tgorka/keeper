@@ -994,3 +994,207 @@ fn as_the_keeper_before_had_it(here: &Here) {
         )
         .unwrap();
 }
+
+/// Meeting 1 (0.1 + laid-by): a file held "to check" after a stop stays held across
+/// `leave()` + reboot (including volume device renumbering and a rename while left) +
+/// `clear_left()`, and never goes up to the server unchecked.
+#[test]
+fn a_held_file_stays_held_across_leave_reboot_and_rejoin() {
+    let mut here = Here::pinned(false);
+    let a = here.file("a.md", WHOLE);
+    let c = here.file("c.md", b"another text long enough to have two halves");
+    here.passes(2);
+
+    // Tear both files on a sudden stop and let the look hold them (`HeldWhy::Differs`).
+    let half_c = b"another text long enough";
+    fs::write(here.path("c.md"), half_c).unwrap();
+    here.cut("a.md", Left::Half);
+    here.passes(4);
+    assert_eq!(here.to_check(), ["a.md", "c.md"]);
+    assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+
+    let layout = Layout::under(here.dev._state.path());
+    crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        0
+    );
+
+    // Reboot, simulate volume `st_dev` renumbering, and rename `c.md` while left.
+    next_run();
+    #[cfg(unix)]
+    crate::local::boot::seam::RENUMBERED.with(|r| r.set(r.get() + 7));
+    fs::rename(here.path("c.md"), here.path("c-moved.md")).unwrap();
+
+    crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+    here.restart();
+    here.events = here.world.server.events().len();
+    here.passes(4);
+
+    assert_eq!(
+        here.sent(),
+        Vec::new(),
+        "held files must not upload after rejoin"
+    );
+    assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+    assert_eq!(
+        here.on_the_drive(&c),
+        Some(cid(b"another text long enough to have two halves"))
+    );
+    assert_eq!(here.to_check(), ["a.md", "c-moved.md"]);
+    #[cfg(unix)]
+    crate::local::boot::seam::RENUMBERED.with(|r| r.set(0));
+}
+
+/// Meeting 1 (0.1 + laid-by, pre-look): if a domain leaves after a stop BEFORE the post-stop
+/// look finishes, both the uninspected rows (`unsure`/`unwalked`) and the waiting put are laid by;
+/// on rejoin the put stays held until the look inspects the torn file and finishes the walk.
+#[test]
+fn an_unlooked_stop_and_waiting_put_stay_held_across_leave_and_rejoin() {
+    let mut here = Here::pinned(false);
+    let a = here.file("a.md", WHOLE);
+    let b = here.file("b.md", b"b");
+    here.passes(2);
+
+    let refused = here.refused("b.md", MINE);
+    here.world.server.mend_validator();
+    here.cut("a.md", Left::Half);
+
+    // Leave BEFORE running any pass: `unsure` and `unwalked` are still pending.
+    let layout = Layout::under(here.dev._state.path());
+    crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        1
+    );
+
+    crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+    here.restart();
+    let asked = here.at_the_door();
+
+    // Even with the refusal pause elapsed, `flush()` before the look must hold the put.
+    here.later(MINUTE);
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert!(flushed[0].held, "restored put must wait for the look");
+    assert!(asked.lock().unwrap().is_empty(), "nothing sent before look");
+
+    // Once passes run, `a.md` is caught and held (`Differs`), and `b.md`'s put goes out once.
+    here.passes(4);
+    assert_eq!(here.to_check(), ["a.md"]);
+    assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+    assert_eq!(here.on_the_drive(&b), Some(cid(MINE)));
+    assert_eq!(here.queue(), Vec::new());
+    let sent_mine: Vec<_> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, content)| *content == cid(MINE))
+        .map(|(req, _)| req.clone())
+        .collect();
+    assert_eq!(sent_mine, [refused.request_id]);
+}
+
+/// Meeting 2 (0.1 + laid-by, sudden power loss while unsent work sits in `laid-by/`):
+/// both when cleanly left and when cut mid-`leave()` (`purge_pending`), the first start after
+/// the power cut inspects the folder before sending any restored put, holds torn files, and
+/// preserves a restored `Replace` put as a `last_copy` even though `leave()` wiped `seen`.
+#[test]
+fn a_power_cut_while_waiting_in_laid_by_holds_and_protects_last_copy_on_rejoin() {
+    // Sub-case A: cleanly left with a waiting Replace put in `laid-by/`, then sudden power cut.
+    {
+        let mut here = Here::pinned(false);
+        let a = here.file("a.md", WHOLE);
+        here.file("b.md", b"b");
+        here.passes(2);
+
+        here.refused("a.md", MINE);
+        let layout = Layout::under(here.dev._state.path());
+        crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+        assert_eq!(
+            crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+            1
+        );
+
+        // Sudden power cut while left: `a.md` on disk is torn to half and the machine reboots.
+        let half = &MINE[..MINE.len() / 2];
+        fs::write(here.path("a.md"), half).unwrap();
+        next_run();
+
+        // Domain rejoins; validator stays broken briefly so we can inspect `last_copies` after look.
+        crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+        here.restart();
+        let asked = here.at_the_door();
+
+        // Before the look finishes, `flush()` must hold the restored Replace put.
+        let now = here.clock.load(Ordering::SeqCst);
+        here.later(MINUTE);
+        let flushed = here.dev.files.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].held, "restored put must wait for post-stop walk");
+        assert!(asked.lock().unwrap().is_empty());
+
+        // Restore clock so put waits out its pause while the walk inspects the torn folder.
+        here.clock.store(now, Ordering::SeqCst);
+        here.passes(3);
+        assert_eq!(here.to_check(), ["a.md"], "torn file held after walk");
+        assert_eq!(
+            here.dev.files.local.last_copies().unwrap(),
+            vec![(a.clone(), cid(MINE))],
+            "restored Replace put protected as last_copy despite wiped seen table"
+        );
+
+        // User writes new text over torn `a.md`; BOTH the new save and the waiting `MINE` put
+        // must survive on the server once the validator mends.
+        let next = b"written over the torn file after rejoin";
+        fs::write(here.path("a.md"), next).unwrap();
+        here.passes(3);
+        here.world.server.mend_validator();
+        for _ in 0..4 {
+            here.later(60 * MINUTE);
+            here.pass();
+        }
+        assert_eq!(
+            live_with(&here.world, MINE),
+            1,
+            "last_copy put kept beside new save"
+        );
+        assert_eq!(live_with(&here.world, next), 1);
+        assert_eq!(here.queue(), Vec::new());
+        assert_eq!(here.to_check(), Vec::<String>::new());
+    }
+
+    // Sub-case B: power cut mid-`leave()` (`purge_pending` committed before purge finished).
+    {
+        let mut here = Here::pinned(false);
+        let a = here.file("a.md", WHOLE);
+        let b = here.file("b.md", b"b");
+        here.passes(2);
+        here.saved_offline("b.md", MINE);
+
+        let layout = Layout::under(here.dev._state.path());
+        let store =
+            crate::local::LocalStore::open(&layout.local_db, "http://stand-in", DOMAIN).unwrap();
+        let _generation = store.mark_left_and_purge().unwrap();
+
+        // Crash before `purge_for_departure_locked` runs, tearing `a.md` on disk.
+        let half = &WHOLE[..WHOLE.len() / 2];
+        fs::write(here.path("a.md"), half).unwrap();
+        next_run();
+
+        crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+        here.restart();
+        let asked = here.at_the_door();
+
+        let flushed = here.dev.files.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].held, "put must wait after mid-leave power cut");
+        assert!(asked.lock().unwrap().is_empty());
+
+        here.passes(4);
+        assert_eq!(here.to_check(), ["a.md"]);
+        assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+        assert_eq!(here.on_the_drive(&b), Some(cid(MINE)));
+        assert_eq!(here.queue(), Vec::new());
+    }
+}

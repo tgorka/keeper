@@ -1700,6 +1700,7 @@ impl Files {
             crate::local::laid_by::LaidBy::of_store(&self.layout, self.membership.local());
         match laid_by.has_put_for_handoff(handoff) {
             Ok(true) => {
+                let _ = self.membership.local().clear_ended_whole();
                 let _ = laid_by.take_handoff(handoff);
             }
             Ok(false) => {

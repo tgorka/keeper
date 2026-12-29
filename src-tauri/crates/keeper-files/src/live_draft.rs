@@ -856,6 +856,7 @@ impl LiveDrafts {
     }
 
     fn lay_by(&self, path: &Path) -> Result<(), FilesError> {
+        self.store.clear_ended_whole()?;
         let state = self.dir.parent().unwrap_or(Path::new(""));
         let _ = LaidBy::of_store(&Layout::under(state), &self.store).take_draft(path)?;
         Ok(())

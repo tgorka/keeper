@@ -895,6 +895,7 @@ impl LocalStore {
                 params![self.purge_key(), left.to_string()],
             )
             .map_err(db_err)?;
+            super::held::clear_ended_whole_tx(&tx)?;
             tx.commit().map_err(db_err)?;
             Ok(left)
         })
@@ -925,6 +926,7 @@ impl LocalStore {
                 params![self.fence_key(), left.to_string()],
             )
             .map_err(db_err)?;
+            super::held::clear_ended_whole_tx(&tx)?;
             tx.commit().map_err(db_err)?;
             Ok(left)
         })
@@ -1012,6 +1014,7 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
+        super::held::clear_ended_whole_tx(tx)?;
         Ok(())
     }
 
@@ -2007,7 +2010,16 @@ impl LocalStore {
                     params![self.marker_key(drive)],
                 )
                 .map_err(db_err)?;
-                self.drop_rows(&tx, drive, &["seen"]).map_err(db_err)?;
+                // Preserve `seen` rows that back active `unsure` entries (for example restored
+                // from `laid-by/<hash>/after-stop.json` on rejoin) so `look_at_rows` still
+                // inspects them against disk rather than treating them as newly written.
+                tx.execute(
+                    "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3 \
+                     AND NOT EXISTS (SELECT 1 FROM unsure AS u WHERE u.server = seen.server \
+                      AND u.domain = seen.domain AND u.entry_id = seen.entry_id)",
+                    params![&self.server, &self.domain, drive],
+                )
+                .map_err(db_err)?;
                 tx.commit().map_err(db_err)?;
                 Ok(true)
             },

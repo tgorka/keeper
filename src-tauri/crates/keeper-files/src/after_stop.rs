@@ -1852,19 +1852,32 @@ impl Files {
                 Judged::Waits => looked = Looked::Waits,
             }
         }
-        // A new file of which only its put is left: no row says that there was one.
+        // A file of which only its put is left (new Create, or a Replace whose `seen` row was
+        // cleared by a departure before a stop): no row in `seen` spoke of it during `look_at_rows`.
         let known: HashSet<&str> = (rows.values().flatten())
             .map(|row| row.entry_id.as_str())
             .collect();
         let mut last_copies: Vec<LastCopy> = Vec::new();
         for of in &LastPuts::of(&puts, drive).0 {
             let is_known = of.iter().any(|put| known.contains(put.entry_id()));
-            if is_known || !matches!(of[0].op, PendingOp::Create { .. }) {
+            if is_known {
                 continue;
             }
-            let (above, name) = of[0].place();
-            let there = scan.tree.path_of(above)?.map(|dir| join(&dir, name));
-            let there = there.and_then(|path| disk.file_at(&path));
+            let path = match &of[0].op {
+                PendingOp::Create {
+                    parent_id, name, ..
+                } => scan.tree.path_of(parent_id)?.map(|dir| join(&dir, name)),
+                PendingOp::Replace {
+                    entry_id,
+                    parent_id,
+                    name,
+                    ..
+                } => match scan.tree.path_of(entry_id)? {
+                    Some(path) => Some(path.to_string()),
+                    None => scan.tree.path_of(parent_id)?.map(|dir| join(&dir, name)),
+                },
+            };
+            let there = path.and_then(|path| disk.file_at(&path));
             let here = there.and_then(|file| content_of(&file.abs, &file.sample));
             last_copies.extend(LastPuts::last_copy_of(of, here.as_deref()));
         }

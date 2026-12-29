@@ -802,13 +802,20 @@ impl Queue {
                 && stale_before
                     .is_none_or(|generation| crate::membership_is_stale(put.membership, generation))
         });
+        if !waiting.is_empty() {
+            store.clear_ended_whole()?;
+        }
         LaidBy::of_store(&self.layout_for_check(), store).take_puts(&waiting, false)
     }
 
     /// Lay by the puts of an earlier membership that are found in the queue of this one: somebody
     /// late wrote them. The cache is this membership's, so their bytes are copied out of it.
     fn lay_stale_by(&self, stale: &[Pending]) -> Result<(), FilesError> {
+        if stale.is_empty() {
+            return Ok(());
+        }
         self.membership.as_ref().map_or(Ok(()), |membership| {
+            membership.local().clear_ended_whole()?;
             LaidBy::of_store(&self.layout_for_check(), membership.local()).take_puts(stale, true)
         })
     }
@@ -899,6 +906,9 @@ impl Queue {
         }
         if removed.is_empty() && !marked_ambiguous {
             return Ok(0);
+        }
+        if !removed.is_empty() {
+            store.clear_ended_whole()?;
         }
         LaidBy::of_store(&self.layout_for_check(), store).take_puts(&removed, is_shared)?;
         if keep.is_empty() && !is_shared {

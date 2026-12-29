@@ -1426,6 +1426,9 @@ fn purge_for_departure_locked(
     store: &LocalStore,
     generation: i64,
 ) -> Result<(), FilesError> {
+    // Preserve post-stop hold state (`held`, `unsure`, `unwalked`, and domain-scoped post-stop
+    // meta keys) before `finish_purge_rows` calls `delete_domain_rows`.
+    laid_by::LaidBy::of_store(layout, store).take_after_stop(store)?;
     if !is_shared_layout(layout, store) {
         // The cache has the bytes of what waits to be sent.
         crate::queue::Queue::new(layout.queue_file.clone())
@@ -1478,6 +1481,8 @@ fn fence_cleanup_locked(
     store: &LocalStore,
     generation: i64,
 ) -> Result<(), FilesError> {
+    // Preserve post-stop hold state before `finish_fence_rows` calls `delete_domain_rows`.
+    laid_by::LaidBy::of_store(layout, store).take_after_stop(store)?;
     let is_shared = is_shared_layout(layout, store);
     let queue = crate::queue::Queue::new(layout.queue_file.clone());
     queue.purge_domain_entries_locked(
@@ -1583,6 +1588,7 @@ fn sweep_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
     if store.left()?.is_none() {
         return Ok(());
     }
+    store.clear_ended_whole()?;
     if is_shared_layout(layout, store) {
         // Keep shared cache/plans and sibling entries untouched, while hiding any entries or
         // drafts of this still-left domain (including gen-`departures` files left behind if a
@@ -1657,7 +1663,7 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
             let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
             let membership = crate::Membership::now(store)?;
             if membership.is_held()? {
-                if let Err(error) = laid_by.give_back(store.domain(), membership.departures()) {
+                if let Err(error) = laid_by.give_back(store, membership.departures()) {
                     tracing::warn!(
                         %error,
                         "files: what was laid by of a domain was not all given back"
@@ -1700,7 +1706,7 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
         } else {
             lay_by_late(layout, store, Some(generation))?;
         }
-        laid_by.give_back(store.domain(), generation)
+        laid_by.give_back(store, generation)
     })();
     let give_back_ok = match given_back {
         Ok(()) => true,

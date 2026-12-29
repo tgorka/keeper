@@ -10,11 +10,12 @@
 //! Then each row that was there is **unsure** until its file was looked at, and what is
 //! not as its row says is **held** ([`crate::after_stop`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use keeper_files_api::local::LocalRefusal;
 use rusqlite::{params, OptionalExtension as _, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 
 use super::boot::Start;
 use super::store::{db_err, map_seen, to_write, u64_to_i64, LocalStore, Seen};
@@ -131,6 +132,21 @@ impl HeldIdentity {
     }
 }
 
+/// Normalize a `held_id:` key's `dev` segment to `0` so a remembered identity matches after a
+/// reboot or remount where volume device numbers change (e.g. btrfs).
+pub(super) fn normalize_held_id_key_dev(key: &str) -> String {
+    // From its end, as [`LocalStore::held_id_key`] writes it: a server's address has colons too.
+    let parts: Vec<&str> = key.rsplitn(5, ':').collect();
+    let [size, mtime, inode, dev, of] = parts[..] else {
+        return key.to_owned();
+    };
+    if dev.parse::<u64>().is_ok_and(|dev| dev != 0) {
+        format!("{of}:0:{inode}:{mtime}:{size}")
+    } else {
+        key.to_owned()
+    }
+}
+
 /// What is remembered of held files is of whatever disk from now on: in another run of the
 /// system one may have another number, and btrfs gives them out anew with every mount.
 fn forget_the_disks(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -139,19 +155,113 @@ fn forget_the_disks(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     for key in keys {
-        // From its end, as [`LocalStore::held_id_key`] writes it: a server's address has colons too.
-        let parts: Vec<&str> = key.rsplitn(5, ':').collect();
-        let [size, mtime, inode, dev, of] = parts[..] else {
-            continue;
-        };
-        if dev.parse().is_ok_and(|dev: u64| dev != 0) {
+        let normalized = normalize_held_id_key_dev(&key);
+        if normalized != key {
             conn.execute(
                 "UPDATE OR REPLACE meta SET key = ?2 WHERE key = ?1",
-                [key.as_str(), &format!("{of}:0:{inode}:{mtime}:{size}")],
+                [key.as_str(), normalized.as_str()],
             )?;
         }
     }
     Ok(())
+}
+
+/// Clear the clean-end markers inside an active write transaction so an unclean stop after a
+/// departure or laid-by write is always detected on the next boot.
+pub(super) fn clear_ended_whole_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), FilesError> {
+    tx.execute("DELETE FROM meta WHERE key IN (?1, ?2)", [ENDED, ENDING])
+        .map(|_| ())
+        .map_err(db_err)
+}
+
+/// Serializable snapshot of one `held` table row for a departed domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeldRowSnapshot {
+    pub(crate) drive: String,
+    pub(crate) path: String,
+    pub(crate) entry_id: Option<String>,
+    pub(crate) why: String,
+    pub(crate) content_id: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) mtime_ns: String,
+    pub(crate) inode: String,
+    pub(crate) failed: Option<String>,
+}
+
+/// Serializable snapshot of one `unsure` / `seen` row for a departed domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SeenRowSnapshot {
+    pub(crate) entry_id: String,
+    pub(crate) drive: String,
+    pub(crate) path: String,
+    pub(crate) content_id: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) mtime_ns: String,
+    pub(crate) inode: String,
+}
+
+/// Serializable snapshot of a domain's post-stop hold state (`held`, `unsure`, `unwalked`, and
+/// domain-scoped `meta` keys), laid by in `laid-by/<hash>/after-stop.json` when a domain leaves
+/// and restored into `files.sqlite` before the domain reopens on rejoin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AfterStopSnapshot {
+    pub(crate) run: String,
+    pub(crate) held: Vec<HeldRowSnapshot>,
+    pub(crate) unsure: Vec<SeenRowSnapshot>,
+    pub(crate) unwalked: Vec<String>,
+    pub(crate) meta: Vec<(String, String)>,
+}
+
+impl AfterStopSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.held.is_empty()
+            && self.unsure.is_empty()
+            && self.unwalked.is_empty()
+            && self.meta.is_empty()
+    }
+
+    /// Merge an earlier laid-by snapshot into `self` (where `self` is newer), preserving entries
+    /// from `earlier` that `self` does not override and normalizing `earlier`'s `held_id:` device
+    /// numbers to `0` when the boot run changed between them.
+    pub(crate) fn merge_earlier(&mut self, earlier: Self, held_id_prefix: &str) {
+        let same_run = !earlier.run.is_empty() && earlier.run == self.run;
+
+        let mut held: BTreeMap<(String, String), HeldRowSnapshot> = BTreeMap::new();
+        for row in earlier.held {
+            held.insert((row.drive.clone(), row.path.clone()), row);
+        }
+        for row in std::mem::take(&mut self.held) {
+            held.insert((row.drive.clone(), row.path.clone()), row);
+        }
+        self.held = held.into_values().collect();
+
+        let mut unsure: BTreeMap<String, SeenRowSnapshot> = BTreeMap::new();
+        for row in earlier.unsure {
+            unsure.insert(row.entry_id.clone(), row);
+        }
+        for row in std::mem::take(&mut self.unsure) {
+            unsure.insert(row.entry_id.clone(), row);
+        }
+        self.unsure = unsure.into_values().collect();
+
+        let mut unwalked: BTreeSet<String> = earlier.unwalked.into_iter().collect();
+        unwalked.extend(std::mem::take(&mut self.unwalked));
+        self.unwalked = unwalked.into_iter().collect();
+
+        let mut meta: BTreeMap<String, String> = BTreeMap::new();
+        for (key, value) in earlier.meta {
+            let key = if !same_run && key.starts_with(held_id_prefix) {
+                normalize_held_id_key_dev(&key)
+            } else {
+                key
+            };
+            meta.insert(key, value);
+        }
+        for (key, value) in std::mem::take(&mut self.meta) {
+            meta.insert(key, value);
+        }
+        self.meta = meta.into_iter().collect();
+    }
 }
 
 fn parse_held_id_suffix(rest: &str) -> Option<(u64, u64, i128, u64)> {
@@ -1056,5 +1166,240 @@ impl LocalStore {
             })
             .map_err(db_err)?;
         rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    pub(super) fn after_stop_meta_prefixes(&self) -> [String; 5] {
+        [
+            format!("held_id:{}:{}:", self.server(), self.domain()),
+            format!("last_copy:{}:{}:", self.server(), self.domain()),
+            format!("stop_dirid:{}:{}:", self.server(), self.domain()),
+            format!("stop_dirat:{}:{}:", self.server(), self.domain()),
+            format!("own_save:{}:{}:", self.server(), self.domain()),
+        ]
+    }
+
+    /// Clear `ended_whole`/`ending` so an unclean stop after writing `laid-by/` is always caught
+    /// by `note_run` on the next boot, even when `seen`/`materialized`/`pending`/`held` were empty.
+    pub(crate) fn clear_ended_whole(&self) -> Result<(), FilesError> {
+        self.with_write_if(
+            false,
+            |&changed| changed > 0,
+            |conn| {
+                conn.execute("DELETE FROM meta WHERE key IN (?1, ?2)", [ENDED, ENDING])
+                    .map_err(db_err)
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Snapshot all post-stop hold state of this `(server, domain)` before `delete_domain_rows`
+    /// clears it on departure. Returns `Ok(None)` when nothing post-stop is active.
+    pub(crate) fn snapshot_after_stop(&self) -> Result<Option<AfterStopSnapshot>, FilesError> {
+        let conn = self.conn()?;
+        let run: String = conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [RUN], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?
+            .unwrap_or_else(super::boot::run);
+
+        let mut held_stmt = conn
+            .prepare(
+                "SELECT drive, path, entry_id, why, content_id, size_bytes, mtime_ns, inode, failed \
+                 FROM held WHERE server = ?1 AND domain = ?2 ORDER BY drive, path",
+            )
+            .map_err(db_err)?;
+        let held: Vec<HeldRowSnapshot> = held_stmt
+            .query_map(params![self.server(), self.domain()], |r| {
+                Ok(HeldRowSnapshot {
+                    drive: r.get(0)?,
+                    path: r.get(1)?,
+                    entry_id: r.get(2)?,
+                    why: r.get(3)?,
+                    content_id: r.get(4)?,
+                    size_bytes: r.get(5)?,
+                    mtime_ns: r.get(6)?,
+                    inode: r.get(7)?,
+                    failed: r.get(8)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)?;
+
+        let mut unsure_stmt = conn
+            .prepare(
+                "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode \
+                 FROM unsure WHERE server = ?1 AND domain = ?2 ORDER BY drive, path",
+            )
+            .map_err(db_err)?;
+        let unsure: Vec<SeenRowSnapshot> = unsure_stmt
+            .query_map(params![self.server(), self.domain()], |r| {
+                Ok(SeenRowSnapshot {
+                    entry_id: r.get(0)?,
+                    drive: r.get(1)?,
+                    path: r.get(2)?,
+                    content_id: r.get(3)?,
+                    size_bytes: r.get(4)?,
+                    mtime_ns: r.get(5)?,
+                    inode: r.get(6)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)?;
+
+        let mut unwalked_stmt = conn
+            .prepare("SELECT drive FROM unwalked WHERE server = ?1 AND domain = ?2 ORDER BY drive")
+            .map_err(db_err)?;
+        let unwalked: Vec<String> = unwalked_stmt
+            .query_map(params![self.server(), self.domain()], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<Result<_, _>>()
+            .map_err(db_err)?;
+
+        let mut meta = Vec::new();
+        for prefix in self.after_stop_meta_prefixes() {
+            let upper = prefix
+                .strip_suffix(':')
+                .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
+            let mut stmt = conn
+                .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2 ORDER BY key")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![prefix, upper], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                meta.push(row.map_err(db_err)?);
+            }
+        }
+
+        let snap = AfterStopSnapshot {
+            run,
+            held,
+            unsure,
+            unwalked,
+            meta,
+        };
+        Ok((!snap.is_empty()).then_some(snap))
+    }
+
+    /// Restore a laid-by post-stop hold snapshot into `files.sqlite` inside one transaction before
+    /// the domain reopens. Restores matching `seen` rows for every restored `unsure` entry so
+    /// `look_at_rows` inspects them rather than treating them as newly written, and normalizes
+    /// `held_id:` device ids to `0` if the system rebooted since the snapshot was taken.
+    pub(crate) fn restore_after_stop(&self, snap: &AfterStopSnapshot) -> Result<(), FilesError> {
+        if snap.is_empty() {
+            return Ok(());
+        }
+        let same_run = !snap.run.is_empty() && super::boot::is(&snap.run);
+        let prefixes = self.after_stop_meta_prefixes();
+        let held_id_prefix = &prefixes[0];
+        self.with_write(true, |conn| {
+            let tx = to_write(conn)?;
+            for row in &snap.held {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO held \
+                     (server, domain, drive, path, entry_id, why, content_id, size_bytes, mtime_ns, inode, failed) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(params![
+                        self.server(),
+                        self.domain(),
+                        &row.drive,
+                        &row.path,
+                        row.entry_id.as_deref(),
+                        &row.why,
+                        &row.content_id,
+                        row.size_bytes,
+                        &row.mtime_ns,
+                        &row.inode,
+                        row.failed.as_deref(),
+                    ])
+                })
+                .map_err(db_err)?;
+            }
+            for row in &snap.unsure {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO unsure \
+                     (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(params![
+                        self.server(),
+                        self.domain(),
+                        &row.entry_id,
+                        &row.drive,
+                        &row.path,
+                        &row.content_id,
+                        row.size_bytes,
+                        &row.mtime_ns,
+                        &row.inode,
+                    ])
+                })
+                .map_err(db_err)?;
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO seen \
+                     (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(params![
+                        self.server(),
+                        self.domain(),
+                        &row.entry_id,
+                        &row.drive,
+                        &row.path,
+                        &row.content_id,
+                        row.size_bytes,
+                        &row.mtime_ns,
+                        &row.inode,
+                    ])
+                })
+                .map_err(db_err)?;
+            }
+            for drive in &snap.unwalked {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO unwalked (server, domain, drive) VALUES (?1, ?2, ?3)",
+                )
+                .and_then(|mut stmt| stmt.execute(params![self.server(), self.domain(), drive]))
+                .map_err(db_err)?;
+            }
+            for (key, value) in &snap.meta {
+                if !prefixes.iter().any(|p| key.starts_with(p)) {
+                    continue;
+                }
+                let restored_key = if !same_run && key.starts_with(held_id_prefix) {
+                    normalize_held_id_key_dev(key)
+                } else {
+                    key.clone()
+                };
+                tx.prepare_cached("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)")
+                    .and_then(|mut stmt| stmt.execute(params![restored_key, value]))
+                    .map_err(db_err)?;
+            }
+            clear_ended_whole_tx(&tx)?;
+            tx.commit().map_err(db_err)
+        })
+    }
+
+    /// Fail-closed fallback when a laid-by `after-stop.json` snapshot is unreadable on rejoin:
+    /// mark every bound drive of this `(server, domain)` unwalked so nothing leaves unchecked.
+    pub(crate) fn mark_bound_drives_unwalked(&self) -> Result<(), FilesError> {
+        self.with_write(true, |conn| {
+            let tx = to_write(conn)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO unwalked (server, domain, drive) \
+                 SELECT server, domain, drive FROM drives \
+                 WHERE server = ?1 AND domain = ?2 AND folder IS NOT NULL",
+                params![self.server(), self.domain()],
+            )
+            .map_err(db_err)?;
+            clear_ended_whole_tx(&tx)?;
+            tx.commit().map_err(db_err)
+        })
     }
 }
