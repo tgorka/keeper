@@ -18,7 +18,7 @@
 //!   output types ([`op`]);
 //! - the file of a saved state of a panel ([`saved`], D-125);
 //! - who drew a panel, as it was told ([`origin`], A2UI/AD-19);
-//! - behind the `catalogue` feature, the fifteen `a2ui.*` operations
+//! - behind the `catalogue` feature, the eighteen `a2ui.*` operations
 //!   (A2UI/AD-9, D-125).
 //!
 //! Every number lives in `limits.json` and every component name in the
@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub use batch::{
-    A2uiBatchVm, A2uiCreateSurface, A2uiDeleteSurface, A2uiMessage, A2uiUpdateComponents,
-    A2uiUpdateDataModel, A2uiVersion,
+    A2uiBatchVm, A2uiCreateSurface, A2uiDeleteSurface, A2uiMessage, A2uiSaveAsk,
+    A2uiUpdateComponents, A2uiUpdateDataModel, A2uiVersion,
 };
 pub use catalog::{Catalog, CATALOG_JSON, GRAPH_CATALOG_JSON};
 pub use origin::{A2uiPanelOrigin, A2uiToldBy, PanelOrigins, SavedWord};
@@ -67,6 +67,15 @@ pub const RESTORED_EVENT: &str = "surface_restored";
 /// The source component of a system action: keeper's own chrome, never a
 /// component of the surface (a component id cannot start with `$`).
 pub const CHROME_SOURCE: &str = "$keeper_chrome";
+/// The longest proposed saved-state name `a2ui.save_ask` takes, in Unicode
+/// scalar values: matches 1.5's `State name` field (`maxLength={60}`), which
+/// leaves room for the leading timestamp, a collision counter and `.panel.json`
+/// inside the 80-character stem bound.
+pub const SAVE_ASK_NAME_MAX_CHARS: usize = 60;
+/// The longest proposed saved-state name `a2ui.save_ask` takes, in UTF-8
+/// bytes: leaves room for the leading timestamp (17 bytes), collision counter
+/// and `.panel.json` (11 bytes) inside the 255-byte drive filename limit.
+pub const SAVE_ASK_NAME_MAX_BYTES: usize = 224;
 
 /// The panel kind the `a2ui` module contributes to the shell (A2UI/AD-13):
 /// one panel shows one surface. Its serde form is the kind's id, and the

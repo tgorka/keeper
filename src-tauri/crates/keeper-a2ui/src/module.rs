@@ -37,9 +37,10 @@ use std::task::{Context, Poll};
 
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
 use keeper_a2ui_api::op::{
-    ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
-    StateExportInput, StateGetInput, StateKeepInput, StatePatchInput, StateWatchInput,
-    SurfaceInput, SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
+    ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, SaveAskClearInput,
+    SaveAskInput, StateCheckInput, StateExportInput, StateGetInput, StateKeepInput,
+    StatePatchInput, StateWatchInput, SurfaceInput, SurfaceRestoreInput, SurfaceUpsertInput,
+    TypedGetInput, TypedKeepInput,
 };
 use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind, A2uiPanelOrigin, OwnerProvider};
 use keeper_runtime_api::{
@@ -380,6 +381,23 @@ fn state_patch(
     input: StatePatchInput,
 ) -> Result<keeper_a2ui_api::op::StatePatchOutput, A2uiError> {
     store.state_patch(caller, input)
+}
+
+fn save_ask(
+    store: &Store,
+    _: &Present,
+    caller: Caller,
+    input: SaveAskInput,
+) -> Result<keeper_a2ui_api::op::SaveAskOutput, A2uiError> {
+    store.save_ask(caller, input)
+}
+
+fn save_ask_clear(
+    store: &Store,
+    _: &Decide,
+    input: SaveAskClearInput,
+) -> Result<keeper_a2ui_api::op::SaveAskClearOutput, A2uiError> {
+    store.save_ask_clear(input)
 }
 
 fn action_emit(
@@ -800,6 +818,34 @@ impl Module for A2uiModule {
                 async move {
                     let store = store?;
                     blocking(move || typed_get(&store, context.witness(), input)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let owner = self.owner.clone();
+        bindings.present(
+            "a2ui.save_ask",
+            move |context: CallContext<Present>, input: SaveAskInput| {
+                let store = source.get(owner.as_ref());
+                async move {
+                    let store = store?;
+                    blocking(move || {
+                        let who = caller(context.caller());
+                        save_ask(&store, context.witness(), who, input)
+                    })
+                    .await
+                }
+            },
+        );
+        let source = self.source.clone();
+        let owner = self.owner.clone();
+        bindings.decide(
+            "a2ui.save_ask_clear",
+            move |context: CallContext<Decide>, input: SaveAskClearInput| {
+                let store = source.get(owner.as_ref());
+                async move {
+                    let store = store?;
+                    blocking(move || save_ask_clear(&store, context.witness(), input)).await
                 }
             },
         );

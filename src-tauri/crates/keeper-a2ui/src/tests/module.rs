@@ -130,8 +130,8 @@ async fn next(stream: &mut BoxStream<'static, Reply>) -> Option<Reply> {
     poll_fn(|cx| stream.as_mut().poll_next(cx)).await
 }
 
-/// E02-REQ-01, E02-REQ-12: the module starts with its handlers of the
-/// declared classes; exactly the three mutators are `present`.
+/// E02-REQ-01, E02-REQ-12, A2UI/AD-17: the module starts with its handlers of
+/// the declared classes; the four surface-presenting operations are `present`.
 #[test]
 fn the_module_binds_each_operation_to_its_class() {
     let dir = tempfile::tempdir().expect("dir");
@@ -145,9 +145,10 @@ fn the_module_binds_each_operation_to_its_class() {
     assert_eq!(
         present,
         [
+            "a2ui.save_ask",
             "a2ui.state_patch",
             "a2ui.surface_delete",
-            "a2ui.surface_upsert"
+            "a2ui.surface_upsert",
         ]
     );
     let ours: Vec<&str> = runtime
@@ -333,6 +334,7 @@ async fn an_agents_door_finds_no_check_and_no_restore() {
             "a2ui.kept_remove",
             "a2ui.typed_keep",
             "a2ui.typed_get",
+            "a2ui.save_ask_clear",
         ] {
             for input in [text.clone(), json!({}), json!({"kept_id": "0"})] {
                 let refused = wire
@@ -1163,4 +1165,491 @@ async fn the_connections_conversation_is_told_to_the_store() {
         .await
         .expect_err("who told it is not the agent's to say");
     assert_eq!(refused.code, ErrorCode::InvalidArgument);
+}
+
+/// Story 3.1 at the wire (`WireDispatcher` + `LocalDispatcher` + `OwnerProvider`):
+/// - `a2ui.save_ask` obeys `wire.surfaces` (never a proposal), answers `asked`
+///   uniformly across `Not now` and person saves, and `a2ui.save_ask_clear` is
+///   invisible on the wire;
+/// - no right is handed over: agent 1's token does nothing on agent 2's panel
+///   drawn from agent 1's exported saved state, and agent 2's does nothing on
+///   agent 1's;
+/// - what an agent never gets at the wire: typed text, kept states, who is
+///   signed in, and that a state was saved on this device alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn save_ask_handoff_and_wire_secrecy() {
+    use keeper_a2ui_api::{OwnerSnapshot, TypedOwner};
+    use std::sync::Mutex;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let active_owner = Arc::new(Mutex::new(OwnerSnapshot::new(
+        TypedOwner::paired("https://secret-hq.example", "alice-real-account"),
+        1,
+    )));
+    let provider_owner = Arc::clone(&active_owner);
+    let store = store(dir.path());
+    let module = A2uiModule::new(Arc::clone(&store)).with_owner(Arc::new(move || {
+        provider_owner.lock().expect("owner").clone()
+    }));
+    let (runtime, local) =
+        Runtime::build(info(), vec![app_module(), Arc::new(module)]).expect("starts");
+    let host = Arc::new(Host::default());
+    let wire = runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>);
+
+    // `save_ask` is refused while `wire.surfaces` is off.
+    let refused = wire
+        .call(
+            Door::Mcp,
+            "off1",
+            "a2ui.save_ask",
+            json!({"surface_id": "panel_one"}),
+        )
+        .await
+        .expect_err("surfaces off");
+    assert_eq!(refused.code, ErrorCode::Refused);
+    assert_eq!(refused.reason, keeper_runtime::reason::SURFACES_REFUSED);
+
+    // Switch on: Agent 1 draws `panel_one` with a draft-bound field.
+    host.surfaces.store(true, Ordering::SeqCst);
+    let mut one_upsert = upsert("panel_one");
+    one_upsert["components"] = json!([
+        {"id": "root", "component": "Column", "children": ["heading", "note", "send"]},
+        {"id": "heading", "component": "Text", "text": {"@path": "/state/title"}},
+        {"id": "note", "component": "TextField", "label": "Note", "value": {"@path": "/draft/note"}},
+        {"id": "send", "component": "Button", "label": "Send", "action": {"event": {"name": "send"}}},
+    ]);
+    one_upsert["state"] = json!({"title": "Morning count", "count": 4});
+    let created1 = wire
+        .call(Door::Mcp, "a1-create", "a2ui.surface_upsert", one_upsert)
+        .await
+        .expect("agent 1 creates panel_one");
+    let token1 = created1["owner_token"].as_str().expect("token1").to_owned();
+
+    // Person types unsent text under Alice's account.
+    let typed_get = local
+        .call("a2ui.typed_get", json!({"surface_id": "panel_one"}))
+        .await
+        .expect("typed_get");
+    let turn = typed_get["turn"].as_u64().expect("turn");
+    local
+        .call(
+            "a2ui.typed_keep",
+            json!({
+                "surface_id": "panel_one",
+                "typed": {"/draft/note": "UNSENT_TYPED_SECRET"},
+                "turn": turn,
+            }),
+        )
+        .await
+        .expect("typed_keep");
+
+    // Agent 1 asks to save; person watches and sees it, agent 1 watches and sees nothing.
+    let mut person_watch = local.watch("a2ui.state_watch", json!({}));
+    let opening = next(&mut person_watch).await.expect("open").expect("ok");
+    assert_eq!(opening["surfaceId"], "panel_one");
+    let _boundary = next(&mut person_watch)
+        .await
+        .expect("boundary")
+        .expect("ok");
+
+    let asked = wire
+        .call(
+            Door::Mcp,
+            "a1-ask1",
+            "a2ui.save_ask",
+            json!({
+                "surface_id": "panel_one",
+                "owner_token": token1,
+                "name": "First sweep",
+            }),
+        )
+        .await
+        .expect("save_ask");
+    assert_eq!(asked, json!({"surface_id": "panel_one", "status": "asked"}));
+    let ask_event = next(&mut person_watch).await.expect("ask").expect("ok");
+    assert_eq!(ask_event["saveAsk"]["name"], "First sweep");
+
+    // An agent opening `state_watch` while an ask is standing never sees
+    // `saveAsk`, `turn`, `origin`, or `fromSaved` on the wire.
+    let mut agent_watch = wire.watch(
+        Door::Cli,
+        "a2ui.state_watch",
+        json!({"surface_id": "panel_one", "owner_token": token1}),
+    );
+    let agent_opening = next(&mut agent_watch)
+        .await
+        .expect("agent opening")
+        .expect("ok");
+    assert_eq!(agent_opening["surfaceId"], "panel_one");
+    for person_only in ["saveAsk", "turn", "origin", "fromSaved"] {
+        assert!(
+            agent_opening.get(person_only).is_none(),
+            "agent watch leaked {person_only}: {agent_opening}"
+        );
+    }
+    drop(agent_watch);
+
+    // Wire cannot ask `state_export` for unsent typed text or call any
+    // person-only operation (`typed_get`, `kept_list`, `state_keep`, `save_ask_clear`).
+    let typed_export_err = wire
+        .call(
+            Door::Mcp,
+            "x-include-typed",
+            "a2ui.state_export",
+            json!({
+                "surface_id": "panel_one",
+                "owner_token": token1,
+                "include_typed": true,
+            }),
+        )
+        .await
+        .expect_err("wire cannot request include_typed");
+    assert_eq!(typed_export_err.code, ErrorCode::InvalidArgument);
+    let unknown_op = wire
+        .call(Door::Mcp, "x-nope", "nope.unknown", json!({}))
+        .await
+        .expect_err("unknown op");
+    for (tag, op, input) in [
+        ("x-tg", "a2ui.typed_get", json!({"surface_id": "panel_one"})),
+        ("x-kl", "a2ui.kept_list", json!({"surface_id": "panel_one"})),
+        (
+            "x-sk",
+            "a2ui.state_keep",
+            json!({"surface_id": "panel_one"}),
+        ),
+        (
+            "x-sc",
+            "a2ui.save_ask_clear",
+            json!({"surface_id": "panel_one", "not_now": false}),
+        ),
+    ] {
+        let err = wire
+            .call(Door::Mcp, tag, op, input)
+            .await
+            .expect_err("decide op invisible on wire");
+        assert_eq!(err, unknown_op, "{op}");
+    }
+
+    // Snapshot wire-visible answers BEFORE saving on this device alone.
+    let get_before = wire
+        .call(
+            Door::Mcp,
+            "g-before",
+            "a2ui.state_get",
+            json!({"surface_id": "panel_one", "owner_token": token1}),
+        )
+        .await
+        .expect("state_get before");
+    let snap_before = wire
+        .call(
+            Door::Mcp,
+            "s-before",
+            "a2ui.state_snapshot",
+            json!({"surface_id": "panel_one", "owner_token": token1}),
+        )
+        .await
+        .expect("state_snapshot before");
+    let poll_before = wire
+        .call(
+            Door::Mcp,
+            "p-before",
+            "a2ui.action_poll",
+            json!({"surface_id": "panel_one", "owner_token": token1}),
+        )
+        .await
+        .expect("action_poll before");
+
+    // Person saves on this device alone (`a2ui.state_keep`): clears the ask on person's watch,
+    // reveals NOTHING at the wire.
+    let kept = local
+        .call("a2ui.state_keep", json!({"surface_id": "panel_one"}))
+        .await
+        .expect("state_keep");
+    let kept_id = kept["kept_id"].as_str().expect("kept_id").to_owned();
+    let cleared_event = next(&mut person_watch).await.expect("cleared").expect("ok");
+    assert!(cleared_event.get("saveAsk").is_none());
+
+    let get_after = wire
+        .call(
+            Door::Mcp,
+            "g-after",
+            "a2ui.state_get",
+            json!({"surface_id": "panel_one", "owner_token": token1}),
+        )
+        .await
+        .expect("state_get after");
+    let snap_after = wire
+        .call(
+            Door::Mcp,
+            "s-after",
+            "a2ui.state_snapshot",
+            json!({"surface_id": "panel_one", "owner_token": token1}),
+        )
+        .await
+        .expect("state_snapshot after");
+    let poll_after = wire
+        .call(
+            Door::Mcp,
+            "p-after",
+            "a2ui.action_poll",
+            json!({"surface_id": "panel_one", "owner_token": token1}),
+        )
+        .await
+        .expect("action_poll after");
+    assert_eq!(get_after, get_before);
+    assert_eq!(snap_after, snap_before);
+    assert_eq!(poll_after, poll_before);
+
+    // Export over the wire (and check every wire answer) reveals none of:
+    // typed text, kept states, who is signed in, or that it was saved on this device.
+    let export_wire = wire
+        .call(
+            Door::Mcp,
+            "x-wire",
+            "a2ui.state_export",
+            json!({"surface_id": "panel_one", "owner_token": token1}),
+        )
+        .await
+        .expect("wire export");
+    let all_wire_text = json!([get_after, snap_after, poll_after, export_wire, asked]).to_string();
+    for forbidden in [
+        "UNSENT_TYPED_SECRET",
+        kept_id.as_str(),
+        "alice-real-account",
+        "secret-hq.example",
+        "\"typed\"",
+        "\"turn\"",
+    ] {
+        assert!(
+            !all_wire_text.contains(forbidden),
+            "wire leaked {forbidden}: {all_wire_text}"
+        );
+    }
+
+    // Switching signed-in account (Alice -> Bob -> local_unpaired -> unknown) changes
+    // nothing an agent sees at the wire.
+    for next_owner in [
+        OwnerSnapshot::new(
+            TypedOwner::paired("https://other-hq.example", "bob-real-account"),
+            2,
+        ),
+        OwnerSnapshot::local_unpaired(3),
+        OwnerSnapshot::new(TypedOwner::unknown(), 4),
+    ] {
+        let epoch = next_owner.epoch;
+        *active_owner.lock().expect("owner") = next_owner;
+        let ask_again = wire
+            .call(
+                Door::Mcp,
+                &format!("ask-owner-{epoch}"),
+                "a2ui.save_ask",
+                json!({"surface_id": "panel_one", "owner_token": token1}),
+            )
+            .await
+            .expect("ask under any account");
+        assert_eq!(
+            ask_again,
+            json!({"surface_id": "panel_one", "status": "asked"})
+        );
+        let snap_now = wire
+            .call(
+                Door::Mcp,
+                &format!("snap-owner-{epoch}"),
+                "a2ui.state_snapshot",
+                json!({"surface_id": "panel_one", "owner_token": token1}),
+            )
+            .await
+            .expect("snap under any account");
+        assert_eq!(snap_now, snap_before);
+        let dumped = snap_now.to_string();
+        assert!(!dumped.contains("bob-real-account") && !dumped.contains("other-hq.example"));
+    }
+
+    // Person clicks `Not now`: agent still gets identical `asked` answer to the
+    // byte, even if it deletes `panel_one` and draws it anew under the same id.
+    let asked_bytes = serde_json::to_vec(&asked).expect("asked json");
+    local
+        .call(
+            "a2ui.save_ask_clear",
+            json!({"surface_id": "panel_one", "not_now": true}),
+        )
+        .await
+        .expect("not_now");
+    let asked_after_not_now = wire
+        .call(
+            Door::Mcp,
+            "a1-ask-muted",
+            "a2ui.save_ask",
+            json!({"surface_id": "panel_one", "owner_token": token1, "name": "Ignored"}),
+        )
+        .await
+        .expect("still answers asked");
+    assert_eq!(
+        serde_json::to_vec(&asked_after_not_now).expect("json"),
+        asked_bytes
+    );
+
+    // Drain any prior ask/clear events on `person_watch`, then delete and
+    // recreate `panel_one` under the same `surface_id`: `Not now` holds, the
+    // person sees no sign, and the agent's answer is identical to the byte.
+    let mut fresh_watch = local.watch("a2ui.state_watch", json!({}));
+    let _open1 = next(&mut fresh_watch).await.expect("open").expect("ok");
+    let _b1 = next(&mut fresh_watch).await.expect("boundary").expect("ok");
+    wire.call(
+        Door::Mcp,
+        "a1-del-recreate",
+        "a2ui.surface_delete",
+        json!({"surface_id": "panel_one", "owner_token": token1}),
+    )
+    .await
+    .expect("delete panel_one");
+    let deleted_ev = next(&mut fresh_watch).await.expect("deleted").expect("ok");
+    assert_eq!(deleted_ev["surfaceId"], "panel_one");
+    let mut recreated_upsert = upsert("panel_one");
+    recreated_upsert["state"] = json!({"title": "Morning count", "count": 4});
+    let recreated1 = wire
+        .call(
+            Door::Mcp,
+            "a1-recreate",
+            "a2ui.surface_upsert",
+            recreated_upsert,
+        )
+        .await
+        .expect("recreate panel_one");
+    let token1 = recreated1["owner_token"]
+        .as_str()
+        .expect("new token1")
+        .to_owned();
+    let recreated_ev = next(&mut fresh_watch)
+        .await
+        .expect("recreated")
+        .expect("ok");
+    assert!(recreated_ev.get("saveAsk").is_none());
+    let asked_after_recreate = wire
+        .call(
+            Door::Mcp,
+            "a1-ask-after-recreate",
+            "a2ui.save_ask",
+            json!({"surface_id": "panel_one", "owner_token": token1, "name": "Nag"}),
+        )
+        .await
+        .expect("asked after recreate");
+    assert_eq!(
+        serde_json::to_vec(&asked_after_recreate).expect("json"),
+        asked_bytes
+    );
+    // Patch once to emit a fresh event and prove no saveAsk batch preceded it.
+    wire.call(
+        Door::Mcp,
+        "a1-patch-probe",
+        "a2ui.state_patch",
+        json!({
+            "surface_id": "panel_one",
+            "owner_token": token1,
+            "patches": [{"path": "/state/count", "value": 5}],
+        }),
+    )
+    .await
+    .expect("patch probe");
+    let next_ev = next(&mut fresh_watch).await.expect("patch ev").expect("ok");
+    assert!(next_ev.get("saveAsk").is_none());
+    assert!(!next_ev["messages"].as_array().expect("msgs").is_empty());
+    drop(fresh_watch);
+
+    // Person exports the saved state (as to a drive file), and Agent 2 continues
+    // from that saved state by drawing its own panel `panel_two`.
+    let saved_file = local
+        .call("a2ui.state_export", json!({"surface_id": "panel_one"}))
+        .await
+        .expect("person export");
+    let saved_json: Value =
+        serde_json::from_str(saved_file["text"].as_str().expect("text")).expect("json");
+    let created2 = wire
+        .call(
+            Door::Mcp,
+            "a2-create",
+            "a2ui.surface_upsert",
+            json!({
+                "surface_id": "panel_two",
+                "title": saved_json["title"],
+                "catalog_id": saved_json["catalog_id"],
+                "components": saved_json["components"],
+                "state": saved_json["state"],
+            }),
+        )
+        .await
+        .expect("agent 2 draws its own panel");
+    let token2 = created2["owner_token"].as_str().expect("token2").to_owned();
+    assert_ne!(token1, token2);
+
+    // No right is handed over: token1 does nothing on panel_two, and token2
+    // does nothing on panel_one — exact same NOT_FOUND bytes as an unknown panel.
+    let unknown_err = wire
+        .call(
+            Door::Mcp,
+            "u-ref",
+            "a2ui.state_get",
+            json!({"surface_id": "no_such_panel", "owner_token": token1}),
+        )
+        .await
+        .expect_err("unknown");
+    for (label, target, wrong_token) in [
+        ("t1-on-p2", "panel_two", token1.as_str()),
+        ("t2-on-p1", "panel_one", token2.as_str()),
+    ] {
+        let cases: [(&str, Value); 7] = [
+            (
+                "a2ui.save_ask",
+                json!({"surface_id": target, "owner_token": wrong_token, "name": "Mine"}),
+            ),
+            (
+                "a2ui.state_get",
+                json!({"surface_id": target, "owner_token": wrong_token}),
+            ),
+            (
+                "a2ui.state_snapshot",
+                json!({"surface_id": target, "owner_token": wrong_token}),
+            ),
+            (
+                "a2ui.state_export",
+                json!({"surface_id": target, "owner_token": wrong_token}),
+            ),
+            (
+                "a2ui.action_poll",
+                json!({"surface_id": target, "owner_token": wrong_token}),
+            ),
+            (
+                "a2ui.state_patch",
+                json!({
+                    "surface_id": target,
+                    "owner_token": wrong_token,
+                    "patches": [{"path": "/state/count", "value": 99}],
+                }),
+            ),
+            (
+                "a2ui.surface_delete",
+                json!({"surface_id": target, "owner_token": wrong_token}),
+            ),
+        ];
+        for (i, (op, input)) in cases.into_iter().enumerate() {
+            let err = wire
+                .call(Door::Mcp, &format!("{label}-{i}"), op, input)
+                .await
+                .expect_err(&format!("{label} {op} must be refused"));
+            assert_eq!(err, unknown_err, "{label} {op}");
+        }
+        // Upsert with wrong token also gets the exact same NOT_FOUND.
+        let mut hijack = upsert(target);
+        hijack["owner_token"] = json!(wrong_token);
+        let err = wire
+            .call(
+                Door::Mcp,
+                &format!("{label}-upsert"),
+                "a2ui.surface_upsert",
+                hijack,
+            )
+            .await
+            .expect_err("upsert with wrong token");
+        assert_eq!(err, unknown_err, "{label} upsert");
+    }
 }

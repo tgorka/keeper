@@ -37,7 +37,7 @@ fn is_an_id(text: &str) -> bool {
 
 /// Whether `c` shows nothing itself and changes how the text around it is shown:
 /// a direction, a joint, a mark of no width, a tag.
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'
@@ -66,7 +66,7 @@ fn is_hidden(c: char) -> bool {
 /// controls, and nothing hidden. `None`: nothing is left of it. What could end the
 /// quotation it is shown in is the window's to take out (`panel-origin.tsx`), as
 /// for a conversation's title, which is never here.
-fn plain(name: &str) -> Option<String> {
+pub(crate) fn plain(name: &str) -> Option<String> {
     let mut read = String::with_capacity(name.len());
     for c in name.chars().filter(|c| !is_hidden(*c)) {
         if c.is_whitespace() || c.is_control() || c == '\u{2800}' {

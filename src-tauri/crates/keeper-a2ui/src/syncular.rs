@@ -66,6 +66,17 @@ impl Table {
     }
 }
 
+/// Every Syncular table this backend writes to, in commit order.
+#[cfg(test)]
+pub(crate) fn table_names() -> [&'static str; 4] {
+    [
+        Table::Surfaces.name(),
+        Table::Snapshots.name(),
+        Table::Deltas.name(),
+        Table::Actions.name(),
+    ]
+}
+
 /// What a device chose for its replication: whether action rows travel
 /// (`a2ui.sync_actions`) and whether the target is on the wire's reach
 /// list, which lets an agent's surfaces travel too.

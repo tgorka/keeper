@@ -9,7 +9,7 @@
 //! module's facade (feature `module`) reaches them, behind the `Present`
 //! (or, for `action_emit`, `Decide`) witness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -22,10 +22,10 @@ use keeper_a2ui_api::op::{
 };
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
-    reason, A2uiBatchVm, A2uiMessage, A2uiPanelOrigin, ActionRecord, Arrival, Catalog, Change,
-    Floor, Floors, OwnerProvider, OwnerSnapshot, PanelOrigins, PeerId, PortError, Receipt, Remote,
-    SnapshotRow, StateBackend, StateCodec, SurfaceRow, TypedOwner, CATALOG_ID, CHROME_SOURCE,
-    DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
+    reason, A2uiBatchVm, A2uiMessage, A2uiPanelOrigin, A2uiSaveAsk, ActionRecord, Arrival, Catalog,
+    Change, Floor, Floors, OwnerProvider, OwnerSnapshot, PanelOrigins, PeerId, PortError, Receipt,
+    Remote, SnapshotRow, StateBackend, StateCodec, SurfaceRow, TypedOwner, CATALOG_ID,
+    CHROME_SOURCE, DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,7 @@ use crate::sqlite::LocalSqliteBackend;
 use crate::validate::{self, Validators};
 
 mod kept;
+pub(crate) mod save_ask;
 mod saved;
 mod typed;
 
@@ -145,6 +146,10 @@ struct Live {
     /// this store opened. A poll moves it, under the read lock, and writes
     /// nothing: whoever holds the token polls again after a restart.
     told: AtomicU64,
+    /// Standing ask by this panel's agent that the person save it (Story 3.1).
+    /// In memory alone: never written to `a2ui.db` or replicated, goes with the
+    /// panel, and gone after a restart.
+    save_ask: Option<A2uiSaveAsk>,
 }
 
 impl Live {
@@ -223,6 +228,11 @@ struct Inner {
     /// ([`kept::let_go_of_refused`]): they are not among `surfaces`, and nothing
     /// is written over them.
     left: BTreeMap<String, kept::Left>,
+    /// Surface ids for which the person pressed `Not now` on an agent's save
+    /// ask (Story 3.1): bounded in memory for the life of this process.
+    save_ask_not_now: VecDeque<String>,
+    /// Monotonic sequence counter for `A2uiSaveAsk::seq`.
+    save_ask_seq: u64,
 }
 
 impl Inner {
@@ -925,16 +935,19 @@ fn full_batch(
         turn,
         origin: live.origin(),
         from_saved: live.shows_saved(),
+        save_ask: live.save_ask.clone(),
     }
 }
 
 /// `batch` as an agent that follows its own surface gets it: without what is
-/// for the person's window alone, their turn and who drew the surface.
+/// for the person's window alone, their turn, who drew the surface, and any
+/// standing ask to save.
 fn for_an_agent(batch: A2uiBatchVm) -> A2uiBatchVm {
     A2uiBatchVm {
         turn: None,
         origin: None,
         from_saved: None,
+        save_ask: None,
         ..batch
     }
 }
@@ -952,6 +965,7 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         turn: None,
         origin: None,
         from_saved: None,
+        save_ask: None,
     }
 }
 
@@ -1108,6 +1122,7 @@ impl Store {
                     doc,
                     actions: stored.actions,
                     told: AtomicU64::new(0),
+                    save_ask: None,
                 },
             );
         }
@@ -1125,6 +1140,8 @@ impl Store {
             floors,
             kept_changed: kept::last_changed(&kept),
             left,
+            save_ask_not_now: VecDeque::new(),
+            save_ask_seq: 0,
         };
         inner.prune_kept_changed(now);
         Ok(Self {
@@ -1441,6 +1458,44 @@ impl Store {
             let ended =
                 deleted && subscriber.caller == Caller::Agent && subscriber.surface.is_some();
             sent && !ended
+        });
+    }
+
+    /// Send `batch` to every person (`Caller::Person`) subscriber following its
+    /// surface, never to an agent. Used for in-memory chrome state (`save_ask`)
+    /// that leaves `revision` untouched and must remain invisible to agents.
+    /// Called with the write lock held.
+    fn emit_person(&self, batch: &A2uiBatchVm) {
+        let Ok(mut subscribers) = self.subscribers.lock() else {
+            tracing::warn!("a2ui subscribers' lock is poisoned; a batch was not sent");
+            return;
+        };
+        subscribers.retain(|subscriber| {
+            if subscriber.tx.is_closed() {
+                return false;
+            }
+            if subscriber.caller != Caller::Person {
+                return true;
+            }
+            if subscriber
+                .surface
+                .as_deref()
+                .is_some_and(|followed| followed != batch.surface_id)
+            {
+                return true;
+            }
+            match subscriber.tx.try_send(batch.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    subscriber.lagged.store(true, Ordering::SeqCst);
+                    tracing::warn!(
+                        capacity = WATCH_CAPACITY,
+                        "an a2ui state_watch subscriber fell behind and was cut off"
+                    );
+                    false
+                }
+                Err(TrySendError::Closed(_)) => false,
+            }
         });
     }
 
@@ -1852,6 +1907,9 @@ impl Store {
             .map(|live| live.actions.clone())
             .unwrap_or_default();
         let told = previous.map_or(0, |live| live.told.load(Ordering::SeqCst));
+        let save_ask = previous
+            .filter(|_| !redraw)
+            .and_then(|live| live.save_ask.clone());
 
         self.backend.commit(&changes)?;
 
@@ -1869,6 +1927,7 @@ impl Store {
             deltas_held,
             actions,
             told: AtomicU64::new(told),
+            save_ask,
         };
         let batch_turn = self.batch_turn(id, live.row.epoch);
         let batch = if redraw || was_undrawn {
@@ -1894,6 +1953,7 @@ impl Store {
                 turn: batch_turn,
                 origin: live.origin(),
                 from_saved: live.shows_saved(),
+                save_ask: live.save_ask.clone(),
             }
         };
         let output = SurfaceUpsertOutput {
@@ -2035,6 +2095,7 @@ impl Store {
             turn: batch_turn,
             origin: None,
             from_saved: None,
+            save_ask: None,
         };
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -2145,6 +2206,7 @@ impl Store {
                     live.doc = doc;
                     live.deltas_held = 0;
                     live.actions = actions;
+                    live.save_ask = None;
                 }
                 self.emit(&delete_batch(id, revision), true);
                 Ok(revision)
@@ -2702,6 +2764,7 @@ impl Store {
                 turn: batch_turn,
                 origin: None,
                 from_saved: None,
+                save_ask: None,
             },
             false,
         );
@@ -2952,6 +3015,7 @@ impl Store {
                 if let Some(doc) = doc {
                     live.doc = doc;
                     live.deltas_held = 0;
+                    live.save_ask = None;
                 }
                 live
             }
@@ -2965,6 +3029,7 @@ impl Store {
                 deltas_held: 0,
                 actions: Vec::new(),
                 told: AtomicU64::new(0),
+                save_ask: None,
             },
         };
         let batch_turn = self.batch_turn(id, live.row.epoch);
@@ -2984,6 +3049,7 @@ impl Store {
                 turn: batch_turn,
                 origin: live.origin(),
                 from_saved: live.shows_saved(),
+                save_ask: live.save_ask.clone(),
             }
         } else {
             full_batch(&live, state, self.catalogs, batch_turn)
@@ -3064,6 +3130,7 @@ impl Store {
             live.definition = None;
             live.doc = doc;
             live.deltas_held = 0;
+            live.save_ask = None;
         }
         if was_live {
             self.emit(&delete_batch(id, revision), true);
