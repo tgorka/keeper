@@ -821,7 +821,7 @@ export function createA2uiMirror(
       const state = jsonClone(answer.value);
       next = { ...next, state, revision: covered, resyncing: false };
       typed.waited(surfaceId, defined ? next : undefined);
-      setEntry(surfaceId, next);
+      setEntry(surfaceId, { ...next, pendingActionId: pendingOf(surfaceId) });
       if (catalogUnknown && !next.catalogKnown) {
         recordError(surfaceId, "CATALOG_UNKNOWN", unknownCatalog(next.catalogId));
       }
@@ -994,8 +994,11 @@ export function createA2uiMirror(
       return;
     }
     if (entry.resyncing || batch.revision > entry.revision + 1 || batch.messages.length === 0) {
-      // Whose the panel is counts at once, whatever becomes of the state.
-      typed.waits(surfaceId, turn);
+      // Whose the panel is counts at once, whatever becomes of the state; an empty saveAsk batch
+      // carries no turn, so it must not tell `typed` that the turn is unknown.
+      if (batch.messages.length > 0) {
+        typed.waits(surfaceId, turn);
+      }
       // Behind any definitions a failed resync kept for this one.
       buffers.set(surfaceId, [...(buffers.get(surfaceId) ?? []), batch]);
       if (!entry.resyncing) {

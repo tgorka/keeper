@@ -12,9 +12,15 @@ import { A2UI_CATALOG_ID, type A2uiCalls, type A2uiTransport } from "./a2ui-tran
 
 const ID = "triage_form";
 const COMPONENTS = [
-  { id: "root", component: "Column", children: ["status", "note"] },
+  { id: "root", component: "Column", children: ["status", "note", "send"] },
   { id: "status", component: "Text", text: { "@path": "/state/status" } },
   { id: "note", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+  {
+    id: "send",
+    component: "Button",
+    label: "Send",
+    action: { event: { name: "send", context: { note: { "@path": "/draft/note" } } } },
+  },
 ];
 
 function createBatch(
@@ -76,6 +82,13 @@ function manualTransport() {
       if (idx >= 0) {
         const [item] = pending.splice(idx, 1);
         item?.resolve(value);
+      }
+    },
+    fail(operation: keyof A2uiCalls, error: Error) {
+      const idx = pending.findIndex((item) => item.operation === operation);
+      if (idx >= 0) {
+        const [item] = pending.splice(idx, 1);
+        item?.reject(error);
       }
     },
   };
@@ -238,6 +251,259 @@ describe("a2ui mirror saveAsk handling (Story 3.1)", () => {
       saveAsk: { seq: 2, name: "Still no" },
     });
     expect(mirror.store.getState().surfaces[ID]?.saveAsk).toBeNull();
+  });
+});
+
+describe("empty-messages saveAsk batches never touch draft, revision, renderer, or a waiting click", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  async function setupTypedWithWaitingClick() {
+    const manual = manualTransport();
+    const onTypedLost = vi.fn();
+    const report = vi.fn();
+    const mirror = createA2uiMirror(manual.transport, {
+      report,
+      onTypedLost,
+      now: () => 1_000,
+    });
+    const listener = vi.fn();
+    const hydrated = vi.fn();
+    mirror.listen(ID, listener);
+    mirror.onDraftHydrated(ID, hydrated);
+    mirror.start();
+
+    // Open at revision 1 with known turn 5 and hydrate typed text into stage="read".
+    manual.emit(createBatch(ID, 1, { turn: 5 }), { opening: true, openingId: 1 });
+    manual.finishOpening(1);
+    manual.answer("a2ui.typed_get", { surface_id: ID, typed: {}, turn: 5 });
+    await flush();
+    expect(listener).toHaveBeenCalledTimes(1);
+    hydrated.mockClear();
+
+    // Person types unsent text and clicks a draft-bound button (waits on confirmation `a2ui.typed_get`).
+    mirror.rememberDraft(ID, { note: "typed text" });
+    expect(mirror.draft(ID)).toEqual({ note: "typed text" });
+    expect(
+      mirror.emitAction(ID, {
+        sourceComponentId: "send",
+        event: "send",
+        context: { note: "typed text" },
+      }),
+    ).toBe(true);
+    const pendingActionId = mirror.store.getState().surfaces[ID]?.pendingActionId;
+    expect(pendingActionId).not.toBeNull();
+    expect(manual.calls.filter((c) => c.operation === "a2ui.typed_get")).toHaveLength(2);
+
+    const finishClick = async () => {
+      manual.answer("a2ui.typed_get", { surface_id: ID, typed: {}, turn: 5 });
+      await flush();
+      const emitCalls = manual.calls.filter((c) => c.operation === "a2ui.action_emit");
+      expect(emitCalls).toHaveLength(1);
+      expect((emitCalls[0]?.input as { action_id: string; turn: number }).action_id).toBe(
+        pendingActionId,
+      );
+      expect((emitCalls[0]?.input as { turn: number }).turn).toBe(5);
+      manual.answer("a2ui.action_emit", { action_id: pendingActionId, at_ms: 2_000 });
+      await flush();
+      expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBeNull();
+      expect(mirror.store.getState().errors.filter((e) => e.code === "ACTION_FAILED")).toHaveLength(
+        0,
+      );
+    };
+
+    return { manual, mirror, listener, hydrated, onTypedLost, pendingActionId, finishClick };
+  }
+
+  it("live empty batch at unchanged revision leaves draft, revision, renderer, and waiting click untouched", async () => {
+    const { mirror, listener, hydrated, onTypedLost, pendingActionId, finishClick } =
+      await setupTypedWithWaitingClick();
+
+    mirror.receive({
+      surfaceId: ID,
+      revision: 1,
+      messages: [],
+      saveAsk: { seq: 1, name: "Live ask" },
+    });
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(1);
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toEqual({ seq: 1, name: "Live ask" });
+    expect(mirror.draft(ID)).toEqual({ note: "typed text" });
+    expect(hydrated).not.toHaveBeenCalled();
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBe(pendingActionId);
+
+    mirror.rememberDraft(ID, { note: "typed text + more" });
+    await finishClick();
+    expect(mirror.draft(ID)).toEqual({ note: "typed text + more" });
+    expect(onTypedLost).not.toHaveBeenCalled();
+  });
+
+  it("empty batch during opening (same or older revision) leaves draft, revision, renderer, and waiting click untouched", async () => {
+    const { manual, mirror, listener, hydrated, onTypedLost, pendingActionId, finishClick } =
+      await setupTypedWithWaitingClick();
+
+    // Advance surface to revision 2 so we can test both same-revision and older-revision empty batches on opening.
+    mirror.receive({
+      surfaceId: ID,
+      revision: 2,
+      turn: 5,
+      messages: [
+        {
+          version: "1.0",
+          updateDataModel: { surfaceId: ID, path: "/state/status", value: "r2" },
+        },
+      ],
+    });
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    // Opening replays an empty saveAsk batch at the same revision (no turn field), then a stale older one.
+    manual.emit(
+      { surfaceId: ID, revision: 2, messages: [], saveAsk: { seq: 2, name: "On opening" } },
+      { opening: true, openingId: 2 },
+    );
+    manual.emit(
+      { surfaceId: ID, revision: 1, messages: [], saveAsk: { seq: 1, name: "Stale" } },
+      { opening: true, openingId: 2 },
+    );
+    manual.finishOpening(2);
+
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(2);
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toEqual({ seq: 2, name: "On opening" });
+    expect(mirror.draft(ID)).toEqual({ note: "typed text" });
+    expect(hydrated).not.toHaveBeenCalled();
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBe(pendingActionId);
+
+    mirror.rememberDraft(ID, { note: "typed during opening" });
+    await finishClick();
+    expect(mirror.draft(ID)).toEqual({ note: "typed during opening" });
+    expect(onTypedLost).not.toHaveBeenCalled();
+  });
+
+  it("empty batch arriving during a revision gap (resyncing with buffer) never hides draft, loses keystrokes, or drops a waiting click", async () => {
+    const { manual, mirror, listener, hydrated, onTypedLost, pendingActionId, finishClick } =
+      await setupTypedWithWaitingClick();
+
+    // Gap: revision 3 patch arrives while at revision 1 (same turn 5 -> resyncing: true).
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      turn: 5,
+      messages: [
+        {
+          version: "1.0",
+          updateDataModel: { surfaceId: ID, path: "/state/status", value: "gap" },
+        },
+      ],
+    });
+    expect(mirror.store.getState().surfaces[ID]?.resyncing).toBe(true);
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // Empty saveAsk batch arrives mid-resync at rev 3 (no turn field) and also one at rev 1.
+    mirror.receive({
+      surfaceId: ID,
+      revision: 1,
+      messages: [],
+      saveAsk: { seq: 1, name: "Earlier buffered" },
+    });
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      messages: [],
+      saveAsk: { seq: 2, name: "Mid-gap ask" },
+    });
+
+    // Draft MUST still be visible, revision still 1, renderer untouched, waiting click intact.
+    expect(mirror.draft(ID)).toEqual({ note: "typed text" });
+    expect(hydrated).not.toHaveBeenCalled();
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(1);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBe(pendingActionId);
+
+    // Person keeps typing during the resync: keystrokes MUST NOT be lost.
+    mirror.rememberDraft(ID, { note: "typed text + mid-gap" });
+    expect(mirror.draft(ID)).toEqual({ note: "typed text + mid-gap" });
+
+    // Resync completes with revision 3: saveAsk applies, draft and waiting click survive.
+    manual.answer("a2ui.state_get", { surface_id: ID, revision: 3, value: { status: "gap" } });
+    await flush();
+    expect(mirror.store.getState().surfaces[ID]?.resyncing).toBe(false);
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(3);
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toEqual({ seq: 2, name: "Mid-gap ask" });
+    expect(mirror.draft(ID)).toEqual({ note: "typed text + mid-gap" });
+    expect(onTypedLost).not.toHaveBeenCalled();
+
+    await finishClick();
+    expect(mirror.draft(ID)).toEqual({ note: "typed text + mid-gap" });
+    expect(onTypedLost).not.toHaveBeenCalled();
+  });
+
+  it("empty batch ahead by one (missed patch) triggers resync without hiding draft, losing keystrokes, or dropping a waiting click", async () => {
+    const { manual, mirror, listener, hydrated, onTypedLost, pendingActionId, finishClick } =
+      await setupTypedWithWaitingClick();
+
+    // Patch at revision 2 was dropped; empty saveAsk batch arrives at revision 2 (no turn field).
+    mirror.receive({
+      surfaceId: ID,
+      revision: 2,
+      messages: [],
+      saveAsk: { seq: 3, name: "Ahead by one" },
+    });
+    expect(mirror.store.getState().surfaces[ID]?.resyncing).toBe(true);
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(1);
+    expect(mirror.draft(ID)).toEqual({ note: "typed text" });
+    expect(hydrated).not.toHaveBeenCalled();
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBe(pendingActionId);
+
+    // Person types while resync is in flight.
+    mirror.rememberDraft(ID, { note: "typed while ahead-by-one" });
+    expect(mirror.draft(ID)).toEqual({ note: "typed while ahead-by-one" });
+
+    manual.answer("a2ui.state_get", {
+      surface_id: ID,
+      revision: 2,
+      value: { status: "caught-up" },
+    });
+    await flush();
+    expect(mirror.store.getState().surfaces[ID]?.resyncing).toBe(false);
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(2);
+    expect(mirror.store.getState().surfaces[ID]?.saveAsk).toEqual({ seq: 3, name: "Ahead by one" });
+    expect(mirror.draft(ID)).toEqual({ note: "typed while ahead-by-one" });
+    expect(onTypedLost).not.toHaveBeenCalled();
+
+    await finishClick();
+    expect(mirror.draft(ID)).toEqual({ note: "typed while ahead-by-one" });
+    expect(onTypedLost).not.toHaveBeenCalled();
+  });
+
+  it("failed resync triggered or joined by an empty batch leaves draft, revision, renderer, and waiting click untouched", async () => {
+    const { manual, mirror, listener, hydrated, onTypedLost, pendingActionId, finishClick } =
+      await setupTypedWithWaitingClick();
+
+    mirror.receive({
+      surfaceId: ID,
+      revision: 2,
+      messages: [],
+      saveAsk: { seq: 4, name: "During failed resync" },
+    });
+    expect(mirror.store.getState().surfaces[ID]?.resyncing).toBe(true);
+    mirror.rememberDraft(ID, { note: "typed before resync fails" });
+
+    manual.fail("a2ui.state_get", new Error("network down"));
+    await flush();
+
+    expect(mirror.store.getState().surfaces[ID]?.resyncing).toBe(false);
+    expect(mirror.store.getState().surfaces[ID]?.revision).toBe(1);
+    expect(mirror.draft(ID)).toEqual({ note: "typed before resync fails" });
+    expect(hydrated).not.toHaveBeenCalled();
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBe(pendingActionId);
+    expect(onTypedLost).not.toHaveBeenCalled();
+
+    await finishClick();
+    expect(mirror.draft(ID)).toEqual({ note: "typed before resync fails" });
+    expect(onTypedLost).not.toHaveBeenCalled();
   });
 });
 
