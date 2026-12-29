@@ -10,6 +10,7 @@ import type { GraphSearchOutput } from "@/lib/core/gen/operations";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { requestRiverNode, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { itsTurn } from "@/test/letter-turn";
 import {
   altLeft,
   answer,
@@ -494,7 +495,7 @@ describe("what comes late, or is gone", () => {
     const { port } = await opened({ doc: NO_PINS });
     await enter("Session records");
     fireEvent.keyDown(river(), { key: "p", code: "KeyP" });
-    await settle();
+    await itsTurn();
     drive.come();
     act(() => transport.emit([], true));
     await settle(300);
@@ -502,7 +503,7 @@ describe("what comes late, or is gone", () => {
     if (retry !== null) fireEvent.click(retry);
     await settle(300);
     fireEvent.keyDown(river(), { key: "p", code: "KeyP" });
-    await settle();
+    await itsTurn();
     expect(port.changes.map(({ kind }) => kind)).toEqual(["pin", "unpin"]);
   });
 

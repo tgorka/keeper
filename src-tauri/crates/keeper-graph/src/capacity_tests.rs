@@ -4,8 +4,7 @@
 //! protocol algebra.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -19,55 +18,15 @@ use crate::protocol::scope::event_op_id;
 use crate::protocol::vocabulary::{EntityType, Operation};
 use crate::protocol::wire::Authority;
 use crate::protocol::{inverse, review};
-use crate::runtime::{Runtime, VerifiedWorker};
+use crate::runtime::Runtime;
 use crate::source::{Checkpoint, GraphSource, PrefixBatch, ScopeState, SourceError};
 use crate::supervisor::{self, Cancellation, Stops, BUILD_DEADLINE};
+use crate::worker_for_tests::worker;
 use keeper_graph_protocol::tag::normalise;
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
 
 const DB: &str = "work";
-
-static WORKER: LazyLock<PathBuf> = LazyLock::new(|| {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = std::process::Command::new(cargo)
-        .args([
-            "build",
-            "--quiet",
-            "--profile",
-            "graph-worker",
-            "-p",
-            "keeper-graph-query",
-            "--bins",
-            "--manifest-path",
-        ])
-        .arg(&manifest)
-        .status()
-        .expect("cargo runs");
-    assert!(status.success(), "the graph worker builds");
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/graph-worker/keeper-graph-query")
-        .canonicalize()
-        .expect("worker built")
-});
-
-fn worker() -> Arc<Runtime> {
-    let path: &Path = &WORKER;
-    let digest = {
-        use sha2::{Digest, Sha256};
-        let bytes = std::fs::read(path).expect("worker bytes");
-        Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
-    #[cfg(target_os = "linux")]
-    rustix::thread::set_no_new_privs(true).expect("no_new_privs");
-    Arc::new(Runtime::for_tests(
-        VerifiedWorker::open(path, Some(&digest)).expect("verified worker"),
-    ))
-}
 
 fn ulid(n: u32) -> String {
     format!("01JG{n:022}")

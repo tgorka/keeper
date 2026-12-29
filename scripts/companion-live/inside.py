@@ -6,6 +6,7 @@ they ended; with it, it is one of them. Standard library only.
 """
 import argparse
 import concurrent.futures
+import ctypes
 import json
 import os
 import pathlib
@@ -28,6 +29,9 @@ LABEL = "keeper window"
 PASSED = ("PATH", "GI_TYPELIB_PATH", "GSETTINGS_SCHEMA_DIR", "GST_PLUGIN_SYSTEM_PATH_1_0")
 # Where keeper's page has the view in these scenarios.
 SLOT = {"x": 260, "y": 40, "width": 1100, "height": 800}
+# What tells a scenario to end; and prctl's word for "when my parent has ended".
+ENDS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+PR_SET_PDEATHSIG = 1
 
 
 def free_port():
@@ -37,6 +41,19 @@ def free_port():
             port = one.getsockname()[1]
         if port != 3773:
             return port
+
+
+def free_screens():
+    """Numbers of X11 screens nobody has, from 90 up.
+
+    Xvfb is never left to choose: under a Wayland desktop whose Xwayland has no
+    abstract socket it takes :0 and puts its own socket in the place of the
+    desktop's, and the person's X11 programs go to a screen nobody sees.
+    """
+    for number in range(90, 1000):
+        taken = (f"/tmp/.X{number}-lock", f"/tmp/.X11-unix/X{number}")
+        if not any(os.path.lexists(one) for one in taken):
+            yield number
 
 
 def wait(what, done, within=12, every=0.1):
@@ -172,12 +189,24 @@ class World:
 
     def compositor(self):
         """The screen, and what puts windows on it."""
-        read, write = os.pipe()
-        os.set_inheritable(write, True)
-        size = ["-screen", "0", "{}x{}x24".format(*self.screen), "-nolisten", "tcp", "-displayfd", str(write)]
-        self.start(["Xvfb", *size, "-dpi", "96"], pass_fds=[write])
-        os.close(write)
-        self.env |= {"DISPLAY": f":{os.read(read, 16).decode().strip()}", "GDK_BACKEND": "x11"}
+        size = ["-screen", "0", "{}x{}x24".format(*self.screen), "-nolisten", "tcp", "-dpi", "96"]
+        for number in free_screens():
+            read, write = os.pipe()
+            os.set_inheritable(write, True)
+            screen = ["Xvfb", f":{number}", *size, "-displayfd", str(write)]
+            process = self.start(screen, pass_fds=[write])
+            os.close(write)
+            # It says its number once it listens, and nothing when another
+            # scenario was quicker. The whole line: it ends when nobody takes it.
+            with os.fdopen(read) as line:
+                said = line.readline().strip()
+            if said == str(number):
+                break
+            process.wait()
+            self.running.remove(process)
+        else:
+            raise AssertionError("no free X11 screen from :90 up")
+        self.env |= {"DISPLAY": f":{said}", "GDK_BACKEND": "x11"}
         # No title bars, as under a tiling compositor: a window's page begins at
         # its corner.
         rules = self.home / "openbox.xml"
@@ -1417,7 +1446,21 @@ def scenarios():
     return alone | whole | {one.__name__: (one.world, one) for one in others}
 
 
+def told_to_end(*_):
+    """A scenario told to end takes its programs with it, once."""
+    for one in ENDS:
+        signal.signal(one, signal.SIG_IGN)
+    raise SystemExit("told to end")
+
+
 def child(options):
+    for one in ENDS:
+        signal.signal(one, told_to_end)
+    # Told so too when what started it is gone, however that ended: its programs
+    # are in groups of their own and would stay.
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    if os.getppid() != int(os.environ["LIVE_STARTER"]):
+        raise SystemExit("what started it was gone already")
     kind, scenario = (World, None) if options.child == "soak" else scenarios()[options.child]
     world = kind(options)
     try:
@@ -1425,6 +1468,8 @@ def child(options):
             soak(world, options.soak, world.shots / "soak.tsv")
         else:
             scenario(world)
+    except SystemExit:
+        raise
     except BaseException:
         try:
             world.shot("failed")
@@ -1433,6 +1478,8 @@ def child(options):
             pass
         raise
     finally:
+        for one in ENDS:
+            signal.signal(one, signal.SIG_IGN)
         world.end()
 
 
@@ -1476,7 +1523,9 @@ def main():
     # The person's own environment names their server, their desktop and their
     # secrets: a scenario has none of it.
     env = {name: os.environ[name] for name in PASSED if name in os.environ}
-    env |= {"LIVE_CACHE": str(cache), "LANG": "C.UTF-8"}
+    env |= {"LIVE_CACHE": str(cache), "LIVE_STARTER": str(os.getpid()), "LANG": "C.UTF-8"}
+    # At once, and not when the scenarios are over: they end with it.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
 
     def run(name):
         began = time.monotonic()
@@ -1489,15 +1538,20 @@ def main():
             arguments += ["--soak", str(options.soak)]
         # A scenario that takes longer says so.
         limit = options.soak * 60 + 300 if options.soak else getattr(scenarios()[name][1], "limit", 300)
-        done = subprocess.run(
+        done = subprocess.Popen(
             [sys.executable, "-u", __file__, *arguments, "--child", name],
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            timeout=limit,
         )
+        try:
+            said = done.communicate(timeout=limit)[0].rstrip()
+        except subprocess.TimeoutExpired:
+            # Asked and not killed: it has programs to end.
+            done.terminate()
+            said = f"{done.communicate()[0].rstrip()}\nnot over within {limit:.0f} s"
         took = time.monotonic() - began
-        said = (done.stdout + done.stderr).rstrip()
         print(f"{'ok  ' if done.returncode == 0 else 'FAIL'} {name} ({took:.0f} s)")
         if said:
             print(said if done.returncode == 0 else said[-3000:])

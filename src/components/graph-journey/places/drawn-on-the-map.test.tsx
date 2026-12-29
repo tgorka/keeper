@@ -35,6 +35,7 @@ import {
   riverMeasured,
 } from "@/lib/stores/companion-inside";
 import { platformStore } from "@/lib/stores/platform";
+import { itsTurn } from "@/test/letter-turn";
 import {
   back,
   crumbs,
@@ -280,6 +281,7 @@ describe("a stone with a drawn face", () => {
     const { port } = await map();
     const title = await stand();
     fireEvent.keyDown(title, { key: "p" });
+    await itsTurn();
     await settle();
     expect(port.changes).toEqual([]);
     expect(crumbs()).toEqual(["All drives", "Restore map position"]);

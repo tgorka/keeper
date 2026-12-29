@@ -20,6 +20,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { withPlaceViewAction } from "@/lib/places/requested-place";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { itsTurn } from "@/test/letter-turn";
 import { editNode, growRiver, RIVER_DOMAIN, RIVER_IDS, viewNode } from "../../../dev/river-fixture";
 import {
   type RiverTransport,
@@ -219,8 +220,10 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
 
     // I closes it, leaving the map whole, and opens it as a summary again.
     fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "i" });
+    await itsTurn();
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "I" });
+    await itsTurn();
     expect(panel()).toHaveAttribute("data-expanded", "false");
     await waitFor(() => expect(within(panel()).getByText("2026")).toBeInTheDocument());
   });
