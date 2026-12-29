@@ -155,8 +155,13 @@ export function rowActs({
   const back = async (row: FileState, event: string, by: string | null): Promise<void> => {
     if (principalNow() !== by) return;
     const owner = ownerNow();
+    // Never owe/ask for a node on Undo when the state was merged or had no node inside an archived folder.
+    const revives =
+      row.place.hasGraph &&
+      row.node?.lifecycle !== "merged" &&
+      (!row.folderArchived || row.node !== null);
     const outcome = await bringBack(driveOf(row), row, event);
-    if (outcome.kind === "done" && row.place.hasGraph) {
+    if (outcome.kind === "done" && revives) {
       oweNode(row.id, [], { principal: owner.principal, revive: true });
     }
     if (!owner.still()) return;
@@ -164,7 +169,7 @@ export function rowActs({
     if (outcome.kind !== "not") hide(rowKey(row), false);
     if (outcome.kind === "done") {
       follow(rowKey(row));
-      pageToo(row, owner, row.place.hasGraph ? [row.id] : []);
+      pageToo(row, owner, revives ? [row.id] : []);
       say({ text: `${quoted(row.name)} is back on ${row.place.label}.` });
       return;
     }

@@ -53,6 +53,8 @@ export interface FileState {
   readonly node: NodeOnMap | null;
   /** It was saved here, and its node does not stand whole yet. */
   readonly nodeFollows: boolean;
+  /** Whether the panel folder's node in the graph is no longer active (e.g. archived by the person). */
+  readonly folderArchived?: boolean;
 }
 
 /** The link of what `entry` is on the map; `null` where the drive has no graph, or the entry has no active node. */
@@ -96,11 +98,16 @@ const shown = (place: DrivePlace, entry: FileEntry, folderArchived = false): Fil
   const link = linkOf(place, entry);
   const owed = place.writable && place.hasGraph ? owedOf(id) : undefined;
   const away = node !== null && node.lifecycle !== "active";
-  // Undo (revive: true) can revive an archived state node even in an archived folder, never a merged one;
-  // ordinary saves never create or revive nodes in an archived folder or for a put-away state node.
+  // Undo (revive: true) in an archived folder only revives an existing archived state node (never creates a new
+  // one or revives a merged one); ordinary saves never create or revive nodes in an archived folder or put-away state.
   const nodeFollows =
-    owed !== undefined && (owed.revive ? node?.lifecycle !== "merged" : !folderArchived && !away);
-  const file = { id, path, revision, contentId, size, link, node, nodeFollows };
+    owed !== undefined &&
+    (owed.revive
+      ? folderArchived
+        ? node?.lifecycle === "archived"
+        : node?.lifecycle !== "merged"
+      : !folderArchived && !away);
+  const file = { id, path, revision, contentId, size, link, node, nodeFollows, folderArchived };
   return { from: "drive", place, name: told.name, at, ...file };
 };
 

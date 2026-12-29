@@ -364,16 +364,35 @@ describe("the saved states of a panel on a drive", () => {
         false,
       );
 
-      // 3) Undo-owed (revive: true) on an archived state node keeps nodeFollows true even in an archived folder.
+      // 3) Undo-owed (revive: true) on a nodeless state in an archived folder hides nodeFollows (no new node).
       folderLifecycle = "archived";
+      stateNode = null;
       oweNode(entry, [], { revive: true });
+      const archivedNodeless = await folderOf(files, PLACE, PANEL, "Dawn bird count");
+      expect(archivedNodeless?.states[0]?.folderArchived).toBe(true);
+      expect(archivedNodeless?.states[0]?.nodeFollows).toBe(false);
+      expect((await everyFolder(files, PLACE))[0]?.states[0]?.nodeFollows).toBe(false);
+
+      // 4) Undo-owed (revive: true) on a nodeless state in an active folder still shows nodeFollows.
+      folderLifecycle = "active";
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        true,
+      );
+
+      // 5) Undo-owed (revive: true) on an archived state node keeps nodeFollows true even in an archived folder.
+      folderLifecycle = "archived";
+      stateNode = { id: "node-state", title: "First", lifecycle: "archived" };
       expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
         true,
       );
       expect((await everyFolder(files, PLACE))[0]?.states[0]?.nodeFollows).toBe(true);
 
-      // 4) Merged state node never reports nodeFollows, even with revive: true.
+      // 6) Merged state node never reports nodeFollows, even with revive: true (active or archived folder).
       stateNode = { id: "node-state", title: "First", lifecycle: "merged" };
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        false,
+      );
+      folderLifecycle = "active";
       expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
         false,
       );

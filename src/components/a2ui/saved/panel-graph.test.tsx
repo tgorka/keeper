@@ -685,6 +685,18 @@ describe("a saved panel in the graph, through the window", () => {
     const { owedOf } = await import("@/lib/stores/a2ui/nodes-owed");
     expect(owedOf(noonEntry)).toBeUndefined();
     expect(await row("Noon")).not.toHaveTextContent(FOLLOWS);
+
+    // Deleting and Undoing "Noon" (which has no node inside this archived folder) while .panel.md stays proposed
+    // must owe nothing, create no node, and never show "Its node in the graph follows".
+    await more("Noon");
+    await press("Delete");
+    await screen.findByText(/^“Noon” is deleted from Harbor\.$/);
+    await press("Undo");
+    await waitFor(async () => expect(await row("Noon")).not.toHaveTextContent(FOLLOWS));
+    expect(owedOf(noonEntry)).toBeUndefined();
+    expect(nodeOf("Noon")).toBeUndefined();
+
+    // Deleting and Undoing "Dawn" (which DOES have a node from before archival) still revives its archived node.
     resetCoreClientForTest(graph.client);
     await more("Dawn");
     await press("Delete");
