@@ -38,6 +38,10 @@ struct Looks {
 }
 
 impl BeforeLink for Looks {
+    fn has_more(&self, _spec: &ReplicaSpec) -> bool {
+        keeper_files::live_draft::any_kept(&self.layout)
+    }
+
     fn look(&self, spec: &ReplicaSpec, replica: &Arc<dyn Replica>, still: &dyn Fn() -> bool) {
         let source = Source {
             database: spec.database.clone(),
@@ -429,6 +433,83 @@ fn a_draft_without_the_last_edit_is_made_whole() {
     }
 }
 
+const FIRST: &str = "plums at dawn";
+
+/// [`FIRST`] typed and the app left in the same moment, so that a draft calls it unsent. Then it
+/// arrived, and its row came to this disk; the process was killed before the page looked again.
+/// `more`: [`LAST`] was typed in between, never arrived, and no draft had the time to name it.
+fn arrived_behind_its_draft(server: &LiveTestServer, tablet: &Tablet, more: bool) {
+    let files = tablet.start(server);
+    let page = open(&files);
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    let end = u32::try_from(text(&page).encode_utf16().count()).expect("length");
+    let mut left = page.lock().expect("session");
+    let typed = left.edit(&[splice_at(end, &format!("<p>{FIRST}</p>\n"))], true);
+    assert!(typed.accepted);
+    left.suspend();
+    drop(left);
+    // The page is not asked, for then it would look. Wait for the round to settle so no
+    // follow-up round is in flight if `more` silences the server right after.
+    assert!(
+        replica.caught_up(&|| false).expect("caught up"),
+        "replica caught up"
+    );
+    let row = replica.served_row("files_live", PAGE).expect("reads");
+    assert!(
+        row.is_some_and(|row| {
+            let hex = row.values["crdt"]["$bytes"].as_str().expect("bytes");
+            let row = LiveCrdtDoc::from_crdt_bytes(&hex::decode(hex).expect("hex"));
+            row.expect("a document").text().contains(FIRST)
+        }),
+        "its row is on this disk"
+    );
+    if more {
+        server.set_silence(&tablet.token, Some(Silence::Unheard));
+        append(&page, &format!("<p>{LAST}</p>"));
+    }
+    let waits = replica.row_writes("files_live", PAGE, None).expect("reads");
+    assert_eq!(waits.pending.len(), usize::from(more));
+    drop(replica);
+    server.set_offline(&tablet.token, true);
+    kill(page, files);
+    server.set_silence(&tablet.token, None);
+    let drafts = Device::of(server, tablet).drafts();
+    assert_eq!(drafts.len(), 1);
+    let draft = read(&drafts[0]);
+    assert!(!draft["synced_text"].as_str().expect("text").contains(FIRST));
+    once(draft["text"].as_str().expect("text"), FIRST);
+    assert!(!draft["text"].as_str().expect("text").contains(LAST));
+}
+
+/// A draft from before that this disk knows more of than its session did: while the row of its own
+/// opening is still here, what arrived is taken out of it. Afterwards nobody could tell.
+#[test]
+fn what_arrived_behind_its_draft_is_not_brought_again() {
+    let mut wrong = Vec::new();
+    for more in [false, true] {
+        for whole in [A_PAGE, A_NOTE] {
+            for joins in [true, false] {
+                let server = LiveTestServer::start("alpha");
+                server.add_file(PAGE, whole);
+                let tablet = Tablet::new(&server, "person-a", "tab-1");
+                let device = Device::of(&server, &tablet);
+                arrived_behind_its_draft(&server, &tablet, more);
+                let _theirs = meanwhile(&server, Then::Anew);
+                server.set_offline(&tablet.token, false);
+                let source = device.start(true);
+                heard_all(&source, &server);
+                let there = in_the_end(&server, &device, source, joins);
+                once(&there, "by another");
+                let stand = [FIRST, LAST].map(|line| there.matches(line).count());
+                if stand != [1, usize::from(more)] {
+                    wrong.push(format!("more {more}, joins {joins}, {whole:?}: {stand:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A draft that somebody else has in hand is left to them, and none is written beside it: another
 /// keeper on this folder that brings it home, or one whose session lives.
 #[test]
@@ -677,6 +758,10 @@ fn a_replica_catches_up_whatever_becomes_of_the_look() {
     type Look = Box<dyn Fn(&dyn Fn()) + Send + Sync>;
     struct Host(Looks, Look);
     impl BeforeLink for Host {
+        fn has_more(&self, spec: &ReplicaSpec) -> bool {
+            self.0.has_more(spec)
+        }
+
         fn look(&self, spec: &ReplicaSpec, replica: &Arc<dyn Replica>, still: &dyn Fn() -> bool) {
             (self.1)(&|| self.0.look(spec, replica, still));
         }

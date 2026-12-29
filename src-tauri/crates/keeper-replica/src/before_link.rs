@@ -23,7 +23,8 @@ const SILENT: Duration = Duration::from_secs(5);
 const LONGEST: Duration = Duration::from_secs(30);
 
 /// Open `spec`, and have `host` look at what waits before anything leaves.
-/// Without a link or a waiting commit there is nothing to look at.
+/// Without a link there is nothing to look at, and without a waiting commit
+/// only what the host has itself.
 pub(crate) fn open(
     spec: ReplicaSpec,
     policy: Arc<dyn UnitExclusionPolicy>,
@@ -45,7 +46,7 @@ fn open_within(
     }
     let replica = SyncularReplica::open_with_policy(spec.clone(), None, policy, false)?;
     let replica = Arc::new(replica);
-    if replica.state().outbox > 0 {
+    if replica.state().outbox > 0 || host.has_more(&spec) {
         let seen: Arc<dyn Replica> = replica.clone();
         wait_for(spec, seen, Arc::clone(host), silent, longest);
     }
@@ -287,6 +288,33 @@ mod tests {
         });
         let _replica = opened(left(dir.path(), port, true), &host, LONGEST);
         assert!(done.load(Ordering::SeqCst), "it was not waited for");
+        asks(&count);
+    }
+
+    /// Nothing waits, and the host has something of its own to look at: it does so before anybody
+    /// connects.
+    #[test]
+    fn a_host_with_something_of_its_own_looks_where_nothing_waits() {
+        struct Own(Arc<AtomicUsize>, AtomicBool);
+        impl BeforeLink for Own {
+            fn has_more(&self, _: &ReplicaSpec) -> bool {
+                true
+            }
+            fn look(&self, _: &ReplicaSpec, _: &Arc<dyn Replica>, still: &dyn Fn() -> bool) {
+                assert!(still());
+                std::thread::sleep(SHORT / 2);
+                assert_eq!(self.0.load(Ordering::SeqCst), 0, "it asked its server");
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+        let (port, count) = counting();
+        let own = Arc::new(Own(Arc::clone(&count), AtomicBool::new(false)));
+        let host = Arc::clone(&own) as Arc<dyn BeforeLink>;
+        let dir = tempfile::tempdir().expect("dir");
+        let spec = left(dir.path(), port, false);
+        let replica = open_within(spec, None, &host, SHORT, LONGEST).expect("opens");
+        assert_eq!(replica.state().outbox, 0);
+        assert!(own.1.load(Ordering::SeqCst), "it looked");
         asks(&count);
     }
 

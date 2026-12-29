@@ -60,6 +60,10 @@ struct LastWords {
 }
 
 impl BeforeLink for LastWords {
+    fn has_more(&self, _spec: &ReplicaSpec) -> bool {
+        any_kept(&self.layout)
+    }
+
     fn look(&self, spec: &ReplicaSpec, replica: &Arc<dyn Replica>, still: &dyn Fn() -> bool) {
         let source = Source {
             database: spec.database.clone(),

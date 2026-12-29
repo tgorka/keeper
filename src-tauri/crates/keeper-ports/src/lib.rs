@@ -763,10 +763,18 @@ pub trait Replica: Send + Sync {
     fn join(&self) -> bool;
 }
 
-/// What a host does with a linked replica that has commits waiting, once its
-/// file is open and before any request of it leaves this device. Afterwards a
-/// round may take such a commit, or the row it was made over, for good.
+/// What a host does with a linked replica that has commits waiting, or that it
+/// has something of its own to compare with, once its file is open and before
+/// any request of it leaves this device. Afterwards a round may take such a
+/// commit, or the row it was made over, for good.
 pub trait BeforeLink: Send + Sync {
+    /// Whether the host wants to look also where nothing waits. The opener
+    /// itself asks, so it is one look at the disk at most.
+    fn has_more(&self, spec: &ReplicaSpec) -> bool {
+        let _ = spec;
+        false
+    }
+
     /// Look at what waits in `replica`, which only answers reads yet. `still`
     /// is asked before each step: it says that the host is at work, and
     /// whether the replica waits for it. After a `false` nothing more is done.

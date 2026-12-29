@@ -18,7 +18,7 @@ use keeper_files_api::live_file::{
     live_key_for, LiveJoinAnswer, LiveJoinStatus, LiveUnsavedDraft, FILES_LIVE_LIMITS,
     SERVER_QUERY_LIVE_STATUS,
 };
-use keeper_ports::Delivery;
+use keeper_ports::{Delivery, Source};
 use serde_json::{json, Value};
 
 use crate::live_draft::LiveDrafts;
@@ -52,6 +52,48 @@ const ANOTHER_PROCESS_WAIT: Duration = Duration::from_secs(10);
 fn text_of(path: &std::path::Path) -> Option<String> {
     let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
     (!text.contains('\0') && text.len() <= FILES_LIVE_LIMITS.max_bytes).then_some(text)
+}
+
+/// Write down which edits of the draft have arrived, as far as this device's disk knows it now.
+/// Later it may not: once the file is opened anew only the texts are left to compare. Only
+/// unlocked drafts are touched; drafts held by an active live session are skipped.
+pub(crate) fn note_arrivals(source: &Source, drafts: &LiveDrafts, entry_id: &str) {
+    if drafts.left() {
+        return;
+    }
+    let claimed = drafts.of_actor_claimed(entry_id, &source.actor);
+    if claimed.unreadable > 0 {
+        tracing::warn!(
+            unreadable = claimed.unreadable,
+            entry_id,
+            "files: unreadable live draft kept untouched on this device"
+        );
+    }
+    for (mut owned, draft) in claimed.drafts {
+        if drafts.left() {
+            owned.release_lock_only();
+            return;
+        }
+        match less_what_arrived(source.replica.as_ref(), &draft) {
+            Some(None) => {
+                if drafts.left() {
+                    owned.release_lock_only();
+                    return;
+                }
+                owned.remove();
+            }
+            Some(Some(left)) => {
+                if let Err(error) = drafts.save(&mut owned, &left) {
+                    if drafts.left() {
+                        owned.release_lock_only();
+                        return;
+                    }
+                    tracing::warn!(%error, "files: a live draft was not brought up to date");
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 impl Files {
@@ -186,31 +228,6 @@ impl Files {
         Some(answer)
     }
 
-    /// Write down which edits of the draft have arrived, as far as this device's disk knows it now.
-    /// Later it may not: once the file is opened anew only the texts are left to compare. Only
-    /// unlocked drafts are touched; drafts held by an active live session are skipped.
-    fn note_arrivals(&self, drafts: &LiveDrafts, entry_id: &str) {
-        let claimed = drafts.of_actor_claimed(entry_id, &self.source.actor);
-        if claimed.unreadable > 0 {
-            tracing::warn!(
-                unreadable = claimed.unreadable,
-                entry_id,
-                "files: unreadable live draft kept untouched on this device"
-            );
-        }
-        for (mut owned, draft) in claimed.drafts {
-            match less_what_arrived(self.source.replica.as_ref(), &draft) {
-                Some(None) => owned.remove(),
-                Some(Some(left)) => {
-                    if let Err(error) = drafts.save(&mut owned, &left) {
-                        tracing::warn!(%error, "files: a live draft was not brought up to date");
-                    }
-                }
-                None => {}
-            }
-        }
-    }
-
     /// Join, always enabling this session's own draft persistence, and bring prior drafts home
     /// when `recover_prior` is true (this process holds the entry lock).
     fn join_held(
@@ -222,7 +239,7 @@ impl Files {
     ) -> (LiveJoinAnswer, Option<SharedSession>) {
         if recover_prior {
             // Before the server is asked, which may have closed the draft's opening by now.
-            self.note_arrivals(&LiveDrafts::of(self), entry_id);
+            note_arrivals(&self.source, &LiveDrafts::of(self), entry_id);
         }
         let (answer, session) = LiveSession::join(
             self.source.clone(),
@@ -275,7 +292,7 @@ impl Files {
             if self.live_here(&found.entry_id).is_some() {
                 continue;
             }
-            self.note_arrivals(&drafts, &found.entry_id);
+            note_arrivals(&self.source, &drafts, &found.entry_id);
             // As it is now that nobody else has it; drafts locked by an active session are skipped.
             let claimed = drafts.of_actor_claimed(&found.entry_id, actor);
             if claimed.unreadable > 0 {

@@ -10,6 +10,10 @@
 //! session had no time to write, from what is on this disk: the document as the server sent it last,
 //! and the outbox over it. From there on it is a draft like any other ([`crate::live_draft`]).
 //!
+//! It is also the last moment for the drafts that are there already. An edit may have arrived after
+//! its draft was written, with the process killed before the page looked. The row of its opening
+//! says so, and the next one, which the first round may bring, does not.
+//!
 //! # Once or twice, never gone
 //!
 //! The server may have taken the edit before the process was killed, and only its answer was lost.
@@ -27,15 +31,18 @@ use keeper_files_api::live_file::LIVE_TABLE;
 use keeper_ports::Source;
 use serde_json::Value;
 
-use crate::live_draft::{LiveDrafts, SavedDraft};
+use crate::live_draft::{any_kept, LiveDrafts, SavedDraft};
 use crate::live_editor::{draft_of_what_waits, Waits};
+use crate::live_join::note_arrivals;
 use crate::local::LocalStore;
 use crate::{Files, FilesError, Layout, LayoutLocks, Membership};
 
 /// How many files the sentence names.
 const NAMED: usize = 3;
 
-/// Give every live file a draft whose edits wait in the outbox of `source` and that no draft names.
+/// Give every live file a draft whose edits wait in the outbox of `source` and that no draft names,
+/// and take out of the drafts that are there what arrived after they were written: only as long as
+/// the row of their opening is on this disk can that be told.
 /// `still` is asked before each file: `false` ends it. Answers how many were written. What could
 /// not be is said in the log, and on its drive's card until somebody opens the file.
 ///
@@ -60,7 +67,7 @@ pub fn keep_what_waits(
             waiting.push((entry_id.to_owned(), commits.pending));
         }
     }
-    if waiting.is_empty() {
+    if waiting.is_empty() && !any_kept(layout) {
         return Ok(0);
     }
     let locks = crate::layout_locks(&layout.local_db);
@@ -80,6 +87,29 @@ pub fn keep_what_waits(
         return Ok(0);
     }
     let drafts = LiveDrafts::new(layout, &store, membership);
+    let of_theirs = drafts.all().into_iter();
+    let of_theirs = of_theirs.filter(|draft| draft.actor == source.actor);
+    for entry_id in of_theirs
+        .map(|draft| draft.entry_id)
+        .collect::<BTreeSet<_>>()
+    {
+        if drafts.left() {
+            for (remaining, _) in &waiting {
+                not_kept(&locks).remove(remaining);
+            }
+            return Ok(0);
+        }
+        if !still() {
+            return Ok(0);
+        }
+        // A page open here or another keeper bringing it home looks at the row itself.
+        if is_open_here(&locks, &entry_id) {
+            continue;
+        }
+        if let Ok(_alone) = drafts.alone(&entry_id, &source.actor, Duration::ZERO) {
+            note_arrivals(source, &drafts, &entry_id);
+        }
+    }
     let mut kept = 0;
     for (entry_id, commits) in &waiting {
         if drafts.left() {
@@ -110,6 +140,14 @@ pub fn keep_what_waits(
     Ok(kept)
 }
 
+fn is_open_here(locks: &LayoutLocks, entry_id: &str) -> bool {
+    let open = locks.live.lock().unwrap_or_else(PoisonError::into_inner);
+    open.get(entry_id).is_some_and(|open| {
+        let open = open.upgrade();
+        open.is_some_and(|open| open.try_lock().map_or(true, |open| !open.is_closed()))
+    })
+}
+
 /// Whether a draft was written. None is needed where one names all of `commits`, or where somebody
 /// has the file in hand. An edit the server has already, without this device having heard so, gets
 /// one as well (see the head of this file).
@@ -121,14 +159,9 @@ fn keep(
     commits: &[String],
 ) -> Result<bool, FilesError> {
     // A page that is open here goes on over this replica, and has its words itself.
-    let open = locks.live.lock().unwrap_or_else(PoisonError::into_inner);
-    if open.get(entry_id).is_some_and(|open| {
-        let open = open.upgrade();
-        open.is_some_and(|open| open.try_lock().map_or(true, |open| !open.is_closed()))
-    }) {
+    if is_open_here(locks, entry_id) {
         return Ok(false);
     }
-    drop(open);
     // Another keeper on this folder brings its draft home.
     let Ok(_alone) = drafts.alone(entry_id, &source.actor, Duration::ZERO) else {
         return Ok(false);

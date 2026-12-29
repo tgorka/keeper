@@ -3,18 +3,23 @@
 
 use std::sync::Arc;
 
+use keeper_files::live_draft::any_kept;
 use keeper_files::live_waiting::keep_what_waits;
 use keeper_files::Layout;
+use keeper_hq_client::databases::files_beside;
 use keeper_ports::{BeforeLink, Replica, ReplicaSpec, Source};
 
-/// The last words of a live file that only the outbox has get their draft
-/// ([`keep_what_waits`]).
+/// The last words of a live file that only the outbox has get their draft, and
+/// the drafts that are there lose what arrived ([`keep_what_waits`]).
 pub struct LastWords;
 
 impl BeforeLink for LastWords {
+    fn has_more(&self, spec: &ReplicaSpec) -> bool {
+        files_beside(spec).is_some_and(|beside| any_kept(&Layout::under(&beside.state)))
+    }
+
     fn look(&self, spec: &ReplicaSpec, replica: &Arc<dyn Replica>, still: &dyn Fn() -> bool) {
-        let beside = keeper_hq_client::databases::files_beside(spec);
-        let (Some(beside), Some(client)) = (beside, spec.client_id.clone()) else {
+        let (Some(beside), Some(client)) = (files_beside(spec), spec.client_id.clone()) else {
             return;
         };
         let source = Source {
@@ -139,7 +144,9 @@ mod tests {
             ..spec.clone()
         };
         let replica = SyncularOpener.open(away).expect("opens");
+        assert!(!LastWords.has_more(&spec));
         LastWords.look(&spec, &replica, &|| true);
+        assert!(LastWords.has_more(&spec));
         let drafts = drafts(&files_state(data.path(), &server, "alpha", "ana.b"));
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0]["text"], "one\ntyped last\n");
