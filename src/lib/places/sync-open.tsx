@@ -3,9 +3,10 @@
  * of a file that was changed on two sides and the choice between them, in the frame every module opens in
  * (`node-open.tsx`). It hears what its row hears, so it says where a choice is until the run ends. A chunk of
  * its own, which comes with the press; it takes nothing from the feeds, or the map would open with more.
+ * `Compare` on a file in two versions opens here too (`two-versions-open.tsx`).
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { OutsideConflict, type Side } from "@/components/files/outside-conflict";
 import { useConnections } from "@/hooks/use-connections";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
@@ -13,6 +14,8 @@ import { logFailure } from "@/lib/failure";
 import { connectionKeep, connectionOrigin } from "@/lib/ipc/client";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
 import { conflictAt } from "./sync-conflict";
+import { TwoVersions } from "./two-versions-open";
+import { pairOf } from "./version-pair";
 
 const log = logFailure("places.sync.open");
 
@@ -22,7 +25,13 @@ export const GONE_SENTENCE = "No run names this file any more, so there is nothi
 export const UNKNOWN_SENTENCE =
   "Nothing is known here of this conflict now: its drive does not follow the source any more, or this device does not have its runs.";
 
-export function SyncOpen({ opened }: NodeSlotProps) {
+export function SyncOpen(props: NodeSlotProps) {
+  const id = props.opened?.id ?? "";
+  const pair = useMemo(() => pairOf(id), [id]);
+  return pair === null ? <OutsideOpen {...props} /> : <TwoVersions pair={pair} />;
+}
+
+function OutsideOpen({ opened }: NodeSlotProps) {
   const { vm: value, failed } = useConnections(true);
   const found = conflictAt(value, opened?.id ?? "");
   const at = typeof found === "string" ? null : found;

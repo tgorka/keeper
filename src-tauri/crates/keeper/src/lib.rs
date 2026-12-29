@@ -106,8 +106,6 @@ mod jobs_ipc;
 // What a drive leaves out of the search (D-60): every target.
 mod left_out_ipc;
 mod lifecycle;
-#[cfg(target_os = "macos")]
-mod macos_open_probe;
 mod macos_version;
 mod media_protocol;
 #[cfg(desktop)]
@@ -1741,6 +1739,9 @@ pub fn run_with(mode: Mode) {
             #[cfg(desktop)]
             quitting::exiting(app_handle);
             hq_ipc::settle_for_quit();
+            // Before the keys go: noting the end opens the files' databases once more.
+            #[cfg(desktop)]
+            files_ipc::end_whole_for_quit();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             shell_mode::wipe_protection_keys();
             // Android's own libraries do not survive an ordinary exit beside

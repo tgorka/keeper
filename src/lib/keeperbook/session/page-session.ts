@@ -844,6 +844,7 @@ export class Page {
     if (acts) void this.journal.keepText(this.stand(this.inner.text));
     if (acts || known !== theirs) this.settleSoon();
     this.onLiveState(live, live.session.currentState);
+    this.model.takeIn?.();
   }
 
   /**
@@ -891,6 +892,7 @@ export class Page {
     if (same) this.accept(next, splicesOf(change));
     else this.accept(replay(next, this.aside));
     this.mend(doc);
+    this.model.takeIn?.();
     this.tell();
   }
 

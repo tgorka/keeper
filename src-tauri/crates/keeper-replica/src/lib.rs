@@ -1282,6 +1282,9 @@ struct Owner {
     /// The server's standing refusals of uploads, as kept beside the
     /// replica, shared with the replica's readers.
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
+    /// Whether the last round left something to pull, or one is due for what came since; shared
+    /// with the replica's readers.
+    behind: Arc<AtomicBool>,
     /// Waiting commits set aside in advance, by their replacements, as kept
     /// beside the replica, shared with the replica's readers: a refusal of
     /// one does not stand even before [`Owner::settle_superseded`] resolves
@@ -1461,6 +1464,7 @@ impl Owner {
             cache,
             upload_refusals: Arc::new(Mutex::new(refusals)),
             superseded_waiting: Arc::new(Mutex::new(superseded_waiting)),
+            behind: Arc::new(AtomicBool::new(true)),
             settle: None,
             pull_only: false,
             exclusion_policy,
@@ -1996,6 +2000,13 @@ impl Owner {
             return;
         }
         self.take_frames();
+        // A live change that was not taken in, or the server's word that there is more: until the
+        // round that brings it has ended, this replica lacks something. That one says anew whether
+        // it still does, and it ends whole only where nothing needs another. No round brings the
+        // rows this client is too old for, so it asks for none when it hears that live.
+        if self.missed || self.client.sync_needed() || self.client.schema_floor().is_some() {
+            self.behind.store(true, Ordering::SeqCst);
+        }
         let asked = self
             .client
             .drain_sync_intents()
@@ -2302,6 +2313,12 @@ impl Owner {
                 || (guard.has_sensitive_units
                     && guard.policy.excluded_scope_keys() != guard.admitted_excluded)
         });
+        let is_whole = is_whole(&outcome, self.client.transport_enabled(), consent_aborted);
+        // Before anybody hears that the server answered.
+        self.behind.store(!is_whole, Ordering::SeqCst);
+        if is_whole {
+            self.missed = false;
+        }
         if consent_aborted {
             if let Err(error) = self.reconcile_excluded_units() {
                 self.schedule.round_done(
@@ -2319,10 +2336,6 @@ impl Owner {
         }
         if self.connected() {
             self.rounds_on_socket = self.rounds_on_socket.saturating_add(1);
-        }
-        let is_whole = is_whole(&outcome, self.client.transport_enabled(), consent_aborted);
-        if is_whole {
-            self.missed = false;
         }
         let verdict = verdict(&outcome);
         self.schedule.round_done(&verdict, Instant::now());
@@ -2721,6 +2734,7 @@ pub struct SyncularReplica {
     source_write_gen: Arc<AtomicU64>,
     remote: Option<Remote>,
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
+    behind: Arc<AtomicBool>,
     superseded_waiting: Arc<Mutex<HashMap<String, String>>>,
     /// The sync owner never pushes commits or blobs while this lock is held.
     pull_only: Option<PullOnly>,
@@ -2868,6 +2882,7 @@ impl SyncularReplica {
                             Arc::clone(&owner.source_write_gen),
                             Arc::clone(&owner.upload_refusals),
                             Arc::clone(&owner.superseded_waiting),
+                            Arc::clone(&owner.behind),
                         )));
                         owner.run(inbox);
                         // `run` ends in `stop`; a fault unwinds past this.
@@ -2879,7 +2894,7 @@ impl SyncularReplica {
                 }
             })
             .map_err(|error| ReplicaError::Client(format!("owner thread: {error}")))?;
-        let (state, source_write_gen, upload_refusals, superseded_waiting) =
+        let (state, source_write_gen, upload_refusals, superseded_waiting, behind) =
             opened.recv().map_err(|_| ReplicaError::Closed)??;
         Ok(SyncularReplica {
             commands,
@@ -2892,6 +2907,7 @@ impl SyncularReplica {
             remote,
             upload_refusals,
             superseded_waiting,
+            behind,
             pull_only,
         })
     }
@@ -3330,6 +3346,10 @@ impl Replica for SyncularReplica {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn is_behind(&self) -> bool {
+        self.behind.load(Ordering::SeqCst)
     }
 
     fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
@@ -4781,6 +4801,7 @@ pub(crate) mod tests {
             remote: None,
             upload_refusals: Arc::clone(&owner.upload_refusals),
             superseded_waiting: Arc::clone(&owner.superseded_waiting),
+            behind: Arc::clone(&owner.behind),
             pull_only: None,
         });
         let writer = {
@@ -5085,6 +5106,169 @@ pub(crate) mod tests {
             failed("sync.idle_timeout", None),
         ] {
             assert!(!is_whole(&outcome, true, false), "{outcome:?}");
+        }
+    }
+
+    /// A live change that was not taken in, or the server's word that there is more, is brought by the
+    /// next round. Until that one has ended the replica says that it lacks something, also where the
+    /// round has to wait, and no longer once it has ended.
+    #[test]
+    fn a_replica_is_behind_from_what_it_missed_until_a_round_has_brought_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, begun) = rounds_server(false, Duration::ZERO);
+        let (wake, _woken) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut owner = Owner::open(&linked(dir.path(), port), gate, wake).expect("opens");
+        let there_is_more = r#"{"event":"sync","data":{"cursor":2,"requiresPull":true,"reason":"catchup-required","timestamp":1}}"#;
+        let is_behind = |owner: &Owner| owner.behind.load(Ordering::SeqCst);
+        assert!(is_behind(&owner), "no round yet");
+        owner.round();
+        assert!(!is_behind(&owner));
+        for (what, frame) in [
+            ("a change nobody can read", Inbound::Binary(b"cut".to_vec())),
+            ("the server's word", Inbound::Text(there_is_more.to_owned())),
+        ] {
+            // The server was not reached just now: the next round waits a little.
+            owner.schedule.http.fail(Instant::now());
+            assert!(owner.handle_inbound_frame(frame), "{what}");
+            let rounds = begun.load(Ordering::SeqCst);
+            for _ in 0..2 {
+                owner.drive();
+                assert!(is_behind(&owner), "{what}: it is still to come");
+            }
+            assert_eq!(begun.load(Ordering::SeqCst), rounds, "{what}: no round");
+            owner.schedule.http.reset();
+            owner.drive();
+            assert!(begun.load(Ordering::SeqCst) > rounds, "{what}: a round");
+            for _ in 0..2 {
+                assert!(!is_behind(&owner), "{what}: the round has brought it");
+                assert!(!owner.client.sync_needed(), "{what}: and needs no other");
+                owner.drive();
+            }
+        }
+        owner.stop();
+    }
+
+    /// The server answers a client that is too old for its rows, so the link counts as connected, and
+    /// brings it nothing more: from the moment it hears so, live or in a round, it lacks something.
+    #[test]
+    fn a_replica_too_old_for_the_servers_rows_is_behind_although_the_server_answers() {
+        use syncular_client::ssp2::decode::WIRE_VERSION;
+        use syncular_client::ssp2::encode_message;
+        use syncular_client::ssp2::model::{Frame, Message, MsgKind};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (port, begun) = rounds_server(false, Duration::ZERO);
+        let (wake, _woken) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut owner = Owner::open(&linked(dir.path(), port), gate, wake).expect("opens");
+        // What the opening asked for is answered, and no round is due.
+        owner.round();
+        owner.drive();
+        let last = owner.schedule.last_round;
+        owner.drive();
+        assert_eq!(owner.schedule.last_round, last, "no round of its own");
+        assert!(!owner.behind.load(Ordering::SeqCst), "a whole round");
+        let too_old = encode_message(&Message {
+            wire_version: WIRE_VERSION,
+            msg_kind: MsgKind::Response,
+            frames: vec![Frame::RespHeader {
+                required_schema_version: Some(9999),
+                latest_schema_version: Some(9999),
+                log_epoch: "epoch-1".to_owned(),
+                reset_required: false,
+            }],
+        });
+        assert!(owner.handle_inbound_frame(Inbound::Binary(too_old)));
+        let rounds = begun.load(Ordering::SeqCst);
+        for heard in ["live", "in a round"] {
+            let last = owner.schedule.last_round;
+            owner.drive();
+            assert_eq!(owner.schedule.last_round, last, "{heard}: none is due");
+            assert!(owner.behind.load(Ordering::SeqCst), "{heard}");
+            assert_eq!(owner.schedule.link(true), LinkState::Connected, "{heard}");
+            assert!(!owner.client.sync_needed(), "{heard}: no round would help");
+            assert_eq!(begun.load(Ordering::SeqCst), rounds, "{heard}");
+            owner.round();
+        }
+        owner.stop();
+    }
+
+    /// A server that answers a round with a schema floor after an earlier whole round leaves the
+    /// replica behind although the server still answers, and does not clear a missed live change.
+    #[test]
+    fn a_round_with_a_schema_floor_after_a_whole_one_leaves_the_replica_behind() {
+        use syncular_client::ssp2::decode::WIRE_VERSION;
+        use syncular_client::ssp2::encode_message;
+        use syncular_client::ssp2::model::{Frame, Message, MsgKind};
+        for with_missed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let is_newer = Arc::new(AtomicBool::new(false));
+            let newer = Arc::clone(&is_newer);
+            let begun = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&begun);
+            let port = answering(move |request| {
+                count.fetch_add(1, Ordering::SeqCst);
+                let units =
+                    test_wire::decode_sync_request_progress_ids(request).unwrap_or_default();
+                Some(if newer.load(Ordering::SeqCst) {
+                    encode_message(&Message {
+                        wire_version: WIRE_VERSION,
+                        msg_kind: MsgKind::Response,
+                        frames: vec![Frame::RespHeader {
+                            required_schema_version: Some(9999),
+                            latest_schema_version: Some(9999),
+                            log_epoch: "epoch-1".to_owned(),
+                            reset_required: false,
+                        }],
+                    })
+                } else if units.is_empty() {
+                    test_wire::encode_empty_live_response("epoch-1", 1).expect("nothing new")
+                } else {
+                    test_wire::encode_bootstrap_live_response("epoch-1", &units, 1)
+                        .expect("the first")
+                })
+            });
+            let (wake, _woken) = mpsc::channel();
+            let gate = Arc::new(AtomicBool::new(true));
+            let mut owner = Owner::open(&linked(dir.path(), port), gate, wake).expect("opens");
+            owner.round();
+            owner.drive();
+            assert!(!owner.behind.load(Ordering::SeqCst), "first round is whole");
+            assert!(!owner.missed, "nothing missed after a whole round");
+
+            let before = begun.load(Ordering::SeqCst);
+            is_newer.store(true, Ordering::SeqCst);
+            if with_missed {
+                assert!(owner.handle_inbound_frame(Inbound::Binary(b"cut".to_vec())));
+                assert!(owner.missed, "a missed live change before the round");
+                owner.drive();
+            } else {
+                owner.round();
+            }
+            assert!(
+                begun.load(Ordering::SeqCst) > before,
+                "the round asked the server (with_missed={with_missed})"
+            );
+            assert!(
+                owner.behind.load(Ordering::SeqCst),
+                "behind after schema floor round (with_missed={with_missed})"
+            );
+            assert_eq!(
+                owner.missed, with_missed,
+                "a non-whole round does not clear missed"
+            );
+            assert_eq!(owner.schedule.link(true), LinkState::Connected);
+            assert!(owner.client.schema_floor().is_some());
+            assert!(!owner.client.sync_needed());
+
+            let rounds = begun.load(Ordering::SeqCst);
+            let last = owner.schedule.last_round;
+            owner.drive();
+            assert!(owner.behind.load(Ordering::SeqCst));
+            assert_eq!(owner.missed, with_missed);
+            assert_eq!(owner.schedule.last_round, last, "no extra round is due");
+            assert_eq!(begun.load(Ordering::SeqCst), rounds);
+            owner.stop();
         }
     }
 

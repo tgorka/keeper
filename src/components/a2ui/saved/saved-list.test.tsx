@@ -2,7 +2,7 @@
  * The list of saved states (D-125) in the real strip and bar over the in-memory store and drives: what changed
  * in each, another name, removal and its way back, and where the person stays meanwhile.
  */
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const shell = vi.hoisted(() => ({
@@ -165,10 +165,14 @@ beforeEach(() => {
   resetCoreClientForTest(drive.client);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Taken down before the stores are emptied: a panel that still stands is drawn once more by
+  // that, outside of `act`, and React's last task may come when the window is gone already.
+  cleanup();
   setPrincipalForTest(null);
   resetA2uiAppForTest();
   resetCoreClientForTest();
+  await new Promise((done) => setTimeout(done));
 });
 
 describe("what the list says (D-125)", () => {

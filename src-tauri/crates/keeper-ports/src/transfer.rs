@@ -273,6 +273,15 @@ pub trait ScopedFileTransfer: Send + Sync {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<StagedPut, ReplicaError>;
 
+    /// Whether the space already holds these bytes, asked as an upload to `target` would
+    /// ask. Nothing is sent or begun.
+    fn holds(
+        &self,
+        content_id: &str,
+        size: u64,
+        target: UploadTarget<'_>,
+    ) -> Result<bool, ReplicaError>;
+
     /// Recover a queued request's staged bytes without touching its mutable source.
     fn recover_put(
         &self,

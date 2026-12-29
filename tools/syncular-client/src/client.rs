@@ -101,6 +101,47 @@ const CLIENT_ID_KEY: &str = "clientId";
 const LEASE_STATE_KEY: &str = "leaseState";
 const SCHEMA_FLOOR_KEY: &str = "schemaFloor";
 pub(crate) const LOG_EPOCH_KEY: &str = "logEpoch";
+/// keeper: how often a server has said the same thing that may be a mistake, over how much time, and when last. Only
+/// time in which it was asked again and again counts: a pause (a closed lid, a clock set anew) proves nothing.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+struct Said {
+    times: u32,
+    over_ms: i64,
+    last_ms: i64,
+}
+
+impl Said {
+    const TIMES: u32 = 5;
+    const OVER_MS: i64 = 10 * 60 * 1000;
+    const PAUSE_MS: i64 = 5 * 60 * 1000;
+
+    fn again(self, now_ms: i64) -> Self {
+        let passed = now_ms - self.last_ms;
+        let counts = self.times > 0 && (0..=Self::PAUSE_MS).contains(&passed);
+        Self {
+            times: self.times.saturating_add(1),
+            over_ms: self.over_ms + if counts { passed } else { 0 },
+            last_ms: now_ms,
+        }
+    }
+
+    fn is_believed(self) -> bool {
+        self.times >= Self::TIMES && self.over_ms >= Self::OVER_MS
+    }
+}
+
+/// keeper: how often an answer took everything away ([`Said`]), with no other answer in between.
+const WITHDRAWN_KEY: &str = "keeperWithdrawn";
+/// keeper: how often each waiting commit was refused by a server that could not read what this client may see. Such
+/// a server keeps the refusal under the commit's id and repeats it when it is well again, so the commit goes out
+/// under a new one ([`SyncClient::wire_id`]). It was refused whole, so it cannot count twice.
+const SENT_ANEW_KEY: &str = "keeperSentAnew";
+const NOT_READ: &str = "scope resolution failed";
+/// keeper: the sequence of the last commit of a request that no answer has come to. As long as commits up to it wait,
+/// none after it is sent: a refusal the server kept would let a later write of the same row pass the one that waits.
+const ASKED_KEY: &str = "keeperAsked";
+/// keeper: the code of a round whose answer took everything away and was not believed yet.
+pub const WITHDRAWAL_DOUBTED: &str = "client.withdrawal_doubted";
 /// Persisted fail-closed quarantine marker: present while a security preflight
 /// is pending and `activateSecurity` has yet to run. Storing it in the replica
 /// keeps the gate with the data it protects, so a rebuilt host handle reopening
@@ -2791,6 +2832,19 @@ impl SyncClient {
 
     fn restore_persisted_state(&mut self) -> Result<(), String> {
         self.outbox = self.load_outbox()?.into();
+        // keeper: what waits may have been asked about by a client that kept no note of it ([`ASKED_KEY`]). At most
+        // one round more; and where it cannot be written, the next request tries again.
+        if self.asked()?.is_none() {
+            let last: Option<i64> = self
+                .conn
+                .query_row("SELECT max(seq) FROM _syncular_outbox", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+            if let Some(last) = last {
+                let _ = self.set_meta(ASKED_KEY, &last.to_string());
+            }
+        }
 
         self.prune_commit_outcomes()?;
         let active = self.commit_outcomes(CommitOutcomeQuery {
@@ -8285,7 +8339,14 @@ impl SyncClient {
             }
             None => 0,
         };
-        let total_outbox = if log_epoch.is_some() {
+        // keeper: nor is anything sent while the last answer is in doubt: the server refuses it, and keeps to that.
+        let in_doubt = self
+            .get_meta(WITHDRAWN_KEY)
+            .map_err(storage_failed)?
+            .is_some();
+        let sent_anew: BTreeMap<String, Said> = self.said(SENT_ANEW_KEY).map_err(storage_failed)?;
+        let asked = self.asked().map_err(storage_failed)?;
+        let total_outbox = if log_epoch.is_some() && !in_doubt {
             self.outbox.len()
         } else {
             0
@@ -8399,8 +8460,13 @@ impl SyncClient {
                 .map_err(|error| {
                     storage_failed(Self::sqlite_failure(&self.storage_failure, error))
                 })?;
+            // keeper: [`ASKED_KEY`]. With none before this one, nothing that was asked waits any more.
+            if !push_frames.is_empty() && asked.is_some_and(|asked| client_seq > asked) {
+                deferred_commits = total_outbox - index;
+                break;
+            }
             let frame = Frame::PushCommit {
-                client_commit_id: commit.client_commit_id.clone(),
+                client_commit_id: Self::wire_id(&commit.client_commit_id, &sent_anew), // keeper
                 client_seq,
                 operations,
             };
@@ -8785,6 +8851,14 @@ impl SyncClient {
                 }));
             }
             let (message, mut meta) = self.build_request(url_capable)?;
+            self.note_asked(&message).map_err(|message| {
+                Box::new(SyncOutcome::Failed {
+                    error_code: "storage.failed".into(),
+                    message,
+                    details: None,
+                    recommended_action: None,
+                })
+            })?;
             let units = self.stored(load_units(&self.conn)).map_err(|message| {
                 Box::new(SyncOutcome::Failed {
                     error_code: "storage.failed".into(),
@@ -8930,7 +9004,7 @@ impl SyncClient {
                                 }
                                 prepared.message.frames.retain(|frame| {
                                     !matches!(frame, Frame::PushCommit { client_commit_id, .. }
-                                        if refused.contains(client_commit_id))
+                                        if refused.contains(Self::own_id(client_commit_id))) // keeper
                                 });
                                 prepared.meta.pushed_ids.retain(|id| !refused.contains(id));
                                 prepared.continuation = Some(crate::round::RoundPhase::UploadGrant);
@@ -9048,8 +9122,17 @@ impl SyncClient {
                 }
             };
             let mut outcome = self.process_response(&mut downloads, response, &prepared.meta);
+            let mut deferred = prepared.meta.deferred_commits;
             if let SyncOutcome::Ok(report) = &mut outcome {
-                report.deferred_commits = prepared.meta.deferred_commits;
+                // keeper: an answer that only refused changes unread settled nothing, and what was held back would
+                // fare no better at once: the host's next round asks.
+                if !report.retryable.is_empty()
+                    && report.applied.is_empty()
+                    && report.rejected.is_empty()
+                {
+                    deferred = 0;
+                }
+                report.deferred_commits = deferred;
             }
             match &outcome {
                 SyncOutcome::Ok(_) => self.reset_background_retry(),
@@ -9064,7 +9147,7 @@ impl SyncClient {
                 }
                 _ => {}
             }
-            if prepared.meta.deferred_commits > 0 {
+            if deferred > 0 {
                 self.set_sync_needed(true, true);
             }
             self.previous_version_lifetime_check();
@@ -9263,14 +9346,226 @@ impl SyncClient {
         SyncOutcome::BudgetExhausted(aggregate)
     }
 
+    /// keeper: the id a commit has on the wire: its own, and after refusals that said nothing of it, a new one.
+    fn wire_id(id: &str, sent_anew: &BTreeMap<String, Said>) -> String {
+        match sent_anew.get(id) {
+            Some(said) => format!("{id}~{}", said.times),
+            None => id.to_owned(),
+        }
+    }
+
+    /// keeper: the commit an id on the wire belongs to.
+    fn own_id(wire_id: &str) -> &str {
+        wire_id.split_once('~').map_or(wire_id, |(id, _)| id)
+    }
+
+    /// keeper: what a key of [`Said`] holds, or nothing where it cannot be read.
+    fn said<T: Default + serde::de::DeserializeOwned>(&self, key: &str) -> Result<T, String> {
+        let kept = self.get_meta(key)?;
+        Ok(kept
+            .and_then(|kept| serde_json::from_str(&kept).ok())
+            .unwrap_or_default())
+    }
+
+    fn keep_said(&self, key: &str, said: &impl serde::Serialize) -> Result<(), String> {
+        let kept = serde_json::to_string(said).map_err(|error| error.to_string())?;
+        self.set_meta(key, &kept)
+    }
+
+    /// keeper: [`ASKED_KEY`].
+    fn asked(&self) -> Result<Option<i64>, String> {
+        Ok(self
+            .get_meta(ASKED_KEY)?
+            .and_then(|asked| asked.parse().ok()))
+    }
+
+    /// keeper: [`ASKED_KEY`], before the request leaves. Never lowered: a smaller request answers less.
+    fn note_asked(&self, message: &Message) -> Result<(), String> {
+        let last = message.frames.iter().rev().find_map(|frame| match frame {
+            Frame::PushCommit { client_seq, .. } => Some(*client_seq),
+            _ => None,
+        });
+        match last {
+            Some(last) if self.asked()?.is_none_or(|asked| last > asked) => {
+                self.set_meta(ASKED_KEY, &last.to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// keeper: whether the commit the server was asked about last is among those `answered`.
+    fn is_asked_answered(&self, answered: &[String]) -> Result<bool, String> {
+        let (Some(asked), Some(last)) = (self.asked()?, answered.last()) else {
+            return Ok(false);
+        };
+        let seq: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT seq FROM _syncular_outbox WHERE commit_id = ?1")
+            .and_then(|mut statement| statement.query_row([last], |row| row.get(0)).optional())
+            .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+        Ok(seq.is_some_and(|seq| seq >= asked))
+    }
+
+    /// keeper: gives each result its commit's own id, and turns a refusal by a server that could not read what this
+    /// client may see into a retryable one: the commit keeps its place in the queue and goes out under a new id.
+    /// A server that goes on refusing is believed ([`Said::is_believed`]). Whether there was such a refusal.
+    fn keep_what_was_not_judged(&mut self, frames: &mut [Frame]) -> Result<bool, String> {
+        let mut answered = Vec::new();
+        let mut not_judged = Vec::new();
+        for frame in frames {
+            match frame {
+                Frame::PushResultDetails {
+                    client_commit_id, ..
+                } => *client_commit_id = Self::own_id(client_commit_id).to_owned(),
+                Frame::PushResult {
+                    client_commit_id,
+                    status,
+                    results,
+                    ..
+                } => {
+                    *client_commit_id = Self::own_id(client_commit_id).to_owned();
+                    answered.push(client_commit_id.clone());
+                    let was_not_read = |result: &OpResult| {
+                        matches!(result, OpResult::Error { code, message, .. }
+                            if code == "sync.forbidden" && message.starts_with(NOT_READ))
+                    };
+                    if *status == PushStatus::Rejected && results.iter().any(was_not_read) {
+                        not_judged.push((client_commit_id.clone(), results));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let was_refused = !not_judged.is_empty();
+        if was_refused {
+            let now_ms = self.clock_now_ms();
+            let mut sent_anew: BTreeMap<String, Said> = self.said(SENT_ANEW_KEY)?;
+            sent_anew.retain(|id, _| self.outbox.iter().any(|kept| kept.client_commit_id == *id));
+            let mut is_first = false;
+            for (id, results) in not_judged {
+                let said = sent_anew.entry(id).or_default();
+                *said = said.again(now_ms);
+                if said.is_believed() {
+                    continue;
+                }
+                is_first |= said.times == 1;
+                *results = vec![OpResult::Error {
+                    op_index: 0,
+                    code: "sync.idempotency_cache_miss".to_owned(),
+                    message: "refused unread".to_owned(),
+                    retryable: true,
+                }];
+            }
+            self.keep_said(SENT_ANEW_KEY, &sent_anew)?;
+            if is_first {
+                // A server that is well only repeated what it had kept: the round after this one sends it.
+                self.set_sync_needed(true, false);
+            }
+        }
+        // After the new ids are kept: without them the next request would let later commits pass these.
+        if self.is_asked_answered(&answered)? {
+            self.delete_meta(ASKED_KEY)?;
+        }
+        Ok(was_refused)
+    }
+
+    /// keeper: the units an answer withdraws, where it does nothing else: no other unit's section, no commit
+    /// taken, no change. A commit answered from the server's memory (`Cached`) was taken before, and shows
+    /// nothing of what the server can read now.
+    fn withdrawn_alone(frames: &[Frame]) -> Option<BTreeSet<String>> {
+        let mut withdrawn = BTreeSet::new();
+        for frame in frames {
+            match frame {
+                Frame::SubStart {
+                    id,
+                    status: SubStatus::Revoked,
+                    ..
+                } => {
+                    withdrawn.insert(id.clone());
+                }
+                Frame::SubStart { .. }
+                | Frame::Commit { .. }
+                | Frame::PushResult {
+                    status: PushStatus::Applied,
+                    ..
+                } => return None,
+                _ => {}
+            }
+        }
+        (!withdrawn.is_empty()).then_some(withdrawn)
+    }
+
+    /// keeper: whether an answer that withdraws `withdrawn` alone is not believed yet. A server that could not
+    /// read what this client may see answers so; one that has taken somebody out of its directory does too, and
+    /// goes on saying it. To believe it costs the rows and every change that has not been sent. Only where it takes
+    /// all that was served here, and that is more than one unit, for one of several is how rights change; or where
+    /// something waits to be sent and would be lost, the same answer refused a commit unread, or the one before was
+    /// in doubt.
+    fn doubts_withdrawal(
+        &mut self,
+        withdrawn: Option<BTreeSet<String>>,
+        was_refused: bool,
+    ) -> Result<bool, String> {
+        let is_in_doubt = self.get_meta(WITHDRAWN_KEY)?.is_some();
+        let mut doubted = false;
+        if let Some(withdrawn) = withdrawn {
+            let units = self.stored(load_units(&self.conn))?;
+            let served: Vec<_> = units
+                .iter()
+                .filter(|unit| unit.status == UnitStatus::Active && unit.echo.is_some())
+                .collect();
+            let is_costly = served.len() > 1 || !self.outbox.is_empty();
+            doubted = (is_costly || was_refused || is_in_doubt)
+                && !served.is_empty()
+                && served.iter().all(|unit| withdrawn.contains(&unit.id));
+        }
+        if doubted {
+            let said: Said = self.said(WITHDRAWN_KEY)?;
+            let said = said.again(self.clock_now_ms());
+            if !said.is_believed() {
+                self.keep_said(WITHDRAWN_KEY, &said)?;
+                return Ok(true);
+            }
+        }
+        if is_in_doubt {
+            self.delete_meta(WITHDRAWN_KEY)?;
+        }
+        Ok(false)
+    }
+
     fn process_response(
         &mut self,
         transport: &mut dyn Transport,
-        response: Message,
+        mut response: Message,
         meta: &RequestMeta,
     ) -> SyncOutcome {
         #[cfg(feature = "bench-internals")]
         let _phase = self.benchmark_phases.start(Phase::ResponseApply);
+        // keeper: before anything of it is applied or noted.
+        let doubted = self
+            .keep_what_was_not_judged(&mut response.frames)
+            .and_then(|was_refused| {
+                self.doubts_withdrawal(Self::withdrawn_alone(&response.frames), was_refused)
+            });
+        match doubted {
+            Ok(false) => {}
+            Ok(true) => {
+                return SyncOutcome::Failed {
+                    details: None,
+                    error_code: WITHDRAWAL_DOUBTED.to_owned(),
+                    message: "the server took everything away at once".to_owned(),
+                    recommended_action: None,
+                };
+            }
+            Err(message) => {
+                return SyncOutcome::Failed {
+                    details: None,
+                    error_code: "storage.failed".to_owned(),
+                    message,
+                    recommended_action: None,
+                };
+            }
+        }
         let mut report = SyncReport {
             pushed: meta.pushed_ids.len() as u32,
             ..SyncReport::default()

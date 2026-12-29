@@ -31,6 +31,7 @@ import { usePlatformStore } from "@/lib/stores/platform";
 import { panelKindOf, presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 import {
   AGENT_SURFACES_SIGN,
+  CHANGES_SIGN,
   COMPANION_SIGN,
   DRAFTS_SIGN,
   laterCode,
@@ -123,18 +124,26 @@ export const LateSettingsPlace = laterFeed(
   async () => ({ default: (await import("./settings")).SettingsPlace }),
   useSettingsWanted,
 );
-/** Where keeper has windows to list: a phone has one, and no command that lists it. */
-const useHasWindows = (): boolean => usePlatformStore((s) => s.disclosure === null);
+/** On a computer: a phone has one window and no command that lists it, and no program that proposes a change. */
+const useOnComputer = (): boolean => usePlatformStore((s) => s.disclosure === null);
 export const LateWindowsPlace = laterFeed(
   WINDOWS_SIGN,
   async () => ({ default: (await import("./windows")).WindowsPlace }),
-  useHasWindows,
+  useOnComputer,
+);
+/** Quiet while it loads: whether a change waits only its own code can ask. */
+export const LateChangesPlace = laterFeed(
+  CHANGES_SIGN,
+  async () => ({ default: (await import("./changes")).ChangesPlace }),
+  useOnComputer,
+  true,
 );
 
 /** The places that are no module yet. Each renders nothing and publishes one place. */
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["messages", LateMessagesPlace],
   ["drafts", LateDraftsPlace],
+  ["changes", LateChangesPlace],
   ["rooms", LateRoomsPlace],
   ["companion", LateCompanionPlace],
   ["pinned-companion", LatePinnedCompanionPlace],

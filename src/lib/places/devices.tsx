@@ -284,7 +284,11 @@ export function devicesVm({
     // It is no drive's: it stands where the person's own has the node, and is named beside no other.
     within: (domains) =>
       at.some(({ domain }) => domains.includes(domain))
-        ? { reading: place.reading, face: withSource(settingsIn(place.face, domains), source) }
+        ? {
+            reading: place.reading,
+            face: withSource(settingsIn(place.face, domains), source),
+            more: false,
+          }
         : null,
   };
 }

@@ -13,7 +13,7 @@ import { driveKey } from "../atlas";
 import { RIVER_MENU } from "../pressed";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { PlacesDoc } from "./contract";
-import { newSearch } from "./kept-search";
+import { newSearch } from "./kept-search-stone";
 
 /** One kept search, called `kept`, with its flag in the near bank's slot. */
 const keeping = (part: Partial<SearchQuestion>, known: string[] | null = null): PlacesDoc => {

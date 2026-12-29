@@ -42,9 +42,9 @@ const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
  * And the call that says yes to the account's settings preview.
  */
 const APPROVAL =
-  /approv|own-drafts|proposed-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
+  /approv|propos(al|ed-)|changes-stone|open-change|decide-change|change-record|local-api-section|places\/(changes|leads)|own-drafts|drafts-stone|open-draft|drafted|draft-writes|(messenger|places)\/drafts|^(load|save|keep|clear|mirror)Draft(Mirror)?$|^listPendingDrafts$|^accountPreviewSet$/i;
 /** What no function of `client.ts` calls; the others are read from it ({@link commandsOf}). */
-const APPROVAL_COMMANDS = ["messages.settle"];
+const APPROVAL_COMMANDS = ["messages.settle", "wire.proposal_decide"];
 
 /** What `stores/account` opens: the sheet that asks before a setup link is taken, and the one that asks for such a link. */
 const OPENS = ["openSetup", "openEntry"];
@@ -443,6 +443,36 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     [MIRROR, 'void invoke("delete_draft", {});', "names delete_draft"],
     [CATALOG, 'import { DraftsPlace } from "@/lib/places/drafts";', "imports @/lib/places/drafts"],
     [CATALOG, 'import { saveDraft } from "@/lib/draft-writes";', "imports @/lib/draft-writes"],
+    // The changes that programs propose (all-in-river story 4.5).
+    [
+      CATALOG,
+      'import { decideChange } from "@/lib/stores/proposed-changes";',
+      "imports @/lib/stores/proposed-changes",
+    ],
+    [
+      CATALOG,
+      'const card = () => import("@/components/settings/changes-stone-body");',
+      "imports @/components/settings/changes-stone-body",
+    ],
+    [
+      CATALOG,
+      'import { DecideChange } from "@/components/settings/decide-change";',
+      "imports @/components/settings/decide-change",
+    ],
+    [
+      MIRROR,
+      'import { changesDrill } from "@/lib/stores/changes-stone";',
+      "imports @/lib/stores/changes-stone",
+    ],
+    [MIRROR, 'import { openChange } from "@/lib/open-change";', "imports @/lib/open-change"],
+    [
+      CATALOG,
+      'import { ChangesPlace } from "@/lib/places/changes";',
+      "imports @/lib/places/changes",
+    ],
+    // It opens a change, a draft and a session, by a name that says nothing of it.
+    [MIRROR, 'import { leadTo } from "@/lib/places/leads";', "imports @/lib/places/leads"],
+    [MIRROR, 'void call("wire.proposal_decide", {});', "names wire.proposal_decide"],
     // The person's accounts (all-in-river E04-REQ-03).
     [CATALOG, 'import { signOutAct } from "@/lib/account-acts";', "imports @/lib/account-acts"],
     [
@@ -543,6 +573,7 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     ["agentSessionApprovalDecide", "agent_session_approval_decide"],
     ["agentApprovalAlwaysAllow", "agent_approval_always_allow"],
     ["approveDraft", "approve_draft"],
+    ["wireProposalDecide", "wire_proposal_decide"],
     ["saveDraft", "set_draft"],
     ["clearDraft", "delete_draft"],
   ])("walls %s and the command it calls, %s", (name, command) => {

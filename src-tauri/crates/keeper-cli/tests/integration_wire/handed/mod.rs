@@ -125,8 +125,9 @@ impl Both {
                 "author_actor": ME, "author_client": CLIENT,
             }),
         ));
-        self.rows.mutate(rows).expect("taken");
+        // First: a test that sees the rows asks at once what was sent.
         self.sent.lock().unwrap().push(sent["payload"].clone());
+        self.rows.mutate(rows).expect("taken");
     }
 }
 

@@ -158,6 +158,14 @@ export const AGENT_SURFACES_SIGN = {
   cloth: "amber",
 } as const satisfies PlaceSign;
 
+export const CHANGES_SIGN = {
+  id: "changes",
+  title: "Changes",
+  // Somebody proposes: a tick would say that it is done.
+  icon: "pencil",
+  cloth: "jade",
+} as const satisfies PlaceSign;
+
 export const SETTINGS_SIGN = {
   id: "settings",
   title: "Settings",
@@ -201,18 +209,20 @@ export const unloadedPlace = (sign: PlaceSign, again: () => null): PlaceVm => ({
  * The feed `load` brings, asked for once the map has drawn and not before. `useWanted` is a hook that
  * says whether this device has the feature at all: until then nothing is asked for and nothing said.
  * It hears what the feed is given, as a module's its nodes: one without any may have nothing to say; and
- * whether the map has drawn, for one that has to ask somebody first.
+ * whether the map has drawn, for one that has to ask somebody first. A `quiet` one says nothing while it
+ * loads: only its own code knows whether there is anything to say.
  */
 export function laterFeed<P extends object = object>(
   sign: PlaceSign,
   load: () => Promise<{ default: ComponentType<P> }>,
   useWanted: (given: P, drawn: boolean) => boolean = () => true,
+  quiet = false,
 ): ComponentType<P> {
   return laterCode(
     sign.id,
     load,
     (now, again) => {
-      if (now === null) publishPlace(sign.id, null);
+      if (now === null || (quiet && now === "loading")) publishPlace(sign.id, null);
       else
         publishPlace(sign.id, now === "failed" ? unloadedPlace(sign, again) : loadingPlace(sign));
     },

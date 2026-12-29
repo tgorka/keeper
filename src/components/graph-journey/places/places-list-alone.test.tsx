@@ -11,6 +11,7 @@ import type { AgentSessionsBatch } from "@/lib/ipc/client";
 import { chooseRoomSize } from "@/lib/room/rooms";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import { itsTurn } from "@/test/letter-turn";
 import { button, list, onAWideMap, openList, press, row, standsOn } from "@/test/places-list-rig";
 import { goToView, innerStep, inTheShell, roomBox } from "@/test/river-in-the-shell-rig";
 import { back, crumbs, forward, goTo, river, settle } from "@/test/river-map-rig";
@@ -289,6 +290,7 @@ describe("nobody's while it stands", () => {
     const at = [crumbs(), forward().title];
     await openList();
     await act_();
+    await itsTurn();
     await settle();
     expect(list()).not.toBeNull();
     expect(standsOn()).toBeNull();

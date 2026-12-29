@@ -49,6 +49,10 @@ pub struct Listed {
     /// two as one. The runner that wrote it finds it by its listing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_of: Option<String>,
+    /// The revision whose bytes this device has, where they are not the newest
+    /// one's: those are not here yet. Only for a person's listing.
+    #[serde(skip)]
+    pub behind: Option<String>,
 }
 
 /// A folder and its live entries, root excluded, ordered by fold then id.
@@ -689,6 +693,7 @@ impl Files {
             facts: None,
             outside: None,
             outside_of: None,
+            behind: None,
         }
     }
 
@@ -840,14 +845,21 @@ impl Files {
                     drive_pins.rules.source_of(&path, entry.size)
                 };
                 let mut listed = self.listed_at(entry, drive.clone(), path);
+                let here = mat_rows.get(&entry.id);
                 listed.local = self.local_state_of_listed(
                     &drive,
                     entry,
                     pinned,
-                    mat_rows.get(&entry.id),
+                    here,
                     ttl,
                     &mut materialized_complete,
                 )?;
+                listed.behind = here
+                    .filter(|row| {
+                        row.fetch_tmp.is_none()
+                            && Some(row.content_id.as_str()) != entry.content_id.as_deref()
+                    })
+                    .map(|row| row.revision.clone());
                 if let Some(note) = notes.remove(&entry.id) {
                     listed.node = note.node;
                     listed.tags = note.tags;

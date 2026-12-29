@@ -14,7 +14,14 @@ import {
   Link2,
   MapPin,
 } from "lucide-react";
-import { type CSSProperties, type MouseEvent, type ReactNode, useContext, useId } from "react";
+import {
+  type CSSProperties,
+  type MouseEvent,
+  type ReactNode,
+  useContext,
+  useId,
+  useRef,
+} from "react";
 import type {
   GraphRiverNodeVm,
   GraphRiverStoneVm,
@@ -24,6 +31,7 @@ import { graphemes } from "@/lib/truncate";
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
 import { ASK_ABOUT } from "./ask-gate";
+import { useCame } from "./came";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
 import {
   countsLine,
@@ -329,6 +337,9 @@ export function Stone(props: StoneProps) {
   const style = { "--x": x, "--y": y, "--w": scale, ...props.bounds } as CSSProperties;
   const sizes = `${Math.ceil(scale)}vw`;
   const count = itemCount(stone);
+  const li = useRef<HTMLLIElement>(null);
+  // The wheel steps the bank's stones on under the pointer.
+  useCame(li, x, y, props.bounds?.left, props.bounds?.top);
   const onStoneClick = (event: MouseEvent<HTMLLIElement>) => {
     if (event.defaultPrevented || isNestedStoneControl(event.target, event.currentTarget)) return;
     props.onActivate(stone, place);
@@ -336,6 +347,7 @@ export function Stone(props: StoneProps) {
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: keyboard focus and Enter activation live on the inner `<button className="journey-stone-button">` for screen-reader & roving-focus compliance; this handler widens pointer clicks to the entire stone boulder and scrim (E04-REQ-04).
     <li
+      ref={li}
       className="journey-stone"
       data-stone={stone.node.id}
       data-stone-title={stone.node.title}

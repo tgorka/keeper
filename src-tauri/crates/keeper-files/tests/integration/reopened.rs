@@ -1377,7 +1377,9 @@ fn a_source_is_shown_where_it_lies_and_only_as_it_was() {
     let dev = device(&world, false);
     dev.opened(&id);
     dev.stands(&world, Stands::Away);
-    let source = dev.state.path().join("a film.bin");
+    // Where it really lies: the folder may be reached through a link, as a phone's is.
+    let state = dev.state.path().canonicalize().expect("a folder");
+    let source = state.join("a film.bin");
     let film = vec![7_u8; 300_000];
     fs::write(&source, &film).expect("a film");
     dev.files

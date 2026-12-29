@@ -32,9 +32,12 @@ import {
 } from "@/lib/ipc/client";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import type { WriteBackProblemVm } from "@/lib/ipc/gen/WriteBackProblemVm";
+import { followedStore } from "@/lib/places/followed";
+import { owe, owedStore } from "@/lib/places/owed-deletes";
 import { publishedStore, showPlaces } from "@/lib/places/published";
-import { CONFLICTS_LISTED, SYNC_EVERY_MS } from "@/lib/places/signals";
-import { SyncPlace, syncDrill } from "@/lib/places/sync";
+import { CONFLICTS_LISTED, lookAgain, SYNC_EVERY_MS } from "@/lib/places/signals";
+import { CONFLICTS_SHOWN, SyncPlace, syncDrill } from "@/lib/places/sync";
+import { versionsWith } from "@/lib/places/two-versions";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
@@ -43,9 +46,11 @@ import {
   overviewFixture,
   putFixture,
   queueFixture,
+  versionThere,
 } from "@/test/drives-sync-fixture";
+import { SYNC_CONFLICT_LEAD_LEFT } from "./conflict-copies";
 import { DRIVES_SYNC_REVEAL_LABEL } from "./drives-sync-panel";
-import { AS_READ_LAST } from "./sync-stone-body";
+import { AS_READ_LAST, SyncStoneBody } from "./sync-stone-body";
 
 const overview = vi.mocked(filesSyncOverview);
 const line = vi.mocked(graphSyncLine);
@@ -147,6 +152,8 @@ async function open(id: string, domain: string) {
 }
 
 beforeEach(() => {
+  // Its code comes once a map has drawn, and there is none here.
+  followedStore.setState({ versions: versionsWith([]) });
   overview.mockReset();
   vi.mocked(filesSyncNow).mockReset();
   vi.mocked(filesSyncReveal).mockClear();
@@ -163,6 +170,7 @@ beforeEach(() => {
   showPlaces(["sync"]);
 });
 afterEach(() => {
+  owedStore.setState({}, true);
   vi.useRealTimers();
   showPlaces([]);
 });
@@ -186,7 +194,8 @@ describe("a drive on the Sync stone", () => {
     ).toHaveAttribute("aria-valuenow", "41");
     fireEvent.click(within(drive).getByRole("button", { name: /^Show all 6/ }));
     const twice = within(drive).getByRole("list", { name: /two versions|Conflict/i });
-    expect(within(twice).getAllByRole("listitem")).toHaveLength(6);
+    // Each of the six with its copy under it.
+    expect(within(twice).getAllByRole("listitem")).toHaveLength(12);
 
     expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
     expect(screen.queryByRole("button", { name: /Open Sync/ })).toBeNull();
@@ -211,13 +220,13 @@ describe("a drive on the Sync stone", () => {
     expect(leading.map(({ id }) => id)).toEqual([
       "drive:makidrive/main",
       // Not looked up yet, these lead to Files as before.
-      ...rows.filter(({ id }) => id.startsWith("conflict:")).map(({ id }) => id),
+      ...many(CONFLICTS_SHOWN, (at) => `conflict:makidrive/main/plans/plan-${22 - at}.md`),
       "conflicts:makidrive/main",
       ...many(CONFLICTS_LISTED, (at) => `sync:refused:makidrive:main:raw/shot-${at}.tiff`),
       "refused:makidrive/main",
     ]);
     const { title } = rows.find(({ id }) => id === "conflicts:makidrive/main") ?? {};
-    expect(title).toBe("3 more files in two versions");
+    expect(title).toBe("20 more files in two versions");
 
     await press("drive:makidrive/main", "Makidrive");
     expect(screen.getByRole("button", { name: "All drives" })).toHaveFocus();
@@ -288,17 +297,79 @@ describe("a drive on the Sync stone", () => {
     expect(within(drive).queryByRole("button", { name: reveal })).toBeNull();
   });
 
+  it("says over a copy whose file is gone that it is what is left, and nothing of deleting it", async () => {
+    const copy = "slip/plan.sync-conflict-20261221-101510-mac2.md";
+    vi.mocked(filesReadonlyList).mockResolvedValue({
+      entries: [versionThere(copy).entry],
+    } as never);
+    const drives = [driveFixture("main", { conflicts: [copy] })];
+    await stand(overviewFixture(domainFixture("makidrive", { displayName: "Makidrive", drives })));
+    const drive = await press("drive:makidrive/main", "Makidrive");
+    expect(await within(drive).findByText(SYNC_CONFLICT_LEAD_LEFT)).toBeInTheDocument();
+    expect(within(drive).queryByText(/delete/i)).toBeNull();
+    expect(within(drive).getByText("Not here any more, in slip")).toBeInTheDocument();
+  });
+
+  it("says of a copy whose delete was sent that the answer is owed, until the drive has it no more", async () => {
+    const [plan, copy] = ["jetty/plan.md", "jetty/plan.sync-conflict-20261221-101510-mac2.md"];
+    const lies = (...paths: string[]) =>
+      vi.mocked(filesReadonlyList).mockResolvedValue({
+        entries: paths.map((path) => versionThere(path).entry),
+      } as never);
+    lies(plan, copy);
+    const vm = (...conflicts: string[]) =>
+      overviewFixture(
+        domainFixture("makidrive", {
+          displayName: "Makidrive",
+          drives: [driveFixture("main", { conflicts })],
+        }),
+      );
+    await stand(vm(copy));
+    const drive = await press("drive:makidrive/main", "Makidrive");
+    await within(drive).findByRole("button", { name: /^Delete… The version that was on mac2/ });
+    const { entry } = versionThere(copy);
+    const sent = { server: "https://hq.example.org", domain: "makidrive", entry };
+    act(() => owe(sent, "asked", () => {}));
+    expect(within(drive).getByText("Asked to be deleted, no answer yet")).toBeInTheDocument();
+    expect(within(drive).queryByRole("button", { name: /^(Delete…|Compare) / })).toBeNull();
+    // The receipt came before the row went.
+    act(() => owe(sent, "deleted", () => {}));
+    expect(within(drive).getByText(/^Deleted, and goes from this list/)).toBeInTheDocument();
+    lies(plan);
+    overview.mockResolvedValue(vm());
+    await act(() => lookAgain(`makidrive/main/${plan}`));
+    expect(within(drive).queryByText("The version that was on mac2")).toBeNull();
+  });
+
+  it("hears of a sent delete by itself, also where what else redraws the stone did not load", async () => {
+    const [plan, copy] = ["mole/plan.md", "mole/plan.sync-conflict-20261221-101510-mac2.md"];
+    const entries = [plan, copy].map((path) => versionThere(path).entry);
+    vi.mocked(filesReadonlyList).mockResolvedValue({ entries } as never);
+    const drives = [driveFixture("main", { conflicts: [copy] })];
+    overview.mockResolvedValue(overviewFixture(domainFixture("makidrive", { drives })));
+    render(<SyncStoneBody bodyKey="makidrive" onTarget={() => {}} />);
+    await screen.findByRole("button", { name: /^Delete… The version that was on mac2/ });
+    const entry = entries[1];
+    const sent = { server: "https://hq.example.org", domain: "makidrive", entry };
+    act(() => owe(sent, "deleted", () => {}));
+    expect(screen.getByText(/^Deleted, and goes from this list/)).toBeInTheDocument();
+  });
+
   it("leads from a file in two versions where its row on the list leads", async () => {
     // In a folder of its own: where an original lies stays known from one test to the next.
     const copy = "wharf/plan.sync-conflict-20261221-101510-mac2.md";
     vi.mocked(filesReadonlyList).mockResolvedValue({
       entries: [
-        {
-          id: "e1",
-          name: "plan.md",
-          path: "wharf/plan.md",
-          node: { id: "n-plan", title: "Plan", lifecycle: "active", kind: "Resource" },
-        },
+        versionThere("wharf/plan.md", {
+          node: {
+            id: "n-plan",
+            title: "Plan",
+            lifecycle: "active",
+            kind: "Resource",
+            titleGenerated: false,
+          },
+        }).entry,
+        versionThere(copy).entry,
       ],
     } as never);
     await stand(
@@ -310,19 +381,84 @@ describe("a drive on the Sync stone", () => {
       ),
     );
     const file = { to: "file", link: "keeper://d/makidrive/node/n-plan" };
+    const id = "conflict:makidrive/main/wharf/plan.md";
     const onTheList = () =>
       publishedStore
         .getState()
-        .places.find(({ id }) => id === "sync")
-        ?.face.rows.find(({ id }) => id === "conflict:makidrive/main/wharf/plan.md")?.target;
-    await waitFor(() => expect(onTheList()).toEqual(file));
+        .places.find((place) => place.id === "sync")
+        ?.face.rows.filter((row) => row.id.startsWith(id)) ?? [];
+    await waitFor(() => expect(onTheList()[0]?.target).toMatchObject(file));
+    const listed = onTheList();
+    expect(listed.map(({ title }) => title)).toEqual(["Plan", "The version that was on mac2"]);
     const drive = await press("drive:makidrive/main", "Makidrive");
     onTarget.mockClear();
-    fireEvent.click(within(drive).getByRole("button", { name: copy }));
-    expect(onTarget).toHaveBeenCalledExactlyOnceWith(file);
+    fireEvent.click(within(drive).getByRole("button", { name: /^Plan/ }));
+    expect(onTarget).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(file));
     // The map gives the focus back to the row it left through.
-    expect(onRow).toHaveBeenLastCalledWith(`main/${copy}`);
-    expect(rowOf(`main/${copy}`)).toHaveTextContent(copy);
+    expect(onRow).toHaveBeenLastCalledWith(id);
+    // The copy has what its row on the list has: to open it, to compare it, and the map's question before it goes.
+    const its = within(drive).getByRole("list", { name: "Versions of Plan" });
+    onTarget.mockClear();
+    fireEvent.click(
+      within(its).getByRole("button", { name: /^Compare The version that was on mac2/ }),
+    );
+    fireEvent.click(
+      within(its).getByRole("button", { name: /^Delete… The version that was on mac2/ }),
+    );
+    expect(onTarget.mock.calls.map(([target]) => target.to)).toEqual(["open", "delete"]);
+    expect(onTarget.mock.calls[0][0]).toEqual(listed[1].acts?.[0].target);
+  });
+
+  it("says why a copy of a drive that is only read stays", async () => {
+    const copy = "quay/plan.sync-conflict-20261221-101510-mac2.md";
+    vi.mocked(filesReadonlyList).mockResolvedValue({
+      entries: ["quay/plan.md", copy].map((path) => versionThere(path).entry),
+    } as never);
+    const only = "Read-only copy of its git repository.";
+    await stand(
+      overviewFixture(
+        domainFixture("makidrive", {
+          displayName: "Makidrive",
+          writable: false,
+          writesSentence: only,
+          drives: [driveFixture("main", { conflicts: [copy] })],
+        }),
+      ),
+    );
+    const drive = await press("drive:makidrive/main", "Makidrive");
+    const gone = await within(drive).findByRole("button", { name: /^Delete…/ });
+    onTarget.mockClear();
+    fireEvent.click(gone);
+    expect(await within(drive).findByRole("alert")).toHaveTextContent(only);
+    expect(onTarget).not.toHaveBeenCalled();
+  });
+
+  it("has all of them in sight for whoever asked for the rest", async () => {
+    const conflicts = many(8, copyOf);
+    vi.mocked(filesReadonlyList).mockResolvedValue({ entries: [] } as never);
+    const vm = overviewFixture(
+      domainFixture("makidrive", {
+        displayName: "Makidrive",
+        drives: [driveFixture("main", { conflicts })],
+      }),
+    );
+    await stand(vm);
+    const files = (drive: HTMLElement) =>
+      within(within(drive).getByRole("list", { name: /^Conflict copies/ })).getAllByRole("list")
+        .length;
+    const folded = await open("drive:makidrive/main", "Makidrive");
+    expect(files(folded)).toBe(5);
+    fireEvent.click(within(folded).getByRole("button", { name: /^Show all 8/ }));
+    expect(files(folded)).toBe(8);
+    act(() => syncDrill.back());
+    const seen = vi.mocked(Element.prototype.scrollIntoView);
+    seen.mockClear();
+    const rest = await open("conflicts:makidrive/main", "Makidrive");
+    expect(files(rest)).toBe(8);
+    expect(rest.querySelector("[data-shown]")).toHaveTextContent("Conflict copies");
+    // The account begins with what waits to be sent: they are brought into sight, and have the focus.
+    expect(seen.mock.contexts).toEqual([rest.querySelector("[data-shown]")]);
+    expect(rest.querySelector("[data-shown]")).toHaveFocus();
   });
 });
 
@@ -403,5 +539,18 @@ describe("what stands open is forgotten", () => {
     view.unmount();
     await act(async () => {});
     expect(syncDrill.store.getState()).toEqual({ at: null, returnTo: null });
+  });
+
+  it("shows NotRead with Try again when domain is missing and overview failed", async () => {
+    const { syncSignal } = await import("@/lib/places/signals");
+    overview.mockRejectedValueOnce(new Error("offline"));
+    const stop = syncSignal.subscribe(() => {});
+    await waitFor(() => expect(syncSignal.get().failed).not.toBeNull());
+    render(<SyncStoneBody bodyKey="tgdrive" onTarget={() => {}} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("This drive could not be read.");
+    overview.mockResolvedValueOnce(overviewFixture(domainFixture("tgdrive")));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(overview).toHaveBeenCalledTimes(2));
+    stop();
   });
 });

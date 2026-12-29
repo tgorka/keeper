@@ -1477,6 +1477,7 @@ pub struct FilesReplica {
     caller: Caller,
     client: String,
     online: AtomicBool,
+    behind: AtomicBool,
     requests: AtomicUsize,
     /// How long the server works on the next command ([`FilesReplica::slow_next`]).
     slow: Mutex<Option<Duration>>,
@@ -1542,6 +1543,7 @@ impl FilesReplica {
             caller,
             client: client.to_owned(),
             online: AtomicBool::new(true),
+            behind: AtomicBool::new(false),
             requests: AtomicUsize::new(0),
             slow: Mutex::new(None),
             at_work: Arc::default(),
@@ -1565,6 +1567,12 @@ impl FilesReplica {
             LinkState::Offline
         };
         self.state.send_modify(|state| state.link = link);
+    }
+
+    /// Sets whether this replica knows that it lacks something the next round brings
+    /// ([`Replica::is_behind`]), while the server is there.
+    pub fn set_behind(&self, behind: bool) {
+        self.behind.store(behind, Ordering::SeqCst);
     }
 
     /// The server takes `work` for the next command, longer than its sender
@@ -2109,6 +2117,10 @@ fn offline_error() -> ReplicaError {
 }
 
 impl Replica for FilesReplica {
+    fn is_behind(&self) -> bool {
+        self.behind.load(Ordering::SeqCst)
+    }
+
     fn mutate(&self, _: Vec<RowOp>) -> Result<String, ReplicaError> {
         Err(ReplicaError::Client(
             "files rows are written by commands".to_owned(),

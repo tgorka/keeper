@@ -507,7 +507,13 @@ mod tests {
     /// conditions, and surface in `PaletteIndex::query` and `registry_sections`.
     #[test]
     fn contributed_view_navigation_actions_gate_and_query() {
-        let core = Core::start(start_with()).expect("the app's own list starts");
+        // As in the keeper that may open the panels' store: on a Mac that is only the one
+        // with the data directory's lock, which no test takes.
+        let core = Core::start(Start {
+            a2ui: Some(crate::a2ui_store::slot()),
+            ..start_with()
+        })
+        .expect("the app's own list starts");
         let base_caps = capabilities(false);
         let base_ids: Vec<String> = present(core.runtime().actions(), &base_caps, true)
             .into_iter()

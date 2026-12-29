@@ -5,28 +5,29 @@
  * approved or rejected. Absent on the reduced-capability (phone/tablet) tier
  * and on builds where the wire IPC commands answer `unsupported` (AD-179).
  */
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { useStore } from "zustand";
+import { Coming, NotRead } from "@/components/coming";
+import { HandIn, NotShown, OperationsRecord } from "@/components/settings/change-record";
+import { DecideChange } from "@/components/settings/decide-change";
 import { Button } from "@/components/ui/button";
+import { TOO_LARGE, whyKept } from "@/lib/changes/words";
 import { logFailure } from "@/lib/failure";
-import type {
-  WireHandInVm,
-  WireNameVm,
-  WireOperationVm,
-  WireProposalVm,
-  WireReachVm,
-  WireSettingsVm,
-  WireValueVm,
-  WireVaultVm,
-} from "@/lib/ipc/client";
+import type { WireProposalVm, WireReachVm, WireSettingsVm, WireVaultVm } from "@/lib/ipc/client";
 import {
-  wireProposalDecide,
   wireProposalsSubscribe,
   wireProposalsUnsubscribe,
   wireSettingsGet,
   wireSettingsSet,
 } from "@/lib/ipc/client";
+import { openChange } from "@/lib/open-change";
+import { canLandOnRiverNow } from "@/lib/places/requested-place";
+import { useRiverState } from "@/lib/room/river-state";
+import { askedChangesStore, CHANGE_LED_TO } from "@/lib/stores/asked-changes";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { keyOf } from "@/lib/stores/proposed-changes";
 import { wireReachChanged } from "@/lib/stores/wire-reach";
+import { cn } from "@/lib/utils";
 
 export const WIRE_TITLE = "Local socket";
 export const WIRE_SWITCH = "Let programs on this computer use keeper";
@@ -110,28 +111,20 @@ export function wireLockSentence(lockHolder: string): string {
 }
 export const WIRE_PROPOSALS_TITLE = "Proposals made through the socket";
 export const WIRE_PROPOSALS_EMPTY = "No proposal is waiting.";
-export const WIRE_UNRESOLVED = "unresolved";
-export const WIRE_GATED =
-  "Sent under apply and kept as a proposal: it changes the graph's guidance or vocabulary, or names something this device does not hold.";
-/** The same of a file: only what replaces one in the inbox is kept as a proposal (D-80). */
-export const WIRE_GATED_FILE =
-  "Sent under apply and kept as a proposal: it replaces a file that waits in the inbox.";
+export const WIRE_PROPOSALS_READING = "Reading what waits…";
+/** To whoever was led to changes that are open no more. */
+export const wireDecidedMeanwhile = (count: number): string =>
+  `${count === 1 ? "This change was" : "These changes were"} decided meanwhile.`;
+export const WIRE_NOT_SHOWN = "What waits is not shown while programs may not use keeper.";
+export const WIRE_PROPOSALS_NOT_READ =
+  "The proposals could not be read just now, and what stands here may be old. keeper goes on trying.";
+/** The way to the stone where each is said in plain words. */
+export const WIRE_ON_THE_MAP = "Decide them on the map";
 /** The badge of a file put through the socket and kept as a proposal (123.7). */
 export const WIRE_FILE_KIND = "file";
 /** The badge of a result a program handed in, and what approving it does (D-80). */
 export const WIRE_HAND_IN_KIND = "result";
-export const WIRE_HAND_IN =
-  "A program hands in this result. Approved, it is a new file in the inbox, under To review.";
-export const WIRE_NO_PLACE = "It names no place: you choose one when you file it.";
-/** A proposed file change whose file changed after it was proposed (123.7). */
-export const WIRE_CHANGED_SINCE_PROPOSED =
-  "This file changed after it was proposed; what is shown is what was proposed, and approving it would be refused.";
-/** A proposed delete that recorded no revision of its file (123.7). */
-export const WIRE_NO_PROPOSED_REVISION =
-  "This delete recorded no revision of the file, so what it would delete cannot be shown, and it cannot be approved.";
-
 const WRITE_MODES = ["refuse", "propose", "apply"] as const;
-const VALUE_PREVIEW_LIMIT = 512;
 
 function errorCode(error: unknown): string | null {
   if (typeof error === "object" && error !== null && "code" in error) {
@@ -153,173 +146,26 @@ function errorMessage(error: unknown): string {
   return "Request failed.";
 }
 
-function keyedItems<T>(
-  items: ReadonlyArray<T>,
-  baseKey: (item: T) => string,
-): Array<{ key: string; item: T }> {
-  const counts = new Map<string, number>();
-  return items.map((item) => {
-    const base = baseKey(item);
-    const seen = counts.get(base) ?? 0;
-    counts.set(base, seen + 1);
-    return { key: `${base}#${seen}`, item };
-  });
-}
+/** What a person was led to takes the focus and no press: the first key pressed on it approves nothing. */
+const LED_TO = { id: CHANGE_LED_TO, tabIndex: -1 } as const;
+const LED_RING = "rounded outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-function QuotedData({ text }: { text: string }) {
-  return (
-    <q>
-      <bdi>{text}</bdi>
-    </q>
-  );
-}
-
-function OperationValue({ kind, value }: { kind: string; value: WireValueVm }) {
-  const [expanded, setExpanded] = useState(false);
-  const isGeneratedSummary = value.generated && value.field === "description_source";
-  // A text somebody asks to put on a node stands there whole: approved, it may be a rule that agents
-  // follow (D-92).
-  const isText = /^(create|update)_content$/.test(kind) && !value.generated;
-  const foldable = !isGeneratedSummary && !isText;
-  const truncated = foldable && value.new.length > VALUE_PREVIEW_LIMIT && !expanded;
-  const shownNew = truncated ? value.new.slice(0, VALUE_PREVIEW_LIMIT) : value.new;
-
-  return (
-    <li className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
-      <span className="text-muted-foreground">{value.field}:</span>
-      {value.generated && !isGeneratedSummary ? (
-        <span className="rounded bg-muted px-1 text-meta text-muted-foreground">generated</span>
-      ) : null}
-      {value.old !== null ? (
-        <>
-          <QuotedData text={value.old} />
-          <span>→</span>
-        </>
-      ) : null}
-      {isGeneratedSummary ? <span>generated summary</span> : <QuotedData text={shownNew} />}
-      {truncated ? (
-        <Button
-          type="button"
-          onClick={() => setExpanded(true)}
-          className="h-auto px-1.5 py-0.5 text-xs"
-        >
-          Show all
-        </Button>
-      ) : null}
-    </li>
-  );
-}
-
-function OperationItem({ operation }: { operation: WireOperationVm }) {
-  const names = keyedItems(operation.names, (name) => `${name.id}:${name.title ?? ""}`);
-  const values = keyedItems(
-    operation.values,
-    (value) => `${value.field}:${value.old ?? ""}:${value.new}`,
-  );
-
-  return (
-    <li data-testid="wire-op" className="space-y-1 rounded border border-border/60 p-2">
-      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-        <span className="font-medium">{operation.kind}</span>
-        {names.map(({ key, item: name }) => (
-          <span key={key}>
-            {name.title !== null ? (
-              <QuotedData text={name.title} />
-            ) : (
-              <>
-                <QuotedData text={name.id} /> ({WIRE_UNRESOLVED})
-              </>
-            )}
-          </span>
-        ))}
-      </div>
-      {values.length > 0 ? (
-        <ul className="space-y-1 pl-3 text-xs">
-          {values.map(({ key, item: value }) => (
-            <OperationValue kind={operation.kind} key={key} value={value} />
-          ))}
-        </ul>
-      ) : null}
-      {operation.changedSinceProposed ? (
-        <p className="text-xs text-held">
-          {operation.values.some((value) => value.field === "revision")
-            ? WIRE_CHANGED_SINCE_PROPOSED
-            : WIRE_NO_PROPOSED_REVISION}
-        </p>
-      ) : null}
-    </li>
-  );
-}
-
-function HandInNames({ label, names }: { label: string; names: ReadonlyArray<WireNameVm> }) {
-  return (
-    <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-      <dt className="text-muted-foreground">{label}</dt>
-      {names.map((name) => (
-        <dd key={name.id}>
-          <QuotedData text={name.title ?? name.id} />
-          {name.title === null ? ` (${WIRE_UNRESOLVED})` : null}
-        </dd>
-      ))}
-    </div>
-  );
-}
-
-/** What the file of a hand-in is tied to: the person approves it with the file. */
-function HandIn({ handIn }: { handIn: WireHandInVm }) {
-  return (
-    <div className="space-y-1 text-sm">
-      <p>{WIRE_HAND_IN}</p>
-      {handIn.place === null ? <p className="text-muted-foreground">{WIRE_NO_PLACE}</p> : null}
-      <dl className="space-y-1">
-        {handIn.place === null ? null : <HandInNames label="Meant for" names={[handIn.place]} />}
-        {handIn.sources.length === 0 ? null : (
-          <HandInNames label="Made from" names={handIn.sources} />
-        )}
-      </dl>
-    </div>
-  );
-}
-
-function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
-  const [deciding, setDeciding] = useState<"approve" | "reject" | null>(null);
-  const [decisionError, setDecisionError] = useState<string | null>(null);
-  const [decisionNote, setDecisionNote] = useState<string | null>(null);
-
-  const canApprove = proposal.approvable && proposal.status === "open";
-  const canReject = proposal.status === "open" || proposal.status === "expired";
-  const operations = keyedItems(
-    proposal.operations,
-    (op) =>
-      `${op.kind}:${op.names.map((n) => n.id).join(",")}:${op.values.map((v) => v.field).join(",")}`,
-  );
-
-  async function decide(decision: "approve" | "reject") {
-    setDeciding(decision);
-    setDecisionError(null);
-    setDecisionNote(null);
-    try {
-      const result = await wireProposalDecide(proposal.proposalId, proposal.revision, decision);
-      if (!result.ok) {
-        setDecisionError(result.sentence ?? "Decision could not be applied.");
-      } else if (result.sentence !== null) {
-        setDecisionNote(result.sentence);
-      }
-    } catch (err: unknown) {
-      setDecisionError(errorMessage(err));
-    } finally {
-      setDeciding(null);
-    }
-  }
-
+function ProposalCard({ proposal, ledTo }: { proposal: WireProposalVm; ledTo: boolean }) {
+  const card = useRef<HTMLElement>(null);
   const isFile = proposal.module === "files";
+  const isOpen = proposal.status === "open";
+  const kept = isOpen ? whyKept(proposal) : null;
 
   return (
     <article
+      ref={card}
       aria-label={`${isFile ? "File proposal" : "Proposal"} ${proposal.proposalId}`}
       className="space-y-2 rounded-md border border-border p-3"
     >
-      <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+      <div
+        {...(ledTo ? LED_TO : {})}
+        className={cn("flex flex-wrap items-baseline justify-between gap-2 text-sm", LED_RING)}
+      >
         <span className="font-medium">
           {proposal.domain} — {proposal.server}
         </span>
@@ -339,56 +185,12 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
           states the time {new Date(proposal.eventTimeMs).toLocaleString()}
         </p>
       ) : null}
-      {proposal.gated ? (
-        <p className="text-xs text-held">{isFile ? WIRE_GATED_FILE : WIRE_GATED}</p>
-      ) : null}
+      {kept !== null ? <p className="text-xs text-held">{kept}</p> : null}
       {proposal.handIn === undefined ? null : <HandIn handIn={proposal.handIn} />}
-      {proposal.counts.length > 0 ? (
-        <ul className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-          {proposal.counts.map((entry) => (
-            <li key={entry.kind}>
-              {entry.count} × {entry.kind}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {operations.length > 0 ? (
-        <ul className="space-y-1 text-sm">
-          {operations.map(({ key, item: op }) => (
-            <OperationItem key={key} operation={op} />
-          ))}
-        </ul>
-      ) : null}
-      <div className="flex items-center gap-2 pt-1">
-        <Button
-          type="button"
-          disabled={!canApprove || deciding !== null}
-          onClick={() => {
-            void decide("approve");
-          }}
-        >
-          Approve
-        </Button>
-        <Button
-          type="button"
-          disabled={!canReject || deciding !== null}
-          onClick={() => {
-            void decide("reject");
-          }}
-        >
-          Reject
-        </Button>
-      </div>
-      {decisionError !== null ? (
-        <p role="alert" className="text-sm text-destructive">
-          {decisionError}
-        </p>
-      ) : null}
-      {decisionNote !== null ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {decisionNote}
-        </p>
-      ) : null}
+      <OperationsRecord proposal={proposal} />
+      <NotShown proposal={proposal} />
+      {isOpen && proposal.leftOut ? <p className="text-held text-sm">{TOO_LARGE}</p> : null}
+      <DecideChange key={keyOf(proposal)} proposal={proposal} card={card} />
     </article>
   );
 }
@@ -428,18 +230,61 @@ function ReachList({
 }
 
 export function LocalApiSection({ open }: { open: boolean }) {
+  const onMap = useRiverState() === "there" && canLandOnRiverNow();
   const isReduced = useIsReducedCapabilityPlatform();
   const headingId = useId();
   const groupsHeadingId = useId();
   const writesHeadingId = useId();
   const surfacesSentenceId = useId();
   const webSentenceId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
   const [settings, setSettings] = useState<WireSettingsVm | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Goes on with every press of `Try again`. */
+  const [turn, setTurn] = useState(0);
   const [saving, setSaving] = useState(false);
-  const [proposals, setProposals] = useState<Array<WireProposalVm>>([]);
+  /** `null` until they were read: that is no "none waits". */
+  const [proposals, setProposals] = useState<Array<WireProposalVm> | null>(null);
+  const [proposalsError, setProposalsError] = useState<string | null>(null);
+  /** Why the list may not be how things are now. */
+  const [listFailed, setListFailed] = useState<string | null>(null);
+  /** How often the person asked for the list again. */
+  const [proposalsTurn, setProposalsTurn] = useState(0);
+  const asked = useStore(askedChangesStore, (state) => state.ids);
+  /** The changes somebody was led to, and where the focus goes for them once the list is here. */
+  const [led, setLed] = useState<readonly string[] | null>(null);
+  const [ledTo, setLedTo] = useState<string | null>(null);
+  // With this very drawing: whoever is led here again must not meet the place of the last time.
+  if (asked !== null && asked !== led) {
+    setLed(asked);
+    setLedTo(null);
+  }
+  useEffect(() => {
+    if (asked !== null) askedChangesStore.setState({ ids: null });
+  }, [asked]);
+  const ready = settings !== null;
+  // Switching to another Settings category or closing Settings clears stale "decided meanwhile" state.
+  useEffect(() => {
+    if (!open) {
+      setLed(null);
+      setLedTo(null);
+      return;
+    }
+    if (led === null || !ready) return;
+    const category = sectionRef.current?.closest<HTMLElement>("[data-settings-category]");
+    if (category == null || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => {
+      if (category.hidden) {
+        setLed(null);
+        setLedTo(null);
+      }
+    });
+    observer.observe(category, { attributes: true, attributeFilter: ["hidden"] });
+    return () => observer.disconnect();
+  }, [open, led, ready]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `turn` asks again.
   useEffect(() => {
     if (isReduced || !open) {
       return;
@@ -466,22 +311,28 @@ export function LocalApiSection({ open }: { open: boolean }) {
     return () => {
       active = false;
     };
-  }, [isReduced, open]);
+  }, [isReduced, open, turn]);
 
   const enabled = settings?.enabled ?? false;
   // Not this keeper's lock: its proposals and switches are the holder's.
   const locked = (settings?.lockHolder ?? null) !== null;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `proposalsTurn` asks again.
   useEffect(() => {
     if (isReduced || !open || !enabled || locked) {
-      setProposals([]);
+      setProposals(null);
+      setProposalsError(null);
+      setListFailed(null);
       return;
     }
     let active = true;
     let subscriptionId: string | null = null;
+    setProposalsError(null);
     wireProposalsSubscribe((list) => {
       if (active) {
+        setProposalsError(null);
         setProposals(list.entries);
+        setListFailed(list.failed ?? null);
       }
     })
       .then((id) => {
@@ -498,7 +349,8 @@ export function LocalApiSection({ open }: { open: boolean }) {
         if (errorCode(err) === "unsupported") {
           setUnsupported(true);
         } else {
-          setError(errorMessage(err));
+          setListFailed(null);
+          setProposalsError(errorMessage(err));
         }
       });
     return () => {
@@ -509,11 +361,29 @@ export function LocalApiSection({ open }: { open: boolean }) {
         );
       }
     };
-  }, [isReduced, open, enabled, locked]);
+  }, [isReduced, open, enabled, locked, proposalsTurn]);
 
-  if (isReduced || !open || unsupported || (settings === null && error === null)) {
-    return null;
-  }
+  /** Stale-list or retry failure once a snapshot has arrived (keeps `NotRead` for initial load). */
+  const staleFailed = listFailed ?? (proposals !== null ? proposalsError : null);
+
+  // Once: whoever decides the first is not moved on by the next.
+  useEffect(() => {
+    if (led === null || ledTo !== null || proposals === null) return;
+    const open = proposals.filter(({ status }) => status === "open");
+    if (staleFailed !== null && !open.some(({ proposalId }) => led.includes(proposalId))) return;
+    const first = open.find(({ proposalId }) => led.includes(proposalId)) ?? open[0];
+    setLedTo(first?.proposalId ?? "");
+  }, [led, ledTo, proposals, staleFailed]);
+
+  // After a Try again recovery on proposals, move focus onto the newly rendered target heading.
+  useEffect(() => {
+    if (proposalsTurn === 0 || ledTo === null) return;
+    const target = sectionRef.current?.querySelector<HTMLElement>(`#${CHANGE_LED_TO}`);
+    target?.focus();
+  }, [proposalsTurn, ledTo]);
+
+  if (isReduced || !open || unsupported) return null;
+  if (settings === null && error === null) return <Coming what={WIRE_TITLE} />;
 
   async function applySettings(change: {
     enabled?: boolean;
@@ -572,11 +442,16 @@ export function LocalApiSection({ open }: { open: boolean }) {
     void applySettings({ vaults });
   }
 
+  /** None of those they were led to is open any more, as the list came. */
+  const wasOpen = (id: string) =>
+    proposals?.some(({ proposalId, status }) => proposalId === id && status === "open") ?? true;
+  const decided = led !== null && ledTo !== null && !led.includes(ledTo) && !led.some(wasOpen);
+
   const ownDomains = settings?.domains.filter((entry) => !entry.group) ?? [];
   const groupDomains = settings?.domains.filter((entry) => entry.group) ?? [];
 
   return (
-    <section aria-labelledby={headingId} className="space-y-4">
+    <section ref={sectionRef} aria-labelledby={headingId} className="space-y-4">
       <h3 id={headingId} className="text-sm font-semibold">
         {WIRE_TITLE}
       </h3>
@@ -584,6 +459,11 @@ export function LocalApiSection({ open }: { open: boolean }) {
         <p role="alert" className="text-sm text-destructive">
           {error}
         </p>
+      ) : null}
+      {settings === null && error !== null ? (
+        <Button type="button" size="xs" variant="outline" onClick={() => setTurn(turn + 1)}>
+          Try again
+        </Button>
       ) : null}
       {settings !== null ? (
         <>
@@ -751,16 +631,68 @@ export function LocalApiSection({ open }: { open: boolean }) {
           {settings.enabled && !locked ? (
             <div className="space-y-2">
               <h4 className="text-sm font-medium">{WIRE_PROPOSALS_TITLE}</h4>
-              {proposals.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{WIRE_PROPOSALS_EMPTY}</p>
+              {decided && led !== null ? (
+                <p
+                  role="status"
+                  {...(ledTo === "" ? LED_TO : {})}
+                  className={cn("text-sm", LED_RING)}
+                >
+                  {wireDecidedMeanwhile(led.length)}
+                </p>
+              ) : null}
+              {staleFailed !== null ? (
+                <p
+                  role="alert"
+                  {...(led !== null && ledTo === null ? LED_TO : {})}
+                  className={cn(
+                    "text-destructive text-sm",
+                    led !== null && ledTo === null && LED_RING,
+                  )}
+                >
+                  {WIRE_PROPOSALS_NOT_READ} {staleFailed}{" "}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setProposalsTurn((at) => at + 1)}
+                  >
+                    Try again
+                  </Button>
+                </p>
+              ) : null}
+              {proposalsError !== null && proposals === null ? (
+                <div {...(led !== null ? LED_TO : {})} className={cn(led !== null && LED_RING)}>
+                  <NotRead what="Proposals" onAgain={() => setProposalsTurn((n) => n + 1)} />
+                </div>
+              ) : proposals === null || proposals.length === 0 ? (
+                staleFailed !== null ? null : (
+                  <p className="text-sm text-muted-foreground">
+                    {proposals === null ? WIRE_PROPOSALS_READING : WIRE_PROPOSALS_EMPTY}
+                  </p>
+                )
               ) : (
                 <div className="space-y-3">
+                  {/* Without a map it would lead back here. */}
+                  {onMap && (
+                    <Button type="button" variant="outline" onClick={() => openChange(null)}>
+                      {WIRE_ON_THE_MAP}
+                    </Button>
+                  )}
                   {proposals.map((proposal) => (
-                    <ProposalCard key={proposal.proposalId} proposal={proposal} />
+                    <ProposalCard
+                      key={proposal.proposalId}
+                      proposal={proposal}
+                      ledTo={proposal.proposalId === ledTo}
+                    />
                   ))}
                 </div>
               )}
             </div>
+          ) : led !== null ? (
+            <p role="status" {...LED_TO} className={cn("text-sm", LED_RING)}>
+              {settings.lockHolder !== null
+                ? wireLockSentence(settings.lockHolder)
+                : WIRE_NOT_SHOWN}
+            </p>
           ) : null}
         </>
       ) : null}

@@ -290,18 +290,17 @@ fn files_of(link: &DomainLink, transfer: bool) -> Result<Files, String> {
         transfer,
         &Layout::under(&link.state_dir),
     )
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let files = files
+        .with_probes(keeper_daemon::ports::probes())
+        .with_marks(keeper_daemon::ports::marks(link));
     // A scheduled release slot is this device's local time (119.1).
-    .with_probes(keeper_files::local::Probes {
-        #[cfg(target_os = "macos")]
-        open: Arc::new(crate::macos_open_probe::probe_open_file_state),
-        #[cfg(target_os = "macos")]
-        open_pass: Some(Arc::new(crate::macos_open_probe::snapshot_open_probe)),
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let files = files.with_probes(keeper_files::local::Probes {
         utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
         ..keeper_files::local::Probes::default()
     });
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let files = files.with_marks(keeper_daemon::ports::marks(link));
     #[cfg(not(desktop))]
     let files = files.with_fetch_budget(keeper_files::PHONE_FETCH_BUDGET_BYTES);
     Ok(files)

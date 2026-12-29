@@ -25,6 +25,8 @@ export class PageHistory {
       const before = meta;
       ({ meta } = change.doc);
       if (change.origin !== "local") return;
+      // Moving rescued letters into a box of their own is not an undoable user step and must not wipe redo.
+      if (change.moved !== undefined) return;
       // A name belongs to the file too: undo leaves it alone, and it is no step of what was written.
       const named = before.title !== meta.title && change.touched?.size === 0;
       const same = before.template === meta.template && before.width === meta.width;

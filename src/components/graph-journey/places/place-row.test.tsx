@@ -540,4 +540,40 @@ describe("a row that one press opens", () => {
     expect(detach).toHaveAttribute("title", "Open Account");
     expect(screen.queryByRole("button", { name: "Open Open Account" })).toBeNull();
   });
+
+  it("ignores the second click of a double click on the arrow of a non-opens row", () => {
+    const approve = vi.fn();
+    function NonOpensRow() {
+      return (
+        <>
+          <PlaceRows
+            label="Rows"
+            rows={[{ id: "wait", title: "1 change waits for you", target: to }]}
+            width={600}
+            returnedTo={null}
+            selected={null}
+            openAt={0}
+            onTop={() => {}}
+            acts={useActs()}
+            driveOf={() => undefined}
+            onSelect={onSelect}
+            onTarget={open}
+          />
+          <button type="button" onClick={approve}>
+            Approve
+          </button>
+        </>
+      );
+    }
+    render(<NonOpensRow />);
+    const arrow = screen.getByRole("button", { name: "Open 1 change waits for you" });
+    fireEvent.click(arrow, { detail: 1 });
+    // Second click lands on a newly opened sibling outside the map (e.g. Approve inside Room).
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }), { detail: 2 });
+    expect(open).toHaveBeenCalledExactlyOnceWith(to);
+    expect(approve).not.toHaveBeenCalled();
+    // A deliberate first click afterwards goes through normally.
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }), { detail: 1 });
+    expect(approve).toHaveBeenCalledOnce();
+  });
 });

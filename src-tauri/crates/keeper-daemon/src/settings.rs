@@ -368,6 +368,8 @@ async fn decide(
         digest: input.digest,
         hand_in: None,
         approvable: true,
+        gated_by: None,
+        left_out: None,
     };
     let sent = decide_input(&rendered, input.approve)
         .map_err(|why| OpError::new(ErrorCode::Refused, "not_decidable", why))?;
