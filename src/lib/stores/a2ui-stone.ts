@@ -105,7 +105,10 @@ export function watchArrivals(): void {
     const arrived = [...now].filter((id) => !was.has(id));
     const gone = [...was].filter((id) => !now.has(id));
     if (arrived.length === 0 && gone.length === 0) return;
-    for (const id of gone) tops.delete(id);
+    for (const id of gone) {
+      tops.delete(id);
+      subjectFrom.delete(id);
+    }
     const atMs = Date.now();
     const theirs = arrived.filter((id) => atMs <= (expected.get(id)?.untilMs ?? 0));
     const opens = theirs.find((id) => expected.get(id)?.opens);
@@ -189,16 +192,24 @@ export const standOnSurfaces = lasting({ standing: true }, { standing: false });
 /** The list is on the screen: what is in it is no news once it goes. */
 export const seeList = lasting({ listing: true }, { listing: false, fresh: [] });
 
-/** What can be asked about `surfaceId`, as `by` read it on the drives; `null` clears it. */
+/** Which bar instance last wrote each surface's subject, so an older bar unmounting does not wipe a newer bar's. */
+const subjectFrom = new Map<string, symbol>();
+
+/** What can be asked about `surfaceId`, as `by` read it on the drives; `null` clears it (only if `from` still owns it). */
 export function tellSubject(
   surfaceId: string,
   subject: PanelSubject | null,
   by: string | null = null,
+  from?: symbol,
 ): void {
   a2uiStoneStore.setState(({ subjects }) => {
     if (subject === null || by === null) {
+      if (from !== undefined && subjectFrom.get(surfaceId) !== from) return {};
+      subjectFrom.delete(surfaceId);
       return surfaceId in subjects ? { subjects: without(subjects, [surfaceId]) } : {};
     }
+    if (from !== undefined) subjectFrom.set(surfaceId, from);
+    else subjectFrom.delete(surfaceId);
     return { subjects: { ...subjects, [surfaceId]: { by, subject } } };
   });
 }
@@ -216,6 +227,7 @@ export const subjectFor = (
 
 /** Clears every cached panel subject (as when who is signed in changes). */
 export function clearSubjects(): void {
+  subjectFrom.clear();
   a2uiStoneStore.setState(({ subjects }) =>
     Object.keys(subjects).length === 0 ? {} : { subjects: {} },
   );
@@ -247,5 +259,6 @@ export function resetA2uiStoneForTest(): void {
   watching = null;
   tops.clear();
   expected.clear();
+  subjectFrom.clear();
   a2uiStoneStore.setState(EMPTY, true);
 }

@@ -1179,6 +1179,23 @@ describe("Ask about this…", () => {
   });
 
   it("is not there without a link: never saved, saved on this device, or not on the map yet", async () => {
+    // 1) Never-saved surface: no drive folder, Saved states 0, no Ask about this…
+    const emptyDrive = createMemoryDrive([HARBOR]);
+    const emptyGraph = createMemoryGraph(emptyDrive, HARBOR.name);
+    shell.drive = emptyDrive.shell;
+    resetCoreClientForTest(emptyGraph.client);
+    startA2uiSurfaces();
+    await draws("never_saved", "Unsaved panel");
+    const firstMap = onTheMap();
+    await firstMap.stand();
+    await screen.findByRole("button", { name: /^Saved states 0/ });
+    expect(askable()).toBeNull();
+    cleanup();
+    resetA2uiStoneForTest();
+    resetA2uiAppForTest(store.transport);
+    store.agent.remove("never_saved");
+
+    // 2) Saved on drive without settled nodes yet, and saved on this device alone.
     const { graph } = await saved(false);
     await noteField();
     expect(askable()).toBeNull();
@@ -1427,6 +1444,43 @@ describe("Ask about this…", () => {
     act(() => setPrincipalForTest(null));
     expect(screen.queryByRole("button", { name: /^First sweep/ })).toBeNull();
     expect(askable()).toBeNull();
+  });
+
+  it("does not let an older bar unmounting wipe the subject told by a newer overlapping bar", async () => {
+    const { default: PanelBar } = await import("@/components/a2ui/saved/panel-bar");
+    await saved(true);
+    expect(askable()).not.toBeNull();
+
+    // Mount an older overlapping bar and wait for its drive listing to settle, then a newer bar takes over.
+    const older = render(
+      <PanelBar
+        surfaceId="birds"
+        name={SECRET}
+        layout="panel"
+        stage={null}
+        onCover={() => undefined}
+        dismiss={null}
+      />,
+    );
+    await within(older.container).findByRole("button", { name: /^Saved states 1/ });
+
+    const newer = render(
+      <PanelBar
+        surfaceId="birds"
+        name={SECRET}
+        layout="panel"
+        stage={null}
+        onCover={() => undefined}
+        dismiss={null}
+      />,
+    );
+    await within(newer.container).findByRole("button", { name: /^Saved states 1/ });
+
+    // Unmounting the older bar after the newer bar told its subject must leave Ask about this… intact.
+    older.unmount();
+    expect(a2uiStoneStore.getState().subjects.birds?.subject.title).toBe("Dawn count");
+    expect(askable()).not.toBeNull();
+    newer.unmount();
   });
 });
 

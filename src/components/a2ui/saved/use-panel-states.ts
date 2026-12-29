@@ -41,10 +41,11 @@ function foldersToFollow(
 ): (readonly [DrivePlace, string])[] {
   const now = performance.now();
   const found = new Map<string, readonly [DrivePlace, string]>();
-  for (const { place, states } of drives) {
+  for (const { place, states, folderArchived } of drives) {
     if (!place.writable || !place.hasGraph) continue;
     for (const state of states) {
-      if (!state.nodeFollows && !(place.own && isUntold(state))) continue;
+      const archived = folderArchived || state.folderArchived === true;
+      if (!state.nodeFollows && !(place.own && !archived && isUntold(state))) continue;
       const folder = state.path.slice(0, state.path.lastIndexOf("/"));
       const key = `${who} ${placeKey(place)} ${folder}`;
       const before = lookedAfter.get(key);

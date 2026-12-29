@@ -1768,4 +1768,48 @@ describe("a saved panel in the graph, through the window", () => {
     expect(screen.queryByText(/Kept on this device/)).toBeNull();
     view.unmount();
   });
+
+  it("skips follow-up for untold states in an archived folder, and resumes once the folder is un-archived", async () => {
+    const view = await strip();
+    await save("Dawn");
+    await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
+    const folderEntry = drive.idAt("harbor", "files/panels/Dawn-bird-count") ?? "";
+    const folderNode = graph.nodes.find((one) => one.entry === folderEntry);
+    if (!folderNode) throw new Error("missing folder node");
+    // Archive the folder node, write a nodeless state into it, and restart with fresh follow-up cooldowns.
+    folderNode.active = false;
+    graph.settle();
+    const { text } = await store.transport.call("a2ui.state_export", { surface_id: BIRDS_ID });
+    drive.write(
+      "harbor",
+      "files/panels/Dawn-bird-count/2026-06-18-0900-ArchivedNoon.panel.json",
+      text,
+    );
+    view.unmount();
+    forgetFollowUpsForTest();
+
+    let graphEdits = 0;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.edit") graphEdits += 1;
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    const view2 = await strip();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    // Archived folder is skipped by foldersToFollow: zero graph.edit calls, no node created.
+    expect(graphEdits).toBe(0);
+    expect(nodeOf("ArchivedNoon")).toBeUndefined();
+
+    // Un-archive the folder node and reload: follow-up runs and creates the state's node.
+    folderNode.active = true;
+    graph.settle();
+    await press(/^Saved states/);
+    await waitFor(() => expect(nodeOf("ArchivedNoon")).toBeDefined());
+    expect(graphEdits).toBeGreaterThan(0);
+    view2.unmount();
+  });
 });

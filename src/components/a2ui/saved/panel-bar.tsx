@@ -147,11 +147,14 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
   useEffect(() => {
     if (device !== null && device !== "failed") rememberSaved(surfaceId, savedIn(device));
   }, [surfaceId, device]);
+  const subjectToken = useRef<symbol | null>(null);
+  if (subjectToken.current === null) subjectToken.current = Symbol("panel-bar");
+  const from = subjectToken.current;
   const { drives, drivesBy } = states;
   useEffect(() => {
-    tellSubject(surfaceId, drives === null ? null : subjectOf(drives), drivesBy);
-  }, [surfaceId, drives, drivesBy]);
-  useEffect(() => () => tellSubject(surfaceId, null), [surfaceId]);
+    tellSubject(surfaceId, drives === null ? null : subjectOf(drives), drivesBy, from);
+  }, [surfaceId, drives, drivesBy, from]);
+  useEffect(() => () => tellSubject(surfaceId, null, null, from), [surfaceId, from]);
   const unsent = useStore(unsentOf(a2uiApp()), (all) => all[surfaceId] ?? 0);
   const used = () => barUsed(me);
 
