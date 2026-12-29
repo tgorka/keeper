@@ -138,6 +138,110 @@ fn what_is_left_out_is_not_found_and_comes_back() {
     }
 }
 
+/// Epic 2 Story 2.1 (AD-10, INV-1): a voices bank is never indexed — neither its
+/// names, its words, its meaning, nor nodes bound to the bank root or its files —
+/// even with empty `drive/search.toml`, while a drive root holding `people/` and
+/// `clips/` directly and an ordinary `people/` folder without bank siblings stay
+/// searchable. Turning a plain folder into a bank purges what was already indexed.
+#[test]
+fn voices_bank_is_never_indexed_while_plain_people_folder_is() {
+    let world = World::new();
+    for (n, parent, name) in [
+        // 1) Standard `70-comms/voices/{people,clips,embeddings}` bank
+        (2, ROOT, "70-comms"),
+        (3, 2, "voices"),
+        (4, 3, "people"),
+        (5, 3, "clips"),
+        (6, 5, "01PERSON"),
+        (7, 3, "embeddings"),
+        // 2) Custom-named mixed-case bank identified by `People` + `Tombstones`
+        (8, ROOT, "Biometrics"),
+        (9, 8, "People"),
+        (10, 8, "Tombstones"),
+        // 3) Brand-new mixed-case `VOICES` folder with only `People` so far
+        (11, ROOT, "VOICES"),
+        (12, 11, "People"),
+        // 4) Drive root itself holds `people/` and `clips/` directly: drive root is NOT a bank,
+        //    so ordinary top-level `people/` remains searchable.
+        (13, ROOT, "people"),
+        (14, ROOT, "clips"),
+        // 5) Folder that starts plain (`people/` alone) and later gains `clips/`.
+        (15, ROOT, "later"),
+        (16, 15, "people"),
+    ] {
+        world.folder(n, parent, name);
+    }
+    for (n, parent, name, word) in [
+        (20, 4, "person1.md", "szpak"),
+        (21, 6, "clip1.md", "gil"),
+        (22, 7, "emb1.md", "drozd"),
+        (23, 9, "bio1.md", "kos"),
+        (24, 12, "fresh1.md", "pliszka"),
+        (25, 13, "ana.md", "skowronek"),
+        (26, 16, "before.md", "sikorka"),
+    ] {
+        world.file(n, parent, name, text(word));
+    }
+    // Bound nodes on the bank root folder itself and on a bank file must both stay hidden.
+    world.node(30, "kukułka", "bank root node", json!({}));
+    world.bind(3, 30);
+    world.node(31, "dzięcioł", "bank file node", json!({}));
+    world.bind(20, 31);
+
+    world.rules("version = 1\n[words]\nexclude = []\n[meaning]\nexclude = []\n");
+    let ideas = Ideas::new("ideas-voices");
+    let asked = world.built(Some(Arc::clone(&ideas) as Arc<dyn Embedder>));
+
+    for hidden in [
+        "szpak",
+        "gil",
+        "drozd",
+        "kos",
+        "pliszka",
+        "person1",
+        "bio1",
+        "kukułka",
+        "dzięcioł",
+    ] {
+        assert!(
+            asked.words(hidden).is_empty(),
+            "voices bank leaked into words index: {hidden}"
+        );
+    }
+    assert_eq!(asked.words("skowronek"), ["ana.md"]);
+    assert_eq!(asked.words("sikorka"), ["before.md"]);
+    until_meant(&asked, &["ana.md", "before.md"]);
+    let mut read = world.bytes.asked();
+    read.sort();
+    read.dedup();
+    assert_eq!(read, [id(25), id(26)]);
+
+    // Adding `clips/` beside `later/people/` turns `later/` into a voices bank: its indexed
+    // file is purged from words and meaning on the next pass.
+    world.folder(17, 15, "clips");
+    asked.until_words("sikorka", &[]);
+    until_meant(&asked, &["ana.md"]);
+    assert_eq!(asked.words("skowronek"), ["ana.md"]);
+
+    // Deleting a marker subfolder (`Biometrics/Tombstones`) while `Biometrics/People/bio1.md`
+    // stays live, and deleting an entire voices bank (`voices`, `people`, `person1.md`) while
+    // bound graph nodes stay active, must never declassify biometric files or bound nodes.
+    world.deleted_entry(10, 8, "Tombstones", "dir", None);
+    world.deleted_entry(20, 4, "person1.md", "file", Some(text("szpak").as_bytes()));
+    world.deleted_entry(4, 3, "people", "dir", None);
+    world.deleted_entry(3, 2, "voices", "dir", None);
+    // Sentinel write proves the next search pass completed after the deletions.
+    world.file(27, 13, "after.md", text("słowik"));
+    asked.until_words("słowik", &["after.md"]);
+    for still_hidden in ["kos", "szpak", "kukułka", "dzięcioł"] {
+        assert!(
+            asked.words(still_hidden).is_empty(),
+            "deleting bank or marker subfolder declassified {still_hidden}"
+        );
+    }
+    until_meant(&asked, &["after.md", "ana.md"]);
+}
+
 /// E02-REQ-24: the pass after a folder was excluded takes away what was made of
 /// it, from the file too; and it touches no file of the drive.
 #[test]

@@ -9,6 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
+use keeper_paths::names::name_fold;
 use keeper_ports::{outside, ReplicaError, Source};
 use keeper_settings_api::connections::both_ways;
 use keeper_settings_api::search::{is_temp, Reach, SearchDoc};
@@ -347,20 +348,27 @@ const NAME: &str = "!name";
 /// Stands in the mark of a file in a folder of somebody else's code.
 const VENDORED: &str = "!vendored";
 
-/// Lists `record` of every live entry of `kind`, a page at a time, in the
-/// order of their ids. A page is one text with `between` between its records:
-/// a hundred thousand rows are compared at every start, and as rows of values
-/// each of them would be a dozen small ones. It is counted in rows walked,
-/// not in rows found: nothing in the table leads to the folders alone.
+/// Lists `record` of every entry of `kind` (live only when `live_only`), a page
+/// at a time, in the order of their ids. A page is one text with `between`
+/// between its records: a hundred thousand rows are compared at every start,
+/// and as rows of values each of them would be a dozen small ones. It is
+/// counted in rows walked, not in rows found: nothing in the table leads to the
+/// folders alone.
 fn listing(
     source: &Source,
     record: &str,
     between: char,
     kind: &str,
+    live_only: bool,
     mut each: impl FnMut(&str) -> Result<(), Trouble>,
 ) -> Result<(), Trouble> {
+    let lifecycle = if live_only {
+        " AND lifecycle = 'live'"
+    } else {
+        ""
+    };
     let sql = format!(
-        "SELECT group_concat(CASE WHEN domain = ?1 AND kind = '{kind}' AND lifecycle = 'live' \
+        "SELECT group_concat(CASE WHEN domain = ?1 AND kind = '{kind}'{lifecycle} \
          THEN {record} END, char({})) AS page, max(id) AS last, count(*) AS n FROM \
          (SELECT * FROM files_entries WHERE id > ?2 ORDER BY id LIMIT ?3)",
         u32::from(between)
@@ -581,8 +589,12 @@ pub enum Place {
     /// Under a folder nothing is indexed of, but what the map says of a node
     /// there, and what is left of that.
     Junk(Reach),
-    /// `temp`, or under it: not even a node there is indexed.
+    /// `temp`, or under it: its own top-level folder keeps its name, nothing
+    /// below it is indexed.
     Temp,
+    /// A voices bank folder or under it (AD-10, INV-1): nothing is indexed,
+    /// not even a node bound to the voices bank folder itself.
+    Voices,
     At(At),
 }
 
@@ -617,7 +629,7 @@ impl Place {
     /// What is left of a node that is here.
     pub fn reach(self) -> Reach {
         match self {
-            Self::Temp => Reach::Nothing,
+            Self::Temp | Self::Voices => Reach::Nothing,
             Self::Junk(reach) | Self::At(At { reach, .. }) => reach,
         }
     }
@@ -629,20 +641,28 @@ fn folders(
     rules: &SearchDoc,
     stopping: Stopping<'_>,
 ) -> Result<Folders, Trouble> {
-    // No name holds a `/`, so nothing in a name ends a record early.
+    // No name holds a `/`, so nothing in a name ends a record early. Both live
+    // and deleted directories are listed so deleting a voices bank or one of
+    // its marker subfolders never declassifies biometric files or bound nodes
+    // (AD-10, INV-1); non-bank deleted directories are dropped below.
     let mut listed: HashMap<String, (String, String)> = HashMap::new();
+    let mut live_dirs: HashSet<String> = HashSet::new();
     listing(
         &drive.source,
-        "id || ' ' || parent_id || ' ' || name",
+        "id || ' ' || parent_id || ' ' || (lifecycle = 'live') || ' ' || name",
         '/',
         "dir",
+        false,
         |page| {
             stopping()?;
             for record in page.split('/') {
-                let mut fields = record.splitn(3, ' ');
-                if let (Some(id), Some(parent), Some(name)) =
-                    (fields.next(), fields.next(), fields.next())
+                let mut fields = record.splitn(4, ' ');
+                if let (Some(id), Some(parent), Some(live), Some(name)) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
                 {
+                    if live == "1" {
+                        live_dirs.insert(id.to_owned());
+                    }
                     listed.insert(id.to_owned(), (parent.to_owned(), name.to_owned()));
                 }
             }
@@ -662,6 +682,8 @@ fn folders(
     let mut changed: Vec<(String, String, At)> = Vec::new();
     for (entry, folder) in paths {
         let place = match folder {
+            Folder::Voices => Place::Voices,
+            _ if !live_dirs.contains(&entry) => continue,
             Folder::Junk(reach) => Place::Junk(reach),
             Folder::Temp => Place::Temp,
             Folder::At(path, at) if path.is_empty() => Place::At(at),
@@ -715,6 +737,7 @@ fn folders(
 enum Folder {
     Junk(Reach),
     Temp,
+    Voices,
     At(String, At),
 }
 
@@ -747,9 +770,51 @@ impl Folder {
     }
 }
 
+/// Subfolder names beside `people/` that identify a voices bank (AD-343, AD-10).
+const VOICE_BANK_SIBLINGS: [&str; 4] = ["clips", "embeddings", "tombstones", "dictionary"];
+/// Any bank subfolder inside a folder named `voices`.
+const VOICE_BANK_ANY: [&str; 5] = ["people", "clips", "embeddings", "tombstones", "dictionary"];
+
+/// Non-root directories (live or deleted) matching the voices bank layout
+/// (AD-10, INV-1): either `people/` plus at least one sibling bank folder, or a
+/// folder named `voices` holding any bank subfolder. Excluded completely from
+/// search via [`Place::Voices`] (`Reach::Nothing`, withholding bound graph node
+/// titles on the bank root folder itself, unlike [`Place::Temp`]).
+fn voices_banks(listed: &HashMap<String, (String, String)>) -> HashSet<&str> {
+    let mut children: HashMap<&str, Vec<String>> = HashMap::new();
+    for (id, (parent, name)) in listed {
+        if parent != id {
+            children
+                .entry(parent.as_str())
+                .or_default()
+                .push(name_fold(name));
+        }
+    }
+    let mut banks = HashSet::new();
+    for (id, (parent, name)) in listed {
+        if parent == id {
+            continue;
+        }
+        let Some(kids) = children.get(id.as_str()) else {
+            continue;
+        };
+        let has_people_and_sibling = kids.iter().any(|k| k == "people")
+            && kids
+                .iter()
+                .any(|k| VOICE_BANK_SIBLINGS.contains(&k.as_str()));
+        let named_voices = name_fold(name) == "voices"
+            && kids.iter().any(|k| VOICE_BANK_ANY.contains(&k.as_str()));
+        if has_people_and_sibling || named_voices {
+            banks.insert(id.as_str());
+        }
+    }
+    banks
+}
+
 /// Each folder. One whose parent is not here is as at the root, and one that
 /// holds itself ends where it does.
 fn paths(listed: &HashMap<String, (String, String)>, rules: &SearchDoc) -> HashMap<String, Folder> {
+    let banks = voices_banks(listed);
     let mut paths: HashMap<String, Folder> = HashMap::with_capacity(listed.len());
     for entry in listed.keys() {
         let mut above = Vec::new();
@@ -771,7 +836,11 @@ fn paths(listed: &HashMap<String, (String, String)>, rules: &SearchDoc) -> HashM
             }
         };
         for (entry, name) in above.into_iter().rev() {
-            path = path.child(name, rules);
+            path = if banks.contains(entry.as_str()) {
+                Folder::Voices
+            } else {
+                path.child(name, rules)
+            };
             paths.insert(entry.clone(), path.clone());
         }
     }
@@ -839,6 +908,7 @@ fn files(
             &format!("id || ' ' || {MARK} || ' ' || parent_id || ' ' || coalesce(size, 0)"),
             '\n',
             "file",
+            true,
             |page| {
                 stopping()?;
                 let mut records: Vec<&str> = page.lines().collect();
@@ -861,7 +931,7 @@ fn files(
                     let held = next(&|entry| entry == id)?;
                     let at = match place {
                         Some(Place::At(at)) => at,
-                        Some(Place::Temp) => {
+                        Some(Place::Temp | Place::Voices) => {
                             if let Some(held) = held {
                                 out.push(held.thing);
                                 let_go.push(held.entry);
@@ -913,7 +983,7 @@ fn files(
                 let at = match folders.get(text(row, "parent_id")) {
                     Some(Place::At(at)) => *at,
                     // Moved since the listing: the next pass sees it.
-                    Some(Place::Junk(_) | Place::Temp) => continue,
+                    Some(Place::Junk(_) | Place::Temp | Place::Voices) => continue,
                     None => At::ROOT,
                 };
                 let Some(At { reach, .. }) = part.get(id).copied() else {
