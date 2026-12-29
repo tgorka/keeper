@@ -475,7 +475,11 @@ pub(crate) mod linked {
                 let current = said(list().await, last.as_ref());
                 let idle = current.failed.is_none()
                     && !current.entries.iter().any(|entry| {
-                        matches!(entry.status, keeper_graph_api::WireProposalStatus::Open)
+                        matches!(
+                            entry.status,
+                            keeper_graph_api::WireProposalStatus::Open
+                                | keeper_graph_api::WireProposalStatus::Unknown
+                        )
                     });
                 if last.as_ref() != Some(&current) {
                     if channel.send(current.clone()).is_err() {

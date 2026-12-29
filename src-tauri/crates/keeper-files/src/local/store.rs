@@ -380,12 +380,13 @@ impl LocalStore {
         // the caller's deadline expires; cleared immediately afterwards so
         // transaction cleanup (`ROLLBACK`) is never interrupted.
         let _ = conn.progress_handler(1, Some(keeper_private::deadline_over));
+        let mut prepared_wrote = false;
         let prepared = loop {
             if keeper_private::deadline_over() {
                 break Err(too_long());
             }
-            match Self::prepare(&conn, written) {
-                Ok(wrote) => break Ok(wrote),
+            match Self::prepare(&conn, written, &mut prepared_wrote) {
+                Ok(()) => break Ok(()),
                 Err(error) => {
                     if keeper_private::deadline_over() {
                         break Err(too_long());
@@ -400,15 +401,12 @@ impl LocalStore {
         let _ = conn.progress_handler(0, None::<fn() -> bool>);
         // Cut off, an opening has nothing to take back of what is published:
         // that counts only while it fits the file.
-        let prepared_wrote = match prepared {
-            Ok(wrote) => wrote,
-            Err(error) => {
-                if !keeper_private::deadline_over() {
-                    crate::read_only::invalidate_bindings_on_error(&cache_path);
-                }
-                return Err(error);
+        if let Err(error) = prepared {
+            if !keeper_private::deadline_over() {
+                crate::read_only::invalidate_bindings_on_error(&cache_path);
             }
-        };
+            return Err(error);
+        }
         if prepared_wrote {
             let _ = conn.set_db_config(
                 rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -443,9 +441,14 @@ impl LocalStore {
         written(path).max(written(Path::new(&log)))
     }
 
-    /// Bring the store to this schema; nothing where it has it. Returns `true`
-    /// when schema initialization or `note_run` wrote to the store.
-    fn prepare(conn: &rusqlite::Connection, written: Option<i128>) -> rusqlite::Result<bool> {
+    /// Bring the store to this schema; nothing where it has it. Sets `*wrote`
+    /// to `true` as soon as schema initialization or `note_run` writes to the
+    /// store so retry attempts never forget an earlier partial DDL commit.
+    fn prepare(
+        conn: &rusqlite::Connection,
+        written: Option<i128>,
+        wrote: &mut bool,
+    ) -> rusqlite::Result<()> {
         let interrupted = || {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
@@ -459,9 +462,8 @@ impl LocalStore {
         if keeper_private::deadline_over() {
             return Err(interrupted());
         }
-        let mut wrote = false;
         if version < LOCAL_STORE_SCHEMA_VERSION {
-            wrote = true;
+            *wrote = true;
             for batch in [SCHEMA, super::held::SCHEMA] {
                 for stmt in batch.split(';') {
                     let stmt = stmt.trim();
@@ -486,8 +488,10 @@ impl LocalStore {
         if keeper_private::deadline_over() {
             return Err(interrupted());
         }
-        let noted = Self::note_run(conn, written)?;
-        Ok(wrote || noted)
+        if Self::note_run(conn, written)? {
+            *wrote = true;
+        }
+        Ok(())
     }
 
     /// The domain this device left, if `mark_left` was called (`meta` key `left`).
@@ -4182,12 +4186,14 @@ mod tests {
             }))
             .expect("authorizer");
         }
+        let mut prepared_wrote = false;
         let err = keeper_private::with_deadline(
             Instant::now() + Duration::from_secs(60),
             Arc::clone(&off2),
-            || LocalStore::prepare(&conn, None),
+            || LocalStore::prepare(&conn, None, &mut prepared_wrote),
         )
         .expect_err("prepare must stop after first CREATE TABLE cancellation");
+        assert!(prepared_wrote, "partial DDL start must mark prepared_wrote");
         assert_eq!(
             err.sqlite_error_code(),
             Some(rusqlite::ErrorCode::OperationInterrupted)

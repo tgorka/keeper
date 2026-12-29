@@ -352,6 +352,7 @@ fn sources(
                         let mut total = 0usize;
                         let mut all_told = true;
                         for item in list.items() {
+                            meter.step(1, span)?;
                             if item.is_null() {
                                 continue;
                             }
@@ -364,6 +365,7 @@ fn sources(
                         }
                         all_told.then_some(total)
                     }
+                    E::Const(_) => None,
                     E::List(items) => Some(
                         lookups
                             .alike(graph, key, meter, span)?

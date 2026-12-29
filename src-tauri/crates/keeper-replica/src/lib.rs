@@ -3556,11 +3556,12 @@ impl Replica for SyncularReplica {
         let mut touches_managed = false;
         if let Some(policy) = &self.exclusion_policy {
             let excluded = policy.excluded_scope_keys();
-            if excluded.iter().any(|ex| ex == &base.variable)
-                || base
-                    .fixed_scopes
-                    .keys()
-                    .any(|key| excluded.iter().any(|ex| ex == key))
+            if !units.is_empty()
+                && (excluded.iter().any(|ex| ex == &base.variable)
+                    || base
+                        .fixed_scopes
+                        .keys()
+                        .any(|key| excluded.iter().any(|ex| ex == key)))
             {
                 return Err(ReplicaError::Client(
                     "window is excluded by the current consent policy".to_owned(),
@@ -6789,6 +6790,43 @@ pub(crate) mod tests {
         );
 
         release.store(true, Ordering::Release);
+        replica.close();
+        replica.join();
+    }
+
+    #[test]
+    fn set_window_allows_clearing_excluded_window_via_empty_units() {
+        struct StaticExclude(Vec<String>);
+        impl UnitExclusionPolicy for StaticExclude {
+            fn generation(&self) -> u64 {
+                1
+            }
+            fn excluded_scope_keys(&self) -> Vec<String> {
+                self.0.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = local(dir.path().join("excluded-clear.sqlite"));
+        let policy: Arc<dyn UnitExclusionPolicy> =
+            Arc::new(StaticExclude(vec!["settings_owner".to_owned()]));
+        let replica = SyncularReplica::open_with_policy(spec, None, Some(policy)).expect("open");
+        let excluded_window = WindowBase::along("settings_owner");
+
+        let denied = replica
+            .set_window(&excluded_window, &["ana".to_owned()])
+            .expect_err("non-empty excluded window must be rejected");
+        assert!(
+            denied
+                .to_string()
+                .contains("window is excluded by the current consent policy"),
+            "unexpected error: {denied}"
+        );
+
+        replica
+            .set_window(&excluded_window, &[])
+            .expect("clearing an excluded window with empty units must succeed");
+
         replica.close();
         replica.join();
     }

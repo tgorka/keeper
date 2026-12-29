@@ -551,8 +551,10 @@ struct Kept {
     revision: u64,
     /// Graph-table fingerprint at `revision`: when unrelated replica tables
     /// (logs, sessions, messages, unbound files) move `rows`, matching this
-    /// fingerprint avoids re-reading the entire graph into memory.
-    fingerprint: String,
+    /// fingerprint avoids re-reading the entire graph into memory. `None` if
+    /// the fingerprint could not be read cleanly for the exact snapshot that
+    /// [`Drawn::read`] observed.
+    fingerprint: Option<GraphFingerprint>,
     /// Direct `$locator`/`okf:directory` entry ids not covered by `kg_file_refs`
     /// whose `files_entries` revision still affects `updated_ms`.
     extra_entries: Vec<String>,
@@ -613,6 +615,28 @@ fn empty_drawn() -> Arc<Drawn> {
 }
 
 const FP_MODULUS: i64 = 1_000_000_007;
+const FP_PAIR_MOD: i64 = 32_749;
+
+/// Weighted character checksum over the last 8 characters of `column` under
+/// [`FP_MODULUS`], mirroring `watch.rs` so interior row changes cannot hide
+/// behind `MIN`/`MAX` aggregates.
+fn fp_checksum(column: &str, weight: u32) -> String {
+    let terms: Vec<String> = (1..=8u32)
+        .map(|k| {
+            format!(
+                "coalesce(unicode(substr({column}, -{k}, 1)), 0) * {}",
+                weight + k
+            )
+        })
+        .collect();
+    format!("(({}) % {FP_MODULUS})", terms.join(" + "))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GraphFingerprint {
+    base: String,
+    extra: String,
+}
 
 fn query_fp_row(rows: &Rows<'_>, sql: &str, params: &[Json]) -> Result<String, RiverError> {
     match rows.query(sql, params) {
@@ -625,10 +649,9 @@ fn query_fp_row(rows: &Rows<'_>, sql: &str, params: &[Json]) -> Result<String, R
     }
 }
 
-/// Fast SQL fingerprint of every table that affects [`Drawn::read`]: `kg_nodes`,
-/// `kg_edges`, `kg_tags`, `kg_node_tags`, `kg_file_refs` + their bound
-/// `files_entries`, plus any unreferenced `$locator`/`okf:directory` entries.
-fn graph_fingerprint(source: &Source, extra_entries: &[String]) -> Result<String, RiverError> {
+/// Fast SQL fingerprint of the core graph tables (`kg_nodes`, `kg_edges`,
+/// `kg_tags`, `kg_node_tags`, `kg_file_refs` + bound `files_entries`).
+fn base_graph_fingerprint(source: &Source) -> Result<String, RiverError> {
     let rows = Rows::new(source.replica.as_ref(), &source.database);
     let schema = rows.updated_schema()?;
     let domain = [json!(source.database)];
@@ -643,39 +666,55 @@ fn graph_fingerprint(source: &Source, extra_entries: &[String]) -> Result<String
     } else {
         ""
     };
-    let extra_ev = if schema.files {
-        ", MAX(updated_event_id) AS eu"
-    } else {
-        ""
-    };
+    let tag_c_id = fp_checksum("id", 0);
+    let tag_c_text = fp_checksum("COALESCE(text, '')", 8);
+    let nt_c_id = fp_checksum("id", 0);
+    let nt_c_node = fp_checksum("node_id", 8);
+    let nt_c_tag = fp_checksum("tag_id", 16);
+    let fr_c_entry = fp_checksum("r.entry_id", 0);
+    let fr_c_node = fp_checksum("r.node_id", 8);
+    let fr_c_kind = fp_checksum("COALESCE(r.node_kind, '')", 16);
+    let fr_c_name = fp_checksum("COALESCE(f.name, '')", 24);
     let queries = [
         format!(
-            "SELECT count(*) AS n, SUM(CAST(revision AS INTEGER) % {FP_MODULUS}) AS r, \
+            "SELECT count(*) AS n, SUM(lifecycle = 'active') AS a, \
+             SUM(CAST(revision AS INTEGER) % {FP_MODULUS}) AS r, \
              SUM(CAST(lifecycle_revision AS INTEGER) % {FP_MODULUS}) AS l, \
              count(merged_into_id) AS m, MIN(id) AS lo, MAX(id) AS hi, \
-             SUM(length(COALESCE(title, '')) + length(COALESCE(properties, ''))) AS sz{node_ev} \
+             SUM(length(COALESCE(title, '')) + length(COALESCE(description, '')) \
+                 + length(COALESCE(properties, ''))) AS sz{node_ev} \
              FROM kg_nodes WHERE graph = ?1"
         ),
         format!(
-            "SELECT count(*) AS n, SUM(CAST(revision AS INTEGER) % {FP_MODULUS}) AS r, \
+            "SELECT count(*) AS n, SUM(lifecycle = 'active') AS a, \
+             SUM(CAST(revision AS INTEGER) % {FP_MODULUS}) AS r, \
              MIN(id) AS lo, MAX(id) AS hi, \
              SUM(length(COALESCE(properties, ''))) AS sz \
              FROM kg_edges WHERE graph = ?1"
         ),
         format!(
             "SELECT count(*) AS n, SUM(CAST(revision AS INTEGER) % {FP_MODULUS}) AS r, \
-             MIN(id) AS lo, MAX(id) AS hi, MAX(text) AS mt \
+             MIN(id) AS lo, MAX(id) AS hi, MAX(text) AS mt, \
+             SUM(length(COALESCE(text, ''))) AS sz, \
+             SUM(({tag_c_id} + {tag_c_text}) % {FP_MODULUS}) AS c \
              FROM kg_tags WHERE graph = ?1"
         ),
-        "SELECT count(*) AS n, MIN(id) AS lo, MAX(id) AS hi, \
-         MAX(node_id) AS mn, MAX(tag_id) AS mt \
-         FROM kg_node_tags WHERE graph = ?1"
-            .to_owned(),
+        format!(
+            "SELECT count(*) AS n, MIN(id) AS lo, MAX(id) AS hi, \
+             SUM(((({nt_c_id} + {nt_c_node} + {nt_c_tag}) % {FP_MODULUS}) \
+                  + ((({nt_c_node} % {FP_PAIR_MOD}) * ({nt_c_tag} % {FP_PAIR_MOD})) % {FP_MODULUS})) \
+                 % {FP_MODULUS}) AS c \
+             FROM kg_node_tags WHERE graph = ?1"
+        ),
         format!(
             "SELECT count(*) AS n, \
              SUM(CAST(f.revision AS INTEGER) % {FP_MODULUS}) AS fr, \
-             SUM(f.lifecycle = 'live') AS fl, \
-             MAX(r.entry_id) AS me, MAX(f.name) AS fn{file_ev} \
+             SUM(f.kind = 'file' AND f.lifecycle = 'live') AS fl, \
+             SUM(length(COALESCE(f.name, ''))) AS fsz, \
+             MAX(r.entry_id) AS me, MAX(f.name) AS fn, \
+             SUM(((({fr_c_entry} + {fr_c_node} + {fr_c_kind} + {fr_c_name}) % {FP_MODULUS}) \
+                  + ((({fr_c_entry} % {FP_PAIR_MOD}) * (({fr_c_node} + {fr_c_kind}) % {FP_PAIR_MOD})) % {FP_MODULUS})) \
+                 % {FP_MODULUS}) AS rc{file_ev} \
              FROM kg_file_refs r \
              LEFT JOIN files_entries f ON f.id = r.entry_id AND f.domain = r.graph \
              WHERE r.graph = ?1"
@@ -685,21 +724,40 @@ fn graph_fingerprint(source: &Source, extra_entries: &[String]) -> Result<String
         out.push_str(&query_fp_row(&rows, &sql, &domain)?);
         out.push('|');
     }
+    Ok(out)
+}
+
+/// Fast SQL fingerprint of every table that affects [`Drawn::read`]: the core
+/// graph tables plus any unreferenced `$locator`/`okf:directory` entries.
+fn graph_fingerprint(
+    source: &Source,
+    extra_entries: &[String],
+) -> Result<GraphFingerprint, RiverError> {
+    let base = base_graph_fingerprint(source)?;
+    let mut extra = String::new();
     if !extra_entries.is_empty() {
+        let rows = Rows::new(source.replica.as_ref(), &source.database);
+        let schema = rows.updated_schema()?;
+        let extra_ev = if schema.files {
+            ", MAX(updated_event_id) AS eu"
+        } else {
+            ""
+        };
         for chunk in extra_entries.chunks(CHUNK) {
             let placeholders = river::placeholders(chunk.len());
             let sql = format!(
                 "SELECT count(*) AS n, SUM(CAST(revision AS INTEGER) % {FP_MODULUS}) AS r, \
+                 SUM(lifecycle = 'live') AS fl, SUM(length(COALESCE(name, ''))) AS fsz, \
                  MAX(id) AS hi{extra_ev} \
                  FROM files_entries WHERE domain = ? AND id IN ({placeholders})"
             );
             let mut params = vec![json!(source.database)];
             params.extend(chunk.iter().map(|id| json!(id)));
-            out.push_str(&query_fp_row(&rows, &sql, &params)?);
-            out.push('|');
+            extra.push_str(&query_fp_row(&rows, &sql, &params)?);
+            extra.push('|');
         }
     }
-    Ok(out)
+    Ok(GraphFingerprint { base, extra })
 }
 
 /// `source`'s graph at `revision` when it is kept. A graph whose replica is
@@ -727,17 +785,17 @@ fn drawn(source: &Source, revision: u64) -> Result<Arc<Drawn>, RiverError> {
     // graph tables (when only unrelated replica tables moved `rows`).
     let prior = {
         let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.iter().find(|k| k.of(source)).map(|k| {
-            (
-                k.fingerprint.clone(),
-                k.extra_entries.clone(),
-                Arc::clone(&k.drawn),
-            )
+        kept.iter().find(|k| k.of(source)).and_then(|k| {
+            k.fingerprint
+                .as_ref()
+                .map(|fp| (fp.clone(), k.extra_entries.clone(), Arc::clone(&k.drawn)))
         })
     };
     if let Some((prior_fp, prior_extra, prior_drawn)) = prior {
+        let before_fp_rows = source.replica.state().rows;
         if let Ok(now_fp) = graph_fingerprint(source, &prior_extra) {
-            if now_fp == prior_fp {
+            let after_fp_rows = source.replica.state().rows;
+            if now_fp == prior_fp && before_fp_rows == revision && after_fp_rows == revision {
                 let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(entry) = kept.iter_mut().find(|k| k.of(source)) {
                     entry.revision = revision;
@@ -747,21 +805,36 @@ fn drawn(source: &Source, revision: u64) -> Result<Arc<Drawn>, RiverError> {
         }
     }
     let begun = Instant::now();
+    let before_read_rows = source.replica.state().rows;
+    let base_before = base_graph_fingerprint(source).ok();
     let read = Drawn::read(source);
     asked::tell_if_slowly_read(&source.database, begun.elapsed(), read.is_ok());
     let (drawn_val, extra_entries) = read?;
-    let fingerprint = graph_fingerprint(source, &extra_entries).unwrap_or_default();
+    let fp_after = graph_fingerprint(source, &extra_entries).ok();
+    let after_read_rows = source.replica.state().rows;
+    // Keep a fingerprint only when neither `rows` nor the core graph tables
+    // moved across `Drawn::read` and `graph_fingerprint`, eliminating TOCTOU
+    // stale-cache poisoning from a concurrent sync commit.
+    let stable_snapshot = before_read_rows == revision
+        && after_read_rows == revision
+        && base_before
+            .as_ref()
+            .zip(fp_after.as_ref())
+            .is_some_and(|(before, after)| *before == after.base);
+    let fingerprint = if stable_snapshot { fp_after } else { None };
     let drawn = Arc::new(drawn_val);
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     kept.retain(|kept| !kept.of(source));
-    kept.push(Kept {
-        replica: Arc::downgrade(&source.replica),
-        domain: source.database.clone(),
-        revision,
-        fingerprint,
-        extra_entries,
-        drawn: Arc::clone(&drawn),
-    });
+    if before_read_rows == revision && after_read_rows == revision {
+        kept.push(Kept {
+            replica: Arc::downgrade(&source.replica),
+            domain: source.database.clone(),
+            revision,
+            fingerprint,
+            extra_entries,
+            drawn: Arc::clone(&drawn),
+        });
+    }
     Ok(drawn)
 }
 
@@ -913,27 +986,46 @@ impl Drawn {
         let at: HashMap<String, usize> = (raw_nodes.iter().enumerate())
             .map(|(i, row)| (row.id.clone(), i))
             .collect();
-        let edges: Vec<Edge> = rows
-            .query(
-                "SELECT id, type, from_id, to_id, properties, lifecycle, revision \
-                 FROM kg_edges WHERE graph = ?1 AND lifecycle = 'active' ORDER BY id",
-                &domain,
-            )?
-            .into_iter()
-            .filter_map(|row| {
-                Some(Edge {
-                    relation: text(&row, "type")?,
-                    from: *at.get(row.get("from_id")?.as_str()?)?,
-                    to: *at.get(row.get("to_id")?.as_str()?)?,
-                    row,
-                })
-            })
-            .collect();
-
         // Compute `place` ("configures" / "settings") directly in memory from
         // the already-loaded active nodes and edges, avoiding 2 correlated
-        // EXISTS subqueries per node in SQLite.
+        // EXISTS subqueries per node in SQLite. Record `configures` before
+        // filtering `to_id` against `at`, matching `place_sql!` even when the
+        // target node is archived, missing, or `Vocabulary`.
         let mut configures_nodes: HashSet<usize> = HashSet::new();
+        let mut edges: Vec<Edge> = Vec::new();
+        for row in rows.query(
+            "SELECT id, type, from_id, to_id, properties, lifecycle, revision \
+             FROM kg_edges WHERE graph = ?1 AND lifecycle = 'active' ORDER BY id",
+            &domain,
+        )? {
+            let Some(relation) = text(&row, "type") else {
+                continue;
+            };
+            let Some(&from) = row
+                .get("from_id")
+                .and_then(Json::as_str)
+                .and_then(|id| at.get(id))
+            else {
+                continue;
+            };
+            if relation == CONFIGURES {
+                configures_nodes.insert(from);
+            }
+            let Some(&to) = row
+                .get("to_id")
+                .and_then(Json::as_str)
+                .and_then(|id| at.get(id))
+            else {
+                continue;
+            };
+            edges.push(Edge {
+                relation,
+                from,
+                to,
+                row,
+            });
+        }
+
         let mut settings_collections: HashSet<usize> = HashSet::new();
         for (i, node) in raw_nodes.iter().enumerate() {
             if node.kind == "Collection"
@@ -944,9 +1036,7 @@ impl Drawn {
         }
         let mut settings_members: HashSet<usize> = HashSet::new();
         for edge in &edges {
-            if edge.relation == CONFIGURES {
-                configures_nodes.insert(edge.from);
-            } else if edge.relation == "contains" && settings_collections.contains(&edge.from) {
+            if edge.relation == "contains" && settings_collections.contains(&edge.from) {
                 settings_members.insert(edge.to);
             }
         }
@@ -1066,11 +1156,7 @@ impl Drawn {
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                row.item.collection()
-                    && row
-                        .properties
-                        .get(PROFILE_VERSION)
-                        .is_some_and(|v| !v.is_null())
+                row.item.collection() && row.properties.contains_key(PROFILE_VERSION)
             })
             .min_by(|(_, a), (_, b)| {
                 (&a.item.node.title, a.item.id()).cmp(&(&b.item.node.title, b.item.id()))

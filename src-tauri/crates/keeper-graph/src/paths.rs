@@ -2,7 +2,7 @@
 //! (feature `module`): what [`crate::search`] says of a file, and
 //! [`crate::river`] of what a node stands for. On every platform.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use keeper_files_api::rules::is_reserved_drive_key;
 use keeper_files_api::MAX_DEPTH;
@@ -61,6 +61,18 @@ pub(crate) fn folders_until(
     if entries.is_empty() {
         return Ok(Some(HashMap::new()));
     }
+    let unique: Vec<String>;
+    let entries = if entries.len() > 1 {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
+        unique = entries
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        unique.as_slice()
+    } else {
+        entries
+    };
     // A drive's root is its own parent. Drive from `entries` directly into
     // `files_entries`'s primary key `id` so SQLite never scans by `domain`.
     let rows = if entries.len() == 1 {
@@ -83,7 +95,8 @@ pub(crate) fn folders_until(
     } else {
         let sql = format!(
             "WITH RECURSIVE above (entry, id, parent, name, depth) AS ( \
-               SELECT f.id, p.id, p.parent_id, p.name, 0 FROM json_each(?2) a \
+               SELECT f.id, p.id, p.parent_id, p.name, 0 \
+                 FROM (SELECT DISTINCT value FROM json_each(?2)) a \
                  CROSS JOIN files_entries f ON f.id = a.value AND f.domain = ?1 \
                  JOIN files_entries p ON p.id = f.parent_id AND p.domain = f.domain \
                UNION ALL \

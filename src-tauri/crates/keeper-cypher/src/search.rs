@@ -240,11 +240,14 @@ impl<'a> Run<'a> {
                     match list_val {
                         Value::Null => Ok(true),
                         Value::List(list) => {
-                            self.meter.walk(list.items().len(), hunt.span)?;
-                            let all_told = list
-                                .items()
-                                .iter()
-                                .all(|item| item.is_null() || self.graph.tells(*key, item));
+                            let mut all_told = true;
+                            for item in list.items() {
+                                self.meter.step(1, hunt.span)?;
+                                if !item.is_null() && !self.graph.tells(*key, item) {
+                                    all_told = false;
+                                    break;
+                                }
+                            }
                             if !all_told {
                                 let graph = self.graph;
                                 let Some(mask) = kinds else {
@@ -261,22 +264,13 @@ impl<'a> Run<'a> {
                                 let all = some.flat_map(|(kind, _)| graph.of_kind(kind)).copied();
                                 return self.scan(hunt, k, row, unsure, (*node, kinds), all);
                             }
-                            let mut matched: Vec<NodeId> = Vec::new();
-                            for item in list.items() {
-                                if item.is_null() {
-                                    continue;
-                                }
-                                self.meter.walk(item.reading(), hunt.span)?;
-                                let having = self.lookups.nodes(
-                                    self.graph,
-                                    (*key, item),
-                                    &mut self.meter,
-                                    hunt.span,
-                                )?;
-                                matched.extend_from_slice(having.nodes());
-                            }
-                            matched.sort_unstable();
-                            matched.dedup();
+                            let (matched, _matched_weight) = self.lookups.nodes_in(
+                                self.graph,
+                                *key,
+                                list.items(),
+                                &mut self.meter,
+                                hunt.span,
+                            )?;
                             self.scan(hunt, k, row, unsure, (*node, kinds), matched.into_iter())
                         }
                         _ => {

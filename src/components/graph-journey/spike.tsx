@@ -304,7 +304,21 @@ export function Spike({
         ? mix(st.step.from, st.step.to, clamp(st.elapsed / Math.max(1, st.step.duration)))
         : st.place;
 
+    const clearSleep = (advanceElapsed = true) => {
+      if (st.sleepTimer !== null) {
+        clearTimeout(st.sleepTimer);
+        st.sleepTimer = null;
+        if (st.sleepAt > 0 && ambientRef.current === "running") {
+          const slept = Math.max(0, performance.now() - st.sleepAt);
+          st.now += slept;
+          if (advanceElapsed) st.elapsed += slept;
+        }
+        st.sleepAt = 0;
+      }
+    };
+
     const setStep = (next: SpikeStep) => {
+      clearSleep(false);
       if (next.type === "walk") {
         const from = st.place ?? BRANCH_MAX_T;
         const m = walkMetrics(from, next.to, envRef.current);
@@ -569,22 +583,9 @@ export function Spike({
       st.gazeY = mix(st.gazeY, st.aimY, clamp(dt * 0.0035));
     };
 
-    const clearSleep = () => {
-      if (st.sleepTimer !== null) {
-        clearTimeout(st.sleepTimer);
-        st.sleepTimer = null;
-        if (st.sleepAt > 0 && ambientRef.current === "running") {
-          const slept = Math.max(0, performance.now() - st.sleepAt);
-          st.now += slept;
-          st.elapsed += slept;
-        }
-        st.sleepAt = 0;
-      }
-    };
-
     const wake = () => {
       if (ambientRef.current !== "running") return;
-      clearSleep();
+      clearSleep(true);
       if (st.raf === 0) {
         st.last = 0;
         st.nextPaint = 0;
@@ -707,6 +708,9 @@ export function Spike({
       clearTimeout(st.petTimer);
       st.petTimer = null;
     }
+    // Wake and consume any prior idle sleep BEFORE replacing `st.step` and
+    // resetting `st.elapsed = 0`, so old sleep time cannot expire the new pose.
+    st.wake();
     const firstMount = st.initializedFocus === null;
     st.initializedFocus = focus;
     const hasRock = envRef.current.hasParentRock;
@@ -742,7 +746,6 @@ export function Spike({
     st.elapsed = 0;
     st.drawKey = "";
     st.paint();
-    st.wake();
   }, [focus, scene]);
 
   // Passive window mouse gaze tracking.
@@ -774,9 +777,9 @@ export function Spike({
     if (ev.button !== 0) return;
     ev.stopPropagation();
     ev.currentTarget.setPointerCapture?.(ev.pointerId);
+    engine.current.wake();
     engine.current.patting = engine.current.step.type !== "jump";
     engine.current.pet();
-    engine.current.wake();
   };
   const onPointerMove = (ev: ReactPointerEvent<HTMLDivElement>) => {
     if (

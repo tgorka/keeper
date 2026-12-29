@@ -350,4 +350,64 @@ mod perf_tests {
             .collect();
         assert_eq!(got, vec![("n0010", 10), ("n1500", 10)]);
     }
+
+    #[test]
+    fn in_index_lookup_deduplicates_repeated_values_and_meters_memory() {
+        let mut builder = Graph::builder()
+            .knows_kind("File")
+            .knows_node_key("priority");
+        // Skewed distribution: 2,000 "normal" nodes plus 400 unique priorities
+        // so `alike` is low (~6) and the planner selects `By::In`.
+        for _ in 0..2_000u32 {
+            builder.node("File", [("priority", Value::from("normal"))]);
+        }
+        for i in 0..400u32 {
+            builder.node("File", [("priority", Value::from(format!("p{i:03}")))]);
+        }
+        let graph = builder.build();
+        let repeated = vec![Value::from("normal"); 2_000];
+        let params = Params::from([("ids".to_owned(), Value::from(repeated))]);
+
+        // Without deduplication, 2,000 repeats x 2,000 matching nodes x 4 bytes
+        // would allocate 16 MB and sort 4,000,000 entries; with deduplication
+        // `By::In` looks up "normal" once and holds only 8 KB of NodeIds.
+        let tight_ok = Budget {
+            steps: 20_000,
+            rows: 100,
+            bytes: 512 * 1024,
+            answers: 10,
+            printed: 64 * 1024,
+            hops: 4,
+            deadline: Duration::from_secs(5),
+            clock: &|| Duration::ZERO,
+            cancelled: None,
+            now_ms: 0,
+            seed: 0,
+        };
+        let table = run(
+            "MATCH (n:File) WHERE n.priority IN $ids RETURN n.priority LIMIT 1",
+            &graph,
+            &params,
+            &NoProcedures,
+            &tight_ok,
+        )
+        .expect("deduplicated repeated IN values fit tight step and memory budgets");
+        assert_eq!(table.rows, vec![vec![Value::from("normal")]]);
+
+        // A budget too small for the matched NodeId buffer must fail cleanly
+        // via metering rather than allocating unmetered memory.
+        let tiny_bytes = Budget {
+            bytes: 4 * 1024,
+            ..tight_ok
+        };
+        let err = run(
+            "MATCH (n:File) WHERE n.priority IN $ids RETURN n LIMIT 1",
+            &graph,
+            &params,
+            &NoProcedures,
+            &tiny_bytes,
+        )
+        .expect_err("tiny memory budget must stop By::In");
+        assert_eq!(err.cause, Cause::Limit);
+    }
 }

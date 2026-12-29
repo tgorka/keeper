@@ -21,6 +21,7 @@ afterEach(() => {
   letGo();
   for (const stop of stops) stop();
   stops = [];
+  window.dispatchEvent(new Event("focus"));
   vi.useRealTimers();
 });
 
@@ -95,4 +96,15 @@ it("throttles background polls while the window is blurred and catches up on foc
   window.dispatchEvent(new Event("focus"));
   await pass(2_000);
   expect(ask).toHaveBeenCalledTimes(3);
+});
+
+it("starts throttled when mounted while the window is already blurred", async () => {
+  window.dispatchEvent(new Event("blur"));
+  const ask = asks();
+  expect(ask).toHaveBeenCalledTimes(1);
+  await pass(EVERY * 4);
+  expect(ask).toHaveBeenCalledTimes(1);
+  window.dispatchEvent(new Event("focus"));
+  await pass(2_000);
+  expect(ask).toHaveBeenCalledTimes(2);
 });

@@ -2256,6 +2256,22 @@ fn read_here(hq: &Hq, domain: &str) -> Result<Files, String> {
         .or_else(|error| ports::open_files_here(hq, domain).map_err(|_| error))
 }
 
+/// Replica identity + row counter for [`ProposalsCache`]. Keeping a [`Weak`]
+/// prevents a replaced replica reopened at `rows == 0` from hitting a stale
+/// cache entry.
+struct ReplicaStamp {
+    database: String,
+    replica: Weak<dyn keeper_ports::Replica>,
+    rows: u64,
+}
+
+fn same_replica_stamps(a: &[ReplicaStamp], b: &[ReplicaStamp]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.database == y.database && x.rows == y.rows && x.replica.ptr_eq(&y.replica)
+        })
+}
+
 /// Cached result of [`cached_proposal_statuses`], scoped to one [`Hq`]
 /// allocation so idle proposal polls hit memory instead of re-reading every
 /// decided/expired proposal from SQLite.
@@ -2263,7 +2279,7 @@ struct ProposalsCache {
     hq: Weak<Hq>,
     server: String,
     records_json: String,
-    replica_rows: Vec<(String, u64)>,
+    replica_rows: Vec<ReplicaStamp>,
     bindings_rev: u64,
     earliest_open_expiry_ms: Option<u64>,
     vm: keeper_graph_api::WireProposalsVm,
@@ -2280,12 +2296,16 @@ fn cached_proposal_statuses(
 ) -> keeper_graph_api::WireProposalsVm {
     let now_ms = keeper_runtime::system_now_ms();
     let server = hq.status().borrow().server.clone().unwrap_or_default();
-    let mut replica_rows: Vec<(String, u64)> = hq
+    let mut replica_rows: Vec<ReplicaStamp> = hq
         .sources()
         .into_iter()
-        .map(|s| (s.database, s.replica.state().rows))
+        .map(|s| ReplicaStamp {
+            database: s.database,
+            rows: s.replica.state().rows,
+            replica: Arc::downgrade(&s.replica),
+        })
         .collect();
-    replica_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    replica_rows.sort_by(|a, b| a.database.cmp(&b.database));
     let bindings_rev = keeper_files::read_only::bindings_revision();
     let records_json = serde_json::to_string(&records).ok();
     let hq_weak = Arc::downgrade(hq);
@@ -2298,7 +2318,7 @@ fn cached_proposal_statuses(
             if cached.hq.ptr_eq(&hq_weak)
                 && cached.server == server
                 && cached.records_json == *key_json
-                && cached.replica_rows == replica_rows
+                && same_replica_stamps(&cached.replica_rows, &replica_rows)
                 && cached.bindings_rev == bindings_rev
                 && cached
                     .earliest_open_expiry_ms
@@ -2312,23 +2332,23 @@ fn cached_proposal_statuses(
     let wire = graph_host(hq, store, data_dir);
     let vm = keeper_graph::wire_list::wire_proposals_from(&wire, records, now_ms);
 
-    // Cache whenever no open gated proposal requires live facts evaluation on
-    // every tick; open non-gated proposals remain valid until replica rows,
-    // records, bindings, or the earliest expiry timestamp moves.
-    let has_open_gated = vm
-        .entries
-        .iter()
-        .any(|e| e.gated && matches!(e.status, keeper_graph_api::WireProposalStatus::Open));
-    if let (Some(key_json), false) = (records_json, has_open_gated) {
+    // Cache only clean reads without open gated proposals (which need live
+    // facts evaluation) or `Unknown` entries (transient unread / unsynced).
+    let skip_cache = vm.failed.is_some()
+        || vm.entries.iter().any(|e| {
+            matches!(e.status, keeper_graph_api::WireProposalStatus::Unknown)
+                || (e.gated && matches!(e.status, keeper_graph_api::WireProposalStatus::Open))
+        });
+    let mut guard = PROPOSALS_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let (Some(key_json), false) = (records_json, skip_cache) {
         let earliest_open_expiry_ms = vm
             .entries
             .iter()
             .filter(|e| matches!(e.status, keeper_graph_api::WireProposalStatus::Open))
             .filter_map(|e| e.expires_at_ms)
             .min();
-        let mut guard = PROPOSALS_CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         *guard = Some(ProposalsCache {
             hq: hq_weak,
             server,
@@ -2338,6 +2358,8 @@ fn cached_proposal_statuses(
             earliest_open_expiry_ms,
             vm: vm.clone(),
         });
+    } else {
+        *guard = None;
     }
     vm
 }
