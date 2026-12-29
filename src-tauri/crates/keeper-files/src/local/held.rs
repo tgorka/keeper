@@ -225,10 +225,14 @@ impl AfterStopSnapshot {
     }
 
     /// Merge an earlier laid-by snapshot into `self` (where `self` is newer), preserving entries
-    /// from `earlier` that `self` does not override and normalizing `earlier`'s `held_id:` device
-    /// numbers to `0` when the boot run changed between them.
-    pub(crate) fn merge_earlier(&mut self, earlier: Self, held_id_prefix: &str) {
+    /// from `earlier` that `self` does not override, keeping `earlier`'s `stop_dirid:`/`stop_dirat:`
+    /// (earliest pre-stop folder identity, matching `note_run`'s `INSERT OR IGNORE`), and
+    /// normalizing `earlier`'s `held_id:` device numbers to `0` when the boot run changed.
+    pub(crate) fn merge_earlier(&mut self, earlier: Self, prefixes: &[String; 5]) {
         let same_run = !earlier.run.is_empty() && earlier.run == self.run;
+        let held_id_prefix = &prefixes[0];
+        let stop_dirid_prefix = &prefixes[2];
+        let stop_dirat_prefix = &prefixes[3];
 
         let mut held: BTreeMap<(String, String), HeldRowSnapshot> = BTreeMap::new();
         for row in earlier.held {
@@ -267,6 +271,11 @@ impl AfterStopSnapshot {
             meta.insert(key, value);
         }
         for (key, value) in std::mem::take(&mut self.meta) {
+            if (key.starts_with(stop_dirid_prefix) || key.starts_with(stop_dirat_prefix))
+                && meta.contains_key(&key)
+            {
+                continue;
+            }
             meta.insert(key, value);
         }
         self.meta = meta.into_iter().collect();

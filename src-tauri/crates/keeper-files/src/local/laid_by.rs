@@ -238,8 +238,8 @@ impl<'l> LaidBy<'l> {
         match self.load_after_stop()? {
             AfterStopLoad::Absent => {}
             AfterStopLoad::Valid(earlier) => {
-                let held_id_prefix = store.after_stop_meta_prefixes()[0].clone();
-                snap.merge_earlier(earlier, &held_id_prefix);
+                let prefixes = store.after_stop_meta_prefixes();
+                snap.merge_earlier(earlier, &prefixes);
             }
             AfterStopLoad::Corrupt(detail) => {
                 tracing::warn!(
