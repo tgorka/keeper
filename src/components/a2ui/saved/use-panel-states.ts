@@ -233,19 +233,21 @@ export function usePanelStates(
         return;
       }
       asked.current.drives += 1;
-      setStates((was) =>
-        was.drives === null
-          ? was
-          : {
-              ...was,
-              drives: was.drives.map((group) => ({
-                ...group,
-                states: group.states.map((one) =>
-                  one.nodeFollows ? { ...one, nodeFollows: false } : one,
-                ),
-              })),
-            },
-      );
+      setStates((was) => {
+        if (was.drives === null) {
+          const next = { ...was, drives: [], drivesFailed: false };
+          return { ...next, count: countOf(next) };
+        }
+        return {
+          ...was,
+          drives: was.drives.map((group) => ({
+            ...group,
+            states: group.states.map((one) =>
+              one.nodeFollows ? { ...one, nodeFollows: false } : one,
+            ),
+          })),
+        };
+      });
     });
     const mine = asked.current;
     return () => {

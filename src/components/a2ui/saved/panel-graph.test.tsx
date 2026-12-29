@@ -30,7 +30,7 @@ import { PanelStrip } from "@/components/layout/panel-strip";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import { Toaster } from "@/components/ui/sonner";
 import { resetCoreClientForTest } from "@/lib/core";
-import { createMemoryDrive, type MemoryDrive } from "@/lib/stores/a2ui/memory-drive";
+import { createMemoryDrive, MEMORY_SERVER, type MemoryDrive } from "@/lib/stores/a2ui/memory-drive";
 import {
   createMemoryGraph,
   type MemoryGraph,
@@ -38,13 +38,14 @@ import {
 } from "@/lib/stores/a2ui/memory-graph";
 import { forgetQueuedNodesForTest } from "@/lib/stores/a2ui/panel-nodes";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
-import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
+import { forgetSavesForTest, saveOnItsWay } from "@/lib/stores/a2ui/saves-on-their-way";
 import { forgetSaidForTest } from "@/lib/stores/a2ui/state-said";
 import { resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import {
   createMemoryA2uiTransport,
   type MemoryA2uiTransport,
 } from "@/lib/stores/a2ui-memory-transport";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import {
   BIRDS_COMPONENTS,
@@ -650,6 +651,8 @@ describe("a saved panel in the graph, through the window", () => {
     await press(/^Saved states/);
     await press("Save state");
     const afterReloadForm = await form();
+    // Allow any errant async useNamedNodes resolution to settle before asserting no named nodes appear.
+    await new Promise((resolve) => setTimeout(resolve, 40));
     expect(afterReloadForm).toHaveTextContent("Beside it keeper writes a page of this panel.");
     expect(afterReloadForm).not.toHaveTextContent(/graph/i);
     expect(within(afterReloadForm).queryByText("Reed beds")).toBeNull();
@@ -954,10 +957,14 @@ describe("a saved panel in the graph, through the window", () => {
     expect(nodeOf("SecretDawn")).toBeUndefined();
     expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
 
-    // Also when askAgain finds the file saved after Ann -> Ben switch: Ben gets no notice, page, node, or owed entry.
-    act(() => setPrincipalForTest("ann"));
+    // Also when askAgain finds the file saved after Ann -> Ben switch: Ben gets no notice, page, node, or owed entry,
+    // and Ann's OpenSave is not cleared by letSaveBe(). Close Ben's remounted form first, switch to Ann and let
+    // onPrincipal("ann")'s reload settle, then arm the files.ls gate right before reopening SaveForm.
+    const bar = screen.getByRole("group", { name: "This panel’s state" });
+    await press("Save state", bar);
     drive.flush();
-    await press("Save state");
+    act(() => setPrincipalForTest("ann"));
+    await new Promise((resolve) => setTimeout(resolve, 40));
     let releaseLs2!: () => void;
     const lsGate2 = new Promise<void>((resolve) => {
       releaseLs2 = resolve;
@@ -973,7 +980,7 @@ describe("a saved panel in the graph, through the window", () => {
         return orig(op as never, input as never);
       },
     } as typeof graph.client);
-    await press("Save state");
+    await press("Save state", bar);
     await waitFor(() => expect(enteredLs2).toBe(true));
     act(() => setPrincipalForTest("ben"));
     releaseLs2();
@@ -984,6 +991,10 @@ describe("a saved panel in the graph, through the window", () => {
     );
     expect(nodeOf("SecretDawn")).toBeUndefined();
     expect(document.cookie).not.toContain("keeper_a2ui_nodes_owed=");
+    // Close Ben's form before checking that Ann's OpenSave was not prematurely cleared by letSaveBe().
+    await press("Save state", bar);
+    act(() => setPrincipalForTest("ann"));
+    expect(saveOnItsWay(BIRDS_ID)).toMatchObject({ open: { name: "SecretDawn" } });
   });
 
   it("does not overwrite a new surface's list when an earlier surface's followUp finishes without unmounting", async () => {
@@ -1122,14 +1133,246 @@ describe("a saved panel in the graph, through the window", () => {
     } as typeof graph.client);
 
     await press(/^Saved states/);
-    // Wait until Harbor's folderOf has evaluated nodeFollows: true and Cove's files.ls is paused.
+    // Wait until Harbor's folderOf has finished panelOf() -> shown() -> owedOf() (nodeFollows: true) while Cove pauses.
     await Promise.all([harborDone, coveEntered]);
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     // Sign out before the in-flight reload() resolves: onPrincipal(null) clears FOLLOWS and bumps asked.drives.
     act(() => setPrincipalForTest(null));
     expect(screen.queryByText(FOLLOWS)).toBeNull();
     releaseCove();
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(screen.queryByText(FOLLOWS)).toBeNull();
+  });
+
+  it("restarts SaveForm when identity settles at startup and when the same person re-signs in during a save", async () => {
+    // 1) At startup (mirrors pending): opening SaveForm while accounts.domains is pending does not stay stuck on
+    // "Looking for a place…" once identity settles.
+    setPrincipalForTest(null);
+    const orig = graph.client.call.bind(graph.client);
+    const view = await strip();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    let releaseFirstDomains!: () => void;
+    const firstDomainsGate = new Promise<void>((resolve) => {
+      releaseFirstDomains = resolve;
+    });
+    let gatedDomains = false;
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "accounts.domains" && !gatedDomains) {
+          gatedDomains = true;
+          await firstDomainsGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await press("Save state");
+    expect(await screen.findByText("Looking for a place…")).toBeInTheDocument();
+    // Mirrors settle as Ann while the initial lookup is still pending: SaveForm remounts and opens the question.
+    act(() => setPrincipalForTest("ann"));
+    releaseFirstDomains();
+    const asked = await form();
+    expect(asked).toHaveTextContent("Beside it keeper writes a page of this panel");
+
+    // 2) Same person (clientId rotation, then sign-out + re-sign-in as Ann) during an in-flight drive save:
+    // SaveForm remounts, picks up saveOnItsWay, and delivers the final notice + page + nodes to Ann.
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let markPut!: () => void;
+    const enteredPut = new Promise<void>((resolve) => {
+      markPut = resolve;
+    });
+    let gatedPut = false;
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" && !gatedPut) {
+          gatedPut = true;
+          markPut();
+          await putGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+    await within(asked).findByText("Reed beds");
+    fireEvent.change(within(asked).getByLabelText("State name"), { target: { value: "Dawn" } });
+    await press("Save state", asked);
+    await enteredPut;
+    // Rotate clientId, then sign out and back in as the same person (Ann) before files.put finishes.
+    act(() => {
+      hqHolderStore
+        .getState()
+        .setHolder({ kind: "person", server: MEMORY_SERVER, actorId: "ann", clientId: "ann-c2" });
+    });
+    expect(await screen.findByText("Saving…")).toBeInTheDocument();
+    act(() => setPrincipalForTest(null));
+    act(() => setPrincipalForTest("ann"));
+    expect(await screen.findByText("Saving…")).toBeInTheDocument();
+    releasePut();
+    expect(await screen.findByText(/“Dawn” is saved on Harbor\./)).toBeInTheDocument();
+    await waitFor(() => expect(nodeOf("Dawn")).toBeDefined());
+    await waitFor(() => expect(graph.links).toHaveLength(2));
+    view.unmount();
+  });
+
+  it("does not leave SavedList stuck on 'Reading…' when sign-out happens during the initial reload", async () => {
+    let releaseLs!: () => void;
+    const lsGate = new Promise<void>((resolve) => {
+      releaseLs = resolve;
+    });
+    let markLs!: () => void;
+    const enteredLs = new Promise<void>((resolve) => {
+      markLs = resolve;
+    });
+    let gated = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.ls") {
+          if (!gated) {
+            gated = true;
+            markLs();
+          }
+          await lsGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    await strip();
+    await press(/^Saved states/);
+    await enteredLs;
+    expect(await screen.findByText("Reading…")).toBeInTheDocument();
+    // Sign out while the first reload() still has drives === null: list leaves "Reading…" and shows count 0.
+    act(() => setPrincipalForTest(null));
+    await waitFor(() => expect(screen.queryByText("Reading…")).toBeNull());
+    expect(
+      await screen.findByText(/keeper sees no saved states of this panel on this device\./),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Saved states 0/ })).toBeInTheDocument();
+    releaseLs();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(screen.queryByText("Reading…")).toBeNull();
+  });
+
+  it("owes for the initiator when Send again lands after a principal switch, and suppresses unknown-save toasts after a switch", async () => {
+    // 1) Send again: Ann retries an OpenSave on Marsh watch while files.put is gated; Ben signs in before it resolves.
+    // Ann's owed entry is recorded under Ann (with named node REEDS), while Ben sees/writes/owes nothing.
+    world(MARSH);
+    const view = await strip();
+    drive.nextPut("silent");
+    await press("Save state");
+    const firstAsk = await form();
+    fireEvent.change(within(firstAsk).getByLabelText("Place"), {
+      target: {
+        value: within(firstAsk).getByRole<HTMLOptionElement>("option", { name: /marsh/i }).value,
+      },
+    });
+    await within(firstAsk).findByText("Reed beds");
+    fireEvent.change(within(firstAsk).getByLabelText("State name"), {
+      target: { value: "ResentDawn" },
+    });
+    await press("Save state", firstAsk);
+    await screen.findByText(/Did “ResentDawn” reach Marsh watch\?/);
+    drive.setSilent(false);
+    drive.emptyQueue();
+
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let markPut!: () => void;
+    const enteredPut = new Promise<void>((resolve) => {
+      markPut = resolve;
+    });
+    let gatedPut = false;
+    const orig = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" && !gatedPut) {
+          gatedPut = true;
+          markPut();
+          await putGate;
+        }
+        return orig(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    await press("Send again");
+    await enteredPut;
+    act(() => setPrincipalForTest("ben"));
+    releasePut();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const resentPath = Object.keys(drive.states("marshwatch"))[0];
+    expect(resentPath).toBeDefined();
+    const resentId = drive.idAt("marshwatch", resentPath ?? "") ?? "";
+    expect(screen.queryByText(/ResentDawn/)).toBeNull();
+    expect(Object.keys(drive.files("marshwatch")).some((path) => path.endsWith(".panel.md"))).toBe(
+      false,
+    );
+    expect(nodeOf("ResentDawn")).toBeUndefined();
+    const { owedOf } = await import("@/lib/stores/a2ui/nodes-owed");
+    expect(owedOf(resentId)).toBeUndefined();
+    act(() => setPrincipalForTest("ann"));
+    expect(owedOf(resentId)).toMatchObject({ entry: resentId, about: [REEDS] });
+    view.unmount();
+
+    // 2) onSubmit returning "unknown" after Ann -> Ben switch: tell()'s entry guard suppresses sayLate() toast to Ben.
+    setPrincipalForTest("ann");
+    resetPanelsStoreForTest();
+    forgetFoldersForTest();
+    forgetSavesForTest();
+    forgetSaidForTest();
+    forgetQueuedNodesForTest();
+    forgetFollowUpsForTest();
+    writeCookie("keeper_a2ui_save_place=; path=/; max-age=0");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+    world(MARSH);
+    drive.nextPut("silent");
+    let releaseLost!: () => void;
+    const lostGate = new Promise<void>((resolve) => {
+      releaseLost = resolve;
+    });
+    let markLost!: () => void;
+    const enteredLost = new Promise<void>((resolve) => {
+      markLost = resolve;
+    });
+    let gatedLost = false;
+    const orig2 = graph.client.call.bind(graph.client);
+    resetCoreClientForTest({
+      ...graph.client,
+      call: async (op: string, input: unknown) => {
+        if (op === "files.put" && !gatedLost) {
+          gatedLost = true;
+          markLost();
+          await lostGate;
+        }
+        return orig2(op as never, input as never);
+      },
+    } as typeof graph.client);
+
+    await strip();
+    await press("Save state");
+    const lostForm = await form();
+    fireEvent.change(within(lostForm).getByLabelText("Place"), {
+      target: {
+        value: within(lostForm).getByRole<HTMLOptionElement>("option", { name: /marsh/i }).value,
+      },
+    });
+    await within(lostForm).findByText("Reed beds");
+    fireEvent.change(within(lostForm).getByLabelText("State name"), {
+      target: { value: "LostDawn" },
+    });
+    await press("Save state", lostForm);
+    await enteredLost;
+    act(() => setPrincipalForTest("ben"));
+    releaseLost();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.queryByText(/LostDawn/)).toBeNull();
+    expect(screen.queryByText(/Did “LostDawn” reach Marsh watch\?/)).toBeNull();
   });
 });

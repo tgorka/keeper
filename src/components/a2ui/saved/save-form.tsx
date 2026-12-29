@@ -258,7 +258,7 @@ export function SaveForm({
     );
   };
 
-  /** Says what became of a file that was sent. */
+  /** Says what became of a file that was sent. Entry guard protects `onSubmit`'s `"unknown"` branch after a switch. */
   const tell = async (end: SaveEnd, why: string | null, owner: Owner) => {
     if (!owner.still()) return;
     if (end.kind === "unknown") {
@@ -324,6 +324,11 @@ export function SaveForm({
       if (alive.current) await question(not, owner);
       else sayLate(not);
       return;
+    }
+    // Record owed node under whoever initiated Send again before giving up on a principal switch.
+    if (end.kind !== "unknown" && end.place.hasGraph) {
+      const entry = end.kind === "saved" ? end.state.id : end.entry;
+      if (entry !== null) oweNode(entry, end.about, { principal: owner.principal });
     }
     if (!owner.still()) return;
     if (end.kind !== "unknown") return tell(end, null, owner);
