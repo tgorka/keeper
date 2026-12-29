@@ -76,7 +76,7 @@ use crate::live_tree::{LiveTree, Named};
 use crate::local::store::FolderId;
 use crate::local::{Row, Seen, Unbound, DOMAIN_WIDE};
 use crate::queue::PendingOp;
-use crate::tree::Folders;
+use crate::tree::{FileListState, Folders};
 use crate::{Dropped, Files, FilesError, PutOutcome, Target};
 
 /// Tier 2's quiescence window when nothing shortens it: `keeper-sync`'s
@@ -105,6 +105,12 @@ pub const PAUSED_SENTENCE: &str =
 /// A folder at the path, but not the one chosen.
 pub const FOREIGN_SENTENCE: &str =
     "This is not the folder keeper was given. Nothing in it is sent until you choose it again.";
+/// The drive's file list is still arriving from the server (first pull or in parts).
+pub const LIST_ARRIVING_SENTENCE: &str =
+    "This drive's file list is still arriving from the server. Nothing in this folder is sent until it is here.";
+/// The server is not sending the drive's file list (revoked, failed, or ungranted).
+pub const LIST_UNAVAILABLE_SENTENCE: &str =
+    "The server is not sending this drive's file list. Nothing in this folder is sent until it does.";
 /// A folder moved to another drive above the bound.
 pub const MOVED_AS_NEW_SENTENCE: &str = "This folder moved to another drive as new files.";
 /// A file here that another version of it, which waits already, goes before.
@@ -1481,9 +1487,18 @@ pub(crate) enum Went {
     Accepted,
     /// It did not go. Nothing is deleted in a pass that could not send what it found.
     Not,
+    /// The drive's file list became unavailable or partial before or during the put.
+    ListUnavailable,
     /// It waits for its turn behind another version of itself, for as long as that one
     /// is stuck: it holds back nothing else. With what it holds, where that is known.
     Waits(Option<String>),
+}
+
+fn list_warning(state: FileListState) -> &'static str {
+    match state {
+        FileListState::Arriving => LIST_ARRIVING_SENTENCE,
+        FileListState::Unavailable | FileListState::Whole => LIST_UNAVAILABLE_SENTENCE,
+    }
 }
 
 /// What a sent change came to.
@@ -1532,6 +1547,10 @@ pub(crate) struct Seam {
     pub(crate) after_walk: Option<Hook>,
     /// Runs after the scans, before the first batch is sent.
     pub(crate) before_send: Option<Hook>,
+    /// Runs before each `put_one` upload in write-back.
+    pub(crate) before_put: Option<Hook>,
+    /// Runs before each `deletes` batch in write-back.
+    pub(crate) before_delete: Option<Hook>,
     /// Runs before a file steps aside for another, and after it did, before
     /// that is recorded (D-100).
     pub(crate) before_aside: Option<Hook>,
@@ -2013,10 +2032,15 @@ impl Files {
         let mut paused: Vec<(String, Unbound)> = Vec::new();
         // Drives whose files are still looked at after a stop: nothing is planned for them.
         let mut looked_at: Vec<String> = Vec::new();
+        let mut held_list: Vec<(String, FileListState)> = Vec::new();
         // Every bound folder walked whole: only then does a pass learn
         // that nothing this device had is missing from a disk.
         let mut whole = true;
         let mut walked = Vec::new();
+        // Every bound drive of the domain has its whole file list here:
+        // while any bound drive awaits its list, a vanished file in another
+        // drive may have moved into that drive, so no delete is sent.
+        let mut all_drives_listed = true;
         for row in self.local.drives()? {
             let Some(folder) = row.folder.clone() else {
                 continue;
@@ -2035,6 +2059,14 @@ impl Files {
                     continue;
                 }
             };
+            // Judged by half a list, a folder is full of new files.
+            let list_state = self.file_list_state(&row.drive)?;
+            if list_state != FileListState::Whole {
+                whole = false;
+                all_drives_listed = false;
+                held_list.push((row.drive, list_state));
+                continue;
+            }
             let volume = self.volume_of(&row.drive, &folder)?;
             if volume == Volume::Unproven && self.local.is_unwalked(&row.drive)?
                 || !self.may_walk(&row.drive)?
@@ -2046,6 +2078,11 @@ impl Files {
                 Ok(tree) => tree,
                 Err(FilesError::NotFound(_)) => {
                     whole = false;
+                    all_drives_listed = false;
+                    let list_state = self.file_list_state(&row.drive)?;
+                    if list_state != FileListState::Whole {
+                        held_list.push((row.drive, list_state));
+                    }
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -2136,6 +2173,20 @@ impl Files {
         if let Some(hook) = &self.seam.before_send {
             hook(self);
         }
+        // Each folder of a drive is read from the list as the walk comes to it, and the list may have
+        // been taken away meanwhile.
+        let mut listed = Vec::with_capacity(scans.len());
+        for scan in scans {
+            let list_state = self.file_list_state(&scan.drive)?;
+            if list_state != FileListState::Whole {
+                whole = false;
+                all_drives_listed = false;
+                held_list.push((scan.drive, list_state));
+            } else {
+                listed.push(scan);
+            }
+        }
+        let mut scans = listed;
         let mut sent_ok = true;
         let mut stirred = false;
         self.structure(&mut scans, &mut sent_ok, &mut stirred)?;
@@ -2148,6 +2199,12 @@ impl Files {
         }
         let mut puts = Vec::new();
         for scan in &mut scans {
+            if self.awaits_file_list(&scan.drive)? {
+                sent_ok = false;
+                all_drives_listed = false;
+                whole = false;
+                continue;
+            }
             let state = wb.state(&scan.drive, &scan.folder)?;
             let waited = std::mem::take(&mut state.waiting);
             puts.extend(self.settled_puts(scan, &mut state.gate, &waited, now, sent_ok)?);
@@ -2157,10 +2214,32 @@ impl Files {
             let Some(index) = scans.iter().position(|scan| scan.drive == item.drive) else {
                 continue;
             };
+            #[cfg(test)]
+            if let Some(hook) = &self.seam.before_put {
+                hook(self);
+            }
+            if !self.still_bound(&scans[index])? || self.awaits_file_list(&item.drive)? {
+                sent_ok = false;
+                all_drives_listed = false;
+                whole = false;
+                if let Some(state) = wb.drives.get_mut(&scans[index].drive) {
+                    state.gate.forget(&item.abs);
+                }
+                continue;
+            }
             let (abs, sample) = (item.abs.clone(), item.sample);
             let went = self.put_one(item, &mut scans[index].report, &cards)?;
             if matches!(went, Went::Accepted) {
                 stirred = true;
+                continue;
+            }
+            if matches!(went, Went::ListUnavailable) {
+                sent_ok = false;
+                all_drives_listed = false;
+                whole = false;
+                if let Some(state) = wb.drives.get_mut(&scans[index].drive) {
+                    state.gate.forget(&abs);
+                }
                 continue;
             }
             sent_ok &= matches!(went, Went::Waits(_));
@@ -2219,7 +2298,17 @@ impl Files {
             }
         }
         let settling = scans.iter().any(|scan| !scan.report.settling.is_empty());
-        if sent_ok && !settling {
+        let mut any_awaiting = !all_drives_listed;
+        if sent_ok && !settling && !any_awaiting {
+            for scan in &scans {
+                if self.awaits_file_list(&scan.drive)? {
+                    any_awaiting = true;
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if sent_ok && !settling && !any_awaiting {
             whole &= paused.is_empty();
             self.deletes(&mut scans, &mut stirred, &mut wb.holding, whole)?;
         }
@@ -2249,7 +2338,26 @@ impl Files {
                 ..DriveWriteBack::default()
             });
         }
+        for (drive, list_state) in held_list {
+            let mut card = WriteBackVm::empty(&self.at.domain, &drive);
+            card.warning = Some(list_warning(list_state).to_owned());
+            cards.insert(drive.clone(), card);
+            report.drives.push(DriveWriteBack {
+                drive,
+                paused: true,
+                ..DriveWriteBack::default()
+            });
+        }
         for mut scan in scans {
+            let list_state = self.file_list_state(&scan.drive)?;
+            if list_state != FileListState::Whole {
+                let mut card = WriteBackVm::empty(&self.at.domain, &scan.drive);
+                card.warning = Some(list_warning(list_state).to_owned());
+                cards.insert(scan.drive.clone(), card);
+                scan.report.paused = true;
+                report.drives.push(scan.report);
+                continue;
+            }
             scan.report.conflicts = scan.conflict_copies();
             let mut card = WriteBackVm::empty(&self.at.domain, &scan.drive);
             card.problems.clone_from(&scan.report.problems);
@@ -2293,6 +2401,9 @@ impl Files {
         let mut held = Vec::new();
         for row in self.local.drives()? {
             if row.drive == DOMAIN_WIDE || only.is_some_and(|only| only != row.drive) {
+                continue;
+            }
+            if self.awaits_file_list(&row.drive)? {
                 continue;
             }
             self.follow_places(&row.drive)?;
@@ -2342,6 +2453,9 @@ impl Files {
                         continue;
                     };
                     if entry.lifecycle != Lifecycle::Live {
+                        if self.awaits_file_list(&row.drive)? {
+                            break;
+                        }
                         if entry.content_id.as_deref() == Some(seen.content_id.as_str())
                             && !waiting.replaces.contains_key(&entry.id)
                         {
@@ -2412,6 +2526,9 @@ impl Files {
                         };
                         (folder.to_path_buf(), dest_root, generation.clone())
                     } else {
+                        if self.awaits_file_list(&moved.drive)? {
+                            continue;
+                        }
                         let Some(dest_folder) =
                             self.local.drive(&moved.drive)?.and_then(|d| d.folder)
                         else {
@@ -3200,6 +3317,9 @@ impl Files {
         sample: Option<&FileSample>,
         foreign: bool,
     ) -> Result<bool, FilesError> {
+        if !foreign && self.awaits_file_list(&seen.drive)? {
+            return Ok(false);
+        }
         let entry = if foreign {
             None
         } else {
@@ -3757,11 +3877,12 @@ impl Files {
             }
             let batch: Vec<Planned> = ops.drain(..take).collect();
             // A move removes an entry from where it was: only while every
-            // folder this batch read is still the one walked.
+            // folder this batch read is still the one walked and its drive's
+            // file list is still whole.
             let mut stale = false;
             for index in batch.iter().flat_map(|planned| planned.after.scans()) {
                 if let Some(scan) = scans.get(index) {
-                    stale |= !self.still_bound(scan)?;
+                    stale |= !self.still_bound(scan)? || self.awaits_file_list(&scan.drive)?;
                 }
             }
             if stale {
@@ -4316,6 +4437,9 @@ impl Files {
             as_copy,
             content_id,
         } = item;
+        if self.awaits_file_list(&drive)? {
+            return Ok(Went::ListUnavailable);
+        }
         let content = content_id.as_deref();
         let planned = match &entry {
             Some(entry) if as_copy => self
@@ -4339,6 +4463,7 @@ impl Files {
         }
         let (drive, op, conflict_of) = match planned {
             Ok(planned) => planned,
+            Err(FilesError::NoFileList(_)) => return Ok(Went::ListUnavailable),
             Err(error) => {
                 tracing::warn!(%error, "files: a put could not be planned");
                 report
@@ -4395,6 +4520,9 @@ impl Files {
                 sentence: UPLOADING_SENTENCE.to_owned(),
             });
         };
+        if self.awaits_file_list(&drive)? {
+            return Ok(Went::ListUnavailable);
+        }
         let put = if as_copy {
             self.put_planned_copy(
                 &abs,
@@ -4418,6 +4546,7 @@ impl Files {
         };
         let put = match put {
             Ok(put) => put,
+            Err(FilesError::NoFileList(_)) => return Ok(Went::ListUnavailable),
             Err(FilesError::Changed { waiting: true, .. } | FilesError::Exists(_)) => {
                 return Ok(after_a_save(report));
             }
@@ -4591,6 +4720,9 @@ impl Files {
         entry: &Entry,
         aside: Option<String>,
     ) -> Result<(PendingOp, Option<String>), FilesError> {
+        if self.awaits_file_list_key(&entry.drive_key)? {
+            return Err(self.no_file_list_key(&entry.drive_key));
+        }
         let replace = |expected_revision: String| PendingOp::Replace {
             entry_id: entry.id.clone(),
             expected_revision,
@@ -4659,7 +4791,7 @@ impl Files {
         scans: &mut [Scan<'_>],
         stirred: &mut bool,
         holding: &mut Holding,
-        whole: bool,
+        mut whole: bool,
     ) -> Result<(), FilesError> {
         let waiting = self.waiting_places()?;
         let ids_of: Vec<Vec<Identity>> = scans
@@ -4715,8 +4847,16 @@ impl Files {
                 ));
             }
         }
+        let drive_keys: Vec<String> = scans
+            .iter()
+            .map(|scan| keeper_files_api::ids::drive_key(&self.at.domain, &scan.drive))
+            .collect();
         let mut gone: HashSet<Identity> = HashSet::new();
         for (scan, ids) in scans.iter_mut().zip(&ids_of) {
+            if self.awaits_file_list(&scan.drive)? {
+                whole = false;
+                continue;
+            }
             let mut ops: Vec<(WireOp, String, Option<Identity>)> = Vec::new();
             let mut ids_gone: HashSet<String> = HashSet::new();
             for (vanished, id) in scan.vanished.iter().zip(ids) {
@@ -4753,7 +4893,15 @@ impl Files {
                 }
                 // Moved elsewhere since the drive was read: a deletion never
                 // overrides that either.
-                let (drive, path) = self.path_of(&entry)?;
+                let (drive, path) = match self.path_of(&entry) {
+                    Ok(place) => place,
+                    Err(FilesError::Row(_)) if self.awaits_file_list(&scan.drive)? => {
+                        whole = false;
+                        ops.clear();
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if drive != scan.drive || fold_path(&path) != fold_path(&vanished.seen.path) {
                     continue;
                 }
@@ -4793,9 +4941,22 @@ impl Files {
                 }
             }
             for batch in ops.chunks(CHANGE_LIMIT) {
+                #[cfg(test)]
+                if let Some(hook) = &self.seam.before_delete {
+                    hook(self);
+                }
                 // Absence licenses a delete only while the folder is still
-                // the one walked: a scan older than the binding is dropped.
-                if !self.still_bound(scan)? {
+                // the one walked and every bound drive's list is still whole:
+                // a scan older than either is dropped.
+                let granted = self
+                    .source
+                    .replica
+                    .granted("files_entries", crate::DRIVE_VARIABLE)?;
+                let all_listed = drive_keys
+                    .iter()
+                    .all(|key| granted.iter().any(|unit| unit == key));
+                if !self.still_bound(scan)? || !all_listed {
+                    whole = false;
                     break;
                 }
                 match self.send_change(batch.iter().map(|(op, _, _)| op.clone()).collect())? {

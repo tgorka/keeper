@@ -282,6 +282,19 @@ impl Files {
     ///
     /// Any error of the flush (a domain the person left, an unreadable queue).
     pub fn sync_now(&self, write_back: bool) -> Result<SyncNowVm, FilesError> {
+        let mut rearmed = false;
+        for drive in self.person_drives()? {
+            if self.file_list_state(&drive.name)? == crate::tree::FileListState::Unavailable {
+                let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
+                self.source
+                    .replica
+                    .subscribe(keeper_ports::Unit::of(crate::DRIVE_VARIABLE, &key))?;
+                rearmed = true;
+            }
+        }
+        if rearmed {
+            self.source.replica.sync_now();
+        }
         let reports = self.flush_for_sync(true)?;
         let tally = tally(&reports);
         let state = self.source.replica.state();
@@ -320,12 +333,73 @@ impl Files {
     ) -> Result<DomainSyncVm, FilesError> {
         let drives = self.person_drives()?;
         let arriving = self.drives_pending(&drives)?;
+        let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
+        let window = self.source.replica.window_state(&base)?;
+        let revoked = self.source.replica.revoked_units(&base)?;
         let queue = queue_vm(&self.pending()?);
         let mut out = Vec::with_capacity(drives.len());
         for drive in &drives {
             let mut card = self.drive_card(&drive.name)?;
             card.write_back = write_back(&drive.name);
-            out.push(drive_vm(card, arriving.contains(&drive.name)));
+            let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
+            let is_list_warning = |warning: Option<&str>| {
+                matches!(
+                    warning,
+                    Some(
+                        crate::writeback::LIST_ARRIVING_SENTENCE
+                            | crate::writeback::LIST_UNAVAILABLE_SENTENCE
+                    )
+                )
+            };
+            let is_arriving = match self.file_list_state(&drive.name)? {
+                crate::tree::FileListState::Whole => {
+                    if let Some(wb) = card.write_back.as_mut() {
+                        if is_list_warning(wb.warning.as_deref()) {
+                            wb.warning = None;
+                        }
+                    }
+                    false
+                }
+                crate::tree::FileListState::Arriving => {
+                    if let Some(wb) = card.write_back.as_mut() {
+                        if is_list_warning(wb.warning.as_deref()) {
+                            wb.warning = None;
+                        }
+                    }
+                    true
+                }
+                crate::tree::FileListState::Unavailable => {
+                    let wb_unavailable = card
+                        .write_back
+                        .as_ref()
+                        .and_then(|wb| wb.warning.as_deref())
+                        == Some(crate::writeback::LIST_UNAVAILABLE_SENTENCE);
+                    let not_subscribed_yet = !wb_unavailable
+                        && window.units.is_empty()
+                        && !revoked.iter().any(|unit| unit == &key)
+                        && arriving.contains(&drive.name);
+                    if not_subscribed_yet {
+                        if let Some(wb) = card.write_back.as_mut() {
+                            if is_list_warning(wb.warning.as_deref()) {
+                                wb.warning = None;
+                            }
+                        }
+                        true
+                    } else {
+                        if card.warning.is_none()
+                            && card
+                                .write_back
+                                .as_ref()
+                                .is_none_or(|wb| wb.warning.is_none())
+                        {
+                            card.warning =
+                                Some(crate::writeback::LIST_UNAVAILABLE_SENTENCE.to_owned());
+                        }
+                        false
+                    }
+                }
+            };
+            out.push(drive_vm(card, is_arriving));
         }
         let mut vm = domain_vm(&self.at.domain, display_name, writes, link, None);
         vm.no_drive = out.is_empty().then(|| DOMAIN_NO_DRIVE_SENTENCE.to_owned());

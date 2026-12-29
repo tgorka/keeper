@@ -4432,6 +4432,9 @@ fn lesser_forwards_is_behind_from_inner_replica() {
         ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
             self.inner.granted(table, variable)
         }
+        fn awaited(&self, unit: &keeper_ports::Unit) -> Result<bool, keeper_ports::ReplicaError> {
+            self.inner.awaited(unit)
+        }
         fn revoked_units(
             &self,
             base: &keeper_ports::WindowBase,
