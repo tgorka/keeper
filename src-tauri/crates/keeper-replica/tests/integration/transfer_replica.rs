@@ -184,3 +184,93 @@ fn a_row_committed_while_a_part_upload_is_held_open_still_completes_its_sync_rou
     replica.close();
     replica.join();
 }
+
+/// Uploading a large file in parts runs beside the replica's sync loop, so it does not keep
+/// callers waiting for the drive to settle.
+#[test]
+fn a_large_upload_held_open_does_not_leave_the_copy_behind() {
+    let (port, seen) = keeper_testkit::blob_server(Vec::new());
+    let replica_dir = tempfile::tempdir().expect("replica tempdir");
+    let replica_path = replica_dir.path().join("alpha.sqlite");
+    let replica = SyncularReplica::open(ReplicaSpec {
+        database: "alpha".to_owned(),
+        path: replica_path.clone(),
+        client_id: Some("ana.dev".to_owned()),
+        link: Some(Link {
+            base_url: format!("http://127.0.0.1:{port}/alpha"),
+            token: "0123456789abcdef".to_owned(),
+            store: StoreSlot::default(),
+        }),
+        units: Vec::new(),
+        watch_presence: None,
+    })
+    .expect("opens linked replica");
+    keeper_testkit::bootstrapped(&replica_path);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (replica.arrears().behind || replica.arrears().asking) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !replica.arrears().behind && !replica.arrears().asking,
+        "replica should settle before upload starts: {:?}",
+        replica.arrears()
+    );
+
+    let s = StandIn::start("alpha");
+    let work_dir = tempfile::tempdir().expect("work tempdir");
+    let plan_dir = work_dir.path().join("plans");
+    std::fs::create_dir_all(&plan_dir).expect("create plan dir");
+    let transfer = make_transfer(&s, plan_dir);
+
+    let payload = xorshift_bytes(10 * 64 * 1024 + 1000);
+    let src = work_dir.path().join("recording.bin");
+    std::fs::write(&src, &payload).expect("write payload");
+
+    let hold = s.hold_next_part();
+    let upload_path = src.clone();
+    let uploader = std::thread::spawn(move || {
+        transfer.upload(&upload_path, Some("application/octet-stream"), &mut |_| {})
+    });
+
+    assert!(
+        hold.wait_held(Duration::from_secs(10)),
+        "part upload should be held open"
+    );
+    assert!(
+        !replica.arrears().behind,
+        "a held multi-part upload must not leave the copy behind: {:?}",
+        replica.arrears()
+    );
+
+    let commit = replica.mutate(vec![message("m-2")]).expect("commits row");
+    replica.sync_now();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while keeper_testkit::pushes_of(&seen, &commit).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!keeper_testkit::pushes_of(&seen, &commit).is_empty());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while replica.arrears().behind && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !replica.arrears().behind,
+        "the copy must stay whole while the recording upload is still held open: {:?}",
+        replica.arrears()
+    );
+
+    hold.release();
+    let uploaded = uploader
+        .join()
+        .expect("upload thread panicked")
+        .expect("upload succeeds");
+    assert_eq!(
+        s.object(&uploaded.content_id).as_deref(),
+        Some(payload.as_slice())
+    );
+
+    replica.close();
+    replica.join();
+}

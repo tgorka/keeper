@@ -48,7 +48,8 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 pub use dispatch::{
-    with_context, ContextCall, ContextOperation, Dispatch, Launcher, Stream, CONTEXT_OPERATIONS,
+    with_context, ContextCall, ContextOperation, Dispatch, Launcher, NoContext, Stream,
+    CONTEXT_OPERATIONS,
 };
 pub use keeper_runtime::WireDispatcher;
 #[cfg(target_os = "linux")]

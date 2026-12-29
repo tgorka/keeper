@@ -26,7 +26,8 @@ details?: AgentMessageDetailsVm,
  */
 attachments?: Array<AgentAttachmentVm>, 
 /**
- * A quiet line keeper says under this device's message: the note the
- * person was in was not sent with it (contract § 9.1a).
+ * A quiet line keeper says under this device's message: why a plain
+ * message was refused, or that the note the person was in was not sent
+ * with it (contract § 9.1a).
  */
 note?: string, };

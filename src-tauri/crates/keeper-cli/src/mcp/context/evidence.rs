@@ -1,6 +1,6 @@
 //! Restricted, launcher-selected discovery. The caller can neither choose a
 //! domain nor introduce a source, an encoder or a grant into the result.
-use super::{object, ContextDoor, Surface};
+use super::{object, ContextDoor, ContextError, Surface};
 use keeper_files_api::{
     catalogue::{ContextCheckAnswer, DomainTarget, EvidenceInput, ReleaseInput},
     evidence::{
@@ -223,15 +223,19 @@ fn accepts(surface: &Surface, input: &EvidenceInput, p: &Packet) -> bool {
 }
 
 impl ContextDoor {
-    pub(super) async fn evidence(&self, call: CallToolRequestParams) -> Option<CallToolResult> {
-        self.evidence_request(parse(call)?, None).await
+    pub(super) async fn evidence(
+        &self,
+        call: CallToolRequestParams,
+    ) -> Result<CallToolResult, ContextError> {
+        let request = parse(call).ok_or(ContextError::Unavailable)?;
+        self.evidence_request(request, None).await
     }
 
     pub(super) async fn evidence_request(
         &self,
         request: Request,
         selection: Option<&keeper_files_api::live_view::Selection>,
-    ) -> Option<CallToolResult> {
+    ) -> Result<CallToolResult, ContextError> {
         let input = EvidenceInput {
             target: DomainTarget {
                 server: self.server.as_str().to_owned(),
@@ -244,20 +248,29 @@ impl ContextDoor {
             .bound_call("files.context_evidence", json!(input))
             .await?;
         // Bound untrusted data before cloning it or building both MCP copies.
-        if serde_json::to_vec(&row).ok()?.len() > input.request.budget().min(MAX_BUDGET) as usize {
-            return None;
+        if serde_json::to_vec(&row)
+            .map_err(|_| ContextError::Unavailable)?
+            .len()
+            > input.request.budget().min(MAX_BUDGET) as usize
+        {
+            return Err(ContextError::Unavailable);
         }
-        let packet: Packet = serde_json::from_value(row.clone()).ok()?;
-        if serde_json::to_value(&packet).ok()? != row
+        let packet: Packet =
+            serde_json::from_value(row.clone()).map_err(|_| ContextError::Unavailable)?;
+        if serde_json::to_value(&packet).map_err(|_| ContextError::Unavailable)? != row
             || !accepts(&self.binding.surface, &input, &packet)
             || (self.binding.surface == Surface::View
                 && !selection.is_some_and(|s| super::live_view::covers(s, &packet)))
         {
-            return None;
+            return Err(ContextError::Unavailable);
         }
         let result = CallToolResult::structured(row);
-        if serde_json::to_vec(&result).ok()?.len() > packet.budget as usize {
-            return None;
+        if serde_json::to_vec(&result)
+            .map_err(|_| ContextError::Unavailable)?
+            .len()
+            > packet.budget as usize
+        {
+            return Err(ContextError::Unavailable);
         }
         let release = ReleaseInput {
             target: input.target,
@@ -267,7 +280,11 @@ impl ContextDoor {
         let answer = self
             .bound_call("files.context_release", json!(release))
             .await?;
-        ContextCheckAnswer::positive(&answer).then_some(result)
+        if ContextCheckAnswer::positive(&answer) {
+            Ok(result)
+        } else {
+            Err(ContextError::Unavailable)
+        }
     }
 }
 

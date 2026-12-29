@@ -469,6 +469,113 @@ fn a_copy_a_put_waits_to_send_stays_until_the_drive_has_it() {
     assert!(!Path::new(&copy).exists());
 }
 
+/// A picked copy whose put is laid by when its drive is left is NOT swept away while the drive is
+/// away — even when another open drive already holds the same bytes — and arrives once on rejoin.
+#[test]
+fn a_picked_copy_waiting_for_a_left_drive_stays_until_it_is_back() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    let first = pick(&dev, &picked, "first.txt", b"same");
+    upload(&dev, &picked, &[first]);
+
+    // Another drive on this device already holds the same bytes, so `settle` would delete the copy
+    // if `Wanted` did not read laid-by queues too.
+    let other = device(&world);
+    dev.replica.set_online(false);
+    world.store.set_reachable(false);
+    let copy = pick(&dev, &picked, "a.txt", b"same");
+    let run = upload(&dev, &picked, std::slice::from_ref(&copy));
+    assert_eq!(run.waiting, 1);
+
+    let layout = Layout::under(dev.state.path());
+    keeper_files::local::leave(&layout, SERVER_URL, DOMAIN).expect("left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER_URL, DOMAIN),
+        1
+    );
+    assert!(!layout.queue_file.exists());
+
+    // Even with a stray macOS `.DS_Store` regular file inside `laid-by/` and `other` holding the
+    // same content, `picked.settle` keeps the copy because the laid-by queue under `dev.state`
+    // still names it.
+    fs::write(dev.state.path().join("laid-by").join(".DS_Store"), b"mac").expect("ds_store");
+    world.store.set_reachable(true);
+    let states = [dev.state.path().to_path_buf()];
+    let left = picked.settle(picked.left(), std::slice::from_ref(&other.files), &states);
+    assert_eq!(left.len(), 1);
+    assert!(
+        !left[0].waits,
+        "left drive is not open, so copy is not waiting on an open domain"
+    );
+    let vm = left_vm(&left, None, false);
+    assert_eq!(vm.files.len(), 1);
+    assert!(
+        vm.files[0].ask.is_none(),
+        "laid-by put withholds the delete offer on the picked copy"
+    );
+    let copy_id = vm.files[0].id.clone();
+    let (still_kept, notice) = picked.delete_asked(
+        left,
+        std::slice::from_ref(&copy_id),
+        true,
+        std::slice::from_ref(&other.files),
+        &states,
+    );
+    assert_eq!(
+        still_kept.len(),
+        1,
+        "laid-by put keeps the picked copy even against delete_asked: {notice:?}"
+    );
+    assert_eq!(fs::read(&copy).expect("copy still on disk"), b"same");
+    let _ = fs::remove_file(dev.state.path().join("laid-by").join(".DS_Store"));
+
+    // Rejoin: the laid-by put returns, flushes once, and then `settle` removes the copy.
+    keeper_files::local::clear_left(&layout, SERVER_URL, DOMAIN).expect("rejoined");
+    dev.replica.set_online(true);
+    let slot = StoreSlot::default();
+    slot.set(
+        announced_store(
+            &world.store.server_url(),
+            DOMAIN,
+            world.store.token(),
+            Duration::from_secs(5),
+        )
+        .expect("store"),
+    );
+    let grants = Arc::new(
+        HttpGrants::new(
+            &world.store.base_url(),
+            world.store.token(),
+            Duration::from_secs(5),
+        )
+        .expect("grants"),
+    );
+    let transfer: Arc<dyn ScopedFileTransfer> = Arc::new(
+        StoreTransfer::new(
+            grants,
+            &world.store.base_url(),
+            slot,
+            TransferConfig::contract(dev.state.path().join("plans")),
+        )
+        .expect("transfer"),
+    );
+    let back = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        Some(transfer),
+        &layout,
+    )
+    .expect("reopen");
+    back.flush().expect("flush");
+    dev.replica.pull();
+    assert_eq!(content_at(&dev, "Docs/a.txt"), Some(sha(b"same")));
+    assert!(picked
+        .settle(picked.left(), std::slice::from_ref(&back), &states)
+        .is_empty());
+    assert!(!Path::new(&copy).exists());
+}
+
 #[test]
 fn a_copy_stays_while_the_server_does_not_say_it_has_it() {
     let world = World::new();

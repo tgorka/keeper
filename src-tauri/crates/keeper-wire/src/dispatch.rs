@@ -177,7 +177,31 @@ impl Dispatch for WireDispatcher {
 
 /// The optional session has no access to the wire transport or device credentials.
 /// Its owner supplies a fresh closure for every admitted connection.
-pub type ContextCall = Box<dyn FnMut(&str, Value) -> Option<Value> + Send>;
+pub type ContextCall = Box<dyn FnMut(&str, Value) -> Result<Value, NoContext> + Send>;
+
+/// Why the context session gives no answer. It says nothing else of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoContext {
+    /// This device does not hold yet all that the server has told it of the drive,
+    /// or the snapshot is older than what is private by now.
+    StillFetching,
+    Unavailable,
+}
+
+impl From<NoContext> for OpError {
+    fn from(why: NoContext) -> Self {
+        let code = keeper_runtime_api::ErrorCode::Unavailable;
+        match why {
+            NoContext::StillFetching => {
+                let reason = keeper_runtime::reason::STILL_FETCHING;
+                OpError::new(code, reason, reason)
+            }
+            NoContext::Unavailable => {
+                OpError::new(code, "context_unavailable", "Context unavailable")
+            }
+        }
+    }
+}
 type Factory = std::sync::Arc<dyn Fn() -> ContextCall + Send + Sync>;
 struct ContextDispatch {
     base: std::sync::Arc<dyn Dispatch>,
@@ -335,20 +359,13 @@ impl Dispatch for ContextDispatch {
         let op = operation.to_owned();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let session = peer?;
-                let mut call = session.lock().ok()?;
+                let session = peer.ok_or(NoContext::Unavailable)?;
+                let mut call = session.lock().map_err(|_| NoContext::Unavailable)?;
                 call(&op, input)
             })
             .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| {
-                OpError::new(
-                    keeper_runtime_api::ErrorCode::Unavailable,
-                    "context_unavailable",
-                    "Context unavailable",
-                )
-            })
+            .unwrap_or(Err(NoContext::Unavailable))
+            .map_err(OpError::from)
         })
     }
 }
@@ -413,7 +430,9 @@ mod context_tests {
     #[tokio::test]
     async fn the_context_session_hands_a_conversation_on() {
         let base = Arc::new(Told::default());
-        let wrapped = with_context(base.clone(), || Box::new(|_, _| None));
+        let wrapped = with_context(base.clone(), || {
+            Box::new(|_, _| Err(NoContext::Unavailable))
+        });
         let connection = wrapped.connection().expect("a session of its own");
         for one in [Some("thread-1"), None] {
             let told = one.map(Arc::from);

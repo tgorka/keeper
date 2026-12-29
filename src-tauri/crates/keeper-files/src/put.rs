@@ -1359,10 +1359,20 @@ impl Files {
         {
             return Ok(());
         }
+        // Read `laid-by/` BEFORE active `files-queue.json`: `give_back` writes active
+        // `files-queue.json` before unlinking `laid-by/<hash>/files-queue.json`, so reading
+        // `laid-by/` first guarantees a put moving back into the active queue is seen by at
+        // least one of the two reads.
+        let laid = crate::local::laid_by::LaidBy::of_store(&self.layout, &self.local);
+        let laid_waiting = laid.load_laid_queue();
         let waiting = self.queue.load_raw()?;
-        for copy in &last_copies {
-            if !waiting.iter().any(|put| put.as_copy() == *copy) {
-                self.local.forget_last_copy(copy)?;
+        if let Ok(laid_waiting) = laid_waiting {
+            for copy in &last_copies {
+                if !waiting.iter().any(|put| put.as_copy() == *copy)
+                    && !laid_waiting.iter().any(|put| put.as_copy() == *copy)
+                {
+                    self.local.forget_last_copy(copy)?;
+                }
             }
         }
         let is_in = |id: &str| waiting.iter().any(|put| put.request_id == id);
@@ -1681,13 +1691,13 @@ impl Files {
                                 }
                                 Ok(false) => {
                                     if matches!(self.membership.is_held(), Ok(false)) {
-                                        let _ = crate::queue::Queue::release_handoff(&handoff);
+                                        self.let_go_of_handoff(&handoff);
                                     }
                                     return Ok(Recovered::Held);
                                 }
                                 Err(error) => {
                                     if matches!(self.membership.is_held(), Ok(false)) {
-                                        let _ = crate::queue::Queue::release_handoff(&handoff);
+                                        self.let_go_of_handoff(&handoff);
                                     }
                                     return Err(error);
                                 }
@@ -1708,13 +1718,13 @@ impl Files {
                     Ok(true) => {}
                     Ok(false) => {
                         if matches!(self.membership.is_held(), Ok(false)) {
-                            let _ = crate::queue::Queue::release_handoff(&handoff);
+                            self.let_go_of_handoff(&handoff);
                         }
                         return Ok(Recovered::Held);
                     }
                     Err(error) => {
                         if matches!(self.membership.is_held(), Ok(false)) {
-                            let _ = crate::queue::Queue::release_handoff(&handoff);
+                            self.let_go_of_handoff(&handoff);
                         }
                         return Err(error);
                     }
@@ -1736,6 +1746,38 @@ impl Files {
         }
     }
 
+    /// The domain was left: the handoff goes with the put it is of. One whose put still waits in the
+    /// queue is that put's, and is laid by with it or was given back with it; one whose put was
+    /// already laid by goes beside it there; nobody needs another.
+    fn let_go_of_handoff(&self, handoff: &Path) {
+        let Ok(_lock) = crate::queue::lock_queue_file(&self.layout.queue_file) else {
+            return;
+        };
+        let queue = crate::queue::Queue::new(self.layout.queue_file.clone());
+        let Ok(waiting) = queue.load_raw() else {
+            return;
+        };
+        let handoff_abs = crate::local::laid_by::abs_or_self(handoff);
+        let is_its = |put: &Pending| {
+            crate::local::laid_by::abs_or_self(&queue.handoff(&put.request_id)) == handoff_abs
+        };
+        if waiting.iter().any(is_its) {
+            return;
+        }
+        let laid_by =
+            crate::local::laid_by::LaidBy::of_store(&self.layout, self.membership.local());
+        match laid_by.has_put_for_handoff(handoff) {
+            Ok(true) => {
+                let _ = self.membership.local().clear_ended_whole();
+                let _ = laid_by.take_handoff(handoff);
+            }
+            Ok(false) => {
+                let _ = crate::queue::Queue::release_handoff(handoff);
+            }
+            Err(_) => {}
+        }
+    }
+
     /// Verify `self.membership` is still held at its original generation. If the domain departed
     /// (`Ok(false)`), clean up both `handoff` and `req_lock` and fail closed; if the membership
     /// check itself fails transiently (`Err`), fail closed without deleting `handoff`.
@@ -1747,7 +1789,7 @@ impl Files {
         match self.membership.is_held() {
             Ok(true) => Ok(req_lock),
             Ok(false) => {
-                let _ = crate::queue::Queue::release_handoff(handoff);
+                self.let_go_of_handoff(handoff);
                 req_lock.remove();
                 Err(FilesError::Storage("the domain was left".into()))
             }
@@ -1758,7 +1800,7 @@ impl Files {
     /// Clean up both `handoff` and `req_lock` when the domain has confirmed departure.
     fn cleanup_if_departed(&self, handoff: &Path, req_lock: crate::queue::RequestLock) {
         if matches!(self.membership.is_held(), Ok(false)) {
-            let _ = crate::queue::Queue::release_handoff(handoff);
+            self.let_go_of_handoff(handoff);
             req_lock.remove();
         }
     }

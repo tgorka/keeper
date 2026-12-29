@@ -482,6 +482,11 @@ impl LocalStore {
         &self.domain
     }
 
+    /// The server its domain is of.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
     /// How often the domain was left on this device, by whichever process.
     pub(crate) fn departures(&self) -> Result<i64, FilesError> {
         departures(&*self.conn()?, &self.departures_key()).map_err(db_err)
@@ -600,7 +605,7 @@ impl LocalStore {
     /// Record that the full directory purge for departure generation `expected` finished.
     /// Clears the marker and deletes this domain's local ownership rows only if `purge_pending`
     /// still names `expected`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "module"))]
     pub(crate) fn clear_purge_pending(&self, expected: i64) -> Result<(), FilesError> {
         self.finish_purge_rows(expected).map(|_| ())
     }
@@ -690,6 +695,7 @@ impl LocalStore {
             "stop_dirat",
             "held_id",
             "last_copy",
+            "server_had",
         ];
         for key in keys {
             let key = key.map_err(db_err)?;
@@ -890,6 +896,7 @@ impl LocalStore {
                 params![self.purge_key(), left.to_string()],
             )
             .map_err(db_err)?;
+            super::held::clear_ended_whole_tx(&tx)?;
             tx.commit().map_err(db_err)?;
             Ok(left)
         })
@@ -920,6 +927,7 @@ impl LocalStore {
                 params![self.fence_key(), left.to_string()],
             )
             .map_err(db_err)?;
+            super::held::clear_ended_whole_tx(&tx)?;
             tx.commit().map_err(db_err)?;
             Ok(left)
         })
@@ -1000,6 +1008,7 @@ impl LocalStore {
             format!("held_id:{}:{}:", self.server, self.domain),
             format!("last_copy:{}:{}:", self.server, self.domain),
             format!("own_save:{}:{}:", self.server, self.domain),
+            format!("server_had:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -1007,6 +1016,7 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
+        super::held::clear_ended_whole_tx(tx)?;
         Ok(())
     }
 
@@ -1969,8 +1979,10 @@ impl LocalStore {
     /// cut — at `generation`. In one transaction `generation` replaces any
     /// recorded one, the marker identity goes until
     /// [`Self::set_marker_identity`] records the new marker's, and `drive`'s
-    /// `seen` rows go (no delete follows from a baseline older than the
-    /// binding). `false`, changing nothing, when the binding is complete.
+    /// `seen` rows go except those backing active `unsure` entries so the
+    /// post-stop look still inspects them against disk (no delete follows from
+    /// a baseline older than the binding). `false`, changing nothing, when the
+    /// binding is complete.
     ///
     /// # Errors
     ///
@@ -2002,7 +2014,16 @@ impl LocalStore {
                     params![self.marker_key(drive)],
                 )
                 .map_err(db_err)?;
-                self.drop_rows(&tx, drive, &["seen"]).map_err(db_err)?;
+                // Preserve `seen` rows that back active `unsure` entries (for example restored
+                // from `laid-by/<hash>/after-stop.json` on rejoin) so `look_at_rows` still
+                // inspects them against disk rather than treating them as newly written.
+                tx.execute(
+                    "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3 \
+                     AND NOT EXISTS (SELECT 1 FROM unsure AS u WHERE u.server = seen.server \
+                      AND u.domain = seen.domain AND u.entry_id = seen.entry_id)",
+                    params![&self.server, &self.domain, drive],
+                )
+                .map_err(db_err)?;
                 tx.commit().map_err(db_err)?;
                 Ok(true)
             },
@@ -2992,10 +3013,6 @@ impl LocalStore {
                 Ok(gone)
             },
         )
-    }
-
-    pub(super) fn server(&self) -> &str {
-        &self.server
     }
 
     /// Persist durable mark-cleanup obligations in one transaction before

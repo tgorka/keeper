@@ -29,6 +29,7 @@ pub const NO_WINDOW: &str = "this keeper has no window to open";
 pub struct ToolError {
     pub code: &'static str,
     pub message: String,
+    pub reason: Option<String>,
 }
 
 impl ToolError {
@@ -37,6 +38,7 @@ impl ToolError {
         Self {
             code: code.as_str(),
             message: message.into(),
+            reason: None,
         }
     }
 
@@ -55,7 +57,11 @@ impl ToolError {
 
 impl From<WireError> for ToolError {
     fn from(error: WireError) -> Self {
-        Self::new(error.code, error.message)
+        Self {
+            code: error.code.as_str(),
+            message: error.message,
+            reason: error.reason,
+        }
     }
 }
 

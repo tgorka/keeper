@@ -87,8 +87,11 @@ pub(crate) fn directory_synced(path: &Path) {
 
 /// keeperd in daemon mode, the wire on and `tgdrive` listed (and `extra`),
 /// over a started `Hq` holding `tgdrive`, its directory synced.
-async fn keeperd_holding(extra: &[(&str, &str)]) -> (tempfile::TempDir, Headless, String) {
-    let (dir, headless, server) = keeperd_holding_seeded(extra, directory_synced).await;
+async fn keeperd_holding_with(
+    extra: &[(&str, &str)],
+    seed: impl FnOnce(&Path),
+) -> (tempfile::TempDir, Headless, String) {
+    let (dir, headless, server) = keeperd_holding_seeded(extra, seed).await;
     // Core::bound signals the first settled binding. A fixture that promises
     // a synced personal domain also needs its live actor directory readable.
     // Keep the actual wire calls single-shot, including graph.watch.
@@ -105,6 +108,10 @@ async fn keeperd_holding(extra: &[(&str, &str)]) -> (tempfile::TempDir, Headless
         "keeperd holds the seeded personal domain and can read its synced directory"
     );
     (dir, headless, server)
+}
+
+async fn keeperd_holding(extra: &[(&str, &str)]) -> (tempfile::TempDir, Headless, String) {
+    keeperd_holding_with(extra, directory_synced).await
 }
 
 /// [`keeperd_holding`] with `seed` run on the replica's file before the
@@ -155,7 +162,11 @@ async fn keeperd_over(
 /// held domain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_domains_answer_from_keeperd_with_no_window() {
-    let (dir, headless, server) = keeperd_holding(&[("wire.vaults", "[\"main\"]")]).await;
+    let (dir, headless, server) = keeperd_holding_with(&[("wire.vaults", "[\"main\"]")], |path| {
+        directory_synced(path);
+        crate::test_support::graph_synced(path, "tgdrive");
+    })
+    .await;
     assert!(!headless.link().attached(), "no window");
     let wire = Client::connect(dir.path(), "keeperd-replicas-test")
         .await

@@ -3225,7 +3225,7 @@ impl Hq {
         // An owner that ended without its stop (a fault) may have accepted a
         // write it never published: nothing it holds is counted, and its
         // copy is kept.
-        let mut left: Vec<(String, Unsent)> = Vec::with_capacity(leaving.len());
+        let mut left: Vec<(String, Unsent, u32)> = Vec::with_capacity(leaving.len());
         for (at, (name, replica)) in leaving.iter().enumerate() {
             let path_safe = databases::is_real_database_dir(&data_dir, &server, name)
                 && databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id);
@@ -3278,24 +3278,27 @@ impl Hq {
             // device's rows; pinned files stay in their folders (119.1,
             // DF/AD-13). The search index goes with it, as the text of the
             // same files is in it (JS/AD-2).
-            let left_files = if path_safe {
+            let (left_files, waiting_files) = if path_safe {
                 let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
                 let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
                 let (server_name, domain) = (server.as_str().to_owned(), name.clone());
                 tokio::task::spawn_blocking(move || {
+                    let layout = keeper_files::Layout::under(&state_dir);
                     let index_gone = databases::remove_search_index(&index);
-                    keeper_files::local::leave(
-                        &keeper_files::Layout::under(&state_dir),
-                        &server_name,
-                        &domain,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    index_gone.map_err(|error| error.to_string())
+                    let left = keeper_files::local::leave(&layout, &server_name, &domain)
+                        .map_err(|error| error.to_string())
+                        .and_then(|()| index_gone.map_err(|error| error.to_string()));
+                    let waiting =
+                        keeper_files::local::waiting_of_left(&layout, &server_name, &domain);
+                    (left, waiting)
                 })
                 .await
-                .unwrap_or_else(|error| Err(error.to_string()))
+                .unwrap_or_else(|error| (Err(error.to_string()), 0))
             } else {
-                Err("database directory is not a real directory".to_owned())
+                (
+                    Err("database directory is not a real directory".to_owned()),
+                    0,
+                )
             };
             if let Err(error) = left_files {
                 tracing::warn!(%error, database = name.as_str(), "a left domain's files state could not be deleted");
@@ -3317,7 +3320,7 @@ impl Hq {
                 // not reopen the departed domain's replica.
                 unsent.unreadable = true;
             }
-            left.push((name.clone(), unsent));
+            left.push((name.clone(), unsent, waiting_files));
         }
         // Record departed domains BEFORE `open_all`, and drain stale waiting
         // settings for every leaving domain AND any earlier crashed-departure
@@ -3325,7 +3328,7 @@ impl Hq {
         // omits (never selecting domains in `found_set` such as deferred
         // rejoins!).
         let left_names: std::collections::BTreeSet<String> =
-            left.iter().map(|(name, _)| name.clone()).collect();
+            left.iter().map(|(name, _, _)| name.clone()).collect();
         let mut crashed_omitted: Vec<String> = match (&active_stale, authorization.removed) {
             (Some(ws), false) => ws
                 .entries
@@ -3366,11 +3369,13 @@ impl Hq {
             if inner.generation != generation {
                 return Ok(());
             }
-            for (name, unsent) in &left {
+            for (name, unsent, unsent_files) in &left {
                 inner.dbs.retain(|db| db.name != *name);
                 inner.refusals.remove(name);
                 inner.stores.remove(name);
-                inner.domains.leave(name, *unsent, left_at);
+                inner
+                    .domains
+                    .leave_with_files(name, *unsent, *unsent_files, left_at);
             }
         }
         // Crash recovery for a domain that crashed during a previous departure
@@ -3453,7 +3458,7 @@ impl Hq {
             }
             drop_results.push((name.clone(), drop_ok, replica_present_or_unreadable));
         }
-        for (name, unsent) in &left {
+        for (name, unsent, _) in &left {
             let drop_ok = self.drop_waiting_settings(
                 &data_dir,
                 &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
@@ -3472,6 +3477,10 @@ impl Hq {
             drop_results.push((name.clone(), drop_ok, replica_retained));
         }
         let any_retained = drop_results.iter().any(|(_, _, exists)| *exists);
+        if !left.is_empty() || crashed_domains_changed {
+            self.count_unsent_files(&data_dir, &server, &pairing.actor_id, generation)
+                .await;
+        }
         let domains_saved = if !left.is_empty() || crashed_domains_changed || any_retained {
             match self.persist_domains(&data_dir, &server, Some(generation)) {
                 Ok(true) => true,
@@ -3565,7 +3574,8 @@ impl Hq {
                 })
                 .collect();
             // The files of one it does not list are opened by nobody: what came back after the
-            // departure, from a transfer that was killed for one, goes here. Where no mark is and no
+            // departure, from a transfer that was killed for one, goes here, but for what the person
+            // wrote, which is laid by. Where no mark is and no
             // replica but one that was kept for what it holds unsent, somebody late opened files
             // that were never opened before, and the departure had found nothing to mark: it is
             // made up for. Beside a copy that did not open nothing goes, for nobody can tell what
@@ -3601,7 +3611,8 @@ impl Hq {
                 .collect();
             let server_name = server.as_str().to_owned();
             let cleared = tokio::task::spawn_blocking(move || {
-                use keeper_files::local::{has_left, leave, sweep};
+                use keeper_files::local::{has_left, leave, sweep, waiting_of_left};
+                let mut waiting = Vec::new();
                 for (domain, state_dir, gone) in others {
                     let layout = keeper_files::Layout::under(&state_dir);
                     let swept = if gone && !has_left(&layout, &server_name, &domain) {
@@ -3612,6 +3623,10 @@ impl Hq {
                     if let Err(error) = swept {
                         tracing::warn!(%error, database = domain.as_str(), "a left domain's files state could not be swept");
                     }
+                    let count = waiting_of_left(&layout, &server_name, &domain);
+                    if count > 0 {
+                        waiting.push((domain, count));
+                    }
                 }
                 for (domain, state_dir) in listed {
                     let layout = keeper_files::Layout::under(&state_dir);
@@ -3621,10 +3636,46 @@ impl Hq {
                         tracing::warn!(%error, database = domain.as_str(), "a listed domain's left files marker could not be cleared");
                     }
                 }
+                waiting
             })
             .await;
-            if let Err(error) = cleared {
-                tracing::warn!(%error, "the domains' files states were not looked at");
+            match cleared {
+                Err(error) => {
+                    tracing::warn!(%error, "the domains' files states were not looked at");
+                }
+                Ok(waiting) => {
+                    let mut news = false;
+                    {
+                        let mut inner = lock(&self.inner);
+                        if inner.generation != generation {
+                            return Ok(());
+                        }
+                        // Whoever wrote there late is told of it, too.
+                        let left_at = sessions::now_ms();
+                        for (name, unsent_files) in waiting {
+                            if inner.domains.left.iter().all(|left| left.name != name) {
+                                inner.domains.leave_with_files(
+                                    &name,
+                                    Unsent::default(),
+                                    unsent_files,
+                                    left_at,
+                                );
+                                news = true;
+                            }
+                        }
+                    }
+                    news |= self
+                        .count_unsent_files(&data_dir, &server, &pairing.actor_id, generation)
+                        .await;
+                    if news {
+                        if let Err(error) =
+                            self.persist_domains(&data_dir, &server, Some(generation))
+                        {
+                            tracing::warn!(%error, "how many changes wait in left domains was not written down");
+                        }
+                        self.publish();
+                    }
+                }
             }
         }
         let specs = {
@@ -4121,6 +4172,57 @@ impl Hq {
         self.follow_figures();
         // A replica's rows or the replicas themselves changed.
         self.touch();
+    }
+
+    /// Look how many changes to files each left domain has laid by. Whether that is news.
+    async fn count_unsent_files(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        actor: &str,
+        generation: u64,
+    ) -> bool {
+        let states: Vec<(String, std::path::PathBuf)> = {
+            let inner = lock(&self.inner);
+            if inner.generation != generation {
+                return false;
+            }
+            inner
+                .domains
+                .left
+                .iter()
+                .filter(|left| databases::is_safe_replica_path(data_dir, server, &left.name, actor))
+                .map(|left| {
+                    let state = databases::files_state(data_dir, server, &left.name, actor);
+                    (left.name.clone(), state)
+                })
+                .collect()
+        };
+        let server_name = server.as_str().to_owned();
+        let counted = tokio::task::spawn_blocking(move || {
+            let count = |(name, state): (String, std::path::PathBuf)| {
+                let layout = keeper_files::Layout::under(&state);
+                let waiting = keeper_files::local::waiting_of_left(&layout, &server_name, &name);
+                (name, waiting)
+            };
+            states.into_iter().map(count).collect::<BTreeMap<_, _>>()
+        })
+        .await;
+        match counted {
+            Ok(counted) => {
+                let mut inner = lock(&self.inner);
+                if inner.generation != generation {
+                    return false;
+                }
+                inner
+                    .domains
+                    .count_unsent_files(|name| counted.get(name).copied())
+            }
+            Err(error) => {
+                tracing::warn!(%error, "what waits in left domains was not counted");
+                false
+            }
+        }
     }
 
     /// Serialize every `domains.json` write through `self.domains_kept`,

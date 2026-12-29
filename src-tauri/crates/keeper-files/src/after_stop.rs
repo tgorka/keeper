@@ -1069,11 +1069,12 @@ impl Files {
 
     /// Whether the server had the bytes the file of `was` held.
     fn server_had(&self, was: &Seen) -> Result<bool, FilesError> {
-        let row = self.local.row(&was.entry_id)?;
-        Ok(row.is_some_and(|row| {
-            (was.inode == 0 || row.content_id == was.content_id)
-                && !(row.local_origin && row.synced_at_ms.is_none())
-        }))
+        if let Some(row) = self.local.row(&was.entry_id)? {
+            return Ok((was.inode == 0 || row.content_id == was.content_id)
+                && !(row.local_origin && row.synced_at_ms.is_none()));
+        }
+        self.local
+            .restored_server_had(&was.entry_id, &was.content_id, was.inode)
     }
 
     /// Take the empty file at `path` away, if nobody has it open and it is still the same,
@@ -1928,19 +1929,32 @@ impl Files {
                 Judged::Waits => looked = Looked::Waits,
             }
         }
-        // A new file of which only its put is left: no row says that there was one.
+        // A file of which only its put is left (new Create, or a Replace whose `seen` row was
+        // cleared by a departure before a stop): no row in `seen` spoke of it during `look_at_rows`.
         let known: HashSet<&str> = (rows.values().flatten())
             .map(|row| row.entry_id.as_str())
             .collect();
         let mut last_copies: Vec<LastCopy> = Vec::new();
         for of in &LastPuts::of(&puts, drive).0 {
             let is_known = of.iter().any(|put| known.contains(put.entry_id()));
-            if is_known || !matches!(of[0].op, PendingOp::Create { .. }) {
+            if is_known {
                 continue;
             }
-            let (above, name) = of[0].place();
-            let there = scan.tree.path_of(above)?.map(|dir| join(&dir, name));
-            let there = there.and_then(|path| disk.file_at(&path));
+            let path = match &of[0].op {
+                PendingOp::Create {
+                    parent_id, name, ..
+                } => scan.tree.path_of(parent_id)?.map(|dir| join(&dir, name)),
+                PendingOp::Replace {
+                    entry_id,
+                    parent_id,
+                    name,
+                    ..
+                } => match scan.tree.path_of(entry_id)? {
+                    Some(path) => Some(path.to_string()),
+                    None => scan.tree.path_of(parent_id)?.map(|dir| join(&dir, name)),
+                },
+            };
+            let there = path.and_then(|path| disk.file_at(&path));
             let here = there.and_then(|file| content_of(&file.abs, &file.sample));
             last_copies.extend(LastPuts::last_copy_of(of, here.as_deref()));
         }
@@ -2157,9 +2171,9 @@ impl Files {
 
     /// Whether a local row (`seen`, `unsure`, or `held`) may be shown through a
     /// restricted view.
-    fn seen_is_visible(&self, seen: &Seen, include_content: bool) -> bool {
+    fn seen_is_visible(&self, seen: &Seen, include_content: bool) -> Result<bool, FilesError> {
         if !self.lesser {
-            return true;
+            return Ok(true);
         }
         let mut place = serde_json::Map::new();
         place.insert("drive".to_owned(), json!(seen.drive));
@@ -2170,7 +2184,7 @@ impl Files {
         if include_content && !seen.content_id.is_empty() {
             place.insert("content_id".to_owned(), json!(seen.content_id));
         }
-        self.source.replica.lets_out(&Value::Object(place))
+        Ok(self.source.replica.lets_out(&Value::Object(place))?)
     }
 
     /// Open the regular file at `path` below `bound` once without following
@@ -2279,7 +2293,7 @@ impl Files {
         if hold.why == HeldWhy::Unread {
             return Ok(false);
         }
-        if !self.seen_is_visible(&hold.file, true) {
+        if !self.seen_is_visible(&hold.file, true)? {
             return Ok(false);
         }
         match hold.why {
@@ -2305,7 +2319,7 @@ impl Files {
         if !self.lesser {
             return Ok(true);
         }
-        if !self.seen_is_visible(seen, true) {
+        if !self.seen_is_visible(seen, true)? {
             return Ok(false);
         }
         self.local_disk_is_open(&seen.drive, &seen.path, seen.size)
@@ -2325,7 +2339,7 @@ impl Files {
         if !self
             .source
             .replica
-            .lets_out(&json!({ "drive": drive, "path": target }))
+            .lets_out(&json!({ "drive": drive, "path": target }))?
         {
             return Err(FilesError::Private);
         }
@@ -2476,7 +2490,7 @@ impl Files {
                 if !self
                     .source
                     .replica
-                    .lets_out(&json!({ "drive": drive, "path": target }))
+                    .lets_out(&json!({ "drive": drive, "path": target }))?
                 {
                     return Err(FilesError::Private);
                 }
