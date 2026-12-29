@@ -763,6 +763,18 @@ pub trait Replica: Send + Sync {
     fn join(&self) -> bool;
 }
 
+/// What a host does with a linked replica that has commits waiting, once its
+/// file is open and before any request of it leaves this device. Afterwards a
+/// round may take such a commit, or the row it was made over, for good.
+pub trait BeforeLink: Send + Sync {
+    /// Look at what waits in `replica`, which only answers reads yet. `still`
+    /// is asked before each step: it says that the host is at work, and
+    /// whether the replica waits for it. After a `false` nothing more is done.
+    /// The replica goes on when this returns, when it fails, and when `still`
+    /// was not asked for a while: a host holds up nobody for good.
+    fn look(&self, spec: &ReplicaSpec, replica: &Arc<dyn Replica>, still: &dyn Fn() -> bool);
+}
+
 /// Opens a replica, and removes a retired one's files. Never touches the
 /// network.
 pub trait Opener: Send + Sync {
