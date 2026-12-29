@@ -1529,6 +1529,77 @@ fn an_entry_s_text_is_fetched_once_and_never_when_too_large() {
     }
 }
 
+/// A save that waited goes on as a conflict copy under a request of its own: a program behind the
+/// door that could be told of it before hears what became of it, whether it asks or changes.
+#[cfg(feature = "module")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_told_of_a_save_that_became_a_copy() {
+    use keeper_files::module::{FilesBinding, FilesModule};
+    use keeper_runtime::{AppInfo, Relayed, Runtime};
+    use keeper_runtime_api::{Door, Module};
+
+    let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+    for (verb, input) in [
+        ("files.ls", json!({"target": target, "drive": "notes"})),
+        (
+            "files.mkdir",
+            json!({"target": target, "drive": "notes", "path": "Docs/new"}),
+        ),
+    ] {
+        let world = World::new();
+        let sized = |bytes: &[u8]| (world.store.seed(bytes), bytes.len() as u64);
+        let (content, size) = sized(b"first\n");
+        let id = world
+            .server
+            .create_file("owner", &world.docs, "plan.md", &content, size);
+        let dev = Arc::new(device(&world, "ana", "ana.1"));
+        let at = Target::Entry(id.clone());
+        dev.files.get(&at, &mut |_| {}).expect("read");
+        dev.replica.set_online(false);
+        world.store.set_reachable(false);
+        let from = write_local(dev.dir.path(), "mine.md", b"what waited here\n");
+        let put = dev.files.put(&from, &at, &mut |_| {}).expect("it waits");
+        let (content, size) = sized(b"theirs, sent first\n");
+        world.server.replace_file("owner", &id, &content, size);
+        world.store.set_reachable(true);
+        dev.replica.set_online(true);
+        dev.replica.pull();
+
+        let (held, route) = (Arc::clone(&dev), transfer(&world, dev.dir.path()));
+        let module = FilesModule::new(vec![FilesBinding {
+            server: SERVER_URL.to_owned(),
+            domain: DOMAIN.to_owned(),
+            open: Arc::new(move || {
+                let layout = Layout::under(held.dir.path());
+                let source = held.replica.source(DOMAIN);
+                Files::new(SERVER_URL, source, Some(Arc::clone(&route)), &layout)
+                    .map_err(|error| error.to_string())
+            }),
+        }]);
+        let door = module.door(Some(&dev.dir.path().join("private.db")));
+        let module = module.behind(door).flush_on_read();
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_runtime, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("starts");
+        let told = local
+            .relayed(Relayed::Wire(Door::Cli), verb, input)
+            .await
+            .expect("answered");
+        let flushed = told["flushed"].as_array().expect("a list");
+        assert_eq!(flushed.len(), 1, "{verb}: {told}");
+        assert_eq!(flushed[0]["outcome"], "conflict_copy", "{verb}: {told}");
+        assert_ne!(flushed[0]["request_id"], put.request_id.as_str());
+        assert!(dev.files.pending().expect("queue").is_empty(), "{verb}");
+    }
+}
+
 /// A round brings what was pinned long ago. A verb says nothing of it, not how much it was either:
 /// whoever called it asked about none of those files.
 #[cfg(feature = "module")]

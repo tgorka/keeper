@@ -179,6 +179,8 @@ import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiPanelOrigin } from "@/lib/ipc/gen/A2uiPanelOrigin";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
+import type { HeldLineVm } from "@/lib/ipc/gen/HeldLineVm";
+import type { HeldVm } from "@/lib/ipc/gen/HeldVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
@@ -8915,6 +8917,47 @@ function mockDriveCard(domain: string, drive: string, folder: string | null) {
     writeBack: null,
   };
 }
+/** What a drive has to check after the computer stopped, until somebody chooses. */
+const MOCK_TO_CHECK: { lines: HeldLineVm[] } = {
+  lines: [
+    { path: "Notes/2026-12-24.md", why: "differs", sentence: "Not as keeper left it." },
+    { path: "Notes/ideas.md", why: "differs", sentence: "Not as keeper left it." },
+    {
+      path: "Archive/2025/trip to the mountains.md",
+      why: "stray",
+      sentence: "The drive has moved or deleted this file.",
+    },
+    {
+      path: "Notes/shopping.md",
+      why: "back",
+      sentence: "Fetched again. If you had deleted it, delete it again.",
+    },
+  ],
+};
+function mockChoiceToken(lines: HeldLineVm[]): string {
+  return lines
+    .filter(({ why }) => why !== "back" && why !== "copy" && why !== "missing" && why !== "unread")
+    .map(({ path, why }) => `${path}:${why}`)
+    .sort()
+    .join("|");
+}
+function mockFilesToCheck(): HeldVm | null {
+  const { lines } = MOCK_TO_CHECK;
+  const back = lines.filter(({ why }) => why === "back").length;
+  return lines.length === 0
+    ? null
+    : {
+        toCheck: lines.length - back,
+        coming: 0,
+        missing: 0,
+        back,
+        unread: 0,
+        lines,
+        looking: null,
+        choiceToken: mockChoiceToken(lines),
+      };
+}
+
 /** `?drivesSync=trouble`: 30 files of the first drive wait, 8 were refused, 6 are in two versions (`&twice=`), 2 could not be sent. */
 const TROUBLE = {
   queue: {
@@ -9049,6 +9092,7 @@ function mockDrivesSync(): DrivesSyncVm {
             },
             card: {
               ...mockDriveCard("tgdrive", MOCK_OWN_NAME, "/Users/ana/Drives/tgdrive"),
+              held: mockFilesToCheck(),
               writeBack: {
                 domain: "tgdrive",
                 drive: MOCK_OWN_NAME,
@@ -13515,6 +13559,22 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     }
     MOCK_FILES_LOCAL.here.add(String(payload.path ?? ""));
     return null;
+  },
+  files_held_choose: ({ path, choice, token }): number => {
+    if (
+      path === null &&
+      choice !== "read" &&
+      typeof token === "string" &&
+      token !== mockChoiceToken(MOCK_TO_CHECK.lines)
+    ) {
+      return 0;
+    }
+    const before = MOCK_TO_CHECK.lines.length;
+    MOCK_TO_CHECK.lines = MOCK_TO_CHECK.lines.filter(
+      (line) =>
+        (path !== null && path !== line.path) || (choice === "read") !== (line.why === "back"),
+    );
+    return before - MOCK_TO_CHECK.lines.length;
   },
   files_dehydrate: (payload): null => {
     MOCK_FILES_LOCAL.here.delete(String(payload.path ?? ""));

@@ -6033,7 +6033,7 @@ fn two_concurrent_flushers_produce_only_one_conflict_copy() {
     drive.replica.pull();
 
     let orig = drive.files.pending().expect("pending").remove(0);
-    // By the time Flusher 1 hits `Outcome::Conflict` -> `conflict_copy`, `orig.body` is `None`.
+    // By the time Flusher 1 hits `Outcome::Conflict` -> `conflict_copy`, `orig.body` is cleared.
     let mut expected_at_conflict = orig.clone();
     expected_at_conflict.body = None;
     let mut winner = orig.clone();
@@ -6277,6 +6277,15 @@ fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_place
     }
 
     impl ScopedFileTransfer for PauseAfterStage {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -6988,6 +6997,15 @@ fn same_target_enqueue_during_single_upload_never_orphans_handoff() {
     }
 
     impl ScopedFileTransfer for PauseAfterPut {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -7323,6 +7341,15 @@ fn upload_completed_after_leave_cleans_up_orphaned_handoff() {
     }
 
     impl ScopedFileTransfer for PauseBeforeHandoff {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -7613,6 +7640,15 @@ fn recovered_handoff_after_leave_cleans_up_request_lock() {
     }
 
     impl ScopedFileTransfer for PauseDuringRecover {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -7826,6 +7862,15 @@ fn departed_recover_put_outcomes_never_start_stage_put_and_clean_locks() {
     }
 
     impl ScopedFileTransfer for ControlledRecover {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -8037,6 +8082,15 @@ fn sibling_quarantine_during_recover_put_prevents_stage_put() {
     }
 
     impl ScopedFileTransfer for PauseRecoverNone {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,
@@ -8235,6 +8289,15 @@ fn confirm_put_probe_change_preserves_settlement_storage_error() {
     }
 
     impl ScopedFileTransfer for ProbeChangeAndBreakQueue {
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
         fn stage_put(
             &self,
             file: &std::path::Path,

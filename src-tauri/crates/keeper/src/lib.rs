@@ -1739,6 +1739,9 @@ pub fn run_with(mode: Mode) {
             #[cfg(desktop)]
             quitting::exiting(app_handle);
             hq_ipc::settle_for_quit();
+            // Before the keys go: noting the end opens the files' databases once more.
+            #[cfg(desktop)]
+            files_ipc::end_whole_for_quit();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             shell_mode::wipe_protection_keys();
             // Android's own libraries do not survive an ordinary exit beside

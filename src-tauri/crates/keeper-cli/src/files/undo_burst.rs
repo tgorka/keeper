@@ -2287,6 +2287,7 @@ impl Undoing<'_> {
             .iter()
             .flat_map(|item| item.ops.clone())
             .collect();
+        self.files.refuse_if_looking(&ops)?;
         let descriptor = if step.reverse {
             "files.reverse"
         } else {
@@ -2631,6 +2632,12 @@ fn judged_again(
     }
     step.items.retain(|item| !stay.contains(&item.entity));
     step.reverse &= step.items.len() == before;
+    let step_ops: Vec<WireOp> = step
+        .items
+        .iter()
+        .flat_map(|item| item.ops.iter().cloned())
+        .collect();
+    undoing.files.refuse_if_looking(&step_ops)?;
     if step.items.len() != before && step.items.len() != 1 {
         return Ok(Judged::Go);
     }

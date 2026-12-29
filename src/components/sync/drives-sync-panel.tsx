@@ -15,6 +15,7 @@
  */
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { HeldFiles } from "@/components/files/held-files";
 import { FoldToggle, useFold } from "@/components/layout/list-fold";
 import {
   SYNC_CONFLICT_NOTE,
@@ -310,6 +311,7 @@ export function DomainSync({
           key={drive.drive}
           domain={domain}
           drive={drive}
+          onChanged={onSynced}
           shown={shown?.drive === drive.drive ? shown : undefined}
           versions={versions}
         />
@@ -358,9 +360,10 @@ function GraphLine({ domain }: { domain: DomainSyncVm }) {
 function DriveSync({
   domain,
   drive,
+  onChanged,
   shown,
   versions,
-}: { domain: DomainSyncVm; drive: DriveSyncVm } & OnTheStone) {
+}: { domain: DomainSyncVm; drive: DriveSyncVm; onChanged: () => unknown } & OnTheStone) {
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   const { card, upload } = drive;
   const writeBack = card.writeBack;
@@ -467,6 +470,12 @@ function DriveSync({
           )}
         </>
       )}
+      <HeldFiles
+        domain={domain.domain}
+        drive={drive.drive}
+        held={card.held}
+        onChanged={onChanged}
+      />
     </section>
   );
 }

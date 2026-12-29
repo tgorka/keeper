@@ -3,6 +3,7 @@
 
 import { ChevronRight, Cloud, CloudDownload, HardDrive, Pin, PinOff, Tag } from "lucide-react";
 
+import { HeldFiles } from "@/components/files/held-files";
 import {
   SYNC_CONFLICT_NOTE,
   SYNC_CONFLICT_SENTENCE,
@@ -265,6 +266,8 @@ export function needsAttention(writeBack: WriteBackVm | null): number {
   return problems.filter(({ problem }) => !GOES_ON.has(problem)).length + conflicts.length;
 }
 
+const onNothing = () => {};
+
 /**
  * The drive on this device. `folded` (a phone) keeps it to one line above the files, which counts what
  * needs the person; what is wrong with the drive or its folder as a whole is said in full above it.
@@ -274,14 +277,25 @@ export function DriveCard({
   busy,
   folded = false,
   onReleaseNow,
+  onChanged = onNothing,
 }: {
   card: DriveCardVm;
   busy: boolean;
   folded?: boolean;
   onReleaseNow: () => void;
+  onChanged?: () => unknown;
 }) {
   const label = `${card.drive} on this device`;
   const count = `${card.materialized} files on this device · ${card.pinned} pinned`;
+  const held = (
+    <HeldFiles
+      domain={card.domain}
+      drive={card.drive}
+      held={card.held}
+      onChanged={onChanged}
+      showLooking={!folded}
+    />
+  );
   const faults = (
     <>
       {card.warning !== null ? <p role="status">{card.warning}</p> : null}
@@ -307,12 +321,18 @@ export function DriveCard({
     ) : null;
 
   if (folded) {
-    const waiting = needsAttention(card.writeBack);
+    const heldWaiting =
+      (card.held?.toCheck ?? 0) +
+      (card.held?.coming ?? 0) +
+      (card.held?.missing ?? 0) +
+      (card.held?.unread ?? 0);
+    const waiting = needsAttention(card.writeBack) + heldWaiting;
     return (
       <section aria-label={label} className="flex flex-col gap-1 px-3 text-sm">
         {faults}
         {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
         {card.writeBack !== null ? <FolderFaults writeBack={card.writeBack} /> : null}
+        {card.held?.looking ? <p role="status">{card.held.looking}</p> : null}
         <details className="group">
           <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
             <ChevronRight
@@ -330,6 +350,7 @@ export function DriveCard({
             <p>{card.folder ?? "No folder on this device"}</p>
             <p>{releaseModeLine(card.mode)}</p>
             {card.writeBack !== null ? <FolderFiles writeBack={card.writeBack} /> : null}
+            {held}
             {release}
           </div>
         </details>
@@ -344,6 +365,7 @@ export function DriveCard({
       {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
       {faults}
       {card.writeBack !== null ? <WriteBackLines writeBack={card.writeBack} /> : null}
+      {held}
       {release}
     </section>
   );

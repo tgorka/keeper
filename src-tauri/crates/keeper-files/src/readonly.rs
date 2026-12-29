@@ -888,7 +888,7 @@ impl Files {
             _ => Waits::Nothing,
         };
         let not_shown = waits.not_shown().map(|why| why.word().to_owned());
-        if let Waits::Here(unsent, file) = waits {
+        if let Waits::Here(unsent, file, _) = waits {
             self.lets_read(&entry, &self.listed(&entry)?.path)?;
             return Ok(CachedFile {
                 file,

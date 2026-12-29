@@ -65,6 +65,15 @@ impl ScopedFileTransfer for Meanwhile {
             .stage_put(file, media_type, target, handoff, progress)
     }
 
+    fn holds(
+        &self,
+        content_id: &str,
+        size: u64,
+        target: UploadTarget<'_>,
+    ) -> Result<bool, ReplicaError> {
+        self.inner.holds(content_id, size, target)
+    }
+
     fn recover_put(
         &self,
         handoff: &Path,

@@ -829,6 +829,9 @@ impl Files {
             for rel in batch.drain(..) {
                 let why = match &answer {
                     ChangeSent::Accepted => continue,
+                    ChangeSent::Looking(why) => {
+                        format!("The folder “{rel}” was not made. {}", sentence(why))
+                    }
                     ChangeSent::Waiting => format!(
                         "The folder “{rel}” could not be made: the server was not reached. \
                          Nothing in it was sent."
@@ -944,6 +947,7 @@ impl Files {
         // names still waiting to be sent there from this device, and the
         // names this upload puts there itself.
         let waiting = self.waiting_names(&drive)?;
+        let looking = self.is_looked_at(&drive)?;
         let mut batch: HashMap<&str, HashSet<String>> = HashMap::new();
         for item in plan.items.iter().filter(|item| item.refusal.is_none()) {
             batch
@@ -1074,6 +1078,11 @@ impl Files {
                 );
                 done_before += size;
                 match put {
+                    Ok(put) if put.outcome == PutOutcome::Queued && looking => (
+                        UploadOutcomeKind::Waiting,
+                        "It is sent when keeper has looked at the files here.".to_owned(),
+                        None,
+                    ),
                     Ok(put) => put_said(put.outcome, put.entry_id, kept_as),
                     Err(error) => (UploadOutcomeKind::Refused, sentence(&error), None),
                 }
@@ -1092,7 +1101,7 @@ impl Files {
                 entry_id,
             });
         }
-        run.summary = run_summary(&run, made);
+        run.summary = run_summary(&run, looking, made);
         Ok(run)
     }
 }
@@ -1158,8 +1167,9 @@ fn put_said(
     }
 }
 
-/// `made` is how many folders it made itself.
-fn run_summary(run: &UploadRunVm, made: usize) -> String {
+/// `looking`: what waits does so for keeper's look at the drive's files after a stop. `made` is
+/// how many folders it made itself.
+fn run_summary(run: &UploadRunVm, looking: bool, made: usize) -> String {
     let mut parts = Vec::new();
     if run.sent > 0 {
         parts.push(format!(
@@ -1168,7 +1178,10 @@ fn run_summary(run: &UploadRunVm, made: usize) -> String {
         ));
     }
     if run.waiting > 0 {
-        parts.push(format!("{} waiting for the network", run.waiting));
+        parts.push(match looking {
+            true => format!("{} waiting", run.waiting),
+            false => format!("{} waiting for the network", run.waiting),
+        });
     }
     if run.unconfirmed > 0 {
         parts.push(format!("{} sent with no answer yet", run.unconfirmed));
@@ -1240,7 +1253,7 @@ fn nothing_sent(plan: &UploadPlan) -> UploadRunVm {
             refuse_empty_folder(plan, rel, why, &mut run);
         }
     }
-    run.summary = run_summary(&run, 0);
+    run.summary = run_summary(&run, false, 0);
     run
 }
 
@@ -1504,6 +1517,7 @@ impl Files {
             return Err(OrganiseError::Refused(why));
         }
         let entry = self.resolve_path(drive, path)?;
+        self.refuse_held(&entry)?;
         let root = entry.is_root();
         let entries = if root {
             vec![entry.clone()]
@@ -1600,6 +1614,7 @@ impl Files {
         };
         match self.send_change(vec![op])? {
             ChangeSent::Accepted => Ok(path),
+            ChangeSent::Looking(why) => Err(why.into()),
             ChangeSent::Waiting => Err(OrganiseError::Refused(
                 "The server was not reached, so the folder was not made.".to_owned(),
             )),
@@ -1759,7 +1774,7 @@ mod tests {
             cancelled: false,
             summary: String::new(),
         };
-        assert_eq!(run_summary(&run, 0), "1 sent with no answer yet.");
+        assert_eq!(run_summary(&run, false, 0), "1 sent with no answer yet.");
     }
 
     #[test]

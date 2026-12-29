@@ -551,6 +551,9 @@ impl Files {
         change_set: &str,
         up: &mut HashSet<String>,
     ) -> Result<Went, FilesError> {
+        for upload in batch.iter().filter_map(|step| step.upload.as_ref()) {
+            let _ = self.may_leave(&upload.file, upload.target())?;
+        }
         // A note its person wrote in keeper is theirs no longer (D-59).
         self.unmark_replaced(batch)?;
         let uploads: Vec<&Upload> = {
@@ -591,6 +594,7 @@ impl Files {
         let receipt = loop {
             match self.deliver("files.change", &request_id, payload.clone())? {
                 Delivered::Receipt(receipt) => break receipt,
+                Delivered::Looking(why) => return Err(why),
                 Delivered::Unseen if unseen == LOOKS => {
                     return Err(FilesError::Unanswered(request_id));
                 }

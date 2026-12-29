@@ -634,7 +634,7 @@ impl Files {
     ) -> Result<Restored, FilesError> {
         let entry = self.file_at(target)?;
         // The rules of any put: nothing is written into the drive's `temp`.
-        let _ = self.plan(&Target::Entry(entry.id.clone()))?;
+        let (drive, _) = self.plan(&Target::Entry(entry.id.clone()))?;
         let past = self.past(&entry.id)?;
         let wanted = past.at(revision).ok_or_else(|| no_version(revision))?;
         let (Some(newest), Some(present)) = (past.versions.last(), past.present()) else {
@@ -659,7 +659,7 @@ impl Files {
         let size = wanted
             .size
             .ok_or_else(|| FilesError::Row(format!("version {revision} has no size")))?;
-        let done = self.give_again(&entry, present, &wanted.content_id, size)?;
+        let done = self.give_again(&entry, drive, present, &wanted.content_id, size)?;
         if done == Restored::Restored && size <= AT_ONCE_MAX_BYTES && self.is_here(&entry)? {
             // What is open from the folder on this device is read again right
             // away. A larger one comes with the next round, as from any device.
@@ -809,6 +809,9 @@ impl Files {
     ///
     /// [`FilesError::Marked`]: the mark stays, so the bytes may not go.
     pub fn take_mark(&self, entry_id: &str) -> Result<bool, FilesError> {
+        if let Some(looking) = self.still_looked_at(&json!({ "id": entry_id }))? {
+            return Err(looking);
+        }
         Ok(self.unmark(entry_id)? == Unmarked::Done)
     }
     /// Where `entry` lies in its drive's folder on this device; `None` for a
@@ -862,11 +865,17 @@ impl Files {
     fn give_again(
         &self,
         entry: &Entry,
+        drive: String,
         present: &str,
         content_id: &str,
         size: u64,
     ) -> Result<Restored, FilesError> {
         let _queue_guard = self.lock_queue();
+        if self.is_looked_at(&drive)? {
+            return Err(FilesError::Local(
+                keeper_files_api::local::LocalRefusal::Looking { drive },
+            ));
+        }
         if self.unmark(&entry.id)? != Unmarked::Done {
             return Err(FilesError::Offline(
                 "files.put: the note's mark could not be asked about".to_owned(),
@@ -889,6 +898,15 @@ impl Files {
         match self.deliver("files.put", &request_id, payload)? {
             // Refused locally before any network dispatch: nothing reached the
             // server, so retire the staged obligation immediately.
+            Delivered::Looking(why) => {
+                if let Err(error) = self
+                    .local
+                    .delete_mark_cleanups(std::slice::from_ref(&obligation.id))
+                {
+                    tracing::warn!(%error, "files.put: staged cleanup retirement deferred");
+                }
+                return Err(why);
+            }
             Delivered::NotSent => {
                 if let Err(error) = self
                     .local
@@ -990,9 +1008,18 @@ impl Files {
         if obligations.is_empty() {
             return Ok(());
         }
+        let unwalked = self.looked_at_now()?;
         let mut first_err: Option<FilesError> = None;
         let mut synced = false;
         for ob in obligations {
+            match self.mark_cleanup_waits(&ob, &unwalked) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                    continue;
+                }
+            }
             if let Err(err) = self.reconcile_one_mark_cleanup(&ob, &mut synced) {
                 first_err.get_or_insert(err);
             }
@@ -1001,6 +1028,25 @@ impl Files {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Whether `ob` belongs to a drive still looked at after an unclean stop
+    /// (or to an entry not yet known in this replica while any drive is still
+    /// looked at), so its mark stays until that drive's first walk ends.
+    fn mark_cleanup_waits(
+        &self,
+        ob: &MarkCleanup,
+        unwalked: &[String],
+    ) -> Result<bool, FilesError> {
+        if unwalked.is_empty() {
+            return Ok(false);
+        }
+        let Some(entry) = self.entry(&ob.entry_id)? else {
+            return Ok(true);
+        };
+        Ok(unwalked.iter().any(|drive| {
+            keeper_files_api::ids::drive_key(&self.at.domain, drive) == entry.drive_key
+        }))
     }
 
     fn reconcile_one_mark_cleanup(

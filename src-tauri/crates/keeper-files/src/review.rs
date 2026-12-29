@@ -129,12 +129,14 @@ impl Files {
                     | Change::Move { target, .. }
                     | Change::Delete { target } => self.plan(target)?.1,
                 };
+                let (upload_file, checked_dev, checked_sample) =
+                    self.may_leave(file, op.upload_target())?;
                 let transfer = self
                     .transfer
                     .as_ref()
                     .ok_or_else(|| FilesError::Offline("no transfer for upload".to_owned()))?;
                 let uploaded = transfer.upload_proposal(
-                    file,
+                    &upload_file,
                     Some(keeper_files_api::names::media_type(place(&op).1)),
                     op.upload_target(),
                     &mut |_| {},
@@ -150,7 +152,21 @@ impl Files {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                let mtime = mtime_ms(file);
+                let meta = std::fs::symlink_metadata(&upload_file)
+                    .map_err(|error| FilesError::storage("propose", &error))?;
+                let now_dev = crate::local::held::dev_of_metadata(&upload_file, &meta);
+                let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || now_dev != checked_dev
+                    || now_ino != checked_sample.inode
+                {
+                    return Err(FilesError::PathRefused(format!(
+                        "{} changed during proposal upload",
+                        upload_file.display()
+                    )));
+                }
+                let mtime = mtime_ms(&upload_file);
                 match op {
                     PendingOp::Create {
                         entry_id,
@@ -186,6 +202,7 @@ impl Files {
             }
             Change::Move { target, to } => {
                 let (entry, parent, leaf) = self.resolve_move(target, to)?;
+                self.refuse_held(&entry)?;
                 Ok(WireOp::Move {
                     id: entry.id,
                     expected_revision: entry.revision,
@@ -196,6 +213,7 @@ impl Files {
             }
             Change::Delete { target } => {
                 let entry = self.resolve(target)?;
+                self.refuse_held(&entry)?;
                 Ok(WireOp::Delete {
                     id: entry.id,
                     expected_revision: entry.revision,
@@ -220,6 +238,7 @@ impl Files {
             }
             Change::Move { target, to } => {
                 let (entry, parent, leaf) = self.resolve_move(target, to)?;
+                self.refuse_held(&entry)?;
                 if entry.kind == Kind::Dir
                     && !entry.is_root()
                     && entry.drive_key != parent.drive_key
@@ -239,7 +258,10 @@ impl Files {
                     },
                 )
             }
-            Change::Delete { .. } => ("files.delete", self.operation(change)?),
+            Change::Delete { target } => {
+                self.refuse_held(&self.resolve(target)?)?;
+                ("files.delete", self.operation(change)?)
+            }
         };
         let mut payload = json!({ "operation": op });
         if let (Some(change_set_id), Some(map)) = (change_set_id, payload.as_object_mut()) {
@@ -277,6 +299,7 @@ impl Files {
         let _queue_guard = self.lock_queue();
         let entry = self.resolve(target)?;
         self.still_at(&entry, expected)?;
+        self.refuse_held(&entry)?;
         // The revision the caller read, and not the one the row has by now:
         // the replica is not held by the queue's lock.
         let mut payload = json!({ "operation": WireOp::Delete {
@@ -370,6 +393,7 @@ impl Files {
         }
         let request_id = ulid::Ulid::new().to_string();
         match self.deliver("files.propose", &request_id, payload)? {
+            Delivered::Looking(why) => Err(why),
             Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(
                 "files.propose could not reach server".to_owned(),
             )),
@@ -535,6 +559,7 @@ impl Files {
             &request_id,
             json!({ "decisions": decisions }),
         )? {
+            Delivered::Looking(why) => Err(why),
             Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(
                 "files.decide could not reach server".to_owned(),
             )),
@@ -698,6 +723,9 @@ impl Files {
                 "files.preview_reversal: ready preview has an empty plan".to_owned(),
             ));
         }
+        // Gate the entire reversal plan (Delete, Restore, Move, Replace) before taking
+        // any mark or sending `files.reverse`.
+        self.refuse_if_looking(&preview.plan)?;
         let mut seen = HashSet::new();
         let mut given: Vec<&WireOp> = Vec::new();
         for op in &preview.plan {
@@ -758,6 +786,10 @@ impl Files {
         )? {
             // Refused locally before any network dispatch: nothing reached the
             // server, so retire staged obligations immediately.
+            Delivered::Looking(why) => {
+                retire();
+                return Err(why);
+            }
             Delivered::NotSent => {
                 retire();
                 return Err(FilesError::Offline(
@@ -858,6 +890,18 @@ impl Files {
     /// # Errors
     /// As [`Files::reverse`].
     pub fn reverse_as(&self, event_id: &str, request_id: &str) -> Result<Committed, FilesError> {
+        let drives = self.looked_at_now()?;
+        if !drives.is_empty() {
+            let preview = self.preview_reversal(event_id)?;
+            if preview.plan.is_empty() {
+                if let Some(drive) = drives.into_iter().next() {
+                    return Err(FilesError::Local(
+                        keeper_files_api::local::LocalRefusal::Looking { drive },
+                    ));
+                }
+            }
+            self.refuse_if_looking(&preview.plan)?;
+        }
         self.expect_committed(
             "files.reverse",
             request_id.to_owned(),
@@ -1000,6 +1044,7 @@ fn committed(
     delivered: Delivered,
 ) -> Result<Committed, FilesError> {
     match delivered {
+        Delivered::Looking(why) => Err(why),
         Delivered::NotSent => Err(not_reached(descriptor)),
         Delivered::Unreached | Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
         Delivered::Receipt(row) => match row.outcome {
