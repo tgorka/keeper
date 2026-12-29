@@ -246,6 +246,8 @@ pub static STORES: &[Store] = &[
     shell("settings-device-id.recovered", State, Local, Legacy, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
     shell("settings-device-id.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")).by(Owner::DaemonAndShell),
     shell("telemetry-consent-v1.json", State, Local, Replace, Plain("honour consent at startup")),
+    shell("disk-encryption.json", State, Local, Replace, Plain("remember whether the unencrypted-disk notice was already shown")),
+    shell("disk-encryption.json.tmp", State, Rebuildable, Overwrite, Plain("staged write for disk-encryption.json")),
 
     // Staged files that can remain after an interrupted write.
     shell(".settings-device-id.tmp", State, Local, Overwrite, Plain("identify the device before opening")).by(Owner::DaemonAndShell),

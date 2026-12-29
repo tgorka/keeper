@@ -36,6 +36,7 @@ import type { DeviceFactsVm } from "./gen/DeviceFactsVm";
 import type { DeviceSourceAnswerVm } from "./gen/DeviceSourceAnswerVm";
 import type { DeviceWarningKind } from "./gen/DeviceWarningKind";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
+import type { DiskEncryptionNoticeVm } from "./gen/DiskEncryptionNoticeVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
 import type { DomainsVm } from "./gen/DomainsVm";
@@ -575,6 +576,7 @@ export type { DeviceClassVm } from "./gen/DeviceClassVm";
 export type { DeviceNameSource } from "./gen/DeviceNameSource";
 export type { DeviceNameVm } from "./gen/DeviceNameVm";
 export type { DiscoveredBridgeVm } from "./gen/DiscoveredBridgeVm";
+export type { DiskEncryptionNoticeVm } from "./gen/DiskEncryptionNoticeVm";
 export type { DistributorOfferVm } from "./gen/DistributorOfferVm";
 export type { DockBadgeMode } from "./gen/DockBadgeMode";
 export type { DocumentFormat } from "./gen/DocumentFormat";
@@ -4547,6 +4549,27 @@ export async function failureSubscribe(onState: (state: FailureStateVm) => void)
 /** End a {@link failureSubscribe} stream. */
 export async function failureUnsubscribe(subscriptionId: string): Promise<void> {
   await invoke<void>("failure_unsubscribe", { subscriptionId });
+}
+
+/**
+ * Stream the one-shot startup disk-encryption notice (Story 8.2, E08-REQ-02):
+ * `null` unless Rust's background startup check confirmed the disk holding
+ * keeper's data directory is not encrypted and has not already notified for
+ * that unencrypted state. The current value arrives immediately, then updates
+ * if the probe finishes after the webview attached.
+ */
+export async function diskEncryptionSubscribe(
+  onNotice: (notice: DiskEncryptionNoticeVm | null) => void,
+): Promise<string> {
+  return await subscribeWithStringId<DiskEncryptionNoticeVm | null>(
+    "disk_encryption_subscribe",
+    onNotice,
+  );
+}
+
+/** End a {@link diskEncryptionSubscribe} stream. */
+export async function diskEncryptionUnsubscribe(subscriptionId: string): Promise<void> {
+  await invoke<void>("disk_encryption_unsubscribe", { subscriptionId });
 }
 
 export async function agentSessionApprovalDecide(

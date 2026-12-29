@@ -369,14 +369,29 @@ and home do not exist in there.
   on it after 60 seconds but the dialog stays on screen until you answer or
   close it.
 - **Encryption at rest.** `keeper.db` and `archive.db` rely on your disk
-  encryption (LUKS), if you set one up; first run and Settings say so. The
-  optional passphrase for the Matrix stores, and a recovery key you save, go
-  only to the Secret Service, never to the session keyring: if the Secret
-  Service will not take one (a locked keyring you do not unlock), adding the
-  account or saving the key fails and says so. On a desktop without a Secret
-  Service keeper does not offer either, because the session keyring would
-  forget them at logout (and the encrypted stores with the passphrase); copy
-  the recovery key somewhere safe instead.
+  encryption (LUKS), if you set one up; first run and Settings say so. At
+  startup, off the path to the first window, keeper runs one unprivileged
+  check of the block device holding its data directory by reading
+  `/proc/self/mountinfo` and `/sys/dev/block/` — no root, no helper binary,
+  no prompt. It follows device-mapper slaves (`dm/uuid` beginning with
+  `CRYPT-`) through LVM and partitions, resolves `btrfs` subvolumes and
+  multi-device filesystems back to every underlying block device, and checks
+  the mount where the data directory actually lives (including when it sits on
+  another disk). When that disk is confirmed not encrypted — or any backing
+  device of a multi-device filesystem or volume group is not encrypted —
+  keeper shows one plain notice suggesting LUKS and records it in
+  `disk-encryption.json` inside its data directory, so restarting does not
+  repeat the notice unless the disk later changes from encrypted to
+  unencrypted. When keeper cannot tell (for example on ZFS, `ecryptfs`,
+  `gocryptfs`, overlay, virtual, or network filesystems, or when mountinfo or
+  sysfs cannot be read), it says nothing rather than guessing. The optional
+  passphrase for the Matrix stores, and a recovery key you save, go only to
+  the Secret Service, never to the session keyring: if the Secret Service will
+  not take one (a locked keyring you do not unlock), adding the account or
+  saving the key fails and says so. On a desktop without a Secret Service
+  keeper does not offer either, because the session keyring would forget them
+  at logout (and the encrypted stores with the passphrase); copy the recovery
+  key somewhere safe instead.
 - **Reveal** is "Show in file manager": the freedesktop `FileManager1`
   `ShowItems` call (Nautilus, Dolphin…), falling back to the OpenURI portal on
   the folder. Open uses the default app through xdg-open / the portal.

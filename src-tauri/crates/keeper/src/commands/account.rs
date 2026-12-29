@@ -15,6 +15,8 @@ command_domain! {
         providers_ipc::provider_models,
         failure_notice::failure_subscribe,
         failure_notice::failure_unsubscribe,
+        disk_encryption::disk_encryption_subscribe,
+        disk_encryption::disk_encryption_unsubscribe,
         account_ipc::account_state,
         account_ipc::account_subscribe,
         account_ipc::account_unsubscribe,
