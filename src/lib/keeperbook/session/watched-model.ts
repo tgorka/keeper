@@ -30,8 +30,9 @@ export function watchedModel(
     last = null;
     const splices = what();
     if (splices.length > 0) {
-      const { touched = null } = (last as PageChange | null) ?? {};
-      onLocal(text, splices, actBetween(doc, inner.doc, touched), kept);
+      const { touched = null, moved, taken } = (last as PageChange | null) ?? {};
+      const movedFrom = taken === undefined ? undefined : [...taken.keys()];
+      onLocal(text, splices, actBetween(doc, inner.doc, touched, moved, movedFrom), kept);
     }
     return splices;
   };
@@ -53,6 +54,7 @@ export function watchedModel(
     keep: keeps
       ? (op: PageOp | readonly PageOp[]) => act(() => inner.apply(op), !mayWrite())
       : undefined,
+    takeIn: () => written(() => inner.takeIn?.() ?? []),
     undo: () => written(() => inner.undo()),
     redo: () => written(() => inner.redo()),
     acceptRemote: (next, splices) => inner.acceptRemote(next, splices),

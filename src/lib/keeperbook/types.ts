@@ -44,7 +44,10 @@ export type InkName = (typeof INKS)[number] | (typeof MARKERS)[number];
 export type StrokeKind = "pen" | "marker" | "shape";
 
 interface ElementBase {
-  /** Unique in the page: 10 characters of `[a-z0-9]`, starting with a letter. */
+  /**
+   * Unique in the page: 10 characters of `[a-z0-9]` starting with a letter, or `left-` followed by
+   * 10 characters for words rescued from a concurrently removed text box.
+   */
   readonly id: string;
   /** Raised by one with every change; the highest wins when a merge leaves two lines (KB/AD-2). */
   readonly rev: number;
@@ -151,6 +154,10 @@ export interface PageChange {
   readonly touched: ReadonlySet<string> | null;
   readonly bandsChanged: boolean;
   readonly origin: "local" | "remote" | "undo" | "load";
+  /** Letters that lay loose in the text and stand in a box now ({@link PageModel.takeIn}). */
+  readonly moved?: readonly string[];
+  /** Boxes that went while this window typed in them, mapped to the box holding their letters. */
+  readonly taken?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -170,6 +177,11 @@ export interface PageModel {
    * page here and in this device's draft, so "Save a copy" holds it, and goes to nobody. Absent where nothing is kept.
    */
   keep?(op: PageOp | readonly PageOp[]): readonly TextSplice[];
+  /**
+   * What this window typed into a box that somebody removed at that moment lies loose in the text. Puts it into a box of its own,
+   * a line below where that one stood, in one change; `[]` for nothing.
+   */
+  takeIn?(): readonly TextSplice[];
   undo(): readonly TextSplice[];
   redo(): readonly TextSplice[];
   /** Takes the text as others changed it. Never fails: a line it cannot read is kept as it is. */

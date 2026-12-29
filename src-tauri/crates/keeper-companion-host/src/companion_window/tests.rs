@@ -217,7 +217,8 @@ async fn open(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_window_started_once_then_taken_and_raised() {
     let shell = Shell::new(STANDS_IN);
-    let windows = windows();
+    let mut windows = windows();
+    windows.waits.close = Duration::from_secs(10);
     for path in ["/thread/t1", "/new?prompt=hi", "/"] {
         assert_eq!(open(&windows, &shell, ORIGIN, path).await, Ok(true));
     }
@@ -351,7 +352,8 @@ async fn a_place_asked_for_as_the_window_ends_is_opened() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_the_window_hides_it_and_reopening_reuses_the_warm_process() {
     let shell = Shell::new(STANDS_IN);
-    let windows = windows();
+    let mut windows = windows();
+    windows.waits.close = Duration::from_secs(10);
     assert_eq!(open(&windows, &shell, ORIGIN, "/HIDE").await, Ok(true));
     until(|| data::geometry(&shell.data()).is_some()).await;
     let kept = shell.web_data();
@@ -913,7 +915,11 @@ done
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
     let shell = Shell::new(STANDS_IN);
-    let windows = windows();
+    let mut windows = windows();
+    // A fresh open stops the child right after spawning it, before `ready`;
+    // give the stand-in time to start, read `close` and exit on a busy runner
+    // instead of hitting the 300 ms kill fallback first.
+    windows.waits.close = Duration::from_secs(10);
     let fresh_place = WindowPlaceVm {
         url: format!("{ORIGIN}/thread/t1"),
         origin: ORIGIN.to_owned(),
@@ -944,6 +950,7 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
         .expect_err("foreign origin refused");
     assert_eq!(err.reason, "window_failed");
     assert!(!shell.note("told").contains("FOREIGN"));
+    assert_eq!(shell.note("told").matches(r#"{"do":"close"}"#).count(), 2);
     assert!(windows.state.lock().await.open.is_none());
 
     // Leg 1 (`Process::start`) fails before `sign_in` runs: returns `window_failed`

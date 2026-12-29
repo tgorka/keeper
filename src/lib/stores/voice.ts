@@ -114,6 +114,8 @@ export interface VoiceState {
    *  until `voice_availability` has answered, so absence is never decided
    *  from a question not yet asked. */
   unavailable: VoiceUnavailableVm | null | undefined;
+  /** `voice_availability` was asked and gave no answer: `unavailable` stays what it was. */
+  unread: boolean;
   /** The wake switch, phrase and limits sentence; `null` until read. */
   wake: VoiceWakeVm | null;
   /** The ticket of the wake VM `wake` holds: every VM applied and every read
@@ -122,6 +124,7 @@ export interface VoiceState {
   wakeTicket: number;
   applyState: (state: VoiceStateVm) => void;
   applyAvailability: (unavailable: VoiceUnavailableVm | null) => void;
+  setUnread: (unread: boolean) => void;
   /** A VM Rust sent itself — the shell's event, a write's reply: the newest
    *  there is, whenever it arrives. */
   applyWake: (wake: VoiceWakeVm) => void;
@@ -148,10 +151,12 @@ export function askWakeTicket(): number {
 export const voiceStore = createStore<VoiceState>()((set, get) => ({
   state: null,
   unavailable: undefined,
+  unread: false,
   wake: null,
   wakeTicket: 0,
   applyState: (state) => set({ state }),
-  applyAvailability: (unavailable) => set({ unavailable }),
+  applyAvailability: (unavailable) => set({ unavailable, unread: false }),
+  setUnread: (unread) => set({ unread }),
   applyWake: (wake) => set({ wake, wakeTicket: askWakeTicket() }),
   applyWakeRead: (ticket, wake) => {
     if (ticket > get().wakeTicket) {

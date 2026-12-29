@@ -186,15 +186,17 @@ describe("what each cause says, and where it leads", () => {
       lead: { to: "section", section: "local-api" },
     });
   });
-  it("proposals wait together, where they are decided; a decided one does not", () => {
+  it("proposals wait together, and lead to Changes (or straight to the one open change); a decided one does not wait", () => {
     const entries = [proposal("p1"), proposal("p2"), proposal("p3", { status: "approved" })];
     const [notice] = of({ proposals: { value: { entries }, failed: null } });
     expect(notice).toMatchObject({
       title: "2 changes wait for you",
-      lead: { to: "section", section: "local-api" },
+      // Of several the person picks.
+      lead: { to: "changes", id: null },
     });
     const one = of({ proposals: { value: { entries: [proposal("p1")] }, failed: null } });
     expect(said(one)).toEqual(["1 change waits for you"]);
+    expect(one[0]).toMatchObject({ icon: "pencil", lead: { to: "changes", id: "p1" } });
   });
 
   it("a file in two versions leads to it on the map", () => {

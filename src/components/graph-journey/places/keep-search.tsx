@@ -22,7 +22,7 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 import type { SearchQuestion } from "../search-question";
 import type { SavedSearch } from "./contract";
 import { PinButton } from "./flags";
-import { NAME_MOST, nameOf, searchId } from "./kept-search";
+import { NAME_MOST, nameOf, searchId } from "./kept-search-stone";
 
 /** What is pressed may take its time, may throw, and may answer with a sentence: why it was not done. */
 export interface KeepSearchProps {

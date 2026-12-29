@@ -400,6 +400,8 @@ export const rowHeight = (lines: 1 | 2, width: number, touch = false) =>
 
 export interface PlaceRowsProps {
   label: string;
+  /** The folder's stone they stand on, when it is not the feature's own: the map's keys find them by it. */
+  of?: string;
   rows: readonly PlaceRow[];
   /** The stone's width: what a row's height follows. */
   width: number;
@@ -408,6 +410,9 @@ export interface PlaceRowsProps {
   /** The row the person came back to, until something else is chosen. */
   returnedTo: string | null;
   selected: string | null;
+  /** Row id to bring into view and focus, even past the first virtualized window. */
+  reveal?: string | null;
+  onRevealed?: () => void;
   /** Where the list opens, in pixels: read as it comes to stand. */
   openAt: number;
   /** Where it is scrolled to now, each time that changes. */
@@ -426,6 +431,8 @@ export function PlaceRows({
   touch = false,
   returnedTo,
   selected,
+  reveal = null,
+  onRevealed,
   openAt,
   onTop,
   ...row
@@ -477,12 +484,16 @@ export function PlaceRows({
   }, [view, rows, returnedTo, usable, pitch, onTop]);
 
   const icons = rows.some((r) => r.icon !== undefined);
+  const revealIndex = reveal === null ? -1 : rows.findIndex((r) => r.id === reveal);
   return (
     <div
       className={cn("journey-face-list place-rows", fades(view))}
       data-lines={lines}
       data-narrow={width < NARROW ? "" : undefined}
-      style={{ flexBasis: whole, minHeight: Math.min(whole, 2 * ideal + INSETS) }}
+      style={{
+        flexBasis: whole,
+        minHeight: row.of === undefined ? Math.min(whole, 2 * ideal + INSETS) : 0,
+      }}
     >
       <VirtualList
         items={rows}
@@ -491,6 +502,9 @@ export function PlaceRows({
         label={label}
         keyOf={(r) => r.id}
         face={{ scroller, initialScrollTop: startAt.current, onPosition: read }}
+        reveal={revealIndex}
+        restore={returnedTo != null && returnedTo === reveal}
+        onRevealed={onRevealed}
         renderRow={(r) => (
           <Row
             {...row}
@@ -506,7 +520,8 @@ export function PlaceRows({
   );
 }
 
-interface RowProps extends Pick<PlaceRowsProps, "acts" | "driveOf" | "onSelect" | "onTarget"> {
+interface RowProps
+  extends Pick<PlaceRowsProps, "acts" | "driveOf" | "of" | "onSelect" | "onTarget"> {
   row: PlaceRow;
   now: number;
   /** Some row has an icon: one without keeps the room for it. */
@@ -515,7 +530,18 @@ interface RowProps extends Pick<PlaceRowsProps, "acts" | "driveOf" | "onSelect" 
   returned: boolean;
 }
 
-function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onTarget }: RowProps) {
+function Row({
+  row,
+  now,
+  icons,
+  selected,
+  returned,
+  acts,
+  driveOf,
+  of,
+  onSelect,
+  onTarget,
+}: RowProps) {
   const end = useId();
   const name = useId();
   const whose = useId();
@@ -586,6 +612,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
         role={target === undefined ? undefined : "link"}
         data-vrow
         data-place-row={row.id}
+        data-row-of={of}
         className="journey-face-pick place-row-pick"
         aria-current={selected ? "true" : undefined}
         aria-describedby={
@@ -680,7 +707,14 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
           // doubling "Open" when a row's title already begins with it (e.g. "Open Account").
           aria-label={`${row.title.startsWith("Open ") ? row.title : `Open ${row.title}`}${named === undefined ? "" : `, in ${named}`}${row.detail ? `, ${row.detail}` : ""}`}
           title={row.title.startsWith("Open ") ? row.title : `Open ${row.title}`}
-          onClick={own(row.opens ? press : open)}
+          onClick={own((event) => {
+            if (row.opens) {
+              press(event);
+            } else {
+              ignoreSecond();
+              open();
+            }
+          })}
           onDoubleClick={own()}
         >
           <ArrowRight className="size-4" aria-hidden />

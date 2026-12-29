@@ -121,6 +121,8 @@ mod client_tests;
 mod contract_tests;
 #[cfg(test)]
 mod outcome_tests;
+#[cfg(all(test, feature = "module"))]
+mod wire_list_tests;
 #[cfg(all(test, feature = "module", unix))]
 mod wire_tests;
 #[cfg(all(test, unix))]

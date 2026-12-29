@@ -25,6 +25,7 @@ import {
   useState,
 } from "react";
 import { flushSync } from "react-dom";
+import { COMING_MS } from "@/components/coming";
 import type { RoomHandle, RoomProps } from "@/components/room/room";
 import { underDialog } from "@/lib/chord";
 import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
@@ -631,6 +632,8 @@ function Standing({
           />
         </div>
       )}
+      {/* Until the room is drawn: persistent empty live region for AT plus dark river-styled pill above z-20 overlays. */}
+      <OpeningSign title={view !== null && size === null ? view.title : null} />
       {view !== null && (
         <RoomBoundary key={view.id} onFailed={onRoomFailed}>
           <Suspense fallback={null}>
@@ -662,6 +665,32 @@ function Standing({
         </Whole>
       )}
     </div>
+  );
+}
+
+/** Persistent live region + dark river-styled pill while a room opens lazily over the River. */
+function OpeningSign({ title }: { title: string | null }) {
+  const [late, setLate] = useState<string | null>(null);
+  useEffect(() => {
+    setLate(null);
+    if (title === null) return;
+    const timer = setTimeout(() => setLate(`Opening ${title}…`), COMING_MS);
+    return () => clearTimeout(timer);
+  }, [title]);
+  return (
+    <>
+      <p role="status" className="sr-only">
+        {late}
+      </p>
+      {late !== null && (
+        <p
+          aria-hidden="true"
+          className="-translate-x-1/2 -translate-y-1/2 dark room-river pointer-events-none absolute top-1/2 left-1/2 z-[21] rounded-md bg-background/85 px-3 py-1.5 text-foreground text-sm"
+        >
+          {late}
+        </p>
+      )}
+    </>
   );
 }
 

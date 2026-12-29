@@ -18,6 +18,7 @@ import type {
   PlaceReading,
   PlaceReturn,
   PlaceRow,
+  PlaceSaid,
   PlaceTarget,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
@@ -148,6 +149,8 @@ export interface RecordingsDo {
   reveal(path: string): Promise<string | null>;
   /** The archive with its search, on the stone. */
   find(): null;
+  /** Opens Find directly in drill state once the map routes to Recordings' own stone. */
+  findOnStone?(): void;
   /** From there to the list, and away from the stone. */
   back(): void;
   leave(): void;
@@ -511,24 +514,50 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
 
   /** What every face of it carries, whatever has the stone. */
   const said = { refused: state.refused, onLeave: state.do.leave };
-  /** The archive with its search has the stone in place of the list. */
-  const withFind = (reading: PlaceReading, acts: PlaceAct[], note: string | null): PlaceVm => ({
-    ...place,
-    reading,
-    face: {
-      crumb: "Find",
-      cancel: state.do.back,
-      cancelLabel: "All recordings",
-      acts,
-      body: loadRecordingsStoneBody,
-      rows: [],
-      empty: "",
-      links: [],
-      note,
-      ...said,
+  /** On a folder stone, Find routes to Recordings' own stone and never renders a drilled body inline. */
+  const withFolder = (vm: PlaceVm): PlaceVm => ({
+    ...vm,
+    within: (): PlaceSaid => {
+      const undrilled = finds ? recordingsVm({ ...state, finds: false }) : null;
+      const base = undrilled ?? vm;
+      const acts = base.face.acts.map((act) =>
+        act.id === FIND
+          ? {
+              ...act,
+              target: {
+                to: "place" as const,
+                id: ID,
+                own: true,
+                first: () => {
+                  (state.do.findOnStone ?? state.do.find)();
+                },
+              },
+            }
+          : act,
+      );
+      return { reading: base.reading, face: { ...base.face, acts }, more: false };
     },
-    ties: [],
   });
+
+  /** The archive with its search has the stone in place of the list. */
+  const withFind = (reading: PlaceReading, acts: PlaceAct[], note: string | null): PlaceVm =>
+    withFolder({
+      ...place,
+      reading,
+      face: {
+        crumb: "Find",
+        cancel: state.do.back,
+        cancelLabel: "All recordings",
+        acts,
+        body: loadRecordingsStoneBody,
+        rows: [],
+        empty: "",
+        links: [],
+        note,
+        ...said,
+      },
+      ties: [],
+    });
   const finds = state.finds === true;
 
   if (live) {
@@ -539,7 +568,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       const now = isPaused(status) ? "A recording is paused." : "A recording runs.";
       return withFind(reading, says.acts, warning === null ? now : sentence(warning.text));
     }
-    return {
+    return withFolder({
       ...place,
       reading,
       face: {
@@ -553,7 +582,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         ...said,
       },
       ties: into?.link ? [{ link: into.link, verb: "Records into" }] : [],
-    };
+    });
   }
 
   const resting: PlaceReading = failed
@@ -569,20 +598,25 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
             : { tone: "quiet", text: "New", icon: "plus" };
 
   if (create !== null && create.asks !== null) {
-    return {
+    return withFolder({
       ...place,
       reading: resting,
       // The question has the stone to itself: what was saved stands there again after it.
       face: { ...create.asks, rows: [], empty: "", links: [], ...said },
       ties: [],
-    };
+    });
   }
 
   if (finds) return withFind(resting, [], unread ?? null);
 
   // So have the settings, until they are closed.
   if (state.settings?.face) {
-    return { ...place, reading: resting, face: { ...state.settings.face, ...said }, ties: [] };
+    return withFolder({
+      ...place,
+      reading: resting,
+      face: { ...state.settings.face, ...said },
+      ties: [],
+    });
   }
 
   const acts: PlaceAct[] = create === null ? [] : [create.act];
@@ -612,7 +646,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     : // A control that is off says why where it is read, not only when it is pointed at.
       [create?.why];
   const lead = [...why, unread].filter(Boolean).join(" ") || null;
-  return {
+  return withFolder({
     ...place,
     reading: resting,
     face: {
@@ -631,7 +665,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       ...said,
     },
     ties: [],
-  };
+  });
 }
 
 /** What an alarm is called on a flag. */
@@ -1044,6 +1078,9 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         if (document.querySelector(`[data-place-stone="${ID}"]`) !== null) open();
         else landOnRiverNow(ID, { own: true, onArrive: open });
         return null;
+      },
+      findOnStone() {
+        finding.open(FIND, FIND);
       },
       back: finding.back,
       leave() {
