@@ -20,6 +20,7 @@ const PLACE: DrivePlace = {
   own: true,
   readers: [],
   writable: true,
+  hasGraph: true,
 };
 const PANEL = "a".repeat(32);
 const OTHER = "b".repeat(32);
@@ -184,8 +185,23 @@ describe("a put of which it is not known what became (D-125)", () => {
     expect(await askAgain(files, open, false)).toEqual({ kind: "unknown", open, taken: false });
     expect(drive.calls.slice(before).map(({ operation }) => operation)).toEqual(["files.ls"]);
     drive.flush();
-    expect(await askAgain(files, open, false)).toMatchObject({ kind: "saved" });
+    const recovered = await askAgain(files, open, false);
+    expect(recovered).toMatchObject({ kind: "saved", state: { nodeFollows: true } });
     expect(paths()).toHaveLength(1);
+  });
+
+  it("reports nodeFollows on a recovered save according to whether the drive has a graph", async () => {
+    for (const hasGraph of [true, false]) {
+      const { drive, files } = begin();
+      const place = { ...PLACE, hasGraph };
+      drive.nextPut("silent");
+      const open = unknown(await saveState(files, ask({ place })));
+      drive.setSilent(false);
+      drive.flush();
+      const end = await askAgain(files, open, false);
+      expect(end.kind).toBe("saved");
+      if (end.kind === "saved") expect(end.state.nodeFollows).toBe(hasGraph);
+    }
   });
 
   it("is found beside its name where another's file came first", async () => {
@@ -289,5 +305,25 @@ describe("the saved states of a panel on a drive", () => {
     for (const hour of ["07", "08", "09"])
       drive.write("harbor", `${at}-${hour}00-a.panel.json`, huge);
     expect((await folderOf(files, PLACE, PANEL, "Birds"))?.states).toHaveLength(4);
+  });
+
+  it("sets nodeFollows to false on a read-only drive even when an owed cookie remains", async () => {
+    const { setPrincipalForTest } = await import("@/lib/stores/a2ui/memory-graph");
+    const { oweNode } = await import("@/lib/stores/a2ui/nodes-owed");
+    const { writeCookie } = await import("@/components/ui/cookie-writer");
+    setPrincipalForTest("ann");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+    try {
+      const { drive, files } = begin();
+      const entry = write(drive, "Dawn-bird-count", "2026-06-18-0712-First.panel.json", PANEL);
+      oweNode(entry, []);
+      const rw = await folderOf(files, { ...PLACE, writable: true }, PANEL, "Dawn bird count");
+      const ro = await folderOf(files, { ...PLACE, writable: false }, PANEL, "Dawn bird count");
+      expect(rw?.states[0]?.nodeFollows).toBe(true);
+      expect(ro?.states[0]?.nodeFollows).toBe(false);
+    } finally {
+      writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+      setPrincipalForTest(null);
+    }
   });
 });

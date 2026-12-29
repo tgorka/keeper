@@ -16,6 +16,10 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { coreClient } from "@/lib/core";
+import { type Owner, ownerNow } from "@/lib/keeperbook/session/principal";
+import { oweNode } from "@/lib/stores/a2ui/nodes-owed";
+import { panelFollows } from "@/lib/stores/a2ui/panel-nodes";
+import { nodesNamed } from "@/lib/stores/a2ui/panel-page";
 import {
   askAgain,
   folderOf,
@@ -61,6 +65,7 @@ import {
 } from "@/lib/stores/a2ui/saves-on-their-way";
 import { a2uiApp } from "@/lib/stores/a2ui-app";
 import { cn } from "@/lib/utils";
+import { graphSentence, NamedNodes, useNamedNodes } from "./named-nodes";
 import { mayArrive, notKnown, onItsWay, SaveOpen } from "./save-open";
 import { sayLate } from "./say";
 import { filesOf, type PanelStates, rowKey } from "./use-panel-states";
@@ -87,6 +92,8 @@ type Asked =
       readonly before?: string;
       /** What is known of the save before this one. */
       readonly earlier: string | null;
+      /** Snapshot of the panel's components taken when this question was put; frozen while the form stands open. */
+      readonly components: unknown;
     }
   /** One that was sent, and nobody knows whether it arrived. */
   | {
@@ -112,6 +119,8 @@ function questionSentence({ why, none }: PlaceQuestion, before = "The drive"): s
       return `Who reads ${before} has changed meanwhile. This state was not saved. Choose again where it goes.`;
     case "not_own":
       return `${before} is no longer your own drive. This state was not saved. Choose again where it goes.`;
+    case "graph_changed":
+      return `Whether ${before} has a graph has changed meanwhile. This state was not saved. Choose again where it goes.`;
     case "gone": {
       const gone = none ? whyNoDrive(none) : `Nothing can be saved to ${before} right now.`;
       return `${gone} This state was not saved. Choose again where it goes.`;
@@ -147,8 +156,10 @@ export function SaveForm({
   const [secluded, setSecluded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  /** Drives the list does not read: the panel's folder there, `null` where it has none. */
-  const [looked, setLooked] = useState<Readonly<Record<string, string | null>>>({});
+  /** Drives looked up while the form is open: folder path and whether its node is archived; `null` if none. */
+  const [looked, setLooked] = useState<
+    Readonly<Record<string, { readonly path: string; readonly folderArchived: boolean } | null>>
+  >({});
   /** Counts the questions, so that each new one gets the focus. */
   const [turn, setTurn] = useState(0);
   const typed = hasTyped(surfaceId);
@@ -175,10 +186,12 @@ export function SaveForm({
    * Keeps it here. `why`: a drive was wanted, and this is why it was not to be; the person chose this device
    * where there is none. `earlier` is what is known of the save before.
    */
-  const keep = async (why: string | null, earlier: string | null) => {
+  const keep = async (why: string | null, earlier: string | null, owner: Owner) => {
     const { id: kept, withoutTyped, gaveWay } = await keepHere(surfaceId);
+    if (!owner.still()) return;
     if (why === null) keptInstead(surfaceId);
     await reload();
+    if (!owner.still()) return;
     const text = [
       why,
       `${KEPT_SENTENCE}${withoutTyped ? ", without what you typed last" : ""}.`,
@@ -191,27 +204,37 @@ export function SaveForm({
     else sayLate(text);
   };
 
+  const snapshot = () => a2uiApp().store.getState().surfaces[surfaceId]?.components ?? null;
+
   /** Asks where it goes; where no drive takes it there is no question. */
-  const question = async (earlier: string | null) => {
+  const question = async (earlier: string | null, owner: Owner = ownerNow()) => {
+    if (!owner.still()) return;
     show({ kind: "looking", what: LOOKING });
     let none: WhyNoDrive;
     try {
       const { places, why } = await savePlaces(coreClient());
+      if (!owner.still()) return;
       if (why === null) {
         const question = await askedPlace(places);
+        if (!owner.still()) return;
         const { place } = question;
-        show({ kind: "ask", places, question, earlier }, place === null ? "" : placeKey(place));
+        show(
+          { kind: "ask", places, question, earlier, components: snapshot() },
+          place === null ? "" : placeKey(place),
+        );
         return;
       }
       none = why;
     } catch (error: unknown) {
+      if (!owner.still()) return;
       logSaved("a2ui.save_places", error);
       none = "unread";
     }
     const why = whyNoDrive(none);
     try {
-      await keep(why, earlier);
+      await keep(why, earlier, owner);
     } catch (error: unknown) {
+      if (!owner.still()) return;
       logSaved("a2ui.state_keep", error);
       const not = `${why} ${whyNot(error, "keeper could not keep this state on this device.")}`;
       if (alive.current) show({ kind: "failed", why: not });
@@ -219,35 +242,58 @@ export function SaveForm({
     }
   };
 
-  /** Says what became of a file that was sent. */
-  const tell = async (end: SaveEnd, why: string | null) => {
+  /** The panel's page and its nodes, once the file is sent: nobody waits for them, and the row says that they follow. */
+  const follows = (end: Exclude<SaveEnd, { kind: "unknown" }>, owner: Owner) => {
+    if (!owner.still()) return;
+    const entry = end.kind === "saved" ? end.state.id : end.entry;
+    if (entry !== null && end.place.hasGraph) {
+      oweNode(entry, end.about, { principal: owner.principal });
+    }
+    if (end.kind !== "saved" || owner.principal === null) return;
+    const { path } = end.state;
+    const folder = path.slice(0, path.lastIndexOf("/"));
+    const asked = end.place.hasGraph ? [end.state.id] : [];
+    void panelFollows(coreClient(), end.place, folder, asked, undefined, owner).then(() =>
+      owner.still() ? reload() : undefined,
+    );
+  };
+
+  /** Says what became of a file that was sent. Entry guard protects `onSubmit`'s `"unknown"` branch after a switch. */
+  const tell = async (end: SaveEnd, why: string | null, owner: Owner) => {
+    if (!owner.still()) return;
     if (end.kind === "unknown") {
       if (alive.current) show({ ...end, kind: "open", kept: false, why });
       else sayLate(notKnown(end.open));
       return;
     }
+    follows(end, owner);
     await reload();
+    if (!owner.still()) return;
     const text = end.kind === "saved" ? isSaved(end) : onItsWay(end);
     if (alive.current) onSaved(end.kind === "saved" ? rowKey(end.state) : null, text);
     else sayLate(text);
   };
 
   /** Looks for `open` as the form comes up, and sends nothing: the person pressed for a question. */
-  const lookFor = async (open: OpenSave, kept: boolean) => {
+  const lookFor = async (open: OpenSave, kept: boolean, owner: Owner) => {
     const end = await askAgain(filesOf(coreClient(), open.place), open, false);
+    if (!owner.still()) return;
     if (end.kind === "unknown") return show({ ...end, kind: "open", kept, why: null });
-    if (end.kind !== "saved") return tell(end, null);
+    if (end.kind !== "saved") return tell(end, null, owner);
     letSaveBe(surfaceId);
+    if (kept) follows(end, owner);
     // Where this device was their last word, they are about another state now.
-    return kept ? question(isSaved(end)) : tell(end, null);
+    return kept ? question(isSaved(end), owner) : tell(end, null, owner);
   };
 
   /** `Send again`: only where the file may still go to its drive; else it is looked for alone. */
   const sendAgain = async (open: OpenSave, kept: boolean) => {
+    const owner = ownerNow();
     const { label } = open.place;
     let why: string | null = null;
     try {
       const now = await askedAtTheSave(coreClient(), open.place);
+      if (!owner.still()) return;
       if (!("same" in now)) {
         const { why: changed, none } = now.question;
         why =
@@ -255,9 +301,12 @@ export function SaveForm({
             ? `Who reads ${label} has changed since, so keeper sent nothing there.`
             : changed === "not_own"
               ? `${label} is no longer your own drive, so keeper sent nothing there.`
-              : `${none ? whyNoDrive(none) : `Nothing can be saved to ${label} right now.`} keeper sent nothing.`;
+              : changed === "graph_changed"
+                ? `Whether ${label} has a graph has changed since, so keeper sent nothing there.`
+                : `${none ? whyNoDrive(none) : `Nothing can be saved to ${label} right now.`} keeper sent nothing.`;
       }
     } catch (error: unknown) {
+      if (!owner.still()) return;
       logSaved("a2ui.save_places", error);
       why = `${whyNoDrive("unread")} keeper sent nothing.`;
     }
@@ -267,15 +316,22 @@ export function SaveForm({
     try {
       end = await save;
     } catch (error: unknown) {
+      if (!owner.still()) return;
       logSaved("a2ui.save", error);
       // The drive's last word: nothing of it is on its way.
       letSaveBe(surfaceId);
       const not = `“${apart(open.name)}” was not saved. ${whyNotWritten(error)}`;
-      if (alive.current) await question(not);
+      if (alive.current) await question(not, owner);
       else sayLate(not);
       return;
     }
-    if (end.kind !== "unknown") return tell(end, null);
+    // Record owed node under whoever initiated Send again before giving up on a principal switch.
+    if (end.kind !== "unknown" && end.place.hasGraph) {
+      const entry = end.kind === "saved" ? end.state.id : end.entry;
+      if (entry !== null) oweNode(entry, end.about, { principal: owner.principal });
+    }
+    if (!owner.still()) return;
+    if (end.kind !== "unknown") return tell(end, null, owner);
     if (kept) keptInstead(surfaceId);
     if (alive.current) show({ ...end, kind: "open", kept, why });
     else sayLate(notKnown(open));
@@ -287,16 +343,18 @@ export function SaveForm({
   useEffect(() => {
     if (began.current) return;
     began.current = true;
+    const owner = ownerNow();
     void (async () => {
       const way = saveOnItsWay(surfaceId);
-      if (way === null) return question(null);
-      if ("open" in way) return lookFor(way.open, way.kept);
+      if (way === null) return question(null, owner);
+      if ("open" in way) return lookFor(way.open, way.kept, owner);
       const end = await way.save.catch((error: unknown) => {
         // Told already, over the window, by the form that began it.
         logSaved("a2ui.save_before", error);
         return null;
       });
-      return end === null ? question(null) : tell(end, null);
+      if (!owner.still()) return;
+      return end === null ? question(null, owner) : tell(end, null, owner);
     })();
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: each new question gets the focus once
@@ -307,22 +365,49 @@ export function SaveForm({
   const place =
     asked.kind === "ask" ? (asked.places.find((one) => placeKey(one) === chosen) ?? null) : null;
   const group = states.drives?.find((one) => place && placeKey(one.place) === chosen);
-  const known = group?.folder ?? looked[chosen] ?? null;
-  const toLook = place !== null && states.drives !== null && !group && !(chosen in looked);
-  // A drive this device did not save to yet may hold a folder of this panel all the same.
+  const lookedHere = chosen in looked ? looked[chosen] : undefined;
+  const known = (lookedHere !== undefined ? lookedHere?.path : group?.folder) ?? null;
+  const folderArchived =
+    lookedHere !== undefined
+      ? (lookedHere?.folderArchived ?? false)
+      : (group?.folderArchived ?? false);
+  const graphPlace = place !== null && !folderArchived ? place : null;
+  const named = useNamedNodes(asked.kind === "ask" ? asked.components : null, graphPlace);
+  const toLook =
+    place !== null &&
+    states.drives !== null &&
+    !(chosen in looked) &&
+    (!group || (group.folder !== null && place.hasGraph));
+  // A drive this device did not save to yet may hold a folder of this panel all the same, and a known folder's
+  // node may have been archived since the list was last read.
   // biome-ignore lint/correctness/useExhaustiveDependencies: once for each drive that is chosen
   useEffect(() => {
     if (!toLook || place === null || panelId === null) return;
     let live = true;
-    folderOf(filesOf(coreClient(), place), place, panelId, title)
-      .catch((error: unknown) => {
+    folderOf(filesOf(coreClient(), place), place, panelId, title).then(
+      (found) => {
+        if (live) {
+          setLooked((was) => ({
+            ...was,
+            [chosen]:
+              found === null ? null : { path: found.path, folderArchived: found.folderArchived },
+          }));
+        }
+      },
+      (error: unknown) => {
         // The save looks again, and does not go on where that fails.
         logSaved("a2ui.saved_files", error);
-        return null;
-      })
-      .then((found) => {
-        if (live) setLooked((was) => ({ ...was, [chosen]: found?.path ?? null }));
-      });
+        if (live) {
+          setLooked((was) => ({
+            ...was,
+            [chosen]:
+              group === undefined || group.folder === null
+                ? null
+                : { path: group.folder, folderArchived: group.folderArchived },
+          }));
+        }
+      },
+    );
     return () => {
       live = false;
     };
@@ -338,6 +423,7 @@ export function SaveForm({
   const onDrive = async (
     to: DrivePlace,
     { places: shown, earlier }: Extract<Asked, { kind: "ask" }>,
+    owner: Owner,
   ): Promise<SaveEnd | null> => {
     const at = new Date();
     const { text } = await exported(surfaceId, {
@@ -345,24 +431,42 @@ export function SaveForm({
       typed: typed && withTyped,
       secluded,
     });
+    if (!owner.still()) return null;
     const now = await askedAtTheSave(coreClient(), to);
+    if (!owner.still()) return null;
     if (!("same" in now)) {
       const { places, question } = now;
       if (!alive.current) sayLate(questionSentence(question, to.label));
       // With no drive left, the ones there were stay to be chosen: a press asks again.
       const asks = places.length > 0 ? places : shown;
-      show({ kind: "ask", places: asks, question, before: to.label, earlier });
+      show({
+        kind: "ask",
+        places: asks,
+        question,
+        before: to.label,
+        earlier,
+        components: snapshot(),
+      });
       return null;
     }
+    const parsed = JSON.parse(text) as { panel_id: string; components?: unknown };
+    const inFile = new Set(nodesNamed(parsed.components, now.same.domain));
     const save = await saveState(filesOf(coreClient(), now.same), {
       place: now.same,
       // Which panel it is, its own text says.
-      panelId: panelId ?? (JSON.parse(text) as { panel_id: string }).panel_id,
+      panelId: panelId ?? parsed.panel_id,
       folder: known !== null ? { path: known } : { wanted: folder },
       name,
       at,
       text,
+      about: named.map((one) => one.id).filter((nodeId) => inFile.has(nodeId)),
     });
+    // Record owed node under whoever initiated the save before remembering the place.
+    if (now.same.hasGraph && save.kind !== "unknown") {
+      const entry = save.kind === "saved" ? save.state.id : save.entry;
+      if (entry !== null) oweNode(entry, save.about, { principal: owner.principal });
+    }
+    if (!owner.still()) return save;
     // It was sent: what fails from here on is no failure of the save.
     await rememberPlace(now.same).catch((error: unknown) => logSaved("a2ui.save_place", error));
     return save;
@@ -370,17 +474,19 @@ export function SaveForm({
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (saving || chosen === "" || asked.kind !== "ask") return;
+    const owner = ownerNow();
     setSaving(true);
     setFailed(null);
     try {
-      if (chosen === DEVICE) await keep(null, asked.earlier);
+      if (chosen === DEVICE) await keep(null, asked.earlier, owner);
       else if (place !== null) {
-        const save = onDrive(place, asked);
+        const save = onDrive(place, asked, owner);
         followSave(surfaceId, save);
         const end = await save;
-        if (end !== null) await tell(end, null);
+        if (end !== null) await tell(end, null, owner);
       }
     } catch (error: unknown) {
+      if (!owner.still()) return;
       logSaved("a2ui.save", error);
       const here = chosen === DEVICE ? NOT_KEPT : whyNotWritten(error);
       const not = `This state was not saved. ${whyNot(error, here)}`;
@@ -392,11 +498,13 @@ export function SaveForm({
   };
   /** `Keep on this device`, where a drive did not take it or did not say. */
   const keepInstead = async (earlier: string | null) => {
+    const owner = ownerNow();
     setSaving(true);
     setFailed(null);
     try {
-      await keep(null, earlier);
+      await keep(null, earlier, owner);
     } catch (error: unknown) {
+      if (!owner.still()) return;
       logSaved("a2ui.state_keep", error);
       const not = `This state was not saved. ${whyNot(error, NOT_KEPT)}`;
       if (alive.current) setFailed(not);
@@ -454,7 +562,7 @@ export function SaveForm({
     );
   }
   const { places, question: asks, before, earlier } = asked;
-  const anew = ["gone", "readers_differ", "not_own"].includes(asks.why);
+  const anew = ["gone", "readers_differ", "not_own", "graph_changed"].includes(asks.why);
   const drawnBy = place === null ? null : originSentence(origin, place);
   return (
     <form
@@ -488,7 +596,7 @@ export function SaveForm({
             id={`${id}-place`}
             className={SELECT_CLASS}
             value={chosen}
-            aria-describedby={`${id}-question ${id}-earlier ${id}-readers ${id}-origin`}
+            aria-describedby={`${id}-question ${id}-earlier ${id}-readers ${id}-origin ${id}-graph ${id}-nodes`}
             onChange={(event) => changed(setChosen)(event.target.value)}
           >
             {chosen === "" && (
@@ -512,6 +620,12 @@ export function SaveForm({
                   : "keeper chooses no drive for you here."}
             </p>
             {drawnBy !== null && <p id={`${id}-origin`}>{drawnBy}</p>}
+            {place !== null && (
+              <p id={`${id}-graph`}>
+                {graphSentence({ ...place, hasGraph: place.hasGraph && !folderArchived })}
+              </p>
+            )}
+            <NamedNodes id={`${id}-nodes`} nodes={named} />
           </div>
         </div>
         {place !== null && (

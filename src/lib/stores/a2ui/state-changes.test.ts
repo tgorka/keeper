@@ -21,6 +21,7 @@ const PLACE: DrivePlace = {
   own: true,
   readers: [],
   writable: true,
+  hasGraph: true,
 };
 const FOLDER = "files/panels/Birds";
 const PANEL = "a".repeat(32);
@@ -163,6 +164,8 @@ describe("the order of the list", () => {
       contentId: id,
       size: 1,
       link: null,
+      node: null,
+      nodeFollows: false,
     });
     const names = ["a", "b", "c", "d"];
     const of = (some: string[]) => [

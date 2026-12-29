@@ -83,6 +83,8 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }
+# The nodes of a drive's files, for the trial of a saved panel (`examples/page_core.rs`).
+keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-replica = { path = "../keeper-replica" }
 # Who may start a removal is asked through the real dispatcher.
 keeper-runtime = { path = "../keeper-runtime" }

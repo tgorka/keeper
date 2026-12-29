@@ -30,6 +30,7 @@ const PLACE: DrivePlace = {
   own: true,
   readers: [],
   writable: true,
+  hasGraph: true,
 };
 const FOLDER = "files/panels/Dawn-bird-count";
 const at = (name: string) => `${FOLDER}/2026-06-18-${name}.panel.json`;
@@ -56,6 +57,8 @@ async function shown(id: string): Promise<FileState> {
     contentId,
     size,
     link: null,
+    node: null,
+    nodeFollows: false,
   };
 }
 
