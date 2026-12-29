@@ -340,6 +340,26 @@ describe("what this device keeps of each drive (E05-REQ-04)", () => {
       "Release in alpha",
     ]);
   });
+
+  it("routes drive rows from a folder's within to Sync's own stone and computes more from undrilled drives", () => {
+    const open = vi.fn();
+    const go = { open, back: vi.fn(), leave: vi.fn() };
+    const vm = syncVm(read, [], () => null, {
+      open: { domain: "alpha", drive: "main", file: null },
+      go,
+    });
+    expect(vm?.face.crumb).toBe("alpha");
+    const sub = vm?.within?.(["alpha"]);
+    expect(sub?.more).toBe(true);
+    const drive = sub?.face.rows.find(({ id }) => id === "drive:alpha/main");
+    expect(drive?.target).toMatchObject({ to: "place", id: "sync", own: true });
+    if (drive?.target?.to === "place") drive.target.first?.();
+    expect(open).toHaveBeenCalledWith(
+      { domain: "alpha", drive: "main", file: null, conflicts: false },
+      "drive:alpha/main",
+    );
+    expect(vm?.within?.(["alpha", "beta"])?.more).toBe(false);
+  });
 });
 
 describe("SyncPlace", () => {

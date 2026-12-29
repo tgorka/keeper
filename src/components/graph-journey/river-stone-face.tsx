@@ -36,6 +36,7 @@ import {
   type RefObject,
   useCallback,
   useContext,
+  useRef,
   useState,
 } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
@@ -45,11 +46,13 @@ import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 import { ASK_ABOUT } from "./ask-gate";
 import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
+import { useCame } from "./came";
 import { DriveLookContext, DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-words";
 import { Highlighted } from "./finder";
 import { overviewLines, type Rect, shortDate } from "./layout";
 import { type MaybeNotebook, notebookPart } from "./page-parts";
+import type { BareAt } from "./places/folder-rows";
 import { FACE_FILTER, STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
 import { ReferenceMark } from "./reference";
 import { Said } from "./said";
@@ -120,6 +123,8 @@ export interface RiverStoneFaceProps {
   pin?: ReactNode;
   /** What stands between its name and its list: a feature that lives in this folder. */
   strip?: ReactNode;
+  /** What stands where an empty folder would say so: the rows of the feature that lives in it. */
+  bare?(at: BareAt): ReactNode;
   /** Inline review surface replacing the list inside the folder stone (e.g. proposed texts, E02-REQ-06). */
   review?: ReactNode;
   /** The folder may be a notebook of Keeperbook: where it lies, and what opens a page the map has no node of yet. */
@@ -174,6 +179,7 @@ export function RiverStoneFace({
   tops,
   pin,
   strip,
+  bare,
   review = null,
   notebook = null,
   returnedTo = null,
@@ -195,9 +201,13 @@ export function RiverStoneFace({
   onRowContextMenu,
   onVariants,
 }: RiverStoneFaceProps) {
+  const li = useRef<HTMLLIElement>(null);
+  useCame(li);
   const { results, searching: filtering } = finder;
   const showFilterBar = filterOpen || filtering;
   const stoneTotal = stone.entries + stone.collections;
+  /** Somebody is on the rows of the feature: what came into the folder meanwhile waits until they leave them. */
+  const [onRows, setOnRows] = useState(false);
   const total = filtering || results.status === "ready" ? results.count : stoneTotal;
   const countLabel = filtering
     ? `${total} ${total === 1 ? "match" : "matches"}`
@@ -380,6 +390,7 @@ export function RiverStoneFace({
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: the full-cutout button handles keyboard activation.
     <li
+      ref={li}
       className={cn("journey-stone journey-stone-expanded", hasChildren && "journey-stone-mixed")}
       data-stone={stone.node.id}
       data-stone-title={stone.node.title}
@@ -633,7 +644,23 @@ export function RiverStoneFace({
                 </button>
               </div>
             )}
-            {coming || (results.hits.length === 0 && results.next === null && Shelf === null) ? (
+            {bare !== undefined &&
+            !filtering &&
+            !coming &&
+            Shelf === null &&
+            (stoneTotal === 0 || onRows) ? (
+              // The map has read the folder and it holds nothing: a list that is still being read, or was not, says so itself.
+              bare({
+                of: stone.node.id,
+                width: bounds.width,
+                touch,
+                returnedTo,
+                reveal,
+                onRevealed,
+                onThem: setOnRows,
+                several: shared,
+              })
+            ) : coming || (results.hits.length === 0 && results.next === null && Shelf === null) ? (
               <p className="journey-face-empty" role="status">
                 {coming || results.status === "loading"
                   ? filtering

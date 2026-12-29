@@ -127,12 +127,12 @@ const agoMs = ({ timeStamp }: Click): number =>
 /**
  * Whether a press now was meant for what stood there before rows moved at `atMs`: it comes right after,
  * or something is held since before. A click without any press, a screen reader's, counts after that
- * moment as any other.
+ * moment as any other. Each is asked when it was made: a busy page hears it later.
  *
- * With the click of a pointer it is asked when that one was made, and nothing else: a palm that lies on the screen, or a release nobody
- * heard of, keeps no one from answering.
+ * With the click of a pointer nothing else is asked: a palm that lies on the screen, or a release nobody heard of, keeps no one from
+ * answering.
  */
-export const meantForAnother = (atMs: number, click?: Click): boolean =>
-  click !== undefined && click.detail > 0
-    ? Date.now() - agoMs(click) - atMs < RIPE_MS
-    : Date.now() - atMs < RIPE_MS || heldSince(atMs);
+export const meantForAnother = (atMs: number, click?: Click): boolean => {
+  const madeMs = Date.now() - (click === undefined ? 0 : agoMs(click));
+  return madeMs - atMs < RIPE_MS || ((click?.detail ?? 0) === 0 && heldSince(atMs));
+};

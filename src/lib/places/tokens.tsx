@@ -200,6 +200,7 @@ const SAID_ABOVE = 2;
  */
 function nodeFace({ read, t3 }: TokensState): PlaceFace {
   const drives = read.drives ?? [];
+  const known = read.drives !== null && drives.every(({ usage }) => usage !== null);
   const of = (domain: string) => (drives.length > 1 ? `${domain}: ` : "");
   const said = [
     ...(read.failed === null ? [] : [read.failed]),
@@ -237,7 +238,9 @@ function nodeFace({ read, t3 }: TokensState): PlaceFace {
       part: row.id,
       target: { to: "place", id: ID, own: true },
     })),
-    empty: "",
+    empty: known
+      ? `No agent answered in the last ${TOKENS_DAYS} days.`
+      : "What your agents used is not known.",
     links: [],
   };
 }
@@ -262,7 +265,11 @@ export function tokensVm(state: TokensState): PlaceVm | null {
       const mine = (drives ?? []).filter(({ domain }) => domains.includes(domain));
       if (mine.length === 0) return null;
       const here = { ...read, drives: mine };
-      return { reading: reading(here), face: nodeFace({ ...state, read: here }) };
+      return {
+        reading: reading(here),
+        face: nodeFace({ ...state, read: here }),
+        more: (drives ?? []).length > mine.length,
+      };
     },
   };
 }

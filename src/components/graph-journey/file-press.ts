@@ -7,6 +7,9 @@
  * another row under it, or the Inspector. The press is remembered: the second one opens the file of
  * the first and reaches nothing else, and the first never waits to see whether a second comes. What
  * keeps the row in sight once the Inspector stands comes with that (`pressed-row.ts`).
+ *
+ * Any other click of the map's is for what the hand saw, too (`came.ts`): it reaches nothing that came
+ * under it on its way, and the second of two nothing but what heard the first.
  */
 import {
   type Dispatch,
@@ -15,6 +18,7 @@ import {
   type SetStateAction,
   useRef,
 } from "react";
+import { isUnseen } from "./came";
 import type { Inspector } from "./use-inspector";
 
 /** A second press comes so soon after the first, and so near to it, where nothing counts them. */
@@ -23,8 +27,15 @@ const NEAR_PX = 6;
 
 const HELD = "Save or cancel your edit in the Inspector first.";
 
+/** What a click on the map is for: a row with all of its line, a button, else the stone. */
+const ON = ".journey-vlist-row, button, a, [data-place]";
+
 /** The last click, and what came of it. */
 export interface FilePressed {
+  /** What heard the first click of the series; `null` where that was held back, and the next begins anew. */
+  on: Element | null;
+  /** The last one reached what it fell on. */
+  heard: boolean;
   /** The very row it was on: one file can stand in several. */
   row: HTMLElement | null;
   count: number;
@@ -39,7 +50,18 @@ export interface FilePressed {
   opened: boolean;
 }
 
-const NONE = { row: null, count: 0, x: 0, y: 0, at: 0, file: false, opens: false, opened: false };
+const NONE: FilePressed = {
+  on: null,
+  heard: true,
+  row: null,
+  count: 0,
+  x: 0,
+  y: 0,
+  at: 0,
+  file: false,
+  opens: false,
+  opened: false,
+};
 
 interface View {
   inspector: RefObject<Inspector | null>;
@@ -69,6 +91,19 @@ export function useFilePress({ inspector, inspecting, picked, open, setRefusal }
     event.stopPropagation();
     // The focus stays on the row. Prevented, a pointer's event would take the mouse's with it.
     if (!down) event.preventDefault();
+    return true;
+  };
+
+  /** Whether the click `event`, the `count`th on what it falls on, is kept from it, and from all else. */
+  const keeps = (event: Press, count: number): boolean => {
+    const target = event.target as Element;
+    if (count === 0 || target.closest(".journey-map [data-place]") === null) return false;
+    const { on } = pressed.current;
+    if (count === 1 ? !isUnseen(target, event.timeStamp) : target.closest(ON) === on) return false;
+    if (count === 1) pressed.current = { ...NONE };
+    pressed.current.heard = false;
+    event.stopPropagation();
+    event.preventDefault();
     return true;
   };
 
@@ -109,13 +144,17 @@ export function useFilePress({ inspector, inspecting, picked, open, setRefusal }
           was.opened = true;
           return;
         }
-        const { target, detail: count, clientX: x, clientY: y, timeStamp: at } = event;
+        const { target, detail, clientX: x, clientY: y, timeStamp: at } = event;
+        const count = detail > 1 && was.on === null ? 1 : detail;
+        if (keeps(event, count)) return;
         const row = (target as Element).closest<HTMLElement>("[data-row]");
-        pressed.current = { ...NONE, row, count, x, y, at };
+        const on = (target as Element).closest(ON);
+        pressed.current = { ...NONE, on, row, count, x, y, at };
       },
       // One that no second click came before still reaches its row.
       onDoubleClickCapture: (event: Press) => {
         if (pressed.current.opened) again(event);
+        if (!pressed.current.heard) event.stopPropagation();
       },
     },
   };

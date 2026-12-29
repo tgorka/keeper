@@ -21,6 +21,7 @@ import { countLabel } from "@/lib/count-label";
 import type { JobsVm } from "@/lib/ipc/client";
 import { failureNoticesStore } from "@/lib/stores/failure-notices";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
+import { onlyWaiting, useProposedChanges } from "@/lib/stores/proposed-changes";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { useUpdateStore } from "@/lib/stores/update";
 import { deviceSourceSignal, NO_SOURCE } from "./device-source";
@@ -246,7 +247,15 @@ export function NotificationsPlace({
   const settings = useSettingsHere("notifications");
   const agents = useAgentsRead();
   const approvals = useSignal(approvalsSignal);
-  const proposals = useSignal(proposalsSignal);
+  const proposed = useSignal(proposalsSignal);
+  const answers = useProposedChanges((state) => state.decided);
+  const proposals = useMemo(
+    () => ({
+      ...proposed,
+      value: proposed.value && onlyWaiting(proposed.value, { decided: answers }),
+    }),
+    [proposed, answers],
+  );
   const texts = useSignal(textsSignal);
   const drafts = useDraftsRead();
   const sync = useSignal(syncSignal);

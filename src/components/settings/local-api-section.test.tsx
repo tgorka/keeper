@@ -1,39 +1,52 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  LocalApiSection,
+  NOT_SHOWN,
   WIRE_CHANGED_SINCE_PROPOSED,
+  WIRE_HAND_IN,
+  WIRE_NO_PLACE,
+  WIRE_NO_PROPOSED_REVISION,
+  WIRE_UNRESOLVED,
+} from "@/components/settings/change-record";
+import { DECIDED } from "@/components/settings/decide-change";
+import {
+  LocalApiSection,
   WIRE_DAEMON_ANSWERS,
   WIRE_DIR_UNSAFE,
   WIRE_EGRESS,
   WIRE_EMBEDDED_FALLBACK,
   WIRE_FILE_KIND,
-  WIRE_GATED,
-  WIRE_GATED_FILE,
   WIRE_GROUPS_SENTENCE,
   WIRE_GROUPS_TITLE,
-  WIRE_HAND_IN,
   WIRE_HAND_IN_KIND,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
   WIRE_LOCK_PENDING,
-  WIRE_NO_PLACE,
-  WIRE_NO_PROPOSED_REVISION,
+  WIRE_NOT_SHOWN,
+  WIRE_ON_THE_MAP,
   WIRE_PANELS_LOCAL,
   WIRE_PROPOSALS_EMPTY,
+  WIRE_PROPOSALS_NOT_READ,
+  WIRE_PROPOSALS_READING,
   WIRE_PROPOSALS_TITLE,
   WIRE_REACH_EMPTY,
   WIRE_SURFACES_SENTENCE,
   WIRE_SURFACES_SWITCH,
   WIRE_SWITCH,
-  WIRE_UNRESOLVED,
+  WIRE_TITLE,
   WIRE_VAULTS_EMPTY,
   WIRE_VAULTS_TITLE,
   WIRE_WEB_SENTENCE,
   WIRE_WEB_SWITCH,
   WIRE_WRITE_SENTENCES,
 } from "@/components/settings/local-api-section";
+import {
+  SettingsCategories,
+  type SettingsSections,
+} from "@/components/settings/settings-categories";
+import { KEPT_FOR_YOU } from "@/lib/changes/words";
 import type {
+  ShellRegistryVm,
   WireOperationVm,
   WireProposalsVm,
   WireProposalVm,
@@ -47,7 +60,18 @@ import {
   wireSettingsGet,
   wireSettingsSet,
 } from "@/lib/ipc/client";
+import { openChange } from "@/lib/open-change";
+import { askedChangesStore, askForChanges, CHANGE_LED_TO } from "@/lib/stores/asked-changes";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import {
+  ANOTHER_SENDING,
+  CHANGED_NOTHING,
+  NOT_CONFIRMED,
+  resetChangesForTest,
+  SENDING,
+} from "@/lib/stores/proposed-changes";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
+import SHELL_REGISTRY_SNAPSHOT from "../../../catalogue/shell-registry.json";
 
 vi.mock("@/lib/ipc/client", () => ({
   wireSettingsGet: vi.fn(),
@@ -60,6 +84,10 @@ vi.mock("@/lib/ipc/client", () => ({
 vi.mock("@/lib/stores/capabilities", () => ({
   useIsReducedCapabilityPlatform: vi.fn(() => false),
 }));
+vi.mock("@/lib/open-change", () => ({ openChange: vi.fn() }));
+const river = vi.hoisted(() => ({ state: "there", canLand: true }));
+vi.mock("@/lib/room/river-state", () => ({ useRiverState: () => river.state }));
+vi.mock("@/lib/places/requested-place", () => ({ canLandOnRiverNow: () => river.canLand }));
 
 const mockWireSettingsGet = vi.mocked(wireSettingsGet);
 const mockWireSettingsSet = vi.mocked(wireSettingsSet);
@@ -167,8 +195,17 @@ async function renderEnabledAndWaitForSubscription(
   });
 }
 
+/** A press once its card has stood still in sight for its moment. */
+async function decide(card: HTMLElement, name: "Approve" | "Reject"): Promise<void> {
+  const button = within(card).getByRole("button", { name });
+  await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"), { timeout: 3_000 });
+  fireEvent.click(button);
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  resetChangesForTest();
+  Object.assign(river, { state: "there", canLand: true });
   proposalListener = null;
   mockUseIsReducedCapabilityPlatform.mockReturnValue(false);
   mockWireSettingsGet.mockResolvedValue(makeSettings());
@@ -606,33 +643,31 @@ describe("LocalApiSection", () => {
     expect(screen.getByText(WIRE_PROPOSALS_EMPTY)).toBeTruthy();
   });
 
-  it("approves and rejects an open proposal", async () => {
+  it("approves one open proposal and rejects another, and sends nothing more of one that is decided", async () => {
     await renderEnabledAndWaitForSubscription();
-
     emit({
       entries: [
-        makeProposal({ proposalId: "p1", revision: "1", status: "open", approvable: true }),
+        makeProposal({ proposalId: "p1", revision: "1" }),
+        makeProposal({ proposalId: "p2", revision: "3" }),
       ],
     });
-
-    const article = screen.getByRole("article", { name: "Proposal p1" });
-    const approveButton = within(article).getByRole("button", { name: "Approve" });
-    const rejectButton = within(article).getByRole("button", { name: "Reject" });
-    expect(isDisabled(approveButton)).toBe(false);
-    expect(isDisabled(rejectButton)).toBe(false);
-
-    fireEvent.click(approveButton);
+    const card = (id: string) => screen.getByRole("article", { name: `Proposal ${id}` });
+    await decide(card("p1"), "Approve");
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", "approve");
     });
-
+    // The list does not say it yet, and it is decided all the same. A button that is off would give the focus away.
+    expect(within(card("p1")).getByText(DECIDED.approve)).toBeTruthy();
+    for (const name of ["Approve", "Reject"]) {
+      const button = within(card("p1")).getByRole("button", { name });
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(button);
+    }
+    await decide(card("p2"), "Reject");
     await waitFor(() => {
-      expect(isDisabled(rejectButton)).toBe(false);
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("p2", "3", "reject");
     });
-    fireEvent.click(rejectButton);
-    await waitFor(() => {
-      expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", "reject");
-    });
+    expect(mockWireProposalDecide).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -644,8 +679,7 @@ describe("LocalApiSection", () => {
     emit({ entries: [open] });
 
     const article = screen.getByRole("article", { name: "Proposal p1" });
-    const label = decision === "approve" ? "Approve" : "Reject";
-    fireEvent.click(within(article).getByRole("button", { name: label }));
+    await decide(article, decision === "approve" ? "Approve" : "Reject");
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", decision);
     });
@@ -667,11 +701,23 @@ describe("LocalApiSection", () => {
     emit({ entries: [makeProposal({ proposalId: "p1" })] });
 
     const article = screen.getByRole("article", { name: "Proposal p1" });
-    fireEvent.click(within(article).getByRole("button", { name: "Approve" }));
+    await decide(article, "Approve");
 
     const note = await within(article).findByRole("status");
-    expect(note.textContent).toBe(pending);
+    expect(note.textContent).toBe(NOT_CONFIRMED);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says in the other cards too that an answer is on its way, and sends none from them", async () => {
+    mockWireProposalDecide.mockReturnValue(new Promise(() => {}));
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal({ proposalId: "p1" }), makeProposal({ proposalId: "p2" })] });
+    const card = (id: string) => within(screen.getByRole("article", { name: `Proposal ${id}` }));
+    await decide(screen.getByRole("article", { name: "Proposal p1" }), "Approve");
+    expect(card("p1").getByText(SENDING)).toBeTruthy();
+    expect(card("p2").getByText(ANOTHER_SENDING)).toBeTruthy();
+    fireEvent.click(card("p2").getByRole("button", { name: "Approve" }));
+    expect(mockWireProposalDecide).toHaveBeenCalledTimes(1);
   });
 
   it("lists a file put through the socket beside a graph proposal and approves it there (123.7)", async () => {
@@ -704,7 +750,7 @@ describe("LocalApiSection", () => {
     const graph = screen.getByRole("article", { name: "Proposal pg" });
     expect(within(graph).queryByText(WIRE_FILE_KIND)).toBeNull();
 
-    fireEvent.click(within(file).getByRole("button", { name: "Approve" }));
+    await decide(file, "Approve");
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("pf", "1", "approve");
     });
@@ -755,7 +801,8 @@ describe("LocalApiSection", () => {
       within(card)
         .getAllByRole("definition")
         .map((name) => name.textContent);
-    expect(said(tied)).toEqual(["Trips", "Ferry times", "Budget"]);
+    // Each with its id: two may have one title.
+    expect(said(tied)).toEqual(["Trips n1", "Ferry times n2", "Budget n3"]);
     expect(within(tied).getByText("Meant for")).toBeTruthy();
     expect(within(tied).getByText("Made from")).toBeTruthy();
 
@@ -765,7 +812,7 @@ describe("LocalApiSection", () => {
     expect(said(gone)).toEqual([`n4 (${WIRE_UNRESOLVED})`]);
     expect(isDisabled(within(gone).getByRole("button", { name: "Approve" }))).toBe(true);
 
-    fireEvent.click(within(tied).getByRole("button", { name: "Approve" }));
+    await decide(tied, "Approve");
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("p-tied", "1", "approve");
     });
@@ -774,10 +821,22 @@ describe("LocalApiSection", () => {
 
   it("says why a file put under apply was kept as a proposal (D-80)", async () => {
     await renderEnabledAndWaitForSubscription();
-    emit({ entries: [makeProposal({ module: "files", proposalId: "pf", gated: true })] });
+    const operations = [makeOperation({ kind: "replace" })];
+    emit({
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "pf",
+          gated: true,
+          gatedBy: "inbox",
+          operations,
+        }),
+      ],
+    });
     const file = screen.getByRole("article", { name: "File proposal pf" });
-    expect(within(file).getByText(WIRE_GATED_FILE)).toBeTruthy();
-    expect(within(file).queryByText(WIRE_GATED)).toBeNull();
+    expect(within(file).getByText(/it replaces a file that waits in the inbox/)).toBeTruthy();
+    expect(within(file).getByText(NOT_SHOWN.one)).toBeTruthy();
+    expect(within(file).queryByText(KEPT_FOR_YOU)).toBeNull();
   });
 
   it("shows a proposed delete as it was proposed, and says when the file changed since (123.7)", async () => {
@@ -872,19 +931,164 @@ describe("LocalApiSection", () => {
     ).toBe(true);
   });
 
-  it("marks a change sent under apply and kept as a proposal, and only that one", async () => {
+  it("says why a change sent under apply was kept as a proposal, by the true reason, and of that one alone", async () => {
     await renderEnabledAndWaitForSubscription();
+    const guidance = { id: "01ARZ3NDEKTSV4RRFFQ69G5FB4", title: "Rules", kind: "Guidance" };
     emit({
       entries: [
         makeProposal({ proposalId: "p-gated", gated: true }),
+        makeProposal({
+          proposalId: "p-rules",
+          gated: true,
+          gatedBy: "rules",
+          operations: [makeOperation({ kind: "archive_node", names: [guidance] })],
+        }),
         makeProposal({ proposalId: "p-plain", gated: false }),
       ],
     });
+    const card = (id: string) => within(screen.getByRole("article", { name: `Proposal ${id}` }));
+    expect(card("p-gated").getByText(KEPT_FOR_YOU)).toBeTruthy();
+    expect(
+      card("p-rules").getByText(/rules for agents and the vocabulary change only/),
+    ).toBeTruthy();
+    expect(card("p-rules").queryByText(KEPT_FOR_YOU)).toBeNull();
+    expect(card("p-plain").queryByText(/not applied by itself/)).toBeNull();
+  });
 
-    const gated = screen.getByRole("article", { name: "Proposal p-gated" });
-    const plain = screen.getByRole("article", { name: "Proposal p-plain" });
-    expect(within(gated).getByText(WIRE_GATED)).toBeTruthy();
-    expect(within(plain).queryByText(WIRE_GATED)).toBeNull();
+  it.each([
+    "approved",
+    "rejected",
+    "expired",
+    "superseded",
+    "unknown",
+  ] as const)("tells a change that is %s as that, and nothing of whether it could be approved", async (status) => {
+    await renderEnabledAndWaitForSubscription();
+    const operations = [
+      makeOperation({
+        kind: "update_node",
+        values: [{ field: "title", old: '"Quay"', new: '"North quay"', generated: false }],
+        changedSinceProposed: true,
+      }),
+      // One that recorded no revision has a sentence of its own.
+      makeOperation({ kind: "delete", changedSinceProposed: true }),
+    ];
+    const same = { operations, gated: true };
+    emit({
+      entries: [
+        makeProposal({ proposalId: "p-open", ...same }),
+        makeProposal({ proposalId: "p-over", status, approvable: false, ...same }),
+      ],
+    });
+    const open = within(screen.getByRole("article", { name: "Proposal p-open" }));
+    expect(open.getByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeTruthy();
+    expect(open.getByText(WIRE_NO_PROPOSED_REVISION)).toBeTruthy();
+    expect(open.getByText(KEPT_FOR_YOU)).toBeTruthy();
+    expect(open.getByText('"Quay"')).toBeTruthy();
+    const over = within(screen.getByRole("article", { name: "Proposal p-over" }));
+    expect(over.getByText(status)).toBeTruthy();
+    expect(over.queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
+    expect(over.queryByText(WIRE_NO_PROPOSED_REVISION)).toBeNull();
+    expect(over.queryByText(KEPT_FOR_YOU)).toBeNull();
+    // What is there now is no longer what was there before it.
+    expect(over.getByText('"North quay"')).toBeTruthy();
+    expect(over.queryByText('"Quay"')).toBeNull();
+  });
+
+  it("approves nothing that changed since, and nothing by a press on a card that has only just come", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({ proposalId: "p-new" }),
+        makeProposal({
+          proposalId: "p-since",
+          operations: [makeOperation({ changedSinceProposed: true })],
+        }),
+      ],
+    });
+    const button = (id: string) =>
+      within(screen.getByRole("article", { name: `Proposal ${id}` })).getByRole("button", {
+        name: "Approve",
+      });
+    // Off for good, and not only until the card has stood for its moment.
+    expect(button("p-since")).toBeDisabled();
+    fireEvent.click(button("p-new"));
+    expect(mockWireProposalDecide).not.toHaveBeenCalled();
+    await decide(screen.getByRole("article", { name: "Proposal p-new" }), "Approve");
+    expect(mockWireProposalDecide).toHaveBeenCalledTimes(1);
+    expect(mockWireProposalDecide).toHaveBeenCalledWith("p-new", "1", "approve");
+  });
+
+  it("has in the record what each thing is, the two an edge joins, and the id of what is made", async () => {
+    await renderEnabledAndWaitForSubscription();
+    const [from, to] = [
+      { id: "01ARZ3NDEKTSV4RRFFQ69G5FC1", title: "Notes", kind: "Collection" },
+      { id: "01ARZ3NDEKTSV4RRFFQ69G5FC2", title: null },
+    ];
+    const edges = [{ id: "e", type: "contains", from, to }];
+    emit({
+      entries: [
+        makeProposal({
+          operations: [
+            makeOperation({
+              kind: "archive_edge",
+              names: [{ id: "e", title: "contains edge" }],
+              edges,
+            }),
+            makeOperation({ names: [], creates: "01ARZ3NDEKTSV4RRFFQ69G5FC3" }),
+          ],
+        }),
+      ],
+    });
+    const [ends, made] = screen.getAllByTestId("wire-op");
+    expect(ends).toHaveTextContent(
+      `contains from Notes ${from.id} (Collection) to ${to.id} (${WIRE_UNRESOLVED})`,
+    );
+    expect(made).toHaveTextContent("id: 01ARZ3NDEKTSV4RRFFQ69G5FC3");
+  });
+
+  it("says that the list could not be read, keeps what stands, and asks again when told to", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal()], failed: "too_large" });
+    expect(screen.getByRole("alert")).toHaveTextContent(`${WIRE_PROPOSALS_NOT_READ} too_large`);
+    expect(screen.getByRole("article", { name: "Proposal p1" })).toBeTruthy();
+    emit({ entries: [], failed: "too_large" });
+    expect(screen.queryByText(WIRE_PROPOSALS_EMPTY)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalledTimes(2));
+    emit({ entries: [] });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(WIRE_PROPOSALS_EMPTY)).toBeTruthy();
+  });
+
+  it("clears a stale listFailed alert when the socket is switched off", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [], failed: "too_large" });
+    expect(screen.getByRole("alert")).toHaveTextContent(`${WIRE_PROPOSALS_NOT_READ} too_large`);
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ enabled: false }));
+    fireEvent.click(screen.getByRole("switch", { name: WIRE_SWITCH }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    // Turning the socket back on starts fresh with no stale error before the new stream answers.
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ enabled: true }));
+    fireEvent.click(screen.getByRole("switch", { name: WIRE_SWITCH }));
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("leads to the stone where each is said in plain words", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal()] });
+    fireEvent.click(screen.getByRole("button", { name: WIRE_ON_THE_MAP }));
+    expect(openChange).toHaveBeenCalledWith(null);
+  });
+
+  it.each([
+    ["there is no map", { state: "not-here", canLand: false }],
+    ["nobody can be led to it", { state: "there", canLand: false }],
+  ])("offers no way that leads back here, where %s", async (_what, now) => {
+    Object.assign(river, now);
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal()] });
+    expect(screen.queryByRole("button", { name: WIRE_ON_THE_MAP })).toBeNull();
   });
 
   it("disables Approve and keeps Reject enabled for an expired proposal", async () => {
@@ -903,10 +1107,11 @@ describe("LocalApiSection", () => {
 
     const article = screen.getByRole("article", { name: "Proposal p-expired" });
     expect(isDisabled(within(article).getByRole("button", { name: "Approve" }))).toBe(true);
-    expect(isDisabled(within(article).getByRole("button", { name: "Reject" }))).toBe(false);
+    await decide(article, "Reject");
+    expect(mockWireProposalDecide).toHaveBeenCalledWith("p-expired", "2", "reject");
   });
 
-  it("shows a refused decision sentence inside an alert", async () => {
+  it("says inside an alert, in keeper's own words, that the answer came to nothing", async () => {
     mockWireProposalDecide.mockResolvedValueOnce({
       ok: false,
       sentence: "the proposal moved; nothing was applied",
@@ -920,10 +1125,11 @@ describe("LocalApiSection", () => {
     });
 
     const article = screen.getByRole("article", { name: "Proposal p1" });
-    fireEvent.click(within(article).getByRole("button", { name: "Approve" }));
+    await decide(article, "Approve");
 
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("the proposal moved; nothing was applied");
+    // Rust's words are for whoever wrote the protocol.
+    expect(alert.textContent).toBe(CHANGED_NOTHING);
   });
 
   it("DR-12a: renders all 128 operations and the count line", async () => {
@@ -1029,7 +1235,7 @@ describe("LocalApiSection", () => {
     expect(within(article).queryByRole("button", { name: /^Show all/ })).toBeNull();
   });
 
-  it("DR-12d: wraps bidi caller titles inside a bdi element whose parent is a q element", async () => {
+  it("DR-12d: shows the signs that turn a caller's title, inside a bdi element whose parent is a q element", async () => {
     await renderEnabledAndWaitForSubscription();
 
     const bidiTitle = "\u202Eevil\u202C";
@@ -1051,7 +1257,9 @@ describe("LocalApiSection", () => {
 
     const article = screen.getByRole("article", { name: "Proposal p-bidi" });
     const bdiElements = Array.from(article.querySelectorAll("bdi"));
-    const matchingBdi = bdiElements.find((element) => element.textContent === bidiTitle);
+    const matchingBdi = bdiElements.find(
+      (element) => element.textContent === "[U+202E]evil[U+202C]",
+    );
     expect(matchingBdi).toBeDefined();
     expect(matchingBdi?.parentElement?.tagName.toLowerCase()).toBe("q");
   });
@@ -1090,7 +1298,7 @@ describe("LocalApiSection", () => {
     });
   });
 
-  it("marks generated values and hides description_source id", async () => {
+  it("marks generated values, and has the id of the text a description was made from", async () => {
     await renderEnabledAndWaitForSubscription();
 
     const summaryId = "01J0000000000000000SUMMARY";
@@ -1141,8 +1349,189 @@ describe("LocalApiSection", () => {
     expect(within(descItem).getByText("generated")).toBeTruthy();
     expect(within(sourceItem).queryByText("generated")).toBeNull();
     expect(within(sourceItem).getByText("generated summary")).toBeTruthy();
-    expect(sourceItem.textContent).not.toContain(summaryId);
+    // The record is whole: nothing else on the card has it.
+    expect(sourceItem.textContent).toContain(summaryId);
 
     expect(within(titleItem).queryByText("generated")).toBeNull();
+  });
+});
+
+it("says that it is being read when that takes a moment, and asks again after a failure", async () => {
+  let answer = (_vm: WireSettingsVm) => {};
+  mockWireSettingsGet.mockRejectedValueOnce({ code: "io", message: "The socket did not answer." });
+  render(<LocalApiSection open />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("The socket did not answer.");
+  mockWireSettingsGet.mockReturnValueOnce(
+    new Promise((done) => {
+      answer = done;
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByText(`Reading ${WIRE_TITLE}…`)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => answer(makeSettings()));
+  expect(await screen.findByRole("switch", { name: WIRE_SWITCH })).toBeInTheDocument();
+  expect(screen.queryByText(`Reading ${WIRE_TITLE}…`)).toBeNull();
+});
+
+describe("a person who was led to what waits (all-in-river, Story 4.5)", () => {
+  /** In the Settings that lead there, whose section it is one of. */
+  function Settings() {
+    const sections = Object.fromEntries(
+      (SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm).categories.flatMap(({ sections }) =>
+        sections.map(({ id }) => [
+          id,
+          { node: id === "local-api" ? <LocalApiSection open /> : <p>{id}</p> },
+        ]),
+      ),
+    ) as SettingsSections;
+    return <SettingsCategories layout="rail" sections={sections} />;
+  }
+  const three = [
+    makeProposal({ proposalId: "gone", status: "expired", approvable: false }),
+    makeProposal({ proposalId: "p1" }),
+    makeProposal({ proposalId: "p2" }),
+  ];
+  const card = (id: string) => screen.getByRole("article", { name: `Proposal ${id}` });
+  const focused = () => document.activeElement?.closest("article") ?? document.activeElement;
+  const led = async (ids: string[]) => {
+    askForChanges(ids);
+    render(<Settings />);
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalled());
+  };
+  afterEach(() => {
+    askedChangesStore.setState({ ids: null });
+    settingsUiStore.getState().clearReveal();
+  });
+
+  it("stands on the first change that is open, and a key pressed there decides nothing", async () => {
+    await led(["p1", "p2"]);
+    // Not read yet is not "none waits".
+    expect(screen.getByText(WIRE_PROPOSALS_READING)).toBeInTheDocument();
+    expect(screen.queryByText(WIRE_PROPOSALS_EMPTY)).toBeNull();
+    emit({ entries: three });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
+    fireEvent.keyUp(document.activeElement as Element, { key: "Enter" });
+    fireEvent.click(document.activeElement as Element);
+    expect(mockWireProposalDecide).not.toHaveBeenCalled();
+    // Decided by themselves, nothing says that it was somebody else, and nobody is moved on.
+    const reject = within(card("p1")).getByRole("button", { name: "Reject" });
+    await waitFor(() => expect(reject).not.toHaveAttribute("aria-disabled"), { timeout: 3_000 });
+    fireEvent.click(reject, { detail: 1 });
+    expect(mockWireProposalDecide).toHaveBeenCalledOnce();
+    emit({ entries: [three[0], { ...three[1], status: "rejected" }, three[2]] });
+    expect(screen.queryByText(/decided meanwhile/)).toBeNull();
+    expect(focused()).toBe(card("p1"));
+  });
+
+  it("ignores double-click detail > 1 on Approve and Reject", async () => {
+    await led(["p1"]);
+    emit({ entries: three });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+    const approve = within(card("p1")).getByRole("button", { name: "Approve" });
+    const reject = within(card("p1")).getByRole("button", { name: "Reject" });
+    await waitFor(() => expect(approve).not.toHaveAttribute("aria-disabled"), { timeout: 3_000 });
+    fireEvent.click(approve, { detail: 2 });
+    fireEvent.click(reject, { detail: 2 });
+    expect(mockWireProposalDecide).not.toHaveBeenCalled();
+  });
+
+  it("stands on what the notice spoke of, though another that came since stands before it", async () => {
+    await led(["p1"]);
+    emit({ entries: [makeProposal({ proposalId: "newer" }), three[1]] });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+  });
+
+  it("stands on the next one where the first was decided meanwhile", async () => {
+    await led(["p1", "p2"]);
+    emit({ entries: [{ ...three[1], status: "approved" }, three[2]] });
+    await waitFor(() => expect(focused()).toBe(card("p2")));
+    expect(screen.queryByText(/decided meanwhile/)).toBeNull();
+  });
+
+  it.each([
+    [["p1"], "This change was decided meanwhile."],
+    [["p1", "p2"], "These changes were decided meanwhile."],
+  ])("says so where all of %j were", async (ids, sentence) => {
+    await led(ids);
+    emit({ entries: [] });
+    await waitFor(() => expect(document.activeElement).toHaveTextContent(sentence));
+    expect(document.activeElement).toHaveAttribute("role", "status");
+  });
+
+  it("says so beside another that came, and stands on that", async () => {
+    await led(["p1"]);
+    emit({ entries: [three[2]] });
+    await waitFor(() => expect(focused()).toBe(card("p2")));
+    expect(screen.getByText("This change was decided meanwhile.")).toBeInTheDocument();
+  });
+
+  it("says why nothing is shown while programs may not use keeper", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: false }));
+    askForChanges(["p1"]);
+    render(<Settings />);
+    await waitFor(() => expect(document.activeElement).toHaveTextContent(WIRE_NOT_SHOWN));
+  });
+
+  it("shows the lock sentence instead of WIRE_NOT_SHOWN when enabled but locked", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: true, lockHolder: "pid 42" }));
+    askForChanges(["p1"]);
+    render(<Settings />);
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("pid 42"));
+    expect(screen.queryByText(WIRE_NOT_SHOWN)).toBeNull();
+  });
+
+  it("offers Try again when wireProposalsSubscribe fails separately from settings", async () => {
+    mockWireProposalsSubscribe.mockRejectedValueOnce(new Error("socket busy"));
+    askForChanges(["p1"]);
+    render(<Settings />);
+    expect(await screen.findByText("Proposals could not be read.")).toBeInTheDocument();
+    expect(screen.queryByText(WIRE_PROPOSALS_READING)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalledTimes(2));
+    emit({ entries: three });
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+  });
+
+  it("clears decided meanwhile when switching Settings categories", async () => {
+    await led(["p1"]);
+    emit({ entries: [] });
+    await waitFor(() =>
+      expect(screen.getByText("This change was decided meanwhile.")).toBeInTheDocument(),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Account & device" }));
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Agents & voice" }));
+    expect(screen.queryByText("This change was decided meanwhile.")).toBeNull();
+  });
+
+  it("is led anew while Settings stands open, and is not without a lead", async () => {
+    render(<Settings />);
+    await waitFor(() => expect(mockWireProposalsSubscribe).toHaveBeenCalled());
+    emit({ entries: three });
+    expect(document.getElementById(CHANGE_LED_TO)).toBeNull();
+    act(() => askForChanges(["p1", "p2"]));
+    await waitFor(() => expect(focused()).toBe(card("p1")));
+    emit({ entries: [three[2]] });
+    act(() => askForChanges(["p2"]));
+    await waitFor(() => expect(focused()).toBe(card("p2")));
+  });
+
+  it("focuses the failure without claiming decided meanwhile, and shows a rejected retry error", async () => {
+    await led(["p1"]);
+    emit({ entries: [], failed: "too_large" });
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("too_large"));
+    expect(document.activeElement).toHaveAttribute("role", "alert");
+    expect(screen.queryByText(/decided meanwhile/)).toBeNull();
+    mockWireProposalsSubscribe.mockRejectedValueOnce(new Error("socket busy"));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(`${WIRE_PROPOSALS_NOT_READ} socket busy`),
+    );
+    expect(screen.queryByText(/too_large/)).toBeNull();
+    expect(screen.queryByText(/decided meanwhile/)).toBeNull();
   });
 });

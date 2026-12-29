@@ -52,6 +52,7 @@ export function readVoiceWake(cancelled: () => boolean = () => false): void {
  * asker has gone. Shared by the hooks so the two never ask differently.
  */
 export function readVoiceFacts(cancelled: () => boolean): void {
+  voiceStore.getState().setUnread(false);
   void voiceAvailability()
     .then((unavailable) => {
       if (!cancelled()) {
@@ -59,8 +60,11 @@ export function readVoiceFacts(cancelled: () => boolean): void {
       }
     })
     // Unanswered stays `undefined`: the affordance neither shows nor
-    // claims absence on a question that failed.
-    .catch(logFailure("voice.readAvailability"));
+    // claims absence on a question that failed. Settings says that it did.
+    .catch((raw: unknown) => {
+      logFailure("voice.readAvailability")(raw);
+      if (!cancelled()) voiceStore.getState().setUnread(true);
+    });
 
   readVoiceWake(cancelled);
 }

@@ -22,6 +22,7 @@ import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { ASK_ABOUT } from "./ask-gate";
 import type { Atlas, FinderHit } from "./atlas";
+import { useCame } from "./came";
 import { connectionFilter, readLinks } from "./connection-read";
 import { NodeDrives } from "./drive-marks";
 import { edgePath } from "./layout";
@@ -180,6 +181,8 @@ export function Connections({
   const groups = answer ?? [];
   const total = groups.reduce((n, g) => n + g.members.length, 0);
   const active = groups.find((g) => g.key === position.group) ?? groups[0];
+  const faceRef = useRef<HTMLLIElement>(null);
+  useCame(faceRef, file.id, active?.key, Boolean(answer), answer === null);
   const members = active?.members ?? [];
   const available = ask.top - 82;
   const size = available >= 375 ? 3 : 2;
@@ -257,6 +260,7 @@ export function Connections({
   const here = { x: river.left + river.width * 0.9, y: river.top + river.height * 0.135 + 54 };
   const face = (
     <li
+      ref={faceRef}
       className="journey-stone journey-stone-expanded"
       data-placed=""
       data-place="river"
@@ -440,30 +444,13 @@ export function Connections({
     </li>
   );
   const bank = stones.map(({ id, hit, bounds }, i) => (
-    <li
+    <ConnectionStone
       key={id}
-      className="journey-stone writing-preview connections-stone"
-      data-place="right"
-      data-placed=""
-      style={bounds}
-    >
-      <Boulder cutout="rock-lichen" />
-      <Boulder cutout="floor-fern" />
-      <button
-        type="button"
-        data-ask-node={hit.node.id}
-        data-ask-title={hit.node.title}
-        onClick={() => follow(start + i)}
-        title={hit.node.title}
-      >
-        <span className="writing-caption">
-          <span className="writing-kind">{hit.collection?.title}</span>
-          <strong>
-            {hit.node.title} <NodeDrives id={hit.node.id} />
-          </strong>
-        </span>
-      </button>
-    </li>
+      id={id}
+      hit={hit}
+      bounds={bounds}
+      onFollow={() => follow(start + i)}
+    />
   ));
   const edges = stones.length > 0 && (
     <svg className="connections-lines" aria-hidden="true">
@@ -494,4 +481,45 @@ export function Connections({
     </svg>
   );
   return children({ face, side: bank, edges });
+}
+
+function ConnectionStone({
+  id,
+  hit,
+  bounds,
+  onFollow,
+}: {
+  id: string;
+  hit: FinderHit;
+  bounds: { left: number; top: number; width: number; height: number };
+  onFollow(): void;
+}) {
+  const li = useRef<HTMLLIElement>(null);
+  useCame(li, id, bounds.left, bounds.top);
+  return (
+    <li
+      ref={li}
+      className="journey-stone writing-preview connections-stone"
+      data-place="right"
+      data-placed=""
+      style={bounds}
+    >
+      <Boulder cutout="rock-lichen" />
+      <Boulder cutout="floor-fern" />
+      <button
+        type="button"
+        data-ask-node={hit.node.id}
+        data-ask-title={hit.node.title}
+        onClick={onFollow}
+        title={hit.node.title}
+      >
+        <span className="writing-caption">
+          <span className="writing-kind">{hit.collection?.title}</span>
+          <strong>
+            {hit.node.title} <NodeDrives id={hit.node.id} />
+          </strong>
+        </span>
+      </button>
+    </li>
+  );
 }

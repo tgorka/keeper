@@ -614,6 +614,8 @@ async fn the_settings_operations_are_local_only() {
             "wire.settings_set",
             "wire.proposals",
             "wire.proposal_decide",
+            // The window's alone: what a proposal changes, and what is there now.
+            "proposal_statuses",
         ] {
             let refused = wire
                 .call(id, json!({"enabled": false}), door(d))
@@ -1018,6 +1020,30 @@ async fn a_proposal_is_decided_through_its_modules_decide() {
     let ledger = local.call("wire.proposals", json!({})).await.unwrap();
     assert_eq!(ledger["entries"][0]["module"], "graph");
     assert_eq!(ledger["entries"][0]["proposal_id"], "p1");
+    // The ledger says that a proposal was made, and nothing of what it changes.
+    let said: Vec<&str> = ledger["entries"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let of_the_record = [
+        "bytes",
+        "digest",
+        "domain",
+        "door",
+        "expires_at_ms",
+        "gated",
+        "made_at_ms",
+        "module",
+        "proposal_id",
+        "revision",
+        "server",
+    ];
+    assert!(
+        said.iter().all(|key| of_the_record.contains(key)),
+        "{said:?}"
+    );
     let unknown = local
         .call(
             "wire.proposal_decide",

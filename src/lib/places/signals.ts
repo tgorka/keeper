@@ -111,21 +111,22 @@ export interface Heard<T> {
 /** A stream that did not open is asked for again after this long. */
 const REOPEN_MS = 30_000;
 
-/** One of the shell's subscriptions. A build without the feature has `none` of it. */
-export function streamed<T>(
-  source: string,
-  none: T,
-  fallback: string,
-  open: (hear: (value: T) => void) => Promise<string>,
-  close: (id: string) => Promise<void>,
-): Live<Heard<T>> {
-  return shared<Heard<T>>({ value: null, failed: null }, (say) => {
+/** One of the shell's subscriptions, until the answer is called. A build without the feature has `none` of it. */
+const stream =
+  <T>(
+    source: string,
+    none: T,
+    fallback: string,
+    open: (hear: (value: T) => void) => Promise<string>,
+    close: (id: string) => Promise<void>,
+  ) =>
+  (say: (heard: Heard<T>) => void): (() => void) => {
     let on = true;
     let id: string | null = null;
     let again: ReturnType<typeof setTimeout> | undefined;
     const ended = logFailure(`${source}.close`);
     const listen = () => {
-      open((value) => say({ value, failed: null })).then(
+      open((value) => on && say({ value, failed: null })).then(
         (opened) => {
           if (on) id = opened;
           else close(opened).catch(ended);
@@ -148,8 +149,11 @@ export function streamed<T>(
       clearTimeout(again);
       if (id !== null) close(id).catch(ended);
     };
-  });
-}
+  };
+
+/** The same for everybody who listens ({@link shared}). */
+export const streamed = <T>(...one: Parameters<typeof stream<T>>): Live<Heard<T>> =>
+  shared<Heard<T>>({ value: null, failed: null }, stream(...one));
 
 /** While it is quiet something is asked again at the latest this long after the last time. */
 const QUIET_AT_MOST_MS = 60_000;
@@ -492,12 +496,38 @@ export const approvalsSignal = streamed<AgentApprovalVm[]>(
   agentApprovalsUnsubscribe,
 );
 
-export const proposalsSignal = streamed<WireProposalsVm>(
+/** Before the reason: what stands there may be old. */
+export const PROPOSALS_NOT_READ = "The changes that wait for you could not be read just now.";
+
+let readAnew = () => {};
+/** Read them again now, and not when the stream does by itself. */
+export const readProposalsAgain = (): void => readAnew();
+
+const proposalsStream = stream<WireProposalsVm>(
   "places.proposals",
   { entries: [] },
   "The changes that wait for you could not be read.",
   wireProposalsSubscribe,
   wireProposalsUnsubscribe,
+);
+/** The stream goes on when a reading fails and says so beside what was read last: that is a failure for everybody here. */
+export const proposalsSignal = shared<Heard<WireProposalsVm>>(
+  { value: null, failed: null },
+  (say) => {
+    const hear = ({ value, failed }: Heard<WireProposalsVm>) => {
+      const why = value?.failed;
+      say({ value, failed: why === undefined ? failed : `${PROPOSALS_NOT_READ} ${why}` });
+    };
+    let stop = proposalsStream(hear);
+    readAnew = () => {
+      stop();
+      stop = proposalsStream(hear);
+    };
+    return () => {
+      readAnew = () => {};
+      stop();
+    };
+  },
 );
 
 /** Which folders have texts waiting is the server's to say, for the stones of the map too. */

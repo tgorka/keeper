@@ -369,4 +369,38 @@ describe("Tokens on the map", () => {
     expect(line).toMatchObject({ title: "Tokens", detail: "16.8k tokens today" });
     expect(activity?.within?.(["beta"])?.face.rows.map(({ part }) => part)).not.toContain("tokens");
   });
+
+  it("reports more only when another personal drive exists and keeps a real empty sentence on nodeFace", () => {
+    const emptyUsage: UsageAnswer = {
+      ...USAGE,
+      today: { tokens: NONE, unrecorded: 0, missing: 0 },
+      days: { tokens: NONE, unrecorded: 0, missing: 0 },
+      sums: [],
+    };
+    const one = tokensVm({
+      read: {
+        drives: [{ domain: "alpha", server: SERVER, usage: emptyUsage, failed: null, oldMs: 0 }],
+        failed: null,
+        several: false,
+      },
+      t3: true,
+    });
+    const inAlpha = one?.within?.(["alpha"]);
+    expect(inAlpha?.more).toBe(false);
+    expect(inAlpha?.face.empty).toBe("No agent answered in the last 7 days.");
+
+    const two = tokensVm({
+      read: {
+        drives: [
+          { domain: "alpha", server: SERVER, usage: USAGE, failed: null, oldMs: 0 },
+          { domain: "gamma", server: SERVER, usage: USAGE, failed: null, oldMs: 0 },
+        ],
+        failed: null,
+        several: false,
+      },
+      t3: false,
+    });
+    expect(two?.within?.(["alpha"])?.more).toBe(true);
+    expect(two?.within?.(["alpha", "gamma"])?.more).toBe(false);
+  });
 });

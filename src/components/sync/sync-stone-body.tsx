@@ -8,6 +8,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
+import { Coming, NotRead } from "@/components/coming";
 import type { PlaceBodyProps, PlaceRow } from "@/components/graph-journey/places/contract";
 import { FoldToggle, useFold } from "@/components/layout/list-fold";
 import { SYNC_CONFLICT_TITLE } from "@/components/sync/conflict-copies";
@@ -57,7 +58,13 @@ export function SyncStoneBody({ bodyKey, onTarget }: PlaceBodyProps) {
     at.focus({ preventScroll: true });
   }, [shown, several]);
 
-  if (domain === undefined) return null;
+  if (domain === undefined) {
+    return read.failed !== null ? (
+      <NotRead what="This drive" onAgain={readSyncAgain} />
+    ) : (
+      <Coming what="this drive" />
+    );
+  }
   return (
     <div ref={root} className="flex min-w-0 flex-col gap-3 text-sm">
       {read.failed !== null && (
