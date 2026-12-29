@@ -7086,11 +7086,12 @@ impl Stopped {
     }
 }
 
-/// `beta`'s purge after its departure looks whether another domain is here, removes `cache/` and
-/// `plans/` where none is, looks once more, and then goes through the queue and the drafts. `alpha`
-/// publishes its first stamped draft when so many of those `looks` have found nobody, and before
-/// any draft is removed: the purge reads the queue in each look and once more behind them, and is
-/// stopped there. It keeps `alpha`'s draft.
+/// `beta`'s purge after its departure looks whether another domain is here, lays waiting puts by
+/// while `cache/` is still there, removes `cache/` and `plans/` where nobody else is here, looks
+/// once more, and then goes through the queue and the drafts. `alpha` publishes its first stamped
+/// draft when so many of those `looks` have found nobody, and before any draft is removed: the
+/// purge reads the queue in each look, once to lay waiting puts by, and once more behind them, and
+/// is stopped there. It keeps `alpha`'s draft.
 #[cfg(unix)]
 fn purge_meets_a_first_draft_after(looks: usize) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -7121,6 +7122,10 @@ fn purge_meets_a_first_draft_after(looks: usize) {
         let stop = QueueStop::for_the_next(&l);
         let purge = scope.spawn(|| keeper_files::local::clear_left(&l, SERVER, "beta"));
         let mut purging = stop.met("the purge is in its first look");
+        // Before removing `cache/` and `plans/`, the purge reads the queue to lay waiting puts by.
+        let stop = QueueStop::for_the_next(&l);
+        purging.go_on();
+        purging = stop.met("the purge lays waiting puts by");
         let mut draft = None;
         for (look, next) in ["is in its second look", "goes through the queue"]
             .into_iter()
