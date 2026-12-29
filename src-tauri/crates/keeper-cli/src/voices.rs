@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use keeper_recordings::transcription::{
-    execute_bank_plan, forget_person_in_drive, load_contact_pages, propose_contact_matches, Bank,
-    BankError, ContactLoadError, ForgetError,
+    execute_bank_plan, forget_person_in_drive, load_contact_pages, person_profile,
+    propose_contact_matches, Bank, BankError, ContactLoadError, ForgetError, ProfileError,
 };
 use serde_json::{json, Value};
 
@@ -60,6 +60,12 @@ enum Verb {
     Forget {
         /// Voices-bank person id (ULID).
         person_id: String,
+    },
+    /// Show a privacy-safe person profile: contact details, voice summary counts,
+    /// and recording appearances (no vectors, audio, or utterance text).
+    Profile {
+        /// Voices-bank person id (ULID) or confirmed drive-relative contact path.
+        selector: String,
     },
 }
 
@@ -214,6 +220,44 @@ fn run(args: Args) -> Result<(Value, String), (u8, &'static str, String)> {
             });
             Ok((value, human))
         }
+        Verb::Profile { selector } => {
+            let profile = person_profile(drive, &args.voices, &selector).map_err(profile_err)?;
+            let mut lines = Vec::new();
+            let models = if profile.voice.embedding_models.is_empty() {
+                "none".to_owned()
+            } else {
+                profile.voice.embedding_models.join(", ")
+            };
+            lines.push(format!(
+                "{} ({}) — {} clip(s), embedding models: {models}",
+                profile.voice.name, profile.voice.id, profile.voice.clip_count
+            ));
+            if let Some(contact) = &profile.contact {
+                let handles = if contact.handles.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", contact.handles.join(", "))
+                };
+                lines.push(format!(
+                    "  contact: {} ({}){handles}",
+                    contact.title, contact.path
+                ));
+            } else if let Some(link) = &profile.contact_link {
+                lines.push(format!("  contact link: {} (page unavailable)", link.path));
+            }
+            lines.push(format!("  appearances: {}", profile.appearances.len()));
+            for app in &profile.appearances {
+                lines.push(format!(
+                    "    {}  {}  ({} utterance(s), {:.1}s)",
+                    app.created_at, app.transcript_path, app.utterance_count, app.speaking_seconds
+                ));
+            }
+            let value = json!({
+                "ok": true,
+                "profile": profile,
+            });
+            Ok((value, lines.join("\n")))
+        }
     }
 }
 
@@ -294,6 +338,14 @@ fn forget_err(error: ForgetError) -> (u8, &'static str, String) {
     }
 }
 
+fn profile_err(error: ProfileError) -> (u8, &'static str, String) {
+    match error {
+        ProfileError::NotFound(_) => (EXIT_CONFIG, "not_found", error.to_string()),
+        ProfileError::Path(_) => (EXIT_CONFIG, "usage", error.to_string()),
+        ProfileError::Io { .. } => (EXIT_FAILURE, "io", error.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +410,25 @@ mod tests {
         let (status_linked, _) = run(make(Verb::Status)).expect("status linked");
         assert_eq!(status_linked["stats"]["linkedToContact"], 1);
         assert_eq!(status_linked["stats"]["unlinked"], 0);
+
+        // 3b. Profile resolves Ada by both id and contact path while linked
+        let (prof, human_prof) = run(make(Verb::Profile {
+            selector: ada.id.clone(),
+        }))
+        .expect("profile by id");
+        assert_eq!(prof["profile"]["voice"]["id"], ada.id);
+        assert_eq!(prof["profile"]["contact"]["title"], "Ada Lovelace");
+        assert_eq!(
+            prof["profile"]["contact"]["handles"][0],
+            "mailto:ada@example.com"
+        );
+        assert!(human_prof.contains("Ada Lovelace"));
+        assert!(human_prof.contains("mailto:ada@example.com"));
+        let (prof_by_path, _) = run(make(Verb::Profile {
+            selector: "messages/contacts/Ada Lovelace.md".to_owned(),
+        }))
+        .expect("profile by contact path");
+        assert_eq!(prof_by_path["profile"], prof["profile"]);
 
         // 4. Unlink and re-check
         let (unlinked, _) = run(make(Verb::UnlinkContact {
@@ -465,5 +536,15 @@ mod tests {
         let (after_forget, _) = run(make(Verb::Status)).expect("status after forget");
         assert_eq!(after_forget["stats"]["people"], 0);
         assert_eq!(after_forget["stats"]["tombstones"], 1);
+
+        // 7. Profile refuses forgotten person cleanly with EXIT_CONFIG
+        assert_eq!(
+            run(make(Verb::Profile {
+                selector: ada.id.clone(),
+            }))
+            .expect_err("profile after forget")
+            .0,
+            EXIT_CONFIG
+        );
     }
 }

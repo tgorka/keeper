@@ -38,6 +38,7 @@ pub mod media;
 pub use keeper_notes::transcription::{model, render, words};
 pub mod models;
 pub mod plan;
+pub mod profile;
 pub mod progress;
 pub mod vm;
 
@@ -70,5 +71,8 @@ pub use models::{ModelSet, CONFIG_MODELS_DIR};
 pub use plan::{
     plan_for_file, plan_for_session, transcript_source, PlanPart, PlanRefusal, TrackOrigin,
     TranscriptionPlan,
+};
+pub use profile::{
+    person_profile, PersonProfile, PersonVoiceSummary, ProfileError, RecordingAppearance,
 };
 pub use words::Word;

@@ -1,0 +1,585 @@
+//! Read-only person profile projection (Epic 2 Story 2.4, E02-REQ-09,
+//! INV-1, INV-6).
+//!
+//! Assembles a live voices-bank person's identity, voice-bank summary counts
+//! (zero raw audio bytes, zero embedding vector floats), confirmed contact page
+//! metadata, and recording appearances across a single explicit drive (zero
+//! utterance text). Never mutates disk.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::bank::{Bank, ContactLink};
+use super::contacts::{parse_contact_page, ContactPage};
+use super::model::{MatchStatus, Transcript};
+
+/// Maximum contact markdown page size read from disk (1 MiB).
+const MAX_CONTACT_BYTES: u64 = 1024 * 1024;
+
+/// Privacy-safe summary of a person's voice-bank footprint (no raw audio bytes
+/// and no embedding floats — `INV-1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonVoiceSummary {
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub is_self: bool,
+    pub clip_count: usize,
+    /// Sorted, deduplicated embedding model ids holding at least one sample for
+    /// this person.
+    pub embedding_models: Vec<String>,
+}
+
+/// Summary of one transcribed recording in which the person speaks (no
+/// utterance text — `INV-6`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingAppearance {
+    /// Drive-relative `/`-separated path to the transcript JSON.
+    pub transcript_path: String,
+    pub created_at: String,
+    pub match_status: MatchStatus,
+    pub utterance_count: usize,
+    pub speaking_seconds: f64,
+}
+
+/// Combined read-only person profile (`E02-REQ-09`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonProfile {
+    pub voice: PersonVoiceSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_link: Option<ContactLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<ContactPage>,
+    pub appearances: Vec<RecordingAppearance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProfileError {
+    #[error("Nobody matching \"{0}\" is in the voices bank.")]
+    NotFound(String),
+    #[error("{0}")]
+    Path(String),
+    #[error("{path}: {message}")]
+    Io { path: String, message: String },
+}
+
+/// Assemble a privacy-safe [`PersonProfile`] for `selector` (either a live
+/// voices-bank person id or a confirmed drive-relative contact path) inside
+/// `drive_root`.
+///
+/// Strictly read-only: performs zero disk writes, never follows symlinks, and
+/// returns [`ProfileError::NotFound`] for unknown or tombstoned people.
+pub fn person_profile(
+    drive_root: &Path,
+    voices_subfolder: &str,
+    selector: &str,
+) -> Result<PersonProfile, ProfileError> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Err(ProfileError::NotFound(String::new()));
+    }
+    let canonical_drive = drive_root
+        .canonicalize()
+        .map_err(|error| ProfileError::Io {
+            path: drive_root.display().to_string(),
+            message: error.to_string(),
+        })?;
+    if !canonical_drive.is_dir() {
+        return Err(ProfileError::Path(format!(
+            "drive root is not a directory: {}",
+            drive_root.display()
+        )));
+    }
+    let bank_root = resolve_no_symlink_subpath(&canonical_drive, voices_subfolder, "voices")?;
+
+    let bank = Bank::load(&bank_root);
+    let person = bank
+        .person(selector)
+        .or_else(|| {
+            bank.people
+                .iter()
+                .find(|p| p.contact.as_ref().is_some_and(|c| c.path == selector))
+        })
+        .ok_or_else(|| ProfileError::NotFound(selector.to_owned()))?;
+
+    let clip_count = bank
+        .clips
+        .iter()
+        .filter(|clip| clip.person == person.id)
+        .count();
+    let embedding_models: Vec<String> = bank
+        .samples
+        .iter()
+        .filter(|sample| sample.person == person.id)
+        .map(|sample| sample.model.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let voice = PersonVoiceSummary {
+        id: person.id.clone(),
+        name: person.name.clone(),
+        aliases: person.aliases.clone(),
+        is_self: person.is_self,
+        clip_count,
+        embedding_models,
+    };
+
+    let contact_link = person.contact.clone();
+    let contact = contact_link
+        .as_ref()
+        .and_then(|link| load_linked_contact(&canonical_drive, &link.path));
+
+    let ids = bank.ids_for_forget(&person.id);
+    let appearances = scan_appearances(&canonical_drive, &bank_root, &ids)?;
+
+    Ok(PersonProfile {
+        voice,
+        contact_link,
+        contact,
+        appearances,
+    })
+}
+
+fn load_linked_contact(canonical_drive: &Path, rel_path: &str) -> Option<ContactPage> {
+    let target = resolve_no_symlink_subpath(canonical_drive, rel_path, "contact").ok()?;
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONTACT_BYTES {
+        return None;
+    }
+    let stem = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".md"))?;
+    let raw = std::fs::read_to_string(&target).ok()?;
+    parse_contact_page(rel_path, stem, &raw)
+}
+
+fn scan_appearances(
+    canonical_drive: &Path,
+    bank_root: &Path,
+    person_ids: &HashSet<String>,
+) -> Result<Vec<RecordingAppearance>, ProfileError> {
+    let mut appearances = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(canonical_drive.to_path_buf(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+            .map_err(|error| ProfileError::Io {
+                path: dir.display().to_string(),
+                message: error.to_string(),
+            })?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                Some((name, entry.path()))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in entries {
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel_path = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if meta.is_dir() {
+                if path == bank_root {
+                    continue;
+                }
+                stack.push((path, rel_path));
+                continue;
+            }
+            if !meta.is_file() || !(name == "transcript.json" || name.ends_with(".transcript.json"))
+            {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(transcript) = Transcript::from_json(&raw) else {
+                continue;
+            };
+            if let Some(appearance) = appearance_in(&transcript, &rel_path, person_ids) {
+                appearances.push(appearance);
+            }
+        }
+    }
+
+    // Newest recording first, tie-broken deterministically by path.
+    appearances.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.transcript_path.cmp(&b.transcript_path))
+    });
+    Ok(appearances)
+}
+
+fn appearance_in(
+    transcript: &Transcript,
+    rel_path: &str,
+    person_ids: &HashSet<String>,
+) -> Option<RecordingAppearance> {
+    let mut speaker_ids: HashSet<&str> = HashSet::new();
+    let mut best_status: Option<MatchStatus> = None;
+    for speaker in &transcript.speakers {
+        let matches = speaker
+            .person_id
+            .as_deref()
+            .is_some_and(|id| person_ids.contains(id));
+        if matches {
+            speaker_ids.insert(speaker.id.as_str());
+            best_status = Some(match best_status {
+                Some(current) => stronger_status(current, speaker.status),
+                None => speaker.status,
+            });
+        }
+    }
+    let match_status = best_status?;
+
+    let mut utterance_count = 0usize;
+    let mut raw_seconds = 0.0f64;
+    for utterance in &transcript.utterances {
+        if speaker_ids.contains(utterance.speaker.as_str()) {
+            utterance_count += 1;
+            let span = utterance.end - utterance.start;
+            if span.is_finite() && span > 0.0 {
+                raw_seconds += span;
+            }
+        }
+    }
+    let speaking_seconds = (raw_seconds * 1000.0).round() / 1000.0;
+
+    Some(RecordingAppearance {
+        transcript_path: rel_path.to_owned(),
+        created_at: transcript.created_at.clone(),
+        match_status,
+        utterance_count,
+        speaking_seconds,
+    })
+}
+
+fn status_rank(status: MatchStatus) -> u8 {
+    match status {
+        MatchStatus::Confirmed => 4,
+        MatchStatus::Me => 3,
+        MatchStatus::Auto => 2,
+        MatchStatus::Suggested => 1,
+        MatchStatus::Unknown => 0,
+    }
+}
+
+fn stronger_status(left: MatchStatus, right: MatchStatus) -> MatchStatus {
+    if status_rank(right) > status_rank(left) {
+        right
+    } else {
+        left
+    }
+}
+
+fn resolve_no_symlink_subpath(
+    canonical_drive: &Path,
+    subpath: &str,
+    label: &str,
+) -> Result<PathBuf, ProfileError> {
+    if subpath.is_empty() || subpath.contains('\\') || subpath.chars().any(char::is_control) {
+        return Err(ProfileError::Path(format!(
+            "{label} path must be a plain drive-relative path: {subpath:?}"
+        )));
+    }
+    let segments = keeper_paths::plain_segments(subpath)
+        .map_err(|error| ProfileError::Path(format!("{label}: {error}")))?;
+    if segments.is_empty() {
+        return Err(ProfileError::Path(format!(
+            "{label} path may not be the drive root"
+        )));
+    }
+    let mut target = canonical_drive.to_path_buf();
+    for segment in segments {
+        target.push(segment);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ProfileError::Path(format!(
+                    "{label} path may not traverse or name a symlink: {subpath}"
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ProfileError::Io {
+                    path: subpath.to_owned(),
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    if target == canonical_drive || !target.starts_with(canonical_drive) {
+        return Err(ProfileError::Path(format!(
+            "{label} path escapes drive root: {subpath}"
+        )));
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcription::assemble::tests::{asr, ctx};
+    use crate::transcription::assemble::{assemble, PartResult};
+    use crate::transcription::bank::{execute_bank_plan, wav_bytes, SampleSource};
+    use crate::transcription::corrections::assign_speaker;
+    use crate::transcription::engine::{DiarOutput, DiarSegment, DiarSpeaker};
+    use crate::transcription::forget::forget_person_in_drive;
+    use crate::transcription::model::Candidate;
+    use crate::transcription::plan::TrackOrigin;
+
+    fn make_transcript(words: &str, created_at: &str, vector: Vec<f32>) -> Transcript {
+        let mut t = assemble(
+            &[PartResult {
+                offset: 0.0,
+                origin: TrackOrigin::Mixed,
+                asr: asr(words, 0.0, 0.5),
+                diar: Some(DiarOutput {
+                    segments: vec![DiarSegment {
+                        speaker: "a".to_owned(),
+                        start: 0.0,
+                        end: 4.0,
+                    }],
+                    speakers: vec![DiarSpeaker {
+                        speaker: "a".to_owned(),
+                        embedding: vector,
+                    }],
+                }),
+            }],
+            None,
+            &[],
+            ctx(&[]),
+        );
+        t.created_at = created_at.to_owned();
+        t
+    }
+
+    #[test]
+    fn person_profile_combines_contact_voice_summary_and_appearances_without_biometric_or_text_leaks(
+    ) {
+        let drive = tempfile::tempdir().expect("drive");
+        let outside = tempfile::tempdir().expect("outside");
+        let bank_root = drive.path().join("70-comms/voices");
+        let contacts_dir = drive.path().join("messages/contacts");
+        std::fs::create_dir_all(&contacts_dir).expect("mkdir contacts");
+        std::fs::write(
+            contacts_dir.join("Ada Lovelace.md"),
+            "---\ntype: person\ntitle: Ada Lovelace\ndescription: Analytical Engine\nhandles:\n  - mailto:ada@example.com\n  - tel:+441234567890\ngoogle:\n  id: people/c42\n---\n\nPrivate note body\n",
+        )
+        .expect("write contact");
+
+        let bank = Bank::load(&bank_root);
+        let (ada_alias, p0) = bank.create_person("Lady Ada").expect("create alias");
+        execute_bank_plan(&bank_root, &p0).expect("exec alias");
+        let bank = Bank::load(&bank_root);
+        let (ada, p1) = bank.create_person("Ada Lovelace").expect("create ada");
+        execute_bank_plan(&bank_root, &p1).expect("exec ada");
+        let bank = Bank::load(&bank_root);
+        let (_, s1) = bank
+            .add_sample(
+                &ada.id,
+                wav_bytes(&[0.25; 64]),
+                vec![0.12345, 0.98765],
+                "model-a",
+                SampleSource {
+                    transcript: "40-media/c1/transcript.json".to_owned(),
+                    start: 0.0,
+                    end: 2.0,
+                },
+            )
+            .expect("sample 1");
+        execute_bank_plan(&bank_root, &s1).expect("exec s1");
+        let bank = Bank::load(&bank_root);
+        let (_, s2) = bank
+            .add_sample(
+                &ada.id,
+                wav_bytes(&[0.3; 64]),
+                vec![0.54321, 0.11111],
+                "model-b",
+                SampleSource {
+                    transcript: "40-media/c2/transcript.json".to_owned(),
+                    start: 1.0,
+                    end: 3.0,
+                },
+            )
+            .expect("sample 2");
+        execute_bank_plan(&bank_root, &s2).expect("exec s2");
+        let bank = Bank::load(&bank_root);
+        execute_bank_plan(
+            &bank_root,
+            &bank.merge_people(&ada_alias.id, &ada.id).expect("merge"),
+        )
+        .expect("exec merge");
+        let bank = Bank::load(&bank_root);
+        execute_bank_plan(
+            &bank_root,
+            &bank
+                .link_contact(&ada.id, "messages/contacts/Ada Lovelace.md", None)
+                .expect("link"),
+        )
+        .expect("exec link");
+
+        // Transcript 1 (newer): Ada confirmed directly.
+        let t1_dir = drive.path().join("40-media/c1");
+        std::fs::create_dir_all(&t1_dir).expect("mkdir c1");
+        let t1 = assign_speaker(
+            make_transcript(
+                "top secret spoken phrase alpha",
+                "2026-12-20T10:00:00Z",
+                vec![0.12345, 0.98765],
+            ),
+            "S1",
+            &ada,
+        )
+        .expect("assign t1");
+        std::fs::write(t1_dir.join("transcript.json"), t1.to_json().expect("j1"))
+            .expect("write t1");
+
+        // Transcript 2 (older): carries merged-away `ada_alias.id` (`Auto`).
+        let t2_dir = drive.path().join("40-media/c2");
+        std::fs::create_dir_all(&t2_dir).expect("mkdir c2");
+        let mut t2 = make_transcript(
+            "confidential utterance beta",
+            "2026-12-10T08:00:00Z",
+            vec![0.54321, 0.11111],
+        );
+        t2.speakers[0].person_id = Some(ada_alias.id.clone());
+        t2.speakers[0].name = Some("Lady Ada".to_owned());
+        t2.speakers[0].status = MatchStatus::Auto;
+        std::fs::write(
+            t2_dir.join("memo.m4a.transcript.json"),
+            t2.to_json().expect("j2"),
+        )
+        .expect("write t2");
+
+        // Transcript 3: Ada is ONLY a suggested candidate (not assigned) — must NOT appear.
+        let t3_dir = drive.path().join("40-media/c3");
+        std::fs::create_dir_all(&t3_dir).expect("mkdir c3");
+        let mut t3 = make_transcript(
+            "someone else talking",
+            "2026-12-22T09:00:00Z",
+            vec![0.1, 0.9],
+        );
+        t3.speakers[0].status = MatchStatus::Suggested;
+        t3.speakers[0].candidates = vec![Candidate {
+            person_id: ada.id.clone(),
+            name: ada.name.clone(),
+            score: 0.6,
+        }];
+        std::fs::write(t3_dir.join("transcript.json"), t3.to_json().expect("j3"))
+            .expect("write t3");
+
+        // Outside symlinked transcript must be ignored.
+        let out_t = assign_speaker(
+            make_transcript("outside secret", "2026-12-25T12:00:00Z", vec![0.5, 0.5]),
+            "S1",
+            &ada,
+        )
+        .expect("assign out");
+        std::fs::write(
+            outside.path().join("transcript.json"),
+            out_t.to_json().expect("jo"),
+        )
+        .expect("write out");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), drive.path().join("40-media/out-link"))
+            .expect("symlink");
+
+        // Query by bank id AND by confirmed contact path yield identical profiles.
+        let by_id = person_profile(drive.path(), "70-comms/voices", &ada.id).expect("by id");
+        let by_contact = person_profile(
+            drive.path(),
+            "70-comms/voices",
+            "messages/contacts/Ada Lovelace.md",
+        )
+        .expect("by contact");
+        assert_eq!(by_id, by_contact);
+
+        assert_eq!(by_id.voice.id, ada.id);
+        assert_eq!(by_id.voice.name, "Ada Lovelace");
+        assert_eq!(by_id.voice.aliases, ["Lady Ada"]);
+        assert_eq!(by_id.voice.clip_count, 2);
+        assert_eq!(by_id.voice.embedding_models, ["model-a", "model-b"]);
+
+        let contact = by_id.contact.as_ref().expect("contact parsed");
+        assert_eq!(contact.title, "Ada Lovelace");
+        assert_eq!(contact.description.as_deref(), Some("Analytical Engine"));
+        assert_eq!(
+            contact.handles,
+            ["mailto:ada@example.com", "tel:+441234567890"]
+        );
+        assert_eq!(contact.google_id.as_deref(), Some("people/c42"));
+
+        assert_eq!(by_id.appearances.len(), 2);
+        assert_eq!(
+            by_id.appearances[0].transcript_path,
+            "40-media/c1/transcript.json"
+        );
+        assert_eq!(by_id.appearances[0].match_status, MatchStatus::Confirmed);
+        assert_eq!(by_id.appearances[0].utterance_count, 1);
+        assert!(by_id.appearances[0].speaking_seconds > 0.0);
+        assert_eq!(
+            by_id.appearances[1].transcript_path,
+            "40-media/c2/memo.m4a.transcript.json"
+        );
+        assert_eq!(by_id.appearances[1].match_status, MatchStatus::Auto);
+
+        // Privacy boundary check (`INV-1`, `INV-6`): ZERO utterance text, ZERO embedding floats,
+        // ZERO audio bytes anywhere in serialized JSON.
+        let serialized = serde_json::to_string(&by_id).expect("serialize");
+        for forbidden in [
+            "secret",
+            "confidential",
+            "alpha",
+            "beta",
+            "0.12345",
+            "0.98765",
+            "0.54321",
+            "RIFF",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "profile JSON leaked forbidden content `{forbidden}`: {serialized}"
+            );
+        }
+
+        // Nonexistent person returns NotFound.
+        assert!(matches!(
+            person_profile(drive.path(), "70-comms/voices", "01NOBODY"),
+            Err(ProfileError::NotFound(_))
+        ));
+
+        // After forgetting Ada, querying by id OR contact path returns NotFound.
+        forget_person_in_drive(drive.path(), "70-comms/voices", &ada.id).expect("forget");
+        assert!(matches!(
+            person_profile(drive.path(), "70-comms/voices", &ada.id),
+            Err(ProfileError::NotFound(_))
+        ));
+        assert!(matches!(
+            person_profile(
+                drive.path(),
+                "70-comms/voices",
+                "messages/contacts/Ada Lovelace.md"
+            ),
+            Err(ProfileError::NotFound(_))
+        ));
+    }
+}
