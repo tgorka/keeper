@@ -419,6 +419,7 @@ pub fn forget_person_in_transcript(
                 if speaker.embedding.take().is_some() {
                     counts.vectors_removed += 1;
                 }
+                speaker.name = None;
                 speaker.clip = None;
                 speaker.score = None;
                 speaker.candidates.clear();
@@ -923,10 +924,12 @@ mod tests {
             score: 0.95,
         }];
 
-        // S2: `propose_only` top-candidate Ada with runner-up Bo (embedding & clip MUST be wiped).
+        // S2: `propose_only` top-candidate Ada with runner-up Bo and manual speaker label
+        // (name, embedding & clip MUST all be wiped).
         let (mut t, s2_id) = add_speaker(t, TrackOrigin::System, None);
         let s2 = t.speakers.iter_mut().find(|s| s.id == s2_id).expect("S2");
         s2.status = MatchStatus::Suggested;
+        s2.name = Some("Ada".to_owned());
         s2.score = Some(0.88);
         s2.embedding = Some(vec![0.2, 0.8]);
         s2.clip = sample_clip();
@@ -1010,7 +1013,8 @@ mod tests {
         let s2 = scrubbed.speaker(&s2_id).expect("S2");
         assert_eq!(s2.status, MatchStatus::Unknown);
         assert!(
-            s2.candidates.is_empty()
+            s2.name.is_none()
+                && s2.candidates.is_empty()
                 && s2.score.is_none()
                 && s2.embedding.is_none()
                 && s2.clip.is_none()

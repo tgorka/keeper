@@ -805,8 +805,34 @@ impl Bank {
                             path: EMBEDDINGS_DIR.to_owned(),
                             message: error.to_string(),
                         })?;
-                        let Ok(model_name) = entry.file_name().into_string() else {
-                            continue;
+                        let model_name = match entry.file_name().into_string() {
+                            Ok(name) => name,
+                            Err(invalid) => {
+                                let lossy = invalid.to_string_lossy();
+                                if lossy.starts_with('.') {
+                                    continue;
+                                }
+                                let meta = match std::fs::symlink_metadata(entry.path()) {
+                                    Ok(meta) => meta,
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        return Err(BankError::Io {
+                                            path: format!("{EMBEDDINGS_DIR}/{lossy}"),
+                                            message: error.to_string(),
+                                        });
+                                    }
+                                };
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    continue;
+                                }
+                                return Err(BankError::Io {
+                                    path: format!("{EMBEDDINGS_DIR}/{lossy}"),
+                                    message: "non-UTF-8 model directory inside embeddings"
+                                        .to_owned(),
+                                });
+                            }
                         };
                         if !is_plain_segment(&model_name) || model_name.starts_with('.') {
                             continue;
@@ -1578,7 +1604,7 @@ fn read_json_dir<T: DeserializeOwned>(
         .into_iter()
         .filter_map(|(stem, file)| {
             let path = dir.join(&file);
-            let parsed = read_regular_bytes_nofollow(&path)
+            let parsed = read_regular_bytes_nofollow(&path, MAX_BANK_JSON_BYTES)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| {
                     serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -1670,8 +1696,31 @@ fn list_plain_files_under(root: &Path, rel_dir: &str) -> Result<Vec<String>, Ban
             path: rel_dir.to_owned(),
             message: error.to_string(),
         })?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(invalid) => {
+                let lossy = invalid.to_string_lossy();
+                if lossy.starts_with('.') {
+                    continue;
+                }
+                let meta = match std::fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(BankError::Io {
+                            path: format!("{rel_dir}/{lossy}"),
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                return Err(BankError::Io {
+                    path: format!("{rel_dir}/{lossy}"),
+                    message: "non-UTF-8 file inside forgotten person directory".to_owned(),
+                });
+            }
         };
         if !is_plain_segment(&name) || name.starts_with('.') {
             continue;
@@ -1695,7 +1744,10 @@ fn list_plain_files_under(root: &Path, rel_dir: &str) -> Result<Vec<String>, Ban
     Ok(out)
 }
 
-fn read_regular_bytes_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Maximum bank JSON file size read from disk (16 MiB).
+pub(super) const MAX_BANK_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(super) fn read_regular_bytes_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
 
     let mut options = std::fs::OpenOptions::new();
@@ -1708,15 +1760,29 @@ fn read_regular_bytes_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         options.custom_flags(flags);
     }
-    let mut file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
     Ok(buf)
 }
 

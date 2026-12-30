@@ -2045,14 +2045,17 @@ fn assign(
     // Cut (and embed) before anything is written: a clip that cannot be had
     // costs the bank a sample, never a half-made person.
     let sample = cut_sample(platform, &drive, path, &speaker);
-    let (person, plan) = plan_assignment(
-        Bank::load(&drive.root),
-        naming,
-        sample,
-        &snapshot.engine.embedding,
-        speaker.id == SELF_SPEAKER_ID,
-    )?;
-    let assigned = commit_assignment(path, speaker_id, &person, &drive.root, &plan)?;
+    let assigned = {
+        let _writing = lock(&TRANSCRIPT_WRITES);
+        let (person, plan) = plan_assignment(
+            Bank::load(&drive.root),
+            naming,
+            sample,
+            &snapshot.engine.embedding,
+            speaker.id == SELF_SPEAKER_ID,
+        )?;
+        commit_assignment_locked(path, speaker_id, &person, &drive.root, &plan)?
+    };
     Ok(transcript_vm(platform, path, assigned))
 }
 
@@ -2079,6 +2082,7 @@ fn plan_assignment(
 /// transcript is read again, so an edit that landed while the clip was being
 /// cut is kept, and a speaker merged away meanwhile writes nothing — neither
 /// the bank nor the transcript.
+#[cfg_attr(not(test), allow(dead_code))]
 fn commit_assignment(
     path: &Path,
     speaker_id: &str,
@@ -2087,9 +2091,33 @@ fn commit_assignment(
     plan: &BankPlan,
 ) -> Result<Transcript, IpcError> {
     let _writing = lock(&TRANSCRIPT_WRITES);
-    // Refuse if `person` was tombstoned while the clip was being cut (`INV-5`).
+    commit_assignment_locked(path, speaker_id, person, bank_root, plan)
+}
+
+fn commit_assignment_locked(
+    path: &Path,
+    speaker_id: &str,
+    person: &Person,
+    bank_root: &Path,
+    plan: &BankPlan,
+) -> Result<Transcript, IpcError> {
+    // Refuse if `person` (or any person touched by `plan.writes`, e.g. an old
+    // `self` person cleared by `set_self`) was tombstoned meanwhile (`INV-5`).
     let fresh_bank = Bank::load(bank_root);
-    if fresh_bank.tombstones.iter().any(|t| t.id == person.id) {
+    let dead: std::collections::HashSet<&str> = fresh_bank
+        .tombstones
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    if dead.contains(person.id.as_str())
+        || plan.writes.iter().any(|write| {
+            write
+                .rel_path
+                .strip_prefix("people/")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .is_some_and(|id| dead.contains(id))
+        })
+    {
         return Err(refused("This person was forgotten."));
     }
     let fresh = read_transcript(path).map_err(refused)?;
@@ -2249,9 +2277,12 @@ async fn edit_people(
 ) -> Result<Vec<PersonVm>, IpcError> {
     off_main(move || {
         let drive = drive_by_id(&platform, &profile_id)?;
-        let bank = Bank::load(&drive.root);
-        let plan = plan(&bank).map_err(|error| refused(error.to_string()))?;
-        execute_plan(&drive.root, &plan).map_err(refused)?;
+        {
+            let _writing = lock(&TRANSCRIPT_WRITES);
+            let bank = Bank::load(&drive.root);
+            let plan = plan(&bank).map_err(|error| refused(error.to_string()))?;
+            execute_plan(&drive.root, &plan).map_err(refused)?;
+        }
         people(&platform, &drive)
     })
     .await

@@ -12,10 +12,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::bank::{execute_bank_plan, write_atomic_file, Bank, BankError};
+use super::bank::{
+    execute_bank_plan, read_regular_bytes_nofollow, write_atomic_file, Bank, BankError,
+};
 use super::corrections::{forget_person_in_transcript, TranscriptForgetCounts};
 use super::model::{Transcript, TranscriptFormatError};
 use super::render;
+
+/// Maximum transcript JSON size read from disk during forget scans (64 MiB).
+const MAX_FORGET_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Summary of everything removed or rewritten by [`forget_person_in_drive`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +203,12 @@ pub fn forget_person_in_drive(
             }
 
             transcripts_scanned += 1;
-            let raw = std::fs::read_to_string(&path).map_err(|error| ForgetError::Io {
+            let raw_bytes = read_regular_bytes_nofollow(&path, MAX_FORGET_TRANSCRIPT_BYTES)
+                .map_err(|error| ForgetError::Io {
+                    path: rel_path.clone(),
+                    message: error.to_string(),
+                })?;
+            let raw = String::from_utf8(raw_bytes).map_err(|error| ForgetError::Io {
                 path: rel_path.clone(),
                 message: error.to_string(),
             })?;

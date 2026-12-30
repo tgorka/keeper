@@ -707,19 +707,62 @@ mod tests {
             Err(ProfileError::Path(_))
         ));
 
-        // Symlinked bank person JSON pointing outside drive is ignored by Bank::load.
-        let outside_person = outside.path().join("01SYMPERSON.json");
-        std::fs::write(
-            &outside_person,
-            r#"{"version":1,"id":"01SYMPERSON","name":"Escaped","aliases":[],"isSelf":false,"updatedAt":"2026-12-20T00:00:00Z"}"#,
-        )
-        .expect("outside person");
+        // Symlinked bank person JSON and symlinked `people/` directory pointing outside drive
+        // are ignored by Bank::load (using valid `Person` JSON so parse failures cannot
+        // masquerade as symlink rejection).
+        let escaped_person = crate::transcription::bank::Person {
+            version: 1,
+            id: "01SYMPERSON".to_owned(),
+            name: "Escaped".to_owned(),
+            aliases: Vec::new(),
+            is_self: false,
+            contact: None,
+            created_at: "2026-12-20T00:00:00Z".to_owned(),
+            updated_at: "2026-12-20T00:00:00Z".to_owned(),
+        };
+        let escaped_json = serde_json::to_string(&escaped_person).expect("serialize person");
+        assert!(
+            serde_json::from_str::<crate::transcription::bank::Person>(&escaped_json).is_ok(),
+            "fixture must deserialize as a valid Person"
+        );
         #[cfg(unix)]
         {
+            let outside_person = outside.path().join("01SYMPERSON.json");
+            std::fs::write(&outside_person, &escaped_json).expect("outside person");
             std::os::unix::fs::symlink(&outside_person, bank_root.join("people/01SYMPERSON.json"))
                 .expect("symlink person");
+            let loaded = Bank::load(&bank_root);
+            assert!(
+                loaded.warnings.is_empty(),
+                "symlinked person file must be skipped silently without parse warnings: {:?}",
+                loaded.warnings
+            );
+            assert!(loaded.person("01SYMPERSON").is_none());
             assert!(matches!(
                 person_profile(drive.path(), "70-comms/voices", "01SYMPERSON"),
+                Err(ProfileError::NotFound(_))
+            ));
+
+            let outside_people_dir = outside.path().join("outside-people");
+            std::fs::create_dir_all(&outside_people_dir).expect("mkdir outside-people");
+            let dir_person = crate::transcription::bank::Person {
+                id: "01SYMDIRPERSON".to_owned(),
+                name: "EscapedDir".to_owned(),
+                ..escaped_person
+            };
+            let dir_json = serde_json::to_string(&dir_person).expect("serialize dir person");
+            assert!(serde_json::from_str::<crate::transcription::bank::Person>(&dir_json).is_ok());
+            std::fs::write(outside_people_dir.join("01SYMDIRPERSON.json"), &dir_json)
+                .expect("write outside dir person");
+            let sym_bank_root = drive.path().join("70-comms/sym-voices");
+            std::fs::create_dir_all(&sym_bank_root).expect("mkdir sym-voices");
+            std::os::unix::fs::symlink(&outside_people_dir, sym_bank_root.join("people"))
+                .expect("symlink people dir");
+            let sym_loaded = Bank::load(&sym_bank_root);
+            assert!(sym_loaded.warnings.is_empty());
+            assert!(sym_loaded.people.is_empty());
+            assert!(matches!(
+                person_profile(drive.path(), "70-comms/sym-voices", "01SYMDIRPERSON"),
                 Err(ProfileError::NotFound(_))
             ));
         }
