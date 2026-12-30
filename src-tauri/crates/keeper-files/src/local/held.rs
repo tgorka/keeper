@@ -322,11 +322,11 @@ pub(crate) type LastCopy = (String, String);
 
 impl LocalStore {
     /// Decide whether what the store says is sure in this run of the system. `written` is
-    /// when the store was written last.
+    /// when the store was written last. Returns `true` when this call wrote to the store.
     pub(super) fn note_run(
         conn: &rusqlite::Connection,
         written: Option<i128>,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<bool> {
         let (run, is) = (super::boot::run(), super::boot::is);
         let value = |key: &str| {
             conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
@@ -335,7 +335,7 @@ impl LocalStore {
             .optional()
         };
         if value(RUN)?.as_deref().is_some_and(is) && value(ENDED)?.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         // For good, before anything else is done.
         conn.execute_batch("PRAGMA fullfsync = ON; PRAGMA synchronous = FULL;")?;
@@ -385,7 +385,7 @@ impl LocalStore {
             tx.commit()
         })();
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF;")?;
-        noted
+        noted.map(|()| true)
     }
 
     /// When this run of the system started.

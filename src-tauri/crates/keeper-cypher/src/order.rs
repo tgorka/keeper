@@ -12,6 +12,7 @@ use crate::functions::{Agg, Func};
 use crate::graph::{Graph, Lookups};
 use crate::plan::{Act, By, Each, Ex, Mask, Op, Slot, Step, Way, E};
 use crate::problem::{Fallible, Span};
+use crate::value::Value;
 
 /// What one `MATCH` looks for.
 #[derive(Debug, Default)]
@@ -294,41 +295,93 @@ fn sources(
     let mut sources: Vec<Vec<Source>> = nodes.iter().map(|_| Vec::new()).collect();
     for condition in conditions {
         meter.step(1, span)?;
-        let E::Compare(left, rest) = &condition.ex.op else {
-            continue;
-        };
-        let [(Cmp::Eq, right)] = rest.as_slice() else {
-            continue;
-        };
-        for (thing, value) in [(&**left, right), (right, &**left)] {
-            let E::Prop(of, key) = &thing.op else {
-                continue;
-            };
-            let node = match &of.op {
-                E::Slot(slot) => at.get(slot).copied(),
-                _ => None,
-            };
-            let (Some(node), Some(key)) = (node, key.node) else {
-                continue;
-            };
-            let reads = value.slots();
-            if reads.contains(&nodes[node].slot) {
-                continue;
-            }
-            let size = match &value.op {
-                E::Const(value) if !graph.tells(key, value) => continue,
-                E::Const(value) => {
-                    let having = lookups.nodes(graph, (key, value), meter, span)?;
-                    having.nodes().len()
+        match &condition.ex.op {
+            E::Compare(left, rest) => {
+                let [(Cmp::Eq, right)] = rest.as_slice() else {
+                    continue;
+                };
+                for (thing, value) in [(&**left, right), (right, &**left)] {
+                    let E::Prop(of, key) = &thing.op else {
+                        continue;
+                    };
+                    let node = match &of.op {
+                        E::Slot(slot) => at.get(slot).copied(),
+                        _ => None,
+                    };
+                    let (Some(node), Some(key)) = (node, key.node) else {
+                        continue;
+                    };
+                    let reads = value.slots();
+                    if reads.contains(&nodes[node].slot) {
+                        continue;
+                    }
+                    let size = match &value.op {
+                        E::Const(value) if !graph.tells(key, value) => continue,
+                        E::Const(value) => {
+                            let having = lookups.nodes(graph, (key, value), meter, span)?;
+                            having.nodes().len()
+                        }
+                        // What it is only a row tells.
+                        _ => lookups.alike(graph, key, meter, span)?,
+                    };
+                    sources[node].push(Source {
+                        size,
+                        by: By::Value(key, value.clone()),
+                        reads,
+                    });
                 }
-                // What it is only a row tells.
-                _ => lookups.alike(graph, key, meter, span)?,
-            };
-            sources[node].push(Source {
-                size,
-                by: By::Value(key, value.clone()),
-                reads,
-            });
+            }
+            E::In(left, right) => {
+                let E::Prop(of, key) = &left.op else {
+                    continue;
+                };
+                let node = match &of.op {
+                    E::Slot(slot) => at.get(slot).copied(),
+                    _ => None,
+                };
+                let (Some(node), Some(key)) = (node, key.node) else {
+                    continue;
+                };
+                let reads = right.slots();
+                if reads.contains(&nodes[node].slot) {
+                    continue;
+                }
+                let size = match &right.op {
+                    E::Const(Value::Null) => Some(0),
+                    E::Const(Value::List(list)) => {
+                        let mut total = 0usize;
+                        let mut all_told = true;
+                        for item in list.items() {
+                            meter.step(1, span)?;
+                            if item.is_null() {
+                                continue;
+                            }
+                            if !graph.tells(key, item) {
+                                all_told = false;
+                                break;
+                            }
+                            let having = lookups.nodes(graph, (key, item), meter, span)?;
+                            total = total.saturating_add(having.nodes().len());
+                        }
+                        all_told.then_some(total)
+                    }
+                    E::Const(_) => None,
+                    E::List(items) => Some(
+                        lookups
+                            .alike(graph, key, meter, span)?
+                            .saturating_mul(items.len()),
+                    ),
+                    _ => Some(lookups.alike(graph, key, meter, span)?.saturating_mul(8)),
+                };
+                if let Some(size) = size {
+                    sources[node].push(Source {
+                        size,
+                        by: By::In(key, (**right).clone()),
+                        reads,
+                    });
+                }
+            }
+            _ => {}
         }
     }
     for (node, sources) in nodes.iter().zip(&mut sources) {

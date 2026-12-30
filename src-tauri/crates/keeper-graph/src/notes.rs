@@ -238,11 +238,13 @@ impl Mark {
         }
         let (graphs, _) = crate::watch::signature(source)
             .map_err(|unread| ReadError::Replica(unread.to_string()))?;
+        let drive_key = format!("{}/{}", graph.domain, input.drive);
         let files = format!(
             "SELECT count(*) AS n, SUM(CAST(revision AS INTEGER) % {MODULUS}) AS r, \
-             SUM(lifecycle = 'live') AS l FROM files_entries WHERE domain = ?1"
+             SUM(lifecycle = 'live') AS l FROM files_entries \
+             WHERE domain = ?1 AND drive_key = ?2"
         );
-        let files = graph.query(&files, &[json!(graph.domain)])?;
+        let files = graph.query(&files, &[json!(graph.domain), json!(drive_key)])?;
         let rows = content_of(&json!([graphs, files]).to_string());
         let unchanged = known.is_some_and(|known| known.rows == rows);
         Ok((Self { at, asked, rows }, unchanged))

@@ -79,7 +79,8 @@ export function shared<T>(first: T, start: (say: (next: T) => void) => () => voi
       if (stop === null) {
         let on = true;
         const end = start((next) => {
-          if (!on || JSON.stringify(next) === JSON.stringify(value)) return;
+          if (!on || Object.is(next, value) || JSON.stringify(next) === JSON.stringify(value))
+            return;
           value = next;
           for (const each of [...heard]) each.changed();
         });
@@ -163,6 +164,23 @@ const TURNS = 8;
 let turns = 0;
 
 /**
+ * Unfocused state on Wayland/X11 workspaces where `document.visibilityState`
+ * stays `"visible"`. Tracked at module scope so subscribers mounted while the
+ * window is already unfocused start throttled immediately.
+ */
+let windowBlurred = false;
+const focusListeners = new Set<() => void>();
+if (typeof window !== "undefined") {
+  window.addEventListener("blur", () => {
+    windowBlurred = true;
+  });
+  window.addEventListener("focus", () => {
+    windowBlurred = false;
+    for (const listener of focusListeners) listener();
+  });
+}
+
+/**
  * Ask every `everyMs` while a person can see one of `places` (`null`: the map, whatever it shows) in a
  * window that is not hidden, and at once when that begins. While it is quiet (`quiet.ts`) it waits, for a while; what somebody
  * has to be told at once does not (`waits`). A question still open when its turn comes is not asked twice: `late` hears
@@ -180,12 +198,12 @@ export function polled(
   let asked = false;
   let asking = false;
   let timer: ReturnType<typeof setInterval> | null = null;
-  /** Its turn came while it was quiet. */
+  /** Its turn came while it was quiet or unfocused. */
   let missed = false;
   let askedAt = Number.NEGATIVE_INFINITY;
+  const isSlow = () => isQuiet() || windowBlurred;
   const tick = () => {
-    missed =
-      waits && isQuiet() && performance.now() - askedAt < Math.max(QUIET_AT_MOST_MS, everyMs);
+    missed = waits && isSlow() && performance.now() - askedAt < Math.max(QUIET_AT_MOST_MS, everyMs);
     if (missed) return;
     if (asking) {
       late();
@@ -214,20 +232,23 @@ export function polled(
   const leave = showingStore.subscribe(follow);
   const turn = (turns++ % TURNS) * TURN_MS;
   let after: ReturnType<typeof setTimeout> | undefined;
-  const leaveQuiet = onQuiet(() => {
+  const wakeIfMissed = () => {
     clearTimeout(after);
-    if (!isQuiet() && missed) {
+    if (!isSlow() && missed) {
       after = setTimeout(() => {
         if (missed && timer !== null) tick();
       }, turn);
     }
-  });
+  };
+  const leaveQuiet = onQuiet(wakeIfMissed);
+  focusListeners.add(wakeIfMissed);
   document.addEventListener("visibilitychange", follow);
   follow();
   return () => {
     leave();
     leaveQuiet();
     clearTimeout(after);
+    focusListeners.delete(wakeIfMissed);
     document.removeEventListener("visibilitychange", follow);
     if (timer !== null) clearInterval(timer);
   };

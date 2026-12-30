@@ -951,7 +951,7 @@ fn a_graph_slowly_read_says_its_own_time() {
         ..w.source()
     };
     let (log, _guard) = Log::begin();
-    let input = json!({"target": target(), "query": "RETURN 1 AS x"});
+    let input = json!({"target": target(), "query": "MATCH (n) RETURN count(n) AS x"});
     let input = serde_json::from_value(input).expect("an input");
     let (begun, off) = (Instant::now(), Arc::default());
     cypher(&source, &Call { begun, off }, &input, None).expect("an answer");
@@ -962,6 +962,150 @@ fn a_graph_slowly_read_says_its_own_time() {
         lines[0].contains("read=true") && lines[1].contains("a slow query"),
         "{lines:?}"
     );
+}
+
+/// Graphless constant queries (such as `"RETURN 1"` used to read a domain's
+/// revision) never load the domain's graph rows into memory.
+#[test]
+fn graphless_return_1_does_not_read_graph_into_memory() {
+    let w = World::of(harbour());
+    let rec = Recording::new(Arc::clone(&w.replica), LinkState::Connected);
+    let source = Source {
+        replica: Arc::new(rec),
+        ..w.source()
+    };
+    let (log, _guard) = Log::begin();
+    for check in [true, false] {
+        let input = json!({"target": target(), "query": "RETURN 1 AS x", "check": check});
+        let input = serde_json::from_value(input).expect("an input");
+        let (begun, off) = (Instant::now(), Arc::default());
+        let vm = cypher(&source, &Call { begun, off }, &input, None).expect("an answer");
+        assert_eq!(vm.problem, None);
+        if !check {
+            assert_eq!(vm.rows.len(), 1);
+        }
+    }
+    let lines = log.lines();
+    assert!(
+        !lines.iter().any(|l| l.contains("a graph slowly read")),
+        "{lines:?}"
+    );
+}
+
+/// `Drawn::read` computes `configures` from raw active edges before filtering
+/// `to_id`, so a node configuring an archived or `Vocabulary` target still gets
+/// `stands_for = Setting` (matching `place_sql!`).
+#[tokio::test(flavor = "current_thread")]
+async fn configures_edge_to_archived_or_vocabulary_target_still_marks_setting() {
+    let mut ops = harbour();
+    ops.push(edge(901, "keeper:configures", PILOT, GONE, json!({})));
+    ops.push(edge(902, "keeper:configures", JETTY, WORD, json!({})));
+    let w = World::of(ops);
+    let answer = w
+        .ask(&format!(
+            "MATCH (n) WHERE n.id IN ['{}', '{}'] RETURN n ORDER BY n.title",
+            id(JETTY),
+            id(PILOT)
+        ))
+        .await;
+    assert_eq!(answer.problem, None);
+    assert_eq!(answer.rows.len(), 2);
+    for row in &answer.rows {
+        assert_eq!(
+            row[0].nodes[0].node.stands_for,
+            Some(keeper_graph_api::GraphStandsFor::Setting)
+        );
+    }
+}
+
+/// `graph_fingerprint` detects equal-count `kg_file_refs` repointing and
+/// interior `kg_node_tags` replacement even when `count(*)`, `MIN(id)`,
+/// `MAX(id)`, and `revision` stay unchanged.
+#[tokio::test(flavor = "current_thread")]
+async fn graph_fingerprint_catches_interior_tag_swap_and_file_ref_repoint() {
+    let mut ops = harbour();
+    // Anchor a high tag row so `MIN(id)` and `MAX(id)` stay fixed when swapping interior rows.
+    ops.push(upsert(
+        "kg_node_tags",
+        json!({"graph": DB, "id": format!("{}/{}", id(TAGS + 2), id(TIDES)),
+               "node_id": id(TIDES), "tag_id": id(TAGS + 2), "created_event_id": "e",
+               "author_actor": "server", "author_client": "server"}),
+    ));
+    let w = World::of(ops);
+    let source = w.source();
+
+    // 1. Prime cache, then repoint an existing file ref to JETTY (count, entry_id,
+    //    file revision, and file name all stay identical).
+    let first = drawn(&source, w.replica.state().rows).expect("initial drawn");
+    w.commit(vec![upsert(
+        "kg_file_refs",
+        json!({"entry_id": id(5_002), "graph": DB, "node_id": id(JETTY),
+               "node_kind": "Resource"}),
+    )]);
+    let second = drawn(&source, w.replica.state().rows).expect("refreshed after file ref repoint");
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(second.places[second.files[&id(5_002)]].node.id, id(JETTY));
+
+    // 2. Replace an interior `kg_node_tags` row with another interior row
+    //    (same `count(*)`, same `MIN(id)`, same `MAX(id)`).
+    w.commit(vec![
+        RowOp::Delete {
+            table: "kg_node_tags".to_owned(),
+            row_id: format!("{}/{}", id(TAGS + 1), id(TIDES)),
+            base_version: None,
+        },
+        upsert(
+            "kg_node_tags",
+            json!({"graph": DB, "id": format!("{}/{}", id(TAGS + 1), id(PILOT)),
+                   "node_id": id(PILOT), "tag_id": id(TAGS + 1), "created_event_id": "e",
+                   "author_actor": "server", "author_client": "server"}),
+        ),
+    ]);
+    let third = drawn(&source, w.replica.state().rows).expect("refreshed after interior tag swap");
+    assert!(!Arc::ptr_eq(&second, &third));
+    let after_tags = w
+        .rows(&format!("MATCH (n {{id: '{}'}}) RETURN n.tags", id(PILOT)))
+        .await;
+    assert_eq!(after_tags, json!([[["sea", "work/harbour"]]]));
+}
+
+/// `paths::folders_until` deduplicates repeated entry IDs so folder path
+/// segments are never duplicated.
+#[test]
+fn paths_folders_until_deduplicates_repeated_entry_ids() {
+    let mut ops = harbour();
+    ops.push(upsert(
+        "files_entries",
+        json!({
+            "id": id(50_000), "domain": DB, "drive_key": format!("{DB}/notes"),
+            "parent_id": id(50_000), "name": "", "name_fold": "",
+            "kind": "directory", "content_id": null, "size": 0, "media_type": null,
+            "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": "live",
+            "created_event_id": "e", "updated_event_id": "e", "updated_seq": "1",
+            "author_actor": "ana", "author_client": "dev1",
+        }),
+    ));
+    ops.push(upsert(
+        "files_entries",
+        json!({
+            "id": id(5001), "domain": DB, "drive_key": format!("{DB}/notes"),
+            "parent_id": id(50_000), "name": "docs", "name_fold": "docs",
+            "kind": "directory", "content_id": null, "size": 0, "media_type": null,
+            "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": "live",
+            "created_event_id": "e", "updated_event_id": "e", "updated_seq": "1",
+            "author_actor": "ana", "author_client": "dev1",
+        }),
+    ));
+    let w = World::of(ops);
+    let graph = crate::ui::Graph::new(w.replica.as_ref(), DB);
+    let reader = crate::river::Reader {
+        graph: &graph,
+        domain: DB,
+    };
+    let repeated = vec![id(5_000), id(5_002), id(5_000), id(5_002)];
+    let paths = crate::paths::folders(&reader, &repeated).expect("folders");
+    assert_eq!(paths.get(&id(5_000)).map(String::as_str), Some("docs"));
+    assert_eq!(paths.get(&id(5_002)).map(String::as_str), Some("docs"));
 }
 
 /// A call nobody waits for ends its query, so its place is free again: a
