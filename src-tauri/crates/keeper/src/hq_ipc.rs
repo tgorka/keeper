@@ -399,7 +399,8 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     let opener = SyncularOpener::with_exclusion_policy(Arc::new(EmbeddedConsentPolicy::new(
         opt_in_platform,
         policy_hq_for_policy,
-    )));
+    )))
+    .before_link(Arc::new(keeper_daemon::before_link::LastWords));
     let gate_platform = Arc::clone(&platform);
     let hq = Hq::new(
         platform,

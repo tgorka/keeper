@@ -3578,6 +3578,17 @@ impl Files {
         Ok(())
     }
 
+    #[cfg(feature = "module")]
+    fn not_kept_sentence(&self, drive: &str) -> Option<String> {
+        self.not_kept_here(drive)
+    }
+
+    /// Without the `module` feature nothing is edited live here.
+    #[cfg(not(feature = "module"))]
+    fn not_kept_sentence(&self, _: &str) -> Option<String> {
+        None
+    }
+
     /// `drive`'s card: its folder, its mode, and what it holds here.
     pub fn drive_card(&self, drive: &str) -> Result<DriveCardVm, FilesError> {
         let row = self.local.drive(drive)?.unwrap_or_default();
@@ -3606,7 +3617,7 @@ impl Files {
             materialized,
             materialized_bytes,
             pinned,
-            warning: None,
+            warning: self.not_kept_sentence(drive),
             error,
             write_back: None,
             held: self.held_files(drive)?,

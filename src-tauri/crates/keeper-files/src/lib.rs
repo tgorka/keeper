@@ -78,6 +78,8 @@ pub mod live_editor;
 #[cfg(feature = "module")]
 pub mod live_join;
 mod live_tree;
+#[cfg(feature = "module")]
+pub mod live_waiting;
 pub mod local;
 pub mod log;
 #[cfg(test)]
@@ -332,6 +334,10 @@ pub(crate) struct LayoutLocks {
     /// The live files this process has open in the domain, by entry id.
     #[cfg(feature = "module")]
     pub(crate) live: Mutex<HashMap<String, std::sync::Weak<Mutex<live_editor::LiveSession>>>>,
+    /// The live files, by entry id, whose last words got no draft before the replica was linked
+    /// ([`live_waiting`]), until somebody opens them.
+    #[cfg(feature = "module")]
+    pub(crate) not_kept: Mutex<std::collections::BTreeSet<String>>,
     /// By entry id: held by whoever brings a live file's draft home, from reading it until it is
     /// written anew or gone.
     #[cfg(feature = "module")]
@@ -434,6 +440,8 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 bg_flush_wait: (Mutex::new(false), std::sync::Condvar::new()),
                 #[cfg(feature = "module")]
                 live: Mutex::new(HashMap::new()),
+                #[cfg(feature = "module")]
+                not_kept: Mutex::default(),
                 #[cfg(feature = "module")]
                 bringing: Mutex::new(HashMap::new()),
                 queue_fails: std::sync::atomic::AtomicBool::new(false),
