@@ -189,64 +189,15 @@ struct KeptDue {
 static KNOWN: LazyLock<Mutex<HashMap<String, Known>>> = LazyLock::new(Mutex::default);
 /// One question at a time, so an older answer never lands on a newer one.
 static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Process-wide native window focus state shared across `main`, `journey`, and
-/// `capture` windows. `observed` remains `false` during early startup, mobile
-/// builds, and headless/unit tests so `due()` keeps foreground cadence until
-/// focus state is known.
-#[derive(Default)]
-struct FocusState {
-    observed: bool,
-    windows: HashSet<String>,
-    woke_at: Option<Instant>,
-}
 
-static FOCUS: LazyLock<Mutex<FocusState>> = LazyLock::new(Mutex::default);
-
-/// Seed initial native window focus state once during desktop startup, without
-/// overwriting any live focus event that may already have been delivered.
 #[cfg(desktop)]
-pub(crate) fn seed_window_focus(focused_labels: &[String]) {
-    let mut state = FOCUS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.observed {
-        return;
-    }
-    state.observed = true;
-    for label in focused_labels {
-        state.windows.insert(label.clone());
-    }
-}
-
-/// Record a native window focus, hide, or destroy transition so background
-/// `graph.notes` polling slows down while no keeper window is focused and
-/// catches up immediately on focus return.
-#[cfg(desktop)]
-pub(crate) fn note_window_focus(label: &str, focused: bool) {
-    let mut state = FOCUS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let was_empty = state.windows.is_empty();
-    if focused {
-        state.windows.insert(label.to_owned());
-    } else {
-        state.windows.remove(label);
-    }
-    state.observed = true;
-    if was_empty && !state.windows.is_empty() {
-        state.woke_at = Some(Instant::now());
-    }
-}
-
 fn focus_snapshot() -> (bool, Option<Instant>) {
-    let state = FOCUS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !state.observed {
-        return (true, None);
-    }
-    let focused = !state.windows.is_empty();
-    (focused, focused.then_some(state.woke_at).flatten())
+    crate::keeper_windows::focus_snapshot()
+}
+
+#[cfg(not(desktop))]
+fn focus_snapshot() -> (bool, Option<Instant>) {
+    (true, None)
 }
 
 fn known() -> MutexGuard<'static, HashMap<String, Known>> {
@@ -1464,9 +1415,15 @@ mod focus_due_tests {
     use std::sync::Arc;
 
     fn reset_focus() {
-        *FOCUS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = FocusState::default();
+        crate::keeper_windows::reset_focus();
+    }
+
+    fn seed_window_focus(focused_labels: &[String]) {
+        crate::keeper_windows::seed_focus(focused_labels);
+    }
+
+    fn note_window_focus(label: &str, focused: bool) {
+        crate::keeper_windows::note_focus(label, focused);
     }
 
     fn test_vault(id: &str) -> Vault {

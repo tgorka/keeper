@@ -1597,7 +1597,7 @@ pub fn run_with(mode: Mode) {
                     }
                 }
                 if windows.is_empty() || !any_error || !focused.is_empty() {
-                    notes_nodes::seed_window_focus(&focused);
+                    keeper_windows::seed_focus(&focused);
                 }
             }
 
@@ -1638,14 +1638,14 @@ pub fn run_with(mode: Mode) {
         attach_files::heard(window.label(), event);
         // Any window: dictation ends with it, or when it is closed out of sight.
         dictation_ipc::window_event(window.label(), event);
-        // Any window: track top-level focus so idle background vaults slow their
-        // `graph.notes` polling and refresh immediately when focus returns.
+        // Any window: track top-level focus in the window shell so idle
+        // background subsystems slow down while unfocused and refresh on return.
         match event {
             WindowEvent::Focused(focused) => {
-                notes_nodes::note_window_focus(window.label(), *focused);
+                keeper_windows::note_focus(window.label(), *focused);
             }
             WindowEvent::Destroyed => {
-                notes_nodes::note_window_focus(window.label(), false);
+                keeper_windows::note_focus(window.label(), false);
             }
             _ => {}
         }
@@ -1675,7 +1675,7 @@ pub fn run_with(mode: Mode) {
                     if let Err(error) = window.hide() {
                         tracing::warn!(%error, "could not hide main window on close");
                     } else {
-                        notes_nodes::note_window_focus(window.label(), false);
+                        keeper_windows::note_focus(window.label(), false);
                     }
                 }
                 // Keeper back in front is one of the things that clear a
