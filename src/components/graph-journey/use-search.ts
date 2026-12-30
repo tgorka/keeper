@@ -28,8 +28,8 @@ import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
   type AskedWhere,
   type Atlas,
-  type AtlasFound,
   byQuery,
+  bySearch,
   type CypherApart,
   type CypherMistake,
   driveKey,
@@ -57,8 +57,6 @@ import type { RiverTick } from "./use-river";
 export const ASK_PAUSE_MS = 200;
 /** The most characters `graph.search` takes. */
 export const MAX_ASKED = 512;
-/** Hits a page holds: `graphFindPage`. */
-const SEARCH_PAGE = 100;
 /** `graph.search` has its own order alone: another is made of at most so many of the best. */
 export const SORTED_MOST = 500;
 /** How soon ticks are followed: a burst of them is one more reading. */
@@ -282,40 +280,12 @@ const askCypher = async (
   soFar?: SoFar<AnswerPage>,
 ): Promise<AnswerPage> => (await byQuery()).askCypher(atlas, asked, soFar);
 
-async function askWords(
+/** Words/meaning answer: what asks it comes with the first search (`atlas-search.ts`). */
+const askWords = async (
   atlas: Atlas,
-  { question, hidden, after }: Asked,
+  asked: Asked,
   soFar?: SoFar<AnswerPage>,
-): Promise<AnswerPage> {
-  const page = (found: AtlasFound): AnswerPage => ({
-    ...found,
-    nowhere: found.away.length > 0 && found.index === null,
-    rows: null,
-    about: null,
-    table: null,
-    cut: null,
-    apart: NONE,
-    problem: null,
-  });
-  const found = await atlas.searchAll(
-    {
-      text: question.text,
-      mode: question.how === "cypher" ? "best" : question.how,
-      drives: question.drives,
-      hidden,
-      under: question.under,
-      kind: question.kind,
-      priorities: question.priorities,
-      tags: question.tags,
-      excludedTags: question.excludedTags ?? [],
-      properties: question.properties,
-      limit: SEARCH_PAGE,
-      after,
-    },
-    soFar && ((some) => soFar(page(some))),
-  );
-  return page(found);
-}
+): Promise<AnswerPage> => (await bySearch()).askWords(atlas, asked, soFar);
 
 /** A kept search asks its question again as the bar does (`places/kept-search.ts`). */
 export { askCypher, askWords };

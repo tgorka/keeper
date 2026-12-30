@@ -7,6 +7,7 @@
 import type { PlaceIcon, PlaceTone } from "@/components/graph-journey/places/contract";
 import { countLabel } from "@/lib/count-label";
 import type { AgentApprovalVm, AgentSessionRowVm, JobsVm, WireProposalsVm } from "@/lib/ipc/client";
+import type { DiskEncryptionNoticeVm } from "@/lib/ipc/gen/DiskEncryptionNoticeVm";
 import type { FailureNoticeVm } from "@/lib/ipc/gen/FailureNoticeVm";
 import type { FailureOperation } from "@/lib/ipc/gen/FailureOperation";
 import type { HomeFaultVm } from "@/lib/ipc/gen/HomeFaultVm";
@@ -67,6 +68,8 @@ export interface NoticeSignals {
   update: UpdatePhase;
   failures: readonly FailureNoticeVm[];
   faults: readonly HomeFaultVm[];
+  /** One-shot notice when this device's data directory lies on an unencrypted disk (E08-REQ-02). */
+  diskEncryption?: DiskEncryptionNoticeVm | null;
   /** The views this device hides: a notice never leads to a place that is not there. */
   hidden: readonly string[];
 }
@@ -429,6 +432,24 @@ function settingNotices({ failures, faults }: NoticeSignals): Notice[] {
   ];
 }
 
+function diskEncryptionNotices({ diskEncryption, hidden }: NoticeSignals): Notice[] {
+  if (diskEncryption == null) return [];
+  return [
+    {
+      id: diskEncryption.id,
+      covers: [diskEncryption.id],
+      title: diskEncryption.title,
+      detail: diskEncryption.detail,
+      icon: "warning",
+      tone: "warn",
+      atMs: null,
+      domain: null,
+      lead: hidden.includes("settings") ? null : { to: "section", section: "storage" },
+      from: "settings",
+    },
+  ];
+}
+
 /** The day a notice belongs to, in the person's own time; one without a time stands now. */
 function dayOf(atMs: number | null, nowMs: number): number {
   const date = new Date(Math.min(atMs ?? nowMs, nowMs));
@@ -453,6 +474,7 @@ export function noticesOf(signals: NoticeSignals): Notice[] {
     ...sourceNotices(signals),
     ...updateNotices(signals),
     ...settingNotices(signals),
+    ...diskEncryptionNotices(signals),
   ].sort(
     (a, b) =>
       dayOf(b.atMs, nowMs) - dayOf(a.atMs, nowMs) ||
