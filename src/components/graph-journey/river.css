@@ -3285,8 +3285,9 @@
   pointer-events: none;
 }
 
-.journey-view[data-light="dusk"] .journey-spike-layer {
-  filter: brightness(0.86);
+.journey-view[data-light="dusk"] .journey-spike-pine {
+  filter: drop-shadow(1px 3px 3px color-mix(in srgb, var(--river-pill) 42%, transparent))
+    brightness(0.82);
 }
 
 .journey-spike-hearts {

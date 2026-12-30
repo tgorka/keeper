@@ -237,6 +237,13 @@ describe("writing-stone scrim, hover brightness, and drop-shadow filter budget",
     const heartRule = /\.journey-spike-heart\s*\{([^}]*)\}/.exec(river)?.[1];
     expect(furRule).not.toContain("drop-shadow");
     expect(heartRule).not.toContain("drop-shadow");
+    // The full-stage `.journey-spike-layer` must never carry a filter (including Dusk tint).
+    for (const match of river.matchAll(/([^{}]*\.journey-spike-layer[^{}]*)\{([^}]*)\}/g)) {
+      expect(match[2], match[1].trim()).not.toMatch(/\bfilter\s*:/);
+    }
+    expect(river).toMatch(
+      /\.journey-view\[data-light="dusk"\]\s+\.journey-spike-pine\s*\{[^}]*brightness\(/,
+    );
   });
 });
 
@@ -589,10 +596,13 @@ describe("scroll containment and bounded box-shadow radii", () => {
     expect(readSrc("components/files/files-phone-pane.tsx")).not.toMatch(
       /ref=\{scrollRef\}[^>]*\[contain:layout_paint\]/,
     );
-    // List-only branch in read-only-root carries containment with vertical focus-ring padding.
-    expect(readSrc("components/files/read-only-root.tsx")).toContain(
+    // List-only branch in read-only-root carries containment with vertical focus-ring padding,
+    // and entry rows keep left padding so wrapped action buttons do not clip their focus ring.
+    const readOnlyRoot = readSrc("components/files/read-only-root.tsx");
+    expect(readOnlyRoot).toContain(
       'className="-my-1 flex flex-col gap-1 py-1 [contain:layout_paint]"',
     );
+    expect(readOnlyRoot).toContain('"flex flex-wrap items-center gap-1 rounded-md pr-3 pl-1"');
   });
 
   it("parses unitless zero offsets and caps box-shadow blur radii to <= 32px in River stylesheets", () => {

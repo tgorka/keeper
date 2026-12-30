@@ -901,7 +901,7 @@ function DriveEntryRow({
       data-drop-folder={writable && folder ? entry.id : undefined}
       data-drop-over={dropOver ? "" : undefined}
       className={cn(
-        "flex flex-wrap items-center gap-1 rounded-md pr-3",
+        "flex flex-wrap items-center gap-1 rounded-md pr-3 pl-1",
         selected && "bg-accent",
         "data-[state=open]:bg-accent",
         dropOver && "bg-accent ring-2 ring-ring ring-inset",
@@ -917,7 +917,7 @@ function DriveEntryRow({
         // A row with more controls (writes, its node) keeps its name 8rem wide and
         // the controls wrap below it rather than squeezing it to a few letters.
         className={cn(
-          "flex min-h-11 flex-1 items-center gap-2 px-3 py-2 text-sm",
+          "flex min-h-11 flex-1 items-center gap-2 py-2 pr-3 pl-2 text-sm",
           writable || graphHeld ? "min-w-32" : "min-w-0",
         )}
         onClick={onOpen}
