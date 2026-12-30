@@ -369,14 +369,8 @@ impl Known {
         }
     }
 
-    /// Reconcile `left` path reservations against a new drive snapshot.
-    /// An entry is settled once it appears in `self.files` at a path that is neither
-    /// still in `self.moved` nor reserved in `self.left` for that entry. Unsettled
-    /// entries stay reserved until they disappear from `remote_live_entries` and
-    /// `self.moved_entries`.
-    fn reconcile_left(&mut self, remote_live_entries: &HashSet<String>) {
-        let settled_entries: HashSet<String> = self
-            .files
+    fn settled_entries(&self) -> HashSet<String> {
+        self.files
             .iter()
             .filter(|(rel, facts)| {
                 !self.moved.contains_key(rel.as_str())
@@ -386,7 +380,30 @@ impl Known {
                         .is_some_and(|entries| entries.contains(&facts.entry))
             })
             .map(|(_, facts)| facts.entry.clone())
-            .collect();
+            .collect()
+    }
+
+    /// Release reservations for entries already settled in `self.files` (safe even on
+    /// `told.unchanged` because unsettled deleted entries are never dropped without a
+    /// full remote snapshot).
+    fn release_settled_left(&mut self) {
+        let settled = self.settled_entries();
+        if settled.is_empty() {
+            return;
+        }
+        self.left.retain(|_, entries| {
+            entries.retain(|departed| !settled.contains(departed));
+            !entries.is_empty()
+        });
+    }
+
+    /// Reconcile `left` path reservations against a new drive snapshot.
+    /// An entry is settled once it appears in `self.files` at a path that is neither
+    /// still in `self.moved` nor reserved in `self.left` for that entry. Unsettled
+    /// entries stay reserved until they disappear from `remote_live_entries` and
+    /// `self.moved_entries`.
+    fn reconcile_left(&mut self, remote_live_entries: &HashSet<String>) {
+        let settled_entries = self.settled_entries();
         let unresolved_move_entries: HashSet<String> =
             self.moved_entries.values().cloned().collect();
         self.left.retain(|_, entries| {
@@ -759,41 +776,57 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
         if copy(to) && !copy(from) {
             known.following.remove(from);
             known.owed.remove(from);
-        } else if let Some(facts) = known.files.remove(from) {
+        } else {
+            let facts = known.files.remove(from);
             let entry_id = known
                 .moved_entries
                 .remove(from)
-                .unwrap_or_else(|| facts.entry.clone());
-            if let Some(replaced) = known.files.insert(to.to_owned(), facts) {
-                let replaced_entry = known.moved_entries.remove(to).unwrap_or(replaced.entry);
-                known.reserve_left(to, replaced_entry);
-                known.moved.remove(to);
+                .or_else(|| facts.as_ref().map(|f| f.entry.clone()));
+            if let Some(entry_id) = entry_id {
+                let replaced_files = facts.and_then(|f| known.files.insert(to.to_owned(), f));
+                let replaced_moved = known.moved_entries.remove(to);
+                if replaced_files.is_some() || replaced_moved.is_some() {
+                    if let Some(replaced_entry) =
+                        replaced_moved.or_else(|| replaced_files.map(|r| r.entry))
+                    {
+                        known.reserve_left(to, replaced_entry);
+                    }
+                    known.moved.remove(to);
+                }
+                match known.moved.remove(from) {
+                    Some(first) if first == to => {
+                        // Round-trip back to the drive's last-known path for `entry_id`
+                        // (e.g. `A -> B -> A`, or `A -> B -> C` after drive saw `B` then `C -> B`).
+                        // Release `to`; if older departed reservations for `entry_id` remain
+                        // (e.g. `A`), invalidate `mark` so the next `ask()` reconciles them.
+                        known.release_left(to, &entry_id);
+                        if known
+                            .left
+                            .values()
+                            .any(|entries| entries.contains(&entry_id))
+                        {
+                            known.mark = None;
+                        }
+                    }
+                    Some(first) => {
+                        // Chained move (A -> B -> C, or return to intermediate A -> B -> C -> B):
+                        // release any stale reservation of `entry_id` at `to`, preserve `from` in
+                        // `left`, and record `to -> entry_id` in `moved_entries`.
+                        known.release_left(to, &entry_id);
+                        known.moved.insert(to.to_owned(), first);
+                        known.moved_entries.insert(to.to_owned(), entry_id.clone());
+                        known.reserve_left(from, entry_id);
+                    }
+                    None => {
+                        // First move (A -> B): record `from` as departed with its entry id.
+                        known.release_left(to, &entry_id);
+                        known.moved.insert(to.to_owned(), from.to_owned());
+                        known.moved_entries.insert(to.to_owned(), entry_id.clone());
+                        known.reserve_left(from, entry_id);
+                    }
+                }
+                known.unkept = true;
             }
-            match known.moved.remove(from) {
-                Some(first) if first == to => {
-                    // Round-trip move (A -> B -> A): back at its original path.
-                    // Release only this entry's reservation on `to`; any intermediate
-                    // reservation stays in `left` without pinning fast-poll cadence.
-                    known.release_left(to, &entry_id);
-                }
-                Some(first) => {
-                    // Chained move (A -> B -> C, or return to intermediate A -> B -> C -> B):
-                    // release any stale reservation of `entry_id` at `to`, preserve `from` in
-                    // `left`, and record `to -> entry_id` in `moved_entries`.
-                    known.release_left(to, &entry_id);
-                    known.moved.insert(to.to_owned(), first);
-                    known.moved_entries.insert(to.to_owned(), entry_id.clone());
-                    known.reserve_left(from, entry_id);
-                }
-                None => {
-                    // First move (A -> B): record `from` as departed with its entry id.
-                    known.release_left(to, &entry_id);
-                    known.moved.insert(to.to_owned(), from.to_owned());
-                    known.moved_entries.insert(to.to_owned(), entry_id.clone());
-                    known.reserve_left(from, entry_id);
-                }
-            }
-            known.unkept = true;
         }
         if let Some(since) = known.following.remove(from) {
             known.following.insert(to.to_owned(), since);
@@ -1136,6 +1169,11 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
             known.mark = Some(told.mark);
             let moved = known.placed != told.placed;
             known.placed = told.placed;
+            if !known.left.is_empty() {
+                let left_was = known.left.clone();
+                known.release_settled_left();
+                return moved || known.left != left_was;
+            }
             return moved;
         }
         let remote_live_entries: HashSet<String> =
@@ -2304,6 +2342,104 @@ mod focus_due_tests {
                 && outage_reserved.contains(&"b.md".to_owned()),
             "gone(B) during graph outage must still reserve both A and B from moved_entries"
         );
+
+        // Chained rename during graph outage (`A -> B -> C`, outage clears `files`, then `C -> B`):
+        // must update pending destination from C to B via `moved_entries` so recovering with `{B: X}`
+        // settles at B instead of moving X back to C.
+        forget(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000050".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&restart_vault, "a.md", "b.md");
+        renamed(&restart_vault, "b.md", "c.md");
+        with(&restart_vault.id, |known| {
+            known.files.clear();
+        });
+        renamed(&restart_vault, "c.md", "b.md");
+        with(&restart_vault.id, |known| {
+            assert_eq!(
+                known.moved.get("b.md").map(String::as_str),
+                Some("a.md"),
+                "chained rename during outage must retarget pending move to B"
+            );
+            assert!(
+                !known.moved.contains_key("c.md"),
+                "old destination C must be removed during outage retarget"
+            );
+            let remote_live = HashSet::from(["01JF0000000000000000000050".to_owned()]);
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000050".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            assert_eq!(
+                known.files.get("b.md").map(|f| f.entry.as_str()),
+                Some("01JF0000000000000000000050"),
+                "recovering with B = X must keep X at B (not move back to C)"
+            );
+            assert!(!known.files.contains_key("c.md"));
+            assert!(known.moved.is_empty());
+            assert!(known.moved_entries.is_empty());
+            assert!(known.left.is_empty());
+        });
+
+        // Returning to an already-observed intermediate path (`A -> B -> C`, drive reports `{B: X}`
+        // so `moved = {C: B}`, then `C -> B` takes round-trip branch): must invalidate `mark` so
+        // next snapshot reconciles and clears `A` instead of leaving `A` reserved indefinitely.
+        forget(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.mark = Some("m1".to_owned());
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000060".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&restart_vault, "a.md", "b.md");
+        renamed(&restart_vault, "b.md", "c.md");
+        with(&restart_vault.id, |known| {
+            let remote_live = HashSet::from(["01JF0000000000000000000060".to_owned()]);
+            known.files.clear();
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000060".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            assert_eq!(known.moved.get("c.md").map(String::as_str), Some("b.md"));
+        });
+        renamed(&restart_vault, "c.md", "b.md");
+        with(&restart_vault.id, |known| {
+            assert!(
+                known.mark.is_none(),
+                "round-trip with remaining reservation A must invalidate mark to force reconciliation"
+            );
+            let live = HashSet::from(["01JF0000000000000000000060".to_owned()]);
+            known.reconcile_left(&live);
+            assert!(
+                known.left.is_empty(),
+                "reconciling settled B = X must clear remaining reservation A"
+            );
+        });
 
         // Rename followed by deletion (`A -> B`, then `gone_many(B)`) preserves BOTH `A` and `B`
         // across an intervening snapshot `{A: X}`, and clears both once `X` disappears from drive.
