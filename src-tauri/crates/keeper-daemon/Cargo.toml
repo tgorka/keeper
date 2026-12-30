@@ -137,10 +137,16 @@ ts-rs = { workspace = true }
 # keeperd's keychain port and keeper's window's (story E05 S1, D-2 as the
 # security review amended it): one rule over the Secret Service and keyutils.
 [target.'cfg(target_os = "linux")'.dependencies]
+dbus = { workspace = true }
 dbus-secret-service = { workspace = true }
 # The one keychain rule of keeper's window and keeperd (`src/linux_secrets.rs`,
 # E05 S1 security review): the Secret Service, and keyutils beside it.
 keyring = { workspace = true, features = ["linux-native"] }
+# Linux open-file probe for `keeper-files` (Story 0.5, E00-REQ-11):
+# `fcntl(F_SETLEASE, F_WRLCK/F_UNLCK)` and `sigaction(SIGIO, SIG_IGN)`,
+# reached only from `linux_open_probe.rs` with audited function-level
+# `#[allow(unsafe_code)]` entries in `docs/constraints-and-limitations.md`.
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true }

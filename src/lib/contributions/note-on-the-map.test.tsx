@@ -17,7 +17,9 @@ const ipc = vi.hoisted(() => ({
 }));
 const tray = vi.hoisted(() => ({ tell: (_: unknown) => {} }));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async (_event: string, hear: (event: { payload: unknown }) => void) => {
+  listen: vi.fn(async (event: string, hear: (event: { payload: unknown }) => void) => {
+    // The vaults are listened for as well: the tray has its own event.
+    if (event !== "keeper://notes-open-note") return () => {};
     tray.tell = (payload) => hear({ payload });
     return () => {};
   }),

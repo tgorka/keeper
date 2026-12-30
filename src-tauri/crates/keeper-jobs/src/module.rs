@@ -117,6 +117,11 @@ fn code_of(error: &JobsError) -> (String, String) {
         JobsError::Invalid(refusal) => (refusal.code().to_owned(), error.to_string()),
         JobsError::UnknownJob => ("unknown_job".to_owned(), UNKNOWN_JOB.to_owned()),
         JobsError::Storage(message) => ("storage".to_owned(), message.clone()),
+        JobsError::Replica(keeper_ports::ReplicaError::Remote { code, message, .. })
+            if code == keeper_private::BEHIND =>
+        {
+            (code.clone(), message.clone())
+        }
         JobsError::Replica(replica) => ("replica".to_owned(), replica.to_string()),
         JobsError::Refused { code, sentence } => (code.clone(), sentence.clone()),
         JobsError::Unheard => ("offline".to_owned(), error.to_string()),
@@ -188,7 +193,12 @@ fn object(value: Result<Value, serde_json::Error>) -> Result<Map<String, Value>,
 /// `jobs.ls`: each asked domain's view model; a domain whose list cannot be
 /// read is listed as its failure.
 pub fn ls(bindings: &[JobsBinding], input: &LsInput) -> Result<Value, OpError> {
-    ls_as(bindings, bindings, input)
+    ls_as(bindings, bindings, input, true)
+}
+
+fn is_behind(binding: &JobsBinding) -> bool {
+    let arrears = binding.jobs.source().replica.arrears();
+    arrears.behind || arrears.asking
 }
 
 /// [`ls`] of what of `bindings`' jobs `shown` has.
@@ -196,19 +206,43 @@ fn ls_as(
     bindings: &[JobsBinding],
     shown: &[JobsBinding],
     input: &LsInput,
+    local: bool,
 ) -> Result<Value, OpError> {
     let now = now_ms();
-    let errors = flush(&chosen(bindings, input.target.as_ref())?, now);
+    // Only flush domains that are not behind so a behind domain never leaks flush errors.
+    let to_flush: Vec<&JobsBinding> = chosen(bindings, input.target.as_ref())?
+        .into_iter()
+        .filter(|b| local || !is_behind(b))
+        .collect();
+    let errors = flush(&to_flush, now);
     let chosen = chosen(shown, input.target.as_ref())?;
+    let skip_behind = !local && chosen.len() > 1 && chosen.iter().any(|b| !is_behind(b));
+    let mut saw_behind = false;
+    let mut saw_healthy = false;
     let views: Vec<Value> = chosen
         .iter()
-        .map(|b| match b.jobs.view(now) {
-            Ok(vm) => serde_json::to_value(vm).unwrap_or_else(
-                |e| json!({"ok": false, "code": "client.error", "error": e.to_string()}),
-            ),
-            Err(error) => {
-                let (code, message) = code_of(&error);
-                json!({"ok": false, "code": code, "error": message})
+        .map(|b| {
+            if !local && (skip_behind || saw_behind || saw_healthy) && is_behind(b) {
+                return json!({
+                    "ok": false,
+                    "code": keeper_private::BEHIND,
+                    "error": keeper_private::BEHIND_SENTENCE,
+                });
+            }
+            match b.jobs.view(now) {
+                Ok(vm) => {
+                    saw_healthy = true;
+                    serde_json::to_value(vm).unwrap_or_else(
+                        |e| json!({"ok": false, "code": "client.error", "error": e.to_string()}),
+                    )
+                }
+                Err(error) => {
+                    let (code, message) = code_of(&error);
+                    if code == keeper_private::BEHIND {
+                        saw_behind = true;
+                    }
+                    json!({"ok": false, "code": code, "error": message})
+                }
             }
         })
         .collect();
@@ -218,12 +252,32 @@ fn ls_as(
 }
 
 /// The first asked domain that holds `job_id`, with what `found` made of it.
+/// A domain that is still fetching does not prevent checking other healthy
+/// domains; if none holds `job_id`, the deferred error is returned instead of
+/// `UnknownJob`.
 fn find<T>(
     chosen: &[&JobsBinding],
     job_id: &str,
+    local: bool,
     found: impl Fn(&Jobs) -> Result<T, JobsError>,
 ) -> Result<(String, T), OpError> {
+    let skip_behind = !local && chosen.len() > 1 && chosen.iter().any(|b| !is_behind(b));
+    let mut deferred: Option<OpError> = None;
     for b in chosen {
+        if !local
+            && (skip_behind
+                || deferred
+                    .as_ref()
+                    .is_some_and(|e| e.reason == keeper_private::BEHIND))
+            && is_behind(b)
+        {
+            deferred = Some(OpError::new(
+                ErrorCode::Unavailable,
+                keeper_private::BEHIND,
+                keeper_private::BEHIND_SENTENCE,
+            ));
+            continue;
+        }
         match b.jobs.show(job_id) {
             Ok(_) => {
                 return found(&b.jobs)
@@ -231,15 +285,20 @@ fn find<T>(
                     .map_err(|e| op_error(&e))
             }
             Err(JobsError::UnknownJob) => {}
-            Err(error) => return Err(op_error(&error)),
+            Err(error) => {
+                let mapped = op_error(&error);
+                if deferred.is_none() || mapped.reason == keeper_private::BEHIND {
+                    deferred = Some(mapped);
+                }
+            }
         }
     }
-    Err(unknown_job())
+    Err(deferred.unwrap_or_else(unknown_job))
 }
 
 /// `jobs.show`: the job, from the first asked domain that holds it.
 pub fn show(bindings: &[JobsBinding], input: &JobIdInput) -> Result<Value, OpError> {
-    show_as(bindings, bindings, input)
+    show_as(bindings, bindings, input, true)
 }
 
 /// [`show`] of a job `shown` has.
@@ -247,10 +306,18 @@ fn show_as(
     bindings: &[JobsBinding],
     shown: &[JobsBinding],
     input: &JobIdInput,
+    local: bool,
 ) -> Result<Value, OpError> {
-    let errors = flush(&chosen(bindings, input.target.as_ref())?, now_ms());
+    let now = now_ms();
+    let to_flush: Vec<&JobsBinding> = chosen(bindings, input.target.as_ref())?
+        .into_iter()
+        .filter(|b| local || !is_behind(b))
+        .collect();
+    let errors = flush(&to_flush, now);
     let chosen = chosen(shown, input.target.as_ref())?;
-    let (domain, detail) = find(&chosen, &input.job_id, |jobs| jobs.show(&input.job_id))?;
+    let (domain, detail) = find(&chosen, &input.job_id, local, |jobs| {
+        jobs.show(&input.job_id)
+    })?;
     let mut answer = Map::new();
     answer.insert("domain".to_owned(), Value::String(domain));
     answer.insert(
@@ -295,7 +362,7 @@ pub fn cancel(bindings: &[JobsBinding], input: &JobIdInput) -> Result<Value, OpE
     let chosen = chosen(bindings, input.target.as_ref())?;
     let now = now_ms();
     let errors = flush(&chosen, now);
-    let (domain, sent) = find(&chosen, &input.job_id, |jobs| {
+    let (domain, sent) = find(&chosen, &input.job_id, true, |jobs| {
         jobs.cancel(&input.job_id, now)
     })?;
     sent_answer(&domain, &sent, errors)
@@ -327,16 +394,18 @@ impl Module for JobsModule {
         bindings.read(
             "jobs.ls",
             move |context: CallContext<Read>, input: LsInput| {
+                let local = context.caller().is_local();
                 let (held, shown) = (Arc::clone(&held), read_by(context.caller()));
-                async move { blocking(&held, move |b| ls_as(b, &shown, &input)).await }
+                async move { blocking(&held, move |b| ls_as(b, &shown, &input, local)).await }
             },
         );
         let (held, read_by) = (Arc::clone(&self.bindings), self.read_by());
         bindings.read(
             "jobs.show",
             move |context: CallContext<Read>, input: JobIdInput| {
+                let local = context.caller().is_local();
                 let (held, shown) = (Arc::clone(&held), read_by(context.caller()));
-                async move { blocking(&held, move |b| show_as(b, &shown, &input)).await }
+                async move { blocking(&held, move |b| show_as(b, &shown, &input, local)).await }
             },
         );
         let held = Arc::clone(&self.bindings);

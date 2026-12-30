@@ -11,12 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use keeper_accounts_api::Role;
-use keeper_files::local::Probes;
+use keeper_files::local::{PendingRow, Probes, Row, Seen};
+use keeper_files::readonly::Writes;
+use keeper_files::sync_view::{LinkFacts, SyncLink, ARRIVING_SENTENCE};
 use keeper_files::writeback::{
-    WriteBack, WriteBackProblem, WriteBackReport, CASE_SENTENCE, FOREIGN_SENTENCE, PAUSED_SENTENCE,
-    UNSPELLABLE_SENTENCE,
+    WriteBack, WriteBackProblem, WriteBackReport, CASE_SENTENCE, FOREIGN_SENTENCE,
+    LIST_ARRIVING_SENTENCE, LIST_UNAVAILABLE_SENTENCE, PAUSED_SENTENCE, UNSPELLABLE_SENTENCE,
 };
-use keeper_files::{Files, Layout, Target};
+use keeper_files::{Files, FilesError, Layout, Target};
+use keeper_files_api::local::ReleaseMode;
 use keeper_files_api::roles::DriveRoles;
 use keeper_files_api::rows::{Lifecycle, Operation};
 use keeper_files_api::CHANGE_LIMIT;
@@ -3598,6 +3601,413 @@ fn s1193_n4_a_delete_held_for_an_unknown_open_state_is_named() {
     assert!(problems(&reports, DRIVE).is_empty(), "and the line with it");
 }
 
+/// Story 0.5 (`E00-REQ-12`): when a remotely deleted file stays on disk only
+/// because the probe answers `Unknown`, `remove_deleted_here` removes it on
+/// explicit user request, prunes emptied deleted folders, and clears the
+/// cached `WriteBackVm` line; it still refuses when the file is `Open`, when
+/// local bytes changed, when the entry is still `Live`, or on bad paths.
+#[test]
+fn s05_remove_deleted_here_overrides_open_unknown_and_guards_invariants() {
+    let (world, notes, sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    // 1. Live entry is never removed by `remove_deleted_here`.
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("live entry returns false"),
+        "a live entry must not be removed"
+    );
+    assert!(b.path("notes/sub/d.md").exists());
+
+    // 2. Traversal and empty paths are refused by `keeper-paths`.
+    assert!(matches!(
+        b.files.remove_deleted_here(DRIVE, "../escape.md"),
+        Err(keeper_files::FilesError::PathRefused(_))
+    ));
+    assert!(matches!(
+        b.files.remove_deleted_here(DRIVE, ""),
+        Err(keeper_files::FilesError::PathRefused(_))
+    ));
+
+    // Delete the file and its enclosing folders on A, then sync B under OpenUnknown.
+    fs::remove_dir_all(a.path("notes")).expect("a deletes notes/sub/d.md and parents");
+    for _ in 0..3 {
+        let _ = settle(&a, &mut wb_a);
+    }
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Deleted
+    );
+    assert_eq!(
+        world.server.entry(&notes).expect("notes").lifecycle,
+        Lifecycle::Deleted
+    );
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let reports = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held under OpenUnknown");
+    assert!(problems(&reports, DRIVE)
+        .contains(&("notes/sub/d.md".to_owned(), WriteBackProblem::OpenUnknown)));
+
+    // 3. Definitively Open is still refused even on explicit user override.
+    b.knobs.unknown.store(false, Ordering::SeqCst);
+    b.knobs.open.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(
+            b.files.remove_deleted_here(DRIVE, "notes/sub/d.md"),
+            Err(keeper_files::FilesError::Open(ref p)) if p == "notes/sub/d.md"
+        ),
+        "must refuse Open"
+    );
+    assert!(b.path("notes/sub/d.md").exists(), "open file stays on disk");
+    b.knobs.open.store(false, Ordering::SeqCst);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    // 4. Explicit override under OpenUnknown removes `notes/sub/d.md`, prunes its
+    // now-empty deleted parent `notes/sub`, leaves sibling `notes/keep.md` (also
+    // held under OpenUnknown) untouched, and clears only its own card line.
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("remove under OpenUnknown"),
+        "expected removal"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+    assert!(!b.path("notes/sub").exists(), "emptied deleted sub pruned");
+    assert!(
+        b.path("notes/keep.md").exists(),
+        "sibling OpenUnknown file stays until explicitly removed"
+    );
+    let cards = wb_b.cards();
+    let open_unknown_paths = || {
+        cards
+            .lock()
+            .expect("cards")
+            .get(DRIVE)
+            .map(|card| {
+                card.problems
+                    .iter()
+                    .filter(|p| p.problem == WriteBackProblem::OpenUnknown)
+                    .map(|p| p.path.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    keeper_files::writeback::clear_open_unknown(&cards, DRIVE, "notes/sub/d.md");
+    assert_eq!(
+        open_unknown_paths(),
+        vec!["notes/keep.md".to_owned()],
+        "clear_open_unknown clears only the requested path"
+    );
+
+    // Removing the last held sibling prunes `notes` and clears the card completely.
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/keep.md")
+            .expect("remove sibling under OpenUnknown"),
+        "expected sibling removal"
+    );
+    assert!(!b.path("notes/keep.md").exists(), "sibling removed");
+    assert!(!b.path("notes").exists(), "emptied deleted notes pruned");
+    keeper_files::writeback::clear_open_unknown(&cards, DRIVE, "notes/keep.md");
+    assert!(
+        open_unknown_paths().is_empty(),
+        "OpenUnknown lines cleared from cached WriteBackVm immediately"
+    );
+    // Idempotent once gone.
+    assert!(!b
+        .files
+        .remove_deleted_here(DRIVE, "notes/sub/d.md")
+        .expect("already removed returns false"));
+}
+
+/// Story 0.5: `remove_deleted_here` never deletes a file whose local bytes were
+/// edited after it was seen (a local edit beats a remote delete).
+#[test]
+fn s05_remove_deleted_here_keeps_locally_modified_file() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    fs::remove_file(a.path("notes/sub/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists());
+
+    // Person edits the file locally before clicking "Remove it here".
+    fs::write(b.path("notes/sub/d.md"), b"person edited this locally").expect("local edit");
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("refuse modified without error"),
+        "modified local file must not be removed"
+    );
+    assert_eq!(
+        fs::read(b.path("notes/sub/d.md")).expect("read edited"),
+        b"person edited this locally"
+    );
+}
+
+/// Story 0.5: deleting a file and recreating a live entry at the same path on
+/// the server while the older deleted `seen` row remains must never allow
+/// `remove_deleted_here` to remove the file.
+#[test]
+fn s05_remove_deleted_here_refuses_when_recreated_on_server_while_old_seen_remains() {
+    let (world, _notes, sub, id1) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    delete_on_server(&world, &id1);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held under OpenUnknown");
+    assert!(
+        b.files.local_store().seen(&id1).expect("seen").is_some(),
+        "old deleted seen row remains"
+    );
+
+    // Server recreates a new live entry at the same path while old `seen(id1)` remains.
+    let _id2 = world.file(&sub, "d.md", b"recreated on server");
+    b.replica.pull();
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("recreated live entry returns false"),
+        "must refuse when a live entry now occupies the path"
+    );
+    assert!(b.path("notes/sub/d.md").exists(), "file stays on disk");
+}
+
+/// Story 0.5 regression: when an older deleted `seen` row (`E1`) still shares
+/// `path` with a newer deleted `seen` row (`E2`) held under `OpenUnknown`,
+/// `remove_deleted_here` must match `E2` against the disk file instead of
+/// stopping at `E1` and returning `Ok(false)`.
+#[test]
+fn s05_remove_deleted_here_picks_matching_seen_when_older_deleted_seen_shares_path() {
+    let (world, _notes, _sub, id1) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    // 1. Delete `E1` on server; `b` holds it under OpenUnknown, keeping `seen(E1)`.
+    delete_on_server(&world, &id1);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "E1 held under OpenUnknown"
+    );
+
+    // 2. Recreate at the same path by editing locally so `b` uploads `E2` and
+    // records `seen(E2)` while `seen(E1)` stays in `seen` (disk was never absent).
+    fs::write(b.path("notes/sub/d.md"), b"second incarnation at same path").expect("recreate");
+    let _ = settle(&b, &mut wb_b);
+    let id2 = live_named(&world, "d.md")
+        .into_iter()
+        .next()
+        .expect("recreated E2")
+        .id;
+    assert_ne!(id1, id2);
+    assert!(
+        b.files.local_store().seen(&id1).expect("seen E1").is_some(),
+        "older deleted seen row E1 remains at the same path"
+    );
+    assert!(
+        b.files.local_store().seen(&id2).expect("seen E2").is_some(),
+        "newer seen row E2 recorded at the same path"
+    );
+
+    // 3. Delete `E2` on server; `b` holds `E2` under OpenUnknown.
+    delete_on_server(&world, &id2);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "E2 held under OpenUnknown"
+    );
+    assert!(problems(&reports, DRIVE)
+        .contains(&("notes/sub/d.md".to_owned(), WriteBackProblem::OpenUnknown)));
+
+    // 4. `remove_deleted_here` skips stale `E1`, matches `E2`, and removes disk file.
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("remove E2 despite stale E1"),
+        "expected removal of E2 even when older deleted E1 shares the path"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        problems(&reports, DRIVE).is_empty(),
+        "no OpenUnknown problem remains after reconcile"
+    );
+}
+
+/// Story 0.5 + Story 0.1: `remove_deleted_here` refuses while an entry is still
+/// in `unsure` (post-stop unwalked) or in `held`, and succeeds once cleared.
+#[test]
+fn s05_remove_deleted_here_refuses_unsure_and_held_entries() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    delete_on_server(&world, &id);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held under OpenUnknown");
+
+    // 1. Simulate a Story 0.1 unclean stop so reopening populates `unsure` + `unwalked`.
+    let Device {
+        replica,
+        files,
+        state,
+        folder,
+        knobs,
+        client,
+    } = b;
+    drop(files);
+    let db_path = Layout::under(state.path()).local_db;
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open local db");
+        conn.execute_batch(
+            "DELETE FROM meta WHERE key IN ('ended_whole', 'ending');
+             INSERT OR REPLACE INTO meta (key, value) VALUES ('run', 'prior-boot-id');",
+        )
+        .expect("simulate unclean stop");
+    }
+    let b = open(&world, replica, state, folder, knobs, &client);
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open local db");
+        let unsure_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM unsure WHERE path = 'notes/sub/d.md'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count unsure");
+        assert_eq!(unsure_count, 1, "unclean stop must populate unsure");
+    }
+
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("unsure entry returns false"),
+        "must refuse an entry still in unsure after an unclean stop"
+    );
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "unsure file stays on disk"
+    );
+
+    // 2. Clear `unsure`/`unwalked` and place a `held` row for the entry: still refused.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open local db");
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO held
+                (server, domain, drive, path, entry_id, why, content_id, size_bytes, mtime_ns, inode, failed)
+             SELECT server, domain, drive, path, entry_id, '\"differs\"', content_id, size_bytes, mtime_ns, inode, NULL
+             FROM seen WHERE path = 'notes/sub/d.md';
+             DELETE FROM unsure;
+             DELETE FROM unwalked;",
+        )
+        .expect("seed held row");
+    }
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("held entry returns false"),
+        "must refuse an entry held after a stop"
+    );
+    assert!(b.path("notes/sub/d.md").exists(), "held file stays on disk");
+
+    // 3. Positive control: once `held` is cleared, the exact same file is removable.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open local db");
+        conn.execute_batch("DELETE FROM held;")
+            .expect("clear held row");
+    }
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("removable once unsure and held are cleared"),
+        "expected removal once neither unsure nor held"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+}
+
+/// Story 0.5 + #1063: `remove_deleted_here` returns `Ok(false)` and leaves the
+/// local file untouched whenever the drive's file list is revoked or partial
+/// (`awaits_file_list == true`), and succeeds once the list is whole again.
+#[test]
+fn s05_remove_deleted_here_refuses_while_drive_file_list_is_revoked_or_partial() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+
+    delete_on_server(&world, &id);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held under OpenUnknown");
+
+    let unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+
+    // 1. Revoked drive file list: refuse without touching disk.
+    b.replica.revoke(unit.clone());
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("revoked list returns false"),
+        "must refuse when drive file list is revoked"
+    );
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "file stays on disk while drive list is revoked"
+    );
+
+    // 2. Partial (still arriving in parts) drive file list: refuse without touching disk.
+    b.replica.come_in_parts(&unit, false);
+    assert!(
+        !b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("partial list returns false"),
+        "must refuse when drive file list is partial"
+    );
+    assert!(
+        b.path("notes/sub/d.md").exists(),
+        "file stays on disk while drive list is partial"
+    );
+
+    // 3. Positive control: once the list is whole again, removal succeeds.
+    b.replica.come_in_parts(&unit, true);
+    b.replica.pull();
+    assert!(
+        b.files
+            .remove_deleted_here(DRIVE, "notes/sub/d.md")
+            .expect("removable once drive list is whole"),
+        "expected removal once drive list is whole again"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "file removed");
+}
+
 /// What Finder writes: a `.DS_Store` (`\0\0\0\x01Bud1`…), an AppleDouble
 /// (`00 05 16 07`…) and an empty folder icon `Icon\r`.
 const DS_STORE: &[u8] = b"\x00\x00\x00\x01Bud1\x00\x00\x10\x00finder";
@@ -5260,4 +5670,710 @@ fn a_rule_follows_capitals_and_means_what_it_meant() {
     dev.files.set_roles(DRIVE, &roles).expect("the person's");
     come_round(&dev, &mut wb);
     assert_eq!(role(&dev).as_deref(), Some("Notes"));
+}
+
+/// What the drive holds live, by name, and how many entries it ever held.
+fn on_the_server(world: &World) -> (Vec<String>, usize) {
+    let entries = world.server.entries();
+    let live = entries.iter().filter(|e| e.lifecycle == Lifecycle::Live);
+    let mut live: Vec<String> = live.map(|e| e.name.clone()).collect();
+    live.sort();
+    (live, entries.len())
+}
+
+/// A server that takes a drive's list away, for a moment and wrongly, or gives it back in parts, has
+/// said nothing of the files on the disk: none is new, changed or gone by such a list. What the person
+/// did meanwhile goes up once the list is whole.
+#[test]
+fn a_list_that_was_taken_away_or_comes_in_parts_sends_nothing() {
+    let parts = [
+        "id = parent_id",
+        "kind = 'dir'",
+        "kind = 'dir' OR rowid % 2 = 0",
+    ];
+    for part in parts {
+        let world = World::new();
+        for dir in ["a", "b", "c"] {
+            let parent = world.server.mkdir("owner", &world.root, dir);
+            for n in 0..4 {
+                let text = format!("{dir} {n}");
+                world.file(&parent, &format!("{dir}{n}.md"), text.as_bytes());
+            }
+        }
+        let dev = device(&world);
+        dev.files.set_pin_rules(DRIVE, &["**".to_owned()]).unwrap();
+        dev.files.on_round().unwrap();
+        let mut wb = wb();
+        settle(&dev, &mut wb);
+        let before = on_the_server(&world);
+        let unit = keeper_ports::Unit::of(
+            "files_drive",
+            &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+        );
+        let mut nothing_goes = |what: &str| {
+            for _ in 0..3 {
+                dev.knobs.advance(SETTLE * 3);
+                dev.files.on_round().unwrap();
+                let passes = settle(&dev, &mut wb);
+                assert_eq!(uploaded(&passes, DRIVE), Vec::<String>::new(), "{what}");
+            }
+            assert_eq!(on_the_server(&world), before, "{part}: {what}");
+            assert!(dev.files.pending().unwrap().is_empty(), "{part}: {what}");
+        };
+
+        dev.replica
+            .alter("CREATE TABLE had AS SELECT * FROM files_entries");
+        dev.replica.revoke(unit.clone());
+        dev.replica.alter("DELETE FROM files_entries");
+        nothing_goes("the list is gone");
+
+        fs::write(dev.path("a/a0.md"), b"written meanwhile").unwrap();
+        fs::write(dev.path("b/mine.md"), b"a new one").unwrap();
+        fs::remove_file(dev.path("c/c3.md")).unwrap();
+        nothing_goes("the list is gone, and the person works on");
+
+        dev.replica.come_in_parts(&unit, false);
+        dev.replica.alter(&format!(
+            "INSERT INTO files_entries SELECT * FROM had WHERE {part}"
+        ));
+        nothing_goes("a part of it is here");
+        assert_eq!(fs::read(dev.path("a/a0.md")).unwrap(), b"written meanwhile");
+        assert!(dev.path("b/b1.md").exists() && !dev.path("c/c3.md").exists());
+
+        dev.replica.come_in_parts(&unit, true);
+        dev.replica.pull();
+        for _ in 0..3 {
+            dev.knobs.advance(SETTLE * 3);
+            dev.files.on_round().unwrap();
+            settle(&dev, &mut wb);
+        }
+        let mut now = before.0.clone();
+        now.push("mine.md".to_owned());
+        now.retain(|name| name != "c3.md");
+        now.sort();
+        assert_eq!(on_the_server(&world), (now, before.1 + 1), "{part}: whole");
+        assert_eq!(world.live_with(&sha(b"written meanwhile")).len(), 1);
+    }
+}
+
+/// A revoked drive carrying path-prefixed pin rules (`"a/**"`), folder roles,
+/// and a due release schedule does not abort `write_back` or `on_round` for a
+/// healthy sibling drive, keeps its roles/rules intact, and does not mark
+/// `last_scheduled_ms` spent while skipped.
+#[test]
+fn a_revoked_drive_with_prefixed_rules_and_roles_does_not_abort_healthy_sibling() {
+    let world = World::new();
+    let dir_a = world.server.mkdir("owner", &world.root, "a");
+    let _ = world.file(&dir_a, "note.md", b"in a");
+    let other_root = world.server.create_drive("owner", OTHER);
+    let _ = world.file(&other_root, "keep.md", b"in other");
+
+    let dev = device(&world);
+    let other_folder = TempDir::new().expect("other folder");
+    dev.files.subscribe_drives().expect("subscribe");
+    dev.replica.pull();
+    dev.files
+        .set_folder(OTHER, other_folder.path())
+        .expect("bind other");
+    dev.files
+        .set_pin_rules(DRIVE, &["a/**".to_owned()])
+        .expect("prefixed rule");
+    let mut roles = DriveRoles::default();
+    roles.set("notes", "a").expect("role");
+    dev.files.set_roles(DRIVE, &roles).expect("set roles");
+    dev.files
+        .set_release_mode(
+            DRIVE,
+            Some(&ReleaseMode::Scheduled {
+                slot: "00:00".to_owned(),
+            }),
+        )
+        .expect("schedule");
+    let before_sched = T0 - 2 * 86_400_000;
+    dev.files
+        .local_store()
+        .set_last_scheduled(DRIVE, before_sched)
+        .expect("set last scheduled");
+
+    dev.files.on_round().expect("initial round");
+    let mut wb = wb();
+    settle(&dev, &mut wb);
+    // Reset `last_scheduled_ms` after the initial round so the next round sees it due.
+    dev.files
+        .local_store()
+        .set_last_scheduled(DRIVE, before_sched)
+        .expect("reset last scheduled");
+
+    // Revoke DRIVE and purge its rows; OTHER remains whole.
+    let drive_unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    let drive_key = keeper_files_api::ids::drive_key(DOMAIN, DRIVE);
+    dev.replica.revoke(drive_unit);
+    dev.replica.alter(&format!(
+        "DELETE FROM files_entries WHERE drive_key = '{drive_key}'"
+    ));
+
+    // Edit DRIVE locally and add a new file in healthy sibling OTHER.
+    fs::write(dev.path("a/note.md"), b"edited while revoked").expect("edit drive");
+    fs::write(other_folder.path().join("sibling.md"), b"healthy sibling").expect("write other");
+
+    for _ in 0..3 {
+        dev.knobs.advance(SETTLE * 3);
+        dev.files
+            .on_round()
+            .expect("revoked drive must not abort on_round");
+        let _ = settle(&dev, &mut wb);
+    }
+
+    // Healthy sibling OTHER synced cleanly.
+    assert_eq!(
+        world.live_with(&sha(b"healthy sibling")).len(),
+        1,
+        "healthy sibling drive still syncs"
+    );
+    // Revoked DRIVE sent nothing, kept its role/rules, and did not spend its schedule.
+    assert!(
+        world.live_with(&sha(b"edited while revoked")).is_empty(),
+        "revoked drive sent nothing"
+    );
+    assert_eq!(
+        dev.files.local_store().pin_rules(DRIVE).expect("rules"),
+        vec!["a/**".to_owned()]
+    );
+    assert_eq!(
+        dev.files.roles(DRIVE).expect("roles").get("notes"),
+        Some("a")
+    );
+    assert_eq!(
+        dev.files
+            .local_store()
+            .drive(DRIVE)
+            .expect("drive row")
+            .expect("present")
+            .last_scheduled_ms,
+        Some(before_sched),
+        "scheduled release must not mark last_scheduled_ms spent when skipped"
+    );
+}
+
+/// A drive subscribed explicitly outside `_syncular_windows` (e.g. after
+/// `hold_drive` replaces the window with another drive) still fails closed
+/// when revoked or arriving in parts.
+#[test]
+fn an_explicit_only_subscription_outside_windows_awaits_its_list() {
+    let world = World::new();
+    let dir_a = world.server.mkdir("owner", &world.root, "a");
+    let _ = world.file(&dir_a, "f.md", b"initial");
+    let _ = world.server.create_drive("owner", OTHER);
+
+    let dev = device(&world);
+    dev.files.subscribe_drives().expect("subscribe");
+    dev.replica.pull();
+    dev.files
+        .set_pin_rules(DRIVE, &["**".to_owned()])
+        .expect("rules");
+    dev.files.on_round().expect("round");
+    let mut wb = wb();
+    settle(&dev, &mut wb);
+
+    // Replace the files_drive window with OTHER only; DRIVE remains explicit-only
+    // in `_syncular_units` and absent from `_syncular_windows`.
+    dev.files.hold_drive(OTHER).expect("hold other");
+    dev.replica.pull();
+    let drive_key = keeper_files_api::ids::drive_key(DOMAIN, DRIVE);
+    let window = dev
+        .replica
+        .window_state(&keeper_ports::WindowBase::along(
+            keeper_files::DRIVE_VARIABLE,
+        ))
+        .expect("window_state");
+    assert!(
+        !window.units.contains(&drive_key),
+        "DRIVE must be absent from _syncular_windows"
+    );
+    let before = on_the_server(&world);
+
+    let drive_unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    dev.replica
+        .alter("CREATE TABLE had_explicit AS SELECT * FROM files_entries");
+    dev.replica.revoke(drive_unit.clone());
+    dev.replica.alter("DELETE FROM files_entries");
+
+    fs::write(dev.path("a/new.md"), b"new while explicit revoked").expect("new");
+    fs::write(dev.path("a/f.md"), b"edited while explicit revoked").expect("edit");
+
+    for _ in 0..3 {
+        dev.knobs.advance(SETTLE * 3);
+        dev.files.on_round().expect("on_round");
+        let passes = settle(&dev, &mut wb);
+        assert!(uploaded(&passes, DRIVE).is_empty());
+    }
+    assert_eq!(
+        on_the_server(&world),
+        before,
+        "explicit-only revoked drive sends nothing"
+    );
+
+    // Partial arrival outside `_syncular_windows` also sends nothing.
+    dev.replica.come_in_parts(&drive_unit, false);
+    dev.replica
+        .alter("INSERT INTO files_entries SELECT * FROM had_explicit WHERE kind = 'dir'");
+    for _ in 0..3 {
+        dev.knobs.advance(SETTLE * 3);
+        dev.files.on_round().expect("on_round partial");
+        let passes = settle(&dev, &mut wb);
+        assert!(uploaded(&passes, DRIVE).is_empty());
+    }
+    assert_eq!(
+        on_the_server(&world),
+        before,
+        "explicit-only partial drive sends nothing"
+    );
+}
+
+/// Moving a file from a listed drive into an unlisted (revoked or partial)
+/// bound drive on the same volume sends zero `Delete` operations for the listed
+/// drive, while new files in the listed drive still upload.
+#[test]
+fn a_cross_drive_move_into_an_unlisted_drive_sends_no_delete() {
+    for partial in [false, true] {
+        let world = World::new();
+        let report_id = world.file(&world.root, "report.md", b"important report");
+        let _other_root = world.server.create_drive("owner", OTHER);
+
+        let dev = device(&world);
+        // Place OTHER's folder on the same temp filesystem/volume as DRIVE.
+        let other_folder = TempDir::new().expect("other folder");
+        dev.files.subscribe_drives().expect("subscribe");
+        dev.replica.pull();
+        dev.files
+            .set_folder(OTHER, other_folder.path())
+            .expect("bind other");
+        dev.files
+            .materialize(&at("report.md"), &mut |_| {})
+            .expect("materialize report");
+        let mut wb = wb();
+        settle(&dev, &mut wb);
+        assert!(dev.path("report.md").is_file());
+
+        let other_unit = keeper_ports::Unit::of(
+            keeper_files::DRIVE_VARIABLE,
+            &keeper_files_api::ids::drive_key(DOMAIN, OTHER),
+        );
+        let other_key = keeper_files_api::ids::drive_key(DOMAIN, OTHER);
+        if partial {
+            dev.replica.come_in_parts(&other_unit, false);
+        } else {
+            dev.replica.revoke(other_unit.clone());
+        }
+        dev.replica.alter(&format!(
+            "DELETE FROM files_entries WHERE drive_key = '{other_key}'"
+        ));
+
+        let events_before = world.server.events().len();
+        // Move report.md from listed DRIVE into unlisted OTHER, and add a new file in DRIVE.
+        fs::rename(dev.path("report.md"), other_folder.path().join("report.md"))
+            .expect("cross-drive move");
+        fs::write(dev.path("fresh.md"), b"still uploads").expect("fresh");
+
+        for _ in 0..3 {
+            dev.knobs.advance(SETTLE * 3);
+            let _ = settle(&dev, &mut wb);
+        }
+
+        // Zero Delete ops were sent; report.md stays live on server.
+        let events_after = world.server.events();
+        let deletes: Vec<_> = events_after[events_before..]
+            .iter()
+            .flat_map(|(_, ops)| ops.iter())
+            .filter(|op| op.operation == Operation::Delete)
+            .collect();
+        assert!(
+            deletes.is_empty(),
+            "partial={partial}: must not delete report.md while OTHER awaits its list"
+        );
+        assert_eq!(
+            world.server.entry(&report_id).expect("entry").lifecycle,
+            Lifecycle::Live,
+            "partial={partial}: report.md stays live"
+        );
+        assert_eq!(
+            world.live_with(&sha(b"still uploads")).len(),
+            1,
+            "partial={partial}: listed drive still uploads new files"
+        );
+
+        // Once OTHER's list becomes whole, the move completes cleanly preserving the entry id.
+        dev.replica.come_in_parts(&other_unit, true);
+        dev.replica.pull();
+        for _ in 0..3 {
+            dev.knobs.advance(SETTLE * 3);
+            let _ = settle(&dev, &mut wb);
+        }
+        let moved = world.server.entry(&report_id).expect("entry after move");
+        assert_eq!(moved.lifecycle, Lifecycle::Live, "partial={partial}");
+        assert_eq!(moved.drive_key, other_key, "partial={partial}");
+    }
+}
+
+/// A queued `Replace` put hitting a conflict waits cleanly while the drive's
+/// list is partial or revoked (zero conflict copy or duplicate), and
+/// `forget_what_is_over` preserves `seen` & `materialized` rows for a created
+/// entry whose parent arrived before the entry itself.
+#[test]
+fn queued_replace_conflict_and_forget_what_is_over_wait_for_whole_list() {
+    let world = World::new();
+    let dir_a = world.server.mkdir("owner", &world.root, "a");
+    let a_id = world.file(&dir_a, "doc.md", b"v1");
+
+    let dev = device(&world);
+    dev.files
+        .set_pin_rules(DRIVE, &["**".to_owned()])
+        .expect("rules");
+    dev.files.on_round().expect("initial");
+    let mut wb = wb();
+    settle(&dev, &mut wb);
+    let seen_before = dev
+        .files
+        .local_store()
+        .seen(&a_id)
+        .expect("seen")
+        .expect("present");
+    let row_before = dev
+        .files
+        .local_store()
+        .row(&a_id)
+        .expect("row")
+        .expect("present");
+
+    // Go offline and queue a Replace put for a/doc.md; meanwhile another device
+    // updates a/doc.md on the server so flushing will trigger Outcome::Conflict.
+    let local_edit = dev.state.path().join("queued-edit.md");
+    fs::write(&local_edit, b"local offline edit").expect("write");
+    dev.replica.set_online(false);
+    let offline = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        None,
+        &Layout::under(dev.state.path()),
+    )
+    .expect("offline files");
+    offline
+        .put(&local_edit, &at("a/doc.md"), &mut |_| {})
+        .expect("queue replace");
+    drop(offline);
+    assert_eq!(dev.files.pending().expect("pending").len(), 1);
+
+    let remote_cid = world.store.seed(b"remote update");
+    world.server.replace_file("owner", &a_id, &remote_cid, 13);
+
+    // Come back online, but with a partial list (directories only, file row absent).
+    dev.replica.set_online(true);
+    let unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    dev.replica.come_in_parts(&unit, false);
+    dev.replica
+        .alter("DELETE FROM files_entries WHERE kind = 'file'");
+
+    let entries_before = world.server.entries().len();
+    // Direct `put` to Target::Path while partial must also fail closed with NoFileList.
+    let direct_put = dev.files.put(&local_edit, &at("a/doc.md"), &mut |_| {});
+    assert!(
+        matches!(direct_put, Err(FilesError::NoFileList(_))),
+        "partial direct put must fail closed, got {direct_put:?}"
+    );
+    let _ = dev.files.flush().expect("flush skips awaiting drive");
+    dev.files.on_round().expect("on_round skips awaiting drive");
+    let _ = settle(&dev, &mut wb);
+
+    // Put remains queued, zero duplicate or conflict copy created, seen & row intact.
+    assert_eq!(dev.files.pending().expect("still queued").len(), 1);
+    assert_eq!(world.server.entries().len(), entries_before);
+    assert_eq!(
+        dev.files.local_store().seen(&a_id).expect("seen"),
+        Some(seen_before)
+    );
+    assert_eq!(
+        dev.files.local_store().row(&a_id).expect("row"),
+        Some(row_before)
+    );
+
+    // Also prove `forget_what_is_over` does NOT drop `seen`/`materialized` for an
+    // unarrived newly-created entry when its parent dir is present in a partial list.
+    let created_id = ulid::Ulid::new().to_string();
+    let generation = dev
+        .files
+        .local_store()
+        .folder_generation(DRIVE)
+        .expect("gen")
+        .expect("bound");
+    dev.files
+        .local_store()
+        .set_seen(
+            &Seen {
+                entry_id: created_id.clone(),
+                drive: DRIVE.to_owned(),
+                path: "a/unarrived.md".to_owned(),
+                content_id: sha(b"created"),
+                size: 7,
+                mtime_ns: 1,
+                inode: 1,
+            },
+            &generation,
+        )
+        .expect("set seen");
+    dev.files
+        .local_store()
+        .upsert(&Row {
+            entry_id: created_id.clone(),
+            drive: DRIVE.to_owned(),
+            content_id: sha(b"created"),
+            revision: "1".to_owned(),
+            at_ms: T0,
+            last_used_ms: Some(T0),
+            synced_at_ms: Some(T0),
+            local_origin: true,
+            pinned: false,
+            release_at_ms: None,
+            size_bytes: Some(7),
+            fetch_tmp: None,
+            fetch_done: None,
+        })
+        .expect("upsert row");
+    dev.files
+        .local_store()
+        .upsert_pending(&PendingRow {
+            request_id: "req-finished-not-in-queue".to_owned(),
+            entry_id: Some(created_id.clone()),
+            parent_id: Some(dir_a.clone()),
+            name: Some("unarrived.md".to_owned()),
+            base_revision: None,
+            content_id: sha(b"created"),
+            uploaded_at_ms: Some(T0),
+            outcome: Some("accepted".to_owned()),
+        })
+        .expect("upsert pending");
+
+    // `on_round` calls `flush_for_sync` -> `forget_what_is_over`.
+    dev.files.on_round().expect("on_round partial");
+    assert!(
+        dev.files
+            .local_store()
+            .seen(&created_id)
+            .expect("seen")
+            .is_some(),
+        "forget_what_is_over must preserve seen while list is partial"
+    );
+    assert!(
+        dev.files
+            .local_store()
+            .row(&created_id)
+            .expect("row")
+            .is_some(),
+        "forget_what_is_over must preserve materialized row while list is partial"
+    );
+
+    // Once the list is whole again, flushing resolves the queued Replace conflict
+    // cleanly as a conflict copy beside `doc.md` (not a KeepLocal duplicate).
+    dev.replica.come_in_parts(&unit, true);
+    dev.replica.pull();
+    let reports = dev.files.flush().expect("flush after whole list");
+    assert!(
+        reports
+            .iter()
+            .any(|r| matches!(r.outcome, keeper_files::PutOutcome::ConflictCopy { .. })),
+        "expected ConflictCopy after whole list returns, got {reports:?}"
+    );
+    assert!(dev.files.pending().expect("queue drained").is_empty());
+}
+
+/// A skipped drive replaces any stale write-back card with an honest warning
+/// distinguishing revoked/unavailable vs arriving, surfaces in `sync_view`
+/// without escalating arriving drives into a warning or duplicate status line,
+/// and clears once the list is whole again.
+#[test]
+fn a_revoked_or_arriving_drive_sets_card_warning_clears_stale_and_shows_in_sync_view() {
+    let world = World::new();
+    let _ = world.file(&world.root, "ok.md", b"ok");
+    let dev = device(&world);
+    let mut wb = wb();
+    settle(&dev, &mut wb);
+
+    // Put a stale problem onto DRIVE's card (U+FFFD is refused by the contract).
+    let invalid_name = "bad\u{FFFD}.txt";
+    fs::write(dev.path(invalid_name), b"refused name").expect("refused name");
+    dev.knobs.advance(SETTLE * 3);
+    settle(&dev, &mut wb);
+    let cards = wb.cards();
+    assert!(
+        !cards
+            .lock()
+            .expect("cards")
+            .get(DRIVE)
+            .expect("stale card")
+            .problems
+            .is_empty(),
+        "stale problem present before revocation"
+    );
+
+    let connected = || LinkFacts {
+        link: SyncLink::Connected,
+        sentence: "Connected.".to_owned(),
+        outbox: 0,
+    };
+    let unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+
+    // 1. Revoked: stale problem cleared, warning set to LIST_UNAVAILABLE_SENTENCE.
+    dev.replica.revoke(unit.clone());
+    dev.replica.alter("DELETE FROM files_entries");
+    pass(&dev, &mut wb);
+    let revoked_card = cards
+        .lock()
+        .expect("cards")
+        .get(DRIVE)
+        .cloned()
+        .expect("revoked card");
+    assert_eq!(
+        revoked_card.warning.as_deref(),
+        Some(LIST_UNAVAILABLE_SENTENCE)
+    );
+    assert!(
+        revoked_card.problems.is_empty(),
+        "stale prior card must be replaced"
+    );
+
+    // Sync view shows the revoked warning both with the write-back card and without it.
+    let view_with_wb = dev
+        .files
+        .sync_view("Alpha", Some(Writes::Open), connected(), &|d| {
+            cards.lock().expect("cards").get(d).cloned()
+        })
+        .expect("sync_view with wb");
+    assert_eq!(view_with_wb.drives[0].arriving, None);
+    assert_eq!(
+        view_with_wb.drives[0]
+            .card
+            .write_back
+            .as_ref()
+            .and_then(|w| w.warning.as_deref()),
+        Some(LIST_UNAVAILABLE_SENTENCE)
+    );
+    let view_without_wb = dev
+        .files
+        .sync_view("Alpha", Some(Writes::Open), connected(), &|_| None)
+        .expect("sync_view without wb");
+    assert_eq!(view_without_wb.drives[0].arriving, None);
+    assert_eq!(
+        view_without_wb.drives[0].card.warning.as_deref(),
+        Some(LIST_UNAVAILABLE_SENTENCE)
+    );
+
+    // 2. Arriving in parts: distinct warning (LIST_ARRIVING_SENTENCE) and arriving status.
+    dev.replica.come_in_parts(&unit, false);
+    pass(&dev, &mut wb);
+    let arriving_card = cards
+        .lock()
+        .expect("cards")
+        .get(DRIVE)
+        .cloned()
+        .expect("arriving card");
+    assert_eq!(
+        arriving_card.warning.as_deref(),
+        Some(LIST_ARRIVING_SENTENCE)
+    );
+    assert_ne!(LIST_ARRIVING_SENTENCE, LIST_UNAVAILABLE_SENTENCE);
+    let view_arriving = dev
+        .files
+        .sync_view("Alpha", Some(Writes::Open), connected(), &|d| {
+            cards.lock().expect("cards").get(d).cloned()
+        })
+        .expect("sync_view arriving");
+    assert_eq!(
+        view_arriving.drives[0].arriving.as_deref(),
+        Some(ARRIVING_SENTENCE)
+    );
+    assert_eq!(
+        view_arriving.drives[0].card.warning, None,
+        "arriving drive must not surface a warning in sync_view"
+    );
+    assert_eq!(
+        view_arriving.drives[0]
+            .card
+            .write_back
+            .as_ref()
+            .and_then(|w| w.warning.as_deref()),
+        None,
+        "sync_view clears LIST_ARRIVING_SENTENCE so arrival shows as Receiving, not Not checked"
+    );
+
+    // 3. Whole again: warning clears.
+    fs::remove_file(dev.path(invalid_name)).expect("clean invalid");
+    dev.replica.come_in_parts(&unit, true);
+    dev.replica.pull();
+    settle(&dev, &mut wb);
+    let whole_card = cards
+        .lock()
+        .expect("cards")
+        .get(DRIVE)
+        .cloned()
+        .expect("whole card");
+    assert_eq!(whole_card.warning, None);
+}
+
+/// `Files::tidy` never deletes cached `Files::bring` bodies while any person
+/// drive awaits its file list (revoked or arriving in parts).
+#[test]
+fn tidy_preserves_cached_bodies_while_any_drive_awaits_its_list() {
+    let world = World::new();
+    let entry_id = world.file(&world.root, "old.md", b"cached body");
+    let cid = sha(b"cached body");
+
+    let dev = device(&world);
+    let body_path = dev.files.cache().path(&cid).expect("cache path");
+    if let Some(parent) = body_path.parent() {
+        fs::create_dir_all(parent).expect("cache dir");
+    }
+    fs::write(&body_path, b"cached body").expect("write cached body");
+    dev.files
+        .local_store()
+        .set_brought(&cid)
+        .expect("mark brought");
+
+    // Delete entry on server, then revoke the drive before `tidy` runs.
+    world.server.delete_entry("owner", &entry_id);
+    let unit = keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+    dev.replica.revoke(unit.clone());
+    dev.replica.alter("DELETE FROM files_entries");
+
+    // Even well past UNNAMED (2 hours), tidy deletes nothing while revoked or partial.
+    assert_eq!(dev.files.tidy(&|| true).expect("tidy mark"), 0);
+    dev.knobs.advance(2 * 60 * 60 * 1_000);
+    assert_eq!(dev.files.tidy(&|| true).expect("tidy revoked"), 0);
+    assert!(body_path.is_file(), "cached body preserved while revoked");
+
+    dev.replica.come_in_parts(&unit, false);
+    dev.knobs.advance(2 * 60 * 60 * 1_000);
+    assert_eq!(dev.files.tidy(&|| true).expect("tidy partial"), 0);
+    assert!(body_path.is_file(), "cached body preserved while partial");
+
+    // Once the list is whole, tidy marks then deletes after UNNAMED.
+    dev.replica.come_in_parts(&unit, true);
+    dev.replica.pull();
+    assert_eq!(dev.files.tidy(&|| true).expect("tidy mark whole"), 0);
+    dev.knobs.advance(2 * 60 * 60 * 1_000);
+    assert_eq!(dev.files.tidy(&|| true).expect("tidy sweep whole"), 1);
+    assert!(!body_path.exists(), "obsolete body deleted once whole");
 }

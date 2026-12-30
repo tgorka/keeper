@@ -178,6 +178,7 @@ export function useStandsStill(
       cancelAnimationFrame(frame);
       clearTimeout(timer);
       const { readyMs } = look();
+      if (document.visibilityState === "hidden") return;
       const now = Date.now();
       if ((readyMs !== null && now - readyMs < RIPE_MS) || now < holdReadUntil.current)
         frame = requestAnimationFrame(watch);
@@ -195,7 +196,8 @@ export function useStandsStill(
       for (const node of nodes) {
         if (
           node instanceof Element &&
-          (node.matches(OVERLAY) || node.querySelector(OVERLAY) !== null)
+          (node.matches(OVERLAY) ||
+            (node.childElementCount > 0 && node.querySelector(OVERLAY) !== null))
         ) {
           return true;
         }

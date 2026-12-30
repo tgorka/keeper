@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -250,6 +251,10 @@ pub struct LocalStore {
     path: PathBuf,
     owner_epoch: u64,
     conn: Option<Mutex<rusqlite::Connection>>,
+    /// Whether this handle wrote (or failed a write) to the SQLite file.
+    /// Read-only handles avoid redundant `PRAGMA wal_checkpoint(TRUNCATE)`
+    /// on drop when the in-process bindings cache already matches the file.
+    dirty: AtomicBool,
     server: String,
     domain: String,
 }
@@ -260,7 +265,11 @@ impl Drop for LocalStore {
             return;
         };
         let conn = mutex.into_inner().unwrap_or_else(PoisonError::into_inner);
-        crate::read_only::sync_bindings_on_close(&self.path, self.owner_epoch, conn);
+        if !self.dirty.load(Ordering::Acquire) && conn.total_changes() == 0 {
+            crate::read_only::close_clean_conn(&self.path, self.owner_epoch, conn);
+        } else {
+            crate::read_only::sync_bindings_on_close(&self.path, self.owner_epoch, conn);
+        }
     }
 }
 
@@ -325,6 +334,12 @@ impl LocalStore {
         let written = Self::last_written(path);
         let owner_epoch = crate::read_only::current_cache_epoch();
         let mut conn = rusqlite::Connection::open(path).map_err(db_err)?;
+        // Prevent SQLite's implicit WAL checkpoint on close while this handle
+        // remains read-only; cleared before any write or fallback close.
+        let _ = conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
         if keeper_private::deadline_over() {
             return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
                 "search_too_long".to_owned(),
@@ -365,11 +380,12 @@ impl LocalStore {
         // the caller's deadline expires; cleared immediately afterwards so
         // transaction cleanup (`ROLLBACK`) is never interrupted.
         let _ = conn.progress_handler(1, Some(keeper_private::deadline_over));
+        let mut prepared_wrote = false;
         let prepared = loop {
             if keeper_private::deadline_over() {
                 break Err(too_long());
             }
-            match Self::prepare(&conn, written) {
+            match Self::prepare(&conn, written, &mut prepared_wrote) {
                 Ok(()) => break Ok(()),
                 Err(error) => {
                     if keeper_private::deadline_over() {
@@ -391,6 +407,12 @@ impl LocalStore {
             }
             return Err(error);
         }
+        if prepared_wrote {
+            let _ = conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            );
+        }
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
@@ -402,6 +424,7 @@ impl LocalStore {
             path: cache_path,
             owner_epoch,
             conn: Some(Mutex::new(conn)),
+            dirty: AtomicBool::new(prepared_wrote),
             server: server.to_owned(),
             domain: domain.to_owned(),
         })
@@ -418,8 +441,14 @@ impl LocalStore {
         written(path).max(written(Path::new(&log)))
     }
 
-    /// Bring the store to this schema; nothing where it has it.
-    fn prepare(conn: &rusqlite::Connection, written: Option<i128>) -> rusqlite::Result<()> {
+    /// Bring the store to this schema; nothing where it has it. Sets `*wrote`
+    /// to `true` as soon as schema initialization or `note_run` writes to the
+    /// store so retry attempts never forget an earlier partial DDL commit.
+    fn prepare(
+        conn: &rusqlite::Connection,
+        written: Option<i128>,
+        wrote: &mut bool,
+    ) -> rusqlite::Result<()> {
         let interrupted = || {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
@@ -434,6 +463,7 @@ impl LocalStore {
             return Err(interrupted());
         }
         if version < LOCAL_STORE_SCHEMA_VERSION {
+            *wrote = true;
             for batch in [SCHEMA, super::held::SCHEMA] {
                 for stmt in batch.split(';') {
                     let stmt = stmt.trim();
@@ -458,7 +488,10 @@ impl LocalStore {
         if keeper_private::deadline_over() {
             return Err(interrupted());
         }
-        Self::note_run(conn, written)
+        if Self::note_run(conn, written)? {
+            *wrote = true;
+        }
+        Ok(())
     }
 
     /// The domain this device left, if `mark_left` was called (`meta` key `left`).
@@ -480,6 +513,11 @@ impl LocalStore {
     /// The domain this store belongs to.
     pub(crate) fn domain(&self) -> &str {
         &self.domain
+    }
+
+    /// The server its domain is of.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
     }
 
     /// How often the domain was left on this device, by whichever process.
@@ -600,7 +638,7 @@ impl LocalStore {
     /// Record that the full directory purge for departure generation `expected` finished.
     /// Clears the marker and deletes this domain's local ownership rows only if `purge_pending`
     /// still names `expected`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "module"))]
     pub(crate) fn clear_purge_pending(&self, expected: i64) -> Result<(), FilesError> {
         self.finish_purge_rows(expected).map(|_| ())
     }
@@ -690,6 +728,8 @@ impl LocalStore {
             "stop_dirat",
             "held_id",
             "last_copy",
+            "conflict_copy",
+            "server_had",
         ];
         for key in keys {
             let key = key.map_err(db_err)?;
@@ -890,6 +930,7 @@ impl LocalStore {
                 params![self.purge_key(), left.to_string()],
             )
             .map_err(db_err)?;
+            super::held::clear_ended_whole_tx(&tx)?;
             tx.commit().map_err(db_err)?;
             Ok(left)
         })
@@ -920,6 +961,7 @@ impl LocalStore {
                 params![self.fence_key(), left.to_string()],
             )
             .map_err(db_err)?;
+            super::held::clear_ended_whole_tx(&tx)?;
             tx.commit().map_err(db_err)?;
             Ok(left)
         })
@@ -1000,6 +1042,8 @@ impl LocalStore {
             format!("held_id:{}:{}:", self.server, self.domain),
             format!("last_copy:{}:{}:", self.server, self.domain),
             format!("own_save:{}:{}:", self.server, self.domain),
+            format!("conflict_copy:{}:{}:", self.server, self.domain),
+            format!("server_had:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -1007,6 +1051,7 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
+        super::held::clear_ended_whole_tx(tx)?;
         Ok(())
     }
 
@@ -1296,6 +1341,90 @@ impl LocalStore {
 
     fn own_save_key(&self, entry_id: &str) -> String {
         format!("own_save:{}:{}:{entry_id}", self.server, self.domain)
+    }
+
+    /// The conflict-copy entry id this device already minted for
+    /// `(drive, parent_id, base_fold, content_id)`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn conflict_copy_recorded(
+        &self,
+        drive: &str,
+        parent_id: &str,
+        base_fold: &str,
+        content_id: &str,
+    ) -> Result<Option<String>, FilesError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![self.conflict_copy_key(drive, parent_id, base_fold, content_id)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Record that this device minted `copy_entry_id` as a conflict copy of
+    /// `(drive, parent_id, base_fold, content_id)` so a replica hole cannot
+    /// cause a second copy of the same bytes from the same place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn record_conflict_copy(
+        &self,
+        drive: &str,
+        parent_id: &str,
+        base_fold: &str,
+        content_id: &str,
+        copy_entry_id: &str,
+    ) -> Result<(), FilesError> {
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![
+                    self.conflict_copy_key(drive, parent_id, base_fold, content_id),
+                    copy_entry_id,
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    fn conflict_copy_drive_prefix(&self, drive: &str) -> String {
+        format!("conflict_copy:{}:{}:{drive}:", self.server, self.domain)
+    }
+
+    fn conflict_copy_key(
+        &self,
+        drive: &str,
+        parent_id: &str,
+        base_fold: &str,
+        content_id: &str,
+    ) -> String {
+        format!(
+            "conflict_copy:{}:{}:{drive}:{parent_id}:{base_fold}:{content_id}",
+            self.server, self.domain
+        )
+    }
+
+    fn clear_conflict_copies(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        drive: &str,
+    ) -> rusqlite::Result<()> {
+        let prefix = self.conflict_copy_drive_prefix(drive);
+        let upper = prefix
+            .strip_suffix(':')
+            .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
+        tx.execute(
+            "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+            params![prefix, upper],
+        )?;
+        Ok(())
     }
 
     /// The change time (ns) a folder write-back cannot list (`dev`, `ino`)
@@ -1858,6 +1987,7 @@ impl LocalStore {
             self.drop_rows(&tx, drive, &["seen", "materialized"])
                 .map_err(db_err)?;
             self.clear_stop_folders(&tx, drive).map_err(db_err)?;
+            self.clear_conflict_copies(&tx, drive).map_err(db_err)?;
             tx.execute(
                 "DELETE FROM meta WHERE key = ?1",
                 params![self.volume_key(drive)],
@@ -1897,6 +2027,7 @@ impl LocalStore {
             self.drop_rows(&tx, drive, &["seen", "materialized"])
                 .map_err(db_err)?;
             self.clear_stop_folders(&tx, drive).map_err(db_err)?;
+            self.clear_conflict_copies(&tx, drive).map_err(db_err)?;
             for key in [
                 self.volume_key(drive),
                 self.generation_key(drive),
@@ -1969,8 +2100,10 @@ impl LocalStore {
     /// cut — at `generation`. In one transaction `generation` replaces any
     /// recorded one, the marker identity goes until
     /// [`Self::set_marker_identity`] records the new marker's, and `drive`'s
-    /// `seen` rows go (no delete follows from a baseline older than the
-    /// binding). `false`, changing nothing, when the binding is complete.
+    /// `seen` rows go except those backing active `unsure` entries so the
+    /// post-stop look still inspects them against disk (no delete follows from
+    /// a baseline older than the binding). `false`, changing nothing, when the
+    /// binding is complete.
     ///
     /// # Errors
     ///
@@ -2002,7 +2135,16 @@ impl LocalStore {
                     params![self.marker_key(drive)],
                 )
                 .map_err(db_err)?;
-                self.drop_rows(&tx, drive, &["seen"]).map_err(db_err)?;
+                // Preserve `seen` rows that back active `unsure` entries (for example restored
+                // from `laid-by/<hash>/after-stop.json` on rejoin) so `look_at_rows` still
+                // inspects them against disk rather than treating them as newly written.
+                tx.execute(
+                    "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3 \
+                     AND NOT EXISTS (SELECT 1 FROM unsure AS u WHERE u.server = seen.server \
+                      AND u.domain = seen.domain AND u.entry_id = seen.entry_id)",
+                    params![&self.server, &self.domain, drive],
+                )
+                .map_err(db_err)?;
                 tx.commit().map_err(db_err)?;
                 Ok(true)
             },
@@ -2994,10 +3136,6 @@ impl LocalStore {
         )
     }
 
-    pub(super) fn server(&self) -> &str {
-        &self.server
-    }
-
     /// Persist durable mark-cleanup obligations in one transaction before
     /// sending the command. Refuses if this `(server, domain)` has already been
     /// marked left.
@@ -3198,14 +3336,31 @@ impl LocalStore {
         work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, FilesError>,
     ) -> Result<T, FilesError> {
         let mut conn = self.conn()?;
-        crate::read_only::write_and_publish(
+        let before_changes = conn.total_changes();
+        let mut did_write = false;
+        let result = crate::read_only::write_and_publish(
             &self.path,
             self.owner_epoch,
             &mut conn,
             force_bump,
-            wrote,
+            |value| {
+                let changed = wrote(value);
+                did_write = changed;
+                changed
+            },
             work,
-        )
+        );
+        if did_write
+            || conn.total_changes() != before_changes
+            || matches!(result, Err(FilesError::Storage(_)))
+        {
+            self.dirty.store(true, Ordering::Release);
+            let _ = conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                false,
+            );
+        }
+        result
     }
 
     pub(super) fn conn(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, FilesError> {
@@ -4119,12 +4274,14 @@ mod tests {
             }))
             .expect("authorizer");
         }
+        let mut prepared_wrote = false;
         let err = keeper_private::with_deadline(
             Instant::now() + Duration::from_secs(60),
             Arc::clone(&off2),
-            || LocalStore::prepare(&conn, None),
+            || LocalStore::prepare(&conn, None, &mut prepared_wrote),
         )
         .expect_err("prepare must stop after first CREATE TABLE cancellation");
+        assert!(prepared_wrote, "partial DDL start must mark prepared_wrote");
         assert_eq!(
             err.sqlite_error_code(),
             Some(rusqlite::ErrorCode::OperationInterrupted)
@@ -4149,6 +4306,57 @@ mod tests {
         assert!(
             !drives_exists,
             "second CREATE TABLE (drives) must not run after cancellation during first table"
+        );
+    }
+
+    #[test]
+    fn conflict_copy_guard_uses_v4_meta_and_prunes_on_unbind_and_leave() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("files.sqlite");
+        let server = "https://hq.example:8443/path";
+        let alpha = LocalStore::open(&db, server, "alpha").expect("alpha");
+        let beta = LocalStore::open(&db, server, "beta").expect("beta");
+        let version: i64 = alpha
+            .conn()
+            .expect("conn")
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, 4);
+
+        alpha
+            .record_conflict_copy("notes", "p1", "a.md", "sha256:11", "copy-1")
+            .expect("record notes");
+        alpha
+            .record_conflict_copy("other", "p2", "b.md", "sha256:22", "copy-2")
+            .expect("record other");
+        assert_eq!(
+            alpha
+                .conflict_copy_recorded("notes", "p1", "a.md", "sha256:11")
+                .expect("read"),
+            Some("copy-1".to_owned())
+        );
+        assert!(beta.has_other_domain().expect("other domain"));
+
+        alpha.unbind_folder("notes").expect("unbind notes");
+        assert_eq!(
+            alpha
+                .conflict_copy_recorded("notes", "p1", "a.md", "sha256:11")
+                .expect("pruned on unbind"),
+            None
+        );
+        assert_eq!(
+            alpha
+                .conflict_copy_recorded("other", "p2", "b.md", "sha256:22")
+                .expect("other drive intact"),
+            Some("copy-2".to_owned())
+        );
+
+        alpha.mark_left().expect("leave alpha");
+        assert_eq!(
+            alpha
+                .conflict_copy_recorded("other", "p2", "b.md", "sha256:22")
+                .expect("pruned on domain leave"),
+            None
         );
     }
 }

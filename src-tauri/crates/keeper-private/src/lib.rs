@@ -29,7 +29,7 @@ mod tests;
 mod told;
 
 pub use cancel::{deadline_over, under_deadline, with_deadline};
-pub use door::{At, Door, NoteVault, Texts, Warmed};
+pub use door::{At, Door, LeftOut, NoteVault, Texts, Warmed};
 pub use hidden::{can_hold_a_tag, is_json_document, is_saved_panel, max_bytes_for};
 pub use judged::{judge_bytes, MOST, PANEL_MAX_BYTES, RULE};
 
@@ -42,6 +42,16 @@ pub const SENTENCE: &str =
 /// The code of an answer that could not be looked at to its end. Nobody said that it is private, and
 /// the same question may be answered later.
 pub const UNREAD: &str = "history_unread";
+
+/// The code of a refusal while more is known to come from the server than is here, a mark perhaps
+/// among it.
+pub const BEHIND: &str = "still_fetching";
+
+/// The sentence of that refusal: never "nothing found", so a caller knows to ask again.
+pub const BEHIND_SENTENCE: &str =
+    "keeper is still fetching changes of this drive from the server, so it cannot tell yet \
+     what is private in it. This is no answer about what the drive holds: ask again in a \
+     moment.";
 
 /// Whether a person may let one note into one conversation. Off: nothing
 /// anywhere makes an [`Agreement`], and none would count.

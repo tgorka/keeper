@@ -606,7 +606,11 @@ impl Files {
         sources: &[String],
     ) -> Result<UploadPlan, OrganiseError> {
         self.guard_left()?;
-        let dest = self.resolve_path(drive, folder)?;
+        let canonical = self.drive(drive)?;
+        if self.awaits_file_list(&canonical.name)? {
+            return Err(self.no_file_list(&canonical.name).into());
+        }
+        let dest = self.resolve_path(&canonical.name, folder)?;
         if dest.kind != Kind::Dir {
             return Err(OrganiseError::Refused(
                 "That folder is no longer in this drive.".to_owned(),
@@ -614,13 +618,13 @@ impl Files {
         }
         let (_, folder) = self.path_of(&dest)?;
         let shown = if folder.is_empty() {
-            drive.to_owned()
+            canonical.name.clone()
         } else {
             split_path(&folder).1.to_owned()
         };
         let mut vm = UploadPlanVm {
             domain: self.at().domain.clone(),
-            drive: drive.to_owned(),
+            drive: canonical.name.clone(),
             folder: folder.clone(),
             items: Vec::new(),
             files: 0,
@@ -691,7 +695,7 @@ impl Files {
 
         // A put from this device that still waits is a name taken here: a
         // second put to its place would take it out of the queue unasked.
-        let waiting = self.waiting_names(drive)?;
+        let waiting = self.waiting_names(&canonical.name)?;
         let mut claimed: HashSet<String> = HashSet::new();
         for item in &mut walk.files {
             if item.refusal.is_some() {
@@ -906,6 +910,10 @@ impl Files {
         if let Some(reason) = plan.vm.refusal.clone() {
             return Err(OrganiseError::Refused(reason));
         }
+        let drive = self.drive(&plan.vm.drive)?.name;
+        if self.awaits_file_list(&drive)? {
+            return Err(self.no_file_list(&drive).into());
+        }
         let makes = |(_, state): &(String, FolderState)| matches!(state, FolderState::Make);
         if (plan.items.is_empty() || plan.folders.iter().any(makes)) && cancelled() {
             // Nothing went yet: no folder is made for what will not come, and with no file nobody asks
@@ -917,7 +925,6 @@ impl Files {
             makes(folder) && matches!(ids.get(&folder.0), Some(Ok(_)))
         };
         let made = plan.folders.iter().filter(made).count();
-        let drive = plan.vm.drive.clone();
         let total = plan.vm.bytes;
         let files = plan.vm.files;
         let mut run = UploadRunVm {
@@ -1007,6 +1014,9 @@ impl Files {
                         let folds = match taken.entry(parent_id.clone()) {
                             std::collections::hash_map::Entry::Occupied(folds) => folds.into_mut(),
                             std::collections::hash_map::Entry::Vacant(slot) => {
+                                if self.awaits_file_list(&drive)? {
+                                    return Err(self.no_file_list(&drive).into());
+                                }
                                 let mut folds: HashSet<String> = self
                                     .children(&parent_id)?
                                     .into_iter()
@@ -1306,7 +1316,11 @@ impl Files {
     ) -> Result<String, OrganiseError> {
         self.guard_left()?;
         writable(writes)?;
-        let entry = self.resolve_path(drive, path)?;
+        let canonical = self.drive(drive)?;
+        if self.awaits_file_list(&canonical.name)? {
+            return Err(self.no_file_list(&canonical.name).into());
+        }
+        let entry = self.resolve_path(&canonical.name, path)?;
         if entry.is_root() {
             return Err(OrganiseError::Refused(
                 "A drive's top folder cannot be renamed here.".to_owned(),
@@ -1329,12 +1343,15 @@ impl Files {
                 )));
             }
         }
+        if self.awaits_file_list_key(&entry.drive_key)? {
+            return Err(self.no_file_list_key(&entry.drive_key).into());
+        }
         let to = join(split_path(&at).0, name)?;
         self.change_now(
             &Change::Move {
                 target: Target::Entry(entry.id),
                 to: Target::Path {
-                    drive: drive.to_owned(),
+                    drive: canonical.name,
                     path: to.clone(),
                 },
             },
@@ -1372,6 +1389,10 @@ impl Files {
         path: &str,
     ) -> Result<DeletePlanVm, OrganiseError> {
         self.guard_left()?;
+        let canonical = self.drive(drive)?;
+        if self.awaits_file_list(&canonical.name)? {
+            return Err(self.no_file_list(&canonical.name).into());
+        }
         let entry = self.resolve_path(drive, path)?;
         if entry.is_root() {
             return self.drive_delete_plan(writes, drive, entry);
@@ -1435,6 +1456,9 @@ impl Files {
         drive: &str,
         root: Entry,
     ) -> Result<DeletePlanVm, OrganiseError> {
+        if self.awaits_file_list_key(&root.drive_key)? {
+            return Err(self.no_file_list_key(&root.drive_key).into());
+        }
         let name = root.name.clone();
         let empty = self.children(&root.id)?.is_empty();
         let waiting: Vec<String> = self
@@ -1517,6 +1541,9 @@ impl Files {
             return Err(OrganiseError::Refused(why));
         }
         let entry = self.resolve_path(drive, path)?;
+        if self.awaits_file_list_key(&entry.drive_key)? {
+            return Err(self.no_file_list_key(&entry.drive_key).into());
+        }
         self.refuse_held(&entry)?;
         let root = entry.is_root();
         let entries = if root {
@@ -1524,6 +1551,9 @@ impl Files {
         } else {
             self.subtree(entry.clone())?
         };
+        if self.awaits_file_list_key(&entry.drive_key)? {
+            return Err(self.no_file_list_key(&entry.drive_key).into());
+        }
         if entries.len() == 1 {
             self.change_now(
                 &Change::Delete {
@@ -1563,6 +1593,10 @@ impl Files {
     fn folder_place(&self, drive: &str, parent: &str, name: &str) -> Result<Place, FilesError> {
         if keeper_files_api::names::admit_name(name).is_err() {
             return Err(FilesError::NameRefused(name.to_owned()));
+        }
+        let canonical = self.drive(drive)?;
+        if self.awaits_file_list(&canonical.name)? {
+            return Err(self.no_file_list(&canonical.name));
         }
         let folder = self.resolve_path(drive, parent)?;
         if folder.kind != Kind::Dir {

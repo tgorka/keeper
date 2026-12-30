@@ -181,7 +181,7 @@ fn pulled(dir: &Path) {
     let done = rusqlite::Connection::open(replica_of(dir))
         .expect("the replica")
         .execute(
-            "UPDATE _syncular_units SET status = 'active', cursor = 0, bootstrap_state = NULL \
+            "UPDATE _syncular_units SET status = 'active', cursor = NULL, bootstrap_state = NULL \
              WHERE json_extract(scopes, '$.files_drive') = ?1",
             [format!("{DB}/{RESERVED_DRIVE}")],
         )

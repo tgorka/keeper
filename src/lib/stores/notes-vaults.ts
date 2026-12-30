@@ -32,6 +32,7 @@ import {
   notesVaultSetActive,
   notesVaults,
 } from "@/lib/ipc/client";
+import { listenNotesVaultsChanged } from "@/lib/ipc/notes-vaults-events";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** Last-resort message when a rejection carries no readable one. */
@@ -100,6 +101,30 @@ export const notesVaultsStore = createStore<NotesVaultsState>()((set) => ({
 
 /** In-flight hydration, deduped so concurrent surfaces trigger one read. */
 let hydration: Promise<void> | null = null;
+/** Whether Rust's word of another vault list is heard. */
+let following = false;
+/** The read on its way, and whether the list was asked for again meanwhile. */
+let reading: Promise<void> | null = null;
+let again = false;
+
+/**
+ * Read the list again whenever Rust says it changed: a phone or a tablet knows its vaults a moment
+ * after the window is there, and one may come at any time.
+ */
+function followVaults(): void {
+  if (following) return;
+  following = true;
+  listenNotesVaultsChanged(() => void refreshNoteVaults()).then(
+    () => {
+      // What came before this was heard, the first read may have missed.
+      if (!notesVaultsStore.getState().vaults?.length) void refreshNoteVaults();
+    },
+    (raw: unknown) => {
+      following = false;
+      logFailure("notes.vaultsFollow")(raw);
+    },
+  );
+}
 
 /**
  * Switch the active vault (FR-95).
@@ -121,8 +146,31 @@ export async function setActiveVault(vaultId: string): Promise<void> {
   }
 }
 
+/** One read at a time, and one more after it when it was asked for meanwhile: no older answer lands on a newer. */
+function loadSnapshot(): Promise<void> {
+  if (reading !== null) {
+    again = true;
+    return reading;
+  }
+  const read = async () => {
+    try {
+      do {
+        again = false;
+        // Only the last one's failure counts.
+        await readSnapshot().catch((raw: unknown) => {
+          if (!again) throw raw;
+        });
+      } while (again);
+    } finally {
+      reading = null;
+    }
+  };
+  reading = read();
+  return reading;
+}
+
 /** Read both halves of the mirror in one round trip. */
-async function loadSnapshot(): Promise<void> {
+async function readSnapshot(): Promise<void> {
   const [vaults, active] = await Promise.all([notesVaults(), notesVaultActive()]);
   const state = notesVaultsStore.getState();
   // Order matters: `setVaults` drops an active id that is not in the list, so
@@ -145,14 +193,15 @@ async function loadSnapshot(): Promise<void> {
 
 /**
  * Lazily hydrate the mirror (once per app lifetime; concurrent callers share one
- * read). Best-effort: a read failure leaves the mirror unhydrated, records the
+ * read), and keep it current from then on. Best-effort: a read failure leaves the mirror unhydrated, records the
  * message, and nulls the shared promise so the next call retries.
  */
 export async function ensureNotesVaultsHydrated(): Promise<void> {
+  followVaults();
   if (notesVaultsStore.getState().hydrated) {
     return;
   }
-  hydration ??= loadSnapshot().catch((raw: unknown) => {
+  hydration ??= (reading ?? loadSnapshot()).catch((raw: unknown) => {
     logFailure("notes.vaultsHydrate")(raw);
     notesVaultsStore.getState().setError(syncErrorMessage(raw, NOTES_UNKNOWN_ERROR));
     // Allow a later retry rather than caching the failure forever.
@@ -198,4 +247,7 @@ export function resetNotesVaultsStoreForTest(): void {
     error: null,
   });
   hydration = null;
+  following = false;
+  reading = null;
+  again = false;
 }

@@ -33,6 +33,7 @@
 
 pub(crate) mod boot;
 pub(crate) mod held;
+pub(crate) mod laid_by;
 pub mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -50,6 +51,10 @@ use keeper_files_api::recording::{DOCUMENT, MANIFEST};
 use keeper_files_api::rows::{Entry, Kind, Lifecycle};
 use keeper_folder::exclude::PatternSet;
 pub use keeper_folder::platform::{dev_ino_matches_u32, dev_u32, OpenFileState};
+#[cfg(target_os = "linux")]
+pub use keeper_folder::platform::{
+    probe_open_file_state as proc_open_file_state, snapshot_open_probe as proc_snapshot_open_probe,
+};
 use keeper_folder::release::{
     release_due_at, MaterializedRow, RELEASE_BUDGET_BYTES, RELEASE_BUDGET_OBJECTS,
 };
@@ -507,15 +512,15 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 static FAIL_SYNC_DIRS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 /// Test-only guard injecting a deterministic `sync_dir` failure for `dir` until dropped.
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 pub(crate) struct FailDirSyncGuard(PathBuf);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 impl FailDirSyncGuard {
     pub(crate) fn on(dir: &Path) -> Self {
         let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -527,7 +532,7 @@ impl FailDirSyncGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "module"))]
 impl Drop for FailDirSyncGuard {
     fn drop(&mut self) {
         FAIL_SYNC_DIRS
@@ -539,7 +544,7 @@ impl Drop for FailDirSyncGuard {
 
 /// Durably fsync directory `dir` so renames/unlinks inside it survive power loss.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), FilesError> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "module"))]
     {
         let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if FAIL_SYNC_DIRS
@@ -580,8 +585,12 @@ pub(crate) fn sync_dir_if_exists(dir: &Path) -> Result<(), FilesError> {
 
 /// Delete leftover staging/handoff files beside `layout.queue_file` for a confirmed single-domain
 /// departure, preserving `files-queue.json.lock` (and any active per-request `.lock` file) so
-/// cross-process `flock` inodes stay stable.
-fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError> {
+/// cross-process `flock` inodes stay stable. A late `.handoff` whose put is already in `laid-by/`
+/// is moved into `laid-by/` rather than deleted (failing closed on lookup error).
+fn purge_single_domain_queue_sidecars(
+    layout: &Layout,
+    store: &LocalStore,
+) -> Result<(), FilesError> {
     remove_file(&layout.queue_file.with_added_extension("tmp"))?;
     if let (Some(dir), Some(name)) = (
         layout.queue_file.parent(),
@@ -589,6 +598,7 @@ fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError>
     ) {
         let prefix = format!("{name}.");
         let main_lock = format!("{name}.lock");
+        let laid = laid_by::LaidBy::of_store(layout, store);
         if let Ok(read) = std::fs::read_dir(dir) {
             for item in read.flatten() {
                 let file = item.file_name();
@@ -596,10 +606,13 @@ fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError>
                 if !file.starts_with(&prefix) {
                     continue;
                 }
-                if file.ends_with(".handoff")
-                    || file.ends_with(".json.tmp")
-                    || file.ends_with(".tmp")
-                {
+                if file.ends_with(".handoff") {
+                    if laid.has_put_for_handoff(&item.path())? {
+                        laid.take_handoff(&item.path())?;
+                    } else {
+                        remove_file(&item.path())?;
+                    }
+                } else if file.ends_with(".json.tmp") || file.ends_with(".tmp") {
                     remove_file(&item.path())?;
                 } else if file.ends_with(".lock") && file != main_lock {
                     crate::queue::try_remove_unused_lock(&item.path(), &layout.queue_file);
@@ -676,6 +689,8 @@ struct DraftCleanupInfo {
     domain: Option<String>,
     membership: Option<i64>,
     ambiguous_owner: bool,
+    /// It holds something that the server may not have.
+    unsent: bool,
 }
 
 enum DraftCleanupRead {
@@ -731,6 +746,7 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
         crate::live_draft::DraftRead::Absent => DraftCleanupRead::Missing,
         crate::live_draft::DraftRead::Unreadable => DraftCleanupRead::Unreadable,
         crate::live_draft::DraftRead::Open(draft) => DraftCleanupRead::Present(DraftCleanupInfo {
+            unsent: draft.holds_unsent(),
             entry_id: draft.entry_id,
             domain: draft.domain,
             membership: draft.membership,
@@ -765,19 +781,14 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
         opened_at_ms: i64,
         #[allow(dead_code)]
         opened_by_actor: String,
-        #[allow(dead_code)]
         synced_text: String,
         #[serde(default)]
-        #[allow(dead_code)]
         ground_is_sure: bool,
         #[serde(default)]
-        #[allow(dead_code)]
         sent: Vec<CompleteDraftStep>,
-        #[allow(dead_code)]
         text: String,
         #[allow(dead_code)]
         crdt: String,
-        #[allow(dead_code)]
         commits: Vec<String>,
         #[serde(default)]
         domain: Option<String>,
@@ -825,6 +836,9 @@ fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
     }
     match serde_json::from_slice::<CompleteLiveDraft>(&bytes) {
         Ok(draft) => DraftCleanupRead::Present(DraftCleanupInfo {
+            unsent: !draft.ground_is_sure
+                || draft.text != draft.synced_text
+                || !(draft.sent.is_empty() && draft.commits.is_empty()),
             entry_id: draft.entry_id,
             domain: draft.domain,
             membership: draft.membership,
@@ -1338,11 +1352,15 @@ fn purge_domain_drafts(
                     kept_any = true;
                     continue;
                 }
-                if is_copy {
-                    remove_file(&path.with_extension("words"))?;
-                    remove_file(&path)?;
+                // What the server may not have is on no other device: it is laid by.
+                if is_copy || info.unsent {
+                    if !laid_by::LaidBy::of_store(layout, store).take_draft(&path)? {
+                        kept_any = true;
+                    }
                 } else {
                     remove_file(&path)?;
+                }
+                if is_json {
                     crate::queue::try_remove_unused_lock(&path.with_added_extension("lock"), &path);
                 }
             }
@@ -1358,17 +1376,27 @@ fn purge_domain_drafts(
         }
     }
     if clean_orphans && !is_shared && !words_files.is_empty() {
+        let laid_by = laid_by::LaidBy::of_store(layout, store);
         if let Ok(entries) = crate::queue::Queue::new(layout.queue_file.clone()).load_raw() {
             let queued_paths: std::collections::HashSet<PathBuf> = entries
                 .into_iter()
                 .filter_map(|pending| match pending.body {
-                    Some(crate::queue::PendingBody::Source(path)) => Some(path),
+                    Some(crate::queue::PendingBody::Source(path)) => {
+                        Some(laid_by::abs_or_self(&path))
+                    }
                     _ => None,
                 })
                 .collect();
             for path in words_files {
-                if !path.with_extension("copy").exists() && !queued_paths.contains(&path) {
-                    remove_file(&path)?;
+                let abs = laid_by::abs_or_self(&path);
+                if !path.with_extension("copy").exists() && !queued_paths.contains(&abs) {
+                    if laid_by.holds_words(&path) {
+                        if !laid_by.take_words_no_clobber(&path)? {
+                            kept_any = true;
+                        }
+                    } else {
+                        remove_file(&path)?;
+                    }
                 } else {
                     kept_any = true;
                 }
@@ -1402,7 +1430,13 @@ fn purge_for_departure_locked(
     store: &LocalStore,
     generation: i64,
 ) -> Result<(), FilesError> {
+    // Preserve post-stop hold state (`held`, `unsure`, `unwalked`, and domain-scoped post-stop
+    // meta keys) before `finish_purge_rows` calls `delete_domain_rows`.
+    laid_by::LaidBy::of_store(layout, store).take_after_stop(store)?;
     if !is_shared_layout(layout, store) {
+        // The cache has the bytes of what waits to be sent.
+        crate::queue::Queue::new(layout.queue_file.clone())
+            .lay_by_locked(store, Some(generation))?;
         remove_tree(&layout.cache_dir)?;
         remove_tree(&layout.plans_dir)?;
     }
@@ -1427,7 +1461,7 @@ fn purge_for_departure_locked(
         !is_shared_now,
     )?;
     if !is_shared_now {
-        purge_single_domain_queue_sidecars(layout)?;
+        purge_single_domain_queue_sidecars(layout, store)?;
     }
     // Always verify directory durability for both queue and live-drafts directories before
     // dropping ownership rows (including on retries that encounter already-marked files).
@@ -1451,6 +1485,8 @@ fn fence_cleanup_locked(
     store: &LocalStore,
     generation: i64,
 ) -> Result<(), FilesError> {
+    // Preserve post-stop hold state before `finish_fence_rows` calls `delete_domain_rows`.
+    laid_by::LaidBy::of_store(layout, store).take_after_stop(store)?;
     let is_shared = is_shared_layout(layout, store);
     let queue = crate::queue::Queue::new(layout.queue_file.clone());
     queue.purge_domain_entries_locked(
@@ -1515,21 +1551,87 @@ pub(crate) fn refuse_opening_left(layout: &Layout, store: &LocalStore) -> Result
     refuse_left(store)
 }
 
+fn has_queue_sidecars(layout: &Layout) -> bool {
+    let (Some(dir), Some(name)) = (
+        layout.queue_file.parent(),
+        layout.queue_file.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return false;
+    };
+    let prefix = format!("{name}.");
+    std::fs::read_dir(dir).is_ok_and(|read| {
+        read.flatten().any(|item| {
+            let file = item.file_name();
+            let file = file.to_string_lossy();
+            file.starts_with(&prefix)
+                && (file.ends_with(".handoff")
+                    || file.ends_with(".json.tmp")
+                    || file.ends_with(".tmp"))
+        })
+    })
+}
+
 /// Delete the directories that somebody who began before the departure made again after it. Whose
 /// they are is asked again under the lock: a rejoin takes the marker off under it, and then they
 /// are the member's, as they are another domain's that shares them.
 fn sweep_left(layout: &Layout, store: &LocalStore) -> Result<(), FilesError> {
-    if !layout.local_db.is_file() || !(layout.cache_dir.exists() || layout.plans_dir.exists()) {
+    let came_back = [
+        &layout.cache_dir,
+        &layout.plans_dir,
+        &layout.queue_file,
+        &layout.live_drafts_dir(),
+    ];
+    if !layout.local_db.is_file()
+        || (!came_back.into_iter().any(|path| path.exists()) && !has_queue_sidecars(layout))
+    {
         return Ok(());
     }
     #[cfg(test)]
     crate::meanwhile::happens();
     let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
-    if store.left()?.is_none() || is_shared_layout(layout, store) {
+    if store.left()?.is_none() {
         return Ok(());
     }
+    store.clear_ended_whole()?;
+    if is_shared_layout(layout, store) {
+        // Keep shared cache/plans and sibling entries untouched, while hiding any entries or
+        // drafts of this still-left domain (including gen-`departures` files left behind if a
+        // prior `give_back` crashed before `clear_left_if_generation`).
+        let queue = crate::queue::Queue::new(layout.queue_file.clone());
+        let drafts = layout.live_drafts_dir();
+        queue.purge_domain_entries_locked(store, true, None, false, false, &drafts)?;
+        if let Err(error) = purge_domain_drafts(layout, store, true, None, false, false) {
+            tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+        }
+        return Ok(());
+    }
+    // While `store.left()` is set under `files-queue.json.lock`, no active membership at
+    // `departures` exists: lay by ALL entries and drafts of this domain (including any stamped
+    // with `departures` by an interrupted `give_back`) before wiping `cache/`.
+    lay_by_late(layout, store, None)?;
+    purge_single_domain_queue_sidecars(layout, store)?;
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)
+}
+
+/// Lay by what was written into the queue or a draft for this domain (`stale_before = None` takes
+/// all entries/drafts of `store.domain()` while the domain is still left; `Some(generation)` takes
+/// only earlier generations during rejoin). The caller holds `files-queue.json.lock`, and the
+/// domain has `layout` to itself.
+fn lay_by_late(
+    layout: &Layout,
+    store: &LocalStore,
+    stale_before: Option<i64>,
+) -> Result<(), FilesError> {
+    let queue = crate::queue::Queue::new(layout.queue_file.clone());
+    queue.lay_by_locked(store, stale_before)?;
+    let drafts = layout.live_drafts_dir();
+    queue.purge_domain_entries_locked(store, false, stale_before, false, true, &drafts)?;
+    if let Err(error) = purge_domain_drafts(layout, store, false, stale_before, false, true) {
+        // One that does not read stays where it is, and stands in nobody's way.
+        tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+    }
+    Ok(())
 }
 
 /// Refuse an opening whose domain was left while it made its directories: `membership` was read
@@ -1553,10 +1655,26 @@ pub(crate) fn refuse_left_meanwhile(
 /// cross-process lifecycle lock before a rejoined domain writes or reads its queue/drafts. Only
 /// for whoever knows from the server that the domain is this person's again.
 fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<(), FilesError> {
+    let laid_by = laid_by::LaidBy::of_store(layout, store);
     if store.purge_pending()?.is_none()
         && store.fence_pending()?.is_none()
         && store.left()?.is_none()
     {
+        if laid_by.path_exists() {
+            // It could not all be given back before, or somebody late laid it by since.
+            // Match initial rejoin: a storage failure in `laid-by/` must never lock the person
+            // out of an already-open domain.
+            let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+            let membership = crate::Membership::now(store)?;
+            if membership.is_held()? {
+                if let Err(error) = laid_by.give_back(store, membership.departures()) {
+                    tracing::warn!(
+                        %error,
+                        "files: what was laid by of a domain was not all given back"
+                    );
+                }
+            }
+        }
         return Ok(());
     }
     let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
@@ -1570,6 +1688,41 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
     } else {
         store.departures()?
     };
+    // Restore and durably retire (or mark bound drives unwalked and quarantine if malformed) any
+    // laid-by post-stop hold snapshot BEFORE clearing `left`, independently of late queue/draft
+    // handling, so a domain never opens fail-open without its post-stop holds.
+    laid_by.restore_after_stop(store)?;
+    // The domain is the person's again, and what they wrote before goes out like any other work of
+    // theirs. A failure keeps nobody out of the domain: it stays laid by until the next time.
+    let given_back = (|| {
+        if is_shared_layout(layout, store) {
+            let queue = crate::queue::Queue::new(layout.queue_file.clone());
+            let drafts = layout.live_drafts_dir();
+            queue.purge_domain_entries_locked(
+                store,
+                true,
+                Some(generation),
+                false,
+                false,
+                &drafts,
+            )?;
+            if let Err(error) =
+                purge_domain_drafts(layout, store, true, Some(generation), false, false)
+            {
+                tracing::warn!(%error, "files: a late draft of a left domain was not laid by");
+            }
+        } else {
+            lay_by_late(layout, store, Some(generation))?;
+        }
+        laid_by.give_back(store, generation)
+    })();
+    let give_back_ok = match given_back {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "files: what was laid by of a domain was not all given back");
+            false
+        }
+    };
     if !store.clear_left_if_generation(generation)? && store.left()?.is_some() {
         return Err(local(LocalRefusal::Left {
             domain: store.domain().to_owned(),
@@ -1579,16 +1732,24 @@ fn finish_rejoin(layout: &Layout, store: &std::sync::Arc<LocalStore>) -> Result<
     let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
     let _ = queue.purge_stale_locked(&layout.live_drafts_dir());
     #[cfg(feature = "module")]
-    crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale_locked(&queue);
+    if give_back_ok {
+        crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale_locked(&queue);
+    }
+    #[cfg(not(feature = "module"))]
+    let _ = give_back_ok;
     Ok(())
 }
 
 /// Delete this device's state of a domain the person left (114.5's "left",
-/// DF/AD-13): the cache directory, the upload plans, the waiting puts and
-/// their handoffs, and its rows of `materialized`, `pins` and `pending`; the
-/// store remembers the domain was left, so every later call refuses with
+/// DF/AD-13): the cache directory, the upload plans and its rows of
+/// `materialized`, `pins` and `pending`; the store remembers the domain was
+/// left, so every later call refuses with
 /// [`keeper_files_api::local::LEFT_SENTENCE`]. Files in a drive's folder stay
 /// where they are.
+///
+/// What the person wrote and had not sent is not deleted: the waiting puts with
+/// their bytes and the live drafts are laid by ([`waiting_of_left`]), closed to
+/// everybody, until [`clear_left`] gives them back.
 pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
     // A domain this device never opened for files has nothing here; nothing
     // is created for it, not even a mark: its name would stay on the disk.
@@ -1635,7 +1796,19 @@ pub fn has_left(layout: &Layout, server: &str, domain: &str) -> bool {
             .is_ok_and(|left| left.is_some())
 }
 
-/// Clear a recorded departure when this device rejoins the domain (119.1).
+/// How many changes this device keeps laid by of `domain`, which it left before they were sent.
+#[must_use]
+pub fn waiting_of_left(layout: &Layout, server: &str, domain: &str) -> u32 {
+    let laid_by = laid_by::LaidBy::of(layout, server, domain);
+    if laid_by.is_there() {
+        laid_by.count()
+    } else {
+        0
+    }
+}
+
+/// Clear a recorded departure when this device rejoins the domain (119.1), and give back what was
+/// laid by of it.
 ///
 /// # Errors
 ///
@@ -2803,6 +2976,15 @@ impl Files {
             }
             Err(FilesError::Labelled(path)) => report.left_out.push(path),
             Err(FilesError::Storage(error)) => return Err(FilesError::Storage(error)),
+            Err(error)
+                if matches!(
+                    &error,
+                    FilesError::Replica(keeper_ports::ReplicaError::Remote { code, .. })
+                        if code == keeper_private::BEHIND
+                ) =>
+            {
+                return Err(error);
+            }
             Err(other) => report.failed.push((path, other.to_string())),
         }
         Ok(())
@@ -2832,6 +3014,7 @@ impl Files {
             };
             if drive.drive == DOMAIN_WIDE
                 || only.is_some_and(|only| only != drive.drive)
+                || self.awaits_file_list(&drive.drive)?
                 || self.generation_of(&drive.drive, folder)?.is_none()
             {
                 continue;
@@ -2841,8 +3024,18 @@ impl Files {
             let rules = self.pin_rule_set(&drive.drive)?;
             let mut roots: Vec<String> = drive_pins;
             if !rules.is_empty() {
-                if let Ok(found) = self.drive(&drive.drive) {
-                    roots = vec![found.root_id];
+                match self.drive(&drive.drive) {
+                    Ok(found) => roots = vec![found.root_id],
+                    Err(error)
+                        if matches!(
+                            &error,
+                            FilesError::Replica(keeper_ports::ReplicaError::Remote { code, .. })
+                                if code == keeper_private::BEHIND
+                        ) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => {}
                 }
             }
             for id in roots {
@@ -3156,6 +3349,9 @@ impl Files {
         pass_open: &mut Option<OpenProbe>,
     ) -> Result<Option<DriveRelease>, FilesError> {
         let name = drive.drive.clone();
+        if self.awaits_file_list(&name)? {
+            return Ok(None);
+        }
         let mut report = DriveRelease {
             drive: name.clone(),
             declined: None,
@@ -3382,6 +3578,17 @@ impl Files {
         Ok(())
     }
 
+    #[cfg(feature = "module")]
+    fn not_kept_sentence(&self, drive: &str) -> Option<String> {
+        self.not_kept_here(drive)
+    }
+
+    /// Without the `module` feature nothing is edited live here.
+    #[cfg(not(feature = "module"))]
+    fn not_kept_sentence(&self, _: &str) -> Option<String> {
+        None
+    }
+
     /// `drive`'s card: its folder, its mode, and what it holds here.
     pub fn drive_card(&self, drive: &str) -> Result<DriveCardVm, FilesError> {
         let row = self.local.drive(drive)?.unwrap_or_default();
@@ -3410,7 +3617,7 @@ impl Files {
             materialized,
             materialized_bytes,
             pinned,
-            warning: None,
+            warning: self.not_kept_sentence(drive),
             error,
             write_back: None,
             held: self.held_files(drive)?,
@@ -3437,7 +3644,7 @@ impl Files {
                 "drive": drive,
                 "entry_id": row.entry_id,
                 "content_id": row.content_id,
-            })) {
+            }))? {
                 continue;
             }
             let Ok((entry_drive, path)) = self.path_of(&entry) else {
@@ -3447,7 +3654,7 @@ impl Files {
                 || !self
                     .source
                     .replica
-                    .lets_out(&serde_json::json!({ "drive": drive, "path": path }))
+                    .lets_out(&serde_json::json!({ "drive": drive, "path": path }))?
             {
                 continue;
             }
@@ -3480,7 +3687,7 @@ impl Files {
                     "entry_id": entry_id,
                     "path": path,
                     "content_id": entry.content_id,
-                }))
+                }))?
             {
                 continue;
             }
@@ -3508,7 +3715,7 @@ impl Files {
             "entry_id": pinned.entry.entry.id,
             "path": pinned.entry.path,
             "content_id": pinned.entry.entry.content_id,
-        })) {
+        }))? {
             return Ok(None);
         }
         if pinned.entry.entry.kind == Kind::File
@@ -3528,7 +3735,7 @@ impl Files {
                 && self
                     .source
                     .replica
-                    .lets_out(&serde_json::json!({ "sentence": reason }))
+                    .lets_out(&serde_json::json!({ "sentence": reason }))?
             {
                 failed.push((path, reason));
             }
@@ -3582,7 +3789,7 @@ impl Files {
             if !self
                 .source
                 .replica
-                .lets_out(&serde_json::json!({ "sentence": sentence }))
+                .lets_out(&serde_json::json!({ "sentence": sentence }))?
             {
                 release.sentence = None;
             }
@@ -3601,7 +3808,7 @@ impl Files {
         if !self
             .source
             .replica
-            .lets_out(&serde_json::json!({ "drive": drive, "path": path }))
+            .lets_out(&serde_json::json!({ "drive": drive, "path": path }))?
         {
             return Ok(false);
         }
@@ -3620,7 +3827,7 @@ impl Files {
         let Ok(value) = serde_json::to_value(refusal) else {
             return Ok(false);
         };
-        if !self.source.replica.lets_out(&value) {
+        if !self.source.replica.lets_out(&value)? {
             return Ok(false);
         }
         let path = match refusal {

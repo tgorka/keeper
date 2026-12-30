@@ -33,6 +33,7 @@ fn put(name: &str, refused: bool, sent: bool) -> Pending {
         ambiguous_owner: false,
         again: None,
         typed: false,
+        unseen_holder: None,
     }
 }
 

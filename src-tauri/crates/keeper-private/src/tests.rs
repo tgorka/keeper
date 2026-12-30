@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use keeper_ports::{Replica as _, Source};
+use keeper_ports::{Replica as _, ReplicaError, Source};
 use keeper_testkit::tables::Tables;
 use serde_json::{json, Map, Value};
 
@@ -520,6 +520,49 @@ fn a_text_the_map_holds_and_a_nodes_own_words_carry_the_mark_too() {
     assert_eq!(world.ids("kg_contents"), [id("copen")]);
 }
 
+/// While more is known to come than is here, a mark may be among it: nothing of the domain is told,
+/// and whoever asks hears that, not that there is nothing.
+#[test]
+fn nothing_is_told_of_a_domain_of_which_more_is_to_come() {
+    let world = World::new();
+    world.node("open", "Note", json!({}));
+    let lesser = world.lesser();
+    let ask = || lesser.replica.query("SELECT id FROM kg_nodes", &[]);
+    let left_out = |patience| world.door.left_out(SERVER, &world.source, patience);
+    let moment = Duration::from_millis(50);
+    assert_eq!(ask().expect("rows").len(), 1);
+    let before = left_out(moment).expect("read").expect("whole");
+
+    let is_behind = |now| world.tables.is_behind.store(now, Ordering::SeqCst);
+    is_behind(true);
+    let Err(ReplicaError::Remote {
+        code, retryable, ..
+    }) = ask()
+    else {
+        panic!("it is told");
+    };
+    assert_eq!((code.as_str(), retryable), (crate::BEHIND, true));
+    assert!(left_out(moment).expect("read").is_none());
+    // The person's own replica is not asked for leave.
+    let own = world.source.replica.query("SELECT id FROM kg_nodes", &[]);
+    assert_eq!(own.expect("rows").len(), 1);
+
+    // The rest comes while somebody waits, and a mark with it.
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| left_out(Duration::from_secs(9)).expect("read"));
+        std::thread::sleep(moment);
+        world.tables.put(
+            "kg_contents",
+            json!({"id": id("cone"), "graph": DOMAIN, "owner_node_id": id("nopen"),
+                "body": {"inline_text": "kept #private"}}),
+        );
+        is_behind(false);
+        let after = waits.join().expect("ends").expect("whole");
+        assert!(!before.covers(&after), "something is private now");
+        assert!(after.covers(&before) && after.covers(&after));
+    });
+    assert!(ask().expect("rows").is_empty());
+}
 #[test]
 fn an_older_version_is_shown_once_it_was_judged_open_itself() {
     let world = World::new();
@@ -2706,6 +2749,9 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         pages: Mutex<std::collections::VecDeque<Vec<Map<String, Value>>>>,
     }
     impl keeper_ports::Replica for QueueReplica {
+        fn caught_up(&self, _: &dyn Fn() -> bool) -> Result<bool, keeper_ports::ReplicaError> {
+            Ok(true)
+        }
         fn mutate(
             &self,
             ops: Vec<keeper_ports::RowOp>,
@@ -3948,6 +3994,205 @@ fn warm_here_yields_cooperatively_over_uncached_files_and_reports_persist_failur
 }
 
 #[test]
+fn warm_here_skipping_skips_known_absent_and_probes_only_new_entries() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingTexts {
+        shelf: Arc<Shelf>,
+        probes: AtomicUsize,
+    }
+    impl Texts for CountingTexts {
+        fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            self.shelf.here(at, content, most)
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let tables = held();
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    for i in 0..200usize {
+        let text = format!("remote note {i}\n");
+        tables.put(
+            "files_entries",
+            json!({"id": format!("01A0000000000000000000{i:04}"), "parent_id": id("root"),
+                "name": format!("r{i}.md"), "kind": "file", "domain": DOMAIN,
+                "drive_key": "mine/notes", "lifecycle": "live",
+                "content_id": content_id(text.as_bytes()), "size": text.len()}),
+        );
+    }
+    let shelf = Arc::new(Shelf::default());
+    let texts = CountingTexts {
+        shelf: Arc::clone(&shelf),
+        probes: AtomicUsize::new(0),
+    };
+    let door = Door::new(None, shelf.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables.clone(),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let stop = AtomicBool::new(false);
+
+    // First full pass discovers all 200 remote entries are absent.
+    let mut absent_set: HashSet<(String, String)> = HashSet::new();
+    let mut newly_absent = Vec::new();
+    let first = door
+        .warm_here_skipping(
+            SERVER,
+            &source,
+            &texts,
+            &absent_set,
+            &mut newly_absent,
+            &stop,
+            || true,
+        )
+        .expect("first warm");
+    assert_eq!(first.judged, 0);
+    assert_eq!(first.remaining, 200);
+    assert_eq!(texts.probes.load(Ordering::Relaxed), 200);
+    assert_eq!(newly_absent.len(), 200);
+    absent_set.extend(newly_absent);
+
+    // One new local file arrives while the 200 remote entries stay absent:
+    // delta pass must probe only the 1 new file instead of all 201 entries.
+    let fresh_text = "fresh local note\n";
+    let fresh_cid = content_id(fresh_text.as_bytes());
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(fresh_cid.clone(), fresh_text.as_bytes().to_vec());
+    tables.put(
+        "files_entries",
+        json!({"id": id("fresh1"), "parent_id": id("root"), "name": "fresh.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": fresh_cid, "size": fresh_text.len()}),
+    );
+    texts.probes.store(0, Ordering::Relaxed);
+    let mut delta_absent = Vec::new();
+    let second = door
+        .warm_here_skipping(
+            SERVER,
+            &source,
+            &texts,
+            &absent_set,
+            &mut delta_absent,
+            &stop,
+            || true,
+        )
+        .expect("delta warm");
+    assert_eq!(second.judged, 1);
+    assert_eq!(second.remaining, 200);
+    assert_eq!(
+        texts.probes.load(Ordering::Relaxed),
+        1,
+        "delta pass must skip known-absent (entry, content) pairs and probe only newly arrived files"
+    );
+    assert!(delta_absent.is_empty());
+
+    // An unbound earlier entry sharing a content_id with a locally bound entry
+    // must NOT suppress probing the locally present entry (full or delta pass).
+    struct EntryScopedTexts {
+        present_entry: String,
+        bytes: Vec<u8>,
+        probes: AtomicUsize,
+    }
+    impl Texts for EntryScopedTexts {
+        fn here(&self, at: At<'_>, _content: &str, _most: u64) -> Option<Vec<u8>> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            (at.entry == self.present_entry).then(|| self.bytes.clone())
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let shared_text = "shared boilerplate note\n";
+    let shared_cid = content_id(shared_text.as_bytes());
+    let unbound_id = "01000000000000000000000001".to_owned();
+    let bound_id = "01ZZZZZZZZZZZZZZZZZZZZZZZ9".to_owned();
+    tables.put(
+        "files_entries",
+        json!({"id": unbound_id, "parent_id": id("root"), "name": "unbound-copy.md",
+            "kind": "file", "domain": DOMAIN, "drive_key": "mine/unbound",
+            "lifecycle": "live", "content_id": shared_cid, "size": shared_text.len()}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": bound_id, "parent_id": id("root"), "name": "local-copy.md",
+            "kind": "file", "domain": DOMAIN, "drive_key": "mine/notes",
+            "lifecycle": "live", "content_id": shared_cid, "size": shared_text.len()}),
+    );
+    // Simulate `unbound_id` already being marked absent from an earlier pass;
+    // `bound_id` must still be probed and judged even though it shares `shared_cid`.
+    absent_set.insert((unbound_id, shared_cid));
+    let scoped = EntryScopedTexts {
+        present_entry: bound_id,
+        bytes: shared_text.as_bytes().to_vec(),
+        probes: AtomicUsize::new(0),
+    };
+    let mut third_absent = Vec::new();
+    let third = door
+        .warm_here_skipping(
+            SERVER,
+            &source,
+            &scoped,
+            &absent_set,
+            &mut third_absent,
+            &stop,
+            || true,
+        )
+        .expect("shared content delta warm");
+    assert_eq!(
+        third.judged, 1,
+        "local entry sharing content_id must be judged"
+    );
+    assert_eq!(scoped.probes.load(Ordering::Relaxed), 1);
+    assert!(third_absent.is_empty());
+
+    // Also verify a single full pass (`warm_here_with`, empty `skip`) probes
+    // the second locally bound entry after the first unbound entry misses on
+    // the same `content_id`.
+    let full_text = "another shared boilerplate\n";
+    let full_cid = content_id(full_text.as_bytes());
+    let full_unbound = "01000000000000000000000002".to_owned();
+    let full_bound = "01ZZZZZZZZZZZZZZZZZZZZZZZ8".to_owned();
+    tables.put(
+        "files_entries",
+        json!({"id": full_unbound, "parent_id": id("root"), "name": "unbound-full.md",
+            "kind": "file", "domain": DOMAIN, "drive_key": "mine/unbound",
+            "lifecycle": "live", "content_id": full_cid, "size": full_text.len()}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": full_bound, "parent_id": id("root"), "name": "local-full.md",
+            "kind": "file", "domain": DOMAIN, "drive_key": "mine/notes",
+            "lifecycle": "live", "content_id": full_cid, "size": full_text.len()}),
+    );
+    let full_scoped = EntryScopedTexts {
+        present_entry: full_bound,
+        bytes: full_text.as_bytes().to_vec(),
+        probes: AtomicUsize::new(0),
+    };
+    let fourth = door
+        .warm_here_with(SERVER, &source, &full_scoped, &stop, || true)
+        .expect("shared content full warm");
+    assert_eq!(
+        fourth.judged, 1,
+        "full pass must still probe locally bound entry after earlier unbound miss on same content_id"
+    );
+}
+
+#[test]
 fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -4431,6 +4676,9 @@ fn lesser_forwards_is_behind_from_inner_replica() {
             variable: &str,
         ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
             self.inner.granted(table, variable)
+        }
+        fn awaited(&self, unit: &keeper_ports::Unit) -> Result<bool, keeper_ports::ReplicaError> {
+            self.inner.awaited(unit)
         }
         fn revoked_units(
             &self,
@@ -6316,4 +6564,176 @@ fn what_was_just_sent_is_told_only_where_it_is_known_to_be_open() {
     let told = world.door.without(SERVER, &world.source, away);
     let expected = json!({"flushed": [{"outcome": "accepted"}]});
     assert_eq!(told.expect("the rows are read"), Some(expected));
+}
+
+#[test]
+fn every_door_and_lesser_read_refuses_while_behind() {
+    use std::sync::atomic::Ordering;
+    let world = World::new();
+    world.named("dopen", "open.md", "root", "Words.\n", true);
+    let lesser = world.door.source(SERVER, &world.source);
+    let is_behind = |err: ReplicaError| match err {
+        ReplicaError::Remote {
+            code,
+            message,
+            retryable,
+        } => {
+            assert_eq!(code, crate::BEHIND);
+            assert!(retryable);
+            assert_eq!(message, crate::BEHIND_SENTENCE);
+        }
+        other => panic!("expected still_fetching, got {other:?}"),
+    };
+
+    world.tables.is_behind.store(true, Ordering::SeqCst);
+
+    is_behind(
+        world
+            .door
+            .names(SERVER, &world.source, &json!({"path": "open.md"}), false)
+            .expect_err("names"),
+    );
+    is_behind(
+        world
+            .door
+            .without(SERVER, &world.source, json!({"ok": true}))
+            .expect_err("without"),
+    );
+    is_behind(
+        world
+            .door
+            .names_note(
+                SERVER,
+                &world.source,
+                crate::NoteVault {
+                    drive: "notes",
+                    subfolder: "",
+                    default_template: None,
+                },
+                &json!({"path": "open.md"}),
+                false,
+            )
+            .expect_err("names_note"),
+    );
+    is_behind(
+        world
+            .door
+            .without_notes(SERVER, &world.source, "notes", "", json!({"rows": []}))
+            .expect_err("without_notes"),
+    );
+    is_behind(
+        world
+            .door
+            .notes_left_out(SERVER, &world.source, "notes", "", &["open.md"])
+            .expect_err("notes_left_out"),
+    );
+    is_behind(
+        world
+            .door
+            .leaves_out_nothing(SERVER, &world.source)
+            .expect_err("leaves_out_nothing"),
+    );
+    is_behind(
+        world
+            .door
+            .unread_in(SERVER, &world.source, None)
+            .expect_err("unread_in"),
+    );
+    is_behind(
+        world
+            .door
+            .ensure_settled(SERVER, &world.source)
+            .expect_err("ensure_settled"),
+    );
+    // Lesser blocks every read method, including non-graph SQL and empty remote queries.
+    is_behind(
+        lesser
+            .replica
+            .query("SELECT 1 AS one", &[])
+            .expect_err("non-graph query"),
+    );
+    is_behind(
+        lesser
+            .replica
+            .remote_query("files.history", json!({"version": 1}))
+            .expect_err("empty remote_query"),
+    );
+    is_behind(
+        lesser
+            .replica
+            .fetch_blob("sha256:00")
+            .expect_err("fetch_blob"),
+    );
+    is_behind(
+        lesser
+            .replica
+            .cached_blob("sha256:00")
+            .expect_err("cached_blob"),
+    );
+    is_behind(lesser.replica.presence("dir:alpha").expect_err("presence"));
+    is_behind(
+        lesser
+            .replica
+            .refused_commits("config_values")
+            .expect_err("refused_commits"),
+    );
+    is_behind(
+        lesser
+            .replica
+            .lets_out(&json!({"ok": true}))
+            .expect_err("lets_out must refuse with BEHIND while behind"),
+    );
+
+    // Once settled again, reads resume immediately.
+    world.tables.is_behind.store(false, Ordering::SeqCst);
+    assert!(!world
+        .door
+        .names(SERVER, &world.source, &json!({"path": "open.md"}), false)
+        .expect("names once settled"));
+    assert!(lesser
+        .replica
+        .lets_out(&json!({"ok": true}))
+        .expect("lets_out once settled"));
+}
+
+#[test]
+fn zero_patience_does_not_bypass_startup_asking_and_without_notes_drops_private_tags() {
+    let world = World::new();
+    world.tables.is_asking.store(true, Ordering::SeqCst);
+    assert!(
+        world
+            .door
+            .left_out(SERVER, &world.source, Duration::ZERO)
+            .expect("zero probe")
+            .is_none(),
+        "Duration::ZERO probe must not bypass startup asking == true"
+    );
+    assert!(
+        world
+            .door
+            .left_out(SERVER, &world.source, Duration::from_millis(25))
+            .expect("bounded wait")
+            .is_some(),
+        "non-zero patience falls back when !behind and server did not answer"
+    );
+    world.tables.is_asking.store(false, Ordering::SeqCst);
+
+    let tags = json!({
+        "vault": "v1",
+        "tags": [
+            {"path": "work", "count": 3},
+            {"path": "private", "count": 2},
+            {"path": "private/journal", "count": 1}
+        ]
+    });
+    let filtered = world
+        .door
+        .without_notes(SERVER, &world.source, "notes", "", tags)
+        .expect("without_notes")
+        .expect("filtered tags");
+    assert_eq!(
+        filtered["tags"],
+        json!([{"path": "work", "count": 3}]),
+        "private tag entries must be stripped from notes.tags answers: {filtered}"
+    );
 }

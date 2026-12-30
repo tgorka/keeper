@@ -28,6 +28,10 @@ use tokio::sync::watch;
 use super::*;
 use crate::phone::{roles, transfer, Knobs, World, DRIVE, SETTLE};
 
+/// The last words of a process that was killed (keeperbook 1.4).
+#[path = "last_words.rs"]
+mod last_words;
+
 const PAGE: &str = "01J0000000000000000000KB01";
 const TEXT: &str = "<p id=a>one</p>\n<p id=b>two</p>\n<p id=c>three</p>\n";
 /// The same in a page that says of itself that it is one.
@@ -675,6 +679,801 @@ fn a_commit_taken_by_another_opening_has_not_arrived() {
             once(&live, "one");
         }
     }
+}
+
+/// The server took act `number`, and the row with it is on this device's disk. The page is not
+/// asked, for then it would look.
+fn on_this_disk(replica: &dyn Replica, number: u64) {
+    until("the row is on this disk", || {
+        replica.sync_now();
+        let row = replica.served_row("files_live", PAGE).expect("reads");
+        row.is_some_and(|row| {
+            let hex = row.values["crdt"]["$bytes"].as_str().expect("bytes");
+            let row = LiveCrdtDoc::from_crdt_bytes(&hex::decode(hex).expect("hex"));
+            let text = row.expect("a document").text();
+            text.contains(&format!("act {number}."))
+        })
+    });
+    let waits = replica.row_writes("files_live", PAGE, None).expect("reads");
+    let unheard = replica.row_unheard("files_live", PAGE).expect("reads");
+    assert!(waits.pending.is_empty() && unheard.is_empty());
+}
+
+/// The line is gone, and nobody asked the page, as in [`on_this_disk`].
+fn away_unseen(server: &LiveTestServer, tablet: &Tablet, replica: &dyn Replica) {
+    server.set_offline(&tablet.token, true);
+    until("the tablet is away", || {
+        replica.state().link != LinkState::Connected
+    });
+}
+
+/// An act arrived, and its row came to this disk between two looks of the page. Then the line went,
+/// the app was left and killed, and others opened the file anew. The draft names as unsent only what
+/// did not arrive, whether the page looked once more or not: every act is there once.
+#[test]
+fn what_is_on_this_disk_is_not_brought_again() {
+    for (looked, more) in [(false, true), (false, false), (true, true)] {
+        for (text, opens_again) in [
+            (A_PAGE, true),
+            (A_PAGE, false),
+            (A_NOTE, true),
+            (A_NOTE, false),
+        ] {
+            let server = LiveTestServer::start("alpha");
+            server.add_file(PAGE, text);
+            let tablet = Tablet::new(&server, "person-a", "tab-1");
+            let other = Tablet::new(&server, "person-b", "tab-2");
+            let files = tablet.start(&server);
+            let page = open(&files);
+            let replica = Arc::clone(&page.lock().expect("session").source().replica);
+            act(&page, 1, true);
+            on_this_disk(replica.as_ref(), 1);
+            away_unseen(&server, &tablet, replica.as_ref());
+            if looked {
+                page.lock().expect("session").sync_from_replica(now_ms());
+            }
+            if more {
+                act(&page, 2, true);
+            }
+            page.lock().expect("session").suspend();
+            assert_eq!(tablet.keeps_a_draft(), more, "of what did not arrive alone");
+            drop(replica);
+            kill(page, files);
+            let (_theirs_files, theirs) = opened_by_others(&server, &other);
+
+            server.set_offline(&tablet.token, false);
+            let source = tablet.source(&server);
+            let replica = Arc::clone(&source.replica);
+            let files = tablet.over(source);
+            until("the old commit was sent", || {
+                replica.sync_now();
+                let writes = replica.row_writes("files_live", PAGE, None);
+                writes.is_ok_and(|writes| writes.pending.is_empty())
+            });
+            let page = opens_again.then(|| join(&files).1);
+            until("the draft is home", || {
+                if let Some(page) = &page {
+                    tick(page);
+                } else {
+                    files.settle_live_drafts().expect("settles");
+                }
+                tick(&theirs);
+                let live = server.live_text(PAGE).expect("open");
+                live.contains("act 2.") == more && !tablet.keeps_a_draft()
+            });
+            let live = server.live_text(PAGE).expect("open");
+            once(&live, "act 1.");
+            once(&live, "meanwhile");
+            assert_eq!(live.matches("act 2.").count(), usize::from(more));
+        }
+    }
+}
+
+/// The server closes the file, and others open it anew and write in it.
+fn opened_by_others(server: &LiveTestServer, other: &Tablet) -> (Files, SharedSession) {
+    reap(server);
+    let files = other.start(server);
+    let page = open(&files);
+    append(&page, "<p>meanwhile</p>");
+    until("theirs is there", || {
+        tick(&page);
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains("meanwhile"))
+    });
+    (files, page)
+}
+
+/// The app is left while the replica is in a round that its server does not answer. The system may
+/// end the app before that is over: the draft is on the disk by then, with what was typed last, and
+/// names the edit once it could be handed over.
+#[test]
+fn the_draft_does_not_wait_for_the_network() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let (_, page) = files.join_live(PAGE, None, Duration::from_secs(60));
+    let page = page.expect("a session");
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    away_unseen(&server, &tablet, replica.as_ref());
+    act(&page, 1, false);
+    assert_eq!(faults.writes.load(Ordering::SeqCst), 0, "not handed over");
+    faults.in_a_round.store(true, Ordering::SeqCst);
+    let left = std::thread::spawn({
+        let page = Arc::clone(&page);
+        move || page.lock().expect("session").suspend()
+    });
+    until("it hands the edit over", || {
+        faults.writes.load(Ordering::SeqCst) == 1
+    });
+    let draft = tablet.drafts("json").pop();
+    let draft = draft.map(|draft| std::fs::read(draft).expect("reads"));
+    faults.in_a_round.store(false, Ordering::SeqCst);
+    left.join().expect("left");
+    let draft = draft.expect("a draft while the edit still waits to be handed over");
+    let draft: Value = serde_json::from_slice(&draft).expect("json");
+    once(draft["text"].as_str().expect("text"), "act 1.");
+
+    let drafts = tablet.drafts("json");
+    assert_eq!(drafts.len(), 1);
+    let draft = std::fs::read(&drafts[0]).expect("reads");
+    let draft: Value = serde_json::from_slice(&draft).expect("json");
+    assert_eq!(draft["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(draft["sent"].as_array().map(Vec::len), Some(1));
+}
+
+/// Everything typed was handed over already: leaving writes the draft, and no commit that says
+/// nothing. A page that ever took something out had one more at each leaving.
+#[test]
+fn leaving_hands_over_nothing_where_nothing_is_new() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let page = open(&files);
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    away_unseen(&server, &tablet, replica.as_ref());
+    // The acts it holds are written over the ones from before, which takes those out.
+    act(&page, 1, true);
+    act(&page, 2, true);
+    let before = faults.writes.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        page.lock().expect("session").suspend();
+    }
+    assert_eq!(faults.writes.load(Ordering::SeqCst), before);
+    let drafts = tablet.drafts("json");
+    assert_eq!(drafts.len(), 1);
+    let draft = std::fs::read(&drafts[0]).expect("reads");
+    let draft: Value = serde_json::from_slice(&draft).expect("json");
+    assert_eq!(draft["commits"].as_array().map(Vec::len), Some(2));
+    once(draft["text"].as_str().expect("text"), "act 2.");
+}
+
+/// With two open pages in one [`LiveRegistry`], `LiveRegistry::suspend()` writes BOTH pages'
+/// drafts before handing either page's pending edit over to a replica: a domain stuck in a
+/// network round during Pass 2 never prevents another open page's draft from reaching disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_writes_every_open_pages_draft_before_waiting_for_any_network() {
+    const PAGE_TWO: &str = "e-page-2";
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    server.add_file(PAGE_TWO, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let live: Arc<LiveRegistry> = Arc::default();
+    let local = bound(&source, &live, tablet.layout());
+    let at = json!({"server": SERVER, "domain": "alpha"});
+    let mut joined_pages = Vec::new();
+    for entry_id in [PAGE, PAGE_TWO] {
+        let joined = local
+            .call(
+                "files.live_join",
+                json!({"target": at, "entry_id": entry_id}),
+            )
+            .await
+            .expect("joins");
+        assert_eq!(joined["status"], "live");
+        let version = joined["doc_version"].as_u64().expect("version");
+        let end = u32::try_from(
+            joined["text"]
+                .as_str()
+                .expect("text")
+                .encode_utf16()
+                .count(),
+        )
+        .expect("length");
+        joined_pages.push((entry_id, version, end));
+    }
+    assert_eq!(live.open(), 2);
+
+    away_unseen(&server, &tablet, source.replica.as_ref());
+    for ((entry_id, version, end), words) in joined_pages
+        .into_iter()
+        .zip(["<p>words on page one.</p>\n", "<p>words on page two.</p>\n"])
+    {
+        let answer = local
+            .call(
+                "files.live_edit",
+                json!({
+                    "target": at,
+                    "entry_id": entry_id,
+                    "base_version": version,
+                    "client_edit_id": 1,
+                    "splices": [{"from": end, "to": end, "insert": words}],
+                    "flush": false,
+                }),
+            )
+            .await
+            .expect("edit accepted");
+        assert_eq!(answer["accepted"], true);
+        assert_eq!(answer["flushed"], false);
+    }
+    assert_eq!(
+        faults.writes.load(Ordering::SeqCst),
+        0,
+        "neither handed over"
+    );
+    assert!(
+        tablet.drafts("json").is_empty(),
+        "neither draft written yet"
+    );
+
+    faults.in_a_round.store(true, Ordering::SeqCst);
+    let left = std::thread::spawn({
+        let live = Arc::clone(&live);
+        move || live.suspend()
+    });
+    until("the first page hands its edit over", || {
+        faults.writes.load(Ordering::SeqCst) == 1
+    });
+    let while_blocked: Vec<Value> = tablet
+        .drafts("json")
+        .into_iter()
+        .map(|path| serde_json::from_slice(&std::fs::read(path).expect("reads")).expect("json"))
+        .collect();
+    faults.in_a_round.store(false, Ordering::SeqCst);
+    left.join().expect("left");
+
+    assert_eq!(
+        while_blocked.len(),
+        2,
+        "both open pages must have drafts on disk before either waits on mutate"
+    );
+    let text_of = |drafts: &[Value], entry_id: &str| -> String {
+        drafts
+            .iter()
+            .find(|draft| draft["entry_id"].as_str() == Some(entry_id))
+            .and_then(|draft| draft["text"].as_str())
+            .expect("draft for page")
+            .to_owned()
+    };
+    once(&text_of(&while_blocked, PAGE), "words on page one.");
+    once(&text_of(&while_blocked, PAGE_TWO), "words on page two.");
+
+    let after: Vec<Value> = tablet
+        .drafts("json")
+        .into_iter()
+        .map(|path| serde_json::from_slice(&std::fs::read(path).expect("reads")).expect("json"))
+        .collect();
+    assert_eq!(after.len(), 2);
+    for entry_id in [PAGE, PAGE_TWO] {
+        let draft = after
+            .iter()
+            .find(|draft| draft["entry_id"].as_str() == Some(entry_id))
+            .expect("draft after suspend");
+        assert_eq!(draft["commits"].as_array().map(Vec::len), Some(1));
+        assert_eq!(draft["sent"].as_array().map(Vec::len), Some(1));
+    }
+}
+
+/// Shared harness for edits arriving on one open page between Pass 1 (`suspend_draft`) and Pass 2
+/// (`suspend_push`) of [`LiveRegistry::suspend`] while another page is blocked in `mutate`.
+async fn interleaved_edit_between_suspend_passes(flush_interleaved: bool) {
+    let server_1 = LiveTestServer::start("alpha");
+    let server_2 = LiveTestServer::start("beta");
+    server_1.add_file(PAGE, A_PAGE);
+    server_2.add_file(PAGE, A_PAGE);
+    let tablet_1 = Tablet::new(&server_1, "person-a", "tab-1");
+    let tablet_2 = Tablet::new(&server_2, "person-a", "tab-2");
+    let (source_1, faults_1, _world_1) = with_faults(tablet_1.source(&server_1));
+    let (source_2, faults_2, _world_2) = with_faults(tablet_2.source(&server_2));
+    let live: Arc<LiveRegistry> = Arc::default();
+    let binding = |domain: &str, source: &Source, layout: Layout| FilesBinding {
+        server: SERVER.to_owned(),
+        domain: domain.to_owned(),
+        open: Arc::new({
+            let source = source.clone();
+            move || {
+                Files::new(SERVER, source.clone(), None, &layout).map_err(|error| error.to_string())
+            }
+        }),
+    };
+    let module = FilesModule::new(vec![
+        binding("alpha", &source_1, tablet_1.layout()),
+        binding("beta", &source_2, tablet_2.layout()),
+    ])
+    .over_live(Arc::clone(&live))
+    .editing();
+    let info = keeper_runtime::AppInfo {
+        version: "0.0.0".to_owned(),
+        build: "test".to_owned(),
+        snapshot_digest: String::new(),
+        module_digests: BTreeMap::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let local = Runtime::build(info, vec![Arc::new(module)])
+        .expect("the module starts")
+        .1;
+
+    let mut joined = Vec::new();
+    for domain in ["alpha", "beta"] {
+        let at = json!({"server": SERVER, "domain": domain});
+        let answer = local
+            .call("files.live_join", json!({"target": at, "entry_id": PAGE}))
+            .await
+            .expect("joins");
+        assert_eq!(answer["status"], "live");
+        let version = answer["doc_version"].as_u64().expect("version");
+        let end = u32::try_from(
+            answer["text"]
+                .as_str()
+                .expect("text")
+                .encode_utf16()
+                .count(),
+        )
+        .expect("length");
+        joined.push((domain, version, end));
+    }
+    assert_eq!(live.open(), 2);
+
+    if flush_interleaved {
+        // Stay Connected so the interleaved `flush: true` hits `OWED_GRACE` (skipping a draft on
+        // `Keep::Flushed`), while keeping the served row from advancing.
+        faults_1.row_stays_away(source_1.replica.as_ref(), PAGE, true);
+        faults_2.row_stays_away(source_2.replica.as_ref(), PAGE, true);
+    } else {
+        away_unseen(&server_1, &tablet_1, source_1.replica.as_ref());
+        away_unseen(&server_2, &tablet_2, source_2.replica.as_ref());
+    }
+
+    // Give both pages an initial unpushed edit so whichever page Pass 2 visits first blocks in
+    // `mutate()`, leaving the other guaranteed between Pass 1 and Pass 2.
+    let mut versions = BTreeMap::new();
+    let mut ends = BTreeMap::new();
+    for (domain, version, end) in joined {
+        let at = json!({"server": SERVER, "domain": domain});
+        let words = format!("<p>initial on {domain}.</p>\n");
+        let answer = local
+            .call(
+                "files.live_edit",
+                json!({
+                    "target": at,
+                    "entry_id": PAGE,
+                    "base_version": version,
+                    "client_edit_id": 1,
+                    "splices": [{"from": end, "to": end, "insert": words}],
+                    "flush": false,
+                }),
+            )
+            .await
+            .expect("first edit");
+        assert_eq!(answer["accepted"], true);
+        assert_eq!(answer["flushed"], false);
+        versions.insert(domain, answer["doc_version"].as_u64().expect("v2"));
+        ends.insert(
+            domain,
+            end + u32::try_from(words.encode_utf16().count()).expect("len"),
+        );
+    }
+
+    faults_1.in_a_round.store(true, Ordering::SeqCst);
+    faults_2.in_a_round.store(true, Ordering::SeqCst);
+    let left = std::thread::spawn({
+        let live = Arc::clone(&live);
+        move || live.suspend()
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while faults_1.writes.load(Ordering::SeqCst) == 0 && faults_2.writes.load(Ordering::SeqCst) == 0
+    {
+        assert!(Instant::now() < deadline, "one page enters Pass 2 mutate");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (first_faults, second_domain, second_tablet, second_faults) =
+        if faults_1.writes.load(Ordering::SeqCst) == 1 {
+            (&faults_1, "beta", &tablet_2, &faults_2)
+        } else {
+            (&faults_2, "alpha", &tablet_1, &faults_1)
+        };
+    assert_eq!(
+        second_faults.writes.load(Ordering::SeqCst),
+        0,
+        "second page has not entered Pass 2 yet"
+    );
+
+    let read_draft = |tablet: &Tablet| -> String {
+        let drafts = tablet.drafts("json");
+        assert_eq!(drafts.len(), 1, "one draft for second page");
+        let draft: Value =
+            serde_json::from_slice(&std::fs::read(&drafts[0]).expect("reads")).expect("json");
+        draft["text"].as_str().expect("text").to_owned()
+    };
+
+    let at_b = json!({"server": SERVER, "domain": second_domain});
+    let version_b = versions[second_domain];
+    let end_b = ends[second_domain];
+    let interleaved = if flush_interleaved {
+        "<p>interleaved trace b.</p>\n"
+    } else {
+        "<p>interleaved trace a.</p>\n"
+    };
+    if !flush_interleaved {
+        // Flush the first edit on the second page so `last_edit_at` resets to `None` and the
+        // interleaved `flush: false` edit cannot trip the 250 ms coalesce window under load.
+        second_faults.in_a_round.store(false, Ordering::SeqCst);
+        let flush_first = local
+            .call(
+                "files.live_edit",
+                json!({
+                    "target": at_b,
+                    "entry_id": PAGE,
+                    "base_version": version_b,
+                    "client_edit_id": 2,
+                    "splices": [],
+                    "flush": true,
+                }),
+            )
+            .await
+            .expect("flush first edit");
+        assert_eq!(flush_first["accepted"], true);
+        assert_eq!(flush_first["flushed"], true);
+        assert_eq!(second_faults.writes.load(Ordering::SeqCst), 1);
+        second_faults.in_a_round.store(true, Ordering::SeqCst);
+    } else {
+        second_faults.in_a_round.store(false, Ordering::SeqCst);
+    }
+    let answer = local
+        .call(
+            "files.live_edit",
+            json!({
+                "target": at_b,
+                "entry_id": PAGE,
+                "base_version": version_b,
+                "client_edit_id": 3,
+                "splices": [{"from": end_b, "to": end_b, "insert": interleaved}],
+                "flush": flush_interleaved,
+            }),
+        )
+        .await
+        .expect("interleaved edit");
+    assert_eq!(answer["accepted"], true);
+    assert_eq!(answer["flushed"], flush_interleaved);
+    assert!(
+        !read_draft(second_tablet).contains(interleaved),
+        "interleaved edit (flush={flush_interleaved}) must not have written a draft yet"
+    );
+
+    first_faults.in_a_round.store(false, Ordering::SeqCst);
+    if !flush_interleaved {
+        until("second page enters Pass 2 mutate", || {
+            second_faults.writes.load(Ordering::SeqCst) == 2
+        });
+        let text_while_b_blocked = read_draft(second_tablet);
+        second_faults.in_a_round.store(false, Ordering::SeqCst);
+        left.join().expect("left");
+        once(&text_while_b_blocked, interleaved);
+    } else {
+        left.join().expect("left");
+        assert_eq!(
+            second_faults.writes.load(Ordering::SeqCst),
+            1,
+            "only the interleaved flush pushed; Pass 2 sends no extra commit"
+        );
+        once(&read_draft(second_tablet), interleaved);
+    }
+}
+
+/// Trace A: an unflushed edit arriving on Session B between Pass 1 and Pass 2 has its draft
+/// written by `suspend_push` before Session B can block in `mutate()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unflushed_edit_between_suspend_passes_is_kept_before_push() {
+    interleaved_edit_between_suspend_passes(false).await;
+}
+
+/// Trace B: an edit flushed on Session B while `LinkState::Connected` within `OWED_GRACE` between
+/// Pass 1 and Pass 2 leaves `pending_local_edits == false`, yet `suspend_push` still writes its
+/// draft before `LiveRegistry::suspend()` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flushed_edit_within_grace_between_suspend_passes_is_kept() {
+    interleaved_edit_between_suspend_passes(true).await;
+}
+
+/// What the disk once showed stays known: the app is left a second time, with more typed, and now
+/// the disk does not answer. The draft from then on names what was typed since, and not the act that
+/// was seen to have arrived; also where everything had, and no draft was left.
+#[test]
+fn what_was_seen_to_have_arrived_stays_seen() {
+    let mut wrong = Vec::new();
+    for unanswered in ["the version", "the row"] {
+        for between in [false, true] {
+            let server = LiveTestServer::start("alpha");
+            server.add_file(PAGE, A_PAGE);
+            let tablet = Tablet::new(&server, "person-a", "tab-1");
+            let other = Tablet::new(&server, "person-b", "tab-2");
+            let peer_tablet = Tablet::new(&server, "person-c", "tab-3");
+            let (source, faults, _world) = with_faults(tablet.source(&server));
+            let files = tablet.over(source);
+            let (_, page) = files.join_live(PAGE, None, Duration::from_secs(60));
+            let page = page.expect("a session");
+            let peer_files = peer_tablet.start(&server);
+            let peer = open(&peer_files);
+            let replica = Arc::clone(&page.lock().expect("session").source().replica);
+            act(&page, 1, true);
+            on_this_disk(replica.as_ref(), 1);
+            away_unseen(&server, &tablet, replica.as_ref());
+            if between {
+                // Keep act 2 out of the outbox so pulling a newer row below does not push act 2.
+                faults.no_writes.store(true, Ordering::SeqCst);
+                act(&page, 2, false);
+                page.lock().expect("session").suspend();
+                faults.no_writes.store(false, Ordering::SeqCst);
+            } else {
+                page.lock().expect("session").suspend();
+            }
+            assert_eq!(tablet.keeps_a_draft(), between);
+
+            // Advance the row on disk to a newer version in this same opening so `no_row` really
+            // reaches `read_live_row` with `self.seen` already populated.
+            let seen_version = replica
+                .served_version("files_live", PAGE)
+                .expect("reads")
+                .expect("version");
+            append(&peer, "<p>from peer</p>");
+            until("peer is on server", || {
+                tick(&peer);
+                server
+                    .live_text(PAGE)
+                    .is_some_and(|text| text.contains("from peer"))
+            });
+            drop(peer);
+            drop(peer_files);
+            server.set_offline(&tablet.token, false);
+            until("a newer row is on this disk", || {
+                replica.sync_now();
+                replica
+                    .served_version("files_live", PAGE)
+                    .expect("reads")
+                    .is_some_and(|version| version > seen_version)
+            });
+            away_unseen(&server, &tablet, replica.as_ref());
+
+            let fault = match unanswered {
+                "the version" => &faults.no_version,
+                _ => &faults.no_row,
+            };
+            let before_refused = faults.rows_refused.load(Ordering::SeqCst);
+            fault.store(true, Ordering::SeqCst);
+            act(&page, 3, true);
+            page.lock().expect("session").suspend();
+            fault.store(false, Ordering::SeqCst);
+            assert!(
+                faults.rows_refused.load(Ordering::SeqCst) > before_refused,
+                "{unanswered} not answered, act 2 in between {between}: fault must have been hit"
+            );
+            assert!(tablet.keeps_a_draft());
+            drop(replica);
+            kill(page, files);
+            let (_theirs_files, theirs) = opened_by_others(&server, &other);
+
+            server.set_offline(&tablet.token, false);
+            let source = tablet.source(&server);
+            let replica = Arc::clone(&source.replica);
+            let files = tablet.over(source);
+            until("the old commits were sent", || {
+                replica.sync_now();
+                let writes = replica.row_writes("files_live", PAGE, None);
+                writes.is_ok_and(|writes| writes.pending.is_empty())
+            });
+            let page = join(&files).1;
+            until("the draft is home", || {
+                tick(&page);
+                tick(&theirs);
+                let live = server.live_text(PAGE).expect("open");
+                live.contains("act 3.") && !tablet.keeps_a_draft()
+            });
+            let live = server.live_text(PAGE).expect("open");
+            once(&live, "from peer");
+            once(&live, "meanwhile");
+            let stand = [1, 2, 3].map(|act| live.matches(&format!("act {act}.")).count());
+            if stand != [1, usize::from(between), 1] {
+                wrong.push(format!(
+                    "{unanswered} not answered, act 2 in between {between}: {stand:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// When every edit has already arrived in the row on this disk (before the page's next look),
+/// leaving needs neither a lock file nor a draft: even if `live-drafts/` cannot be written,
+/// nothing is flagged as unkept and no file is created there. Once an unsent edit is typed, the
+/// same unwritable path flags the warning as expected.
+#[test]
+fn nothing_is_written_or_flagged_when_everything_is_on_this_disk() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let (_, page) = files.join_live(PAGE, None, Duration::from_secs(60));
+    let page = page.expect("a session");
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    act(&page, 1, true);
+    on_this_disk(replica.as_ref(), 1);
+    away_unseen(&server, &tablet, replica.as_ref());
+
+    // Block `live-drafts` with a regular file so `claim_new_place` cannot create a directory or
+    // lock file on any platform.
+    let drafts_path = tablet.dir.path().join("files/live-drafts");
+    assert!(!drafts_path.exists());
+    std::fs::write(&drafts_path, b"not a directory").expect("block drafts path");
+
+    page.lock().expect("session").suspend();
+    assert!(drafts_path.is_file(), "no drafts directory or lock created");
+    let after = page.lock().expect("session").edit(&[], false);
+    assert_eq!(
+        after.message, None,
+        "everything arrived on disk; unwritable drafts path must not flag draft_failed"
+    );
+
+    // Negative control: once an unsent edit exists, leaving must attempt to save and raise the
+    // unkept-draft warning against the same blocked path.
+    act(&page, 2, false);
+    page.lock().expect("session").suspend();
+    let warned = page.lock().expect("session").edit(&[], false);
+    assert!(
+        warned.message.is_some(),
+        "unsent edit against blocked drafts path must raise warning"
+    );
+}
+
+/// [`what_is_on_this_disk_is_not_brought_again`] with a page that lives on: the app comes back, and
+/// the row of the next opening is here before the page has heard of the one with its act.
+#[test]
+fn a_page_that_comes_back_does_not_bring_again_what_was_on_this_disk() {
+    let mut wrong = Vec::new();
+    for text in [A_PAGE, A_NOTE] {
+        for more in [false, true] {
+            let server = LiveTestServer::start("alpha");
+            server.add_file(PAGE, text);
+            let tablet = Tablet::new(&server, "person-a", "tab-1");
+            let other = Tablet::new(&server, "person-b", "tab-2");
+            let files = tablet.start(&server);
+            let page = open(&files);
+            let replica = Arc::clone(&page.lock().expect("session").source().replica);
+            let opening = || {
+                let row = replica.served_row("files_live", PAGE).expect("reads");
+                row.and_then(|row| row.values.get("opened_at_ms")?.as_i64())
+            };
+            act(&page, 1, true);
+            on_this_disk(replica.as_ref(), 1);
+            away_unseen(&server, &tablet, replica.as_ref());
+            if more {
+                act(&page, 2, true);
+            }
+            page.lock().expect("session").suspend();
+            assert_eq!(tablet.keeps_a_draft(), more);
+            let before = opening().expect("open");
+            let (_theirs_files, theirs) = opened_by_others(&server, &other);
+            server.set_offline(&tablet.token, false);
+            until("the next opening is on this disk", || {
+                replica.sync_now();
+                opening().is_some_and(|now| now != before)
+            });
+            page.lock().expect("session").came_back();
+            until("nothing is owed", || {
+                tick(&page);
+                tick(&theirs);
+                let live = server.live_text(PAGE).expect("open");
+                let there = live.contains("act 2.") == more && live == self::text(&page);
+                there && !tablet.keeps_a_draft()
+            });
+            let live = server.live_text(PAGE).expect("open");
+            once(&live, "meanwhile");
+            let stand = [1, 2].map(|act| live.matches(&format!("act {act}.")).count());
+            if stand != [1, usize::from(more)] {
+                wrong.push(format!("more {more}, {text:?}: {stand:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A disk that does not answer costs no words: the draft is written as if nobody had looked.
+#[test]
+fn a_draft_is_written_also_when_the_row_cannot_be_read() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let page = open(&files);
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    act(&page, 1, true);
+    on_this_disk(replica.as_ref(), 1);
+    away_unseen(&server, &tablet, replica.as_ref());
+    for (number, fault) in [(2, &faults.no_version), (3, &faults.no_row)] {
+        let before = faults.rows_refused.load(Ordering::SeqCst);
+        fault.store(true, Ordering::SeqCst);
+        act(&page, number, true);
+        page.lock().expect("session").suspend();
+        fault.store(false, Ordering::SeqCst);
+        let refused = faults.rows_refused.load(Ordering::SeqCst) - before;
+        assert!(refused >= 1, "it looked, and was not answered");
+        let draft = std::fs::read_dir(tablet.dir.path().join("files/live-drafts"))
+            .expect("drafts")
+            .map(|item| item.expect("a draft").path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .expect("a draft is kept");
+        let draft = std::fs::read(draft).expect("reads");
+        let draft: Value = serde_json::from_slice(&draft).expect("json");
+        for number in 1..=number {
+            once(
+                draft["text"].as_str().expect("text"),
+                &format!("act {number}."),
+            );
+        }
+        let ground = draft["synced_text"].as_str().expect("the ground");
+        assert!(!ground.contains("act 1."), "nobody could look");
+    }
+}
+
+/// The document is read for a draft only when its row is another one than the page has seen.
+#[test]
+fn a_row_that_the_page_has_seen_is_not_read_for_a_draft() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let page = open(&files);
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    let version = || {
+        let version = replica.served_version("files_live", PAGE).expect("reads");
+        let row = replica.served_row("files_live", PAGE).expect("reads");
+        assert_eq!(version, row.expect("a row").version);
+        version.expect("a version")
+    };
+    let read_by_leaving = || {
+        let before = faults.rows_read.load(Ordering::SeqCst);
+        page.lock().expect("session").suspend();
+        faults.rows_read.load(Ordering::SeqCst) - before
+    };
+    let first = version();
+    act(&page, 1, true);
+    on_this_disk(replica.as_ref(), 1);
+    assert!(
+        version() > first,
+        "each change of the row is another version"
+    );
+    away_unseen(&server, &tablet, replica.as_ref());
+    let before = faults.rows_read.load(Ordering::SeqCst);
+    act(&page, 2, true);
+    assert_eq!(
+        faults.rows_read.load(Ordering::SeqCst) - before,
+        1,
+        "it came after the last look"
+    );
+    assert_eq!(read_by_leaving(), 0, "the draft before has already seen it");
+    page.lock().expect("session").sync_from_replica(now_ms());
+    let before = faults.rows_read.load(Ordering::SeqCst);
+    act(&page, 3, true);
+    assert_eq!(read_by_leaving(), 0, "nothing came since");
+    assert_eq!(faults.rows_read.load(Ordering::SeqCst), before);
+    assert!(tablet.keeps_a_draft());
+    assert_eq!(replica.served_version("files_live", "another"), Ok(None));
 }
 
 /// The same with the file still on the screen: its replica may send the old commit before the
@@ -1434,7 +2233,10 @@ fn a_draft_that_only_takes_away_is_brought_as_well() {
 fn what_arrived_is_known_though_the_file_is_opened_anew_as_it_is_asked_for() {
     let drive = Drive::new();
     let page = joined(&drive);
-    drive.faults.unheard.store(true, Ordering::SeqCst);
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    // Also the row stays away: a draft is made of what is not in it.
+    let faults = &drive.faults;
+    faults.row_stays_away(replica.as_ref(), &drive.page, true);
     {
         let mut open = page.lock().expect("session");
         let at = open.text().find("two").expect("there");
@@ -1442,9 +2244,8 @@ fn what_arrived_is_known_though_the_file_is_opened_anew_as_it_is_asked_for() {
         assert!(open.edit(&[splice_at(at, "Q")], true).accepted);
         open.suspend();
     }
-    let replica = Arc::clone(&page.lock().expect("session").source().replica);
     drop(page);
-    drive.faults.unheard.store(false, Ordering::SeqCst);
+    faults.row_stays_away(replica.as_ref(), &drive.page, false);
     let layout = Layout::under(drive.state.path());
     assert!(keeper_files::live_draft::any_kept(&layout));
     until("the edit is back with its row", || {
@@ -2714,10 +3515,21 @@ struct Both {
 struct Faults {
     /// Nothing can be written into the outbox.
     no_writes: AtomicBool,
+    /// The replica is in a round that its server does not answer: a write waits for the end of it.
+    in_a_round: AtomicBool,
+    /// How many writes were asked for.
+    writes: AtomicUsize,
     /// What waits in the outbox cannot be read.
     no_outbox: AtomicBool,
     /// The server took a commit, and its row has not come back.
     unheard: AtomicBool,
+    /// The live row cannot be read, or not even which one it is.
+    no_row: AtomicBool,
+    no_version: AtomicBool,
+    /// How often somebody asked and one of the two was in the way.
+    rows_refused: AtomicUsize,
+    /// How often the live row was read, document and all.
+    rows_read: AtomicUsize,
     /// The live row as this device had it last: what the server has made of it since is not here.
     not_back: Mutex<Option<keeper_ports::ServedRow>>,
     /// What others do between the question to open a file and its answer, which this device has
@@ -2737,6 +3549,12 @@ impl Faults {
         self.unheard.store(away, Ordering::SeqCst);
     }
 
+    fn check_row(&self, fault: &AtomicBool) -> Result<(), ReplicaError> {
+        Self::check(fault).inspect_err(|_| {
+            self.rows_refused.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
     fn check(fault: &AtomicBool) -> Result<(), ReplicaError> {
         if fault.load(Ordering::SeqCst) {
             Err(ReplicaError::Client("a full disk".to_owned()))
@@ -2748,12 +3566,19 @@ impl Faults {
 
 impl Both {
     fn live_table(sql: &str) -> bool {
-        sql.contains("files_live") || sql.contains("FROM actors")
+        sql.contains("files_live")
+            || sql.contains("FROM actors")
+            || sql.contains("kg_")
+            || sql.contains("files_entry_sources")
     }
 }
 
 impl Replica for Both {
     fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.faults.writes.fetch_add(1, Ordering::SeqCst);
+        while self.faults.in_a_round.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Faults::check(&self.faults.no_writes)?;
         self.live.mutate(ops)
     }
@@ -2839,7 +3664,17 @@ impl Replica for Both {
         if table == "files_live" && not_back.is_some() {
             return Ok(not_back);
         }
+        self.faults.check_row(&self.faults.no_row)?;
+        self.faults.rows_read.fetch_add(1, Ordering::SeqCst);
         self.live.served_row(table, row_id)
+    }
+    fn served_version(&self, table: &str, row_id: &str) -> Result<Option<i64>, ReplicaError> {
+        let not_back = self.faults.not_back.lock().expect("faults");
+        if let Some(row) = not_back.as_ref().filter(|_| table == "files_live") {
+            return Ok(row.version);
+        }
+        self.faults.check_row(&self.faults.no_version)?;
+        self.live.served_version(table, row_id)
     }
     fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
         if self.faults.unheard.load(Ordering::SeqCst) {
@@ -2852,6 +3687,13 @@ impl Replica for Both {
     }
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         self.files.granted(table, variable)
+    }
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        if unit.scopes.contains_key("files_live") {
+            self.live.awaited(unit)
+        } else {
+            self.files.awaited(unit)
+        }
     }
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         if *base == WindowBase::along("files_live") {
@@ -4777,7 +5619,9 @@ fn words_wait_until_the_queue_can_be_written() {
     );
 }
 
-/// Left, joined again and written in: only what was there before the leaving is over.
+/// Left, joined again and written in: while left nothing stays in `live-drafts/`; on rejoin the
+/// unsent pre-departure draft comes back under a new generation-1 name while the departed session
+/// writes nothing more, and a fresh session writes new drafts cleanly.
 #[test]
 fn a_domain_that_is_joined_again_has_drafts_again() {
     let server = world();
@@ -4791,21 +5635,38 @@ fn a_domain_that_is_joined_again_has_drafts_again() {
     replica.close();
     replica.join();
     files.leave().expect("leave");
+    assert!(!tablet.keeps_a_draft(), "laid by while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        1
+    );
     keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("clear");
+    assert_eq!(
+        tablet.drafts("json").len(),
+        1,
+        "pre-departure unsent draft returns under generation 1"
+    );
     session.end();
-    assert!(!tablet.keeps_a_draft());
+    assert_eq!(
+        tablet.drafts("json").len(),
+        1,
+        "departed session writes nothing more"
+    );
     drop(session);
     drop(page);
     drop(files);
     server.set_offline(&tablet.token, false);
     let files = tablet.start(&server);
     let page = open(&files);
+    assert!(text(&page).contains("FIRST"));
     away(&server, &tablet, &page);
     append(&page, "SECOND");
     assert!(tablet.keeps_a_draft());
 }
 
-/// The person leaves the domain while a copy is put into the queue, in which another file waits.
+/// The person leaves the domain while a copy is put into the queue, in which another file waits:
+/// nothing is sent while left (and `pending` is empty), and once the server lists the domain again
+/// what waited is given back and arrives once.
 #[test]
 fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     let mut drive = Drive::new();
@@ -4849,6 +5710,17 @@ fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     drive.files.settle_live_drafts().expect("settle");
     assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
     let queue = drive.files.pending().expect("pending");
+    assert!(queue.is_empty(), "nothing in queue while left: {queue:?}");
+    assert!(
+        !drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "another.txt"),
+        "nothing sent while left"
+    );
+    assert!(keeper_files::local::waiting_of_left(&layout, SERVER, "alpha") >= 1);
     keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
@@ -4858,14 +5730,16 @@ fn nothing_that_waited_is_sent_after_leaving_and_joining_again() {
     )
     .expect("rejoin");
     let reports = fresh.flush().expect("flush");
-    assert!(
-        !drive
-            .world
-            .server
-            .entries()
-            .iter()
-            .any(|entry| entry.name == "another.txt"),
-        "left queue {queue:?}, sent after rejoin {reports:?}"
+    let arrived = drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .filter(|entry| entry.name == "another.txt")
+        .count();
+    assert_eq!(
+        arrived, 1,
+        "what waited before leaving arrives once on rejoin: {reports:?}"
     );
 }
 
@@ -5080,6 +5954,16 @@ fn another_process_may_leave_while_copies_are_put_in_the_queue() {
     let settled = drive.files.settle_live_drafts();
     assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
     let queue = drive.files.pending().expect("pending");
+    assert!(queue.is_empty(), "settled {settled:?}, queue {queue:?}");
+    assert!(
+        !drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "review.txt"),
+        "nothing sent while left"
+    );
     keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let fresh = Files::new(
         SERVER,
@@ -5088,14 +5972,16 @@ fn another_process_may_leave_while_copies_are_put_in_the_queue() {
         &layout,
     )
     .expect("rejoin");
-    let reports = fresh.flush();
-    assert!(
-        !drive
-            .world
-            .server
-            .entries()
-            .iter()
-            .any(|entry| entry.name == "review.txt"),
+    let reports = fresh.flush().expect("flush");
+    let arrived = drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .filter(|entry| entry.name == "review.txt")
+        .count();
+    assert_eq!(
+        arrived, 1,
         "settled {settled:?}, queue {queue:?}, reports {reports:?}"
     );
 }
@@ -5294,9 +6180,10 @@ fn a_copy_nobody_can_say_anything_of_holds_up_nobody() {
     assert_eq!(drive.copies().len(), 1);
 }
 
-/// Blocker 1: Process A has unsent edits, Process B leaves, and the store's membership table is
-/// unreadable when A closes. Even if A's fallback recreates a draft file on disk, it carries
-/// generation 0 and is rejected and purged on rejoin — never recovered or sent.
+/// Process A has unsent edits, Process B leaves, and the store's membership table is
+/// unreadable when A closes. Even if A's fallback recreates a draft file on disk with
+/// generation 0, sweeping while left lays it aside (nothing reaches the server) and
+/// rejoin gives the unsent pre-departure edits back cleanly at generation 1.
 #[test]
 fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     let server = world();
@@ -5330,30 +6217,40 @@ fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
     conn.execute_batch("ALTER TABLE away RENAME TO meta")
         .expect("restore meta");
     drop(conn);
-    // Rejoin at generation 1: departed words must be purged and never sent or recovered.
-    server.set_offline(&tablet.token, false);
-    keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("joined again");
-    let fresh = tablet.start(&server);
+    // While left, sweeping lays the late generation-0 unsent draft aside and nothing reaches the server.
+    keeper_files::local::sweep(&tablet.layout(), SERVER, "alpha").expect("swept");
     assert!(
         !tablet.keeps_a_draft(),
-        "stale generation-0 draft not purged on rejoin"
+        "late generation-0 draft is laid by while left"
     );
-    assert_eq!(fresh.settle_live_drafts().expect("settle"), 0);
-    assert!(fresh.flush().expect("flush").is_empty());
-    let reopened = open(&fresh);
-    assert!(!text(&reopened).contains("DEPARTED_SECRET"));
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        1
+    );
     assert!(
         server
             .live_text(PAGE)
             .is_none_or(|t| !t.contains("DEPARTED_SECRET")),
-        "departed words reached server"
+        "nothing sent while left"
+    );
+    // Rejoin at generation 1: the unsent pre-departure words are given back cleanly.
+    server.set_offline(&tablet.token, false);
+    keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("joined again");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+        0
+    );
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    assert!(
+        text(&reopened).contains("DEPARTED_SECRET"),
+        "unsent pre-departure edits survive rejoin"
     );
 }
 
-/// Blocker 2: Departure commits `mark_left` and increments `departures`, then the process is
-/// killed before deleting `files-queue.json` or `live-drafts/` (or filesystem cleanup fails).
-/// Legacy unstamped files and generation-0 files surviving on disk are all purged on rejoin
-/// and never replayed.
+/// Departure commits `mark_left` and increments `departures`, then the process is killed
+/// before filesystem cleanup runs. Sweeping lays both legacy unstamped and generation-0
+/// unsent queue/draft entries aside while left, and rejoin restores and delivers each once.
 #[test]
 fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let drive = Drive::new();
@@ -5387,8 +6284,8 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
     let mut raw_q: Vec<Value> =
         serde_json::from_slice(&std::fs::read(&layout.queue_file).expect("queue")).expect("json");
     let mut legacy_q = raw_q[0].clone();
-    legacy_q["request_id"] = json!("01LEGACY000000000000000000");
-    legacy_q["op"]["entry_id"] = json!("01LEGACYENTRY0000000000000");
+    legacy_q["request_id"] = json!("01J00000000000000000000001");
+    legacy_q["op"]["entry_id"] = json!("01J00000000000000000000002");
     legacy_q["op"]["name"] = json!("legacy-stale.txt");
     legacy_q.as_object_mut().expect("obj").remove("membership");
     raw_q.push(legacy_q);
@@ -5406,8 +6303,64 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         .expect("mark_left");
     assert!(layout.queue_file.exists());
     assert!(!drive.drafts("json").is_empty());
-    // 5. The server lists it again (generation 1): all stale queue & drafts are purged.
+    // While still left, sweeping finishes the interrupted departure: queue and drafts are laid by
+    // out of sight and nothing is sent.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("swept");
+    assert!(!layout.queue_file.exists());
+    assert!(drive.drafts("json").is_empty());
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        4
+    );
+    // 5. The server lists it again (generation 1): what waited is given back stamped for gen 1 and
+    //    sent once.
     keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        0
+    );
+    let returned_drafts: Vec<Value> = drive
+        .drafts("json")
+        .into_iter()
+        .map(|p| serde_json::from_slice(&std::fs::read(p).expect("read")).expect("json"))
+        .collect();
+    assert_eq!(
+        returned_drafts.len(),
+        2,
+        "both gen-0 and legacy drafts return stamped for gen 1"
+    );
+    assert!(returned_drafts.iter().all(|d| d["membership"] == json!(1)));
+    assert!(returned_drafts.iter().any(|d| d["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("STALE_DRAFT"))));
+    assert!(returned_drafts.iter().any(|d| d["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("LEGACY_DRAFT"))));
+    let rejoined_files = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(transfer(&drive.world, drive.state.path())),
+        &layout,
+    )
+    .expect("rejoin files")
+    .with_receipt_wait(Duration::from_millis(500));
+    assert_eq!(rejoined_files.pending().expect("pending").len(), 2);
+    rejoined_files.flush().expect("flush");
+    assert!(rejoined_files
+        .pending()
+        .expect("pending after flush")
+        .is_empty());
+    let entries = drive.world.server.entries();
+    assert_eq!(entries.iter().filter(|e| e.name == "stale.txt").count(), 1);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.name == "legacy-stale.txt")
+            .count(),
+        1
+    );
+    drop(rejoined_files);
+
     let token = drive
         .live
         .add_actor("ana", "tab-2", "person", "owner", "Ana");
@@ -5428,21 +6381,63 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         Some(transfer(&drive.world, drive.state.path())),
         &layout,
     )
-    .expect("rejoin");
-    assert!(fresh.pending().expect("pending").is_empty());
-    assert_eq!(fresh.settle_live_drafts().expect("settle"), 0);
-    assert!(fresh.flush().expect("flush").is_empty());
-    assert!(drive.drafts("json").is_empty());
+    .expect("rejoin live");
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
-    assert!(!text(&page).contains("STALE_DRAFT"));
-    assert!(!text(&page).contains("LEGACY_DRAFT"));
-    assert!(drive
-        .world
-        .server
-        .entries()
-        .iter()
-        .all(|entry| entry.name != "stale.txt" && entry.name != "legacy-stale.txt"));
+    assert!(text(&page).contains("STALE_DRAFT"));
+}
+
+/// Regression test for B2: an open `LiveSession` calling `suspend()` or `end()` in the window
+/// AFTER `mark_left_and_purge()` committed in SQLite and BEFORE `purge_domain_drafts()` ran
+/// must release its lock without unlinking the unsent draft, so departure lays it by and rejoin
+/// recovers every unsent word.
+#[test]
+fn open_live_session_closing_mid_leave_never_deletes_unsent_draft() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "MID_LEAVE_WORDS");
+    // Flush the unsent draft onto disk while still a member (holding `self.draft_place`).
+    page.lock().expect("session").suspend();
+    assert!(tablet.keeps_a_draft(), "unsent draft written before leave");
+    // Simulate `leave()` having committed `mark_left()` in SQLite BEFORE `purge_domain_drafts()`
+    // has moved the draft into `laid-by/`.
+    let layout = tablet.layout();
+    keeper_files::local::LocalStore::open(&layout.local_db, SERVER, "alpha")
+        .expect("store")
+        .mark_left()
+        .expect("mark_left");
+    // Active session observes departure during `suspend()` and `end()`: MUST NOT delete draft!
+    page.lock().expect("session").suspend();
+    assert!(
+        tablet.keeps_a_draft(),
+        "close_departed on suspend must not delete an unsent draft before leave lays it by"
+    );
+    page.lock().expect("session").end();
+    assert!(
+        tablet.keeps_a_draft(),
+        "close_departed on end must not delete an unsent draft before leave lays it by"
+    );
+    drop(page);
+    drop(files);
+    // Completing the interrupted departure lays the draft by out of sight.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("sweep");
+    assert!(!tablet.keeps_a_draft(), "laid by while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        1
+    );
+    // Rejoin gives the unsent draft back intact.
+    server.set_offline(&tablet.token, false);
+    keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("rejoin");
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    assert!(
+        text(&reopened).contains("MID_LEAVE_WORDS"),
+        "unsent draft survived open session closing mid-leave"
+    );
 }
 
 /// Blocker 3A: Two writers open the same entry over the same folder before either has a draft,
@@ -5783,26 +6778,29 @@ fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
     .expect("reopen after legacy left");
 
     assert!(!keeper_files::local::has_left(&layout, SERVER, "alpha"));
-    assert!(!layout.queue_file.exists(), "legacy queue was not purged");
     assert!(
         stale_plan.exists(),
         "legacy domain-scoped upgrade preserves shared plans/"
     );
-    assert!(
-        drive.drafts("json").is_empty(),
-        "legacy draft was not purged"
+    // Story 1.7: legacy unsent queue and draft are restamped to generation 1 on rejoin (never lost).
+    let pending = fresh.pending().expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].membership, Some(1));
+    assert_eq!(drive.drafts("json").len(), 1);
+    fresh.flush().expect("flush");
+    assert_eq!(
+        drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .filter(|entry| entry.name == "legacy-put.txt")
+            .count(),
+        1
     );
-    assert!(fresh.pending().expect("pending").is_empty());
-    assert!(fresh.flush().expect("flush").is_empty());
     let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
     let page = page.expect("session");
-    assert!(!text(&page).contains("LEGACY_DRAFT_WORDS"));
-    assert!(drive
-        .world
-        .server
-        .entries()
-        .iter()
-        .all(|entry| entry.name != "legacy-put.txt"));
+    assert!(text(&page).contains("LEGACY_DRAFT_WORDS"));
     // Verify `departures` was bumped to >= 1 in SQLite so any late unstamped file stays rejected.
     let conn = rusqlite::Connection::open(&layout.local_db).expect("db check");
     let dep: String = conn
@@ -5975,6 +6973,14 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
         source0.replica.close();
         source0.replica.join();
         reg_files.leave().expect("leave");
+        assert!(
+            tablet.drafts("json").is_empty(),
+            "draft is laid by while left"
+        );
+        assert_eq!(
+            keeper_files::local::waiting_of_left(&tablet.layout(), SERVER, "alpha"),
+            1
+        );
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
         }
@@ -5982,9 +6988,12 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
     });
     server.set_offline(&tablet.token, false);
 
+    // Pre-departure unsent draft came back under generation 1.
+    let drafts_after_rejoin = tablet.drafts("json");
+    assert_eq!(drafts_after_rejoin.len(), 1);
+
     // Now `LiveRegistry::hold` rebinds the same actor onto a fresh replica for generation 1:
-    // the pre-departure session MUST close and be evicted rather than stamping departed in-memory
-    // edits as verified generation-1 work!
+    // the pre-departure session MUST close and be evicted rather than writing a second draft!
     let source1 = tablet.source(&server);
     tokio::task::block_in_place(|| {
         live.hold(SERVER, std::slice::from_ref(&source1));
@@ -5995,9 +7004,10 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
         "pre-departure session must be evicted from LiveRegistry after leave+rejoin"
     );
     tokio::task::block_in_place(|| live.suspend());
-    assert!(
-        tablet.drafts("json").is_empty(),
-        "departed session must not write a generation-1 draft"
+    assert_eq!(
+        tablet.drafts("json"),
+        drafts_after_rejoin,
+        "departed session must not write a new generation-1 draft"
     );
     drop(follow);
     drop(reg_files);
@@ -6005,10 +7015,7 @@ async fn live_registry_hold_after_leave_and_rejoin_closes_departed_session_and_k
     tokio::task::block_in_place(|| {
         let fresh = tablet.over(source1);
         let reopened = open(&fresh);
-        assert!(!text(&reopened).contains("DEPARTED_IN_MEMORY"));
-        assert!(server
-            .live_text(PAGE)
-            .is_none_or(|t| !t.contains("DEPARTED_IN_MEMORY")));
+        assert!(text(&reopened).contains("DEPARTED_IN_MEMORY"));
     });
 }
 
@@ -6722,6 +7729,7 @@ fn ambiguous_legacy_put_and_draft_stay_unadopted_after_sibling_fence_left() {
         ambiguous_owner: false,
         again: None,
         typed: false,
+        unseen_holder: None,
     };
     let queue = Queue::new(layout.queue_file.clone());
     queue.save([&queued]).expect("seed");
@@ -6802,6 +7810,15 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     );
     std::fs::remove_dir(&layout.queue_file).expect("unblock");
     std::fs::rename(saved, &layout.queue_file).expect("restore");
+    // While still left, sweeping finishes the pending fence and lays `departed.txt` by cleanly;
+    // the user's file stays in place and nothing is sent.
+    keeper_files::local::sweep(&layout, SERVER, "alpha").expect("finish fence while left");
+    assert_eq!(
+        keeper_files::local::waiting_of_left(&layout, SERVER, "alpha"),
+        1
+    );
+    assert!(path.is_file(), "source file beside state stays in place");
+    // On rejoin, the waiting upload is returned and arrives once (never Dropped(SourceGone)).
     keeper_files::local::clear_left(&layout, SERVER, "alpha").expect("the server lists it again");
     let rejoined = Files::new(
         SERVER,
@@ -6811,9 +7828,20 @@ fn failed_fence_left_still_records_departure_and_blocks_rejoined_upload() {
     )
     .expect("rejoin");
     let reports = rejoined.flush().expect("flush");
+    assert_eq!(reports.len(), 1, "expected 1 accepted put: {reports:?}");
     assert!(
-        reports.is_empty(),
-        "fence failure allowed departed upload: {reports:?}"
+        matches!(reports[0].outcome, PutOutcome::Accepted),
+        "rejoined upload must succeed: {reports:?}"
+    );
+    assert_eq!(
+        drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .filter(|e| e.name == "departed.txt")
+            .count(),
+        1
     );
 }
 
@@ -6901,11 +7929,12 @@ impl Stopped {
     }
 }
 
-/// `beta`'s purge after its departure looks whether another domain is here, removes `cache/` and
-/// `plans/` where none is, looks once more, and then goes through the queue and the drafts. `alpha`
-/// publishes its first stamped draft when so many of those `looks` have found nobody, and before
-/// any draft is removed: the purge reads the queue in each look and once more behind them, and is
-/// stopped there. It keeps `alpha`'s draft.
+/// `beta`'s purge after its departure looks whether another domain is here, lays waiting puts by
+/// while `cache/` is still there, removes `cache/` and `plans/` where nobody else is here, looks
+/// once more, and then goes through the queue and the drafts. `alpha` publishes its first stamped
+/// draft when so many of those `looks` have found nobody, and before any draft is removed: the
+/// purge reads the queue in each look, once to lay waiting puts by, and once more behind them, and
+/// is stopped there. It keeps `alpha`'s draft.
 #[cfg(unix)]
 fn purge_meets_a_first_draft_after(looks: usize) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -6936,6 +7965,10 @@ fn purge_meets_a_first_draft_after(looks: usize) {
         let stop = QueueStop::for_the_next(&l);
         let purge = scope.spawn(|| keeper_files::local::clear_left(&l, SERVER, "beta"));
         let mut purging = stop.met("the purge is in its first look");
+        // Before removing `cache/` and `plans/`, the purge reads the queue to lay waiting puts by.
+        let stop = QueueStop::for_the_next(&l);
+        purging.go_on();
+        purging = stop.met("the purge lays waiting puts by");
         let mut draft = None;
         for (look, next) in ["is in its second look", "goes through the queue"]
             .into_iter()
@@ -7264,6 +8297,7 @@ fn full_leave_on_shared_layout_marks_ambiguous_put_and_draft_before_dropping_row
         ambiguous_owner: false,
         again: None,
         typed: false,
+        unseen_holder: None,
     };
     Queue::new(layout.queue_file.clone())
         .save([&queued])

@@ -30,7 +30,7 @@ use keeper_hq_client::sessions::{
 use keeper_hq_client::signin::OrgAccount;
 use keeper_hq_client::spoken::{FollowSlot, SpokenStep};
 use keeper_hq_client::timeline::AgentSessionViewVm;
-use keeper_hq_client::vm::{HqEnrolmentVm, HqHolderVm, HqPairCodeVm, HqStatusVm};
+use keeper_hq_client::vm::{HqEnrolmentVm, HqHolderVm, HqPairCodeVm, HqPhase, HqStatusVm};
 use keeper_hq_client::{Hq, HqError};
 use keeper_replica::SyncularOpener;
 use keeper_settings::home::HomeVm;
@@ -399,7 +399,8 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     let opener = SyncularOpener::with_exclusion_policy(Arc::new(EmbeddedConsentPolicy::new(
         opt_in_platform,
         policy_hq_for_policy,
-    )));
+    )))
+    .before_link(Arc::new(keeper_daemon::before_link::LastWords));
     let gate_platform = Arc::clone(&platform);
     let hq = Hq::new(
         platform,
@@ -901,16 +902,62 @@ async fn held_left() {
     }
 }
 
+fn keyring_closed_forget_refusal() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Internal,
+        message: "Your desktop keyring is closed, so keeper will not remove this server's \
+                  copies until your keyring is unlocked."
+            .to_owned(),
+        account_id: None,
+        retriable: true,
+    }
+}
+
+fn keyring_closed_pair_refusal() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Internal,
+        message: "Your desktop keyring is closed, so keeper cannot pair this device right now. \
+                  Unlock your keyring first so keeper can read any existing pairing."
+            .to_owned(),
+        account_id: None,
+        retriable: true,
+    }
+}
+
+async fn hq_server_forget_embedded(
+    data_dir: &std::path::Path,
+    service: &Arc<Hq>,
+) -> Result<HqStatusVm, IpcError> {
+    if service.status().borrow().phase == HqPhase::KeyringClosed {
+        return Err(keyring_closed_forget_refusal());
+    }
+    // The models come through this server's general domain (story 121.3).
+    crate::org_models::interrupt();
+    // Embedded / mobile: stop the opt-in follower under `RUNTIME.gate` +
+    // `EMBEDDED_OPT_IN_GATE` and clear authoritative preview state (`"unset"`
+    // tombstone in `wire/state.db` + delete `keeper.db` mirror keys)
+    // BEFORE forgetting the server. Propagate any failure so
+    // `hq_server_forget` never reports success while consent or binding
+    // survives. The replicas go with the server, and what they hold.
+    let service = Arc::clone(service);
+    let status = crate::account_ipc::with_embedded_server_forget(data_dir, async move {
+        service.forget().await.map_err(error)
+    })
+    .await?;
+    mirror_server_url();
+    Ok(status)
+}
+
 /// Forget the server: clear Story S2 preview consent/binding state, then
 /// remove this device's copies of it and its pairing.
 #[tauri::command]
 pub async fn hq_server_forget(
     state: tauri::State<'_, crate::ipc::AppState>,
 ) -> Result<Relayed<HqStatusVm>, IpcError> {
-    // The models come through this server's general domain (story 121.3).
-    crate::org_models::interrupt();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if in_daemon_mode() {
+        // The models come through this server's general domain (story 121.3).
+        crate::org_models::interrupt();
         // Forgetting keeps the address; keeperd's own store already holds it
         // and clears Story S2 preview state atomically under `opt_in_gate`.
         // Also serialize under `RUNTIME.gate` and bump the window's lifecycle
@@ -923,23 +970,14 @@ pub async fn hq_server_forget(
         held_left().await;
         return Ok(Relayed::Pair(status));
     }
-    // Embedded / mobile: stop the opt-in follower under `RUNTIME.gate` +
-    // `EMBEDDED_OPT_IN_GATE` and clear authoritative preview state (`"unset"`
-    // tombstone in `wire/state.db` + delete `keeper.db` mirror keys)
-    // BEFORE forgetting the server. Propagate any failure so
-    // `hq_server_forget` never reports success while consent or binding
-    // survives. The replicas go with the server, and what they hold.
     let data_dir = state
         .platform
         .data_dir()
         .map_err(crate::ipc::to_ipc_error)?;
     let service = hq()?;
-    let status = crate::account_ipc::with_embedded_server_forget(&data_dir, async move {
-        service.forget().await.map_err(error)
-    })
-    .await?;
-    mirror_server_url();
-    Ok(Relayed::Here(status))
+    hq_server_forget_embedded(&data_dir, service)
+        .await
+        .map(Relayed::Here)
 }
 
 /// A code (and its QR) another device of this person can redeem.
@@ -947,6 +985,29 @@ pub async fn hq_server_forget(
 pub async fn hq_pair_start() -> Result<Relayed<HqPairCodeVm>, IpcError> {
     relayed!("hq_pair_start", serde_json::json!({}));
     hq()?.pair_start().await.map_err(error).map(Relayed::Here)
+}
+
+async fn hq_pair_redeem_embedded(
+    data_dir: &std::path::Path,
+    service: &Arc<Hq>,
+    code: String,
+) -> Result<HqStatusVm, IpcError> {
+    if service.status().borrow().phase == HqPhase::KeyringClosed {
+        return Err(keyring_closed_pair_refusal());
+    }
+    let service = Arc::clone(service);
+    // Invalidate any prior accountless/per-account Story S2 preview consent
+    // and bump `account_gen` across manual QR re-pairing so replacing the
+    // server or actor never inherits prior consent (Round 9, P0 #1).
+    let paired = crate::account_ipc::with_embedded_pairing(data_dir, async move {
+        service.pair_redeem(&code).await.map_err(error)
+    })
+    .await;
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
+    mirror_server_url();
+    Ok(status)
 }
 
 async fn hq_pair_redeem_with(
@@ -958,18 +1019,7 @@ async fn hq_pair_redeem_with(
     }
     let data_dir = data_dir?;
     let service = hq()?;
-    // Invalidate any prior accountless/per-account Story S2 preview consent
-    // and bump `account_gen` across manual QR re-pairing so replacing the
-    // server or actor never inherits prior consent (Round 9, P0 #1).
-    let paired = crate::account_ipc::with_embedded_pairing(&data_dir, async move {
-        service.pair_redeem(&code).await.map_err(error)
-    })
-    .await;
-    // Also after a failure: the pairing may be kept, and what came after it not.
-    crate::notify_permission::look();
-    let status = paired?;
-    mirror_server_url();
-    Ok(status)
+    hq_pair_redeem_embedded(&data_dir, service, code).await
 }
 
 /// Redeem a code, or a pairing link, typed or pasted on this device.
@@ -985,15 +1035,15 @@ pub async fn hq_pair_redeem(
     hq_pair_redeem_with(data_dir, code).await
 }
 
-async fn hq_pair_offer_accept_with(
-    data_dir: Result<std::path::PathBuf, IpcError>,
+async fn hq_pair_offer_accept_embedded(
+    data_dir: &std::path::Path,
+    service: &Arc<Hq>,
 ) -> Result<HqStatusVm, IpcError> {
-    if in_daemon_mode() {
-        return Err(pair_refusal());
+    if service.status().borrow().phase == HqPhase::KeyringClosed {
+        return Err(keyring_closed_pair_refusal());
     }
-    let data_dir = data_dir?;
-    let service = hq()?;
-    let paired = crate::account_ipc::with_embedded_pairing(&data_dir, async move {
+    let service = Arc::clone(service);
+    let paired = crate::account_ipc::with_embedded_pairing(data_dir, async move {
         service.accept_offer().await.map_err(error)
     })
     .await;
@@ -1002,6 +1052,17 @@ async fn hq_pair_offer_accept_with(
     let status = paired?;
     mirror_server_url();
     Ok(status)
+}
+
+async fn hq_pair_offer_accept_with(
+    data_dir: Result<std::path::PathBuf, IpcError>,
+) -> Result<HqStatusVm, IpcError> {
+    if in_daemon_mode() {
+        return Err(pair_refusal());
+    }
+    let data_dir = data_dir?;
+    let service = hq()?;
+    hq_pair_offer_accept_embedded(&data_dir, service).await
 }
 
 /// Pair with the server of the link a scanned QR opened.
@@ -2638,5 +2699,69 @@ mod tests {
         )
         .expect_err("over the bound");
         assert_eq!(refused.message, too_large("a.zip", over as u64 / 4 * 3));
+    }
+
+    /// Story 0.6: embedded `hq_server_forget`, `hq_pair_redeem`, and
+    /// `hq_pair_offer_accept` refuse before entering `with_embedded_*` while
+    /// `HqPhase::KeyringClosed`, leaving Story S2 preview state untouched on
+    /// disk.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn embedded_forget_and_pairing_refuse_while_keyring_closed_without_clearing_preview_state(
+    ) {
+        use keeper_daemon::test_support::{holding_tgdrive_routed, Discovers};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let hq = holding_tgdrive_routed(dir.path(), |_| {}, Discovers::open()).await;
+        hq.mark_keyring_closed(
+            None,
+            "could not read secret: the keyring is locked".to_owned(),
+        );
+        keeper_core::registry::set_setting(dir.path(), "account.settings_preview_opt_in", "1")
+            .expect("seed preview opt-in");
+        keeper_core::registry::set_setting(dir.path(), "account.settings_bound_device_id", "dev-1")
+            .expect("seed bound device");
+
+        let forget_err = hq_server_forget_embedded(dir.path(), &hq)
+            .await
+            .expect_err("forget must refuse while KeyringClosed");
+        assert!(
+            forget_err.message.contains("desktop keyring is closed"),
+            "{}",
+            forget_err.message
+        );
+        let redeem_err =
+            hq_pair_redeem_embedded(dir.path(), &hq, "0123456789ABCDEFGHJKMNPQ".to_owned())
+                .await
+                .expect_err("pair_redeem must refuse while KeyringClosed");
+        assert!(
+            redeem_err.message.contains("desktop keyring is closed"),
+            "{}",
+            redeem_err.message
+        );
+        let offer_err = hq_pair_offer_accept_embedded(dir.path(), &hq)
+            .await
+            .expect_err("pair_offer_accept must refuse while KeyringClosed");
+        assert!(
+            offer_err.message.contains("desktop keyring is closed"),
+            "{}",
+            offer_err.message
+        );
+
+        assert_eq!(
+            keeper_core::registry::get_setting(dir.path(), "account.settings_preview_opt_in")
+                .expect("read opt-in")
+                .as_deref(),
+            Some("1"),
+            "Story S2 preview opt-in must stay intact on KeyringClosed refusal"
+        );
+        assert_eq!(
+            keeper_core::registry::get_setting(dir.path(), "account.settings_bound_device_id")
+                .expect("read bound device")
+                .as_deref(),
+            Some("dev-1"),
+            "Story S2 bound device must stay intact on KeyringClosed refusal"
+        );
+        hq.shutdown().await;
     }
 }

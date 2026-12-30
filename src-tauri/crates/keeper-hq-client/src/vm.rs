@@ -17,6 +17,10 @@ pub enum HqPhase {
     NoServer,
     /// The stored address is one keeper will not contact.
     Refused,
+    /// The desktop keyring is locked or did not answer, so this device's
+    /// pairing cannot be read yet. Nothing is deleted and no pairing is
+    /// offered; keeper connects by itself once the keyring answers.
+    KeyringClosed,
     /// An address, and no pairing for it on this device.
     NotPaired,
     /// Paired; the databases carry their own state.
@@ -375,6 +379,7 @@ pub(crate) const GOES_WITH_THE_COPIES: &str =
 
 /// The server row's line for a phase. `host` is the server's host and port.
 pub fn phase_sentence(phase: HqPhase, host: Option<&str>, waiting_here: u32) -> String {
+    let raw_host = host;
     let host = host.unwrap_or("the server");
     match phase {
         HqPhase::NoServer => format!(
@@ -382,6 +387,18 @@ pub fn phase_sentence(phase: HqPhase, host: Option<&str>, waiting_here: u32) -> 
             waiting_clause(waiting_here)
         ),
         HqPhase::Refused => "keeper will not contact this address.".to_owned(),
+        HqPhase::KeyringClosed => match raw_host {
+            Some(host) => format!(
+                "Your desktop keyring is closed, so keeper cannot read this device's pairing for \
+                 {host}. Unlock it and keeper will connect by itself.{}",
+                waiting_clause(waiting_here)
+            ),
+            None => format!(
+                "Your desktop keyring is closed, so keeper cannot read this device's pairing. \
+                 Unlock it and keeper will connect by itself.{}",
+                waiting_clause(waiting_here)
+            ),
+        },
         HqPhase::NotPaired => format!(
             "This device is not paired with {host}. Type the code a paired device shows under \
              Add a device.{}",
@@ -469,5 +486,12 @@ mod tests {
             phase_sentence(HqPhase::Paired, Some("hq.example.org"), 0)
                 == "Paired with hq.example.org."
         );
+        assert_eq!(
+            phase_sentence(HqPhase::KeyringClosed, Some("hq.example.org"), 0),
+            "Your desktop keyring is closed, so keeper cannot read this device's pairing for \
+             hq.example.org. Unlock it and keeper will connect by itself."
+        );
+        assert!(phase_sentence(HqPhase::KeyringClosed, None, 1)
+            .ends_with("1 change waits on this device."));
     }
 }

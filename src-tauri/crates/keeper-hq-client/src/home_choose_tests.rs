@@ -321,6 +321,10 @@ async fn settings_file_stays_in_sync_refuses_mismatch_and_survives_cut() {
             })
             .expect("open alpha");
         rep.subscribe(Unit::of("dir", "alpha")).expect("sub dir");
+        rep.subscribe(Unit::of(keeper_files::DOMAIN_VARIABLE, "alpha"))
+            .expect("sub files_domain");
+        rep.subscribe(Unit::of(keeper_files::DRIVE_VARIABLE, "alpha/alpha"))
+            .expect("sub files_drive");
         rep.close();
         rep.join();
     }

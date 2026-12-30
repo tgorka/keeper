@@ -286,8 +286,10 @@ pub(crate) fn seedable(vault: &Vault) -> bool {
     let Some(hq) = crate::hq_ipc::service() else {
         return false;
     };
-    crate::files_readonly_ipc::open_cached(&hq, &held.domain)
-        .is_ok_and(|files| seedable_in(&files, &held, vault))
+    // Without its server nothing that is withheld or on its way can be told from what is not there.
+    hq.domain_link(&held.domain).is_some()
+        && crate::files_readonly_ipc::open_cached(&hq, &held.domain)
+            .is_ok_and(|files| seedable_in(&files, &held, vault))
 }
 
 /// Whether the keeper-files tap reader runs.

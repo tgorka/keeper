@@ -131,6 +131,18 @@ mod tests {
             let answer: DomainsAnswer =
                 serde_json::from_value(json.clone()).unwrap_or_else(|e| panic!("{e}: {json}"));
             assert_eq!(serde_json::to_value(answer).expect("json"), json);
+
+            view.count_unsent_files(|name| (name == "crew").then_some(2));
+            let json = serde_json::to_value(&view).expect("json");
+            let answer: DomainsAnswer =
+                serde_json::from_value(json.clone()).unwrap_or_else(|e| panic!("{e}: {json}"));
+            assert_eq!(serde_json::to_value(answer).expect("json"), json);
+
+            view.leave_unopened("sealed", 10);
+            let json = serde_json::to_value(&view).expect("json");
+            let answer: DomainsAnswer =
+                serde_json::from_value(json.clone()).unwrap_or_else(|e| panic!("{e}: {json}"));
+            assert_eq!(serde_json::to_value(answer).expect("json"), json);
         }
     }
 

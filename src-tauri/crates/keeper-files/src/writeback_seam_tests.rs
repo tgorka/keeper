@@ -2481,3 +2481,236 @@ fn a_new_file_never_replaces_another_devices_new_file() {
         );
     }
 }
+
+/// Revoking or dropping a drive's list into partial arrival mid-walk (`after_walk`)
+/// or after scanning (`before_send`) stops the pass at the second check: nothing is
+/// sent, nothing is deleted, and the drive card carries the matching warning.
+#[test]
+fn a_list_revoked_or_partial_mid_walk_or_before_send_sends_nothing_and_warns() {
+    use crate::writeback::{LIST_ARRIVING_SENTENCE, LIST_UNAVAILABLE_SENTENCE};
+
+    for (when, partial) in [
+        ("after_walk_revoked", false),
+        ("before_send_revoked", false),
+        ("after_walk_partial", true),
+        ("before_send_partial", true),
+    ] {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let (a, b) = two_files(&world, &dev);
+        rounds(&dev, 1);
+
+        // Local edits of every kind: new file, modified file, deleted file, new dir.
+        fs::write(folder.path().join("new.txt"), b"brand new").expect("new");
+        fs::write(folder.path().join("a.txt"), b"edited").expect("edit");
+        fs::remove_file(folder.path().join("b.txt")).expect("delete");
+        fs::create_dir(folder.path().join("sub")).expect("dir");
+
+        let events = world.server.events().len();
+        let replica = Arc::clone(&dev._replica);
+        let unit = keeper_ports::Unit::of(
+            crate::DRIVE_VARIABLE,
+            &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+        );
+        let hook = once(move |_: &Files| {
+            if partial {
+                replica.come_in_parts(&unit, false);
+                replica.alter("DELETE FROM files_entries WHERE kind = 'file'");
+            } else {
+                replica.revoke(unit.clone());
+                replica.alter("DELETE FROM files_entries");
+            }
+        });
+        if when.starts_with("after_walk") {
+            dev.files.seam.after_walk = Some(hook);
+        } else {
+            dev.files.seam.before_send = Some(hook);
+        }
+
+        let mut wb = wb();
+        let report = dev.files.write_back(&mut wb).expect("pass");
+        assert!(
+            sent_since(&world, events).is_empty(),
+            "{when}: nothing sent after mid-pass revocation/partial list"
+        );
+        assert!(world.live(&a) && world.live(&b), "{when}: files stay live");
+        assert!(
+            report.drive(DRIVE).is_some_and(|d| d.paused),
+            "{when}: report marks drive paused"
+        );
+        let expected_warning = if partial {
+            LIST_ARRIVING_SENTENCE
+        } else {
+            LIST_UNAVAILABLE_SENTENCE
+        };
+        let cards = wb.cards();
+        let card = cards
+            .lock()
+            .expect("cards")
+            .get(DRIVE)
+            .cloned()
+            .expect("card");
+        assert_eq!(card.warning.as_deref(), Some(expected_warning), "{when}");
+        assert!(card.problems.is_empty(), "{when}: no fake file problems");
+    }
+}
+
+/// Revoking a drive's list right before a `put_one` upload or right before a
+/// `deletes` batch stops immediately without touching the server or recording
+/// a fake per-file failure.
+#[test]
+fn a_list_revoked_before_put_or_delete_batch_stops_without_touching_server() {
+    use crate::writeback::LIST_UNAVAILABLE_SENTENCE;
+
+    // 1. Revoked right before `put_one`: zero uploads sent, card warns, no fake `Failed`.
+    {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let _ = two_files(&world, &dev);
+        rounds(&dev, 1);
+
+        fs::write(folder.path().join("late.txt"), b"must not go").expect("write");
+        let events = world.server.events().len();
+        let replica = Arc::clone(&dev._replica);
+        let unit = keeper_ports::Unit::of(
+            crate::DRIVE_VARIABLE,
+            &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+        );
+        dev.files.seam.before_put = Some(once(move |_: &Files| {
+            replica.revoke(unit.clone());
+            replica.alter("DELETE FROM files_entries");
+        }));
+
+        let mut wb = wb();
+        let report = dev.files.write_back(&mut wb).expect("pass");
+        assert!(
+            sent_since(&world, events).is_empty(),
+            "before_put revocation sends nothing"
+        );
+        assert!(dev.files.pending().expect("pending").is_empty());
+        assert!(report.drive(DRIVE).is_some_and(|d| d.paused));
+        let cards = wb.cards();
+        let card = cards
+            .lock()
+            .expect("cards")
+            .get(DRIVE)
+            .cloned()
+            .expect("card");
+        assert_eq!(card.warning.as_deref(), Some(LIST_UNAVAILABLE_SENTENCE));
+        assert!(card.problems.is_empty(), "no fake per-file failure");
+    }
+
+    // 2. Revoked right before a `deletes` batch: zero deletes sent, file stays live.
+    {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let (a, _) = two_files(&world, &dev);
+        rounds(&dev, 1);
+
+        fs::remove_file(folder.path().join("a.txt")).expect("delete local");
+        let events = world.server.events().len();
+        let replica = Arc::clone(&dev._replica);
+        let unit = keeper_ports::Unit::of(
+            crate::DRIVE_VARIABLE,
+            &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+        );
+        dev.files.seam.before_delete = Some(once(move |_: &Files| {
+            replica.revoke(unit.clone());
+            replica.alter("DELETE FROM files_entries");
+        }));
+
+        let mut wb = wb();
+        let report = dev.files.write_back(&mut wb).expect("pass");
+        assert!(
+            sent_since(&world, events).is_empty(),
+            "before_delete revocation sends no delete"
+        );
+        assert!(world.live(&a), "entry stays live on server");
+        assert!(report.drive(DRIVE).is_some_and(|d| d.paused));
+        let cards = wb.cards();
+        let card = cards
+            .lock()
+            .expect("cards")
+            .get(DRIVE)
+            .cloned()
+            .expect("card");
+        assert_eq!(card.warning.as_deref(), Some(LIST_UNAVAILABLE_SENTENCE));
+    }
+}
+
+/// `plan(Target::Path)` and `plan_conflict_copy_among` fail closed with `NoFileList`
+/// when the drive's list is partial (folders present, files absent) or revoked,
+/// never planning `Create` over an unarrived file or misclassifying a `Replace`
+/// conflict as `Deleted` / `KeepLocal`.
+#[test]
+fn plan_and_conflict_copy_fail_closed_when_list_is_partial_or_revoked() {
+    use crate::queue::{Pending, PendingOp};
+    use crate::FilesError;
+
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    let entry_a = dev.files.entry(&a).expect("entry").expect("live");
+    let unit = keeper_ports::Unit::of(
+        crate::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+
+    // Partial list: root folder row is present, file rows are missing.
+    dev._replica.come_in_parts(&unit, false);
+    dev._replica
+        .alter("DELETE FROM files_entries WHERE kind = 'file'");
+
+    let planned = dev.files.plan(&at("a.txt"));
+    assert!(
+        matches!(planned, Err(FilesError::NoFileList(_))),
+        "partial list must refuse Target::Path planning, got {planned:?}"
+    );
+
+    let pending = Pending {
+        request_id: "req-1".to_owned(),
+        drive: DRIVE.to_owned(),
+        op: PendingOp::Replace {
+            entry_id: entry_a.id.clone(),
+            expected_revision: entry_a.revision.clone(),
+            parent_id: entry_a.parent_id.clone(),
+            name: entry_a.name.clone(),
+        },
+        content_id: cid(b"local edit"),
+        size: 10,
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: false,
+        landed: false,
+        domain: None,
+        membership: None,
+        ambiguous_owner: false,
+        again: None,
+        typed: false,
+        unseen_holder: None,
+    };
+    let copy = dev.files.plan_conflict_copy_among(&pending, None, &[]);
+    assert!(
+        matches!(copy, Err(FilesError::NoFileList(_))),
+        "partial list must refuse plan_conflict_copy_among instead of KeepLocal, got {copy:?}"
+    );
+
+    // Revoked list fails closed the same way.
+    dev._replica.revoke(unit);
+    dev._replica.alter("DELETE FROM files_entries");
+    assert!(matches!(
+        dev.files.plan(&at("a.txt")),
+        Err(FilesError::NoFileList(_))
+    ));
+    assert!(matches!(
+        dev.files.plan_conflict_copy_among(&pending, None, &[]),
+        Err(FilesError::NoFileList(_))
+    ));
+}

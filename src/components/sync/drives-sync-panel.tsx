@@ -27,7 +27,13 @@ import { Lamp, type LampState } from "@/components/ui/lamp";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { logFailure, sayFailure } from "@/lib/failure";
-import { filesSyncNow, filesSyncOverview, filesSyncReveal, graphSyncLine } from "@/lib/ipc/client";
+import {
+  filesRemoveDeletedHere,
+  filesSyncNow,
+  filesSyncOverview,
+  filesSyncReveal,
+  graphSyncLine,
+} from "@/lib/ipc/client";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
@@ -49,6 +55,8 @@ export const DRIVES_SYNC_READ_FAILED = "The drives on this device could not be r
 export const DRIVES_SYNC_NOW_FAILED = "Sync now did not run.";
 export const DRIVES_SYNC_QUEUE_LABEL = "Waiting to be sent";
 export const DRIVES_SYNC_PROBLEMS_LABEL = "Not sent from this folder";
+export const DRIVES_SYNC_REMOVE_DELETED_LABEL = "Remove it here";
+export const DRIVES_SYNC_REMOVE_DELETED_FAILED = "Could not remove this file here.";
 export const DRIVES_SYNC_SETTLING_LABEL = "Still being written";
 export const DRIVES_SYNC_UPLOAD_LABEL = "Upload";
 /** How often the overview is read while it is on screen. */
@@ -440,9 +448,12 @@ function DriveSync({
           )}
           {writeBack.problems.length > 0 && (
             <Problems
+              domain={domain.domain}
+              drive={drive.drive}
               problems={writeBack.problems}
               label={`${DRIVES_SYNC_PROBLEMS_LABEL}: ${label}`}
               shown={shown?.file ?? null}
+              onChanged={onChanged}
             />
           )}
           {writeBack.conflicts.length > 0 && (
@@ -506,14 +517,21 @@ function PathList({
 }
 
 function Problems({
+  domain,
+  drive,
   problems,
   label,
   shown,
+  onChanged,
 }: {
+  domain: string;
+  drive: string;
   problems: WriteBackProblemVm[];
   label: string;
   shown: NotSentAt | null;
+  onChanged: () => unknown;
 }) {
+  const [removing, setRemoving] = useState<string | null>(null);
   const wanted = shown !== null && "path" in shown ? shown.path : null;
   const fold = useFold(problems, foldedWith(problems.findIndex(({ path }) => path === wanted)));
   return (
@@ -524,9 +542,31 @@ function Problems({
           <li
             key={`${line.problem}:${line.escaped ?? line.path}`}
             data-shown={line.path === wanted || undefined}
+            className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1"
           >
-            <span className="break-all font-mono text-xs">{line.escaped ?? line.path}</span>
-            <span className="block text-muted-foreground">{line.sentence}</span>
+            <div className="min-w-48 flex-1">
+              <span className="break-all font-mono text-xs">{line.escaped ?? line.path}</span>
+              <span className="block text-muted-foreground">{line.sentence}</span>
+            </div>
+            {line.problem === "openUnknown" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                disabled={removing === line.path}
+                aria-label={`${DRIVES_SYNC_REMOVE_DELETED_LABEL}: ${line.escaped ?? line.path}`}
+                onClick={() => {
+                  setRemoving(line.path);
+                  void filesRemoveDeletedHere(domain, drive, line.path)
+                    .then(() => onChanged())
+                    .catch(sayFailure("files.removeDeletedHere", DRIVES_SYNC_REMOVE_DELETED_FAILED))
+                    .finally(() => setRemoving((cur) => (cur === line.path ? null : cur)));
+                }}
+              >
+                {DRIVES_SYNC_REMOVE_DELETED_LABEL}
+              </Button>
+            )}
           </li>
         ))}
       </ul>

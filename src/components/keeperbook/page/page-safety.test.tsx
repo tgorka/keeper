@@ -1,5 +1,10 @@
 import { act, createEvent, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
+import { MemoryDisk, MemoryLocks } from "@/lib/keeperbook/session/memory-store";
+import { LINGER_MS, openPageSession } from "@/lib/keeperbook/session/open-page";
+import { band, page, stroke, strokeElement } from "@/lib/keeperbook/session/page-fixture";
+import { TIMES } from "@/lib/keeperbook/session/page-session";
 import { type fakeSession, strokeOn, textOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
 import { ADA, freshDevice, key, LEO, open, press } from "./test/open-page";
@@ -185,6 +190,89 @@ describe("what is safe to leave", () => {
     expect(screen.queryByText("This page is nearly full for live writing.")).toBeNull();
     act(() => surface.props?.onWriting?.(false));
     expect(screen.getByText("This page is nearly full for live writing.")).toBeVisible();
+  });
+
+  it("clears the deleted banner automatically when the row returns without reopening (K1-REQ-24)", async () => {
+    vi.useFakeTimers();
+    await import("@/components/viewers/live/live-file");
+    const drive = new FakeDrive();
+    const disk = new MemoryDisk();
+    const locks = new MemoryLocks();
+    const folder = "wiki/notebooks/Work";
+    const path = `${folder}/One.page.html`;
+    for (const at of ["wiki", "wiki/notebooks", folder]) drive.folders.add(at);
+    const initial = page([band("b1", stroke("s1")), band("b2")]);
+    drive.file("p1", path, initial);
+
+    const realSession = await openPageSession({
+      client: drive.client,
+      target: TARGET,
+      entryId: "p1",
+      principal: "me",
+      store: disk,
+      locks,
+      reads: drive.reads,
+      follow: () => () => {},
+    });
+    const { unmount } = open([], { session: realSession, onSaveCopy: vi.fn() });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(surface.props?.writable).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Draw a stroke offline, then the row disappears and live signals entry_deleted.
+    act(() => {
+      drive.offline = true;
+      drive.follow("p1");
+      realSession.model.apply({ kind: "add", elements: [strokeElement("mine", "b1")] });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+      drive.offline = false;
+      drive.files.delete("p1");
+      drive.follow("p1", { refused_code: "files_live.entry_deleted" });
+      drive.live.delete("p1");
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This page was deleted. Your changes are on this device.",
+    );
+    expect(surface.props?.writable).toBe(false);
+
+    // Row returns with a newer remote edit -> banner clears automatically and editing resumes.
+    const remote = initial.replace("</section>", `${stroke("theirs")}\n</section>`);
+    drive.files.set("p1", {
+      id: "p1",
+      drive: "main",
+      path,
+      text: remote,
+      revision: 2,
+      versions: [
+        { revision: 1, text: initial },
+        { revision: 2, text: remote },
+      ],
+    });
+    drive.replicate("p1");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(TIMES.look + 2_000);
+    });
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(surface.props?.writable).toBe(true);
+    expect(screen.getAllByText("Saved")[0]).toBeVisible();
+    expect(realSession.model.text).toContain(stroke("mine"));
+    expect(realSession.model.text).toContain(stroke("theirs"));
+    expect(drive.live.get("p1")?.text).toContain(stroke("mine"));
+    expect(drive.live.get("p1")?.text).toContain(stroke("theirs"));
+
+    unmount();
+    void realSession.close();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LINGER_MS + 1_000);
+    });
   });
 });
 

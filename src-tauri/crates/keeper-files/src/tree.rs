@@ -20,6 +20,16 @@ use crate::graph::NodeMark;
 use crate::live_tree::Named;
 use crate::{Files, FilesError, Target};
 
+/// Whether a drive's file list (`files_entries`) is whole in this replica,
+/// still arriving (first pull or in parts), or unavailable (revoked, failed,
+/// fenced per-table, or not subscribed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileListState {
+    Whole,
+    Arriving,
+    Unavailable,
+}
+
 /// One listed entry: the contract's view model, its derived drive-relative
 /// path, its state on this device and its graph node and tags (119.1), and
 /// its `facts` from `files_facts` (122.6, G-26), absent when it has none.
@@ -417,6 +427,78 @@ impl Files {
             .collect()
     }
 
+    /// Batch-load live children for every non-dot folder reachable below
+    /// `root_ids` (up to [`MAX_DEPTH`]) in a single recursive CTE query,
+    /// grouped by `parent_id` in `(name_fold, id)` order. Replaces N+1
+    /// `children()` round-trips when scanning recording folders.
+    pub(crate) fn recording_subtree_children(
+        &self,
+        root_ids: &[String],
+    ) -> Result<HashMap<String, Vec<Entry>>, FilesError> {
+        if root_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = if let [single] = root_ids {
+            let sql = format!(
+                "WITH RECURSIVE sub (id, depth) AS ( \
+                   SELECT f.id, 1 FROM files_entries f \
+                   WHERE f.parent_id = ?1 AND f.lifecycle = 'live' \
+                     AND f.id <> f.parent_id AND f.kind = 'dir' \
+                     AND substr(f.name, 1, 1) <> '.' \
+                   UNION ALL \
+                   SELECT f.id, s.depth + 1 \
+                   FROM sub s \
+                   CROSS JOIN files_entries f \
+                     ON f.parent_id = s.id AND f.lifecycle = 'live' \
+                    AND f.id <> f.parent_id AND f.kind = 'dir' \
+                    AND substr(f.name, 1, 1) <> '.' \
+                   WHERE s.depth < {MAX_DEPTH} \
+                 ), \
+                 parents (id) AS ( \
+                   SELECT ?1 \
+                   UNION \
+                   SELECT id FROM sub \
+                 ) \
+                 SELECT f.* \
+                 FROM parents p \
+                 CROSS JOIN files_entries f \
+                   ON f.parent_id = p.id AND f.lifecycle = 'live' AND f.id <> f.parent_id \
+                 ORDER BY f.parent_id, f.name_fold, f.id"
+            );
+            self.source.replica.query(&sql, &[json!(single)])?
+        } else {
+            let sql = format!(
+                "WITH RECURSIVE sub (id, depth) AS ( \
+                   SELECT value, 0 FROM json_each(?1) \
+                   UNION ALL \
+                   SELECT f.id, s.depth + 1 \
+                   FROM sub s \
+                   CROSS JOIN files_entries f \
+                     ON f.parent_id = s.id AND f.lifecycle = 'live' \
+                    AND f.id <> f.parent_id AND f.kind = 'dir' \
+                    AND substr(f.name, 1, 1) <> '.' \
+                   WHERE s.depth < {MAX_DEPTH} \
+                 ) \
+                 SELECT f.* \
+                 FROM (SELECT DISTINCT id FROM sub) p \
+                 CROSS JOIN files_entries f \
+                   ON f.parent_id = p.id AND f.lifecycle = 'live' AND f.id <> f.parent_id \
+                 ORDER BY f.parent_id, f.name_fold, f.id"
+            );
+            let ids_json = json!(root_ids).to_string();
+            self.source.replica.query(&sql, &[json!(ids_json)])?
+        };
+        let mut by_parent: HashMap<String, Vec<Entry>> = HashMap::new();
+        for row in &rows {
+            let entry = entry_of(row)?;
+            by_parent
+                .entry(entry.parent_id.clone())
+                .or_default()
+                .push(entry);
+        }
+        Ok(by_parent)
+    }
+
     /// Up to `limit` live entries of folder `parent_id` after keyset cursor
     /// `(name_fold, id)`, ordered by `name_fold, id`.
     pub(crate) fn children_page(
@@ -556,6 +638,77 @@ impl Files {
         }
         let state = self.source.replica.window_state(&base)?;
         Ok(!state.pending.iter().any(|unit| unit == &key))
+    }
+
+    /// Whether the list of `drive`'s files is whole here, still arriving, or unavailable.
+    pub(crate) fn file_list_state(&self, drive: &str) -> Result<FileListState, FilesError> {
+        let key = keeper_files_api::ids::drive_key(&self.at.domain, drive);
+        if !self.awaits_file_list_key(&key)? {
+            return Ok(FileListState::Whole);
+        }
+        let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
+        if self
+            .source
+            .replica
+            .revoked_units(&base)?
+            .iter()
+            .any(|unit| unit == &key)
+        {
+            return Ok(FileListState::Unavailable);
+        }
+        let unit = keeper_ports::Unit::of(crate::DRIVE_VARIABLE, &key);
+        if self.source.replica.awaited(&unit)? {
+            return Ok(FileListState::Arriving);
+        }
+        Ok(FileListState::Unavailable)
+    }
+
+    /// Whether the list of `drive`'s files is not whole here: the server took it away, or it is on its
+    /// way, for the first time or again, and comes in parts. What it does not name says nothing then: no
+    /// file on the disk is new, changed or gone by it.
+    pub(crate) fn awaits_file_list(&self, drive: &str) -> Result<bool, FilesError> {
+        let key = keeper_files_api::ids::drive_key(&self.at.domain, drive);
+        self.awaits_file_list_key(&key)
+    }
+
+    /// [`Self::awaits_file_list`] for a drive's scope key (`<domain>/<drive>`).
+    pub(crate) fn awaits_file_list_key(&self, key: &str) -> Result<bool, FilesError> {
+        let granted = self
+            .source
+            .replica
+            .granted("files_entries", crate::DRIVE_VARIABLE)?;
+        Ok(!granted.iter().any(|unit| unit == key))
+    }
+
+    /// Whether the domain's graph nodes (`kg_nodes`) are not whole here.
+    pub(crate) fn awaits_graph_nodes(&self) -> Result<bool, FilesError> {
+        let granted = self
+            .source
+            .replica
+            .granted("kg_nodes", crate::graph::GRAPH_VARIABLE)?;
+        Ok(!granted.iter().any(|unit| unit == &self.at.domain))
+    }
+
+    /// Standard error when an operation requires a drive's whole file list and it is not here.
+    pub(crate) fn no_file_list(&self, drive: &str) -> FilesError {
+        if matches!(self.file_list_state(drive), Ok(FileListState::Unavailable)) {
+            FilesError::NoFileList(format!(
+                "this credential no longer receives the file list for drive {drive}; \
+                 connect to keeper's local socket (without --state) or use a device \
+                 credential that syncs the drive"
+            ))
+        } else {
+            FilesError::NoFileList(format!(
+                "the file list for drive {drive} is not whole here yet; try again once it arrives"
+            ))
+        }
+    }
+
+    /// [`Self::no_file_list`] for a drive's scope key (`<domain>/<drive>`).
+    pub(crate) fn no_file_list_key(&self, key: &str) -> FilesError {
+        let prefix = format!("{}/", self.at.domain);
+        let drive = key.strip_prefix(&prefix).unwrap_or(key);
+        self.no_file_list(drive)
     }
 
     /// Whether any user drive named in `files_head` lacks its synced file list

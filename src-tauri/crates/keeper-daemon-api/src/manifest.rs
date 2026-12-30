@@ -246,6 +246,8 @@ pub static STORES: &[Store] = &[
     shell("settings-device-id.recovered", State, Local, Legacy, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
     shell("settings-device-id.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")).by(Owner::DaemonAndShell),
     shell("telemetry-consent-v1.json", State, Local, Replace, Plain("honour consent at startup")),
+    shell("disk-encryption.json", State, Local, Replace, Plain("remember whether the unencrypted-disk notice was already shown")),
+    shell("disk-encryption.json.tmp", State, Rebuildable, CreateNew, Plain("staged write for disk-encryption.json")),
 
     // Staged files that can remain after an interrupted write.
     shell(".settings-device-id.tmp", State, Local, Overwrite, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
@@ -337,6 +339,7 @@ pub static STORES: &[Store] = &[
     daemon("files", "hq/servers/*/*/*.files/files-queue.json.*.lock", Lock, Rebuildable, FileLock, Plain("coordinate staging and settlement per request")),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json.*.handoff", State, Unsent, Replace, Sealed),
     daemon("files", "hq/servers/*/*/*.files/plans/", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/laid-by/", Bodies, Unsent, Replace, Folder),
     daemon("files", "hq/servers/*/*/*.files/live-drafts/*.json", State, Unsent, Replace, Sealed),
     daemon("files", "hq/servers/*/*/*.files/live-drafts/*.copy", State, Unsent, Replace, Sealed),
     daemon("files", "hq/servers/*/*/*.files/live-drafts/*.words", State, Unsent, Replace, Sealed),
@@ -556,5 +559,23 @@ mod tests {
             qtmp.path,
             "hq/servers/*/*/*.files/files-queue.json.*.json.tmp"
         );
+
+        let laid_dir =
+            find_store("hq/servers/s1/tgdrive/ana.files/laid-by", true).expect("laid-by tree root");
+        assert_eq!(laid_dir.path, "hq/servers/*/*/*.files/laid-by/");
+        assert!(is_managed_tree_root(
+            laid_dir,
+            "hq/servers/s1/tgdrive/ana.files/laid-by"
+        ));
+        assert!(laid_dir.may_hold_unsent_work());
+        assert!(!laid_dir.can_rebuild());
+        assert_eq!(laid_dir.close, Close::Folder);
+
+        let laid_nested = find_store(
+            "hq/servers/s1/tgdrive/ana.files/laid-by/0123456789abcdef/files-queue.json",
+            false,
+        )
+        .expect("nested laid-by file");
+        assert_eq!(laid_nested.path, "hq/servers/*/*/*.files/laid-by/");
     }
 }

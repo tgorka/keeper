@@ -57,6 +57,9 @@ mod debug_log;
 // How this desktop names and binds things, and the Linux session's answers
 // (Lane L): every target, `None`/no-op off the desktop.
 mod desktop_facts;
+// Unprivileged startup disk-encryption check (Story 8.2, E08-REQ-02): desktop
+// only, spawned away from the path to the first window; phones need none.
+mod disk_encryption;
 mod failure_notice;
 // What closing keeper costs a person, window by window, and the texts of files nobody
 // saved, which it does not cost them; and whose they are. Every target.
@@ -93,6 +96,8 @@ mod files_drives;
 mod files_phone;
 // An iPhone's copies of the files a person picks: taken, and let go once keeper has their bytes.
 mod picked_ipc;
+// When a phone runs such a round by itself: its link came, or came back.
+mod phone_wakes;
 // What a phone lends keeper's core, which binds the files module to its domains
 // (D-108).
 mod phone_core;
@@ -1532,6 +1537,8 @@ pub fn run_with(mode: Mode) {
             }
 
             notify_permission::at_start(app.handle());
+            #[cfg(desktop)]
+            disk_encryption::start(app.handle());
 
             // What earlier connections' companion windows left on disk, where
             // it could not go when it was to (CO/AD-8): nothing uses it, and it
@@ -1568,13 +1575,14 @@ pub fn run_with(mode: Mode) {
 
             // A phone runs no watcher (Epic 66, AD-198, NFR-57): it refreshes
             // its `keeper-files` drives once here, on open, again on
-            // the way back to the screen (`lifecycle`) — a battery is not a wall socket.
+            // the way back to the screen (`lifecycle`) and when a link comes
+            // back (`phone_wakes`) — a battery is not a wall socket.
             #[cfg(target_os = "ios")]
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 picked_ipc::begin(&data_dir);
             }
             #[cfg(not(desktop))]
-            files_phone::phone_files_all(app.handle(), "launch");
+            files_phone::begin(app.handle());
 
             // Build the vault registry over the drives that hold a `notes`
             // role (119.4), and tap their folders' watcher.

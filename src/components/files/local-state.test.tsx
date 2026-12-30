@@ -1,5 +1,11 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const filesRemoveDeletedHere = vi.fn();
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  filesRemoveDeletedHere: (...args: unknown[]) => filesRemoveDeletedHere(...args),
+}));
 
 import {
   SYNC_CONFLICT_NOTE,
@@ -24,10 +30,15 @@ import {
   PinButton,
   RELEASE_LABEL,
   RELEASE_NOW_LABEL,
+  REMOVE_DELETED_HERE_LABEL,
   UNPIN_LABEL,
   WRITE_BACK_PROBLEMS_LABEL,
   WRITE_BACK_SETTLING_LABEL,
 } from "./local-state";
+
+beforeEach(() => {
+  filesRemoveDeletedHere.mockReset().mockResolvedValue(true);
+});
 
 afterEach(() => {
   cleanup();
@@ -432,6 +443,43 @@ describe("the drive card on a phone", () => {
     expect(screen.getByText("2 need attention")).toBeVisible();
   });
 
+  it("says folded how many saves wait, beside what needs the person", () => {
+    const line = (path: string, problem: WriteBackProblem) => ({
+      path,
+      escaped: null,
+      problem,
+      sentence: `Sentence of ${problem}.`,
+    });
+    const { unmount } = show({
+      writeBack: { ...writeBack, problems: [line("a.md", "waitingForNetwork")] },
+    });
+    expect(screen.getByText("1 waiting")).toBeVisible();
+    expect(screen.queryByText(/attention/)).toBeNull();
+    // Why it waits stands beside the folded line, in no alert.
+    const why = { selector: "[role=status]" };
+    expect(screen.getByText("Sentence of waitingForNetwork.", why)).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    unmount();
+    const second = show({
+      writeBack: {
+        ...writeBack,
+        problems: [
+          line("a.md", "waitingForNetwork"),
+          line("a.md", "afterASave"),
+          line("b.md", "afterASave"),
+          line("c.md", "failed"),
+          line("d", "movedAsNew"),
+        ],
+      },
+    });
+    expect(screen.getByText("2 waiting")).toBeVisible();
+    expect(screen.getByText("1 needs attention")).toBeVisible();
+    second.unmount();
+    // What is still being written is no save that waits: it goes by itself in some seconds.
+    show({ writeBack });
+    expect(screen.queryByText(/waiting/)).toBeNull();
+  });
+
   it("never folds away what is wrong with the drive or its folder as a whole", () => {
     show({
       error: "The drive cannot be read.",
@@ -471,5 +519,54 @@ describe("the drive card on a phone", () => {
     fireEvent.click(screen.getByText(COUNT));
     expect(screen.getAllByText(looking)).toHaveLength(1);
     unmount();
+  });
+
+  it("offers Remove it here on openUnknown lines in DriveCard and calls onChanged", async () => {
+    const onChanged = vi.fn();
+    render(
+      <DriveCard
+        card={makeDriveCard({
+          writeBack: {
+            domain: "acme",
+            drive: "Shared",
+            warning: null,
+            error: null,
+            problems: [
+              {
+                path: "notes/gone.md",
+                escaped: null,
+                problem: "openUnknown",
+                sentence:
+                  "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.",
+              },
+              {
+                path: "notes/failed.md",
+                escaped: null,
+                problem: "failed",
+                sentence: "This file could not be sent. keeper tries again.",
+              },
+            ],
+            settling: [],
+            uploading: null,
+            conflicts: [],
+          },
+        })}
+        busy={false}
+        onReleaseNow={vi.fn()}
+        onChanged={onChanged}
+      />,
+    );
+
+    const removeButton = screen.getByRole("button", {
+      name: `${REMOVE_DELETED_HERE_LABEL}: notes/gone.md`,
+    });
+    expect(
+      screen.queryByRole("button", { name: `${REMOVE_DELETED_HERE_LABEL}: notes/failed.md` }),
+    ).toBeNull();
+    fireEvent.click(removeButton);
+    await waitFor(() =>
+      expect(filesRemoveDeletedHere).toHaveBeenCalledWith("acme", "Shared", "notes/gone.md"),
+    );
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
   });
 });

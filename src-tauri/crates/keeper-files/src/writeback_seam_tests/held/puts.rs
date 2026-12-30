@@ -417,17 +417,14 @@ fn is_due(here: &mut Here) -> bool {
 fn a_look_waits_for_an_up_to_date_list() {
     for during in [false, true] {
         let mut here = Here::pinned(false);
+        let behind = another_replica(&here.world);
         here.file("a.md", WHOLE);
         here.passes(2);
-        let server = Arc::clone(&here.world.server);
-        let behind = FilesReplica::new(server, "ana", "ana.1", Role::Editor);
-        for unit in crate::units(DOMAIN, "ana", "ana.1") {
-            behind.subscribe(unit).unwrap();
-        }
+        behind.set_behind(true);
         here.dev._replica = Arc::clone(&behind);
         here.stop();
-        here.dev.files.subscribe_drives().unwrap();
         let catch_up = move |files: &Files| {
+            behind.set_behind(false);
             behind.pull();
             files.subscribe_drives().unwrap();
             behind.pull();
@@ -993,4 +990,375 @@ fn as_the_keeper_before_had_it(here: &Here) {
              PRAGMA user_version = 3;",
         )
         .unwrap();
+}
+
+/// A file held "to check" after a stop stays held across `leave()` + reboot (including volume
+/// device renumbering and a rename while left) + `clear_left()`, and never goes up to the server
+/// unchecked.
+#[test]
+fn a_held_file_stays_held_across_leave_reboot_and_rejoin() {
+    let mut here = Here::pinned(false);
+    let a = here.file("a.md", WHOLE);
+    let c = here.file("c.md", b"another text long enough to have two halves");
+    here.passes(2);
+
+    // Tear both files on a sudden stop and let the look hold them (`HeldWhy::Differs`).
+    let half_c = b"another text long enough";
+    fs::write(here.path("c.md"), half_c).unwrap();
+    here.cut("a.md", Left::Half);
+    here.passes(4);
+    assert_eq!(here.to_check(), ["a.md", "c.md"]);
+    assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+
+    let layout = Layout::under(here.dev._state.path());
+    crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        0
+    );
+
+    // Reboot, simulate volume `st_dev` renumbering, and rename `c.md` while left.
+    next_run();
+    #[cfg(unix)]
+    crate::local::boot::seam::RENUMBERED.with(|r| r.set(r.get() + 7));
+    fs::rename(here.path("c.md"), here.path("c-moved.md")).unwrap();
+
+    crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+    here.restart();
+    here.events = here.world.server.events().len();
+    here.passes(4);
+
+    assert_eq!(
+        here.sent(),
+        Vec::new(),
+        "held files must not upload after rejoin"
+    );
+    assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+    assert_eq!(
+        here.on_the_drive(&c),
+        Some(cid(b"another text long enough to have two halves"))
+    );
+    assert_eq!(here.to_check(), ["a.md", "c-moved.md"]);
+    #[cfg(unix)]
+    crate::local::boot::seam::RENUMBERED.with(|r| r.set(0));
+}
+
+/// If a domain leaves after a stop before the post-stop look finishes, both the uninspected rows
+/// (`unsure`/`unwalked`, including server-had provenance for empty-file recovery) and the waiting
+/// put are laid by; on rejoin the put stays held until the look inspects torn/empty files and
+/// finishes the walk.
+#[test]
+fn an_unlooked_stop_and_waiting_put_stay_held_across_leave_and_rejoin() {
+    let mut here = Here::pinned(false);
+    let a = here.file("a.md", WHOLE);
+    let empty = here.file("e.md", WHOLE);
+    let b = here.file("b.md", b"b");
+    here.passes(2);
+
+    let refused = here.refused("b.md", MINE);
+    here.world.server.mend_validator();
+    fs::write(here.path("e.md"), b"").unwrap();
+    here.cut("a.md", Left::Half);
+
+    // Leave BEFORE running any pass: `unsure` and `unwalked` are still pending.
+    let layout = Layout::under(here.dev._state.path());
+    crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        1
+    );
+
+    crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+    here.restart();
+    let asked = here.at_the_door();
+
+    // Even with the refusal pause elapsed, `flush()` before the look must hold the put.
+    here.later(MINUTE);
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert!(flushed[0].held, "restored put must wait for the look");
+    assert!(asked.lock().unwrap().is_empty(), "nothing sent before look");
+
+    // Once passes run, `a.md` is held (`Differs`), empty `e.md` recovers via preserved `server_had`
+    // provenance (`Back` with `WHOLE`), and `b.md`'s put goes out once.
+    here.passes(4);
+    assert_eq!(here.to_check(), ["a.md"]);
+    assert_eq!(here.back(), ["e.md"]);
+    assert_eq!(here.read("e.md").as_deref(), Some(WHOLE));
+    assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+    assert_eq!(here.on_the_drive(&empty), Some(cid(WHOLE)));
+    assert_eq!(here.on_the_drive(&b), Some(cid(MINE)));
+    assert_eq!(here.queue(), Vec::new());
+    let sent_mine: Vec<_> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, content)| *content == cid(MINE))
+        .map(|(req, _)| req.clone())
+        .collect();
+    assert_eq!(sent_mine, [refused.request_id]);
+}
+
+/// Sudden power loss while unsent work sits in `laid-by/`: both when cleanly left and when cut
+/// mid-`leave()` (`purge_pending`), the first start after the power cut inspects the folder before
+/// sending any restored put, holds torn files, and preserves a restored `Replace` put as a
+/// `last_copy` even though `leave()` wiped `seen`.
+#[test]
+fn a_power_cut_while_waiting_in_laid_by_holds_and_protects_last_copy_on_rejoin() {
+    // Sub-case A: cleanly left with a waiting Replace put in `laid-by/`, then sudden power cut.
+    {
+        let mut here = Here::pinned(false);
+        let a = here.file("a.md", WHOLE);
+        here.file("b.md", b"b");
+        here.passes(2);
+
+        here.refused("a.md", MINE);
+        let layout = Layout::under(here.dev._state.path());
+        crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+        assert_eq!(
+            crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+            1
+        );
+
+        // Sudden power cut while left: `a.md` on disk is torn to half and the machine reboots.
+        let half = &MINE[..MINE.len() / 2];
+        fs::write(here.path("a.md"), half).unwrap();
+        next_run();
+
+        // Domain rejoins; validator stays broken briefly so we can inspect `last_copies` after look.
+        crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+        here.restart();
+        let asked = here.at_the_door();
+
+        // Before the look finishes, `flush()` must hold the restored Replace put.
+        let now = here.clock.load(Ordering::SeqCst);
+        here.later(MINUTE);
+        let flushed = here.dev.files.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].held, "restored put must wait for post-stop walk");
+        assert!(asked.lock().unwrap().is_empty());
+
+        // Restore clock so put waits out its pause while the walk inspects the torn folder.
+        here.clock.store(now, Ordering::SeqCst);
+        here.passes(3);
+        assert_eq!(here.to_check(), ["a.md"], "torn file held after walk");
+        assert_eq!(
+            here.dev.files.local.last_copies().unwrap(),
+            std::collections::HashSet::from([(a.clone(), cid(MINE))]),
+            "restored Replace put protected as last_copy despite wiped seen table"
+        );
+
+        // User writes new text over torn `a.md`; BOTH the new save and the waiting `MINE` put
+        // must survive on the server once the validator mends.
+        let next = b"written over the torn file after rejoin";
+        fs::write(here.path("a.md"), next).unwrap();
+        here.passes(3);
+        here.world.server.mend_validator();
+        for _ in 0..4 {
+            here.later(60 * MINUTE);
+            here.pass();
+        }
+        assert_eq!(
+            live_with(&here.world, MINE),
+            1,
+            "last_copy put kept beside new save"
+        );
+        assert_eq!(live_with(&here.world, next), 1);
+        assert_eq!(here.queue(), Vec::new());
+        assert_eq!(here.to_check(), Vec::<String>::new());
+    }
+
+    // Sub-case B: power cut mid-`leave()` (`purge_pending` committed before purge finished).
+    {
+        let mut here = Here::pinned(false);
+        let a = here.file("a.md", WHOLE);
+        let b = here.file("b.md", b"b");
+        here.passes(2);
+        here.saved_offline("b.md", MINE);
+
+        let layout = Layout::under(here.dev._state.path());
+        let store =
+            crate::local::LocalStore::open(&layout.local_db, "http://stand-in", DOMAIN).unwrap();
+        let _generation = store.mark_left_and_purge().unwrap();
+
+        // Crash before `purge_for_departure_locked` runs, tearing `a.md` on disk.
+        let half = &WHOLE[..WHOLE.len() / 2];
+        fs::write(here.path("a.md"), half).unwrap();
+        next_run();
+
+        crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+        here.restart();
+        let asked = here.at_the_door();
+
+        let flushed = here.dev.files.flush().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].held, "put must wait after mid-leave power cut");
+        assert!(asked.lock().unwrap().is_empty());
+
+        here.passes(4);
+        assert_eq!(here.to_check(), ["a.md"]);
+        assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+        assert_eq!(here.on_the_drive(&b), Some(cid(MINE)));
+        assert_eq!(here.queue(), Vec::new());
+    }
+}
+
+/// A restored `last_copy` entry is not forgotten by `forget_what_is_over()` while its waiting put
+/// still sits in `laid-by/` (for example after `restore_after_stop` succeeded and `puts_back`
+/// failed transiently before a later retry).
+#[test]
+fn last_copy_survives_flush_while_waiting_put_remains_laid_by() {
+    let mut here = Here::pinned(false);
+    let a = here.file("a.md", WHOLE);
+    here.passes(2);
+    here.refused("a.md", MINE);
+    here.cut("a.md", Left::Half);
+    here.passes(3);
+    assert_eq!(
+        here.dev.files.local.last_copies().unwrap(),
+        std::collections::HashSet::from([(a.clone(), cid(MINE))])
+    );
+
+    let layout = Layout::under(here.dev._state.path());
+    crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+    // Simulate `restore_after_stop` succeeding while `puts_back` failed transiently:
+    // put stays in `laid-by/`, `last_copy` is restored in SQLite, and `left` clears.
+    let store =
+        crate::local::LocalStore::open(&layout.local_db, "http://stand-in", DOMAIN).unwrap();
+    crate::local::laid_by::LaidBy::of_store(&layout, &store)
+        .restore_after_stop(&store)
+        .unwrap();
+    store.clear_left().unwrap();
+    here.restart();
+    assert!(here.queue().is_empty(), "put still sits in laid-by");
+
+    here.dev.files.flush_for_sync(true).unwrap();
+    assert_eq!(
+        here.dev.files.local.last_copies().unwrap(),
+        std::collections::HashSet::from([(a.clone(), cid(MINE))]),
+        "forget_what_is_over must preserve last_copy while put sits in laid-by"
+    );
+
+    // Once the put returns via fast-path `clear_left`, finishes, and leaves the queue,
+    // `last_copy` clears normally.
+    crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+    here.world.server.mend_validator();
+    for _ in 0..4 {
+        here.later(60 * MINUTE);
+        here.pass();
+    }
+    assert_eq!(here.queue(), Vec::new());
+    assert!(here.dev.files.local.last_copies().unwrap().is_empty());
+}
+
+/// An empty, revoked, or partial drive file list makes no decision and never lays waiting work
+/// aside; a genuine departure (`leave`) lays both waiting puts and post-stop hold state aside even
+/// when the list was previously whole; and after rejoin (`clear_left`) while the fresh replica's
+/// file list is still partial, restored puts and post-stop holds keep waiting until the list is
+/// whole again.
+#[test]
+fn partial_or_revoked_list_never_lays_aside_and_holds_restored_work_until_list_is_whole() {
+    let mut here = Here::pinned(false);
+    let a = here.file("a.md", WHOLE);
+    let b = here.file("b.md", b"b");
+    here.passes(2);
+
+    let refused = here.refused("b.md", MINE);
+    here.world.server.mend_validator();
+    here.cut("a.md", Left::Half);
+
+    let layout = Layout::under(here.dev._state.path());
+    let unit = keeper_ports::Unit::of(
+        crate::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, DRIVE),
+    );
+
+    // 1. Revoked / empty file list after start: makes no decision and does NOT lay anything aside.
+    here.dev._replica.revoke(unit.clone());
+    here.dev._replica.alter("DELETE FROM files_entries");
+    here.later(MINUTE);
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert!(flushed[0].held, "put waits while drive list is revoked");
+    here.dev.files.on_round().unwrap();
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(here.sent().is_empty(), "zero ops sent while list revoked");
+    assert!(!crate::local::has_left(&layout, "http://stand-in", DOMAIN));
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        0,
+        "revoked/empty drive list must never trigger laying aside"
+    );
+    assert!(!here.dev.files.local.unsure(DRIVE).unwrap().is_empty());
+    assert!(here.dev.files.local.is_unwalked(DRIVE).unwrap());
+
+    // 2. Partial file list after start: still makes no decision and does NOT lay anything aside.
+    here.dev._replica.subscribe(unit.clone()).unwrap();
+    here.dev._replica.pull();
+    here.dev._replica.come_in_parts(&unit, false);
+    here.dev
+        ._replica
+        .alter(&format!("DELETE FROM files_entries WHERE id = '{a}'"));
+    here.dev.files.on_round().unwrap();
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(here.sent().is_empty(), "zero ops sent while list partial");
+    assert!(!crate::local::has_left(&layout, "http://stand-in", DOMAIN));
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        0,
+        "partial drive list must never trigger laying aside"
+    );
+
+    // 3. Full file list restored, followed by genuine domain departure (`leave`): lays waiting put
+    //    and post-stop hold state aside even though the list was whole before departure.
+    here.dev._replica.come_in_parts(&unit, true);
+    here.dev._replica.pull();
+    assert!(!here.dev.files.awaits_file_list(DRIVE).unwrap());
+    crate::local::leave(&layout, "http://stand-in", DOMAIN).unwrap();
+    assert!(crate::local::has_left(&layout, "http://stand-in", DOMAIN));
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        1
+    );
+
+    // 4. Domain rejoins while the fresh replica's drive list is still partial: `clear_left`
+    //    restores the waiting put and post-stop hold state, and both wait until the list is whole.
+    here.dev._replica.come_in_parts(&unit, false);
+    here.dev
+        ._replica
+        .alter(&format!("DELETE FROM files_entries WHERE id = '{a}'"));
+    crate::local::clear_left(&layout, "http://stand-in", DOMAIN).unwrap();
+    here.restart();
+    let asked = here.at_the_door();
+
+    here.later(MINUTE);
+    let flushed = here.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert!(flushed[0].held, "restored put waits while list is partial");
+    here.dev.files.on_round().unwrap();
+    here.dev.files.write_back(&mut here.wb).unwrap();
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(!here.dev.files.local.unsure(DRIVE).unwrap().is_empty());
+    assert!(here.dev.files.local.is_unwalked(DRIVE).unwrap());
+    assert!(!crate::local::has_left(&layout, "http://stand-in", DOMAIN));
+    assert_eq!(
+        crate::local::waiting_of_left(&layout, "http://stand-in", DOMAIN),
+        0
+    );
+
+    // 5. Once the full list arrives, the torn file is held (`Differs`) and the restored put lands.
+    here.dev._replica.come_in_parts(&unit, true);
+    here.passes(4);
+    assert_eq!(here.to_check(), ["a.md"]);
+    assert_eq!(here.on_the_drive(&a), Some(cid(WHOLE)));
+    assert_eq!(here.on_the_drive(&b), Some(cid(MINE)));
+    assert_eq!(here.queue(), Vec::new());
+    let sent_mine: Vec<_> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, content)| *content == cid(MINE))
+        .map(|(req, _)| req.clone())
+        .collect();
+    assert_eq!(sent_mine, [refused.request_id]);
 }

@@ -101,24 +101,58 @@ impl keeper_core_adapter::notes::Shut for NotesDoor {
         vault: &str,
         subfolder: Option<&str>,
         notes: &[&str],
-    ) -> Result<HashSet<String>, String> {
+    ) -> Result<HashSet<String>, keeper_core_adapter::notes::ShutError> {
+        use keeper_core_adapter::notes::ShutError;
         // The window `keeperd` serves holds no domain. Every caller comes through
         // `keeperd` then, whose host looks the answer through by these rows.
         if self.sources.is_empty() || !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
             return Ok(HashSet::new());
         }
-        let (source, drive) = drive_of_vault(&self.server, &self.sources, vault)
-            .ok_or("no drive of this device is this vault")?;
+        let Some((source, drive)) = drive_of_vault(&self.server, &self.sources, vault) else {
+            return Err(ShutError::StillFetching(
+                keeper_private::BEHIND_SENTENCE.to_owned(),
+            ));
+        };
         let resolved = match subfolder.filter(|s| !s.is_empty()) {
             Some(sub) => sub.to_owned(),
-            None => match &self.role_subfolder {
-                Some(lookup) => lookup(&source.database, &drive)?,
-                None => String::new(),
-            },
+            None => {
+                self.door
+                    .ensure_settled(&self.server, source)
+                    .map_err(|error| match error {
+                        keeper_ports::ReplicaError::Remote { code, message, .. }
+                            if code == keeper_private::BEHIND =>
+                        {
+                            ShutError::StillFetching(message)
+                        }
+                        other => ShutError::Other(other.to_string()),
+                    })?;
+                match &self.role_subfolder {
+                    Some(lookup) => lookup(&source.database, &drive).map_err(ShutError::Other)?,
+                    None => String::new(),
+                }
+            }
         };
         self.door
             .notes_left_out(&self.server, source, &drive, &resolved, notes)
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                keeper_ports::ReplicaError::Remote { code, message, .. }
+                    if code == keeper_private::BEHIND =>
+                {
+                    ShutError::StillFetching(message)
+                }
+                other => ShutError::Other(other.to_string()),
+            })
+    }
+
+    fn is_behind(&self, vault: &str) -> bool {
+        if self.sources.is_empty() || !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+            return false;
+        }
+        let Some((source, _)) = drive_of_vault(&self.server, &self.sources, vault) else {
+            return true;
+        };
+        let arrears = source.replica.arrears();
+        arrears.behind || arrears.asking
     }
 }
 

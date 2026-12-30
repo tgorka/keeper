@@ -574,7 +574,6 @@
     color-mix(in srgb, var(--river-lantern) 12%, transparent) 70%,
     transparent
   );
-  mix-blend-mode: screen;
   animation: journey-flicker 3.4s ease-in-out infinite alternate;
 }
 
