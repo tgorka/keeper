@@ -182,6 +182,8 @@ struct Kept {
     files: BTreeMap<String, FileFacts>,
     #[serde(default)]
     moved: HashMap<String, String>,
+    #[serde(default)]
+    left: HashMap<String, String>,
 }
 
 /// [`DUE_FILE`]: titles that follow a heading, and the blocks told last.
@@ -450,6 +452,7 @@ fn keep(vault: &Vault) {
         placed: known.placed,
         files: known.files.clone(),
         moved: known.moved.clone(),
+        left: known.left.clone(),
     });
 }
 
@@ -500,6 +503,7 @@ pub(crate) fn load(vault: &Vault) {
         known.placed = kept.placed;
         known.files = kept.files;
         known.moved = kept.moved;
+        known.left = kept.left;
         known.following = since(due.following);
         known.owed = since(due.owed);
         known.made = made;
@@ -593,25 +597,34 @@ pub(crate) fn made_is(vault: &Vault, id: &str, written: bool) {
 
 /// The note at `rel` is gone.
 pub(crate) fn gone(vault: &Vault, rel: &str) {
-    let was = with(&vault.id, |known| {
+    let (was, kept_changed) = with(&vault.id, |known| {
         known.following.remove(rel);
         known.owed.remove(rel);
         known.clear_untouched_path(rel);
         let origin = known.moved.remove(rel);
         // A note made there next is another one, until the drive says otherwise.
+        // When a renamed file (`A -> B`) is deleted before reconciliation, reserve
+        // BOTH `B` and `A` until the drive confirms deletion.
+        let mut kept_changed = origin.is_some();
         if let Some(facts) = known.files.remove(rel) {
-            let departed = origin.unwrap_or_else(|| rel.to_owned());
-            known.left.insert(departed, facts.entry);
+            known.left.insert(rel.to_owned(), facts.entry.clone());
+            if let Some(origin) = origin {
+                known.left.insert(origin, facts.entry);
+            }
             known.confirm_gen = known.confirm_gen.wrapping_add(1);
             known.confirm_pending = CONFIRM_TRIES;
+            kept_changed = true;
         }
         known.mark = None;
         let before = known.made.len();
         known
             .made
             .retain(|made| made.entry.is_some() || made.path != rel);
-        known.made.len() != before
+        (known.made.len() != before, kept_changed)
     });
+    if kept_changed {
+        keep(vault);
+    }
     if was {
         keep_made(vault);
     }
@@ -1007,6 +1020,7 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
             .collect();
         let was = std::mem::replace(&mut known.files, files);
         let ways = known.moved.clone();
+        let left_was = known.left.clone();
         known.mark = Some(told.mark);
         known.follow_moves();
         // Retain intermediate reservations while their move remains unresolved, so an
@@ -1029,7 +1043,7 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
         let moved = known.placed != told.placed || known.files != was || known.moved != ways;
         known.placed = told.placed;
         known.stirred |= moved;
-        moved
+        moved || known.left != left_was
     });
     if moved {
         keep(vault);
@@ -1927,6 +1941,92 @@ mod focus_due_tests {
             );
             assert_eq!(known.moved.get("c.md").map(String::as_str), Some("b.md"));
         });
+
+        // Chained rename persists entry identities and intermediate reservations across restart:
+        // after `A -> B -> C`, persist (`keep_due`), `forget`, `load`, then snapshot `{A: Y, B: X}`.
+        let restart_dir =
+            std::env::temp_dir().join(format!("keeper-notes-restart-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&restart_dir);
+        let _ = std::fs::create_dir_all(&restart_dir);
+        let restart_vault = Vault {
+            id: "files-focus-restart-test".to_owned(),
+            name: "Restart".to_owned(),
+            root: restart_dir.clone(),
+            local_path: restart_dir.clone(),
+            config: notes_vault::VaultConfig::default(),
+            excludes: Arc::new(
+                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
+            ),
+        };
+        forget(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000010".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&restart_vault, "a.md", "b.md");
+        renamed(&restart_vault, "b.md", "c.md");
+        keep_due(&restart_vault);
+        forget(&restart_vault);
+        load(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.clear();
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000099".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000010".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            assert_eq!(
+                known.files.get("a.md").map(|f| f.entry.as_str()),
+                Some("01JF0000000000000000000099"),
+                "after restart, replacement entry Y at A must stay at A"
+            );
+            assert_eq!(
+                known.files.get("c.md").map(|f| f.entry.as_str()),
+                Some("01JF0000000000000000000010"),
+                "after restart, original entry X at B must move to C"
+            );
+        });
+
+        // Rename followed by deletion (`A -> B`, then `gone(B)`) preserves BOTH `A` and `B`
+        // reservations until the drive confirms deletion.
+        forget(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000020".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&restart_vault, "a.md", "b.md");
+        gone(&restart_vault, "b.md");
+        let reserved = names_in(&restart_vault, "");
+        assert!(
+            reserved.contains(&"a.md".to_owned()) && reserved.contains(&"b.md".to_owned()),
+            "rename followed by delete must reserve both source and destination names"
+        );
+        forget(&restart_vault);
+        let _ = std::fs::remove_dir_all(&restart_dir);
 
         // Round-trip rename (C -> A after A -> B -> C) clears `moved` and releases `a.md`
         // so the settled vault returns to 60 s cadence even if an intermediate reservation remains.

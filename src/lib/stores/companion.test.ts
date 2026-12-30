@@ -679,6 +679,66 @@ describe("following", () => {
 
     stop();
   });
+
+  it("ignores a stale readActive rejection after a newer companion.next already succeeded", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    // Resolve first wait so loop enters rest(BETWEEN_MS) before next wait starts.
+    waits[0].answer(companionPage(rows(2), { revision: 2 }));
+    await later();
+
+    // Start an action-triggered readActive() that remains pending while a newer companion.next starts.
+    let rejectStaleRead: (err: unknown) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((_, reject) => {
+        rejectStaleRead = reject;
+      });
+    const act = organizeConversation(one("t0"), "settle");
+    await later(BETWEEN_MS);
+    expect(waits).toHaveLength(2);
+
+    // Newer companion.next succeeds first and advances activeShown.
+    waits[1].answer(companionPage(rows(3), { revision: 6, live: true }));
+    await later();
+    expect(state().active?.revision).toBe(6);
+    expect(state().active?.live).toBe(true);
+
+    // Older readActive() then rejects with OFF -> must not disable companion or mark active lost.
+    rejectStaleRead({ ...UNAVAILABLE, reason: "off", message: "stale read off" });
+    await act;
+    await later();
+    expect(state().on).toBe(true);
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(6);
+
+    stop();
+  });
+
+  it("cancels in-flight non-active shelf pagination and updates when the window blurs", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+
+    // Start reading the settled shelf; keep its first page pending.
+    let resolveSettledPage1: (p: ThreadsPageVm) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        resolveSettledPage1 = resolve;
+      });
+    chooseShelf("settled");
+    await later();
+    calls.length = 0;
+
+    // Blur invalidates otherTurn: resolving page 1 with nextCursor must neither paginate nor update state.
+    window.dispatchEvent(new Event("blur"));
+    resolveSettledPage1(companionPage([one("settled-bg")], { revision: 3, nextCursor: "page-2" }));
+    await later(5_000);
+    expect(named("companion.threads")).toHaveLength(0);
+    expect(state().other).toBeNull();
+
+    stop();
+  });
 });
 
 describe("the other machines", () => {

@@ -475,6 +475,7 @@ async function keepActive(
   page: Promise<ThreadsPageVm>,
   waited = false,
   stillWanted?: () => boolean,
+  preTurn?: number,
 ): Promise<string | null> {
   const asked = epoch;
   const take = () => {
@@ -482,7 +483,7 @@ async function keepActive(
     return activeTurn;
   };
   const shownBefore = activeShown;
-  const before = waited ? 0 : take();
+  const before = waited ? 0 : (preTurn ?? take());
   let answer: ThreadsPageVm;
   try {
     answer = await page;
@@ -526,15 +527,18 @@ async function keepActive(
 }
 
 const readActive = () => {
-  // Supersede any older open wait or earlier foreground snapshot so a stale rejection
-  // (or stale `"off"`) cannot mark fresh active state lost or disable the companion.
+  // Supersede any older open wait or earlier foreground snapshot, and bind this read to its own
+  // turn so a rejection arriving after a newer `companion.next` succeeded cannot disable the
+  // companion or mark fresh active state lost.
   waitGen += 1;
   const myGen = waitGen;
-  const activeCurrent = () => myGen === waitGen;
+  activeTurn += 1;
+  const myTurn = activeTurn;
+  const activeCurrent = () => myGen === waitGen && myTurn > activeShown;
   waiting = null;
   waitingApplied = null;
   waitingRevision = null;
-  return keepActive(first("active", PAGE_MOST, activeCurrent), false, activeCurrent);
+  return keepActive(first("active", PAGE_MOST, activeCurrent), false, activeCurrent, myTurn);
 };
 
 /** The active shelf could not be read: the last list stays, and is not known to be how things are. */
@@ -722,6 +726,7 @@ function startWatcher(): () => void {
       needsForegroundRefresh = true;
       lookGen += 1;
       waitGen += 1;
+      otherTurn += 1;
       statusGen += 1;
       readingStatus = null;
       waiting = null;
