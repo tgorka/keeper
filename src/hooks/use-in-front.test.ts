@@ -87,6 +87,32 @@ describe("attachNativeWindowFocus", () => {
     unsub();
   });
 
+  it("reapplies the latest native focus value when a DOM blur arrives during isFocused()", async () => {
+    const query = deferred<boolean>();
+    let emit: (focused: boolean) => void = () => {};
+
+    const detach = attachNativeWindowFocus({
+      onChange: async (cb) => {
+        emit = cb;
+        return () => {};
+      },
+      isFocused: () => query.promise,
+    });
+
+    await flush();
+    // Native focus arrives while isFocused() is still pending, then child-webview DOM blur fires.
+    emit(true);
+    window.dispatchEvent(new Event("blur"));
+    expect(isWindowInFront()).toBe(false);
+
+    // Once isFocused() finishes attaching native mode, the live native true value is restored.
+    query.resolve(false);
+    await flush();
+    expect(isWindowInFront()).toBe(true);
+
+    detach();
+  });
+
   it("keeps DOM focus/blur fallback active when isFocused() rejects", async () => {
     const stop = vi.fn();
     const detach = attachNativeWindowFocus({

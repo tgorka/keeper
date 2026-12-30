@@ -342,6 +342,8 @@ impl Known {
     }
 
     /// The facts of a file moved here go with it until the drive has it there.
+    /// Also follows intermediate paths in chained renames (A -> B -> C) by entry
+    /// identity when the drive already observed an intermediate name `B`.
     fn follow_moves(&mut self) {
         for (to, from) in std::mem::take(&mut self.moved) {
             if self.files.contains_key(&to) {
@@ -350,6 +352,20 @@ impl Known {
             if let Some(facts) = self.files.remove(&from) {
                 self.files.insert(to.clone(), facts);
                 self.moved.insert(to, from);
+                continue;
+            }
+            let expected_entry = self.left.get(&from).cloned();
+            if let Some(expected) = expected_entry {
+                let mid = self.files.iter().find_map(|(rel, facts)| {
+                    (facts.entry == expected && self.left.get(rel) == Some(&expected))
+                        .then(|| rel.clone())
+                });
+                if let Some(mid) = mid {
+                    if let Some(facts) = self.files.remove(&mid) {
+                        self.files.insert(to.clone(), facts);
+                        self.moved.insert(to, mid);
+                    }
+                }
             }
         }
     }
@@ -576,6 +592,7 @@ pub(crate) fn gone(vault: &Vault, rel: &str) {
         if let Some(facts) = known.files.remove(rel) {
             let departed = origin.unwrap_or_else(|| rel.to_owned());
             known.left.insert(departed, facts.entry);
+            known.confirm_pending = CONFIRM_TRIES;
         }
         known.mark = None;
         let before = known.made.len();
@@ -611,11 +628,16 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
             match known.moved.remove(from) {
                 Some(first) if first == to => {
                     // Round-trip move (A -> B -> A): back at its original path.
+                    // Release `to` (now back home); any intermediate reservation stays in `left`
+                    // without pinning fast-poll cadence (since `moved` is empty).
                     known.left.remove(to);
                 }
                 Some(first) => {
-                    // Chained move (A -> B -> C): original drive path stays in `left`.
+                    // Chained move (A -> B -> C): preserve intermediate `from` (`B`) in `left`
+                    // alongside `first` (`A`) so `names_in` and `follow_moves` handle a snapshot
+                    // that already observed `B`.
                     known.moved.insert(to.to_owned(), first);
+                    known.left.insert(from.to_owned(), entry_id);
                 }
                 None => {
                     // First move (A -> B): record `from` as departed with its entry id.
@@ -760,12 +782,12 @@ impl Known {
     /// Whether local changes or open-editor state transitions await
     /// reconciliation with the map (kept on the fast [`EVERY`] cadence even
     /// while keeper is unfocused). Historical placed `made` entries
-    /// (`entry.is_some()`), untouched blank drafts (`untouched_made`), and
-    /// backed-off retries (`!self.may(...)`) are not counted as pending.
+    /// (`entry.is_some()`), untouched blank drafts (`untouched_made`), name
+    /// reservations (`left`), and backed-off retries (`!self.may(...)`) are not
+    /// counted as pending.
     fn has_pending(&self, open: &HashSet<String>) -> bool {
         if self.stirred
             || self.confirm_pending > 0
-            || !self.left.is_empty()
             || !self.moved.is_empty()
             || self
                 .following
@@ -832,13 +854,19 @@ pub(crate) fn due(vault: &Vault) -> bool {
     })
 }
 
+/// Confirm a successful graph write with an immediate `ask()`, keeping bounded
+/// fast-cadence confirmation retries if that immediate read fails transiently.
+async fn confirm_after_edit(map: &dyn Map, vault: &Vault) {
+    with(&vault.id, |known| known.confirm_pending = CONFIRM_TRIES);
+    ask(map, vault).await;
+}
+
 /// One round: what the map says, what is due to be told, and what it says then.
 /// Whether the index has something to lay out anew.
 pub(crate) async fn round(map: &dyn Map, vault: &Vault) -> bool {
     ask(map, vault).await;
     if settle(map, vault).await {
-        with(&vault.id, |known| known.confirm_pending = CONFIRM_TRIES);
-        ask(map, vault).await;
+        confirm_after_edit(map, vault).await;
     }
     take_stirred(vault)
 }
@@ -950,19 +978,18 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
             known.placed = told.placed;
             return moved;
         }
-        known.left.retain(|rel, departed| {
-            files
-                .get(rel)
-                .is_some_and(|remote| remote.entry == *departed)
-                && !known
-                    .files
-                    .get(rel)
-                    .is_some_and(|local| local.entry == *departed)
-        });
+        let remote_entries: HashMap<String, String> = files
+            .iter()
+            .map(|(rel, facts)| (rel.clone(), facts.entry.clone()))
+            .collect();
         let was = std::mem::replace(&mut known.files, files);
         let ways = known.moved.clone();
         known.mark = Some(told.mark);
         known.follow_moves();
+        known.left.retain(|rel, departed| {
+            remote_entries.get(rel) == Some(departed)
+                && known.files.get(rel).map(|local| &local.entry) != Some(departed)
+        });
         let moved = known.placed != told.placed || known.files != was || known.moved != ways;
         known.placed = told.placed;
         known.stirred |= moved;
@@ -984,9 +1011,14 @@ fn weigh(vault: &Vault) {
     for made in waiting {
         let holds = holds(vault, &made.path);
         let copy = own_copy(vault, &made, holds.as_ref());
+        let missing = holds.is_none() && copy.is_none();
         changed |= with(&vault.id, |known| {
             if copy.is_some() {
                 known.untouched_made.remove(&made.id);
+            } else if missing {
+                // Missing or transiently unreadable draft: apply bounded retry backoff
+                // instead of removing its untouched marker and pinning fast polling.
+                known.later(&format!("make:{}", made.id));
             } else if made.blank.is_some() {
                 if holds == made.blank {
                     known.untouched_made.insert(made.id.clone());
@@ -1216,7 +1248,7 @@ pub(crate) async fn set(
             }
         }
     }
-    ask(map, vault).await;
+    confirm_after_edit(map, vault).await;
     Ok(())
 }
 
@@ -1344,6 +1376,9 @@ async fn make(map: &dyn Map, vault: &Vault, made: &MadeNote) -> bool {
         }
         None => {
             let Ok(text) = notes_vault::read_note(vault, &made.path) else {
+                with(&vault.id, |known| {
+                    known.later(&key);
+                });
                 return false;
             };
             // Nobody wrote in it: it may be gone with its editor.
@@ -1772,8 +1807,8 @@ mod focus_due_tests {
             "external body-only content edit must clear untouched status and restore 3 s cadence"
         );
 
-        // Round-trip rename (A -> B -> A and A -> B -> C -> A) must collapse `moved` and `left`
-        // so the settled vault does not remain pinned at 3 s.
+        // Chained rename (A -> B -> C) preserves intermediate reservation B and follows
+        // entry identity across an intermediate snapshot reporting B, then settles at C.
         with(&vault.id, |known| {
             known.made.retain(|m| m.entry.is_some());
             known.untouched_made.clear();
@@ -1789,15 +1824,89 @@ mod focus_due_tests {
         });
         renamed(&vault, "a.md", "b.md");
         renamed(&vault, "b.md", "c.md");
+        with(&vault.id, |known| {
+            assert_eq!(
+                known.left.get("a.md").map(String::as_str),
+                Some("01JF0000000000000000000010")
+            );
+            assert_eq!(
+                known.left.get("b.md").map(String::as_str),
+                Some("01JF0000000000000000000010"),
+                "intermediate path B must stay reserved"
+            );
+            // Simulate a remote snapshot that already saw intermediate B (not yet C).
+            known.files.clear();
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000010".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            assert!(
+                known.files.contains_key("c.md"),
+                "follow_moves must track entry from intermediate B to C"
+            );
+            assert_eq!(known.moved.get("c.md").map(String::as_str), Some("b.md"));
+        });
+
+        // Round-trip rename (C -> A after A -> B -> C) clears `moved` and releases `a.md`
+        // so the settled vault returns to 60 s cadence even if an intermediate reservation remains.
+        with(&vault.id, |known| {
+            known.moved.clear();
+            known.left.clear();
+            known.files.clear();
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000010".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&vault, "a.md", "b.md");
+        renamed(&vault, "b.md", "c.md");
         renamed(&vault, "c.md", "a.md");
         with(&vault.id, |known| {
             known.stirred = false;
             assert!(known.moved.is_empty(), "round-trip rename must clear moved");
-            assert!(known.left.is_empty(), "round-trip rename must clear left");
+            assert!(
+                !known.left.contains_key("a.md"),
+                "round-trip rename must release original path from left"
+            );
         });
         assert!(
             !due(&vault),
             "settled vault after round-trip rename must return to 60 s cadence"
+        );
+
+        // Missing draft file on disk gets bounded backoff in `weigh()` instead of clearing
+        // untouched status and pinning 3 s polling forever.
+        with(&vault.id, |known| {
+            known.made.push(MadeNote {
+                id: "01JF0000000000000000000096".to_owned(),
+                path: "missing-externally-deleted.md".to_owned(),
+                title: "Gone".to_owned(),
+                description: None,
+                tags: Vec::new(),
+                captured: true,
+                from_template: None,
+                from_template_id: None,
+                held: None,
+                blank: Some("sha256:blank".to_owned()),
+                of: None,
+                entry: None,
+                told: None,
+            });
+            known.stirred = false;
+        });
+        weigh(&vault);
+        assert!(
+            !due(&vault),
+            "missing unplaced draft must back off rather than pin 3 s cadence"
         );
 
         forget(&vault);

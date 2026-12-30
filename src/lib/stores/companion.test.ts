@@ -540,6 +540,90 @@ describe("following", () => {
 
     stop();
   });
+
+  it("backs off failed periodic companion.status polls instead of spinning at 0 ms", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    answers["companion.status"] = () => Promise.reject(UNAVAILABLE);
+    await later(STATUS_EVERY_MS);
+    expect(named("companion.status")).toHaveLength(1);
+
+    // Must wait AGAIN_MS[0] (2s) before retrying, not spin at 0ms.
+    await later(AGAIN_MS[0] - 1);
+    expect(named("companion.status")).toHaveLength(1);
+    await later(1);
+    expect(named("companion.status")).toHaveLength(2);
+
+    // Second failure waits AGAIN_MS[1] (5s).
+    await later(AGAIN_MS[1] - 1);
+    expect(named("companion.status")).toHaveLength(2);
+    await later(1);
+    expect(named("companion.status")).toHaveLength(3);
+
+    stop();
+  });
+
+  it("ignores rejections from a superseded long poll without marking active lost or switching off", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    expect(waits).toHaveLength(1);
+
+    // Foreground action supersedes waits[0] via readActive().
+    answers["companion.threads"] = () => companionPage(rows(3), { revision: 4, live: true });
+    await saveConversation(one("t0"));
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(4);
+
+    // Superseded waits[0] rejects with UNAVAILABLE or OFF -> fresh state must stay intact.
+    waits[0].refuse({ ...UNAVAILABLE, reason: "off", message: "stale off" });
+    await later();
+    expect(state().on).toBe(true);
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(4);
+
+    stop();
+  });
+
+  it("starts a fresh snapshot after repeated blur/focus while an earlier snapshot is still in flight", async () => {
+    await lookAtCompanion();
+    chooseShelf("settled");
+    await later();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    // Blur #1 -> Focus #1 starts a snapshot that remains pending.
+    window.dispatchEvent(new Event("blur"));
+    const pendingThreads: Array<(p: ThreadsPageVm) => void> = [];
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        pendingThreads.push(resolve);
+      });
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(2);
+
+    // Blur #2 -> Focus #2 while Focus #1's snapshot is still pending must launch a fresh generation.
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(4);
+
+    // Resolve Focus #2's settled shelf with newer data and Focus #1's older settled shelf afterwards.
+    pendingThreads[3](companionPage([one("settled-fresh")], { revision: 9 }));
+    pendingThreads[2](companionPage(rows(3), { revision: 9 }));
+    pendingThreads[1](companionPage([one("settled-stale")], { revision: 4 }));
+    pendingThreads[0](companionPage(rows(2), { revision: 4 }));
+    await later();
+    expect(state().other?.page?.rows.map((r) => r.id)).toEqual(["settled-fresh"]);
+    expect(state().active?.revision).toBe(9);
+
+    stop();
+  });
 });
 
 describe("the other machines", () => {

@@ -1412,6 +1412,8 @@ async fn apply_batch(
         .filter(|rel| !vault.join(rel).exists())
         .filter_map(|rel| state.filed.get(rel).cloned())
         .collect();
+    let mut removed_paths: Vec<String> = Vec::new();
+    let mut renamed_from: HashSet<String> = HashSet::new();
     for rel in batch {
         // Attachments and other vault files are not notes. They still sync; they
         // are simply not index entries.
@@ -1439,7 +1441,11 @@ async fn apply_batch(
                     Some((_, before)) => {
                         crate::notes_nodes::read_anew(vault, rel, before, &filed);
                     }
-                    None => followed(vault, state, &left, &own, &filed),
+                    None => {
+                        if let Some(from_path) = followed(vault, state, &left, &own, &filed) {
+                            renamed_from.insert(from_path);
+                        }
+                    }
                 }
                 let entry = laid(vault, &own, &filed);
                 state.filed.insert(rel.clone(), (own, filed));
@@ -1455,8 +1461,17 @@ async fn apply_batch(
                 if let Some(entry) = state.entries.get(rel) {
                     changes.push(SearchChange::Remove(entry.id.clone()));
                 }
-                changed |= remove(state, rel);
+                if remove(state, rel) {
+                    removed_paths.push(rel.clone());
+                    changed = true;
+                }
             }
+        }
+    }
+    // Reconcile confirmed external deletions after rename detection finishes for the batch.
+    for rel in &removed_paths {
+        if !renamed_from.contains(rel) && !vault.join(rel).exists() {
+            crate::notes_nodes::gone(vault, rel);
         }
     }
     if !changed {
@@ -1492,13 +1507,15 @@ fn followed(
     left: &[(IndexEntry, Filed)],
     own: &IndexEntry,
     filed: &Filed,
-) {
+) -> Option<String> {
     let from = state.filed.values().chain(left).find(|(was, held)| {
         same_file((was, held), (own, filed)) && !vault.join(&was.path).exists()
     });
     if let Some((from, _)) = from {
         crate::notes_nodes::renamed(vault, &from.path, &own.path);
+        return Some(from.path.clone());
     }
+    None
 }
 
 /// Lay every entry out by what is known of the nodes now, and look again at each

@@ -85,6 +85,7 @@ export function attachNativeWindowFocus(source: NativeWindowFocusSource): () => 
   const gen = ++nativeGeneration;
   let disposed = false;
   let unlisten: (() => void) | null = null;
+  let latestNativeValue: boolean | null = null;
 
   void (async () => {
     let stop: (() => void) | null = null;
@@ -92,6 +93,7 @@ export function attachNativeWindowFocus(source: NativeWindowFocusSource): () => 
       stop = await source.onChange((isFocusedNow) => {
         if (disposed || gen !== nativeGeneration) return;
         nativeEventSeq += 1;
+        latestNativeValue = isFocusedNow;
         setWindowFocused(isFocusedNow);
       });
       if (disposed || gen !== nativeGeneration) {
@@ -107,9 +109,9 @@ export function attachNativeWindowFocus(source: NativeWindowFocusSource): () => 
         return;
       }
       nativeAttached = true;
-      if (nativeEventSeq === seqBeforeQuery) {
-        setWindowFocused(isNow);
-      }
+      // Reapply the latest live native event if one arrived while `isFocused()` was pending,
+      // overriding any intervening DOM blur (e.g. clicking into an embedded child webview).
+      setWindowFocused(nativeEventSeq === seqBeforeQuery ? isNow : (latestNativeValue ?? isNow));
     } catch {
       if (stop !== null) {
         try {

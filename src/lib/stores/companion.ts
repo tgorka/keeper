@@ -228,9 +228,14 @@ function reconcilePage(prev: ThreadsPageVm | null, next: ThreadsPageVm): Threads
 let epoch = 0;
 /** Rises on background blur or a fresh `readActive()` so superseded long polls cannot paginate or overwrite newer state. */
 let waitGen = 0;
+/** Rises on background blur so a fresh foreground return never joins a pre-blur `looking` snapshot. */
+let lookGen = 0;
 /** Rises when Settings supplies authoritative status so older in-flight `companion.status` replies cannot overwrite it. */
 let statusGen = 0;
 let statusAtMs = 0;
+/** Earliest time the periodic status poll may retry (separates outage backoff from `statusAtMs`). */
+let statusNextAttemptAtMs = 0;
+let statusFailures = 0;
 /** When the active shelf was last heard of: a page's own time is that of its last change. */
 let heardAtMs = 0;
 /** Coalesced in-flight `companion.status` read. */
@@ -242,6 +247,8 @@ let readingStatus: Promise<void> | null = null;
  */
 let needsForegroundRefresh = false;
 
+const statusDueAtMs = () => Math.max(statusAtMs + STATUS_EVERY_MS, statusNextAttemptAtMs);
+
 /** The switch as it now stands. Off, what was read of the companion is forgotten here too. */
 export function companionSwitched(on: boolean): void {
   if (on) {
@@ -250,10 +257,14 @@ export function companionSwitched(on: boolean): void {
   }
   epoch += 1;
   waitGen += 1;
+  lookGen += 1;
   statusGen += 1;
   statusAtMs = 0;
+  statusNextAttemptAtMs = 0;
+  statusFailures = 0;
   activeWanted = 0;
   looking = null;
+  lookingGen = 0;
   readingStatus = null;
   waiting = null;
   waitingApplied = null;
@@ -272,8 +283,10 @@ export function companionSaid(status: CompanionStatusVm): void {
   }
   statusGen += 1;
   readingStatus = null;
+  statusFailures = 0;
   const { status: had, told } = companionStore.getState();
   statusAtMs = Date.now();
+  statusNextAttemptAtMs = statusAtMs + STATUS_EVERY_MS;
   const connected = status.connected && had?.connected !== true;
   companionStore.setState({ on: true, status, told: connected ? told + 1 : told });
   watcherRescheduleStatus?.();
@@ -290,8 +303,10 @@ export function companionSettingsSaid(settings: CompanionSettingsVm): void {
   }
   statusGen += 1;
   readingStatus = null;
+  statusFailures = 0;
   const { status: had, told, settingsSeq } = companionStore.getState();
   statusAtMs = Date.now();
+  statusNextAttemptAtMs = statusAtMs + STATUS_EVERY_MS;
   const connected = settings.status.connected && had?.connected !== true;
   companionStore.setState({
     on: true,
@@ -316,12 +331,15 @@ export function notifyCompanionKeepingChanged(): void {
 async function ask<K extends CoreCallId>(
   operation: K,
   input: CoreInput<K>,
+  isCurrent?: () => boolean,
 ): Promise<CoreOutput<K>> {
   const asked = epoch;
   try {
     return await coreClient().call(operation, input);
   } catch (raw: unknown) {
-    if (asked === epoch && isCoreError(raw) && raw.reason === "off") companionSwitched(false);
+    if (asked === epoch && (isCurrent?.() ?? true) && isCoreError(raw) && raw.reason === "off") {
+      companionSwitched(false);
+    }
     throw raw;
   }
 }
@@ -349,9 +367,11 @@ export function readCompanionStatus(): Promise<void> {
   const askedStatus = statusGen;
   const run = (async () => {
     try {
-      const status = await ask("companion.status", {});
+      const status = await ask("companion.status", {}, () => askedStatus === statusGen);
       if (asked !== epoch || askedStatus !== statusGen) return;
+      statusFailures = 0;
       statusAtMs = Date.now();
+      statusNextAttemptAtMs = statusAtMs + STATUS_EVERY_MS;
       if (!status.enabled) {
         companionSwitched(false);
         return;
@@ -361,8 +381,14 @@ export function readCompanionStatus(): Promise<void> {
       }
       watcherRescheduleStatus?.();
     } catch (raw: unknown) {
-      // What it said last stands.
+      // What it said last stands, but back off retries so an outage cannot spin a 0 ms timer loop.
       logFailure("companion.status")(raw);
+      if (asked === epoch && askedStatus === statusGen) {
+        const delay = AGAIN_MS[Math.min(statusFailures, AGAIN_MS.length - 1)];
+        statusFailures += 1;
+        statusNextAttemptAtMs = Date.now() + delay;
+        watcherRescheduleStatus?.();
+      }
     }
   })().finally(() => {
     if (readingStatus === run) readingStatus = null;
@@ -449,7 +475,15 @@ async function keepActive(
   };
   const shownBefore = activeShown;
   const before = waited ? 0 : take();
-  const answer = await page;
+  let answer: ThreadsPageVm;
+  try {
+    answer = await page;
+  } catch (raw: unknown) {
+    // A superseded wait (replaced by a fresh foreground readActive() or background blur) must
+    // never propagate its rejection and mark fresh active state as lost.
+    if (asked !== epoch || (stillWanted !== undefined && !stillWanted())) return null;
+    throw raw;
+  }
   const turn = waited ? take() : before;
   const overtaken =
     waited &&
@@ -549,22 +583,27 @@ async function readAgain(): Promise<void> {
 }
 
 let looking: Promise<void> | null = null;
+let lookingGen = 0;
 
 /**
  * What the companion is now: its switch and, while that is on, its own word and its conversations.
- * Whether there is a place at all follows from it. Asked while it is being read, it is one read.
+ * Whether there is a place at all follows from it. Asked while it is being read in the same
+ * foreground generation, it is one read; after a background blur (`lookGen` advanced), a fresh
+ * snapshot is started rather than joining the older pre-blur read.
  */
 export function lookAtCompanion(): Promise<void> {
-  if (looking === null) {
+  if (looking === null || lookingGen !== lookGen) {
+    const myLookGen = lookGen;
     const look = (async () => {
       if (await readSwitch()) {
-        if (isWindowInFront()) needsForegroundRefresh = false;
+        if (myLookGen === lookGen && isWindowInFront()) needsForegroundRefresh = false;
         await Promise.all([readCompanionStatus(), readAgain()]);
       }
     })().finally(() => {
       if (looking === look) looking = null;
     });
     looking = look;
+    lookingGen = myLookGen;
   }
   return looking;
 }
@@ -587,12 +626,17 @@ function nextActive(failed: boolean): Promise<string | null> {
   if (revision === undefined || failed) return readActive();
   if (waiting === null || waitingApplied === null || waitingRevision !== revision) {
     const myWaitGen = waitGen;
-    const wait = ask("companion.next", {
-      revision,
-      shelf: "active",
-      limit: PAGE_MOST,
-      ...everywhere("active"),
-    }).finally(() => {
+    const waitCurrent = () => myWaitGen === waitGen && isWindowInFront();
+    const wait = ask(
+      "companion.next",
+      {
+        revision,
+        shelf: "active",
+        limit: PAGE_MOST,
+        ...everywhere("active"),
+      },
+      waitCurrent,
+    ).finally(() => {
       if (waiting === wait) {
         waiting = null;
         waitingRevision = null;
@@ -600,11 +644,7 @@ function nextActive(failed: boolean): Promise<string | null> {
     });
     waiting = wait;
     waitingRevision = revision;
-    const applied = keepActive(
-      wait,
-      true,
-      () => myWaitGen === waitGen && isWindowInFront(),
-    ).finally(() => {
+    const applied = keepActive(wait, true, waitCurrent).finally(() => {
       if (waitingApplied === applied) waitingApplied = null;
     });
     waitingApplied = applied;
@@ -638,13 +678,13 @@ function startWatcher(): () => void {
     clearStatusTimer();
     if (!alive || !loopActive || !isWindowInFront() || companionStore.getState().on !== true)
       return;
-    const remaining = Math.max(0, STATUS_EVERY_MS - (Date.now() - statusAtMs));
+    const remaining = Math.max(0, statusDueAtMs() - Date.now());
     statusTimer = setTimeout(() => {
       statusTimer = null;
       if (!alive || !loopActive || !isWindowInFront() || companionStore.getState().on !== true) {
         return;
       }
-      if (Date.now() - statusAtMs >= STATUS_EVERY_MS) {
+      if (Date.now() >= statusDueAtMs()) {
         void readCompanionStatus().finally(() => armStatusTimer());
       } else {
         armStatusTimer();
@@ -665,6 +705,7 @@ function startWatcher(): () => void {
     clearStatusTimer();
     if (backgrounded) {
       needsForegroundRefresh = true;
+      lookGen += 1;
       waitGen += 1;
       waiting = null;
       waitingApplied = null;
@@ -690,13 +731,12 @@ function startWatcher(): () => void {
       alive && gen === runnerGen && companionStore.getState().on === true && isWindowInFront();
 
     if (refreshFirst && follows()) {
-      needsForegroundRefresh = false;
       await lookAtCompanion();
     } else {
       await looking;
     }
     if (!follows()) return;
-    if (Date.now() - statusAtMs > STATUS_EVERY_MS) void readCompanionStatus();
+    if (Date.now() >= statusDueAtMs()) void readCompanionStatus();
     armStatusTimer();
     while (follows()) {
       const before = companionStore.getState().active;
@@ -719,9 +759,9 @@ function startWatcher(): () => void {
       if (!follows()) return;
       const turned = active !== null && active.live !== before?.live;
       // Plain `moved` (busy agents streaming updates) does not warrant re-reading `companion.status`
-      // on every tick; the foreground status timer enforces `STATUS_EVERY_MS` while `failed || turned`
-      // refreshes status immediately.
-      if (failed || turned || Date.now() - statusAtMs > STATUS_EVERY_MS) {
+      // on every tick; the foreground status timer enforces `STATUS_EVERY_MS` (with backoff on
+      // failure) while `failed || turned` refreshes status immediately.
+      if (failed || turned || Date.now() >= statusDueAtMs()) {
         await readCompanionStatus();
       }
       if (!follows()) return;
@@ -733,7 +773,6 @@ function startWatcher(): () => void {
     if (!alive || !isWindowInFront() || companionStore.getState().on !== true) return;
     const shouldRefresh = refreshFirst || needsForegroundRefresh;
     if (!shouldRefresh && loopActive) return;
-    if (shouldRefresh) needsForegroundRefresh = false;
     const nextGen = ++runnerGen;
     cancelSleep();
     clearStatusTimer();
