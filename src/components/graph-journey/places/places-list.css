@@ -97,6 +97,7 @@
   padding: 3px;
   overflow: hidden auto;
   overscroll-behavior: contain;
+  contain: layout paint;
 }
 
 .places-row {

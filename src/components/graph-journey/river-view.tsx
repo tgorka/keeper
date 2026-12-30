@@ -1616,6 +1616,7 @@ function JourneyMap(
             bottomReserve={bottomReserve}
             ambient={ambience.ambient}
             motion={ambience.motion}
+            dusk={ambience.light === "dusk"}
           />
         )}
       </div>

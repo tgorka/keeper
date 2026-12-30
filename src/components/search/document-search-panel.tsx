@@ -170,7 +170,9 @@ export function DocumentSearchPanel({
           aria-label="Search query"
         />
       </InputGroup>
-      <div className={cn("max-h-[50vh] overflow-y-auto", resultsClassName)}>{body}</div>
+      <div className={cn("max-h-[50vh] overflow-y-auto [contain:layout_paint]", resultsClassName)}>
+        {body}
+      </div>
     </div>
   );
 }
