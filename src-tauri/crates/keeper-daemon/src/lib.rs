@@ -51,6 +51,8 @@ pub mod a2ui_sync;
 pub mod arrivals_here;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod attach;
+/// What waits in a replica before it is linked.
+pub mod before_link;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod bound;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

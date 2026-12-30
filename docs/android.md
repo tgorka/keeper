@@ -505,11 +505,16 @@ with the first binding, as on a computer; a page that shows the domains asks `ap
 | What | Where | From when |
 |---|---|---|
 | every edit the page handed to keeper | the outbox of the domain's replica | within half a second of the edit, or at once with `flush` |
-| the page with all its unsent work | `live-drafts/` in the domain's files state | when the page says it is hidden; without a connection about once a second |
+| the page with all its unsent work | `live-drafts/` in the domain's files state | when the page says it is hidden; with each edit in the outbox that did not arrive within a second, so with every one while there is no connection |
 | a file saved with `files.put` | the put queue | when the call answers |
 
 What the page itself holds back (an edit not yet given to `files.live_edit`) is not on the disk: a page flushes when it is
 hidden. After a new start, keeper sends what waits as soon as the server is reached, also when nobody opens the page.
+
+An edit that the outbox alone has gets its draft at the next start, before the replica asks its server anything: the file
+may have been closed and opened anew meanwhile, and the new opening has no place for the old edit. That look lasts as long as
+writing those drafts does. One that hangs is left behind after five seconds, and what got no draft is named on its drive's
+card. The same holds for every keeper that has live files (`keeper-daemon/src/before_link.rs`).
 
 **When keeper comes back** an open page finds its file. The server closes a file nobody is present on after five minutes;
 keeper opens it again, and what was changed on either side is in it once.
