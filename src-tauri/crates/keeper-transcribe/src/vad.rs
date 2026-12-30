@@ -62,12 +62,23 @@ impl Vad {
         Ok(Self { session })
     }
 
-    /// Sample ranges in `samples` that hold speech, sorted and non-overlapping, and how
-    /// many samples of them the model itself takes for speech, without pauses and padding.
+    /// Sample ranges in `samples` that hold speech, sorted and non-overlapping.
     ///
     /// # Errors
     /// The model's own, or non-finite probabilities/states from the model.
-    pub fn regions(&mut self, samples: &[f32]) -> Result<(Vec<Range<usize>>, usize), EngineError> {
+    pub fn regions(&mut self, samples: &[f32]) -> Result<Vec<Range<usize>>, EngineError> {
+        self.regions_with_count(samples).map(|(regions, _)| regions)
+    }
+
+    /// Sample ranges in `samples` that hold speech, sorted and non-overlapping, and how
+    /// many real samples of them the model itself takes for speech, without pauses and padding.
+    ///
+    /// # Errors
+    /// The model's own, or non-finite probabilities/states from the model.
+    pub(crate) fn regions_with_count(
+        &mut self,
+        samples: &[f32],
+    ) -> Result<(Vec<Range<usize>>, usize), EngineError> {
         if samples.is_empty() {
             return Ok((Vec::new(), 0));
         }

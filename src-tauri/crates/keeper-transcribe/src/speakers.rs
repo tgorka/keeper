@@ -33,9 +33,11 @@ const LOCAL: usize = 3;
 /// The segmentation's frames: 270 samples apart, 589 frames per 10 s window.
 const FRAME: usize = 270;
 const FRAMES_PER_WINDOW: usize = 589;
-/// A frame tells of what lies around its middle, half its reach in: this much
-/// later than where the frame's own samples begin.
+/// A frame's 270-sample interval begins this many samples after the window start;
+/// its center lies half a frame further in (`LATER + FRAME / 2 = 495`, matching the
+/// 991-sample SincNet receptive field).
 const LATER: usize = 360;
+const FRAME_CENTER_OFFSET: usize = LATER + FRAME / 2;
 const BATCH: usize = 8;
 const MELS: usize = 80;
 /// How much of a voice alone a window must hold for its vector to found a
@@ -475,7 +477,7 @@ fn mask_padded_frames(total_samples: usize, spoken: &[Vec<bool>]) -> Vec<Vec<boo
                 .enumerate()
                 .map(|(frame_idx, &active)| {
                     let center = window_start
-                        .saturating_add(LATER)
+                        .saturating_add(FRAME_CENTER_OFFSET)
                         .saturating_add(frame_idx.saturating_mul(FRAME));
                     active && center < total_samples
                 })
@@ -1393,15 +1395,26 @@ mod tests {
             .expect("ok")
             .is_empty());
 
-        // A 1-frame real blip at EOF followed by 2 active frames in zero padding must NOT
-        // combine to survive the 3-frame minimum-run filter.
+        // A 1-frame or 2-frame real blip at EOF followed by active frames whose centers
+        // fall in zero padding must NOT combine to survive the 3-frame minimum-run filter.
+        // Frame centers sit at `FRAME_CENTER_OFFSET + i * FRAME = 495 + i * 270`:
+        // frames 1, 2, 3 have centers 765, 1035, 1305.
         let mut straddling = vec![false; frames_per_window];
-        straddling[1..4].fill(true); // centers at 630 (in-bounds), 900 & 1170 (padded for 800 samples)
-        assert!(
-            speech_regions(WINDOW + 800, &[vec![false; frames_per_window], straddling])
-                .expect("ok")
-                .is_empty()
-        );
+        straddling[1..4].fill(true);
+        assert!(speech_regions(
+            WINDOW + 800,
+            &[vec![false; frames_per_window], straddling.clone()]
+        )
+        .expect("ok")
+        .is_empty());
+        // At `WINDOW + 1_200`, frame 3's interval start (1170) is < 1200, but its center
+        // (1305) lies in padding, leaving only 2 real frames -> still suppressed.
+        assert!(speech_regions(
+            WINDOW + 1_200,
+            &[vec![false; frames_per_window], straddling]
+        )
+        .expect("ok")
+        .is_empty());
     }
 
     #[test]

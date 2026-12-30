@@ -150,7 +150,7 @@ impl Loaded {
                 return Ok(Some(cached.regions.clone()));
             }
         }
-        let (mut regions, spoken) = vad.regions(samples)?;
+        let (mut regions, spoken) = vad.regions_with_count(samples)?;
         if should_ask_speakers(spoken, samples) {
             regions.extend(self.speakers.speech(samples, Some(QUIET_WINDOW_MAX_RMS))?);
             regions = crate::vad::normalize_regions(&regions, samples.len());
