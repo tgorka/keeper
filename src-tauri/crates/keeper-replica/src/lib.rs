@@ -48,9 +48,9 @@ use tokio::sync::watch;
 use crate::behind::{Behind, Owes};
 use crate::blob_cache::{evictions, AccessLog, CachedBlob, StagedBlob, BLOB_CACHE_MAX_BYTES};
 use keeper_ports::{
-    Arrears, BlobBody, Covered, Delivery, LinkState, Opener, Peer, Refusal, RefusedCommit,
-    Rejection, Replica, ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites, ServedRow, Unit,
-    UploadRefusal, WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
+    Arrears, BeforeLink, BlobBody, Covered, Delivery, LinkState, Opener, Peer, Refusal,
+    RefusedCommit, Rejection, Replica, ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites,
+    ServedRow, Unit, UploadRefusal, WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
 };
 
 /// A round at least this often while linked without a live WebSocket.
@@ -81,6 +81,7 @@ pub fn schema() -> Result<&'static Value, ReplicaError> {
         .map_err(|error| ReplicaError::Client(format!("the contract's schema: {error}")))
 }
 
+mod before_link;
 mod behind;
 pub mod blob_cache;
 pub mod limits;
@@ -869,6 +870,107 @@ const REVOKED_WINDOW_UNITS: &str = "SELECT w.unit AS unit, u.scopes AS scopes \
      FROM _syncular_windows w JOIN _syncular_units u ON u.id = w.sub_id \
      WHERE u.status = 'revoked' ORDER BY w.unit";
 
+/// Persisted window state read directly through the non-blocking WAL reader
+/// pool, mirroring `syncular_client::SyncClient::window_state` so foreground
+/// calls never block behind an in-flight sync round on the owner thread.
+const WINDOW_STATE_UNITS: &str = "SELECT windows.unit AS unit, units.status AS status, \
+     units.cursor AS cursor, units.bootstrap_state AS bootstrap_state \
+     FROM _syncular_windows AS windows \
+     LEFT JOIN _syncular_units AS units ON units.id = windows.sub_id \
+     WHERE windows.base = ?1 \
+     ORDER BY windows.unit ASC";
+
+/// Explicitly held active units; used to fast-path idempotent `subscribe()`
+/// calls on cold start without blocking behind an in-flight sync round.
+const ACTIVE_EXPLICIT_UNITS: &str =
+    "SELECT scopes FROM _syncular_units WHERE status = 'active' AND explicit != 0";
+
+/// Local read-only SQLite covering indexes created on replica open for the
+/// hottest knowledge-graph and files read paths (`graph.river`, `graph.cypher`,
+/// `recordings_in_drives`, `graph.notes`). Every index leads with a
+/// high-selectivity column (never `graph`/`domain`, which has selectivity 1.0
+/// in a per-domain replica and can mislead SQLite's planner without ANALYZE),
+/// is guarded by table existence, and never changes syncular's synced schema.
+const LOCAL_READ_INDEXES: &[(&str, &str)] = &[
+    (
+        "kg_edges",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_edges_from_cover \
+         ON kg_edges (from_id, type, lifecycle, graph, to_id)",
+    ),
+    (
+        "kg_edges",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_edges_to_cover \
+         ON kg_edges (to_id, type, lifecycle, graph, from_id)",
+    ),
+    (
+        "kg_edges",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_edges_special \
+         ON kg_edges (type, graph, from_id, to_id) \
+         WHERE lifecycle = 'active' AND type IN ('keeper:variant_of', 'keeper:configures')",
+    ),
+    (
+        "files_entries",
+        "CREATE INDEX IF NOT EXISTS _keeper_files_entries_drive_domain \
+         ON files_entries (drive_key, domain, lifecycle)",
+    ),
+    (
+        "files_entries",
+        "CREATE INDEX IF NOT EXISTS _keeper_files_entries_parent_live \
+         ON files_entries (parent_id, lifecycle, name_fold, id)",
+    ),
+];
+
+/// Ensure [`LOCAL_READ_INDEXES`] exist on the replica SQLite file. Any table
+/// absent from a minimal test schema is skipped; failures are logged at debug
+/// level and never block replica startup.
+fn ensure_local_read_indexes(path: &Path) {
+    let Ok(conn) = rusqlite::Connection::open(path) else {
+        return;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    for (table, ddl) in LOCAL_READ_INDEXES {
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                [table],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if !exists {
+            continue;
+        }
+        if let Err(error) = conn.execute_batch(ddl) {
+            tracing::debug!(%error, table, "replica: local read index was not created");
+        }
+    }
+}
+
+/// Canonical `_syncular_windows.base` key matching `syncular-client`'s
+/// `window_base_key` (`<variable>\0<canonical_unit_json>`).
+fn window_base_key_str(base: &WindowBase) -> String {
+    let mut pairs: Vec<(&str, &str)> = base
+        .fixed_scopes
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    let mut json = String::from("{");
+    for (idx, (k, v)) in pairs.into_iter().enumerate() {
+        if idx > 0 {
+            json.push(',');
+        }
+        if let Ok(key) = serde_json::to_string(k) {
+            json.push_str(&key);
+        }
+        json.push(':');
+        if let Ok(val) = serde_json::to_string(v) {
+            json.push_str(&val);
+        }
+    }
+    json.push('}');
+    format!("{}\0{json}", base.variable)
+}
+
 /// The scope variables the contract declares on `table`.
 fn declared_variables(table: &str) -> Result<Vec<String>, ReplicaError> {
     let tables = schema()?.get("tables").and_then(Value::as_array);
@@ -1228,7 +1330,6 @@ enum Command {
     Subscribe(Unit, Reply<()>),
     Unsubscribe(Unit, Reply<()>),
     SetWindow(WindowBase, Vec<String>, Reply<()>),
-    WindowState(WindowBase, Reply<WindowState>),
     SetPresence {
         scope_key: String,
         doc: Option<Value>,
@@ -1350,6 +1451,9 @@ struct Owner {
     /// Opened to pull only ([`SyncularReplica::open_pull_only`]): every
     /// local write is refused, and no round runs with a commit waiting.
     pull_only: bool,
+    /// Whether `close()` has been called; once true, neither `let_go` nor
+    /// `publish` may treat the replica as open or connecting again.
+    closing: Arc<AtomicBool>,
     /// Optional live consent/exclusion policy checked on open, before every
     /// sync round/socket open, and on subscribe/set_window commands.
     exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
@@ -1389,6 +1493,7 @@ impl Owner {
         let source_write_gen = Arc::new(AtomicU64::new(0));
         client.set_write_generation(Arc::clone(&source_write_gen));
         let cache = BlobCache::open(&spec.path)?;
+        ensure_local_read_indexes(&spec.path);
         cache.recover().map_err(|error| {
             ReplicaError::Client(format!("the replica's unfinished commit: {error}"))
         })?;
@@ -1536,6 +1641,7 @@ impl Owner {
             settle: None,
             withdrawn: HashMap::new(),
             pull_only: false,
+            closing: Arc::new(AtomicBool::new(false)),
             exclusion_policy,
             #[cfg(test)]
             inbound_binary_admitted: 0,
@@ -1723,7 +1829,7 @@ impl Owner {
                 || self.is_filling
                 || self.missed
                 || self.client.schema_floor().is_some(),
-            asking: self.online() && self.schedule.last_round.is_none(),
+            asking: self.linked && !self.schedule.refused && self.schedule.last_round.is_none(),
         }
     }
 
@@ -1896,17 +2002,6 @@ impl Owner {
                 })();
                 self.see_what_fills();
                 let _ = reply.send(outcome);
-            }
-            Command::WindowState(base, reply) => {
-                let state = self
-                    .client
-                    .window_state(&window_base(&base))
-                    .map(|state| WindowState {
-                        units: state.units,
-                        pending: state.pending,
-                    })
-                    .map_err(ReplicaError::Client);
-                let _ = reply.send(state);
             }
             Command::SetPresence {
                 scope_key,
@@ -2870,8 +2965,10 @@ impl Owner {
     fn publish(&self) {
         let link = if !self.linked {
             LinkState::Local
-        } else if !self.transport.open.load(Ordering::SeqCst) && !self.schedule.refused {
+        } else if self.closing.load(Ordering::SeqCst) {
             LinkState::Closed
+        } else if !self.transport.open.load(Ordering::SeqCst) && !self.schedule.refused {
+            LinkState::Connecting
         } else {
             self.schedule.link(self.connected())
         };
@@ -2892,6 +2989,7 @@ impl Owner {
     }
 
     fn stop(&mut self) {
+        self.closing.store(true, Ordering::SeqCst);
         self.arrears.closes();
         self.transport.open.store(false, Ordering::SeqCst);
         self.client
@@ -3053,6 +3151,7 @@ impl ReaderPool {
 pub struct SyncularReplica {
     commands: Sender<Command>,
     gate: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
     /// Set once the owner has returned from [`Owner::stop`].
     stopped: Arc<AtomicBool>,
@@ -3066,6 +3165,9 @@ pub struct SyncularReplica {
     superseded_waiting: Arc<Mutex<HashMap<String, String>>>,
     /// The sync owner never pushes commits or blobs while this lock is held.
     pull_only: Option<PullOnly>,
+    /// Live consent/exclusion policy (when opened with one) so non-blocking
+    /// fast paths still enforce exclusion rules identically to the owner thread.
+    exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
 }
 
 struct PullOnly {
@@ -3153,20 +3255,23 @@ impl SyncularReplica {
         spec: ReplicaSpec,
         policy: Arc<dyn UnitExclusionPolicy>,
     ) -> Result<SyncularReplica, ReplicaError> {
-        Self::open_with_policy(spec, None, Some(policy))
+        Self::open_with_policy(spec, None, Some(policy), true)
     }
 
     fn open_with(
         spec: ReplicaSpec,
         pull_only: Option<PullOnly>,
     ) -> Result<SyncularReplica, ReplicaError> {
-        Self::open_with_policy(spec, pull_only, None)
+        Self::open_with_policy(spec, pull_only, None, true)
     }
 
+    /// `goes`: the network may be used at once. Else nothing leaves before
+    /// [`SyncularReplica::let_go`].
     fn open_with_policy(
         spec: ReplicaSpec,
         pull_only: Option<PullOnly>,
         exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
+        goes: bool,
     ) -> Result<SyncularReplica, ReplicaError> {
         let only_pull = pull_only.is_some();
         let path = spec
@@ -3177,7 +3282,7 @@ impl SyncularReplica {
         let (commands, inbox) = mpsc::channel::<Command>();
         let (ready, opened) = mpsc::sync_channel(1);
         let wake = commands.clone();
-        let gate = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(AtomicBool::new(goes));
         let owner_gate = Arc::clone(&gate);
         let stopped = Arc::new(AtomicBool::new(false));
         let owner_stopped = Arc::clone(&stopped);
@@ -3193,10 +3298,11 @@ impl SyncularReplica {
             }
             _ => None,
         };
+        let owner_policy = exclusion_policy.clone();
         let thread = std::thread::Builder::new()
             .name(format!("hq-{}", spec.database))
             .spawn(move || {
-                let opened = Owner::open_with_policy(&spec, owner_gate, wake, exclusion_policy)
+                let opened = Owner::open_with_policy(&spec, owner_gate, wake, owner_policy)
                     .and_then(|mut owner| {
                         if only_pull {
                             owner.admit_pull_only()?;
@@ -3219,6 +3325,7 @@ impl SyncularReplica {
                             Arc::clone(&owner.upload_refusals),
                             Arc::clone(&owner.superseded_waiting),
                             Arc::clone(&owner.behind),
+                            Arc::clone(&owner.closing),
                         )));
                         owner.run(inbox);
                         // `run` ends in `stop`; a fault unwinds past this.
@@ -3230,11 +3337,19 @@ impl SyncularReplica {
                 }
             })
             .map_err(|error| ReplicaError::Client(format!("owner thread: {error}")))?;
-        let (state, arrears, source_write_gen, upload_refusals, superseded_waiting, behind) =
-            opened.recv().map_err(|_| ReplicaError::Closed)??;
+        let (
+            state,
+            arrears,
+            source_write_gen,
+            upload_refusals,
+            superseded_waiting,
+            behind,
+            closing,
+        ) = opened.recv().map_err(|_| ReplicaError::Closed)??;
         Ok(SyncularReplica {
             commands,
             gate,
+            closing,
             thread: Mutex::new(Some(thread)),
             stopped,
             reader: ReaderPool::new(path),
@@ -3246,6 +3361,7 @@ impl SyncularReplica {
             superseded_waiting,
             behind,
             pull_only,
+            exclusion_policy,
         })
     }
 
@@ -3409,6 +3525,44 @@ impl Replica for SyncularReplica {
     }
 
     fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Closed);
+        }
+        let mut touches_managed = false;
+        if let Some(policy) = &self.exclusion_policy {
+            let excluded = policy.excluded_scope_keys();
+            if unit
+                .scopes
+                .keys()
+                .any(|key| excluded.iter().any(|ex| ex == key))
+            {
+                return Err(ReplicaError::Client(
+                    "unit is excluded by the current consent policy".to_owned(),
+                ));
+            }
+            let managed = policy.managed_scope_keys();
+            touches_managed = unit
+                .scopes
+                .keys()
+                .any(|key| managed.contains(&key.as_str()));
+        }
+        // Fast-path already-active explicit units via the non-blocking WAL reader
+        // pool so cold-start foreground callers never block behind an in-flight
+        // HTTP sync round on the owner thread.
+        if !touches_managed
+            && !unit.scopes.is_empty()
+            && !unit.scopes.values().any(|value| value == "*")
+        {
+            if let Ok(rows) = self.query(ACTIVE_EXPLICIT_UNITS, &[]) {
+                let already_active = rows.iter().any(|row| {
+                    json_column::<std::collections::BTreeMap<String, String>>(row, "scopes")
+                        .is_ok_and(|scopes| scopes == unit.scopes)
+                });
+                if already_active {
+                    return Ok(());
+                }
+            }
+        }
         self.ask(|reply| Command::Subscribe(unit, reply))
     }
 
@@ -3417,13 +3571,69 @@ impl Replica for SyncularReplica {
     }
 
     fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Closed);
+        }
+        let mut touches_managed = false;
+        if let Some(policy) = &self.exclusion_policy {
+            let excluded = policy.excluded_scope_keys();
+            if !units.is_empty()
+                && (excluded.iter().any(|ex| ex == &base.variable)
+                    || base
+                        .fixed_scopes
+                        .keys()
+                        .any(|key| excluded.iter().any(|ex| ex == key)))
+            {
+                return Err(ReplicaError::Client(
+                    "window is excluded by the current consent policy".to_owned(),
+                ));
+            }
+            let managed = policy.managed_scope_keys();
+            touches_managed = managed.contains(&base.variable.as_str())
+                || base
+                    .fixed_scopes
+                    .keys()
+                    .any(|key| managed.contains(&key.as_str()));
+        }
+        if !touches_managed {
+            let mut desired: Vec<String> = units.to_vec();
+            desired.sort();
+            desired.dedup();
+            if !desired.is_empty() {
+                if let Ok(current) = self.window_state(base) {
+                    if current.units == desired {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let (base, units) = (base.clone(), units.to_vec());
         self.ask(|reply| Command::SetWindow(base, units, reply))
     }
 
     fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
-        let base = base.clone();
-        self.ask(|reply| Command::WindowState(base, reply))
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Closed);
+        }
+        let base_key = window_base_key_str(base);
+        let rows = self.query(WINDOW_STATE_UNITS, &[Value::from(base_key)])?;
+        let mut units = Vec::with_capacity(rows.len());
+        let mut pending = Vec::new();
+        for row in rows {
+            let Some(unit) = row.get("unit").and_then(Value::as_str) else {
+                continue;
+            };
+            let status = row.get("status").and_then(Value::as_str);
+            let cursor = row.get("cursor").and_then(Value::as_i64);
+            let bootstrap_state = row.get("bootstrap_state").and_then(Value::as_str);
+            if status != Some("active")
+                || cursor.is_some_and(|c| c < 0 || bootstrap_state.is_some())
+            {
+                pending.push(unit.to_owned());
+            }
+            units.push(unit.to_owned());
+        }
+        Ok(WindowState { units, pending })
     }
 
     fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
@@ -3568,6 +3778,19 @@ impl Replica for SyncularReplica {
             version,
             waiting,
         }))
+    }
+
+    fn served_version(&self, table: &str, row_id: &str) -> Result<Option<i64>, ReplicaError> {
+        declared_variables(table)?;
+        let rows = self.query(
+            &format!(
+                "SELECT _syncular_version AS served_version \
+                 FROM \"_syncular_base_{table}\" WHERE id = ?1"
+            ),
+            &[Value::from(row_id)],
+        )?;
+        let version = rows.first().and_then(|row| row.get("served_version"));
+        Ok(version.and_then(Value::as_i64))
     }
 
     fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
@@ -3842,6 +4065,7 @@ impl Replica for SyncularReplica {
     }
 
     fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         self.arrears.closes();
         self.gate.store(false, Ordering::SeqCst);
         self.reader.clear();
@@ -3876,7 +4100,10 @@ impl SyncularOpener {
     /// `_syncular_units` BEFORE the owner thread starts any network pull and
     /// aborts any pull round if consent changes concurrently.
     pub fn with_exclusion_policy(policy: Arc<dyn UnitExclusionPolicy>) -> FilteringSyncularOpener {
-        FilteringSyncularOpener { policy }
+        FilteringSyncularOpener {
+            policy,
+            before_link: None,
+        }
     }
 }
 
@@ -3884,10 +4111,24 @@ impl SyncularOpener {
 /// [`UnitExclusionPolicy`] across open and every network round.
 pub struct FilteringSyncularOpener {
     policy: Arc<dyn UnitExclusionPolicy>,
+    before_link: Option<Arc<dyn BeforeLink>>,
+}
+
+impl FilteringSyncularOpener {
+    /// Let `host` look at what waits in each linked replica before any request
+    /// of it leaves this device ([`BeforeLink`]).
+    #[must_use]
+    pub fn before_link(mut self, host: Arc<dyn BeforeLink>) -> Self {
+        self.before_link = Some(host);
+        self
+    }
 }
 
 impl Opener for FilteringSyncularOpener {
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
+        if let Some(host) = &self.before_link {
+            return before_link::open(spec, Arc::clone(&self.policy), host);
+        }
         Ok(Arc::new(SyncularReplica::open_with_exclusion_policy(
             spec,
             Arc::clone(&self.policy),
@@ -5135,6 +5376,7 @@ pub(crate) mod tests {
         let replica = Arc::new(SyncularReplica {
             commands,
             gate: Arc::new(AtomicBool::new(true)),
+            closing: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(false)),
             reader: ReaderPool::new(spec.path.to_str().expect("UTF-8 path")),
@@ -5146,6 +5388,7 @@ pub(crate) mod tests {
             superseded_waiting: Arc::clone(&owner.superseded_waiting),
             behind: Arc::clone(&owner.behind),
             pull_only: None,
+            exclusion_policy: None,
         });
         let writer = {
             let (replica, older) = (Arc::clone(&replica), older.clone());
@@ -6536,6 +6779,110 @@ pub(crate) mod tests {
             "repeating an unchanged window must not mark the owner dirty"
         );
         owner.stop();
+    }
+
+    #[test]
+    fn window_state_and_idempotent_subscribe_do_not_wait_behind_a_slow_sync_round() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("slow-round.sqlite");
+        let unit = Unit::of("dir", "alpha");
+        let base = WindowBase::along("page");
+        let units = vec!["s.1/2026-10".to_owned()];
+
+        // Seed persisted unit + window first so both are already active on disk.
+        {
+            let mut seed_spec = local(path.clone());
+            seed_spec.client_id = Some("ana.1".to_owned());
+            let seed = SyncularReplica::open(seed_spec).expect("seed open");
+            seed.subscribe(unit.clone()).expect("seed subscribe");
+            seed.set_window(&base, &units).expect("seed set_window");
+            seed.close();
+            seed.join();
+        }
+
+        // Start a mock HTTP server whose sync round stalls for 1.5s once entered.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release);
+        let port = answering(move |_| {
+            if let Some(tx) = entered_tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(());
+            }
+            let until = Instant::now() + Duration::from_millis(1500);
+            while !release_srv.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        });
+
+        let mut spec = linked(dir.path(), port);
+        spec.path = path;
+        let replica = SyncularReplica::open(spec).expect("linked open");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("owner entered slow sync round");
+
+        // While Owner is blocked inside the HTTP sync round, window_state and
+        // idempotent subscribe / set_window must read WAL directly without waiting.
+        let started = Instant::now();
+        let ws = replica
+            .window_state(&base)
+            .expect("non-blocking window_state");
+        assert_eq!(ws.units, units);
+        replica
+            .subscribe(unit)
+            .expect("non-blocking idempotent subscribe");
+        replica
+            .set_window(&base, &units)
+            .expect("non-blocking idempotent set_window");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "WAL fast-path calls must not wait behind a 1.5s sync round (took {elapsed:?})"
+        );
+
+        release.store(true, Ordering::Release);
+        replica.close();
+        replica.join();
+    }
+
+    #[test]
+    fn set_window_allows_clearing_excluded_window_via_empty_units() {
+        struct StaticExclude(Vec<String>);
+        impl UnitExclusionPolicy for StaticExclude {
+            fn generation(&self) -> u64 {
+                1
+            }
+            fn excluded_scope_keys(&self) -> Vec<String> {
+                self.0.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = local(dir.path().join("excluded-clear.sqlite"));
+        let policy: Arc<dyn UnitExclusionPolicy> =
+            Arc::new(StaticExclude(vec!["settings_owner".to_owned()]));
+        let replica =
+            SyncularReplica::open_with_policy(spec, None, Some(policy), true).expect("open");
+        let excluded_window = WindowBase::along("settings_owner");
+
+        let denied = replica
+            .set_window(&excluded_window, &["ana".to_owned()])
+            .expect_err("non-empty excluded window must be rejected");
+        assert!(
+            denied
+                .to_string()
+                .contains("window is excluded by the current consent policy"),
+            "unexpected error: {denied}"
+        );
+
+        replica
+            .set_window(&excluded_window, &[])
+            .expect("clearing an excluded window with empty units must succeed");
+
+        replica.close();
+        replica.join();
     }
 
     #[test]

@@ -2643,7 +2643,7 @@ fn a_list_revoked_before_put_or_delete_batch_stops_without_touching_server() {
     }
 }
 
-/// `plan(Target::Path)` and `conflict_copy_among` fail closed with `NoFileList`
+/// `plan(Target::Path)` and `plan_conflict_copy_among` fail closed with `NoFileList`
 /// when the drive's list is partial (folders present, files absent) or revoked,
 /// never planning `Create` over an unarrived file or misclassifying a `Replace`
 /// conflict as `Deleted` / `KeepLocal`.
@@ -2696,11 +2696,12 @@ fn plan_and_conflict_copy_fail_closed_when_list_is_partial_or_revoked() {
         ambiguous_owner: false,
         again: None,
         typed: false,
+        unseen_holder: None,
     };
-    let copy = dev.files.conflict_copy_among(&pending, &[]);
+    let copy = dev.files.plan_conflict_copy_among(&pending, None, &[]);
     assert!(
         matches!(copy, Err(FilesError::NoFileList(_))),
-        "partial list must refuse conflict_copy_among instead of KeepLocal, got {copy:?}"
+        "partial list must refuse plan_conflict_copy_among instead of KeepLocal, got {copy:?}"
     );
 
     // Revoked list fails closed the same way.
@@ -2711,7 +2712,7 @@ fn plan_and_conflict_copy_fail_closed_when_list_is_partial_or_revoked() {
         Err(FilesError::NoFileList(_))
     ));
     assert!(matches!(
-        dev.files.conflict_copy_among(&pending, &[]),
+        dev.files.plan_conflict_copy_among(&pending, None, &[]),
         Err(FilesError::NoFileList(_))
     ));
 }

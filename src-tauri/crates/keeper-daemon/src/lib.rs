@@ -51,6 +51,8 @@ pub mod a2ui_sync;
 pub mod arrivals_here;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod attach;
+/// What waits in a replica before it is linked.
+pub mod before_link;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod bound;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -82,6 +84,8 @@ mod okf_files;
 // launchctl. Only the switch's caller (keeper's Settings) is macOS-only.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod launchd;
+#[cfg(target_os = "linux")]
+mod linux_open_probe;
 #[cfg(target_os = "linux")]
 pub mod linux_secrets;
 #[cfg(target_os = "macos")]

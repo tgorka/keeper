@@ -16,6 +16,7 @@ import type {
   GraphRiverStoneVm,
   GraphWatchOutput,
 } from "@/lib/core/gen/operations";
+import { onDomainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
 import { isQuiet, onQuiet } from "@/lib/quiet";
 import { Atlas, type AtlasFrame, driveKey, isGone, notHere } from "./atlas";
@@ -160,6 +161,8 @@ export interface RiverTick {
 /** How long the map waits before it asks a drive that was not here again, and at most. */
 export const FIRST_WAIT_MS = 5_000;
 const LONGEST_WAIT_MS = 300_000;
+/** How often a map of which nothing is here is asked for by itself, each time after twice the wait. */
+export const BARE_TRIES = 5;
 
 /** How many recent watch events a tick keeps. */
 export const TICKS_KEPT = 32;
@@ -238,8 +241,8 @@ function mergeBankFromFrame(
   return cache;
 }
 
-/** The map's data; with `start`, its first frame is that node's on that domain, not the root; `queries` as {@link Atlas.queries}. */
-export function useRiver(start?: RiverFocus, queries = true): River {
+/** The map's data; with `start`, its first frame is that node's on that domain, not the root; `queries` as {@link Atlas.queries}; `asks` for a graph that is not here yet. */
+export function useRiver(start?: RiverFocus, queries = true, asks = false): River {
   const client = useMemo<CoreClient>(() => coreClient(), []);
   /** The focus to open once the domains answer: `start`, or a `goTo` that came before them. */
   const wanted = useRef<RiverFocus | null>(start ?? null);
@@ -421,11 +424,15 @@ export function useRiver(start?: RiverFocus, queries = true): River {
   // The drives, then the wanted focus's frame, else the root's. A failed `app.domains` is asked again
   // by Retry.
   const live = useRef(true);
+  /** How often they were asked for: only the last answer counts. */
+  const asked = useRef(0);
   const loadDomains = useCallback(() => {
+    asked.current += 1;
+    const mine = asked.current;
     setState((s) => ({ ...s, status: "loading", error: null }));
     client.call("app.domains", {}).then(
       (answer) => {
-        if (!live.current) return;
+        if (!live.current || mine !== asked.current) return;
         driveGen.current.clear();
         freshFrameDrives.current.clear();
         const atlas = new Atlas(client, answer.domains, queries);
@@ -454,7 +461,7 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         void load(atlas, request, false);
       },
       (error: unknown) => {
-        if (!live.current) return;
+        if (!live.current || mine !== asked.current) return;
         setState((s) => ({ ...s, status: "failed", error: sentence(error) }));
       },
     );
@@ -468,6 +475,24 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       seq.current += 1;
     };
   }, [loadDomains]);
+
+  // A map that shows no drive reads them again when this device's domains change, as when it was just paired. A
+  // change that comes while they are being read is looked at after that. A map that shows a drive stays as it is.
+  const moved = useRef(false);
+  const none = state.atlas === null;
+  const reading = state.status === "loading";
+  useEffect(() => {
+    const again = () => {
+      moved.current = false;
+      loadDomains();
+    };
+    if (!none) moved.current = false;
+    else if (!reading && moved.current) again();
+    return onDomainsMoved(() => {
+      if (none && !reading) again();
+      else moved.current = none;
+    });
+  }, [none, reading, loadDomains]);
 
   // One watch per drive (and per Retry, which reopens it: a watch refused while the graph was not
   // here stays closed otherwise): an event re-reads the current frame in place; an end reopens it
@@ -609,6 +634,39 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     }, wait);
     return () => clearTimeout(timer);
   }, [missing, atlas, load, invalidateDrive, state.frame]);
+
+  // On a phone or a tablet no drive's graph may be here yet: its rows come a while after the device was
+  // paired. It is asked for a few times, and never while nobody sees the map.
+  const bare = asks && atlas !== null && state.frame === null && state.status === "unavailable";
+  useEffect(() => {
+    if (!bare || atlas === null) return;
+    let stopped = false;
+    let left = BARE_TRIES;
+    let wait = FIRST_WAIT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const askLater = () => {
+      timer = setTimeout(() => {
+        if (document.visibilityState === "hidden") {
+          document.addEventListener("visibilitychange", askLater, { once: true });
+          return;
+        }
+        left -= 1;
+        wait *= 2;
+        atlas.forget();
+        for (const drive of atlas.drives) invalidateDrive(drive);
+        setWatchEpoch((n) => n + 1);
+        void load(atlas, latest.current.asked, false).then(() => {
+          if (!stopped && left > 0) askLater();
+        });
+      }, wait);
+    };
+    askLater();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", askLater);
+    };
+  }, [bare, atlas, load, invalidateDrive]);
 
   // The paint mark of each settled step, once its frame is in the DOM and the browser has had a
   // frame to draw it. A later step never cancels an earlier one's pending mark; unmount does.

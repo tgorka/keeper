@@ -65,7 +65,7 @@ use keeper_notes::vm::{
 use keeper_notes::{links, naming, recording_note, tags, templates, NotesError};
 use keeper_settings::left_out::{NoteRules, SearchLeaves};
 use keeper_settings_api::search::{Reach, SearchDoc};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, watch};
 
 /// keeper's own per-vault cache directory. Tier-0 excluded by `keeper-sync`, so
@@ -247,6 +247,75 @@ static REGISTRY: LazyLock<Mutex<HashMap<String, Slot>>> =
 /// run without an `AppHandle` (such as [`write_conflict_copy`]).
 static DATA_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 
+/// Whether the registry was built from all that this device holds
+/// ([`crate::files_drives::HeldNow::whole`]): until then "no vault" is not known to be true.
+static KNOWN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+/// How long a window that asks for the vaults waits for that: a phone's or a tablet's first page
+/// is there before its drives are.
+const KNOWN_WITHIN: Duration = Duration::from_secs(5);
+
+/// The vaults, or whether there are any, changed. A window that asked before reads them again.
+pub const NOTES_VAULTS_CHANGED_EVENT: &str = "keeper://notes-vaults-changed";
+
+/// Whether an empty registry means that there is no vault, waiting a moment for the first answer.
+pub async fn known() -> bool {
+    if cfg!(desktop) {
+        return true;
+    }
+    let mut known = KNOWN.subscribe();
+    let answer = tokio::time::timeout(KNOWN_WITHIN, known.wait_for(|known| *known)).await;
+    matches!(answer, Ok(Ok(_)))
+}
+
+/// Whose a registered vault is, and of which domain: with either gone it goes too.
+#[derive(Clone, PartialEq, Eq)]
+struct Of {
+    who: Option<(String, String)>,
+    domain: String,
+}
+
+/// [`Of`] each registered vault, by its id. Taken after [`registry`] alone.
+static OF: LazyLock<Mutex<HashMap<String, Of>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Held from the read of what this device holds to the end of its writing in [`register`]: a round
+/// that read before a sign-out would put the vault back after it.
+static REGISTERING: Mutex<()> = Mutex::new(());
+
+/// Take away what is not this device's any more: a vault that is not `wanted`, unless it may be there
+/// all the same, for it could not be read `now` and is the same person's, in a domain that this
+/// device still opens; and one of another person, which only has the same id. Whether any of these
+/// last went.
+fn retire<T>(
+    slots: &mut HashMap<String, T>,
+    owners: &mut HashMap<String, Of>,
+    wanted: &HashMap<&str, &Of>,
+    now: &crate::files_drives::HeldNow,
+) -> bool {
+    let unread = |of: &Of| !now.whole && of.who == now.who && now.domains.contains(&of.domain);
+    slots.retain(|id, _| wanted.contains_key(id.as_str()) || owners.get(id).is_some_and(unread));
+    let named = slots.len();
+    slots.retain(|id, _| match (wanted.get(id.as_str()), owners.get(id)) {
+        (Some(of), Some(was)) => *of == was,
+        _ => true,
+    });
+    owners.retain(|id, _| slots.contains_key(id));
+    slots.len() != named
+}
+
+/// What a window shows of the registered vaults.
+fn shown(slots: &HashMap<String, Slot>) -> std::collections::BTreeMap<String, (String, PathBuf)> {
+    slots
+        .iter()
+        .map(|(id, slot)| {
+            (
+                id.clone(),
+                (slot.vault.name.clone(), slot.vault.root.clone()),
+            )
+        })
+        .collect()
+}
+
 /// Lock the registry, recovering a poisoned lock — the map holds plain handles
 /// with no invariant a mid-write panic could break, and notes must never be the
 /// reason the app stops answering.
@@ -282,22 +351,65 @@ pub fn start(app: &AppHandle) {
 /// vault list *is* a filter over the profile list" (AD-54): flagging a folder
 /// adds a vault, unflagging removes one and deletes nothing.
 pub fn refresh(app: &AppHandle) {
-    let wanted: Vec<Vault> = crate::files_drives::held()
+    let registered = register(app);
+    let data_dir = stored_data_dir();
+    for vault in registered {
+        let data_dir = data_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if crate::notes_files::seedable(&vault) {
+                crate::notes_ipc::seed_default_spaces(&vault);
+                crate::notes_ipc::seed_default_templates(&vault);
+            } else {
+                tracing::info!(
+                    vault = %vault.id,
+                    "notes: this drive has no history yet; the default spaces and templates \
+                     wait for its first sync"
+                );
+            }
+            if let Some(dir) = &data_dir {
+                crate::notes_ipc::sweep_pristine(dir, &vault);
+            }
+        });
+    }
+}
+
+/// The registry half of [`refresh`]: the vaults that are there, told to the windows, and no file
+/// written. A phone's round calls it before it fetches: the default spaces and templates are weighed
+/// against what is on the disk, and the vault's own may still be on their way.
+pub(crate) fn register(app: &AppHandle) -> Vec<Vault> {
+    let _one = REGISTERING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = crate::files_drives::held_now();
+    let wanted: Vec<(Vault, Of)> = now
+        .drives
         .iter()
-        .filter_map(crate::notes_files::register_drive)
+        .filter_map(|held| {
+            let of = Of {
+                who: now.who.clone(),
+                domain: held.domain.clone(),
+            };
+            Some((crate::notes_files::register_drive(held)?, of))
+        })
         .collect();
     crate::notes_files::start_files_tap();
     tracing::info!(
         vaults = wanted.len(),
         "notes: refreshing the vault registry"
     );
-    let keep: HashSet<&str> = wanted.iter().map(|vault| vault.id.as_str()).collect();
+    let named: HashMap<&str, &Of> = wanted
+        .iter()
+        .map(|(vault, of)| (vault.id.as_str(), of))
+        .collect();
 
     let mut guard = registry();
+    let before = shown(&guard);
     // Dropping a slot drops its work sender, which ends its reconciler task —
     // the whole of "unflagging a vault costs nothing and deletes nothing".
-    guard.retain(|id, _| keep.contains(id.as_str()));
-    for vault in wanted {
+    let mut owners = OF.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let others = retire(&mut guard, &mut owners, &named, &now);
+    for (vault, of) in wanted {
+        owners.insert(vault.id.clone(), of);
         match guard.get_mut(&vault.id) {
             // Same root: adopt the new configuration in place, so a settings
             // save does not throw away a warm index.
@@ -319,31 +431,20 @@ pub fn refresh(app: &AppHandle) {
         }
     }
     let registered: Vec<Vault> = guard.values().map(|slot| slot.vault.clone()).collect();
+    let changed = others || shown(&guard) != before;
+    drop(owners);
     drop(guard);
-    let data_dir = app.state::<crate::ipc::AppState>().platform.data_dir().ok();
-    if let Some(dir) = &data_dir {
+    if KNOWN.send_replace(now.whole) != now.whole || changed {
+        if let Err(error) = app.emit(NOTES_VAULTS_CHANGED_EVENT, ()) {
+            tracing::warn!(%error, "notes: the windows were not told of the vaults");
+        }
+    }
+    if let Ok(dir) = app.state::<crate::ipc::AppState>().platform.data_dir() {
         *DATA_DIR
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
     }
-    for vault in registered {
-        let data_dir = data_dir.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            if crate::notes_files::seedable(&vault) {
-                crate::notes_ipc::seed_default_spaces(&vault);
-                crate::notes_ipc::seed_default_templates(&vault);
-            } else {
-                tracing::info!(
-                    vault = %vault.id,
-                    "notes: this drive has no history yet; the default spaces and templates \
-                     wait for its first sync"
-                );
-            }
-            if let Some(dir) = &data_dir {
-                crate::notes_ipc::sweep_pristine(dir, &vault);
-            }
-        });
-    }
+    registered
 }
 
 /// Every registered vault, ordered by name so every surface lists them the same
@@ -5708,5 +5809,90 @@ mod tests {
                 file.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use std::collections::HashMap;
+
+    use super::{retire, Of};
+    use crate::files_drives::HeldNow;
+
+    fn person(who: &str) -> Option<(String, String)> {
+        Some(("https://hq.example".to_owned(), who.to_owned()))
+    }
+
+    fn of(who: &str, domain: &str) -> Of {
+        Of {
+            who: person(who),
+            domain: domain.to_owned(),
+        }
+    }
+
+    fn now(whole: bool, who: Option<(String, String)>, domains: &[&str]) -> HeldNow {
+        HeldNow {
+            drives: Vec::new(),
+            whole,
+            who,
+            domains: domains.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    /// Ana's two vaults, after `wanted` was found `now`: which are left, and whether another
+    /// person's took the place of one.
+    fn left(wanted: &[(&str, Of)], now: &HeldNow) -> (Vec<String>, bool) {
+        let mut owners = HashMap::from([
+            ("notes".to_owned(), of("ana", "tgdrive")),
+            ("crew".to_owned(), of("ana", "crew")),
+        ]);
+        let mut slots: HashMap<String, ()> = owners.keys().map(|id| (id.clone(), ())).collect();
+        let wanted = wanted.iter().map(|(id, of)| (*id, of)).collect();
+        let others = retire(&mut slots, &mut owners, &wanted, now);
+        let mut ids: Vec<String> = slots.into_keys().collect();
+        ids.sort();
+        assert_eq!(owners.len(), ids.len());
+        (ids, others)
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    /// After a sign-out there is nothing left to find, and the vaults go all the same.
+    #[test]
+    fn no_vault_outlives_a_sign_out() {
+        assert_eq!(left(&[], &now(true, None, &[])).0, ids(&[]));
+    }
+
+    /// Somebody else signs in: nothing of the one before them stays, not while their own drives are
+    /// still unread, and not under the same id.
+    #[test]
+    fn somebody_else_never_sees_the_vaults_of_the_one_before() {
+        let both = &["crew", "tgdrive"];
+        assert_eq!(left(&[], &now(false, person("ben"), &[])).0, ids(&[]));
+        assert_eq!(left(&[], &now(false, person("ben"), both)).0, ids(&[]));
+        let theirs = [("notes", of("ben", "tgdrive"))];
+        assert_eq!(
+            left(&theirs, &now(true, person("ben"), both)),
+            (ids(&[]), true),
+            "the slot of the same id is made anew"
+        );
+    }
+
+    #[test]
+    fn a_domain_that_was_left_takes_its_vault_with_it() {
+        let notes = [("notes", of("ana", "tgdrive"))];
+        let found = left(&notes, &now(false, person("ana"), &["tgdrive"]));
+        assert_eq!(found, (ids(&["notes"]), false));
+    }
+
+    /// What could not be read this time stays, and what was read and is no vault any more does not.
+    #[test]
+    fn only_what_could_not_be_read_stays_unnamed() {
+        let both = &["crew", "tgdrive"];
+        let unread = left(&[], &now(false, person("ana"), both));
+        assert_eq!(unread, (ids(&["crew", "notes"]), false));
+        assert_eq!(left(&[], &now(true, person("ana"), both)).0, ids(&[]));
     }
 }

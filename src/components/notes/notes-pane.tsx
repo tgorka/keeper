@@ -61,7 +61,11 @@ import { NoteDeleteDialog } from "@/components/notes/note-delete-dialog";
 import { NoteFilterBar, SAVE_UNION_REFUSED } from "@/components/notes/note-filter-bar";
 import { NoteList } from "@/components/notes/note-list";
 import { NotesAgentDock } from "@/components/notes/notes-agent-dock";
-import { type NotesEmptyKind, NotesEmptyState } from "@/components/notes/notes-empty-state";
+import {
+  type NotesEmptyKind,
+  NotesEmptyState,
+  NotesNotRead,
+} from "@/components/notes/notes-empty-state";
 import { NotesRoom } from "@/components/notes/notes-room";
 import { PhysicalTree } from "@/components/notes/physical-tree";
 import { SpaceList } from "@/components/notes/space-list";
@@ -180,6 +184,7 @@ function NotesSelection({ pairing, rows }: { pairing: ViewPairing; rows: NoteRow
 
 export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
   const vaults = useNotesVaultsStore((s) => s.vaults);
+  const vaultsError = useNotesVaultsStore((s) => s.error);
   const activeVaultId = useNotesVaultsStore((s) => s.activeVaultId);
   const activeVault = useActiveVault();
   const selectedVaultIds = useNotesFiltersStore((s) => s.vaultIds);
@@ -888,6 +893,8 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
                   Show service files
                 </button>
               </div>
+            ) : vaults === null && vaultsError !== null ? (
+              <NotesNotRead why={vaultsError} />
             ) : emptyKind !== null ? (
               <NotesEmptyState kind={emptyKind} detail={emptyDetail} onAction={onEmptyAction} />
             ) : (

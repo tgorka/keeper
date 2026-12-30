@@ -759,6 +759,7 @@ async fn nothing_of_a_domain_that_was_left_comes_after_it() {
     assert!(eventually(|| !w.bodies().is_empty()).await, "on its way");
     let state = w.state();
     w.discovers.leave();
+    w.hq.note_self_leave("tgdrive").expect("self-leave");
     // A refused link has the server asked at once whose the domains are.
     w.opener.last().set_link(LinkState::Refused);
     let began = Instant::now();

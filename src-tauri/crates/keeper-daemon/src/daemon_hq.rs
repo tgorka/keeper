@@ -805,7 +805,8 @@ impl DaemonHq {
                 subject_reader: policy_subject_reader,
                 hq: policy_hq_for_policy,
                 arrivals: crate::arrivals_here::Watch::default(),
-            }));
+            }))
+            .before_link(Arc::new(crate::before_link::LastWords));
         let hq = Hq::new(
             platform,
             Arc::new(opener),

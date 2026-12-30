@@ -255,6 +255,26 @@ pub(crate) fn node_vm(
     id: &str,
     files: &dyn Fn(&str) -> Option<(String, String)>,
 ) -> Result<Option<GraphNodeVm>, ReadError> {
+    node_vm_inner(graph, overlay, id, files, true)
+}
+
+/// Like [`node_vm`], skipping connection and file-ref lists when the caller
+/// (`river::view_node`) reads its own incoming links and locator path directly.
+pub(crate) fn node_vm_for_inspector(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    id: &str,
+) -> Result<Option<GraphNodeVm>, ReadError> {
+    node_vm_inner(graph, overlay, id, &|_| None, false)
+}
+
+fn node_vm_inner(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    id: &str,
+    files: &dyn Fn(&str) -> Option<(String, String)>,
+    include_details: bool,
+) -> Result<Option<GraphNodeVm>, ReadError> {
     if !graph.ready() && overlay.created_node(id).is_none() {
         return Err(ReadError::NotHere);
     }
@@ -342,104 +362,109 @@ pub(crate) fn node_vm(
 
     // Connections: archived ones too, at most a page in each direction (a
     // big folder's collection is never read whole), and the waiting ones.
-    let (mut edges, counts) = if node.pending {
-        (Vec::new(), None)
-    } else {
-        graph.connections(id, MAX_CONNECTIONS)?
-    };
-    let connections_sentence = counts.map(|(outgoing, incoming)| {
-        format!(
-            "{outgoing} outgoing and {incoming} incoming connections: the first \
-             {MAX_CONNECTIONS} of each are listed. Find a node to reach the others."
-        )
-    });
-    edges.extend(
-        overlay
-            .created_edges()
-            .into_iter()
-            .filter(|edge| edge.from == id || edge.to == id),
-    );
-    let others: Vec<String> = edges
-        .iter()
-        .map(|edge| {
-            if edge.from == id {
-                edge.to.clone()
-            } else {
-                edge.from.clone()
-            }
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut known = graph.nodes(&others)?;
-    for created in overlay.created_nodes() {
-        known.entry(created.id.clone()).or_insert(created);
-    }
-    let connections = edges
-        .iter()
-        .filter_map(|edge| {
-            let outgoing = edge.from == id;
-            let other = if outgoing { &edge.to } else { &edge.from };
-            let other = known.get(other)?.reference();
-            let pending = if edge.pending {
-                Some("adding")
-            } else if edges_archiving.contains(&edge.id) {
-                Some("archiving")
-            } else if edges_restoring.contains(&edge.id) {
-                Some("restoring")
-            } else {
-                None
-            };
-            Some(GraphConnectionVm {
-                edge_id: edge.id.clone(),
-                relation: edge.relation.clone(),
-                direction: if outgoing { "out" } else { "in" }.to_owned(),
-                other,
-                lifecycle: edge.lifecycle.clone(),
-                pending: pending.map(str::to_owned),
-            })
-        })
-        .collect();
-
-    let mut entries = if node.pending {
-        Vec::new()
-    } else {
-        graph.entries_of(id)?
-    };
-    if let Some(named) = file_ref::named(&node.image_with_kind()) {
-        if !entries.contains(&named.entry_id) {
-            entries.push(named.entry_id);
-        }
-    }
-    let files = entries
-        .into_iter()
-        .map(|entry_id| match files(&entry_id) {
-            Some((drive, path)) => GraphFileVm {
-                place: if path.is_empty() {
-                    drive.clone()
+    let (connections, connections_sentence, files) = if include_details {
+        let (mut edges, counts) = if node.pending {
+            (Vec::new(), None)
+        } else {
+            graph.connections(id, MAX_CONNECTIONS)?
+        };
+        let connections_sentence = counts.map(|(outgoing, incoming)| {
+            format!(
+                "{outgoing} outgoing and {incoming} incoming connections: the first \
+                 {MAX_CONNECTIONS} of each are listed. Find a node to reach the others."
+            )
+        });
+        edges.extend(
+            overlay
+                .created_edges()
+                .into_iter()
+                .filter(|edge| edge.from == id || edge.to == id),
+        );
+        let others: Vec<String> = edges
+            .iter()
+            .map(|edge| {
+                if edge.from == id {
+                    edge.to.clone()
                 } else {
-                    format!("{drive}/{path}")
+                    edge.from.clone()
+                }
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut known = graph.nodes(&others)?;
+        for created in overlay.created_nodes() {
+            known.entry(created.id.clone()).or_insert(created);
+        }
+        let connections = edges
+            .iter()
+            .filter_map(|edge| {
+                let outgoing = edge.from == id;
+                let other = if outgoing { &edge.to } else { &edge.from };
+                let other = known.get(other)?.reference();
+                let pending = if edge.pending {
+                    Some("adding")
+                } else if edges_archiving.contains(&edge.id) {
+                    Some("archiving")
+                } else if edges_restoring.contains(&edge.id) {
+                    Some("restoring")
+                } else {
+                    None
+                };
+                Some(GraphConnectionVm {
+                    edge_id: edge.id.clone(),
+                    relation: edge.relation.clone(),
+                    direction: if outgoing { "out" } else { "in" }.to_owned(),
+                    other,
+                    lifecycle: edge.lifecycle.clone(),
+                    pending: pending.map(str::to_owned),
+                })
+            })
+            .collect();
+
+        let mut entries = if node.pending {
+            Vec::new()
+        } else {
+            graph.entries_of(id)?
+        };
+        if let Some(named) = file_ref::named(&node.image_with_kind()) {
+            if !entries.contains(&named.entry_id) {
+                entries.push(named.entry_id);
+            }
+        }
+        let files = entries
+            .into_iter()
+            .map(|entry_id| match files(&entry_id) {
+                Some((drive, path)) => GraphFileVm {
+                    place: if path.is_empty() {
+                        drive.clone()
+                    } else {
+                        format!("{drive}/{path}")
+                    },
+                    entry_id,
+                    folder: Some(
+                        std::path::Path::new(&path)
+                            .parent()
+                            .and_then(std::path::Path::to_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ),
+                    drive: Some(drive),
+                    path: Some(path),
                 },
-                entry_id,
-                folder: Some(
-                    std::path::Path::new(&path)
-                        .parent()
-                        .and_then(std::path::Path::to_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                ),
-                drive: Some(drive),
-                path: Some(path),
-            },
-            None => GraphFileVm {
-                entry_id,
-                place: "Not in a drive this device holds.".to_owned(),
-                drive: None,
-                path: None,
-                folder: None,
-            },
-        })
-        .collect();
+                None => GraphFileVm {
+                    entry_id,
+                    place: "Not in a drive this device holds.".to_owned(),
+                    drive: None,
+                    path: None,
+                    folder: None,
+                },
+            })
+            .collect();
+        (connections, connections_sentence, files)
+    } else {
+        (Vec::new(), None, Vec::new())
+    };
 
     let merged_into = match &node.merged_into {
         Some(survivor) => Some(

@@ -51,6 +51,10 @@ use keeper_files_api::recording::{DOCUMENT, MANIFEST};
 use keeper_files_api::rows::{Entry, Kind, Lifecycle};
 use keeper_folder::exclude::PatternSet;
 pub use keeper_folder::platform::{dev_ino_matches_u32, dev_u32, OpenFileState};
+#[cfg(target_os = "linux")]
+pub use keeper_folder::platform::{
+    probe_open_file_state as proc_open_file_state, snapshot_open_probe as proc_snapshot_open_probe,
+};
 use keeper_folder::release::{
     release_due_at, MaterializedRow, RELEASE_BUDGET_BYTES, RELEASE_BUDGET_OBJECTS,
 };
@@ -3589,6 +3593,17 @@ impl Files {
         Ok(())
     }
 
+    #[cfg(feature = "module")]
+    fn not_kept_sentence(&self, drive: &str) -> Option<String> {
+        self.not_kept_here(drive)
+    }
+
+    /// Without the `module` feature nothing is edited live here.
+    #[cfg(not(feature = "module"))]
+    fn not_kept_sentence(&self, _: &str) -> Option<String> {
+        None
+    }
+
     /// `drive`'s card: its folder, its mode, and what it holds here.
     pub fn drive_card(&self, drive: &str) -> Result<DriveCardVm, FilesError> {
         let row = self.local.drive(drive)?.unwrap_or_default();
@@ -3617,7 +3632,7 @@ impl Files {
             materialized,
             materialized_bytes,
             pinned,
-            warning: None,
+            warning: self.not_kept_sentence(drive),
             error,
             write_back: None,
             held: self.held_files(drive)?,

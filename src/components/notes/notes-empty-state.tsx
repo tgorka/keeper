@@ -52,6 +52,15 @@ const COPY: Record<NotesEmptyKind, { message: string; action: string | null }> =
   },
 };
 
+/** The vaults were not read, so whether there is one is not known: `why` says so, and nothing says there is none. */
+export function NotesNotRead({ why }: { why: string }) {
+  return (
+    <p role="status" className="p-6 text-center text-muted-foreground text-sm">
+      {why}
+    </p>
+  );
+}
+
 /**
  * Render one empty state.
  *
