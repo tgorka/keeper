@@ -40,7 +40,7 @@ function Overlay({ onDone }: { onDone: () => void }) {
       aria-modal="true"
       aria-label="Add account"
       data-over-view=""
-      className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm"
+      className="fixed inset-0 z-50 bg-background/95"
     >
       <LoginScreen addMode onDone={onDone} />
     </div>

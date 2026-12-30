@@ -53,14 +53,14 @@
   background: color-mix(in srgb, var(--river-pill) 78%, transparent);
   box-shadow:
     inset 0 0 0 1px var(--line),
-    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+    0 0 20px color-mix(in srgb, var(--river-lantern) 18%, transparent);
 }
 
 /* The field is what has the focus, not the text in it. */
 .cypher-field:has(.cm-content:focus-visible, textarea:focus-visible) {
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 62%, transparent),
-    0 0 44px color-mix(in srgb, var(--river-lantern) 17%, transparent);
+    0 0 20px color-mix(in srgb, var(--river-lantern) 22%, transparent);
 }
 
 .cypher-text {
@@ -477,7 +477,7 @@
   background: linear-gradient(var(--float), var(--float)) var(--float);
   color: var(--ink);
   box-shadow:
-    0 14px 44px var(--river-shadow),
+    0 10px 24px var(--river-shadow),
     inset 0 0 0 1px var(--line);
   font-size: 13px;
   line-height: 18px;

@@ -43,13 +43,13 @@
   background: color-mix(in srgb, var(--river-pill) 70%, transparent);
   box-shadow:
     inset 0 0 0 1px var(--search-line),
-    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+    0 0 20px color-mix(in srgb, var(--river-lantern) 18%, transparent);
 }
 
 .journey-search-field:has(:focus-visible) .journey-search-ground {
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 58%, transparent),
-    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+    0 0 20px color-mix(in srgb, var(--river-lantern) 18%, transparent);
 }
 
 /* Dictation for `/nixi` stands on the river's dark ground, in keeper's light theme too: its button,
@@ -255,6 +255,7 @@
   max-height: calc(100cqh - 124px);
   overflow-x: hidden;
   overflow-y: auto;
+  contain: layout paint;
   scrollbar-width: none;
 }
 
@@ -480,7 +481,7 @@
   background: color-mix(in srgb, var(--river-pill) 70%, transparent);
   box-shadow:
     inset 0 0 0 1px var(--search-line),
-    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+    0 0 20px color-mix(in srgb, var(--river-lantern) 18%, transparent);
   color: var(--journey-ink);
   caret-color: var(--river-lantern);
   font: 500 14px / 23px var(--font-mono);
@@ -492,7 +493,7 @@
 :where(.journey-search) .journey-cypher-field:focus-visible {
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 58%, transparent),
-    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+    0 0 20px color-mix(in srgb, var(--river-lantern) 18%, transparent);
 }
 
 :where(.journey-search) .journey-cypher > button {
@@ -556,7 +557,7 @@
   display: block;
   width: 100%;
   height: 100%;
-  filter: drop-shadow(0 2px 2px color-mix(in srgb, var(--river-pill) 60%, transparent));
+  filter: drop-shadow(0 1px 2px color-mix(in srgb, var(--river-pill) 55%, transparent));
 }
 
 .journey-lamp-glow {

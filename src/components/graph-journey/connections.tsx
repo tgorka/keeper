@@ -469,13 +469,12 @@ export function Connections({
       </defs>
       {stones.map(({ id, bounds }) => {
         const there = { x: bounds.left + bounds.width * 0.1, y: bounds.top + bounds.height / 2 };
+        const path = active?.incoming ? edgePath(there, here) : edgePath(here, there);
         return (
-          <path
-            key={id}
-            className="connections-line"
-            markerEnd={`url(#${marker})`}
-            d={active?.incoming ? edgePath(there, here) : edgePath(here, there)}
-          />
+          <Fragment key={id}>
+            <path className="connections-line-shade" d={path} />
+            <path className="connections-line" markerEnd={`url(#${marker})`} d={path} />
+          </Fragment>
         );
       })}
     </svg>

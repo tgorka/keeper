@@ -230,8 +230,10 @@
 /* By the button's own state, so what it lights comes after it: WebKit leaves a rule on
  * `:has(:hover)` in force when the pointer has gone. */
 .place-go:is(:hover, :focus-visible) ~ :is(.place-rock, .place-floor) img {
-  filter: drop-shadow(0 0 3px var(--river-edge-contains))
-    drop-shadow(0 0 11px color-mix(in srgb, var(--river-lantern) 64%, transparent)) brightness(0.98);
+  filter: drop-shadow(
+      0 0 6px color-mix(in srgb, var(--river-lantern) 72%, var(--river-edge-contains))
+    )
+    brightness(0.98);
 }
 
 .place-flag .place-go:focus-visible {
@@ -754,7 +756,36 @@
 }
 
 /* They hold where they are when every ambient motion here does (`AmbientState`, INV-16). */
-.journey-view[data-ambient]:not([data-ambient="running"]) :is(.place-cloth-sway, .place-dot) {
+.journey-view[data-ambient]:not([data-ambient="running"]) :is(.place-cloth-sway, .place-dot),
+.journey-map:has(+ .journey-water-inspector[data-expanded="true"])
+  :is(.place-cloth-sway, .place-dot),
+.journey-plane:is(
+    [data-filed],
+    [data-roomed],
+    [data-listing],
+    :has(
+      > .journey-stones > .journey-stone-expanded > .connections,
+      > .journey-stones > .journey-stone-expanded > .journey-face > .folder-texts-stone,
+      > .journey-stones > .journey-stone-expanded > .journey-face > .place-stone-body-drilled
+    )
+  )
+  :is(.place-cloth-sway, .place-dot),
+:is(
+    body:has(
+        > [data-slot="dialog-overlay"],
+        > [data-slot="sheet-overlay"],
+        > [data-slot="alert-dialog-overlay"],
+        > * > [data-over-view][aria-modal="true"]
+      )
+      .journey-view,
+    .journey-view:has(
+      > .journey-file-box:not([data-hidden]),
+      > .journey-viewer-backdrop,
+      > .journey-file-workspace,
+      > .journey-action-backdrop
+    )
+  )
+  :is(.place-cloth-sway, .place-dot) {
   animation-play-state: paused;
 }
 
@@ -820,7 +851,7 @@
   aspect-ratio: 5 / 8;
   transform: translateX(-50%);
   pointer-events: none;
-  filter: drop-shadow(0 2px 2px color-mix(in srgb, var(--river-pill) 60%, transparent));
+  filter: drop-shadow(0 1px 2px color-mix(in srgb, var(--river-pill) 55%, transparent));
 }
 
 .place-stone-body {
@@ -835,6 +866,7 @@
   padding: 4px;
   overflow: hidden auto;
   overscroll-behavior: contain;
+  contain: layout paint;
   scrollbar-width: none;
   pointer-events: auto;
 }
@@ -1907,6 +1939,7 @@
   min-height: 0;
   overflow: hidden auto;
   overscroll-behavior: contain;
+  contain: layout paint;
   padding-right: 2px;
 }
 
@@ -2127,6 +2160,7 @@
   /* On a low map they give way to the folder's own list, and scroll: two and a half short ones are in sight. */
   max-height: max(68px, 40cqh - 184px);
   overflow-y: auto;
+  contain: layout paint;
   margin: 0;
   padding: 0;
   font-size: var(--place-small);
@@ -2256,7 +2290,30 @@
 }
 
 /* It holds where it is when the river's own do. */
-.journey-view[data-ambient]:not([data-ambient="running"]) .place-stone-state
-  .place-stone-state-dot {
+.journey-view[data-ambient]:not([data-ambient="running"]) .place-stone-state .place-stone-state-dot,
+.journey-plane:is([data-filed], [data-roomed], [data-listing])
+  .place-stone-state
+  .place-stone-state-dot,
+.journey-map:has(+ .journey-water-inspector[data-expanded="true"])
+  .place-stone-state
+  .place-stone-state-dot,
+:is(
+    body:has(
+        > [data-slot="dialog-overlay"],
+        > [data-slot="sheet-overlay"],
+        > [data-slot="alert-dialog-overlay"],
+        > * > [data-over-view][aria-modal="true"]
+      )
+      .journey-view,
+    .journey-view:has(
+      > .journey-file-box:not([data-hidden]),
+      > .journey-viewer-backdrop,
+      > .journey-file-workspace,
+      > .journey-action-backdrop
+    )
+  )
+  .place-stone-state
+  .place-stone-state-dot,
+.journey-view[data-ambient="paused"] .place-stone-act-spinner {
   animation-play-state: paused;
 }

@@ -212,7 +212,10 @@ export function FilesPhonePane() {
             <span>{FILES_PHONE_REFRESHING_SENTENCE}</span>
           </div>
         )}
-        <div ref={scrollRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+        <div
+          ref={scrollRef}
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto [contain:layout_paint]"
+        >
           <ReadOnlyRootBrowser
             key={`${readOnly.domain}/${readOnly.drive}`}
             root={readOnly}
@@ -227,7 +230,10 @@ export function FilesPhonePane() {
         </div>
       </div>
     ) : (
-      <div data-slot={FILES_PHONE_PROFILES_SLOT} className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        data-slot={FILES_PHONE_PROFILES_SLOT}
+        className="min-h-0 flex-1 overflow-y-auto [contain:layout_paint]"
+      >
         {readOnlyRoots === null ? (
           <p className="px-4 py-3 text-muted-foreground text-sm">{FILES_READING_SENTENCE}</p>
         ) : readOnlyRoots.length === 0 ? (

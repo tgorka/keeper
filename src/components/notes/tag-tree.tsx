@@ -198,7 +198,11 @@ export function TagTree({ vaultId, driveName }: { vaultId: string | null; driveN
       bodyClassName="flex min-h-0 flex-1 flex-col"
     >
       {driveName && <DriveHeading name={driveName} />}
-      <div aria-label="Tag tree" className="min-h-0 flex-1 overflow-y-auto" role="tree">
+      <div
+        aria-label="Tag tree"
+        className="min-h-0 flex-1 overflow-y-auto [contain:layout_paint]"
+        role="tree"
+      >
         {nodes.map((node, index) => (
           <TagNode
             key={node.path}
