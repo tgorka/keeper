@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { encodeRoomOpen, roomsPlaceVm } from "./rooms";
+import { act, render, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetCoreClientForTest } from "@/lib/core";
+import { publishedStore, showPlaces } from "./published";
+import { encodeRoomOpen, RoomsPlace, roomsPlaceVm } from "./rooms";
 
 const TARGET = { server: "https://hq.example", domain: "alpha" };
 
@@ -103,5 +107,59 @@ describe("roomsPlaceVm", () => {
 
   it("returns null when no domains exist and not loading", () => {
     expect(roomsPlaceVm([], false)).toBeNull();
+  });
+});
+
+describe("RoomsPlace", () => {
+  afterEach(() => {
+    resetCoreClientForTest();
+    showPlaces([]);
+    window.dispatchEvent(new Event("focus"));
+  });
+
+  it("finishes initial discovery under StrictMode when unseen and does not refetch on blur after load", async () => {
+    const calls: string[] = [];
+    const watchStops = vi.fn();
+    resetCoreClientForTest({
+      call: vi.fn(async (op: string) => {
+        calls.push(op);
+        if (op === "app.domains") return { domains: [TARGET] };
+        if (op === "rooms.list") return { rooms: [] };
+        throw new Error(`unexpected op ${op}`);
+      }),
+      watch: vi.fn(() => ({ stop: watchStops })),
+    } as never);
+
+    showPlaces([]);
+    const view = render(
+      <StrictMode>
+        <RoomsPlace />
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      const published = publishedStore.getState().places.find((p) => p.id === "rooms");
+      expect(published?.reading.text).toBe("No rooms");
+    });
+
+    // Making Rooms visible starts watches; blurring tears down watches without re-fetching.
+    const callsBeforeSeen = calls.length;
+    act(() => {
+      showPlaces(["rooms"]);
+    });
+    await waitFor(() => {
+      expect(calls.length).toBeGreaterThan(callsBeforeSeen);
+    });
+    const callsBeforeBlur = calls.length;
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(calls.length).toBe(callsBeforeBlur);
+    expect(watchStops).toHaveBeenCalled();
+
+    view.unmount();
   });
 });

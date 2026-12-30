@@ -25,12 +25,14 @@ import {
   BETWEEN_MS,
   chooseShelf,
   companionLocalEnvironment,
+  companionSaid,
   companionStore,
   companionSwitched,
   lookAtCompanion,
   organizeConversation,
   resetCompanionForTest,
   SHELF_STEP,
+  STATUS_EVERY_MS,
   saveConversation,
   showMoreConversations,
   watchCompanion,
@@ -85,6 +87,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  window.dispatchEvent(new Event("focus"));
   resetCompanionForTest();
   resetCoreClientForTest();
   vi.useRealTimers();
@@ -319,6 +322,421 @@ describe("following", () => {
     waits[0].answer(companionPage(rows(2), { revision: 2, live: false }));
     await later();
     expect(named("companion.status")).toHaveLength(2);
+    stop();
+  });
+
+  it("shares one watcher across overlapping callers and does not re-read status on busy revisions", async () => {
+    await lookAtCompanion();
+    calls.length = 0;
+    const storeUpdates = vi.fn();
+    const unsub = companionStore.subscribe(storeUpdates);
+
+    const stopA = watchCompanion();
+    const stopB = watchCompanion();
+    await later();
+    expect(named("companion.next")).toHaveLength(1);
+
+    // Three busy revision bumps within STATUS_EVERY_MS must not trigger companion.status,
+    // and each answer must update the store only once across both subscribers.
+    for (let rev = 2; rev <= 4; rev += 1) {
+      const updatesBefore = storeUpdates.mock.calls.length;
+      waits[waits.length - 1].answer(companionPage(rows(rev), { revision: rev }));
+      await later(BETWEEN_MS);
+      expect(storeUpdates.mock.calls.length - updatesBefore).toBe(1);
+    }
+    expect(named("companion.status")).toHaveLength(0);
+    expect(named("companion.next")).toHaveLength(4);
+
+    // Releasing one subscriber (even twice — idempotent) keeps the shared runner alive.
+    stopA();
+    stopA();
+    waits[waits.length - 1].answer(companionPage(rows(4), { revision: 5 }));
+    await later(BETWEEN_MS);
+    expect(named("companion.next")).toHaveLength(5);
+
+    // Releasing the last subscriber stops issuing further waits.
+    stopB();
+    waits[waits.length - 1].answer(companionPage(rows(4), { revision: 6 }));
+    await later(STATUS_EVERY_MS);
+    expect(named("companion.next")).toHaveLength(5);
+    unsub();
+  });
+
+  it("preserves identical status and page references to avoid subscriber churn", async () => {
+    await lookAtCompanion();
+    const initialStatus = state().status;
+    const initialActive = state().active;
+    const initialRow0 = initialActive?.rows[0];
+    const updates = vi.fn();
+    const unsub = companionStore.subscribe(updates);
+
+    const stop = watchCompanion();
+    await later();
+    // Returning an identical page after STATUS_EVERY_MS refreshes status, but identical
+    // status and page data must skip store notifications and preserve references.
+    await later(STATUS_EVERY_MS + 100);
+    waits[0].answer(companionPage(rows(2)));
+    await later();
+    expect(named("companion.status")).toHaveLength(2);
+    expect(state().status).toBe(initialStatus);
+    expect(state().active).toBe(initialActive);
+    expect(updates).not.toHaveBeenCalled();
+
+    // Updating only row 1 keeps row 0's exact object reference.
+    await later(BETWEEN_MS);
+    const nextRows = rows(2);
+    nextRows[1] = { ...nextRows[1], title: "Updated thread" };
+    waits[1].answer(companionPage(nextRows, { revision: 2 }));
+    await later();
+    expect(state().active?.rows[0]).toBe(initialRow0);
+    expect(state().active?.rows[1].title).toBe("Updated thread");
+    expect(updates).toHaveBeenCalledTimes(1);
+
+    stop();
+    unsub();
+  });
+
+  it("pauses polling when the window blurs and refreshes immediately on focus", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    expect(named("companion.next")).toHaveLength(1);
+    calls.length = 0;
+
+    // Blur while a wait is in flight: when that wait resolves in the background,
+    // no companion.status or follow-up companion.next may be issued.
+    window.dispatchEvent(new Event("blur"));
+    waits[0].answer(companionPage(rows(3), { revision: 2 }));
+    await later(STATUS_EVERY_MS * 2);
+    expect(named("companion.next")).toHaveLength(0);
+    expect(named("companion.status")).toHaveLength(0);
+
+    // Returning focus refreshes immediately without waiting out a 25s poll, then resumes.
+    answers["companion.threads"] = () => companionPage(rows(4), { revision: 5 });
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(1);
+    expect(named("companion.status")).toHaveLength(1);
+    expect(ids()).toEqual(["t0", "t1", "t2", "t3"]);
+    expect(named("companion.next")).toHaveLength(1);
+    expect(named("companion.next")[0][1]).toMatchObject({ revision: 5 });
+
+    stop();
+  });
+
+  it("starts a fresh wait on focus return even while a pre-blur wait is still open", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    expect(waits).toHaveLength(1);
+    calls.length = 0;
+
+    // Blur while waits[0] (revision 1) is still unresolved, then return focus to a newer revision.
+    window.dispatchEvent(new Event("blur"));
+    answers["companion.threads"] = () => companionPage(rows(4), { revision: 5 });
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(1);
+    expect(named("companion.next")).toHaveLength(1);
+    expect(named("companion.next")[0][1]).toMatchObject({ revision: 5 });
+
+    // Resolving the old pre-blur wait must not regress active state.
+    waits[0].answer(companionPage(rows(2), { revision: 1 }));
+    await later();
+    expect(state().active?.revision).toBe(5);
+    expect(ids()).toEqual(["t0", "t1", "t2", "t3"]);
+
+    stop();
+  });
+
+  it("refreshes a selected non-active shelf on focus return even when the last watcher stopped on blur", async () => {
+    await lookAtCompanion();
+    chooseShelf("settled");
+    await later();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    // Simulate map-only CompanionPlace: window blurs and its useSeen effect releases the last watcher.
+    window.dispatchEvent(new Event("blur"));
+    stop();
+    // Pre-blur wait answering in the background must neither paginate nor mutate store state.
+    waits[0].answer(companionPage(rows(3), { revision: 2, nextCursor: "more" }));
+    await later(5_000);
+    expect(named("companion.threads")).toHaveLength(0);
+    expect(state().active?.revision).toBe(1);
+
+    // Focus returns and CompanionPlace mounts a new watcher: both active and settled shelves refresh.
+    answers["companion.threads"] = (input) =>
+      input.shelf === "settled"
+        ? companionPage([one("settled-new")], { revision: 5 })
+        : companionPage(rows(3), { revision: 5 });
+    window.dispatchEvent(new Event("focus"));
+    const stopAgain = watchCompanion();
+    await later();
+    expect(named("companion.threads").map(([, i]) => i.shelf)).toEqual(["active", "settled"]);
+    expect(state().other?.page?.rows.map((r) => r.id)).toEqual(["settled-new"]);
+
+    stopAgain();
+  });
+
+  it("drops superseded pre-blur waits even when their revision is numerically higher after daemon restart", async () => {
+    answers["companion.threads"] = () => companionPage(rows(2), { revision: 90 });
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    expect(waits).toHaveLength(1);
+    calls.length = 0;
+
+    // Blur while wait[0] (rev 90) is open, daemon restarts at rev 2, and foreground refresh begins.
+    window.dispatchEvent(new Event("blur"));
+    let finishRefresh: (page: ThreadsPageVm) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        finishRefresh = resolve;
+      });
+    window.dispatchEvent(new Event("focus"));
+    await later();
+
+    // Old wait answers with higher revision 91 DURING the foreground refresh -> must be dropped.
+    waits[0].answer(companionPage(rows(5), { revision: 91, nextCursor: "stale" }));
+    await later();
+    expect(state().active?.revision).toBe(90);
+
+    // Foreground refresh lands at restarted revision 2 and stays authoritative.
+    finishRefresh(companionPage(rows(1), { revision: 2 }));
+    await later();
+    expect(state().active?.revision).toBe(2);
+    expect(ids()).toEqual(["t0"]);
+    expect(named("companion.next")).toHaveLength(1);
+    expect(named("companion.next")[0][1]).toMatchObject({ revision: 2 });
+
+    stop();
+  });
+
+  it("enforces STATUS_EVERY_MS during an open wait and ignores stale status after Settings updates", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    // Status timer fires at STATUS_EVERY_MS even while companion.next stays open.
+    let resolveStatus: (s: ReturnType<typeof companionStatus>) => void = () => {};
+    answers["companion.status"] = () =>
+      new Promise((resolve) => {
+        resolveStatus = resolve;
+      });
+    await later(STATUS_EVERY_MS);
+    expect(named("companion.status")).toHaveLength(1);
+
+    // Authoritative Settings update arrives while that status poll is still in flight.
+    companionSaid(companionStatus("not_running"));
+    expect(state().status?.reason).toBe("not_running");
+
+    // Older in-flight status poll resolves "connected" and must not overwrite Settings' newer status.
+    resolveStatus(companionStatus(null));
+    await later();
+    expect(state().status?.reason).toBe("not_running");
+
+    stop();
+  });
+
+  it("backs off failed periodic companion.status polls instead of spinning at 0 ms", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    answers["companion.status"] = () => Promise.reject(UNAVAILABLE);
+    await later(STATUS_EVERY_MS);
+    expect(named("companion.status")).toHaveLength(1);
+
+    // Must wait AGAIN_MS[0] (2s) before retrying, not spin at 0ms.
+    await later(AGAIN_MS[0] - 1);
+    expect(named("companion.status")).toHaveLength(1);
+    await later(1);
+    expect(named("companion.status")).toHaveLength(2);
+
+    // Second failure waits AGAIN_MS[1] (5s).
+    await later(AGAIN_MS[1] - 1);
+    expect(named("companion.status")).toHaveLength(2);
+    await later(1);
+    expect(named("companion.status")).toHaveLength(3);
+
+    stop();
+  });
+
+  it("ignores rejections from a superseded long poll without marking active lost or switching off", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    expect(waits).toHaveLength(1);
+
+    // Foreground action supersedes waits[0] via readActive().
+    answers["companion.threads"] = () => companionPage(rows(3), { revision: 4, live: true });
+    await saveConversation(one("t0"));
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(4);
+
+    // Superseded waits[0] rejects with UNAVAILABLE or OFF -> fresh state must stay intact.
+    waits[0].refuse({ ...UNAVAILABLE, reason: "off", message: "stale off" });
+    await later();
+    expect(state().on).toBe(true);
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(4);
+
+    stop();
+  });
+
+  it("starts a fresh snapshot after repeated blur/focus while an earlier snapshot is still in flight", async () => {
+    await lookAtCompanion();
+    chooseShelf("settled");
+    await later();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    // Blur #1 -> Focus #1 starts a snapshot that remains pending.
+    window.dispatchEvent(new Event("blur"));
+    const pendingThreads: Array<(p: ThreadsPageVm) => void> = [];
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        pendingThreads.push(resolve);
+      });
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(2);
+
+    // Blur #2 -> Focus #2 while Focus #1's snapshot is still pending must launch a fresh generation.
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(4);
+
+    // Resolve Focus #2's settled shelf with newer data and Focus #1's older settled shelf afterwards.
+    pendingThreads[3](companionPage([one("settled-fresh")], { revision: 9 }));
+    pendingThreads[2](companionPage(rows(3), { revision: 9 }));
+    pendingThreads[1](companionPage([one("settled-stale")], { revision: 4 }));
+    pendingThreads[0](companionPage(rows(2), { revision: 4 }));
+    await later();
+    expect(state().other?.page?.rows.map((r) => r.id)).toEqual(["settled-fresh"]);
+    expect(state().active?.revision).toBe(9);
+
+    stop();
+  });
+
+  it("ignores stale rejections from a superseded foreground snapshot and detaches pre-blur status reads", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    // Blur #1 -> Focus #1 starts snapshot #1 and status #1 that both remain pending.
+    window.dispatchEvent(new Event("blur"));
+    const rejectThreads: Array<(err: unknown) => void> = [];
+    const resolveThreads: Array<(p: ThreadsPageVm) => void> = [];
+    const statusResolvers: Array<{
+      resolve: (s: ReturnType<typeof companionStatus>) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    answers["companion.threads"] = () =>
+      new Promise((resolve, reject) => {
+        resolveThreads.push(resolve);
+        rejectThreads.push(reject);
+      });
+    answers["companion.status"] = () =>
+      new Promise((resolve, reject) => {
+        statusResolvers.push({ resolve, reject });
+      });
+
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(1);
+    expect(named("companion.status")).toHaveLength(1);
+
+    // Blur #2 detaches pre-blur status #1 and supersedes snapshot #1; Focus #2 starts fresh calls.
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(2);
+    expect(named("companion.status")).toHaveLength(2);
+
+    // Snapshot #2 and status #2 succeed with live fresh state.
+    resolveThreads[1](companionPage(rows(4), { revision: 12, live: true }));
+    statusResolvers[1].resolve(companionStatus(null));
+    await later();
+    expect(state().on).toBe(true);
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(12);
+
+    // Superseded snapshot #1 and pre-blur status #1 reject with OFF / UNAVAILABLE -> must be ignored.
+    rejectThreads[0]({ ...UNAVAILABLE, reason: "off", message: "stale off" });
+    statusResolvers[0].reject({ ...UNAVAILABLE, reason: "off", message: "stale status off" });
+    await later();
+    expect(state().on).toBe(true);
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(12);
+
+    stop();
+  });
+
+  it("ignores a stale readActive rejection after a newer companion.next already succeeded", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    // Resolve first wait so loop enters rest(BETWEEN_MS) before next wait starts.
+    waits[0].answer(companionPage(rows(2), { revision: 2 }));
+    await later();
+
+    // Start an action-triggered readActive() that remains pending while a newer companion.next starts.
+    let rejectStaleRead: (err: unknown) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((_, reject) => {
+        rejectStaleRead = reject;
+      });
+    const act = organizeConversation(one("t0"), "settle");
+    await later(BETWEEN_MS);
+    expect(waits).toHaveLength(2);
+
+    // Newer companion.next succeeds first and advances activeShown.
+    waits[1].answer(companionPage(rows(3), { revision: 6, live: true }));
+    await later();
+    expect(state().active?.revision).toBe(6);
+    expect(state().active?.live).toBe(true);
+
+    // Older readActive() then rejects with OFF -> must not disable companion or mark active lost.
+    rejectStaleRead({ ...UNAVAILABLE, reason: "off", message: "stale read off" });
+    await act;
+    await later();
+    expect(state().on).toBe(true);
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(6);
+
+    stop();
+  });
+
+  it("cancels in-flight non-active shelf pagination and updates when the window blurs", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+
+    // Start reading the settled shelf; keep its first page pending.
+    let resolveSettledPage1: (p: ThreadsPageVm) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        resolveSettledPage1 = resolve;
+      });
+    chooseShelf("settled");
+    await later();
+    calls.length = 0;
+
+    // Blur invalidates otherTurn: resolving page 1 with nextCursor must neither paginate nor update state.
+    window.dispatchEvent(new Event("blur"));
+    resolveSettledPage1(companionPage([one("settled-bg")], { revision: 3, nextCursor: "page-2" }));
+    await later(5_000);
+    expect(named("companion.threads")).toHaveLength(0);
+    expect(state().other).toBeNull();
+
     stop();
   });
 });

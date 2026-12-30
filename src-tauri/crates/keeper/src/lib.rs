@@ -1584,6 +1584,26 @@ pub fn run_with(mode: Mode) {
             #[cfg(not(desktop))]
             files_phone::begin(app.handle());
 
+            // Seed initial top-level focus state once so a desktop launch onto an
+            // inactive workspace slows idle background `graph.notes` polling
+            // without waiting for a first focus transition.
+            #[cfg(desktop)]
+            {
+                let windows = app.webview_windows();
+                let mut any_error = false;
+                let mut focused = Vec::new();
+                for (label, window) in &windows {
+                    match window.is_focused() {
+                        Ok(true) => focused.push(label.clone()),
+                        Ok(false) => {}
+                        Err(_) => any_error = true,
+                    }
+                }
+                if windows.is_empty() || !any_error || !focused.is_empty() {
+                    keeper_windows::seed_focus(&focused);
+                }
+            }
+
             // Build the vault registry over the drives that hold a `notes`
             // role (119.4), and tap their folders' watcher.
             notes_vault::start(app.handle());
@@ -1621,6 +1641,17 @@ pub fn run_with(mode: Mode) {
         attach_files::heard(window.label(), event);
         // Any window: dictation ends with it, or when it is closed out of sight.
         dictation_ipc::window_event(window.label(), event);
+        // Any window: track top-level focus in the window shell so idle
+        // background subsystems slow down while unfocused and refresh on return.
+        match event {
+            WindowEvent::Focused(focused) => {
+                keeper_windows::note_focus(window.label(), *focused);
+            }
+            WindowEvent::Destroyed => {
+                keeper_windows::note_focus(window.label(), false);
+            }
+            _ => {}
+        }
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
@@ -1646,6 +1677,8 @@ pub fn run_with(mode: Mode) {
                     }
                     if let Err(error) = window.hide() {
                         tracing::warn!(%error, "could not hide main window on close");
+                    } else {
+                        keeper_windows::note_focus(window.label(), false);
                     }
                 }
                 // Keeper back in front is one of the things that clear a
