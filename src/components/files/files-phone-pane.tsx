@@ -74,7 +74,7 @@ function Row({
         type="button"
         data-testid={testId}
         onClick={onPress}
-        className="flex min-h-11 w-full min-w-0 items-center gap-3 px-4 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex min-h-11 w-full min-w-0 items-center gap-3 px-4 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
       >
         <Icon className="size-5 shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -212,10 +212,7 @@ export function FilesPhonePane() {
             <span>{FILES_PHONE_REFRESHING_SENTENCE}</span>
           </div>
         )}
-        <div
-          ref={scrollRef}
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto [contain:layout_paint]"
-        >
+        <div ref={scrollRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
           <ReadOnlyRootBrowser
             key={`${readOnly.domain}/${readOnly.drive}`}
             root={readOnly}

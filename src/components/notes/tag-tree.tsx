@@ -98,7 +98,7 @@ function TagNode({
               <button
                 type="button"
                 aria-label={`Include tag ${node.path}`}
-                className="flex size-6 shrink-0 items-center justify-center rounded-full outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex size-6 shrink-0 items-center justify-center rounded-full outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                 onClick={() => notesFiltersStore.getState().setTagTerm(node.path, "include")}
               >
                 <Plus aria-hidden="true" className="size-3" />

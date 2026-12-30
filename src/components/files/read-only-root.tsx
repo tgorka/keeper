@@ -731,7 +731,7 @@ export function ReadOnlyRootBrowser({
           </WithVersions>
         </div>
       ) : (
-        <div className="flex flex-col gap-1">
+        <div className="flex flex-col gap-1 [contain:layout_paint]">
           {writable && (
             <DriveWriteBar
               drive={root}

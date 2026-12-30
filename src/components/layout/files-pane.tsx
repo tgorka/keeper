@@ -78,7 +78,7 @@ export function FilesPane() {
           <p className="text-muted-foreground text-sm">{FILES_PANE_SUBTITLE}</p>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto [contain:layout_paint]">
+        <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="px-4 py-3">
             {readOnlyRoots === null ? (
               <p className="text-muted-foreground text-sm">{FILES_READING_SENTENCE}</p>

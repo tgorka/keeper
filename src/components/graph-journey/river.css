@@ -442,7 +442,7 @@
   pointer-events: none;
 }
 
-.journey-stone:hover .journey-cutout {
+.journey-stage:not(.journey-plane) .journey-stone:hover .journey-cutout {
   filter: brightness(1.08);
 }
 
@@ -1105,18 +1105,39 @@
 /* Pause decorative background ambience in pure CSS whenever an open file, room, Places list,
  * Connections panel, folder review, drilled settings view, expanded inspector, viewer, or modal
  * dialog/sheet covers or occupies the map, without mutating `data-ambient` (INV-16). */
-.journey-plane:is(
-  [data-filed],
-  [data-roomed],
-  [data-listing],
-  [data-writing],
-  :has(> .journey-stones > .journey-stone-expanded)
-)
-.journey-river-ring,
 .journey-plane:is([data-filed], [data-roomed], [data-listing]) .journey-lamp-glow,
 .journey-view[data-ambient="paused"]
-  :is(.journey-spin, .journey-viewer-ring, .journey-viewer-progress-bar, [data-going]),
-.journey-map:has(+ .journey-water-inspector[data-expanded="true"])
+  :is(
+    .journey-spin,
+    .journey-viewer-ring,
+    .journey-viewer-progress-bar,
+    [data-going],
+    .animate-spin,
+    .motion-safe\:animate-spin
+  ),
+.journey-plane:is(
+    [data-filed],
+    [data-roomed],
+    [data-listing],
+    [data-writing],
+    :has(> .journey-stones > .journey-stone-expanded)
+  )
+  .journey-river-ring,
+:is(
+    body:has(
+        > [data-slot="dialog-overlay"],
+        > [data-slot="sheet-overlay"],
+        > [data-slot="alert-dialog-overlay"],
+        > * > [data-over-view][aria-modal="true"]
+      )
+      .journey-view,
+    .journey-view:has(
+      > .journey-file-box:not([data-hidden]),
+      > .journey-viewer-backdrop,
+      > .journey-action-backdrop,
+      > .journey-relation
+    )
+  )
   :is(
     .journey-lantern-glow,
     .journey-pool-ring,
@@ -1143,20 +1164,14 @@
       > .place-stone-body-drilled
   )
   :is(.journey-lantern-glow, .journey-pool-ring, .journey-leaf, .journey-streak, .journey-glint),
-:is(
-    body:has(
-        > [data-slot="dialog-overlay"],
-        > [data-slot="sheet-overlay"],
-        > [data-slot="alert-dialog-overlay"],
-        > * > [data-over-view][aria-modal="true"]
-      )
-      .journey-view,
-    .journey-view:has(
-      > .journey-file-box:not([data-hidden]),
-      > .journey-viewer-backdrop,
-      > .journey-file-workspace,
-      > .journey-action-backdrop
-    )
+.journey-map:has(
+    + .journey-water-inspector[data-expanded="true"],
+    > .journey-plane
+      > .journey-stones
+      > .place-drawn
+      > .journey-face
+      > .stone-slot
+      > .stone-confirm[aria-modal="true"]
   )
   :is(
     .journey-lantern-glow,

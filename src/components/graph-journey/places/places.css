@@ -757,7 +757,21 @@
 
 /* They hold where they are when every ambient motion here does (`AmbientState`, INV-16). */
 .journey-view[data-ambient]:not([data-ambient="running"]) :is(.place-cloth-sway, .place-dot),
-.journey-map:has(+ .journey-water-inspector[data-expanded="true"])
+:is(
+    body:has(
+        > [data-slot="dialog-overlay"],
+        > [data-slot="sheet-overlay"],
+        > [data-slot="alert-dialog-overlay"],
+        > * > [data-over-view][aria-modal="true"]
+      )
+      .journey-view,
+    .journey-view:has(
+      > .journey-file-box:not([data-hidden]),
+      > .journey-viewer-backdrop,
+      > .journey-action-backdrop,
+      > .journey-relation
+    )
+  )
   :is(.place-cloth-sway, .place-dot),
 .journey-plane:is(
     [data-filed],
@@ -770,20 +784,14 @@
     )
   )
   :is(.place-cloth-sway, .place-dot),
-:is(
-    body:has(
-        > [data-slot="dialog-overlay"],
-        > [data-slot="sheet-overlay"],
-        > [data-slot="alert-dialog-overlay"],
-        > * > [data-over-view][aria-modal="true"]
-      )
-      .journey-view,
-    .journey-view:has(
-      > .journey-file-box:not([data-hidden]),
-      > .journey-viewer-backdrop,
-      > .journey-file-workspace,
-      > .journey-action-backdrop
-    )
+.journey-map:has(
+    + .journey-water-inspector[data-expanded="true"],
+    > .journey-plane
+      > .journey-stones
+      > .place-drawn
+      > .journey-face
+      > .stone-slot
+      > .stone-confirm[aria-modal="true"]
   )
   :is(.place-cloth-sway, .place-dot) {
   animation-play-state: paused;
@@ -2215,7 +2223,7 @@
 
 .place-strip-part:focus-visible {
   outline: 2px solid var(--river-lantern);
-  outline-offset: 1px;
+  outline-offset: -2px;
 }
 
 /* ── Its neighbours on the right bank (story 2) ── */
@@ -2290,12 +2298,12 @@
 }
 
 /* It holds where it is when the river's own do. */
-.journey-view[data-ambient]:not([data-ambient="running"]) .place-stone-state .place-stone-state-dot,
+.journey-view[data-ambient="paused"] .place-stone-act-spinner,
 .journey-plane:is([data-filed], [data-roomed], [data-listing])
-  .place-stone-state
+  .place-stone-state[data-tone="live"]
   .place-stone-state-dot,
-.journey-map:has(+ .journey-water-inspector[data-expanded="true"])
-  .place-stone-state
+.journey-view[data-ambient]:not([data-ambient="running"])
+  .place-stone-state[data-tone="live"]
   .place-stone-state-dot,
 :is(
     body:has(
@@ -2308,12 +2316,22 @@
     .journey-view:has(
       > .journey-file-box:not([data-hidden]),
       > .journey-viewer-backdrop,
-      > .journey-file-workspace,
-      > .journey-action-backdrop
+      > .journey-action-backdrop,
+      > .journey-relation
     )
   )
-  .place-stone-state
+  .place-stone-state[data-tone="live"]
   .place-stone-state-dot,
-.journey-view[data-ambient="paused"] .place-stone-act-spinner {
+.journey-map:has(
+    + .journey-water-inspector[data-expanded="true"],
+    > .journey-plane
+      > .journey-stones
+      > .place-drawn
+      > .journey-face
+      > .stone-slot
+      > .stone-confirm[aria-modal="true"]
+  )
+  .place-stone-state[data-tone="live"]
+  .place-stone-state-dot {
   animation-play-state: paused;
 }
