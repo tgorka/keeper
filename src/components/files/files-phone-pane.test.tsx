@@ -1,6 +1,7 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
+import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { filesTargetStore, showEntryInFiles } from "@/lib/stores/files-target";
 
@@ -12,11 +13,18 @@ const filesReadonlyList = vi.fn(
 );
 const filesReadonlyGet = vi.fn(async (_domain: string, _entryId: string): Promise<void> => {});
 const filesPhoneRound = vi.fn(async (): Promise<string[]> => []);
+const heard = new Map<string, () => void>();
 const filesRoles = vi.fn(
   async (_domain: string, _drive: string): Promise<Record<string, string>> => ({}),
 );
 const syncBrowse = vi.fn();
 
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (event: string, told: () => void) => {
+    heard.set(event, told);
+    return () => heard.delete(event);
+  },
+}));
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
   return {
@@ -376,5 +384,44 @@ describe("Files on the phone — keeper-files drive and foreground round (119.5)
     await waitFor(() => expect(filesPhoneRound).toHaveBeenCalledTimes(1));
     expect(await screen.findByRole("alert")).toHaveTextContent(sentence);
     await waitFor(() => expect(filesReadonlyRoots.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("says in the ordinary tone what waits, and no longer than it does", async () => {
+    capabilitiesStore.getState().applySnapshot(PHONE);
+    seedWritableDrive();
+    const why = "Waiting for the network. It stays here and goes up when keeper is back online.";
+    const listing = filesReadonlyList.getMockImplementation();
+    let waits = true;
+    filesReadonlyList.mockImplementation(async (...asked) => {
+      const answer = await (listing as NonNullable<typeof listing>)(...asked);
+      const problems = waits
+        ? [{ path: "notes/a.md", escaped: null, problem: "waitingForNetwork", sentence: why }]
+        : [];
+      const writeBack = {
+        domain: answer.domain,
+        drive: answer.drive,
+        warning: null,
+        error: null,
+        problems,
+        settling: [],
+        uploading: null,
+        conflicts: [],
+      } as DriveCardVm["writeBack"];
+      return { ...answer, card: { ...answer.card, writeBack } };
+    });
+
+    render(<FilesPhonePane />);
+    fireEvent.click(
+      await screen.findByTestId(`${FILES_PHONE_READ_ONLY_ROW_TESTID}-fixture-tgdrive`),
+    );
+    expect(await screen.findByText(why, { selector: "[role=status]" })).toBeVisible();
+    expect(screen.getByText("1 waiting")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // It was sent by a round that nobody pressed for.
+    waits = false;
+    act(() => heard.get("keeper://files-cards-changed")?.());
+    await waitFor(() => expect(screen.queryByText(why)).toBeNull());
+    expect(screen.queryByText("1 waiting")).toBeNull();
   });
 });
