@@ -1246,6 +1246,7 @@ async fn read_vault(
     state: &mut ReconcilerState,
     progress: &watch::Sender<NoteIndexProgressVm>,
 ) -> u32 {
+    let cold_pending = crate::notes_nodes::cold_pending_snapshot(vault);
     let (cached, mut kept) = load_cache(vault);
     let inodes: HashMap<u64, IndexEntry> = cached
         .iter()
@@ -1305,21 +1306,23 @@ async fn read_vault(
         .chain(parsed)
         .map(|(entry, filed)| (entry.path.clone(), (entry, filed)))
         .collect();
-    // Reconcile pending local edits/moves/drafts whose files were deleted offline
-    // while keeper was stopped (confirmed `NotFound` only, after rename detection).
+    // Reconcile persisted pending edits/moves/drafts whose files were deleted offline
+    // while keeper was stopped (confirmed `NotFound` only, after rename detection,
+    // validated against the pre-scan `cold_pending` snapshot so concurrent creations
+    // or edits during startup are never erased).
     if walk_ok && std::fs::read_dir(&vault.root).is_ok() {
-        let mut confirmed_removed = Vec::new();
-        for rel in crate::notes_nodes::pending_paths(vault) {
-            if !state.filed.contains_key(&rel)
-                && contained(vault, &rel).ok().is_some_and(|path| {
+        let mut missing = HashSet::new();
+        for rel in cold_pending.paths() {
+            if !state.filed.contains_key(rel)
+                && contained(vault, rel).ok().is_some_and(|path| {
                     std::fs::symlink_metadata(path)
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 })
             {
-                confirmed_removed.push(rel);
+                missing.insert(rel.clone());
             }
         }
-        crate::notes_nodes::gone_many(vault, &confirmed_removed);
+        crate::notes_nodes::reconcile_cold_missing(vault, &cold_pending, &missing);
     }
     crate::notes_nodes::keep_due(vault);
     crate::notes_nodes::take_stirred(vault);

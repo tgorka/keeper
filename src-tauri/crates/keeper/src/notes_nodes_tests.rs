@@ -1749,4 +1749,34 @@ async fn offline_deletion_of_pending_edits_reconciles_on_cold_start() {
         notes_nodes::pending_paths(&vault).is_empty(),
         "cleaned DUE_FILE must remain empty across a subsequent restart"
     );
+
+    // An in-progress `write_bare()` creation registered before the file hits disk must
+    // NOT be erased by a concurrent cold-start vault scan (`w.bench.start()`).
+    let creating_id = "01JF0000000000000000000095";
+    notes_nodes::made(
+        &vault,
+        node_facts::MadeNote {
+            id: creating_id.to_owned(),
+            path: "in-flight.md".to_owned(),
+            title: "Brand New Title".to_owned(),
+            description: Some("Only lives in made".to_owned()),
+            tags: vec!["keep".to_owned()],
+            captured: false,
+            from_template: None,
+            from_template_id: None,
+            held: None,
+            blank: None,
+            of: None,
+            entry: None,
+            told: None,
+        },
+    );
+    w.bench.start().await;
+    let shown = notes_nodes::facts(&vault, "in-flight.md").expect("in-flight made preserved");
+    assert_eq!(shown.called.as_deref(), Some(creating_id));
+    assert_eq!(
+        shown.node.as_ref().map(|n| n.title.as_str()),
+        Some("Brand New Title")
+    );
+    notes_nodes::made_is(&vault, creating_id, true);
 }
