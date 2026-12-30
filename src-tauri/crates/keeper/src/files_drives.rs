@@ -260,6 +260,39 @@ pub(crate) fn held() -> Vec<HeldDrive> {
     held_now().drives
 }
 
+/// Every linked domain's drives with a folder on this device, matching keeperd's
+/// `keeper_daemon::window::drives::held_drives` and [`are_listed`]: a domain that
+/// has not been linked in this run is not open yet.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn held_linked() -> Vec<HeldDrive> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return daemon::keeperds::drives();
+    }
+    let Some(hq) = crate::hq_ipc::service() else {
+        return Vec::new();
+    };
+    let names: Vec<String> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let mut out = Vec::new();
+    for domain in names {
+        let listed = crate::files_readonly_ipc::open_linked_cached(&hq, &domain)
+            .and_then(|files| held_in(&files, &domain).map_err(|error| error.to_string()));
+        match listed {
+            Ok(drives) => out.extend(drives),
+            Err(error) => {
+                tracing::debug!(%domain, %error, "files: linked drives not listed");
+            }
+        }
+    }
+    out
+}
+
 /// [`HeldNow`] of the process's agents server, or of keeperd's drives.
 pub(crate) fn held_now() -> HeldNow {
     let all = |drives| HeldNow {
@@ -329,7 +362,7 @@ pub(crate) fn held_now_of(hq: &keeper_hq_client::Hq) -> HeldNow {
     now
 }
 
-/// Whether [`held`] names every drive there is here, or some may only not be open yet
+/// Whether [`held_linked`] names every drive there is here, or some may only not be open yet
 /// (`keeper_daemon::window::drives::are_all`): keeper has just started, or the agents server
 /// is out of reach. Ask this before the drives.
 #[cfg(desktop)]
@@ -359,6 +392,12 @@ pub(crate) fn opener(domain: &str) -> Arc<dyn Fn() -> Result<Files, String> + Se
 /// The held drive whose id is `id` (`files-<hex>`).
 pub(crate) fn by_id(id: &str) -> Option<HeldDrive> {
     held().into_iter().find(|held| held.id() == id)
+}
+
+/// The linked held drive whose id is `id` (`files-<hex>`).
+#[cfg(desktop)]
+pub(crate) fn linked_by_id(id: &str) -> Option<HeldDrive> {
+    held_linked().into_iter().find(|held| held.id() == id)
 }
 
 /// Resolve `root_id` to a [`DriveFolder`] for the sessions runtime.

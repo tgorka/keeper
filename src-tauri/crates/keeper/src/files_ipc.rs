@@ -527,6 +527,7 @@ pub fn spawn_round_driver(changed: impl Fn() + Send + 'static) -> bool {
     }
     tauri::async_runtime::spawn(async move {
         let mut held = None;
+        let mut linked = None;
         loop {
             tokio::time::sleep(ROUND_POLL).await;
             let Some(hq) = crate::hq_ipc::service() else {
@@ -562,13 +563,24 @@ pub fn spawn_round_driver(changed: impl Fn() + Send + 'static) -> bool {
             }
             // A role follows its folder when that is moved on another device
             // (D-100), and what reads the drive by its roles looks again, as it
-            // does when the background service names other drives.
-            let now = tauri::async_runtime::spawn_blocking(crate::files_drives::held).await;
-            if let Ok(now) = now {
-                if are_others(held.as_deref(), &now) {
+            // does when the background service names other drives. Track linked
+            // drives separately too so recordings notice when an offline drive
+            // links in this run.
+            let now = tauri::async_runtime::spawn_blocking(|| {
+                (
+                    crate::files_drives::held(),
+                    crate::files_drives::held_linked(),
+                )
+            })
+            .await;
+            if let Ok((now_held, now_linked)) = now {
+                if are_others(held.as_deref(), &now_held)
+                    || are_others(linked.as_deref(), &now_linked)
+                {
                     changed();
                 }
-                held = Some(now);
+                held = Some(now_held);
+                linked = Some(now_linked);
             }
         }
     });

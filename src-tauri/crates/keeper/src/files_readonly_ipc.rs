@@ -223,6 +223,14 @@ pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
         .or_else(|error| open_unlinked(hq, domain, false).ok_or(error))
 }
 
+/// `domain` as a reader of what this device holds once its domain is linked in
+/// this run (keeperd's `ports::open_files_with`, without transfer or
+/// subscription).
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn open_linked_cached(service: &Hq, domain: &str) -> Result<Files, String> {
+    build(service, domain, false).map(|(_, files)| files)
+}
+
 /// `domain` as this device holds it, linked or not: no transfer, no
 /// subscription (keeperd's `ports::open_files_here`).
 pub(crate) fn open_here(hq: &Hq, domain: &str) -> Result<Files, String> {
