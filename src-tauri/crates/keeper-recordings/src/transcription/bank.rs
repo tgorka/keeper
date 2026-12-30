@@ -784,28 +784,42 @@ impl Bank {
         }
         // Also sweep any stray files on disk under `clips/<fid>/` or
         // `embeddings/<model>/<fid>/` (for instance files synced back after a
-        // prior tombstone that `Bank::load` ignored). Never follow symlinks.
+        // prior tombstone that `Bank::load` ignored). Never follow symlinks and
+        // fail closed on non-NotFound I/O errors (`INV-5`).
         for fid in &ids {
             if !is_plain_segment(fid) {
                 continue;
             }
-            for rel in list_plain_files_under(&self.root, &format!("{CLIPS_DIR}/{fid}")) {
+            for rel in list_plain_files_under(&self.root, &format!("{CLIPS_DIR}/{fid}"))? {
                 add_delete(rel);
             }
             let emb_root = self.root.join(EMBEDDINGS_DIR);
-            if std::fs::symlink_metadata(&emb_root)
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-            {
-                if let Ok(models) = std::fs::read_dir(&emb_root) {
-                    for entry in models.flatten() {
+            match std::fs::symlink_metadata(&emb_root) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    let models = std::fs::read_dir(&emb_root).map_err(|error| BankError::Io {
+                        path: EMBEDDINGS_DIR.to_owned(),
+                        message: error.to_string(),
+                    })?;
+                    for entry in models {
+                        let entry = entry.map_err(|error| BankError::Io {
+                            path: EMBEDDINGS_DIR.to_owned(),
+                            message: error.to_string(),
+                        })?;
                         let Ok(model_name) = entry.file_name().into_string() else {
                             continue;
                         };
                         if !is_plain_segment(&model_name) || model_name.starts_with('.') {
                             continue;
                         }
-                        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                            continue;
+                        let meta = match std::fs::symlink_metadata(entry.path()) {
+                            Ok(meta) => meta,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => {
+                                return Err(BankError::Io {
+                                    path: format!("{EMBEDDINGS_DIR}/{model_name}"),
+                                    message: error.to_string(),
+                                });
+                            }
                         };
                         if meta.file_type().is_symlink() || !meta.is_dir() {
                             continue;
@@ -813,10 +827,18 @@ impl Bank {
                         for rel in list_plain_files_under(
                             &self.root,
                             &format!("{EMBEDDINGS_DIR}/{model_name}/{fid}"),
-                        ) {
+                        )? {
                             add_delete(rel);
                         }
                     }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(BankError::Io {
+                        path: EMBEDDINGS_DIR.to_owned(),
+                        message: error.to_string(),
+                    });
                 }
             }
         }
@@ -1538,12 +1560,25 @@ fn read_json_dir<T: DeserializeOwned>(
     warnings: &mut Vec<String>,
     newer: &mut HashSet<String>,
 ) -> Vec<(String, T)> {
-    let dir = root.join(rel_dir);
+    // Walk `rel_dir` segment by segment beneath `root` without following any symlink.
+    let mut dir = root.to_path_buf();
+    for segment in rel_dir.split('/') {
+        dir.push(segment);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(_) => return Vec::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                warnings.push(format!("{} could not be listed: {error}", dir.display()));
+                return Vec::new();
+            }
+        }
+    }
     list_files(&dir, "json", warnings)
         .into_iter()
         .filter_map(|(stem, file)| {
             let path = dir.join(&file);
-            let parsed = std::fs::read(&path)
+            let parsed = read_regular_bytes_nofollow(&path)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| {
                     serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -1601,29 +1636,55 @@ fn list_dirs(dir: &Path, warnings: &mut Vec<String>) -> Vec<String> {
 }
 
 /// List non-symlink, non-hidden regular files directly inside `<root>/<rel_dir>`
-/// as `root`-relative `/`-separated paths. Never follows symlinks.
-fn list_plain_files_under(root: &Path, rel_dir: &str) -> Vec<String> {
+/// as `root`-relative `/`-separated paths. Never follows symlinks and fails
+/// closed on non-NotFound I/O errors.
+fn list_plain_files_under(root: &Path, rel_dir: &str) -> Result<Vec<String>, BankError> {
     let mut dir = root.to_path_buf();
     for segment in rel_dir.split('/') {
         dir.push(segment);
         match std::fs::symlink_metadata(&dir) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-            _ => return Vec::new(),
+            Ok(_) => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(BankError::Io {
+                    path: rel_dir.to_owned(),
+                    message: error.to_string(),
+                });
+            }
         }
     }
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(BankError::Io {
+                path: rel_dir.to_owned(),
+                message: error.to_string(),
+            });
+        }
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|error| BankError::Io {
+            path: rel_dir.to_owned(),
+            message: error.to_string(),
+        })?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         if !is_plain_segment(&name) || name.starts_with('.') {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(BankError::Io {
+                    path: format!("{rel_dir}/{name}"),
+                    message: error.to_string(),
+                });
+            }
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
@@ -1631,17 +1692,60 @@ fn list_plain_files_under(root: &Path, rel_dir: &str) -> Vec<String> {
         out.push(format!("{rel_dir}/{name}"));
     }
     out.sort();
-    out
+    Ok(out)
+}
+
+fn read_regular_bytes_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let flags = i32::try_from(flags.bits())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        options.custom_flags(flags);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn read_entries(dir: &Path, warnings: &mut Vec<String>) -> Vec<(String, bool)> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => return Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            warnings.push(format!("{} could not be listed: {error}", dir.display()));
+            return Vec::new();
+        }
+    }
     match std::fs::read_dir(dir) {
         Ok(entries) => entries
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
-                let is_dir = entry.file_type().ok()?.is_dir();
-                Some((name, is_dir))
+                let ft = entry.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                if ft.is_dir() {
+                    Some((name, true))
+                } else if ft.is_file() {
+                    Some((name, false))
+                } else {
+                    None
+                }
             })
             .collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),

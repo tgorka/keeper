@@ -17,6 +17,8 @@ use super::model::{MatchStatus, Transcript};
 
 /// Maximum contact markdown page size read from disk (1 MiB).
 const MAX_CONTACT_BYTES: u64 = 1024 * 1024;
+/// Maximum transcript JSON size read from disk during profile scans (32 MiB).
+const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Privacy-safe summary of a person's voice-bank footprint (no raw audio bytes
 /// and no embedding floats — `INV-1`).
@@ -96,6 +98,13 @@ pub fn person_profile(
         )));
     }
     let bank_root = resolve_no_symlink_subpath(&canonical_drive, voices_subfolder, "voices")?;
+    if let Ok(meta) = std::fs::symlink_metadata(&bank_root) {
+        if !meta.is_dir() {
+            return Err(ProfileError::Path(format!(
+                "voices path is not a directory: {voices_subfolder}"
+            )));
+        }
+    }
 
     let bank = Bank::load(&bank_root);
     let person = bank
@@ -148,16 +157,39 @@ pub fn person_profile(
 
 fn load_linked_contact(canonical_drive: &Path, rel_path: &str) -> Option<ContactPage> {
     let target = resolve_no_symlink_subpath(canonical_drive, rel_path, "contact").ok()?;
-    let meta = std::fs::symlink_metadata(&target).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONTACT_BYTES {
-        return None;
-    }
     let stem = target
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".md"))?;
-    let raw = std::fs::read_to_string(&target).ok()?;
+    let raw = read_regular_string_bounded(&target, MAX_CONTACT_BYTES)?;
     parse_contact_page(rel_path, stem, &raw)
+}
+
+fn read_regular_string_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let flags = i32::try_from(flags.bits()).ok()?;
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn scan_appearances(
@@ -165,6 +197,7 @@ fn scan_appearances(
     bank_root: &Path,
     person_ids: &HashSet<String>,
 ) -> Result<Vec<RecordingAppearance>, ProfileError> {
+    let canonical_bank = bank_root.canonicalize().ok();
     let mut appearances = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(canonical_drive.to_path_buf(), String::new())];
     while let Some((dir, rel_prefix)) = stack.pop() {
@@ -197,7 +230,11 @@ fn scan_appearances(
                 format!("{rel_prefix}/{name}")
             };
             if meta.is_dir() {
-                if path == bank_root {
+                if path == bank_root
+                    || canonical_bank
+                        .as_ref()
+                        .is_some_and(|cb| path.canonicalize().ok().as_ref() == Some(cb))
+                {
                     continue;
                 }
                 stack.push((path, rel_path));
@@ -207,7 +244,7 @@ fn scan_appearances(
             {
                 continue;
             }
-            let Ok(raw) = std::fs::read_to_string(&path) else {
+            let Some(raw) = read_regular_string_bounded(&path, MAX_TRANSCRIPT_BYTES) else {
                 continue;
             };
             let Ok(transcript) = Transcript::from_json(&raw) else {
@@ -219,10 +256,13 @@ fn scan_appearances(
         }
     }
 
-    // Newest recording first, tie-broken deterministically by path.
+    // Newest recording first by parsed RFC 3339 instant (valid timestamps before
+    // unparseable strings), tie-broken deterministically by raw timestamp then path.
     appearances.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
+        let a_ms = keeper_paths::epoch_ms_from_rfc3339(&a.created_at);
+        let b_ms = keeper_paths::epoch_ms_from_rfc3339(&b.created_at);
+        b_ms.cmp(&a_ms)
+            .then_with(|| b.created_at.cmp(&a.created_at))
             .then_with(|| a.transcript_path.cmp(&b.transcript_path))
     });
     Ok(appearances)
@@ -233,13 +273,25 @@ fn appearance_in(
     rel_path: &str,
     person_ids: &HashSet<String>,
 ) -> Option<RecordingAppearance> {
+    let spoken_speakers: HashSet<&str> = transcript
+        .utterances
+        .iter()
+        .map(|u| u.speaker.as_str())
+        .collect();
+
     let mut speaker_ids: HashSet<&str> = HashSet::new();
     let mut best_status: Option<MatchStatus> = None;
     for speaker in &transcript.speakers {
-        let matches = speaker
-            .person_id
-            .as_deref()
-            .is_some_and(|id| person_ids.contains(id));
+        let assigned = matches!(
+            speaker.status,
+            MatchStatus::Confirmed | MatchStatus::Me | MatchStatus::Auto
+        );
+        let matches = assigned
+            && speaker
+                .person_id
+                .as_deref()
+                .is_some_and(|id| person_ids.contains(id))
+            && spoken_speakers.contains(speaker.id.as_str());
         if matches {
             speaker_ids.insert(speaker.id.as_str());
             best_status = Some(match best_status {
@@ -251,20 +303,54 @@ fn appearance_in(
     let match_status = best_status?;
 
     let mut utterance_count = 0usize;
-    let mut raw_seconds = 0.0f64;
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
     for utterance in &transcript.utterances {
         if speaker_ids.contains(utterance.speaker.as_str()) {
             utterance_count += 1;
-            let span = utterance.end - utterance.start;
-            if span.is_finite() && span > 0.0 {
-                raw_seconds += span;
+            if utterance.start.is_finite()
+                && utterance.end.is_finite()
+                && utterance.end > utterance.start
+            {
+                intervals.push((utterance.start, utterance.end));
             }
         }
     }
     if utterance_count == 0 {
         return None;
     }
-    let speaking_seconds = (raw_seconds * 1000.0).round() / 1000.0;
+
+    // Merge overlapping intervals so concurrent tracks/edits are never double-counted.
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut raw_seconds = 0.0f64;
+    let mut current: Option<(f64, f64)> = None;
+    for (start, end) in intervals {
+        match current {
+            Some((cur_start, cur_end)) if start <= cur_end => {
+                current = Some((cur_start, cur_end.max(end)));
+            }
+            Some((cur_start, cur_end)) => {
+                let span = cur_end - cur_start;
+                if span.is_finite() && (raw_seconds + span).is_finite() {
+                    raw_seconds += span;
+                }
+                current = Some((start, end));
+            }
+            None => current = Some((start, end)),
+        }
+    }
+    if let Some((cur_start, cur_end)) = current {
+        let span = cur_end - cur_start;
+        if span.is_finite() && (raw_seconds + span).is_finite() {
+            raw_seconds += span;
+        }
+    }
+    let speaking_seconds = if !raw_seconds.is_finite() {
+        0.0
+    } else if (raw_seconds * 1000.0).is_finite() {
+        (raw_seconds * 1000.0).round() / 1000.0
+    } else {
+        raw_seconds.round()
+    };
 
     Some(RecordingAppearance {
         transcript_path: rel_path.to_owned(),
@@ -563,14 +649,15 @@ mod tests {
         );
         assert_eq!(by_id.appearances[1].match_status, MatchStatus::Auto);
 
-        // Privacy boundary check (`INV-1`, `INV-6`): ZERO utterance text, ZERO embedding floats,
-        // ZERO audio bytes anywhere in serialized JSON.
+        // Privacy boundary check (`INV-1`, `INV-6`): ZERO utterance text, ZERO contact note body,
+        // ZERO embedding floats, ZERO audio bytes anywhere in serialized JSON.
         let serialized = serde_json::to_string(&by_id).expect("serialize");
         for forbidden in [
             "secret",
             "confidential",
             "alpha",
             "beta",
+            "Private note body",
             "0.12345",
             "0.98765",
             "0.54321",
@@ -602,5 +689,111 @@ mod tests {
             ),
             Err(ProfileError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn person_profile_edge_cases_offsets_overlaps_symlinks_and_read_only() {
+        let drive = tempfile::tempdir().expect("drive");
+        let outside = tempfile::tempdir().expect("outside");
+        let bank_root = drive.path().join("70-comms/voices");
+        let bank = Bank::load(&bank_root);
+        let (ada, p1) = bank.create_person("Ada").expect("create");
+        execute_bank_plan(&bank_root, &p1).expect("exec");
+
+        // Regular file as voices_subfolder is rejected cleanly.
+        std::fs::write(drive.path().join("not-a-dir"), "x").expect("write file");
+        assert!(matches!(
+            person_profile(drive.path(), "not-a-dir", &ada.id),
+            Err(ProfileError::Path(_))
+        ));
+
+        // Symlinked bank person JSON pointing outside drive is ignored by Bank::load.
+        let outside_person = outside.path().join("01SYMPERSON.json");
+        std::fs::write(
+            &outside_person,
+            r#"{"version":1,"id":"01SYMPERSON","name":"Escaped","aliases":[],"isSelf":false,"updatedAt":"2026-12-20T00:00:00Z"}"#,
+        )
+        .expect("outside person");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_person, bank_root.join("people/01SYMPERSON.json"))
+                .expect("symlink person");
+            assert!(matches!(
+                person_profile(drive.path(), "70-comms/voices", "01SYMPERSON"),
+                Err(ProfileError::NotFound(_))
+            ));
+        }
+
+        // Mixed timezone offsets: `12:30:00Z` is 27 minutes NEWER than `14:03:07+02:00` (12:03:07Z).
+        // Also tests lineless Confirmed + speaking Auto (must report Auto, NOT Confirmed),
+        // overlapping utterances (must merge [0,3] + [1,4] = 4.0s, not 6.0s), and extreme finite
+        // spans (must serialize valid JSON, never `null`).
+        let d_utc = drive.path().join("40-media/utc-newer");
+        std::fs::create_dir_all(&d_utc).expect("mkdir utc");
+        let mut t_utc = make_transcript("hello there", "2026-10-20T12:30:00Z", vec![0.1, 0.2]);
+        t_utc.speakers[0].person_id = Some(ada.id.clone());
+        t_utc.speakers[0].name = Some("Ada".to_owned());
+        t_utc.speakers[0].status = MatchStatus::Auto;
+        // Lineless Confirmed speaker for the same person must NOT upgrade Auto -> Confirmed.
+        t_utc.speakers.push(crate::transcription::model::Speaker {
+            id: "S9".to_owned(),
+            origin: TrackOrigin::System,
+            person_id: Some(ada.id.clone()),
+            name: Some("Ada".to_owned()),
+            status: MatchStatus::Confirmed,
+            score: None,
+            candidates: Vec::new(),
+            embedding: None,
+            clip: None,
+        });
+        // Two overlapping utterances [0.0, 3.0] and [1.0, 4.0] => merged 4.0s (not 6.0s).
+        t_utc.utterances[0].start = 0.0;
+        t_utc.utterances[0].end = 3.0;
+        let mut overlap = t_utc.utterances[0].clone();
+        overlap.id = "u2".to_owned();
+        overlap.start = 1.0;
+        overlap.end = 4.0;
+        t_utc.utterances.push(overlap);
+        std::fs::write(d_utc.join("transcript.json"), t_utc.to_json().expect("j"))
+            .expect("write utc");
+
+        let d_off = drive.path().join("40-media/offset-older");
+        std::fs::create_dir_all(&d_off).expect("mkdir off");
+        let mut t_off =
+            make_transcript("earlier call", "2026-10-20T14:03:07+02:00", vec![0.3, 0.4]);
+        t_off.speakers[0].person_id = Some(ada.id.clone());
+        t_off.speakers[0].name = Some("Ada".to_owned());
+        t_off.speakers[0].status = MatchStatus::Me;
+        t_off.utterances[0].start = 0.0;
+        t_off.utterances[0].end = 1e306;
+        std::fs::write(d_off.join("transcript.json"), t_off.to_json().expect("j"))
+            .expect("write off");
+
+        // Bogus Suggested speaker carrying person_id must NOT appear.
+        let d_sug = drive.path().join("40-media/bogus-suggested");
+        std::fs::create_dir_all(&d_sug).expect("mkdir sug");
+        let mut t_sug = make_transcript("maybe", "2026-10-21T00:00:00Z", vec![0.5, 0.5]);
+        t_sug.speakers[0].person_id = Some(ada.id.clone());
+        t_sug.speakers[0].status = MatchStatus::Suggested;
+        std::fs::write(d_sug.join("transcript.json"), t_sug.to_json().expect("j"))
+            .expect("write sug");
+
+        let prof = person_profile(drive.path(), "70-comms/voices", &ada.id).expect("profile");
+        assert_eq!(prof.appearances.len(), 2);
+        assert_eq!(
+            prof.appearances[0].transcript_path,
+            "40-media/utc-newer/transcript.json"
+        );
+        assert_eq!(prof.appearances[0].match_status, MatchStatus::Auto);
+        assert_eq!(prof.appearances[0].utterance_count, 2);
+        assert_eq!(prof.appearances[0].speaking_seconds, 4.0);
+        assert_eq!(
+            prof.appearances[1].transcript_path,
+            "40-media/offset-older/transcript.json"
+        );
+        assert_eq!(prof.appearances[1].match_status, MatchStatus::Me);
+        let roundtrip: PersonProfile =
+            serde_json::from_str(&serde_json::to_string(&prof).expect("json")).expect("roundtrip");
+        assert_eq!(roundtrip, prof);
     }
 }

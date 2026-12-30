@@ -1306,10 +1306,16 @@ fn re_embed_bank(
             }
         };
         job.check()?;
-        match plan
-            .map_err(|error| error.to_string())
-            .and_then(|plan| execute_plan(root, &only_absent(root, plan)))
-        {
+        let write_result = {
+            let _writing = lock(&TRANSCRIPT_WRITES);
+            let fresh_bank = Bank::load(root);
+            if fresh_bank.person(&person).is_none() {
+                continue;
+            }
+            plan.map_err(|error| error.to_string())
+                .and_then(|plan| execute_plan(root, &only_absent(root, plan)))
+        };
+        match write_result {
             Ok(()) => wrote = true,
             Err(error) => {
                 tracing::warn!(%rel, %error, "transcription: a bank embedding was not stored");
@@ -1428,7 +1434,14 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
     }) {
         return Err(Stop::GaveWay);
     }
-    finish(job, &plan.out_json, &plan.out_md, &transcript, parts)?;
+    let transcript = finish_with_bank(
+        job,
+        &plan.out_json,
+        &plan.out_md,
+        &transcript,
+        parts,
+        drive.as_ref().map(|d| d.root.as_path()),
+    )?;
     if let Some(Heard { id: Some(id), .. }) = &from_elsewhere {
         let json = transcript.to_json().map_err(|error| error.to_string())?;
         let files = [
@@ -1475,6 +1488,7 @@ impl Heard {
 
 /// The job's last step. A job cancelled by now writes nothing, so a
 /// cancelled "Transcribe again" keeps the transcript it would have replaced.
+#[cfg_attr(not(test), allow(dead_code))]
 fn finish(
     job: &Job,
     json: &Path,
@@ -1482,9 +1496,20 @@ fn finish(
     transcript: &Transcript,
     parts: u32,
 ) -> Result<(), Stop> {
+    finish_with_bank(job, json, md, transcript, parts, None).map(|_| ())
+}
+
+fn finish_with_bank(
+    job: &Job,
+    json: &Path,
+    md: &Path,
+    transcript: &Transcript,
+    parts: u32,
+    bank_root: Option<&Path>,
+) -> Result<Transcript, Stop> {
     job.check()?;
     job.report(TranscriptionPhase::Writing, parts, parts, None, None);
-    write_fresh_transcript(json, md, transcript, job.replace)
+    write_fresh_transcript_for_bank(json, md, transcript, job.replace, bank_root)
 }
 
 /// A job's write, under [`TRANSCRIPT_WRITES`]. A plain job writes only if
@@ -1492,12 +1517,23 @@ fn finish(
 /// at the job's start is minutes old by now. A `replace` job deletes the old
 /// transcript and its markdown here, at the write and not at the start, so a
 /// job that fails or is cancelled on the way leaves the old one in place.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_fresh_transcript(
     json: &Path,
     md: &Path,
     transcript: &Transcript,
     replace: bool,
 ) -> Result<(), Stop> {
+    write_fresh_transcript_for_bank(json, md, transcript, replace, None).map(|_| ())
+}
+
+fn write_fresh_transcript_for_bank(
+    json: &Path,
+    md: &Path,
+    transcript: &Transcript,
+    replace: bool,
+    bank_root: Option<&Path>,
+) -> Result<Transcript, Stop> {
     let _writing = lock(&TRANSCRIPT_WRITES);
     if replace {
         for old in [json, md] {
@@ -1515,7 +1551,33 @@ fn write_fresh_transcript(
     } else {
         refuse_overwrite(json)?;
     }
-    write_transcript(json, md, transcript).map_err(Stop::Failed)
+    // Re-check bank tombstones under `TRANSCRIPT_WRITES` so a job that started
+    // before `voices_person_delete` never re-injects a just-forgotten person's
+    // identity or voice vector (`INV-5`).
+    let mut final_transcript = transcript.clone();
+    if let Some(root) = bank_root {
+        let fresh_bank = Bank::load(root);
+        let mut forgotten: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for tombstone in &fresh_bank.tombstones {
+            if tombstone.merged_into.is_none() {
+                forgotten.extend(fresh_bank.ids_for_forget(&tombstone.id));
+            }
+        }
+        if !forgotten.is_empty() {
+            let id_refs: std::collections::HashSet<&str> =
+                forgotten.iter().map(String::as_str).collect();
+            if let Some((scrubbed, _)) =
+                keeper_recordings::transcription::forget_person_in_transcript(
+                    final_transcript.clone(),
+                    &id_refs,
+                )
+            {
+                final_transcript = scrubbed;
+            }
+        }
+    }
+    write_transcript(json, md, &final_transcript).map_err(Stop::Failed)?;
+    Ok(final_transcript)
 }
 
 /// The after-recording hook (AD-348), from `RecordingSink::finalize`: when
@@ -2025,6 +2087,11 @@ fn commit_assignment(
     plan: &BankPlan,
 ) -> Result<Transcript, IpcError> {
     let _writing = lock(&TRANSCRIPT_WRITES);
+    // Refuse if `person` was tombstoned while the clip was being cut (`INV-5`).
+    let fresh_bank = Bank::load(bank_root);
+    if fresh_bank.tombstones.iter().any(|t| t.id == person.id) {
+        return Err(refused("This person was forgotten."));
+    }
     let fresh = read_transcript(path).map_err(refused)?;
     let assigned =
         assign_speaker(fresh, speaker_id, person).map_err(|error| refused(error.to_string()))?;
@@ -2234,15 +2301,9 @@ pub async fn voices_person_delete(
             )
             .map_err(|error| refused(error.to_string()))?
         };
-        for rel in &report.affected_rel_paths {
-            if rel.ends_with(".json")
-                && (rel.ends_with("/transcript.json")
-                    || rel == "transcript.json"
-                    || rel.ends_with(".transcript.json"))
-            {
-                if let Ok(path) = keeper_paths::lexical_join(&drive.local_path, rel) {
-                    announce_written(&path);
-                }
+        for rel in &report.rewritten_transcript_paths {
+            if let Ok(path) = keeper_paths::lexical_join(&drive.local_path, rel) {
+                announce_written(&path);
             }
         }
         people(&platform, &drive)
