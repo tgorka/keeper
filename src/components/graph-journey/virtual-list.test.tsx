@@ -461,4 +461,46 @@ describe("click guard on list changes", () => {
     expect(screen.getByText("Row 31")).toBeInTheDocument();
     expect(rectSpy).not.toHaveBeenCalled();
   });
+
+  it("remounts row 0 when returning to scrollTop 0 after an intra-window scroll and rowHeight change", () => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(500);
+    const items = ROWS.slice(0, 40);
+    const face = {
+      scroller: { current: null as HTMLDivElement | null },
+      initialScrollTop: 0,
+      onPosition: () => {},
+    };
+    const draw = (rowHeight: number) => (
+      <VirtualList
+        items={items}
+        total={items.length}
+        rowHeight={rowHeight}
+        label="Rows"
+        keyOf={(row) => row.id}
+        face={face}
+        renderRow={(row) => (
+          <button type="button" data-vrow>
+            {row.title}
+          </button>
+        )}
+      />
+    );
+    const { rerender } = render(draw(40));
+    const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
+    expect(screen.getByText("Row 1")).toBeInTheDocument();
+
+    // Scroll 0 -> 160 inside the same [0, 21) window (viewport 480, rowHeight 40).
+    scroller.scrollTop = 160;
+    fireEvent.scroll(scroller);
+    expect(screen.getByText("Row 1")).toBeInTheDocument();
+
+    // Shrinking rowHeight to 32 without resizing viewport advances first to index 1.
+    rerender(draw(32));
+    expect(screen.queryByText("Row 1")).not.toBeInTheDocument();
+
+    // Returning to scrollTop 0 must invalidate and remount Row 1 even though scroll started at 0.
+    scroller.scrollTop = 0;
+    fireEvent.scroll(scroller);
+    expect(screen.getByText("Row 1")).toBeInTheDocument();
+  });
 });

@@ -1,4 +1,5 @@
 import { fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { BUSY } from "@/lib/ask-graph";
 import { coreClient, resetCoreClientForTest } from "@/lib/core";
@@ -354,50 +355,53 @@ it("keeps the conversation beside the file and makes every member a name on the 
   );
 });
 
-it("does not spam onPosition on every scroll pixel and flushes once scrolling settles", async () => {
+it("preserves scroll history immediately on Back/Forward without re-rendering RiverView while scrolling", async () => {
   rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
-  const atlas = new Atlas(coreClient(), [RIVER_DOMAIN]);
-  const file = riverViewNode({ target: RIVER_DOMAIN, node: RIVER_IDS.winterLight }).node;
-  atlas.idOf(RIVER_DOMAIN, file.id);
-  const layout = writingLayout({ width: 1260, height: 910 }, "falls", 0, []);
-  if (!layout) throw new Error("missing layout");
-  const onPosition = vi.fn();
+  const commits = vi.fn();
   render(
-    <Connections
-      file={file}
-      atlas={atlas}
-      layout={layout}
-      revision="one"
-      cutout="outcrop-water"
-      talking={false}
-      position={{ offset: 0 }}
-      onBack={vi.fn()}
-      onVisit={vi.fn()}
-      onMenu={vi.fn()}
-      onPosition={onPosition}
-    >
-      {({ face, side, edges }) => (
-        <>
-          <ul>
-            {face}
-            {side}
-          </ul>
-          {edges}
-        </>
-      )}
-    </Connections>,
+    <Profiler id="river" onRender={commits}>
+      <RiverView shell={shellWith(undefined)} />
+    </Profiler>,
   );
+  for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+    await waitFor(() => expect(row(id)).toBeInTheDocument());
+    fireEvent.click(row(id) as HTMLElement);
+  }
+  await waitFor(() => expect(count(RIVER_IDS.winterLight)).toBeInTheDocument());
+
+  fireEvent.click(count(RIVER_IDS.winterLight) as HTMLElement);
   await button(/^Incoming Links to\. 60/);
-  onPosition.mockClear();
+  await waitFor(() => expect(names()[0]).toHaveFocus());
 
   const pane = document.querySelector(".connections-members") as HTMLElement;
-  for (const top of [40, 80, 120, 160, 200]) {
+  const groupsList = document.querySelector(".connections-list") as HTMLElement;
+  commits.mockClear();
+
+  // Rapid scrolling updates RiverView's live ref synchronously with zero RiverView re-renders.
+  for (const top of [40, 80, 120, 160, 240]) {
     pane.scrollTop = top;
     fireEvent.scroll(pane);
   }
-  expect(onPosition).not.toHaveBeenCalled();
+  groupsList.scrollTop = 60;
+  fireEvent.scroll(groupsList);
+  expect(commits).not.toHaveBeenCalled();
 
-  fireEvent(pane, new Event("scrollend", { bubbles: false }));
-  expect(onPosition).toHaveBeenCalledTimes(1);
-  expect(onPosition).toHaveBeenLastCalledWith(expect.objectContaining({ top: 200 }));
+  // Pressing Back immediately (no timer, no scrollend) and Forward restores both scroll offsets.
+  fireEvent.click(back());
+  await waitFor(() => expect(row(RIVER_IDS.winterLight)).toHaveFocus());
+  fireEvent.click(forward());
+  await button(/^Incoming Links to\. 60/);
+  expect(document.querySelector(".connections-members")?.scrollTop).toBe(240);
+  expect(document.querySelector(".connections-list")?.scrollTop).toBe(60);
+
+  // Scrolling back to 0 and immediately clicking the Connections "Files" button also saves 0.
+  const restoredPane = document.querySelector(".connections-members") as HTMLElement;
+  restoredPane.scrollTop = 0;
+  fireEvent.scroll(restoredPane);
+  fireEvent.click(screen.getByRole("button", { name: "Files" }));
+  await waitFor(() => expect(document.querySelector(".connections-members")).toBeNull());
+  fireEvent.click(forward());
+  await button(/^Incoming Links to\. 60/);
+  expect(document.querySelector(".connections-members")?.scrollTop).toBe(0);
+  expect(document.querySelector(".connections-list")?.scrollTop).toBe(60);
 });

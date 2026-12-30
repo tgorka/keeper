@@ -191,13 +191,19 @@ export function Connections({
   const row = kept >= 0 ? kept : Math.min(position.offset, members.length - 1);
   const around = hover !== undefined && hover < members.length ? hover : row;
   const start = Math.max(0, Math.floor(around / size) * size);
+  const lastPosition = useRef(position);
+  const lastSaved = useRef(position);
+  if (lastPosition.current !== position) {
+    lastPosition.current = position;
+    lastSaved.current = position;
+  }
   // Restore once when the answer arrives. Moving between members must not reset either scroll.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: position is the saved visit at the time this group opens.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: lastSaved holds the live scroll across replica refreshes without re-rendering RiverView.
   useLayoutEffect(() => {
     const pane = names.current;
     if (!pane || !list.current) return;
-    list.current.scrollTop = position.groupsTop ?? 0;
-    pane.scrollTop = position.top ?? 0;
+    list.current.scrollTop = lastSaved.current.groupsTop ?? 0;
+    pane.scrollTop = lastSaved.current.top ?? 0;
     if (document.activeElement === back.current) {
       activeRow.current?.focus({ preventScroll: true });
     }
@@ -213,43 +219,24 @@ export function Connections({
     }
   }, [river.height, river.width]);
 
-  const rememberTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clearRememberTimer = () => {
-    if (rememberTimer.current !== null) {
-      clearTimeout(rememberTimer.current);
-      rememberTimer.current = null;
-    }
-  };
-  const activeKey = active?.key;
-  useEffect(() => {
-    void activeKey;
-    return () => {
-      if (rememberTimer.current !== null) {
-        clearTimeout(rememberTimer.current);
-        rememberTimer.current = null;
-      }
-    };
-  }, [activeKey]);
   const remember = (index: number) => {
-    clearRememberTimer();
+    if (!active) return;
     const edge = members[index]?.id;
     const top = names.current?.scrollTop ?? 0;
     const groupsTop = list.current?.scrollTop ?? 0;
-    if (edge === position.edge && top === position.top && groupsTop === position.groupsTop) return;
-    onPosition({ group: active.key, offset: index, edge, top, groupsTop });
-  };
-  const rememberLatest = useRef(remember);
-  rememberLatest.current = remember;
-  const rowLatest = useRef(row);
-  rowLatest.current = row;
-  // Defer saving scroll offsets to RiverView until scroll settles so scrolling a long connections
-  // list does not re-render the entire RiverView on every scroll pixel.
-  const scheduleRemember = () => {
-    clearRememberTimer();
-    rememberTimer.current = setTimeout(() => {
-      rememberTimer.current = null;
-      rememberLatest.current(rowLatest.current);
-    }, 100);
+    const prev = lastSaved.current;
+    if (
+      active.key === prev.group &&
+      index === prev.offset &&
+      edge === prev.edge &&
+      top === prev.top &&
+      groupsTop === prev.groupsTop
+    ) {
+      return;
+    }
+    const next: LinkPosition = { group: active.key, offset: index, edge, top, groupsTop };
+    lastSaved.current = next;
+    onPosition(next);
   };
   const follow = (index: number) => {
     // A bank stone, or a press in WebKit without focus, may skip the row's focus event.
@@ -307,15 +294,7 @@ export function Connections({
       <Boulder cutout={cutout} />
       <div className="journey-face connections" data-stone-no-activate="">
         <div className="connections-bar">
-          <button
-            ref={back}
-            type="button"
-            data-ask-none=""
-            onClick={() => {
-              clearRememberTimer();
-              onBack();
-            }}
-          >
+          <button ref={back} type="button" data-ask-none="" onClick={onBack}>
             <ArrowLeft size={15} aria-hidden />
             Files
           </button>
@@ -373,12 +352,7 @@ export function Connections({
         ) : !active ? (
           <p role="status">{answer ? "No connections." : "Reading connections…"}</p>
         ) : (
-          <div
-            className="connections-list"
-            ref={list}
-            onScroll={scheduleRemember}
-            onScrollEnd={() => remember(row)}
-          >
+          <div className="connections-list" ref={list} onScroll={() => remember(row)}>
             {[true, false].map((incoming) => {
               const section = groups.filter((g) => g.incoming === incoming);
               const direction = incoming ? "Incoming" : "Outgoing";
@@ -403,15 +377,16 @@ export function Connections({
                             aria-expanded={chosen}
                             aria-label={`${direction} ${group.title}. ${count}`}
                             onClick={() => {
-                              clearRememberTimer();
                               point(undefined);
-                              if (!chosen)
-                                onPosition({
+                              if (!chosen) {
+                                const next: LinkPosition = {
                                   group: group.key,
                                   offset: 0,
                                   groupsTop: list.current?.scrollTop,
-                                });
-                              else move(row);
+                                };
+                                lastSaved.current = next;
+                                onPosition(next);
+                              } else move(row);
                             }}
                             onKeyDown={(event) => {
                               if (chosen && event.key === "ArrowDown") {
@@ -432,8 +407,7 @@ export function Connections({
                                 onWheel={() => {
                                   pointing.current = true;
                                 }}
-                                onScroll={scheduleRemember}
-                                onScrollEnd={() => remember(row)}
+                                onScroll={() => remember(row)}
                               >
                                 {group.members.map(({ hit, id }, i) => (
                                   <button

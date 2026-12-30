@@ -460,9 +460,15 @@ export function PlaceRows({
   // sight there; and it keeps its first row in place whenever the rows grow or shrink, as their
   // height follows the stone's. While the stone is still being laid out the opening is done again:
   // a place in pixels is right only at the height the rows come to have.
-  const settled = useRef<{ pitch: number; first: number; top: number; opened: number } | null>(
-    null,
-  );
+  const settled = useRef<{
+    pitch: number;
+    height: number;
+    first: number;
+    top: number;
+    opened: number;
+  } | null>(null);
+  const pitchRef = useRef(pitch);
+  pitchRef.current = pitch;
   const onTopRef = useRef(onTop);
   onTopRef.current = onTop;
   const onPosition = useCallback(() => {
@@ -470,7 +476,14 @@ export function PlaceRows({
     const el = scroller.current;
     if (el === null) return;
     const top = el.scrollTop;
-    if (settled.current !== null) {
+    // Preserve the prior anchor across a resize/pitch transition until the layout effect below
+    // restores `last.first * pitch`; otherwise the child VirtualList's effect sees a browser-clamped
+    // scrollTop with the old pitch and adjusts twice.
+    if (
+      settled.current !== null &&
+      settled.current.pitch === pitchRef.current &&
+      el.clientHeight === settled.current.height
+    ) {
       settled.current = {
         ...settled.current,
         first: settled.current.pitch > 0 ? top / settled.current.pitch : settled.current.first,
@@ -500,7 +513,7 @@ export function PlaceRows({
       read();
     }
     const top = el.scrollTop;
-    settled.current = { pitch, first: top / pitch, top, opened };
+    settled.current = { pitch, height: view.height, first: top / pitch, top, opened };
     onTopRef.current(Math.round(top));
   }, [view.height, rows, returnedTo, usable, pitch, read]);
 

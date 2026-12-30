@@ -1836,6 +1836,35 @@ export default function RiverView({
   const { frame, shown, status, atlas, error } = river;
   const client = coreClient();
   const [selection, setSelection] = useState<Selection | null>(null);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  // Live Connections scroll offsets held outside React state so scrolling a long connections
+  // list does not re-render RiverView on every scroll pixel while staying synchronous for
+  // walk history capture, Back/Forward, Files, unmount, and agentShow snapshots.
+  const connectionsScroll = useRef<{
+    owner: LinkPosition;
+    top?: number;
+    groupsTop?: number;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (
+      connectionsScroll.current !== null &&
+      connectionsScroll.current.owner !== selection?.connections
+    ) {
+      connectionsScroll.current = null;
+    }
+  }, [selection?.connections]);
+  const liveSelection = useCallback((): Selection | null => {
+    const cur = selectionRef.current;
+    const saved = connectionsScroll.current;
+    if (cur?.connections !== undefined && saved !== null && saved.owner === cur.connections) {
+      return {
+        ...cur,
+        connections: { ...cur.connections, top: saved.top, groupsTop: saved.groupsTop },
+      };
+    }
+    return cur;
+  }, []);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorFull, setInspectorFull] = useState(false);
   /** Which drive's part of a merged stone the inspector shows, by `driveKey`. */
@@ -2373,7 +2402,11 @@ export default function RiverView({
       tops,
       placeKept,
       row: selection,
-      setRow: (row) => setSelection(row === null ? null : { node: null, ...row }),
+      liveRow: liveSelection,
+      setRow: (row) => {
+        connectionsScroll.current = null;
+        setSelection(row === null ? null : { node: null, ...row });
+      },
       answer:
         found === null
           ? null
@@ -3635,7 +3668,7 @@ export default function RiverView({
   const agentShow = {
     shown,
     bankOffset: river.bankOffset,
-    selection,
+    liveSelection,
     searching,
     searchQuestion: search.question,
     unfolded: search.unfolded,
@@ -3686,7 +3719,7 @@ export default function RiverView({
         return {
           request: cur.shown,
           bankOffset: cur.bankOffset,
-          selection: cur.selection,
+          selection: cur.liveSelection(),
           searchQuestion: cur.searching ? cur.searchQuestion : null,
           openLeaf: cur.openLeaf,
         };
@@ -5370,9 +5403,26 @@ export default function RiverView({
                     });
                   }}
                   onVisit={(hit) => goNode({ hit })}
-                  onPosition={(connections) =>
-                    selection && setSelection({ ...selection, connections })
-                  }
+                  onPosition={(connections) => {
+                    const cur = selectionRef.current;
+                    if (!cur) return;
+                    const prev = cur.connections;
+                    if (
+                      prev !== undefined &&
+                      prev.group === connections.group &&
+                      prev.offset === connections.offset &&
+                      prev.edge === connections.edge
+                    ) {
+                      connectionsScroll.current = {
+                        owner: prev,
+                        top: connections.top,
+                        groupsTop: connections.groupsTop,
+                      };
+                      return;
+                    }
+                    connectionsScroll.current = null;
+                    setSelection({ ...cur, connections });
+                  }}
                   onSelectionRows={pairing ? updateJourneyRows : undefined}
                   frame={frame}
                   atlas={atlas}

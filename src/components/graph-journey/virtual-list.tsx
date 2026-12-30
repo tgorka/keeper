@@ -173,7 +173,10 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   const scroller = props.face?.scroller ?? local;
   const onPosition = props.face?.onPosition;
   const initial = useRef(props.face?.initialScrollTop ?? 0);
-  const [scrollTop, setScrollTop] = useState(initial.current);
+  // Monotonic revision bumped whenever the mounted window or scroll position needs a render;
+  // render reads `liveTop.current` directly so returning to an older offset (e.g. 0) after
+  // a rowHeight change can never bail out against stale React state.
+  const [scrollRev, setScrollRev] = useState(0);
   const liveTop = useRef(initial.current);
   const scrollOnly = useRef(false);
   const committed = useRef({ first: -1, last: -1 });
@@ -185,12 +188,16 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     const el = scroller.current;
     if (el === null) return;
     el.scrollTop = initial.current;
-    liveTop.current = el.scrollTop;
-    setScrollTop(el.scrollTop);
+    const syncTop = () => {
+      if (liveTop.current !== el.scrollTop) {
+        liveTop.current = el.scrollTop;
+        setScrollRev((n) => n + 1);
+      }
+    };
+    syncTop();
     const measure = () => {
       setHeight(el.clientHeight);
-      liveTop.current = el.scrollTop;
-      setScrollTop(el.scrollTop);
+      syncTop();
       markTop(el, topAt);
     };
     measure();
@@ -266,8 +273,12 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
         el.scrollTop = to;
         top = el.scrollTop;
       }
+      const topChanged = liveTop.current !== top;
       liveTop.current = top;
-      setScrollTop(top);
+      const next = windowBounds(rows, top, viewport, items.length);
+      if (topChanged || next.first !== first || next.last !== last) {
+        setScrollRev((n) => n + 1);
+      }
       // A visible row shifted, arrived into an empty list, or newly appeared in visible space.
       let shifted = was.items.length === 0 && items.length > 0;
       for (let i = was.rows.at(was.top); !shifted && i < was.items.length; i += 1) {
@@ -300,7 +311,7 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
 
   // Measure only after the rows at the new offset have mounted.
   // biome-ignore lint/correctness/useExhaustiveDependencies: position and contents both change the visible anchors.
-  useLayoutEffect(() => onPosition?.(true), [onPosition, items, scrollTop, height, rowHeight]);
+  useLayoutEffect(() => onPosition?.(true), [onPosition, items, scrollRev, height, rowHeight]);
 
   // Asked again for new rows too (a first page read afresh while the list sits at its end).
   useEffect(() => {
@@ -319,10 +330,15 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     if (el === null) return;
     const top = nearest(rows, index, el.scrollTop, viewport);
     if (top !== el.scrollTop) el.scrollTop = top;
-    liveTop.current = el.scrollTop;
-    laid.current.top = el.scrollTop;
-    stood.current.top = el.scrollTop;
-    setScrollTop(el.scrollTop);
+    const actual = el.scrollTop;
+    const changed = liveTop.current !== actual;
+    liveTop.current = actual;
+    laid.current.top = actual;
+    stood.current.top = actual;
+    const next = windowBounds(rows, actual, viewport, items.length);
+    if (changed || next.first !== committed.current.first || next.last !== committed.current.last) {
+      setScrollRev((n) => n + 1);
+    }
   };
   useEffect(() => {
     if (follow >= 0) bring(rowWithFocus(scroller.current) ?? follow);
@@ -338,10 +354,15 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     el.scrollTop = props.restore
       ? nearest(rows, reveal, initial.current, viewport)
       : Math.max(0, middle - viewport / 2);
-    liveTop.current = el.scrollTop;
-    laid.current.top = el.scrollTop;
-    stood.current.top = el.scrollTop;
-    setScrollTop(el.scrollTop);
+    const actual = el.scrollTop;
+    const changed = liveTop.current !== actual;
+    liveTop.current = actual;
+    laid.current.top = actual;
+    stood.current.top = actual;
+    const next = windowBounds(rows, actual, viewport, items.length);
+    if (changed || next.first !== committed.current.first || next.last !== committed.current.last) {
+      setScrollRev((n) => n + 1);
+    }
     setFocusAt(reveal);
   }, [reveal, height, props.restore]);
 
@@ -418,7 +439,7 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
         const next = windowBounds(rows, top, viewport, items.length);
         if (next.first !== committed.current.first || next.last !== committed.current.last) {
           scrollOnly.current = true;
-          setScrollTop(top);
+          setScrollRev((n) => n + 1);
         } else {
           onPosition?.(false);
         }

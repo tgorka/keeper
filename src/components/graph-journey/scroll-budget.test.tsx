@@ -21,9 +21,11 @@ describe("useRowBoxes wanted-id filtering", () => {
     stage.append(scroller);
     document.body.append(stage);
 
+    const callsByTarget = new Map<HTMLElement, number>();
     const rectOf = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function (this: HTMLElement) {
+        callsByTarget.set(this, (callsByTarget.get(this) ?? 0) + 1);
         if (this === stage) return new DOMRect(0, 0, 1000, 500);
         if (this === scroller) return new DOMRect(100, 50, 400, 300);
         if (this === rowA) return new DOMRect(120, 80, 200, 30);
@@ -45,12 +47,26 @@ describe("useRowBoxes wanted-id filtering", () => {
       act(() => result.current[1]());
       expect(rectOf).not.toHaveBeenCalled();
 
-      // Requesting one row measures only that row and caches the scroller rect.
+      // Requesting one row measures only that row (never unwanted rowB) and the scroller once.
       rerender({ wanted: new Set(["row-a"]) });
       expect(result.current[0].has("row-a")).toBe(true);
       expect(result.current[0].has("row-b")).toBe(false);
+      expect(callsByTarget.get(rowA)).toBe(1);
+      expect(callsByTarget.get(rowB)).toBeUndefined();
+      expect(callsByTarget.get(scroller)).toBe(1);
+
+      // Requesting two rows in the same scroller shares a single scroller measurement.
+      callsByTarget.clear();
+      rectOf.mockClear();
+      rerender({ wanted: new Set(["row-a", "row-b"]) });
+      expect(result.current[0].has("row-a")).toBe(true);
+      expect(result.current[0].has("row-b")).toBe(true);
+      expect(callsByTarget.get(rowA)).toBe(1);
+      expect(callsByTarget.get(rowB)).toBe(1);
+      expect(callsByTarget.get(scroller)).toBe(1);
 
       // Clearing wanted resets rows to empty without reading layout.
+      callsByTarget.clear();
       rectOf.mockClear();
       rerender({ wanted: new Set<string>() });
       expect(result.current[0].size).toBe(0);
