@@ -146,11 +146,24 @@ pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
                     .get(&name)
                     .cloned()
                     .unwrap_or_else(|| name.clone());
-                domains.push(sync_view::left_domain_with_unreadable_drafts(
-                    &name,
-                    &display_name,
-                    found,
-                ));
+                let unopened = hq.unopened(&name);
+                if unopened.is_some() || hq.replica(&name).is_some() || hq.is_doubted(&name) {
+                    let mut link = link_facts(status.databases.iter().find(|db| db.name == name));
+                    if let Some(why) = unopened {
+                        link.sentence = sync_view::unopened_sentence(why, &Layout::under(&state));
+                    }
+                    let error = link.sentence.clone();
+                    let mut vm =
+                        sync_view::unreadable_domain(&name, &display_name, None, link, error);
+                    vm.unreadable_drafts = found;
+                    domains.push(vm);
+                } else {
+                    domains.push(sync_view::left_domain_with_unreadable_drafts(
+                        &name,
+                        &display_name,
+                        found,
+                    ));
+                }
             }
         }
         Relayed::Here(sync_view::overview(status.server, status.sentence, domains))

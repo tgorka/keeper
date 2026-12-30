@@ -891,7 +891,9 @@
   overflow: hidden;
 }
 
-/* A lantern's glow: brighter when hot, brighter still when lit; Dusk raises it by 30 %. */
+/* A lantern's glow: brighter when hot, brighter still when lit; Dusk raises it by 30 %.
+ * Alpha-blended rather than `mix-blend-mode: screen` so WebKitGTK's ThreadedCompositor keeps
+ * animated lantern layers off the slow full-backdrop blend readback path. */
 .journey-lantern {
   --glow: 0.4;
   position: absolute;
@@ -899,7 +901,6 @@
   aspect-ratio: 1;
   opacity: var(--glow);
   transform: translate(-50%, -50%);
-  mix-blend-mode: screen;
   transition:
     opacity 200ms ease-out,
     transform 200ms ease-out;

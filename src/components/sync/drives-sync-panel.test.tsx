@@ -7,6 +7,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 }));
 
 vi.mock("@/lib/ipc/client", () => ({
+  filesRemoveDeletedHere: vi.fn(),
   filesSyncOverview: vi.fn(),
   filesSyncNow: vi.fn(),
   filesSyncReveal: vi.fn(),
@@ -24,11 +25,13 @@ import {
 import {
   DRIVES_SYNC_NOW_LABEL,
   DRIVES_SYNC_POLL_MS,
+  DRIVES_SYNC_REMOVE_DELETED_LABEL,
   DRIVES_SYNC_REVEAL_LABEL,
   DrivesSyncPane,
   DrivesSyncSection,
 } from "@/components/sync/drives-sync-panel";
 import {
+  filesRemoveDeletedHere,
   filesSyncNow,
   filesSyncOverview,
   filesSyncReveal,
@@ -43,6 +46,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 
 const pickFolder = vi.mocked(openFolder);
 const overview = vi.mocked(filesSyncOverview);
+const removeDeleted = vi.mocked(filesRemoveDeletedHere);
 const syncNow = vi.mocked(filesSyncNow);
 const reveal = vi.mocked(filesSyncReveal);
 const saveDraft = vi.mocked(filesUnreadableDraftSave);
@@ -196,6 +200,7 @@ function setHidden(hidden: boolean) {
 beforeEach(() => {
   pickFolder.mockReset();
   overview.mockReset();
+  removeDeleted.mockReset();
   syncNow.mockReset();
   reveal.mockReset();
   saveDraft.mockReset();
@@ -513,5 +518,64 @@ describe("DrivesSyncSection", () => {
     );
     await waitFor(() => expect(deleteDraft).toHaveBeenCalledWith("tgdrive", zeroCopy.id));
     await waitFor(() => expect(overview.mock.calls.length).toBeGreaterThan(readsBeforeDelete));
+  });
+
+  it("shows Remove it here on openUnknown problem rows and refreshes after removal", async () => {
+    const withOpenUnknown: DomainSyncVm = {
+      ...CONNECTED,
+      drives: [
+        {
+          ...CONNECTED.drives[0],
+          upload: null,
+          card: {
+            ...card("tgdrive", "tgdrive", "/Users/ana/Drives/tgdrive"),
+            writeBack: {
+              domain: "tgdrive",
+              drive: "tgdrive",
+              warning: null,
+              error: null,
+              problems: [
+                {
+                  path: "notes/gone.md",
+                  escaped: null,
+                  problem: "openUnknown",
+                  sentence:
+                    "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.",
+                },
+                {
+                  path: "notes/failed.md",
+                  escaped: null,
+                  problem: "failed",
+                  sentence: "This file could not be sent. keeper tries again.",
+                },
+              ],
+              settling: [],
+              uploading: null,
+              conflicts: [],
+            },
+          },
+        },
+      ],
+    };
+    overview.mockResolvedValue(view([withOpenUnknown]));
+    removeDeleted.mockResolvedValue(true);
+
+    render(<DrivesSyncSection />);
+    const tg = await screen.findByRole("article", { name: "Tgdrive" });
+    const removeButton = within(tg).getByRole("button", {
+      name: `${DRIVES_SYNC_REMOVE_DELETED_LABEL}: notes/gone.md`,
+    });
+    expect(
+      within(tg).queryByRole("button", {
+        name: `${DRIVES_SYNC_REMOVE_DELETED_LABEL}: notes/failed.md`,
+      }),
+    ).toBeNull();
+
+    const reads = overview.mock.calls.length;
+    fireEvent.click(removeButton);
+    await waitFor(() =>
+      expect(removeDeleted).toHaveBeenCalledWith("tgdrive", "tgdrive", "notes/gone.md"),
+    );
+    await waitFor(() => expect(overview.mock.calls.length).toBeGreaterThan(reads));
   });
 });

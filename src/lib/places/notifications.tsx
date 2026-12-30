@@ -19,6 +19,7 @@ import type {
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
 import type { JobsVm } from "@/lib/ipc/client";
+import { diskEncryptionNoticeStore } from "@/lib/stores/disk-encryption-notice";
 import { failureNoticesStore } from "@/lib/stores/failure-notices";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
 import { onlyWaiting, useProposedChanges } from "@/lib/stores/proposed-changes";
@@ -141,6 +142,7 @@ const signalsIn = (signals: NoticeSignals, domains: readonly string[]): NoticeSi
   source: NO_SOURCE,
   update: { kind: "idle" },
   failures: [],
+  diskEncryption: null,
 });
 
 /** On the stone of each folder with proposed texts: how many wait, and the way to them. */
@@ -264,6 +266,7 @@ export function NotificationsPlace({
   const source = useSignal(deviceSourceSignal);
   const update = useUpdateStore((state) => state.phase);
   const failures = useStore(failureNoticesStore, (state) => state.notices);
+  const diskEncryption = useStore(diskEncryptionNoticeStore, (state) => state.notice);
   const faults = useHomeStore((state) => state.home?.faults ?? NO_FAULTS);
   const hidden = useHiddenViews();
   const seen = useSyncExternalStore(kept.doc.subscribe, kept.doc.get)?.seen ?? null;
@@ -281,6 +284,7 @@ export function NotificationsPlace({
       source,
       update,
       failures,
+      diskEncryption,
       faults,
     };
     const see = async (notices: string[]) => {
@@ -305,6 +309,7 @@ export function NotificationsPlace({
     source,
     update,
     failures,
+    diskEncryption,
     faults,
     hidden,
     seen,

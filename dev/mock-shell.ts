@@ -101,6 +101,7 @@ import type {
   ConfigLayersVm,
   DefaultAgentVm,
   DeviceNameVm,
+  DiskEncryptionNoticeVm,
   DocumentVm,
   DomainsVm,
   DrivesSyncVm,
@@ -4697,6 +4698,17 @@ let failureState: FailureStateVm = {
   ],
 };
 const failureWatchers = new Map<string, MockChannel<FailureStateVm>>();
+const diskParam = new URLSearchParams(window.location.search).get("disk") ?? "";
+const diskEncryptionNotice: DiskEncryptionNoticeVm | null =
+  diskParam === "plain"
+    ? {
+        id: "disk-encryption:1",
+        title: "The disk holding keeper's data is not encrypted",
+        detail:
+          "keeper keeps your messages, notes and local files in its data directory. Turn on disk encryption (such as LUKS) for the disk that holds it, or move keeper's data directory onto an encrypted volume.",
+      }
+    : null;
+const diskEncryptionWatchers = new Map<string, MockChannel<DiskEncryptionNoticeVm | null>>();
 
 /** `operation` succeeded: Rust clears its own failures and tells every watcher. */
 function failureRecovered(operation: FailureOperation): void {
@@ -12140,6 +12152,17 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     failureWatchers.delete(String(payload.subscriptionId));
     return null;
   },
+  disk_encryption_subscribe: (payload) => {
+    const id = `disk-encryption-subscription-${diskEncryptionWatchers.size + 1}`;
+    const channel = payload.channel as MockChannel<DiskEncryptionNoticeVm | null>;
+    diskEncryptionWatchers.set(id, channel);
+    channel.onmessage?.(diskEncryptionNotice);
+    return id;
+  },
+  disk_encryption_unsubscribe: (payload) => {
+    diskEncryptionWatchers.delete(String(payload.subscriptionId));
+    return null;
+  },
   // Android's push status (98.4): the tablet first asks which distributor to use
   // (ntfy, by name and package), and once confirmed answers a registered pusher. Both
   // views are Rust's own `UnifiedPushVm`s, written by the keeper-core test
@@ -13582,6 +13605,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     );
     return before - MOCK_TO_CHECK.lines.length;
   },
+  files_remove_deleted_here: (): boolean => true,
   files_dehydrate: (payload): null => {
     MOCK_FILES_LOCAL.here.delete(String(payload.path ?? ""));
     return null;

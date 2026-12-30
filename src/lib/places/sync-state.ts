@@ -49,9 +49,17 @@ export interface SyncRead {
   offline: Readonly<Record<string, number>>;
   /** By {@link Conflict.key}; one not looked up yet is absent. */
   originals: Readonly<Record<string, Original>>;
+  /** By {@link driveFolderKey}; each drive's root folder node link when needed on the map. */
+  driveFolders: Readonly<Record<string, string>>;
 }
 
-export const NOT_READ: SyncRead = { vm: null, failed: null, offline: {}, originals: {} };
+export const NOT_READ: SyncRead = {
+  vm: null,
+  failed: null,
+  offline: {},
+  originals: {},
+  driveFolders: {},
+};
 
 const FILES = { one: "file", many: "files" };
 const CHANGES = { one: "change", many: "changes" };
@@ -154,7 +162,43 @@ const NOT_SENT: readonly WriteBackProblem[] = [
   "caseCollision",
   "nameRefused",
   "failed",
+  "openUnknown",
 ];
+
+/** Action label shared by the folder node strip, Sync panel, and Drive card. */
+export const REMOVE_DELETED_HERE_LABEL = "Remove it here";
+
+/** Key into {@link SyncRead.driveFolders} for one drive's folder node link. */
+export const driveFolderKey = (domain: string, drive: string): string => `${domain}/${drive}`;
+
+/** A file deleted elsewhere that stayed on this disk because keeper could not tell if it was open. */
+export interface DeletedStillHere {
+  domain: string;
+  drive: string;
+  path: string;
+  escaped: string | null;
+  sentence: string;
+}
+
+/** The files of `drive` deleted elsewhere that are still on this computer (`openUnknown`). */
+export function deletedStillHereOf(domain: string, drive: DriveSyncVm): DeletedStillHere[] {
+  return (drive.card.writeBack?.problems ?? [])
+    .filter(({ problem }) => problem === "openUnknown")
+    .map(({ path, escaped, sentence }) => ({
+      domain,
+      drive: drive.drive,
+      path,
+      escaped,
+      sentence,
+    }));
+}
+
+/** Strip wording on a drive's folder node when files deleted elsewhere remain on disk. */
+export function deletedStillHereLabel(count: number): string {
+  return count === 1
+    ? "1 file deleted elsewhere is still on this computer"
+    : `${count} files deleted elsewhere are still on this computer`;
+}
 
 /** Where `DomainSync` lists a file that was not sent: in the domain's queue, or among a drive's own. */
 export type NotSentAt = { requestId: string } | { drive: string; path: string };

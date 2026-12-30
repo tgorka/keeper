@@ -23,14 +23,14 @@ export const HELD_NOT_NOW_LABEL = "Not now";
 export const HELD_THEIRS_NOTE =
   "Your version is kept beside it as a copy, unless the drive has it already.";
 export const HELD_REMOVE_NOTE = "What the drive has moved or deleted is removed here.";
-export const HELD_LOOSE_NOTE = "One the drive has no version of stays on this list.";
+export const HELD_LOOSE_NOTE = "One this device does not have a version of stays on this list.";
 export const HELD_FAILED = "That did not work. Try again.";
 
 const files = (count: number) => (count === 1 ? "1 file" : `${count} files`);
 
 /** What the drive has in another place, or no more, can only go from here. */
 const goes = ({ why }: HeldLineVm) => why === "stray" || why === "folder";
-/** One the drive has no version of there: it has another name now, or was never sent. */
+/** One this device does not have a version of there: it has another name now, was never sent, or has not arrived here yet. */
 const loose = ({ why }: HeldLineVm) => why === "loose";
 const toCheck = (line: HeldLineVm) => line.why === "differs" || loose(line) || goes(line);
 

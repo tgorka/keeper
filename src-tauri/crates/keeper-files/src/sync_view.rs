@@ -570,6 +570,15 @@ fn queue_vm(pending: &[crate::queue::Pending]) -> QueueVm {
                          within an hour.",
                         put.again.as_ref().map_or("", |again| again.code.as_str())
                     ),
+                    (None, _) if put.unseen_holder.is_some() => {
+                        crate::writeback::NAME_TAKEN_UNSEEN_SENTENCE.to_owned()
+                    }
+                    (Some(reason), _) if reason == crate::put::FOLDER_AT_NAME => {
+                        crate::writeback::NAME_SENTENCE.to_owned()
+                    }
+                    (Some(reason), _) if reason == crate::put::ALREADY_COPIED => {
+                        crate::writeback::ALREADY_COPIED_SENTENCE.to_owned()
+                    }
                     (Some(reason), _) => format!(
                         "The server refused it ({reason}). It stays here and goes again with \
                          the next sync."
@@ -719,6 +728,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         }
     }
 
@@ -767,6 +777,18 @@ mod tests {
         assert_eq!(queue.items[1].sentence, QUEUED_SENT_SENTENCE);
         assert!(queue.items[2].refused);
         assert!(queue.items[2].sentence.contains("name taken"));
+        let mut unseen = pending("d.txt", 12, None, None);
+        unseen.unseen_holder = Some(crate::queue::UnseenHolder {
+            holder_id: Some("h1".to_owned()),
+            since_ms: 1,
+            non_live_mark: None,
+        });
+        let unseen_queue = queue_vm(&[unseen]);
+        assert!(!unseen_queue.items[0].refused);
+        assert_eq!(
+            unseen_queue.items[0].sentence,
+            crate::writeback::NAME_TAKEN_UNSEEN_SENTENCE
+        );
         assert_eq!(
             queue_vm(&[pending("a.txt", 10, None, None)])
                 .sentence

@@ -250,8 +250,9 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
       new RegExp(`^Modified${day}(just now|[0-9]+ (minute|hour)s? ago)$`),
     );
     // The date the document says of itself stays what it is.
-    expect(within(panel()).getByText("Date")).toBeInTheDocument();
-    expect(within(panel()).getByText("18 Dec 2026")).toBeInTheDocument();
+    const dateRow = within(panel()).getByText("Date").closest(".journey-water-fact");
+    expect(dateRow).not.toBeNull();
+    expect(within(dateRow as HTMLElement).getByText("18 Dec 2026")).toBeInTheDocument();
     await allProperties();
     expect(told("created", true)).toMatch(walk[0]);
     expect(told("modified", true)).toMatch(walk[1]);

@@ -252,6 +252,16 @@ struct CommitLogEntry {
 type BindingKey = (String, String, String, String);
 type BindingOutcome = (String, Result<Vec<Value>, String>);
 
+/// What becomes of the rounds of a device whose line stands, and that hears nothing any more. It
+/// cannot tell the two apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Silence {
+    /// The server never had them.
+    Unheard,
+    /// The server did what they asked, and its answer never comes.
+    Unanswered,
+}
+
 struct LiveServerState {
     domain: String,
     now_ms: i64,
@@ -264,6 +274,8 @@ struct LiveServerState {
     commits: Vec<CommitLogEntry>,
     /// Offline network-cut switch per token (simulates broken line on server/network).
     offline_tokens: BTreeSet<String>,
+    /// The devices, by token, that hear nothing.
+    silences: BTreeMap<String, Silence>,
     /// What `files.live_status` is refused with, whoever asks.
     status_says: Option<&'static str>,
     /// What an edit of a live file is refused with.
@@ -1238,6 +1250,7 @@ impl LiveTestServer {
             live: BTreeMap::new(),
             commits: Vec::new(),
             offline_tokens: BTreeSet::new(),
+            silences: BTreeMap::new(),
             status_says: None,
             edits_say: None,
             saving_takes_ms: 0,
@@ -1319,6 +1332,14 @@ impl LiveTestServer {
         } else {
             s.offline_tokens.remove(token);
         }
+    }
+
+    fn set_silence(&self, token: &str, silence: Option<Silence>) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match silence {
+            Some(silence) => s.silences.insert(token.to_owned(), silence),
+            None => s.silences.remove(token),
+        };
     }
 
     fn set_live_supported(&self, supported: bool) {
@@ -1520,6 +1541,17 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<LiveServerState>>) {
     let body = &raw[head_end..head_end + content_length];
 
     if method == "POST" && path.ends_with("/sync") {
+        let silence = silence_of(&state, &auth_token);
+        if silence == Some(Silence::Unanswered) {
+            let _ = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .handle_sync_message(&actor_id, &client_id, body);
+        }
+        if silence.is_some() {
+            stay_silent(&state, &auth_token);
+            return;
+        }
         let resp = state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1552,6 +1584,24 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<LiveServerState>>) {
         stream,
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
+}
+
+/// How a device is met with silence, also while its line is being cut: what was read from it by
+/// then is not heard any more either.
+fn silence_of(state: &Mutex<LiveServerState>, token: &str) -> Option<Silence> {
+    let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+    s.silences.get(token).copied()
+}
+
+/// Until the line of a device that hears nothing is cut, or it hears again.
+fn stay_silent(state: &Mutex<LiveServerState>, token: &str) {
+    let silent = || {
+        let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.silences.contains_key(token) && !s.offline_tokens.contains(token)
+    };
+    while silent() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn encode_tagged_json(value: &Value) -> Value {
@@ -1680,10 +1730,17 @@ fn serve_websocket(
                     round_buf.extend_from_slice(chunk);
                     if let Ok(_msg) = decode_message(&round_buf) {
                         let req_bytes = std::mem::take(&mut round_buf);
+                        let silence = silence_of(&state, &token);
+                        if silence == Some(Silence::Unheard) {
+                            continue;
+                        }
                         let resp = state
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .handle_sync_message(&actor_id, &client_id, &req_bytes);
+                        if silence.is_some() {
+                            continue;
+                        }
                         let mut framed = Vec::with_capacity(resp.len() + 1);
                         framed.push(0x01);
                         framed.extend_from_slice(&resp);
@@ -1838,6 +1895,7 @@ fn standin_matches_all_files_live_contract_vectors() {
             live: BTreeMap::new(),
             commits: Vec::new(),
             offline_tokens: BTreeSet::new(),
+            silences: BTreeMap::new(),
             status_says: None,
             edits_say: None,
             saving_takes_ms: 0,

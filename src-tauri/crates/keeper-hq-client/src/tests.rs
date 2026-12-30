@@ -384,6 +384,7 @@ async fn held_replicas_open_local_and_link_only_what_discovery_opens() {
     let server = world.paired("https://hq.example.org", &["alpha", "beta"]);
     *lock(&world.routes.discovery) = Some(Ok(found(&["alpha"])));
     let hq = world.hq();
+    hq.believe_omissions_at_once();
     hq.start().await.expect("starts");
     // Before any answer: both open, both local, and neither shown open.
     assert!(world.opener.all().iter().all(|r| r.spec.link.is_none()));
@@ -737,6 +738,7 @@ async fn a_copy_that_does_not_open_stays_when_its_drive_is_left() {
     *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
     let start = || async {
         let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.believe_omissions_at_once();
         hq.rediscovery_ms.store(100, Ordering::Relaxed);
         hq.start().await.expect("starts");
         until("the other one goes on", || linked(&hq, "beta")).await;
@@ -828,6 +830,7 @@ async fn a_save_beside_a_copy_that_does_not_open_outlives_that_its_drive_was_lef
     for listed in [&["alpha", "beta"][..], &["beta"][..], &["beta"][..]] {
         *lock(&world.routes.discovery) = Some(Ok(found(listed)));
         let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.believe_omissions_at_once();
         hq.rediscovery_ms.store(100, Ordering::Relaxed);
         hq.start().await.expect("starts");
         until("the other one goes on", || linked(&hq, "beta")).await;
@@ -878,6 +881,7 @@ async fn a_copy_of_which_only_the_wal_is_left_does_not_open_and_stays() {
 
     *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until_asked_again("left", || {
@@ -908,6 +912,7 @@ async fn a_change_of_person_forgets_no_copy_that_did_not_open() {
     let start = || async {
         *lock(&world.routes.discovery) = Some(Ok(found(&["beta"])));
         let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.believe_omissions_at_once();
         hq.rediscovery_ms.store(100, Ordering::Relaxed);
         hq.start().await.expect("starts");
         until_asked_again("left", || left(&hq) && linked(&hq, "beta")).await;
@@ -1163,6 +1168,7 @@ async fn told(world: &World, then: Result<Discovery, RouteError>) -> (Arc<Hq>, S
     let server = world.paired("https://hq.example.org", &["alpha", "beta"]);
     *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
     let hq = world.hq();
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4223,6 +4229,7 @@ async fn a_domain_left_on_a_running_device_is_stopped_and_its_copy_deleted() {
     ])));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4331,6 +4338,7 @@ async fn a_left_domain_deletes_its_jobs_state_directory() {
     ])));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4374,6 +4382,7 @@ async fn a_left_domain_loses_its_files_cache_and_waiting_puts() {
     ])));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4429,6 +4438,7 @@ async fn a_rejoined_domain_clears_its_left_files_marker_and_keeps_pinned_files()
     ])));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4481,6 +4491,7 @@ async fn a_waiting_file_save_is_laid_by_across_restart_and_returned_on_rejoin() 
 
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4525,6 +4536,7 @@ async fn a_waiting_file_save_is_laid_by_across_restart_and_returned_on_rejoin() 
         ambiguous_owner: false,
         again: None,
         typed: false,
+        unseen_holder: None,
     };
     Queue::new(layout.queue_file.clone())
         .save(std::slice::from_ref(&pending))
@@ -4641,6 +4653,7 @@ async fn left_domain_with_both_kept_replica_and_unsent_files_reports_both() {
 
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4684,6 +4697,7 @@ async fn left_domain_with_both_kept_replica_and_unsent_files_reports_both() {
         ambiguous_owner: false,
         again: None,
         typed: false,
+        unseen_holder: None,
     };
     Queue::new(layout.queue_file.clone())
         .save(std::slice::from_ref(&pending))
@@ -4734,6 +4748,7 @@ async fn what_waits_beside_a_kept_copy_that_was_damaged_later_stays() {
     *lock(&world.routes.discovery) = Some(Ok(both));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4768,6 +4783,7 @@ async fn a_late_first_opening(unsent: bool) {
     *lock(&world.routes.discovery) = Some(Ok(both));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4821,6 +4837,7 @@ async fn a_rejoin_that_cannot_take_the_left_marker_off_tries_again() {
     *lock(&world.routes.discovery) = Some(Ok(both()));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -4942,6 +4959,7 @@ async fn a_left_domain_with_an_unsent_write_is_kept_and_opens_again_when_listed(
     *lock(&world.routes.discovery) = Some(Ok(both.clone()));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -5036,6 +5054,7 @@ async fn a_left_domain_with_only_a_queued_graph_change_is_kept() {
     *lock(&world.routes.discovery) = Some(Ok(both.clone()));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -5249,6 +5268,7 @@ mod leave_counts_the_stopped_replica {
         ])));
         let opener = Arc::new(Racing::default());
         let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.believe_omissions_at_once();
         hq.rediscovery_ms.store(100, Ordering::Relaxed);
         hq.start().await.expect("starts");
         until("both linked", || {
@@ -5327,6 +5347,7 @@ mod leave_counts_the_stopped_replica {
         ])));
         let opener = Arc::new(Faulting::default());
         let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+        hq.believe_omissions_at_once();
         hq.rediscovery_ms.store(100, Ordering::Relaxed);
         hq.start().await.expect("starts");
         until("both linked", || {
@@ -5380,6 +5401,7 @@ async fn a_left_domain_whose_graph_queue_cannot_be_read_is_kept() {
     ])));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -5416,6 +5438,7 @@ async fn only_a_successful_discovery_that_omits_a_domain_leaves_it() {
     let world = World::new();
     let server = world.paired("https://hq.example.org", &["makidrive", "crew"]);
     let hq = world.hq();
+    hq.believe_omissions_at_once();
     hq.start().await.expect("starts");
     hq.apply_discovery(
         generation(&hq),
@@ -5813,6 +5836,7 @@ async fn the_search_index_of_a_left_domain_goes_though_its_copy_is_kept() {
     *lock(&world.routes.discovery) = Some(Ok(both));
     let opener = Arc::new(Unlinked::default());
     let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.believe_omissions_at_once();
     hq.rediscovery_ms.store(100, Ordering::Relaxed);
     hq.start().await.expect("starts");
     until("both linked", || {
@@ -6436,3 +6460,6 @@ async fn mid_run_keychain_lock_keeps_in_memory_pairing_on_restart() {
     );
     hq.shutdown().await;
 }
+
+#[path = "doubt_tests.rs"]
+mod doubt_tests;

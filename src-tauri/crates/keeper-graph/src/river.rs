@@ -140,7 +140,8 @@ type Ends = (String, String, String);
 /// The priority of node `n`: [`number`]'s rule in SQL.
 macro_rules! number_sql {
     () => {
-        "(CASE WHEN json_type(n.properties, '$.\"keeper:priority\"') IN ('integer', 'real') \
+        "(CASE WHEN (instr(n.properties, 'keeper:priority') > 0 OR instr(n.properties, '\\u') > 0) \
+           AND json_type(n.properties, '$.\"keeper:priority\"') IN ('integer', 'real') \
            AND json_extract(n.properties, '$.\"keeper:priority\"') BETWEEN 0 AND 99 \
            AND json_extract(n.properties, '$.\"keeper:priority\"') \
              = CAST(json_extract(n.properties, '$.\"keeper:priority\"') AS INTEGER) \
@@ -264,6 +265,58 @@ fn updated_ts_sql(schema: UpdatedSchema) -> &'static str {
 /// [`NODE`] extended with `updated_ts` for `schema`.
 pub(crate) fn node_sql(schema: UpdatedSchema) -> String {
     format!("{NODE}, {} AS updated_ts", updated_ts_sql(schema))
+}
+
+/// Milliseconds since 1970 decoded from a valid 26-character Crockford Base32
+/// ULID event id, matching [`ulid_ts_sql`]'s validation rule.
+pub(crate) fn ulid_event_ms(event_id: &str) -> Option<i64> {
+    let bytes = event_id.as_bytes();
+    if bytes.len() != 26 {
+        return None;
+    }
+    let first = bytes[0].to_ascii_uppercase();
+    if !matches!(first, b'0'..=b'7') {
+        return None;
+    }
+    if !bytes.iter().all(|b| {
+        let u = b.to_ascii_uppercase();
+        matches!(u, b'0'..=b'9' | b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z')
+    }) {
+        return None;
+    }
+    let prefix: String = event_id[..10].to_ascii_uppercase();
+    ulid_prefix_ms(&prefix)
+}
+
+/// The `files_entries.id` named by node `kind` + `properties` for `updated_ts`
+/// lookup, matching [`file_updated_ts_sql`]'s exact contract.
+pub(crate) fn file_updated_entry_id(
+    domain: &str,
+    kind: &str,
+    properties: &Map<String, Value>,
+) -> Option<String> {
+    let raw = if kind == "Resource" {
+        let loc = properties.get(locator::MEMBER).and_then(Value::as_object)?;
+        if loc.get("kind").and_then(Value::as_str) != Some("internal") {
+            return None;
+        }
+        loc.get("locator").and_then(Value::as_str)?
+    } else if kind == "Collection" {
+        properties
+            .get(file_ref::DIRECTORY)
+            .and_then(Value::as_str)?
+    } else {
+        return None;
+    };
+    let expected_len = domain.len() + 33;
+    if raw.len() != expected_len {
+        return None;
+    }
+    let rest = raw
+        .strip_prefix("files:")?
+        .strip_prefix(domain)?
+        .strip_prefix('/')?;
+    (rest.len() == 26).then(|| rest.to_owned())
 }
 
 /// Milliseconds since 1970 decoded from a 10-character Crockford Base32 ULID
@@ -662,6 +715,13 @@ pub(crate) struct Item {
     view: Option<Value>,
 }
 
+#[derive(Default)]
+struct TiedInspector {
+    variants: Vec<Item>,
+    variant_of: Option<Item>,
+    configures: Vec<Item>,
+}
+
 impl Item {
     pub(crate) fn of(row: &Map<String, Value>, domain: &str) -> Option<Self> {
         let id = text(row, "id")?;
@@ -699,6 +759,87 @@ impl Item {
             },
             view: text(row, "view").and_then(|raw| serde_json::from_str(&raw).ok()),
         })
+    }
+
+    /// Build an [`Item`] directly in Rust from raw `kg_nodes` fields and its
+    /// already-parsed `properties` object, avoiding SQLite `json_extract` and
+    /// correlated subqueries when loading an entire graph into memory.
+    pub(crate) fn from_properties(
+        domain: &str,
+        id: String,
+        kind: String,
+        title: String,
+        properties: &Map<String, Value>,
+        place: Option<&str>,
+        updated_ms: Option<i64>,
+    ) -> Self {
+        let number = properties.get(PRIORITY).and_then(number);
+        let module = if kind == "Collection" {
+            properties
+                .get(MODULE)
+                .filter(|m| m.is_string() && admits_module(m))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let tag = if kind == "Collection" {
+            properties
+                .get(TAG)
+                .and_then(Value::as_str)
+                .and_then(defined_tag)
+        } else {
+            None
+        };
+        let extra = properties.get("okf:extra").and_then(Value::as_object);
+        let date = extra.and_then(|e| e.get("date")).and_then(|d| match d {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+        let loc = properties.get(locator::MEMBER).and_then(Value::as_object);
+        let source = loc
+            .and_then(|l| l.get("kind"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let names_val = if kind == "Resource" && source.as_deref() == Some("internal") {
+            loc.and_then(|l| l.get("locator"))
+        } else {
+            properties.get(file_ref::DIRECTORY)
+        };
+        let names = names_val.and_then(Value::as_str);
+        let stands_for = stands_for(&Stands {
+            kind: &kind,
+            module: module.as_deref(),
+            source: source.as_deref(),
+            named: names_val.is_some_and(|v| !v.is_null()),
+            entry: entry_of(domain, &kind, source.as_deref(), names).is_some(),
+            place,
+        });
+        let view = extra
+            .and_then(|e| e.get("keeper"))
+            .and_then(Value::as_object)
+            .and_then(|k| k.get("view"))
+            .filter(|v| v.is_object())
+            .cloned();
+        Self {
+            node: GraphRiverNodeVm {
+                link: keeper_graph_api::node_link(domain, &id),
+                kind,
+                title,
+                priority: priority(number),
+                priority_number: number,
+                importance: None,
+                module,
+                tag,
+                date,
+                source: source.filter(|kind| kind != "internal"),
+                stands_for,
+                updated_ms,
+                id,
+            },
+            view,
+        }
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -832,25 +973,34 @@ impl Reader<'_> {
     /// The domain's root `Collection`: the one carrying
     /// `okf:profile_version`, else the first collection nothing contains.
     pub(crate) fn root(&self) -> Result<Option<Item>, ReadError> {
-        let node = self.node_sql()?;
         let profiled = format!(
-            "SELECT {node} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
-             AND {ACTIVE} AND json_type(n.properties, '$.\"{PROFILE_VERSION}\"') IS NOT NULL \
+            "SELECT n.id AS id FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+             AND {ACTIVE} \
+             AND (instr(n.properties, '{PROFILE_VERSION}') > 0 OR instr(n.properties, '\\u') > 0) \
+             AND json_type(n.properties, '$.\"{PROFILE_VERSION}\"') IS NOT NULL \
              ORDER BY n.title, n.id LIMIT 1"
         );
-        if let Some(root) = self
-            .items(&self.query(&profiled, &[json!(self.domain)])?)
-            .pop()
+        if let Some(id) = self
+            .query(&profiled, &[json!(self.domain)])?
+            .first()
+            .and_then(|row| text(row, "id"))
         {
-            return Ok(Some(root));
+            return self.node(&id);
         }
         let top = format!(
-            "SELECT {node} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+            "SELECT n.id AS id FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
              AND {ACTIVE} AND NOT EXISTS (SELECT 1 FROM kg_edges e WHERE e.graph = n.graph \
                AND e.to_id = n.id AND e.type = 'contains' AND e.lifecycle = 'active') \
              ORDER BY n.title, n.id LIMIT 1"
         );
-        Ok(self.items(&self.query(&top, &[json!(self.domain)])?).pop())
+        match self
+            .query(&top, &[json!(self.domain)])?
+            .first()
+            .and_then(|row| text(row, "id"))
+        {
+            Some(id) => self.node(&id),
+            None => Ok(None),
+        }
     }
 
     /// The domain's topics.
@@ -1035,7 +1185,36 @@ impl Reader<'_> {
     /// `owner`'s active members of `which` kind at or above `threshold`,
     /// each once however it is held (the earliest order key of its `contains`
     /// edges), in the owner's order: priority, `sort`, title, id.
-    fn members(
+    ///
+    /// Two-phase execution: first selects only the winning `LIMIT` ids using
+    /// the minimal sort expressions, then hydrates full [`NODE`] columns
+    /// (including `place_sql` correlated subqueries and JSON fields) only for
+    /// the returned page rather than every discarded member of large folders.
+    /// Hydrate [`Item`]s for `picked_ids` in one batched query (or chunked
+    /// when over [`CHUNK`]), returning a map keyed by node id.
+    fn hydrate_ids(&self, picked_ids: &[String]) -> Result<HashMap<String, Item>, ReadError> {
+        if picked_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let node = self.node_sql()?;
+        let mut by_id: HashMap<String, Item> = HashMap::with_capacity(picked_ids.len());
+        for chunk in picked_ids.chunks(CHUNK) {
+            let hydrate = format!(
+                "SELECT {node} FROM kg_nodes n WHERE n.graph = ? AND n.id IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut hparams = vec![json!(self.domain)];
+            hparams.extend(ids(chunk));
+            for item in self.items(&self.query(&hydrate, &hparams)?) {
+                by_id.insert(item.node.id.clone(), item);
+            }
+        }
+        Ok(by_id)
+    }
+
+    /// Phase 1 of [`Self::members`]: select only the ordered winning node ids
+    /// for one owner stone without running full [`NODE`] hydration yet.
+    fn member_ids(
         &self,
         owner: &Item,
         which: Which,
@@ -1043,30 +1222,84 @@ impl Reader<'_> {
         threshold: i64,
         count: usize,
         offset: usize,
-    ) -> Result<Vec<Item>, ReadError> {
+    ) -> Result<Vec<String>, ReadError> {
         if count == 0 {
             return Ok(Vec::new());
         }
         let band = band_sql();
-        let node = self.node_sql()?;
         let (held, bound) = self.held(owner);
-        let (row, of_rows) = a_row_of(owner, self.domain);
+        let (row, of_rows) = if self.graph.has_variants()? {
+            a_row_of(owner, self.domain)
+        } else {
+            (String::new(), Vec::new())
+        };
         let (sql, mut params) = match sort.sql() {
-            None => (
-                format!(
-                    "SELECT {node} FROM {held} e \
-                       CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-                     WHERE {ACTIVE}{row}{} AND {band} <= ? \
-                     GROUP BY n.id \
-                     ORDER BY {BY_NUMBER}, updated_ts DESC NULLS LAST, n.title, n.id \
-                     LIMIT ? OFFSET ?",
-                    which.filter()
-                ),
-                Vec::new(),
-            ),
+            None => {
+                let schema = self.graph.updated_schema()?;
+                let updated = match (schema.nodes, schema.files) {
+                    (true, true) => concat!(
+                        "NULLIF(MAX(COALESCE(",
+                        ulid_ts_sql!("b.node_ev"),
+                        ", ''), COALESCE((SELECT ",
+                        ulid_ts_sql!("f.updated_event_id"),
+                        " FROM files_entries f WHERE f.domain = b.graph AND f.id = (\
+                         CASE WHEN b.raw_ref IS NOT NULL \
+                           AND substr(b.raw_ref, 1, length(b.graph) + 7) = 'files:' || b.graph || '/' \
+                           AND length(b.raw_ref) = length(b.graph) + 33 \
+                           THEN substr(b.raw_ref, length(b.graph) + 8) END)), '')), '')"
+                    ),
+                    (true, false) => ulid_ts_sql!("b.node_ev"),
+                    (false, true) => concat!(
+                        "(SELECT ",
+                        ulid_ts_sql!("f.updated_event_id"),
+                        " FROM files_entries f WHERE f.domain = b.graph AND f.id = (\
+                         CASE WHEN b.raw_ref IS NOT NULL \
+                           AND substr(b.raw_ref, 1, length(b.graph) + 7) = 'files:' || b.graph || '/' \
+                           AND length(b.raw_ref) = length(b.graph) + 33 \
+                           THEN substr(b.raw_ref, length(b.graph) + 8) END))"
+                    ),
+                    (false, false) => "NULL",
+                };
+                let node_ev_col = if schema.nodes {
+                    "n.updated_event_id"
+                } else {
+                    "NULL"
+                };
+                let raw_ref_col = if schema.files {
+                    "CASE WHEN n.kind = 'Resource' \
+                       AND (instr(n.properties, '$locator') > 0 OR instr(n.properties, '\\u') > 0) \
+                       AND json_extract(n.properties, '$.\"$locator\".kind') = 'internal' \
+                       AND json_type(n.properties, '$.\"$locator\".locator') = 'text' \
+                       THEN json_extract(n.properties, '$.\"$locator\".locator') \
+                     WHEN n.kind = 'Collection' \
+                       AND (instr(n.properties, 'okf:directory') > 0 OR instr(n.properties, '\\u') > 0) \
+                       AND json_type(n.properties, '$.\"okf:directory\"') = 'text' \
+                       THEN json_extract(n.properties, '$.\"okf:directory\"') END"
+                } else {
+                    "NULL"
+                };
+                (
+                    format!(
+                        "SELECT b.id AS id FROM ( \
+                           SELECT n.id AS id, n.graph AS graph, n.title AS title, \
+                             {NUMBER} AS number, {node_ev_col} AS node_ev, {raw_ref_col} AS raw_ref \
+                           FROM {held} e \
+                             CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                           WHERE {ACTIVE}{row}{} \
+                           GROUP BY n.id \
+                         ) b \
+                         WHERE (CASE WHEN b.number <= {HIGH_AT} THEN 0 WHEN b.number >= {LOW_AT} THEN 2 ELSE 1 END) <= ? \
+                         ORDER BY b.number IS NULL, b.number, {updated} DESC NULLS LAST, b.title, b.id \
+                         LIMIT ? OFFSET ?",
+                        which.filter()
+                    ),
+                    Vec::new(),
+                )
+            }
             Some((key, direction, path)) => (
                 format!(
-                    "SELECT {node}, MIN({key}) AS sort_key FROM {held} e \
+                    "SELECT n.id AS id, {NUMBER} AS number, MIN({key}) AS sort_key \
+                     FROM {held} e \
                        CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
                      WHERE {ACTIVE}{row}{} AND {band} <= ? \
                      GROUP BY n.id \
@@ -1080,7 +1313,31 @@ impl Reader<'_> {
         params.extend(bound);
         params.extend(of_rows);
         params.extend([json!(threshold), limit(count), limit(offset)]);
-        Ok(self.items(&self.query(&sql, &params)?))
+        Ok(self
+            .query(&sql, &params)?
+            .iter()
+            .filter_map(|row| text(row, "id"))
+            .collect())
+    }
+
+    fn members(
+        &self,
+        owner: &Item,
+        which: Which,
+        sort: &Sort,
+        threshold: i64,
+        count: usize,
+        offset: usize,
+    ) -> Result<Vec<Item>, ReadError> {
+        let picked_ids = self.member_ids(owner, which, sort, threshold, count, offset)?;
+        if picked_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_id = self.hydrate_ids(&picked_ids)?;
+        Ok(picked_ids
+            .into_iter()
+            .filter_map(|id| by_id.remove(&id))
+            .collect())
     }
 
     /// `item`'s view in `layout`, `over` it what a frame asks for.
@@ -1135,6 +1392,9 @@ impl Reader<'_> {
     /// Whether `member`, of `owner`, is a variant that stands under its main file
     /// in that list.
     fn folded(&self, owner: &Item, member: &str) -> Result<bool, ReadError> {
+        if !self.graph.has_variants()? {
+            return Ok(false);
+        }
         let (row, of_rows) = a_row_of(owner, self.domain);
         let sql = format!("SELECT 1 AS one FROM kg_nodes n WHERE n.graph = ? AND n.id = ?{row}");
         let mut params = vec![json!(self.domain), json!(member)];
@@ -1187,29 +1447,72 @@ impl Reader<'_> {
         Ok(rows.first().and_then(|row| text(row, "place")))
     }
 
-    /// The nodes tied to `id` by `relation`, or with `up` those `id` is tied to; by
-    /// title, at most `most`. Its variants are tied to a main file.
-    fn tied(
-        &self,
-        id: &str,
-        relation: &str,
-        up: bool,
-        most: usize,
-    ) -> Result<Vec<Item>, ReadError> {
-        let (near, far) = if up {
-            ("from_id", "to_id")
-        } else {
-            ("to_id", "from_id")
-        };
-        let node = self.node_sql()?;
+    /// Fetch `variants`, `variant_of`, and `configures` for `id` using one
+    /// lightweight edge lookup and hydrating full [`NODE`] columns only for
+    /// matched target ids (avoiding 3 heavy `{node}` prepares when none exist).
+    fn tied_inspector(&self, id: &str) -> Result<TiedInspector, ReadError> {
         let sql = format!(
-            "SELECT DISTINCT {node} FROM kg_edges e CROSS JOIN kg_nodes n \
-               ON n.graph = e.graph AND n.id = e.{far} \
-             WHERE e.graph = ?1 AND e.{near} = ?2 AND e.type = '{relation}' \
-             AND e.lifecycle = 'active' AND {ACTIVE} AND n.id <> ?2 \
-             ORDER BY n.title, n.id LIMIT ?3"
+            "SELECT e.type AS rel, \
+               CASE WHEN e.from_id = ?2 THEN 1 ELSE 0 END AS up, \
+               CASE WHEN e.from_id = ?2 THEN e.to_id ELSE e.from_id END AS other \
+             FROM kg_edges e \
+             WHERE e.graph = ?1 AND e.lifecycle = 'active' AND e.from_id <> e.to_id AND ( \
+               (e.to_id = ?2 AND e.type = '{VARIANT_OF}') OR \
+               (e.from_id = ?2 AND e.type IN ('{VARIANT_OF}', '{CONFIGURES}')) \
+             )"
         );
-        Ok(self.items(&self.query(&sql, &[json!(self.domain), json!(id), limit(most)])?))
+        let rows = self.query(&sql, &[json!(self.domain), json!(id)])?;
+        if rows.is_empty() {
+            return Ok(TiedInspector::default());
+        }
+        let mut variant_ids: HashSet<String> = HashSet::new();
+        let mut variant_of_ids: HashSet<String> = HashSet::new();
+        let mut configures_ids: HashSet<String> = HashSet::new();
+        let mut all_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for row in &rows {
+            let (Some(rel), Some(other)) = (text(row, "rel"), text(row, "other")) else {
+                continue;
+            };
+            let up = row.get("up").and_then(Value::as_i64) == Some(1);
+            if seen.insert(other.clone()) {
+                all_ids.push(other.clone());
+            }
+            if rel == VARIANT_OF && !up {
+                variant_ids.insert(other);
+            } else if rel == VARIANT_OF && up {
+                variant_of_ids.insert(other);
+            } else if rel == CONFIGURES && up {
+                configures_ids.insert(other);
+            }
+        }
+        let node = self.node_sql()?;
+        let mut by_id: HashMap<String, Item> = HashMap::new();
+        for chunk in all_ids.chunks(CHUNK) {
+            let hsql = format!(
+                "SELECT {node} FROM kg_nodes n WHERE n.graph = ? AND {ACTIVE} AND n.id IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut hparams = vec![json!(self.domain)];
+            hparams.extend(ids(chunk));
+            for item in self.items(&self.query(&hsql, &hparams)?) {
+                by_id.insert(item.node.id.clone(), item);
+            }
+        }
+        let take_sorted = |set: HashSet<String>, max: usize| -> Vec<Item> {
+            let mut items: Vec<Item> = set
+                .into_iter()
+                .filter_map(|nid| by_id.get(&nid).cloned())
+                .collect();
+            items.sort_by(|a, b| (&a.node.title, a.id()).cmp(&(&b.node.title, b.id())));
+            items.truncate(max);
+            items
+        };
+        Ok(TiedInspector {
+            variants: take_sorted(variant_ids, MAX_LINKS),
+            variant_of: take_sorted(variant_of_ids, 1).pop(),
+            configures: take_sorted(configures_ids, MAX_LINKS),
+        })
     }
 
     /// Those of `nodes`, active ones, that are members of `owner`.
@@ -1232,18 +1535,31 @@ impl Reader<'_> {
         threshold: i64,
     ) -> Result<HashMap<String, Counts>, ReadError> {
         let columns = Counts::columns();
+        let has_variants = self.graph.has_variants()?;
         let mut out = HashMap::new();
         let (topics, plain): (Vec<&Item>, Vec<&Item>) =
             owners.iter().partition(|owner| owner.node.tag.is_some());
         let plain: Vec<String> = plain.iter().map(|owner| owner.node.id.clone()).collect();
-        let (row, _) = is_a_row(self.domain, "e.from_id", None);
+        let (row, _) = if has_variants {
+            is_a_row(self.domain, "e.from_id", None)
+        } else {
+            (String::new(), Vec::new())
+        };
         let (left_out, outside) = ui::left_out("e.to_id", self.graph.texts_from_outside());
         for chunk in plain.chunks(CHUNK) {
             let sql = format!(
-                "SELECT e.from_id AS owner, {columns} \
-                 FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-                 WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
-                 AND {ACTIVE}{row} AND e.from_id IN ({}){left_out} GROUP BY e.from_id",
+                "SELECT owner, \
+                   COUNT(DISTINCT CASE WHEN kind = 'Collection' THEN id END) AS collections, \
+                   COUNT(DISTINCT CASE WHEN kind <> 'Collection' THEN id END) AS entries, \
+                   COUNT(DISTINCT CASE WHEN kind = 'Collection' AND band > ? THEN id END) AS collections_below, \
+                   COUNT(DISTINCT CASE WHEN kind <> 'Collection' AND band > ? THEN id END) AS entries_below \
+                 FROM ( \
+                   SELECT e.from_id AS owner, n.id AS id, n.kind AS kind, \
+                     (CASE WHEN {NUMBER} <= {HIGH_AT} THEN 0 WHEN {NUMBER} >= {LOW_AT} THEN 2 ELSE 1 END) AS band \
+                   FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                   WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
+                   AND {ACTIVE}{row} AND e.from_id IN ({}){left_out} \
+                 ) GROUP BY owner",
                 placeholders(chunk.len())
             );
             let mut params = vec![json!(threshold), json!(threshold), json!(self.domain)];
@@ -1257,7 +1573,11 @@ impl Reader<'_> {
         }
         for topic in topics {
             let (held, bound) = self.held(topic);
-            let (row, of_rows) = a_row_of(topic, self.domain);
+            let (row, of_rows) = if has_variants {
+                a_row_of(topic, self.domain)
+            } else {
+                (String::new(), Vec::new())
+            };
             let sql = format!(
                 "SELECT {columns} FROM {held} e \
                  CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id WHERE {ACTIVE}{row}"
@@ -1404,12 +1724,12 @@ impl Reader<'_> {
         let list = placeholders(shown.len());
         let sql = format!(
             "SELECT node, COUNT(*) AS n FROM ( \
-               SELECT e.from_id AS node FROM kg_edges e JOIN kg_nodes n \
+               SELECT e.from_id AS node FROM kg_edges e CROSS JOIN kg_nodes n \
                  ON n.graph = e.graph AND n.id = e.to_id \
                WHERE e.graph = ? AND e.type = ? AND e.lifecycle = 'active' AND {ACTIVE} \
                AND e.from_id IN ({list}) AND e.to_id NOT IN ({list}) \
                UNION ALL \
-               SELECT e.to_id AS node FROM kg_edges e JOIN kg_nodes n \
+               SELECT e.to_id AS node FROM kg_edges e CROSS JOIN kg_nodes n \
                  ON n.graph = e.graph AND n.id = e.from_id \
                WHERE e.graph = ? AND e.type = ? AND e.lifecycle = 'active' AND {ACTIVE} \
                AND e.to_id IN ({list}) AND e.from_id NOT IN ({list}) \
@@ -1800,18 +2120,35 @@ impl Builder<'_, '_> {
     }
 
     /// Each stone's rows by its view; the selected node stays a row of the
-    /// current stone (INV-13).
+    /// current stone (INV-13). Batch-hydrates winning row ids across all stones
+    /// in a single SQL query instead of one `{node}` query per stone.
     fn rows(&mut self, selected: Option<&Item>) -> Result<(), ReadError> {
-        for stone in &mut self.placed {
+        let mut per_stone: Vec<(usize, Vec<String>)> = Vec::with_capacity(self.placed.len());
+        let mut all_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (idx, stone) in self.placed.iter().enumerate() {
             let which = match stone.view.mode {
                 GraphStoneMode::Title => continue,
                 GraphStoneMode::Names => Which::Any,
                 GraphStoneMode::Records => Which::Entries,
             };
             let rows = usize::try_from(stone.view.rows).unwrap_or(1);
-            stone.rows =
+            let picked =
                 self.reader
-                    .members(&stone.item, which, &stone.sort, self.threshold, rows, 0)?;
+                    .member_ids(&stone.item, which, &stone.sort, self.threshold, rows, 0)?;
+            for id in &picked {
+                if seen.insert(id.clone()) {
+                    all_ids.push(id.clone());
+                }
+            }
+            per_stone.push((idx, picked));
+        }
+        let hydrated = self.reader.hydrate_ids(&all_ids)?;
+        for (idx, picked) in per_stone {
+            self.placed[idx].rows = picked
+                .into_iter()
+                .filter_map(|id| hydrated.get(&id).cloned())
+                .collect();
         }
         let (Some(selected), Some(current)) = (selected, self.placed.first_mut()) else {
             return Ok(());
@@ -1986,10 +2323,18 @@ fn compute(
     let counts = reader.counts(&owners, threshold)?;
     let incoming = reader.links_in(&row_ids)?;
     let modules = reader.modules(&row_ids)?;
-    let variants = reader.variants_of(&row_ids)?;
+    let variants = if reader.graph.has_variants()? {
+        reader.variants_of(&row_ids)?
+    } else {
+        HashMap::new()
+    };
     // A variant is a row beside its main file only as the source of a link: one
     // more than the stone lists.
-    let mains = reader.mains_of(&row_ids)?;
+    let mains = if reader.graph.has_variants()? {
+        reader.mains_of(&row_ids)?
+    } else {
+        HashMap::new()
+    };
     let mut beside: HashSet<(&str, &str)> = HashSet::new();
     if !mains.is_empty() {
         for stone in &placed {
@@ -2216,7 +2561,7 @@ pub fn view_node(
         domain: &source.database,
     };
     let overlay = overlay(&graph, source, state, server);
-    let node = match ui::node_vm(&graph, &overlay, id, &|_| None) {
+    let node = match ui::node_vm_for_inspector(&graph, &overlay, id) {
         Ok(Some(node)) => node,
         Ok(None) | Err(ReadError::NotHere) => return Err(RiverError::Unknown),
         Err(error) => return Err(error.into()),
@@ -2295,7 +2640,16 @@ pub fn view_node(
         .map(|p| p.node);
     let links = reader.incoming(&node.id, None, MAX_LINKS)?;
     let source_ids: Vec<String> = links.iter().map(|(_, _, s)| s.node.id.clone()).collect();
-    let holders = reader.holders(&source_ids)?;
+    let holders = if source_ids.is_empty() {
+        HashMap::new()
+    } else {
+        reader.holders(&source_ids)?
+    };
+    let incoming_total = if links.len() < MAX_LINKS {
+        len(links.len())
+    } else {
+        reader.incoming_total(&node.id)?
+    };
     let incoming = links
         .into_iter()
         .map(|(edge_id, relation, source)| GraphRiverLinkVm {
@@ -2305,11 +2659,11 @@ pub fn view_node(
             source: source.node,
         })
         .collect();
-    let incoming_total = reader.incoming_total(&node.id)?;
     let nodes = |items: Vec<Item>| items.into_iter().map(|item| item.node).collect::<Vec<_>>();
-    let variants = nodes(reader.tied(&node.id, VARIANT_OF, false, MAX_LINKS)?);
-    let variant_of = nodes(reader.tied(&node.id, VARIANT_OF, true, 1)?).pop();
-    let configures = nodes(reader.tied(&node.id, CONFIGURES, true, MAX_LINKS)?);
+    let tied = reader.tied_inspector(&node.id)?;
+    let variants = nodes(tied.variants);
+    let variant_of = tied.variant_of.map(|item| item.node);
+    let configures = nodes(tied.configures);
     let keys: Map<String, Value> = properties
         .iter()
         .map(|p| (p.key.clone(), p.value.clone()))
@@ -2328,10 +2682,14 @@ pub fn view_node(
         None
     };
     // A commit may have landed since the description was read.
-    let sentence = level::on_stones(&reader, std::slice::from_ref(&node.id), None)?
-        .sentences
-        .remove(&node.id)
-        .filter(|said| node.description.as_ref() == Some(&said.text));
+    let sentence = if node.description.is_some() {
+        level::on_stones(&reader, std::slice::from_ref(&node.id), None)?
+            .sentences
+            .remove(&node.id)
+            .filter(|said| node.description.as_ref() == Some(&said.text))
+    } else {
+        None
+    };
     Ok(GraphViewNodeVm {
         ok: true,
         domain: source.database.clone(),

@@ -98,13 +98,9 @@ pub enum LifecyclePhase {
 /// is a no-op), so this never returns an error in practice.
 #[tauri::command]
 pub async fn app_lifecycle_changed(
-    app: tauri::AppHandle,
     state: State<'_, AppState>,
     phase: LifecyclePhase,
 ) -> Result<(), IpcError> {
-    // Only a phone reports this, and only it has something more to do.
-    #[cfg(desktop)]
-    let _ = &app;
     match phase {
         LifecyclePhase::Foreground => {
             // Beside `RunEvent::Resumed`; whichever comes first, twice is once.
@@ -118,7 +114,7 @@ pub async fn app_lifecycle_changed(
             let paused_at = slot_take(&state.paused_at);
             #[cfg(not(desktop))]
             if paused_at.is_some() {
-                came_back(&app);
+                came_back();
             }
             if should_restart_sync(paused_at, SystemTime::now(), STALE_RESUME_THRESHOLD) {
                 tracing::info!(
@@ -163,14 +159,14 @@ pub async fn app_lifecycle_changed(
 /// keeper is on the screen again. `RunEvent::Resumed` does not say so: the runtime sends it for the start
 /// alone, and an iPhone's scenes send nothing in its place.
 #[cfg(not(desktop))]
-fn came_back(app: &tauri::AppHandle) {
+fn came_back() {
     #[cfg(target_os = "ios")]
     {
         // A refusal may have cleared meanwhile: the microphone was allowed, or a call ended.
         crate::voice_ipc::voice_rearm();
         crate::voice_notify::resumed();
     }
-    crate::files_phone::phone_files_all(app, "foreground");
+    crate::files_phone::rounds_from_now("foreground");
 }
 
 #[cfg(test)]

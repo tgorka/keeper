@@ -39,6 +39,10 @@ import {
 import { keepQuiet } from "@/lib/quiet";
 import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import {
+  diskEncryptionNoticeStore,
+  resetDiskEncryptionNoticeForTest,
+} from "@/lib/stores/disk-encryption-notice";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { proposedChangesStore, resetChangesForTest } from "@/lib/stores/proposed-changes";
@@ -119,6 +123,7 @@ beforeEach(() => {
   resetDraftedForTest();
   resetRequestedPlaceForTest();
   resetProposedTextsStoneForTest();
+  resetDiskEncryptionNoticeForTest();
   riverFailureStore.getState().setFailed(false);
   capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
   primaryViewStore.setState({ view: "inbox" });
@@ -130,6 +135,7 @@ afterEach(() => {
   resetDraftedForTest();
   resetRequestedPlaceForTest();
   resetProposedTextsStoneForTest();
+  resetDiskEncryptionNoticeForTest();
   riverFailureStore.getState().setFailed(false);
   settingsUiStore.getState().clearReveal();
   resetCoreClientForTest();
@@ -185,6 +191,7 @@ describe("Notifications on one drive's node (E05-REQ-07)", () => {
     update: { kind: "available", version: "9.9.9" },
     failures: [],
     faults: [{ domain: "beta", key: "features", sentence: "Not a list." }],
+    diskEncryption: null,
     hidden: [],
   });
 
@@ -248,6 +255,20 @@ describe("Notifications on one drive's node (E05-REQ-07)", () => {
       "alpha",
     ]);
     expect(alone?.reading).toMatchObject({ tone: "warn", text: "Not checked" });
+  });
+
+  it("shows a device-wide unencrypted-disk notice on the whole stone, and excludes it from a single drive's node (E08-REQ-02)", () => {
+    const diskEncryption = {
+      id: "disk-encryption:1",
+      title: "This disk is not encrypted",
+      detail: "Turn on LUKS disk encryption to protect keeper's files at rest.",
+    };
+    const whole = notificationsVm({ ...signals(), diskEncryption }, {}, () => null);
+    expect(whole.reading.text).toBe("8 new");
+    expect(whole.face.rows.map(({ title }) => title)).toContain(diskEncryption.title);
+    const alone = whole.within?.(["alpha"]);
+    expect(alone?.reading.text).toBe("3 new");
+    expect(alone?.face.rows.map(({ title }) => title)).not.toContain(diskEncryption.title);
   });
 });
 
@@ -518,6 +539,39 @@ describe("NotificationsPlace", () => {
     expect(filesSyncOverview).toHaveBeenCalledTimes(1);
     expect(jobsSubscribe).toHaveBeenCalledTimes(1);
     expect(syncSignal.get().vm?.domains).toHaveLength(1);
+  });
+
+  it("shows a live unencrypted-disk notice from Rust, marks it seen, and drops it when cleared (E08-REQ-02)", async () => {
+    render(<NotificationsPlace kept={placesPort([], docFixture())} />);
+    await later(0);
+    act(() => approve([]));
+    expect(rows()).toEqual([]);
+
+    act(() => {
+      diskEncryptionNoticeStore.setState(
+        {
+          notice: {
+            id: "disk-encryption:1",
+            title: "This disk is not encrypted",
+            detail: "Turn on FileVault in System Settings to protect keeper's files at rest.",
+          },
+          shownId: "disk-encryption:1",
+        },
+        true,
+      );
+    });
+    expect(rows()).toEqual([["This disk is not encrypted", true]]);
+    expect(place()?.reading).toMatchObject({ tone: "fresh", text: "1 new" });
+
+    await act(async () => {
+      await place()?.face.rows[0].acts?.[0].run();
+    });
+    expect(rows()).toEqual([["This disk is not encrypted", false]]);
+
+    act(() => {
+      resetDiskEncryptionNoticeForTest();
+    });
+    expect(rows()).toEqual([]);
   });
 
   it("tells a recording that ended while the window was open, once, for as long as it is", async () => {
