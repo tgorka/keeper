@@ -411,6 +411,7 @@ export default function AnswerTable(props: AnswerTableProps) {
   }, [lines]);
   const tab = last ?? first;
   const [bare, setBare] = useState(first === null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: lines and drawn change which [data-row] elements exist in the DOM.
   useLayoutEffect(() => {
     const el = region.current;
     if (el === null) return;
@@ -422,7 +423,7 @@ export default function AnswerTable(props: AnswerTableProps) {
     if (at !== null && there(at)) setLast(at);
     else if (last !== null && !there(last)) setLast(null);
     setBare(!there(at) && !there(tab));
-  });
+  }, [lines, last, tab, drawn]);
 
   // ── What is in view ──
   const look = useCallback(() => {
@@ -473,6 +474,15 @@ export default function AnswerTable(props: AnswerTableProps) {
   useLayoutEffect(look, [look, drawn, air]);
   const looks = useRef(look);
   looks.current = look;
+  const scrollFrame = useRef(0);
+  const onScroll = useCallback(() => {
+    if (scrollFrame.current !== 0) return;
+    scrollFrame.current = requestAnimationFrame(() => {
+      scrollFrame.current = 0;
+      looks.current();
+    });
+  }, []);
+  useEffect(() => () => cancelAnimationFrame(scrollFrame.current), []);
   useEffect(() => {
     if (region.current === null || typeof ResizeObserver === "undefined") return;
     // The inspector rises under it: what has the cursor stays in view. One observer for as long as
@@ -664,7 +674,7 @@ export default function AnswerTable(props: AnswerTableProps) {
         data-down={seen.down ? "" : undefined}
         aria-label="Rows"
         tabIndex={bare ? 0 : -1}
-        onScroll={look}
+        onScroll={onScroll}
         onKeyDown={onKeyDown}
         onFocus={(event) => {
           const at = placeAt(event.target);

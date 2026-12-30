@@ -227,6 +227,7 @@ import {
   containsEdge,
   type DrawnEdge,
   drawnEdges,
+  LINKS_TO,
   type NameRoom,
   RiverEdges,
   type StoneBox,
@@ -970,7 +971,24 @@ function JourneyMap(
     () => [frame, finder.results.hits, currentScrollOffset, hits],
     [frame, finder.results.hits, currentScrollOffset, hits],
   );
-  const [rows, measure] = useRowBoxes(stage, rowLayout);
+  // Only rows referenced by a `links_to` edge or a pinned-place tie ever anchor an edge; skip DOM
+  // row measurement entirely when no edge points at a row.
+  const wantedRows = useMemo(() => {
+    const ids = new Set<string>();
+    for (const edge of effectiveEdges) {
+      if (edge.relation === LINKS_TO) {
+        ids.add(edge.from);
+        ids.add(edge.to);
+      }
+    }
+    if (place === null) {
+      for (const tie of props.ties) {
+        if (tie.row !== null) ids.add(tie.row);
+      }
+    }
+    return ids;
+  }, [effectiveEdges, place, props.ties]);
+  const [rows, measure] = useRowBoxes(stage, rowLayout, wantedRows);
   const rightPlaced = placed.filter((p) => p.place === "right");
   const hasChildren = rightPlaced.length > 0;
   const currentRiverStone = placed.find((p) => p.place === "river")?.stone;
@@ -1120,8 +1138,9 @@ function JourneyMap(
     [maxScrollOffset, filteredCollections, onSetBankOffset],
   );
 
-  // Attach a non-passive wheel listener on the stage so smooth right-bank scrolling prevents page
-  // scrolling cleanly without browser passive-listener warnings.
+  // Attach the non-passive wheel listener only while the right bank can actually scroll, so
+  // WebKitGTK's async scrolling thread stays off the main thread everywhere else.
+  const canWheelBank = maxScrollOffset > 0 && size.width > 630 && !writing;
   const wheelRef = useRef({ maxScrollOffset, width: size.width, scrollBankBy });
   wheelRef.current = { maxScrollOffset, width: size.width, scrollBankBy };
   useEffect(() => {
@@ -1129,6 +1148,7 @@ function JourneyMap(
     wheelAccum.current = 0;
   }, [frame.focus]);
   useEffect(() => {
+    if (!canWheelBank) return;
     const el = stage.current;
     if (el === null) return;
     const onWheel = (event: globalThis.WheelEvent) => {
@@ -1138,9 +1158,10 @@ function JourneyMap(
       const overRight =
         target?.closest('[data-place="right"], .journey-bank-track, .journey-bank-pager') !== null;
       if (!overRight) {
+        // Check expanded stone / inspector first so scrolling inside them skips forced layout.
+        if (target?.closest(".journey-stone-expanded, .journey-water-inspector") !== null) return;
         const stageRect = el.getBoundingClientRect();
         if (event.clientX < stageRect.left + stageRect.width * 0.68) return;
-        if (target?.closest(".journey-stone-expanded, .journey-water-inspector") !== null) return;
       }
       event.preventDefault();
       wheelAccum.current += event.deltaY;
@@ -1153,7 +1174,7 @@ function JourneyMap(
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [canWheelBank]);
 
   const driveOf = (at: { domain: string; server?: string | null }) => driveNamed(atlas, at);
   const trackGrab = useRef(0);

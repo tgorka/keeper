@@ -213,12 +213,43 @@ export function Connections({
     }
   }, [river.height, river.width]);
 
+  const rememberTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearRememberTimer = () => {
+    if (rememberTimer.current !== null) {
+      clearTimeout(rememberTimer.current);
+      rememberTimer.current = null;
+    }
+  };
+  const activeKey = active?.key;
+  useEffect(() => {
+    void activeKey;
+    return () => {
+      if (rememberTimer.current !== null) {
+        clearTimeout(rememberTimer.current);
+        rememberTimer.current = null;
+      }
+    };
+  }, [activeKey]);
   const remember = (index: number) => {
+    clearRememberTimer();
     const edge = members[index]?.id;
     const top = names.current?.scrollTop ?? 0;
     const groupsTop = list.current?.scrollTop ?? 0;
     if (edge === position.edge && top === position.top && groupsTop === position.groupsTop) return;
     onPosition({ group: active.key, offset: index, edge, top, groupsTop });
+  };
+  const rememberLatest = useRef(remember);
+  rememberLatest.current = remember;
+  const rowLatest = useRef(row);
+  rowLatest.current = row;
+  // Defer saving scroll offsets to RiverView until scroll settles so scrolling a long connections
+  // list does not re-render the entire RiverView on every scroll pixel.
+  const scheduleRemember = () => {
+    clearRememberTimer();
+    rememberTimer.current = setTimeout(() => {
+      rememberTimer.current = null;
+      rememberLatest.current(rowLatest.current);
+    }, 100);
   };
   const follow = (index: number) => {
     // A bank stone, or a press in WebKit without focus, may skip the row's focus event.
@@ -276,7 +307,15 @@ export function Connections({
       <Boulder cutout={cutout} />
       <div className="journey-face connections" data-stone-no-activate="">
         <div className="connections-bar">
-          <button ref={back} type="button" data-ask-none="" onClick={onBack}>
+          <button
+            ref={back}
+            type="button"
+            data-ask-none=""
+            onClick={() => {
+              clearRememberTimer();
+              onBack();
+            }}
+          >
             <ArrowLeft size={15} aria-hidden />
             Files
           </button>
@@ -334,7 +373,12 @@ export function Connections({
         ) : !active ? (
           <p role="status">{answer ? "No connections." : "Reading connections…"}</p>
         ) : (
-          <div className="connections-list" ref={list} onScroll={() => remember(row)}>
+          <div
+            className="connections-list"
+            ref={list}
+            onScroll={scheduleRemember}
+            onScrollEnd={() => remember(row)}
+          >
             {[true, false].map((incoming) => {
               const section = groups.filter((g) => g.incoming === incoming);
               const direction = incoming ? "Incoming" : "Outgoing";
@@ -359,6 +403,7 @@ export function Connections({
                             aria-expanded={chosen}
                             aria-label={`${direction} ${group.title}. ${count}`}
                             onClick={() => {
+                              clearRememberTimer();
                               point(undefined);
                               if (!chosen)
                                 onPosition({
@@ -387,7 +432,8 @@ export function Connections({
                                 onWheel={() => {
                                   pointing.current = true;
                                 }}
-                                onScroll={() => remember(row)}
+                                onScroll={scheduleRemember}
+                                onScrollEnd={() => remember(row)}
                               >
                                 {group.members.map(({ hit, id }, i) => (
                                   <button

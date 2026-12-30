@@ -353,3 +353,51 @@ it("keeps the conversation beside the file and makes every member a name on the 
     expect.objectContaining({ collection: expect.objectContaining({ id: RIVER_IDS.y2026 }) }),
   );
 });
+
+it("does not spam onPosition on every scroll pixel and flushes once scrolling settles", async () => {
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
+  const atlas = new Atlas(coreClient(), [RIVER_DOMAIN]);
+  const file = riverViewNode({ target: RIVER_DOMAIN, node: RIVER_IDS.winterLight }).node;
+  atlas.idOf(RIVER_DOMAIN, file.id);
+  const layout = writingLayout({ width: 1260, height: 910 }, "falls", 0, []);
+  if (!layout) throw new Error("missing layout");
+  const onPosition = vi.fn();
+  render(
+    <Connections
+      file={file}
+      atlas={atlas}
+      layout={layout}
+      revision="one"
+      cutout="outcrop-water"
+      talking={false}
+      position={{ offset: 0 }}
+      onBack={vi.fn()}
+      onVisit={vi.fn()}
+      onMenu={vi.fn()}
+      onPosition={onPosition}
+    >
+      {({ face, side, edges }) => (
+        <>
+          <ul>
+            {face}
+            {side}
+          </ul>
+          {edges}
+        </>
+      )}
+    </Connections>,
+  );
+  await button(/^Incoming Links to\. 60/);
+  onPosition.mockClear();
+
+  const pane = document.querySelector(".connections-members") as HTMLElement;
+  for (const top of [40, 80, 120, 160, 200]) {
+    pane.scrollTop = top;
+    fireEvent.scroll(pane);
+  }
+  expect(onPosition).not.toHaveBeenCalled();
+
+  fireEvent(pane, new Event("scrollend", { bubbles: false }));
+  expect(onPosition).toHaveBeenCalledTimes(1);
+  expect(onPosition).toHaveBeenLastCalledWith(expect.objectContaining({ top: 200 }));
+});

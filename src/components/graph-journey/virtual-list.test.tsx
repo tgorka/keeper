@@ -413,4 +413,52 @@ describe("click guard on list changes", () => {
     rerender(<List items={items} />);
     expect(isUnseen(screen.getByRole("button", { name: "Row 1" }), performance.now())).toBe(true);
   });
+
+  it("skips re-renders and forced layout reads on intra-window scroll pixels", () => {
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+    let renders = 0;
+    const onPosition = vi.fn();
+    function Tracked() {
+      const scroller = { current: null as HTMLDivElement | null };
+      return (
+        <VirtualList
+          items={ROWS}
+          total={ROWS.length}
+          rowHeight={40}
+          label="Rows"
+          keyOf={(row) => row.id}
+          face={{ scroller, initialScrollTop: 0, onPosition }}
+          renderRow={(row, index) => {
+            if (index === 0) renders += 1;
+            return (
+              <button type="button" data-vrow>
+                {row.title}
+              </button>
+            );
+          }}
+        />
+      );
+    }
+    render(<Tracked />);
+    const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
+    const baseRenders = renders;
+    rectSpy.mockClear();
+    onPosition.mockClear();
+
+    // Small scrolls inside the same row window must not re-render rows or read layout rects.
+    for (const px of [5, 12, 24, 35]) {
+      scroller.scrollTop = px;
+      fireEvent.scroll(scroller);
+    }
+    expect(renders).toBe(baseRenders);
+    expect(rectSpy).not.toHaveBeenCalled();
+    expect(onPosition).toHaveBeenCalledTimes(4);
+    expect(onPosition).toHaveBeenLastCalledWith(false);
+
+    // Crossing well past the overscan window mounts new rows synchronously without calling markTop.
+    scroller.scrollTop = 40 * 30;
+    fireEvent.scroll(scroller);
+    expect(screen.getByText("Row 31")).toBeInTheDocument();
+    expect(rectSpy).not.toHaveBeenCalled();
+  });
 });

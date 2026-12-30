@@ -18,6 +18,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -339,23 +340,25 @@ function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
 // ── Scrolling ────────────────────────────────────────────────────────────────────────────────
 
 export interface Scrolled {
-  top: number;
   height: number;
-  extent: number;
+  above: boolean;
+  below: boolean;
 }
 
-const STILL: Scrolled = { top: 0, height: 0, extent: 0 };
+const STILL: Scrolled = { height: 0, above: false, below: false };
 
-/** Where `el` is scrolled to, and how to read it again; its own size is watched. */
+/** Whether `el` fades above or below and how tall it is; only discrete edge/size changes re-render. */
 export function useScrolled(el: RefObject<HTMLElement | null>): [Scrolled, () => void] {
   const [at, setAt] = useState(STILL);
   const read = useCallback(() => {
     if (el.current === null) return;
     const { scrollTop: top, clientHeight: height, scrollHeight: extent } = el.current;
+    const above = top > 1;
+    const below = top < extent - height - 1;
     setAt((last) =>
-      last.top === top && last.height === height && last.extent === extent
+      last.height === height && last.above === above && last.below === below
         ? last
-        : { top, height, extent },
+        : { height, above, below },
     );
   }, [el]);
   useLayoutEffect(() => {
@@ -369,8 +372,8 @@ export function useScrolled(el: RefObject<HTMLElement | null>): [Scrolled, () =>
 }
 
 /** The classes that let what is cut above and below fade out. */
-export const fades = ({ top, height, extent }: Scrolled) =>
-  cn(top > 1 && "journey-fade-above", top < extent - height - 1 && "journey-fade-below");
+export const fades = ({ above, below }: Scrolled) =>
+  cn(above && "journey-fade-above", below && "journey-fade-below");
 
 // ── Rows ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -460,6 +463,23 @@ export function PlaceRows({
   const settled = useRef<{ pitch: number; first: number; top: number; opened: number } | null>(
     null,
   );
+  const onTopRef = useRef(onTop);
+  onTopRef.current = onTop;
+  const onPosition = useCallback(() => {
+    read();
+    const el = scroller.current;
+    if (el === null) return;
+    const top = el.scrollTop;
+    if (settled.current !== null) {
+      settled.current = {
+        ...settled.current,
+        first: settled.current.pitch > 0 ? top / settled.current.pitch : settled.current.first,
+        top,
+      };
+      onTopRef.current(Math.round(top));
+    }
+  }, [read]);
+
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el === null || view.height === 0) return;
@@ -477,12 +497,17 @@ export function PlaceRows({
       } else if (last !== null) {
         el.scrollTop = last.first * pitch;
       }
+      read();
     }
     const top = el.scrollTop;
     settled.current = { pitch, first: top / pitch, top, opened };
-    onTop(Math.round(top));
-  }, [view, rows, returnedTo, usable, pitch, onTop]);
+    onTopRef.current(Math.round(top));
+  }, [view.height, rows, returnedTo, usable, pitch, read]);
 
+  const face = useMemo(
+    () => ({ scroller, initialScrollTop: startAt.current, onPosition }),
+    [onPosition],
+  );
   const icons = rows.some((r) => r.icon !== undefined);
   const revealIndex = reveal === null ? -1 : rows.findIndex((r) => r.id === reveal);
   return (
@@ -501,7 +526,7 @@ export function PlaceRows({
         rowHeight={pitch}
         label={label}
         keyOf={(r) => r.id}
-        face={{ scroller, initialScrollTop: startAt.current, onPosition: read }}
+        face={face}
         reveal={revealIndex}
         restore={returnedTo != null && returnedTo === reveal}
         onRevealed={onRevealed}

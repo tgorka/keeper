@@ -48,6 +48,7 @@ import {
   type RefCallback,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -214,6 +215,28 @@ export interface WindowSlice {
  * and they are inserted in index order so the result stays ascending, which is
  * what a positioned container needs to paint in one pass.
  */
+function visibleSpan(
+  offsets: Float64Array,
+  count: number,
+  top: number,
+  height: number,
+  overscan: number,
+): { from: number; to: number; lastVisible: number } {
+  if (count === 0) {
+    return { from: 0, to: -1, lastVisible: -1 };
+  }
+  const first = indexAt(offsets, count, top);
+  let last = first;
+  while (last + 1 < count && offsets[last + 1] < top + height) {
+    last += 1;
+  }
+  return {
+    from: Math.max(0, first - overscan),
+    to: Math.min(count - 1, last + overscan),
+    lastVisible: last,
+  };
+}
+
 export function windowSlice(
   offsets: Float64Array,
   count: number,
@@ -225,13 +248,7 @@ export function windowSlice(
   if (count === 0) {
     return { indices: [], lastVisible: -1 };
   }
-  const first = indexAt(offsets, count, top);
-  let last = first;
-  while (last + 1 < count && offsets[last + 1] < top + height) {
-    last += 1;
-  }
-  const from = Math.max(0, first - overscan);
-  const to = Math.min(count - 1, last + overscan);
+  const { from, to, lastVisible: last } = visibleSpan(offsets, count, top, height, overscan);
 
   const indices: number[] = [];
   for (const extra of forced) {
@@ -269,6 +286,13 @@ export function useWindowedRows<K>({
   const rowSizes = useRef<ResizeObserver | null>(null);
   const [revision, setRevision] = useState(0);
   const [view, setView] = useState({ top: 0, height: ASSUMED_VIEWPORT_HEIGHT });
+  const liveTop = useRef(0);
+  const committedSpan = useRef<{
+    from: number;
+    to: number;
+    lastVisible: number;
+    height: number;
+  } | null>(null);
   const [anchor, setAnchor] = useState<{ index: number; token: number } | null>(null);
   const token = useRef(0);
   const reveals = useRef(onReveal);
@@ -278,6 +302,7 @@ export function useWindowedRows<K>({
     view,
     scrollMargin,
     stickyInset,
+    overscan,
   });
 
   useEffect(() => {
@@ -319,6 +344,25 @@ export function useWindowedRows<K>({
         top: element.scrollTop,
         height: height > 0 ? height : ASSUMED_VIEWPORT_HEIGHT,
       };
+      liveTop.current = next.top;
+      const prevSpan = committedSpan.current;
+      if (prevSpan !== null && prevSpan.height === next.height) {
+        const cur = latest.current;
+        const span = visibleSpan(
+          cur.offsets,
+          cur.count,
+          next.top - cur.scrollMargin,
+          next.height,
+          cur.overscan,
+        );
+        if (
+          span.from === prevSpan.from &&
+          span.to === prevSpan.to &&
+          span.lastVisible === prevSpan.lastVisible
+        ) {
+          return;
+        }
+      }
       setView((prev) => (prev.top === next.top && prev.height === next.height ? prev : next));
     };
     sync();
@@ -353,9 +397,35 @@ export function useWindowedRows<K>({
 
   const totalSize = offsets[count];
 
-  useEffect(() => {
-    latest.current = { offsets, count, view, scrollMargin, stickyInset };
-  });
+  const currentSpan = useMemo(
+    () => visibleSpan(offsets, count, view.top - scrollMargin, view.height, overscan),
+    [offsets, count, view.top, view.height, scrollMargin, overscan],
+  );
+
+  useLayoutEffect(() => {
+    latest.current = { offsets, count, view, scrollMargin, stickyInset, overscan };
+    committedSpan.current = { ...currentSpan, height: view.height };
+    // If row measurements or count changed while an intra-span scroll left `view.top` behind
+    // `liveTop`, re-check whether the live scroll position now crosses into a different span.
+    if (viewport.current !== null && liveTop.current !== view.top) {
+      const liveSpan = visibleSpan(
+        offsets,
+        count,
+        liveTop.current - scrollMargin,
+        view.height,
+        overscan,
+      );
+      if (
+        liveSpan.from !== currentSpan.from ||
+        liveSpan.to !== currentSpan.to ||
+        liveSpan.lastVisible !== currentSpan.lastVisible
+      ) {
+        setView((prev) =>
+          prev.top === liveTop.current ? prev : { ...prev, top: liveTop.current },
+        );
+      }
+    }
+  }, [offsets, count, view, scrollMargin, stickyInset, overscan, currentSpan]);
 
   const reveal = useCallback((index: number) => {
     const {
@@ -370,21 +440,23 @@ export function useWindowedRows<K>({
     }
     const top = current[index] + margin;
     const bottom = current[index + 1] + margin;
-    let next = seen.top;
-    if (top < seen.top + inset) {
+    const currentTop = viewport.current !== null ? liveTop.current : seen.top;
+    let next = currentTop;
+    if (top < currentTop + inset) {
       next = top - inset;
-    } else if (bottom > seen.top + seen.height) {
+    } else if (bottom > currentTop + seen.height) {
       next = bottom - seen.height;
     }
     // Clamped here rather than trusted back from the element: jsdom's
     // `scrollTop` setter is a no-op and the browser silently clamps, so reading
     // the value back would give two different answers to the same request.
     next = Math.min(Math.max(next, 0), Math.max(0, current[total] + margin - seen.height));
+    liveTop.current = next;
     if (next !== seen.top) {
-      setView((prev) => ({ ...prev, top: next }));
-      if (viewport.current !== null) {
-        viewport.current.scrollTop = next;
-      }
+      setView((prev) => (prev.top === next ? prev : { ...prev, top: next }));
+    }
+    if (viewport.current !== null && next !== currentTop) {
+      viewport.current.scrollTop = next;
     }
     token.current += 1;
     setAnchor({ index, token: token.current });

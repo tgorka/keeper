@@ -611,9 +611,50 @@ export function AgentsSidebar({
     [],
   );
 
-  // It comes back as it was left: the list, and how far down it.
+  // It comes back as it was left: the list, and how far down it. Scroll offsets are kept in a ref
+  // during active scrolling and flushed when scrolling settles or on unmount so scrolling never
+  // triggers per-pixel Zustand store updates.
+  const pendingScroll = useRef<number | null>(null);
+  const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushScroll = () => {
+    if (scrollTimer.current !== null) {
+      clearTimeout(scrollTimer.current);
+      scrollTimer.current = null;
+    }
+    const next = pendingScroll.current;
+    if (next === null) return;
+    pendingScroll.current = null;
+    if (listStore.getState().scroll !== next) listStore.setState({ scroll: next });
+  };
   useLayoutEffect(() => {
     if (scroller.current !== null) scroller.current.scrollTop = listStore.getState().scroll;
+    const unsub = listStore.subscribe((state, prev) => {
+      // Cancel any deferred scroll write if an explicit reset (search, stack change, or store
+      // scroll update) happened while scrolling — even when `prev.scroll` was already 0.
+      if (
+        state.scroll !== prev.scroll ||
+        state.query !== prev.query ||
+        state.stack !== prev.stack
+      ) {
+        if (scrollTimer.current !== null) {
+          clearTimeout(scrollTimer.current);
+          scrollTimer.current = null;
+        }
+        pendingScroll.current = null;
+      }
+    });
+    return () => {
+      unsub();
+      if (scrollTimer.current !== null) {
+        clearTimeout(scrollTimer.current);
+        scrollTimer.current = null;
+      }
+      const next = pendingScroll.current;
+      pendingScroll.current = null;
+      if (next !== null && listStore.getState().scroll !== next) {
+        listStore.setState({ scroll: next });
+      }
+    };
   }, []);
 
   /** One step back in the list, and never out of it: Escape changes nothing around the client. */
@@ -773,7 +814,12 @@ export function AgentsSidebar({
       <div
         ref={scroller}
         className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 pb-1.5 [scrollbar-color:var(--input)_transparent] [scrollbar-width:thin]"
-        onScroll={(event) => listStore.setState({ scroll: event.currentTarget.scrollTop })}
+        onScroll={(event) => {
+          pendingScroll.current = event.currentTarget.scrollTop;
+          if (scrollTimer.current !== null) clearTimeout(scrollTimer.current);
+          scrollTimer.current = setTimeout(flushScroll, 120);
+        }}
+        onScrollEnd={flushScroll}
       >
         {/* Without the client in sight, what stands in its place says this. */}
         {status !== null && !connected && !private_ && inClient && <Say>{status.sentence}</Say>}

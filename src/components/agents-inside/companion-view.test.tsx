@@ -6,6 +6,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { describe, expect, it } from "vitest";
+import { listStore } from "@/components/agents-inside/sidebar/list-state";
 import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { CommandDialog } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -638,5 +639,33 @@ describe("shared single-thread local observation in full-screen CompanionView (s
     await act(() => new Promise((done) => setTimeout(done, 40)));
     expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1);
     expect(lookupPendingPull("pr:tgorka/keeper#42")).toBeNull();
+  });
+
+  it("defers sidebar scroll persistence during scrolling, flushes on scrollend, and cancels on search reset", async () => {
+    await draw();
+    await ready();
+    const scroller = list().querySelector<HTMLElement>(".overflow-y-auto") as HTMLElement;
+    expect(scroller).not.toBeNull();
+    expect(listStore.getState().scroll).toBe(0);
+
+    // Rapid scroll events must not call listStore.setState on every pixel.
+    for (const top of [20, 60, 120, 180]) {
+      scroller.scrollTop = top;
+      fireEvent.scroll(scroller);
+    }
+    expect(listStore.getState().scroll).toBe(0);
+
+    // Settling (`scrollend`) persists the final offset once.
+    fireEvent(scroller, new Event("scrollend", { bubbles: false }));
+    expect(listStore.getState().scroll).toBe(180);
+
+    // Scrolling again and immediately typing in search resets scroll to 0 and cancels the pending timer.
+    scroller.scrollTop = 320;
+    fireEvent.scroll(scroller);
+    const search = within(list()).getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "tiles" } });
+    expect(listStore.getState().scroll).toBe(0);
+    await act(() => new Promise((done) => setTimeout(done, 160)));
+    expect(listStore.getState().scroll).toBe(0);
   });
 });
