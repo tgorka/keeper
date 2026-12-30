@@ -1704,3 +1704,49 @@ async fn a_folder_of_notes_is_retitled_and_not_a_byte_moves() {
         assert!(note.tags.contains(&format!("new/{n}")) && note.tags.contains(&format!("t{n}")));
     }
 }
+
+/// Deleting notes with persisted `following` / `owed` edits while keeper is stopped
+/// reconciles those pending edits on cold startup so idle polling does not stay pinned
+/// at 3 s forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_deletion_of_pending_edits_reconciles_on_cold_start() {
+    let mut w = World::new(&[
+        ("a.md", "# Old\n"),
+        ("b.md", "---\ntitle: Old\n---\nText.\n"),
+    ])
+    .await;
+    w.imported("a.md").await;
+    w.imported("b.md").await;
+
+    // Create a pending `following` edit on `a.md` and a pending `owed` edit on `b.md`,
+    // persisted to `DUE_FILE` before shutdown without settling them to the graph.
+    let editor = w.open(&w.bench.note("a.md").id, "a.md");
+    w.save(&editor, "# New Heading\n");
+    unregister(&editor);
+    w.write("b.md", "---\ntitle: New Block\n---\nText.\n").await;
+    let vault = w.vault().clone();
+    notes_nodes::keep_due(&vault);
+
+    let pending_before = notes_nodes::pending_paths(&vault);
+    assert!(pending_before.contains(&"a.md".to_owned()));
+    assert!(pending_before.contains(&"b.md".to_owned()));
+
+    // Stop keeper and delete both files on disk while stopped.
+    notes_nodes::forget(&vault);
+    std::fs::remove_file(vault.root.join("a.md")).expect("delete a.md offline");
+    std::fs::remove_file(vault.root.join("b.md")).expect("delete b.md offline");
+
+    // Cold startup must reconcile both confirmed offline deletions after rename detection
+    // and rewrite `DUE_FILE` so subsequent restarts stay clean too.
+    w.bench.start().await;
+    assert!(
+        notes_nodes::pending_paths(&vault).is_empty(),
+        "cold startup must clear pending following/owed edits for offline-deleted files"
+    );
+    notes_nodes::forget(&vault);
+    notes_nodes::load(&vault);
+    assert!(
+        notes_nodes::pending_paths(&vault).is_empty(),
+        "cleaned DUE_FILE must remain empty across a subsequent restart"
+    );
+}

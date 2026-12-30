@@ -1252,7 +1252,7 @@ async fn read_vault(
         .filter(|entry| entry.ino != 0)
         .map(|entry| (entry.ino, entry.clone()))
         .collect();
-    let seen = {
+    let (seen, walk_ok) = {
         let vault = vault.clone();
         // The walk is `read_dir` plus one `lstat` per entry — blocking IO, so it
         // belongs on the blocking pool and not on a runtime worker.
@@ -1264,10 +1264,10 @@ async fn read_vault(
         })
         .await
         {
-            Ok(seen) => seen,
+            Ok(seen) => (seen, true),
             Err(error) => {
                 tracing::warn!(%error, "notes: the vault walk failed; leaving the index empty");
-                Vec::new()
+                (Vec::new(), false)
             }
         }
     };
@@ -1296,7 +1296,6 @@ async fn read_vault(
             crate::notes_nodes::renamed(vault, &from.path, &entry.path);
         }
     }
-    crate::notes_nodes::keep_due(vault);
     let adopt = plan
         .adopt
         .into_iter()
@@ -1306,6 +1305,23 @@ async fn read_vault(
         .chain(parsed)
         .map(|(entry, filed)| (entry.path.clone(), (entry, filed)))
         .collect();
+    // Reconcile pending local edits/moves/drafts whose files were deleted offline
+    // while keeper was stopped (confirmed `NotFound` only, after rename detection).
+    if walk_ok && std::fs::read_dir(&vault.root).is_ok() {
+        let mut confirmed_removed = Vec::new();
+        for rel in crate::notes_nodes::pending_paths(vault) {
+            if !state.filed.contains_key(&rel)
+                && contained(vault, &rel).ok().is_some_and(|path| {
+                    std::fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+            {
+                confirmed_removed.push(rel);
+            }
+        }
+        crate::notes_nodes::gone_many(vault, &confirmed_removed);
+    }
+    crate::notes_nodes::keep_due(vault);
     crate::notes_nodes::take_stirred(vault);
     state.entries = state
         .filed
