@@ -30,6 +30,7 @@ const NOTHING: NoticeSignals = {
   update: { kind: "upToDate" },
   failures: [],
   faults: [],
+  diskEncryption: null,
   hidden: [],
 };
 const of = (over: Partial<NoticeSignals>) => noticesOf({ ...NOTHING, ...over });
@@ -337,6 +338,35 @@ describe("what each cause says, and where it leads", () => {
       ["keeper does not listen for its phrase", { to: "section", section: "voice" }],
       ["A setting of makidrive was not applied", { to: "place", id: "settings" }],
     ]);
+  });
+
+  it("warns when keeper's data directory lies on an unencrypted disk, and stays silent when null (E08-REQ-02)", () => {
+    expect(of({ diskEncryption: null })).toEqual([]);
+    const raw = {
+      id: "disk-encryption:1",
+      title: "This disk is not encrypted",
+      detail: "Turn on LUKS disk encryption to protect keeper's files at rest.",
+    };
+    const [notice, ...rest] = of({ diskEncryption: raw });
+    expect(rest).toEqual([]);
+    expect(notice).toMatchObject({
+      id: raw.id,
+      covers: [raw.id],
+      title: raw.title,
+      detail: raw.detail,
+      icon: "warning",
+      tone: "warn",
+      atMs: null,
+      domain: null,
+      lead: { to: "section", section: "storage" },
+      from: "settings",
+    });
+    expect(of({ diskEncryption: raw, hidden: ["settings"] })[0].lead).toBeNull();
+    // Seen once marked, and fresh again only if Rust reports a new unencrypted episode.
+    const seen = { [raw.id]: NOW };
+    expect(isFresh(notice, seen)).toBe(false);
+    const [again] = of({ diskEncryption: { ...raw, id: "disk-encryption:2" } });
+    expect(isFresh(again, seen)).toBe(true);
   });
 
   it("never leads to a place this device hides", () => {
