@@ -2948,7 +2948,7 @@ pub(crate) fn effective_destination_dir(data_dir: &Path, platform: &Arc<dyn Plat
 fn destination_profile_table(_platform: &Arc<dyn Platform>) -> DestinationProfileTable {
     // Asked before the drives themselves: those that come in between are among them.
     let are_all = crate::files_drives::are_listed();
-    let held = crate::files_drives::held();
+    let held = crate::files_drives::held_linked();
     if held.is_empty() && !are_all {
         return Err("keeper does not see its drives yet".to_owned());
     }

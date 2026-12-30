@@ -360,6 +360,20 @@ describe("the Notes view on the phone stack", () => {
     expect(stackLevel(2)).toBeNull();
   });
 
+  it("does not say that there is no vault while keeper has not read the drives", async () => {
+    const { notesVaults } = await import("@/lib/ipc/client");
+    const why = "keeper is still reading this device's drives.";
+    vi.mocked(notesVaults).mockRejectedValue({ code: "internal", message: why });
+    try {
+      render(<PhoneShell />);
+      await tapDrawerRow(/^Notes/);
+      expect(await screen.findByText(why)).toBeInTheDocument();
+      expect(screen.queryByText(/No notes vault yet/)).toBeNull();
+    } finally {
+      vi.mocked(notesVaults).mockResolvedValue([VAULT]);
+    }
+  });
+
   it("is absent — no row, no level — where the build has no notes", async () => {
     capabilitiesStore.getState().applySnapshot({ ...PHONE, notes: false });
     primaryViewStore.getState().setView("notes");

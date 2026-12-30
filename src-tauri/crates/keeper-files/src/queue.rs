@@ -71,6 +71,23 @@ impl PendingBody {
     }
 }
 
+/// A waiting `Create` whose name is already held on the server by an entry
+/// this replica has not received yet (a short race or a replica hole): it
+/// waits quietly here instead of minting repeated conflict copies. An older
+/// keeper passes this by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnseenHolder {
+    /// The live entry id reported in the server's conflict receipt (`detail.entity_id`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_id: Option<String>,
+    /// When this device first observed the unseen holder (or last re-probed when `holder_id` is absent), in epoch ms.
+    pub since_ms: i64,
+    /// Snapshot of non-live rows at `(parent_id, fold)` when `holder_id` is `None`,
+    /// so only newly arrived non-live rows trigger an early re-probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_live_mark: Option<String>,
+}
+
 /// One put waiting for its commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
@@ -125,6 +142,12 @@ pub struct Pending {
     /// silence. An older keeper passes this by.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub typed: bool,
+    /// A `Create` the server answered with a name conflict whose live holder
+    /// this replica has not received yet: it waits quietly here until that
+    /// entry arrives rather than minting conflict copies in a loop. An older
+    /// keeper passes this by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_holder: Option<UnseenHolder>,
 }
 
 impl Pending {
@@ -169,6 +192,7 @@ impl Pending {
             && self.ambiguous_owner == other.ambiguous_owner
             && self.again == other.again
             && self.typed == other.typed
+            && self.unseen_holder == other.unseen_holder
     }
 
     /// Whether there are words in it that a person typed in keeper.
@@ -1240,6 +1264,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         }
     }
 
@@ -1434,6 +1459,11 @@ mod tests {
         let queue = Queue::new(dir.path().join("files-queue.json"));
         let mut put = pending("r", "a.txt");
         put.again = Some(Again::after(None, "sync.validator_error".into(), 7));
+        put.unseen_holder = Some(UnseenHolder {
+            holder_id: Some("01J00000000000000000000009".to_owned()),
+            since_ms: 42,
+            non_live_mark: None,
+        });
         queue.save([&put]).expect("saved");
         let bytes = std::fs::read(&queue.file).expect("queue");
         let older: Vec<OlderPending> = serde_json::from_slice(&bytes).expect("an older keeper");
@@ -1442,7 +1472,14 @@ mod tests {
 
         std::fs::write(&queue.file, serde_json::to_vec(&older).expect("json")).expect("queue");
         let mut kept = queue.load().expect("an older queue");
-        assert_eq!(kept.pop().expect("the put"), Pending { again: None, ..put });
+        assert_eq!(
+            kept.pop().expect("the put"),
+            Pending {
+                again: None,
+                unseen_holder: None,
+                ..put
+            }
+        );
         assert!(kept.is_empty());
     }
 
@@ -1859,6 +1896,7 @@ mod tests {
                 ambiguous_owner: false,
                 again: None,
                 typed: false,
+                unseen_holder: None,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&unstamped))
@@ -2034,6 +2072,7 @@ mod tests {
                 ambiguous_owner: false,
                 again: None,
                 typed: false,
+                unseen_holder: None,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&unstamped))
@@ -2167,6 +2206,7 @@ mod tests {
                 ambiguous_owner: false,
                 again: None,
                 typed: false,
+                unseen_holder: None,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&queued))
@@ -2282,6 +2322,7 @@ mod tests {
                 ambiguous_owner: false,
                 again: None,
                 typed: false,
+                unseen_holder: None,
             };
             Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&landed_unstamped))
@@ -2412,6 +2453,7 @@ mod tests {
                 ambiguous_owner: false,
                 again: None,
                 typed: false,
+                unseen_holder: None,
             };
             let queue = Queue::new(layout.queue_file.clone());
             queue.save(std::slice::from_ref(&queued)).expect("seed");

@@ -496,6 +496,14 @@ pub fn pins(path: &std::path::Path) -> Vec<(String, String)> {
     pins
 }
 
+/// Take `table` away from the store at `path`, whoever has it open: what reads it from now on fails.
+pub fn break_table(path: &std::path::Path, table: &str) {
+    let conn = rusqlite::Connection::open(path).expect("opens");
+    conn.busy_timeout(Duration::from_secs(5)).expect("timeout");
+    conn.execute(&format!("ALTER TABLE {table} RENAME TO {table}_away"), [])
+        .expect("renames");
+}
+
 /// Mark the replica at `path` as bootstrapped against its server, as its
 /// first round would: from then on a round uploads what is staged.
 pub fn bootstrapped(path: &std::path::Path) {

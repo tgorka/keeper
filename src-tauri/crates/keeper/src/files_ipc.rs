@@ -18,7 +18,7 @@ use keeper_files::local::{DriveRelease, Materialized, Pinned};
 use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
 use keeper_files::{Files, Listed, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
-use keeper_files_api::roles::DriveRoles;
+use keeper_files_api::roles::{DriveRoles, NOTES};
 use keeper_hq_client::Hq;
 use keeper_ports::LinkState;
 
@@ -157,6 +157,16 @@ fn write_back_cards() -> std::sync::MutexGuard<'static, HashMap<String, Cards>> 
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Every card as it is now.
+#[cfg(not(desktop))]
+pub(crate) fn cards_now() -> HashMap<String, std::collections::BTreeMap<String, WriteBackVm>> {
+    let copy = |cards: &Cards| cards.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    write_back_cards()
+        .iter()
+        .map(|(domain, cards)| (domain.clone(), copy(cards)))
+        .collect()
+}
+
 /// `drive`'s write-back card in `domain`, after the last pass.
 pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> {
     let cards = write_back_cards().get(domain).cloned()?;
@@ -202,15 +212,20 @@ fn at(drive: String, path: String) -> Target {
     Target::Path { drive, path }
 }
 
-/// Run `call` on `domain` opened with a transfer, off the async runtime.
-async fn with_files<T, F>(domain: String, call: F) -> Result<T, IpcError>
+/// Run `call` on `domain` opened with a `transfer`, off the async runtime; without one for a
+/// drive's roles, which stand on this device alone, and so before its server was reached, too.
+async fn with_files<T, F>(domain: String, transfer: bool, call: F) -> Result<T, IpcError>
 where
     T: Send + 'static,
     F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
 {
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let files = crate::files_readonly_ipc::open(&hq, &domain, true)?;
+        let files = if transfer {
+            crate::files_readonly_ipc::open(&hq, &domain, true)?
+        } else {
+            crate::files_readonly_ipc::read_here(&hq, &domain)?
+        };
         call(&files).map_err(|error| error.to_string())
     })
     .await
@@ -240,7 +255,7 @@ pub async fn files_set_folder(
         roles_changed(&app);
         return Ok(());
     }
-    with_files(domain, move |files| files.set_folder(&drive, &folder)).await?;
+    with_files(domain, true, move |files| files.set_folder(&drive, &folder)).await?;
     roles_changed(&app);
     Ok(())
 }
@@ -257,11 +272,30 @@ pub async fn files_roles(
         "files_roles",
         serde_json::json!({"domain": domain, "drive": drive})
     );
-    with_files(domain, move |files| {
+    with_files(domain, false, move |files| {
         files.roles(&drive).map(|roles| roles.0)
     })
     .await
     .map(Relayed::Here)
+}
+
+/// Why a notes vault cannot be the drive itself (`notes_files::register_drive`): it keeps its
+/// index, its spaces and its templates in its folder, and pins all of it.
+const VAULT_NEEDS_A_FOLDER: &str = "The notes vault needs a folder in the drive, for example \
+notes. keeper makes the folder if it is not there.";
+
+/// `roles` as a drive may have them here, or why not.
+fn roles_of(roles: &BTreeMap<String, String>) -> Result<DriveRoles, String> {
+    let mut set = DriveRoles::default();
+    for (role, folder) in roles {
+        set.set(role, folder).map_err(|refused| {
+            keeper_files::FilesError::PathRefused(refused.to_string()).to_string()
+        })?;
+    }
+    match set.get(NOTES) {
+        Some("") => Err(VAULT_NEEDS_A_FOLDER.to_owned()),
+        _ => Ok(set),
+    }
 }
 
 /// Give `drive` exactly `roles` on this device (stored beside its folder and
@@ -269,7 +303,9 @@ pub async fn files_roles(
 /// it has none or pin a role this change adds, and rescan the notes vaults
 /// and sessions zones, so the vault, the recordings destination and the
 /// ledger may be set to it. A role folder outside the drive or overlapping
-/// another role's is refused and nothing is stored.
+/// another role's is refused and nothing is stored, and so is a notes vault
+/// without a folder ([`VAULT_NEEDS_A_FOLDER`]). On a phone a round follows: a
+/// drive that has no folder on it yet gets one, and in it its vault.
 #[tauri::command]
 pub async fn files_set_roles(
     app: tauri::AppHandle,
@@ -277,6 +313,8 @@ pub async fn files_set_roles(
     drive: String,
     roles: BTreeMap<String, String>,
 ) -> Result<(), IpcError> {
+    // Also where keeperd holds the drives, whose own rule lets a role be the drive itself.
+    let set = roles_of(&roles).map_err(refusal)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         crate::relay::call(
@@ -288,12 +326,7 @@ pub async fn files_set_roles(
         roles_changed(&app);
         return Ok(());
     }
-    with_files(domain, move |files| {
-        let mut set = DriveRoles::default();
-        for (role, folder) in &roles {
-            set.set(role, folder)
-                .map_err(|refused| keeper_files::FilesError::PathRefused(refused.to_string()))?;
-        }
+    with_files(domain, false, move |files| {
         files.set_roles_pinned(&drive, &set, crate::files_drives::this_device_use())
     })
     .await?;
@@ -341,7 +374,14 @@ pub(crate) fn held_differ(app: &tauri::AppHandle) {
 }
 
 fn roles_changed(app: &tauri::AppHandle) {
+    #[cfg(desktop)]
     crate::notes_vault::refresh(app);
+    // A drive has its folder on a phone, and a vault its files, after the next rounds.
+    #[cfg(not(desktop))]
+    {
+        crate::notes_vault::register(app);
+        crate::files_phone::rounds_from_now("roles");
+    }
     crate::sessions_root::refresh(app);
     crate::ipc::recordings_drives_changed(app);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -360,7 +400,7 @@ pub async fn files_pin(
         "files_pin",
         serde_json::json!({"domain": domain, "drive": drive, "path": path})
     );
-    with_files(domain, move |files| {
+    with_files(domain, true, move |files| {
         files.pin(&at(drive, path), &mut |_| {})
     })
     .await
@@ -378,7 +418,7 @@ pub async fn files_unpin(
         "files_unpin",
         serde_json::json!({"domain": domain, "drive": drive, "path": path})
     );
-    with_files(domain, move |files| files.unpin(&at(drive, path)))
+    with_files(domain, true, move |files| files.unpin(&at(drive, path)))
         .await
         .map(Relayed::Here)
 }
@@ -394,7 +434,7 @@ pub async fn files_materialize(
         "files_materialize",
         serde_json::json!({"domain": domain, "drive": drive, "path": path})
     );
-    with_files(domain, move |files| {
+    with_files(domain, true, move |files| {
         files.materialize(&at(drive, path), &mut |_| {})
     })
     .await
@@ -412,7 +452,7 @@ pub async fn files_dehydrate(
         "files_dehydrate",
         serde_json::json!({"domain": domain, "drive": drive, "path": path})
     );
-    with_files(domain, move |files| files.dehydrate(&at(drive, path)))
+    with_files(domain, true, move |files| files.dehydrate(&at(drive, path)))
         .await
         .map(Relayed::Here)
 }
@@ -434,7 +474,7 @@ pub async fn files_held_choose(
         })
     );
     let of = domain.clone();
-    let done = with_files(domain, move |files| {
+    let done = with_files(domain, true, move |files| {
         files.choose_held(&drive, path.as_deref(), choice, token.as_deref())
     })
     .await?;
@@ -445,11 +485,38 @@ pub async fn files_held_choose(
     Ok(Relayed::Here(done))
 }
 
+/// Remove one file deleted elsewhere that stayed on this disk because keeper
+/// could not tell whether a program had it open (`WriteBackProblem::OpenUnknown`,
+/// Story 0.5).
+#[tauri::command]
+pub async fn files_remove_deleted_here(
+    domain: String,
+    drive: String,
+    path: String,
+) -> Result<Relayed<bool>, IpcError> {
+    relayed!(
+        "files_remove_deleted_here",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
+    let of = domain.clone();
+    let drive_for_card = drive.clone();
+    let path_for_card = path.clone();
+    let removed = with_files(domain, true, move |files| {
+        files.remove_deleted_here(&drive, &path)
+    })
+    .await?;
+    if let Some(cards) = write_back_cards().get(&of).cloned() {
+        keeper_files::writeback::clear_open_unknown(&cards, &drive_for_card, &path_for_card);
+    }
+    wake_write_back(Some(&of));
+    Ok(Relayed::Here(removed))
+}
+
 /// *Release now*: one pass over every drive of `domain` with a folder.
 #[tauri::command]
 pub async fn files_release_now(domain: String) -> Result<Relayed<Vec<DriveRelease>>, IpcError> {
     relayed!("files_release_now", serde_json::json!({"domain": domain}));
-    with_files(domain, move |files| files.release(Trigger::Request))
+    with_files(domain, true, move |files| files.release(Trigger::Request))
         .await
         .map(Relayed::Here)
 }
@@ -465,7 +532,7 @@ pub async fn files_set_release_mode(
         "files_set_release_mode",
         serde_json::json!({"domain": domain, "drive": drive, "mode": mode})
     );
-    with_files(domain, move |files| {
+    with_files(domain, true, move |files| {
         files.set_release_mode(&drive, mode.as_ref())
     })
     .await
@@ -489,6 +556,7 @@ pub fn spawn_round_driver(changed: impl Fn() + Send + 'static) -> bool {
     }
     tauri::async_runtime::spawn(async move {
         let mut held = None;
+        let mut linked = None;
         loop {
             tokio::time::sleep(ROUND_POLL).await;
             let Some(hq) = crate::hq_ipc::service() else {
@@ -524,13 +592,24 @@ pub fn spawn_round_driver(changed: impl Fn() + Send + 'static) -> bool {
             }
             // A role follows its folder when that is moved on another device
             // (D-100), and what reads the drive by its roles looks again, as it
-            // does when the background service names other drives.
-            let now = tauri::async_runtime::spawn_blocking(crate::files_drives::held).await;
-            if let Ok(now) = now {
-                if are_others(held.as_deref(), &now) {
+            // does when the background service names other drives. Track linked
+            // drives separately too so recordings notice when an offline drive
+            // links in this run.
+            let now = tauri::async_runtime::spawn_blocking(|| {
+                (
+                    crate::files_drives::held(),
+                    crate::files_drives::held_linked(),
+                )
+            })
+            .await;
+            if let Ok((now_held, now_linked)) = now {
+                if are_others(held.as_deref(), &now_held)
+                    || are_others(linked.as_deref(), &now_linked)
+                {
                     changed();
                 }
-                held = Some(now);
+                held = Some(now_held);
+                linked = Some(now_linked);
             }
         }
     });
@@ -637,8 +716,7 @@ pub fn spawn_write_back_driver() -> bool {
     true
 }
 
-#[cfg_attr(not(desktop), allow(dead_code))]
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -826,3 +904,29 @@ mod write_back_signal_tests {
 #[cfg(test)]
 #[path = "files_ipc_conflicts_tests.rs"]
 mod conflicts_tests;
+
+#[cfg(test)]
+mod roles_tests {
+    use super::*;
+
+    /// "Saved." was said to a notes vault at the drive's top folder, and no vault came of it.
+    #[test]
+    fn a_notes_vault_without_a_folder_is_refused_in_words() {
+        let of = |roles: &[(&str, &str)]| {
+            let roles = roles
+                .iter()
+                .map(|(role, folder)| ((*role).to_owned(), (*folder).to_owned()))
+                .collect();
+            roles_of(&roles).map(|set| set.0)
+        };
+        for none in ["", "  "] {
+            let refused = of(&[(NOTES, none)]);
+            assert_eq!(refused, Err(VAULT_NEEDS_A_FOLDER.to_owned()));
+        }
+        let set = of(&[(NOTES, "round six/")]).expect("a folder of the drive");
+        assert_eq!(set.get(NOTES).map(String::as_str), Some("round six"));
+        // The other roles may be the drive itself, as before.
+        assert!(of(&[("recordings", "")]).is_ok());
+        assert!(of(&[]).is_ok());
+    }
+}

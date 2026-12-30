@@ -4344,6 +4344,7 @@ async fn a_running_device_leaves_a_domain_and_deletes_its_copy() {
         .replica(&scratch)
         .map_or(0, |held| held.state().outbox);
     post(&env("KEEPER_HQ_LIVE_ADMIN_LEAVE")).await;
+    running.note_self_leave(&scratch).expect("self-leave");
     let deadline = Instant::now() + JOIN_BOUND;
     let left = loop {
         let view = running.domains().borrow().clone();

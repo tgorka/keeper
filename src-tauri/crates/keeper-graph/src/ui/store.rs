@@ -198,6 +198,8 @@ pub struct Graph<'a> {
     outside: OnceLock<Vec<String>>,
     /// Whether `kg_nodes` and `files_entries` expose `updated_event_id`.
     updated_schema: OnceLock<UpdatedSchema>,
+    /// Whether the domain holds any active `keeper:variant_of` edge.
+    has_variants: OnceLock<bool>,
 }
 
 /// Why a read could not be made.
@@ -235,7 +237,26 @@ impl<'a> Graph<'a> {
             programs: false,
             outside: OnceLock::new(),
             updated_schema: OnceLock::new(),
+            has_variants: OnceLock::new(),
         }
+    }
+
+    /// Whether the domain holds any active `keeper:variant_of` edge. Cached
+    /// once per [`Graph`] so folders without file variants skip per-row
+    /// variant-folding subqueries and variant-count queries.
+    pub(crate) fn has_variants(&self) -> Result<bool, ReadError> {
+        if let Some(&has) = self.has_variants.get() {
+            return Ok(has);
+        }
+        let has = !self
+            .query(
+                "SELECT 1 AS one FROM kg_edges \
+                 WHERE graph = ?1 AND type = 'keeper:variant_of' AND lifecycle = 'active' LIMIT 1",
+                &[json!(self.domain)],
+            )?
+            .is_empty();
+        let _ = self.has_variants.set(has);
+        Ok(has)
     }
 
     /// Which tables on this replica carry `updated_event_id` for `Sort::Updated`.

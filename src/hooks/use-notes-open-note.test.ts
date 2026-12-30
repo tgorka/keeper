@@ -33,6 +33,7 @@ vi.mock("@/lib/stores/notes-vaults", async (importOriginal) => {
 
 import { useNotesOpenNote } from "@/hooks/use-notes-open-note";
 import { NOTES_OPEN_NOTE_EVENT } from "@/lib/ipc/client";
+import { NOTES_VAULTS_CHANGED_EVENT } from "@/lib/ipc/notes-vaults-events";
 import { requestedNodeStore, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { riverFailureStore } from "@/lib/room/river-state";
 import { resetNotesListStoreForTest } from "@/lib/stores/notes-list";
@@ -57,6 +58,8 @@ beforeEach(() => {
   unlisten.mockClear();
   setActiveVault.mockClear();
   listenImpl = (event, handler) => {
+    // The vaults are listened for as well, once somebody asks for them.
+    if (event === NOTES_VAULTS_CHANGED_EVENT) return Promise.resolve(() => {});
     registeredFor = event;
     registered = handler;
     return Promise.resolve(unlisten);

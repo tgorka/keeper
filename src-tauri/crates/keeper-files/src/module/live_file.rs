@@ -328,12 +328,21 @@ impl LiveRegistry {
     }
 
     /// The app goes behind others and may be killed there ([`LiveSession::suspend`]). Blocking.
+    /// Keeps every open page's draft on disk before handing any edit over to a replica, so one
+    /// domain stuck in a network round cannot keep another page's draft off the disk.
     pub fn suspend(&self) {
-        for (_, session) in self.all() {
+        let sessions = self.all();
+        for (_, session) in &sessions {
             session
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .suspend();
+                .suspend_draft();
+        }
+        for (_, session) in &sessions {
+            session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .suspend_push();
         }
     }
 

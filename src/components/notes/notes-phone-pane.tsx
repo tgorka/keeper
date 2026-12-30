@@ -46,7 +46,11 @@ import { NoteDeleteDialog } from "@/components/notes/note-delete-dialog";
 import { NoteEditor } from "@/components/notes/note-editor";
 import { NoteFilterBar } from "@/components/notes/note-filter-bar";
 import { NoteList } from "@/components/notes/note-list";
-import { type NotesEmptyKind, NotesEmptyState } from "@/components/notes/notes-empty-state";
+import {
+  type NotesEmptyKind,
+  NotesEmptyState,
+  NotesNotRead,
+} from "@/components/notes/notes-empty-state";
 import { NOTES_COUNT_SLOT } from "@/components/notes/notes-pane";
 import { SpaceNamePopover } from "@/components/notes/space-name-popover";
 import { VaultSwitcher } from "@/components/notes/vault-switcher";
@@ -131,6 +135,7 @@ export function NotesPhoneList({
 }) {
   const rootTitle = usePhoneRootTitle();
   const vaults = useNotesVaultsStore((s) => s.vaults);
+  const vaultsError = useNotesVaultsStore((s) => s.error);
   const activeVaultId = useNotesVaultsStore((s) => s.activeVaultId);
   const activeVault = useActiveVault();
   const searchText = useNotesFiltersStore((s) => s.text);
@@ -430,6 +435,8 @@ export function NotesPhoneList({
             Show service files
           </button>
         </div>
+      ) : vaults === null && vaultsError !== null ? (
+        <NotesNotRead why={vaultsError} />
       ) : emptyKind !== null ? (
         <NotesEmptyState kind={emptyKind} detail={emptyDetail} onAction={onEmptyAction} />
       ) : (

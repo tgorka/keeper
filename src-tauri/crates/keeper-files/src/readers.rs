@@ -39,6 +39,7 @@ use keeper_files_api::roles::{
 };
 use keeper_files_api::rows::{Event, Kind, Lifecycle, Op, Operation, OriginClass};
 use keeper_ports::transfer::DownloadReference;
+use keeper_ports::Unit;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -335,6 +336,22 @@ impl Files {
             Err(FilesError::NotFound(_) | FilesError::NotAFolder(_)) => Ok(false),
             Err(other) => Err(other),
         }
+    }
+
+    /// How many of the domain's drives have their rows here, and whether none is still to come: on a
+    /// device that was paired a moment ago the names of the drives come first, and their files after.
+    /// What the server withdrew is not waited for ([`Files::drives_pending`]). Answers from the file.
+    pub fn drives_arrived(&self) -> Result<(usize, bool), FilesError> {
+        let domain = &self.at().domain;
+        let replica = &self.source.replica;
+        let heads = replica.granted("files_head", crate::DOMAIN_VARIABLE)?;
+        if !heads.contains(domain) {
+            let head = Unit::of(crate::DOMAIN_VARIABLE, domain);
+            return Ok((0, !replica.awaited(&head)?));
+        }
+        let drives = self.person_drives()?;
+        let pending = self.drives_pending(&drives)?.len();
+        Ok((drives.len() - pending, pending == 0))
     }
 
     /// The drives of this domain that have a folder on this device, each

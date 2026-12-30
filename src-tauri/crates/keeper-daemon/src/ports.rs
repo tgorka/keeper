@@ -264,6 +264,10 @@ pub fn probes() -> keeper_files::local::Probes {
         open: Arc::new(crate::macos_open_probe::probe_open_file_state),
         #[cfg(target_os = "macos")]
         open_pass: Some(Arc::new(crate::macos_open_probe::snapshot_open_probe)),
+        #[cfg(target_os = "linux")]
+        open: Arc::new(crate::linux_open_probe::probe_open_file_state),
+        #[cfg(target_os = "linux")]
+        open_pass: Some(Arc::new(crate::linux_open_probe::open_pass)),
         utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
         ..keeper_files::local::Probes::default()
     }

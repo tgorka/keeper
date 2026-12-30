@@ -2,6 +2,7 @@
 // Rust decides every state; this module only renders it.
 
 import { ChevronRight, Cloud, CloudDownload, HardDrive, Pin, PinOff, Tag } from "lucide-react";
+import { useState } from "react";
 
 import { HeldFiles } from "@/components/files/held-files";
 import {
@@ -10,6 +11,8 @@ import {
   SYNC_CONFLICT_TITLE,
 } from "@/components/sync/conflict-copies";
 import { Button } from "@/components/ui/button";
+import { sayFailure } from "@/lib/failure";
+import { filesRemoveDeletedHere } from "@/lib/ipc/client";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { LocalState } from "@/lib/ipc/gen/LocalState";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
@@ -33,6 +36,8 @@ export const DOWNLOAD_LABEL = "Download";
 export const RELEASE_LABEL = "Release";
 export const WRITE_BACK_SETTLING_LABEL = "Still being written";
 export const WRITE_BACK_PROBLEMS_LABEL = "Not sent from this folder";
+export const REMOVE_DELETED_HERE_LABEL = "Remove it here";
+export const REMOVE_DELETED_HERE_FAILED = "Could not remove this file here.";
 
 /**
  * What a row says of its bytes here. A folder holds none, so it says only
@@ -252,12 +257,24 @@ function releaseModeLine(mode: ReleaseMode | null): string {
   }
 }
 
-/** What keeper goes on with by itself: it is listed, and asks nothing of the person. */
-const GOES_ON: ReadonlySet<WriteBackProblem> = new Set([
+/** The saves that wait to be sent, and go by themselves (`WriteBackProblem::waits`). */
+const WAITS: ReadonlySet<WriteBackProblem> = new Set([
   "waitingForNetwork",
   "changedWhileUploading",
-  "movedAsNew",
+  "afterASave",
 ]);
+
+/** What keeper goes on with by itself: it is listed, and asks nothing of the person. */
+const GOES_ON: ReadonlySet<WriteBackProblem> = new Set([...WAITS, "movedAsNew"]);
+
+/** How many files of the drive's folder wait to be sent, and for what, each reason once. */
+export function waitsToGo(writeBack: WriteBackVm | null): { count: number; why: string[] } {
+  const waiting = (writeBack?.problems ?? []).filter(({ problem }) => WAITS.has(problem));
+  return {
+    count: new Set(waiting.map(({ escaped, path }) => escaped ?? path)).size,
+    why: [...new Set(waiting.map(({ sentence }) => sentence))],
+  };
+}
 
 /** How many files of the drive's folder wait for the person: what the folded card says of them. */
 export function needsAttention(writeBack: WriteBackVm | null): number {
@@ -270,7 +287,8 @@ const onNothing = () => {};
 
 /**
  * The drive on this device. `folded` (a phone) keeps it to one line above the files, which counts what
- * needs the person; what is wrong with the drive or its folder as a whole is said in full above it.
+ * waits to be sent and what needs the person. Why something waits is said above it for as long as it does,
+ * and so is in full what is wrong with the drive or its folder as a whole.
  */
 export function DriveCard({
   card,
@@ -326,12 +344,18 @@ export function DriveCard({
       (card.held?.coming ?? 0) +
       (card.held?.missing ?? 0) +
       (card.held?.unread ?? 0);
-    const waiting = needsAttention(card.writeBack) + heldWaiting;
+    const wrong = needsAttention(card.writeBack) + heldWaiting;
+    const waiting = waitsToGo(card.writeBack);
     return (
       <section aria-label={label} className="flex flex-col gap-1 px-3 text-sm">
         {faults}
         {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
         {card.writeBack !== null ? <FolderFaults writeBack={card.writeBack} /> : null}
+        {waiting.why.map((why) => (
+          <p key={why} role="status" className="text-muted-foreground">
+            {why}
+          </p>
+        ))}
         {card.held?.looking ? <p role="status">{card.held.looking}</p> : null}
         <details className="group">
           <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
@@ -340,16 +364,19 @@ export function DriveCard({
               className="size-4 shrink-0 transition-transform group-open:rotate-90 motion-reduce:transition-none"
             />
             <span className="min-w-0 flex-1">{count}</span>
-            {waiting > 0 ? (
+            {waiting.count > 0 ? <span className="shrink-0">{waiting.count} waiting</span> : null}
+            {wrong > 0 ? (
               <span className="shrink-0 font-medium text-destructive">
-                {waiting} {waiting === 1 ? "needs" : "need"} attention
+                {wrong} {wrong === 1 ? "needs" : "need"} attention
               </span>
             ) : null}
           </summary>
           <div className="flex flex-col gap-1 pb-2">
             <p>{card.folder ?? "No folder on this device"}</p>
             <p>{releaseModeLine(card.mode)}</p>
-            {card.writeBack !== null ? <FolderFiles writeBack={card.writeBack} /> : null}
+            {card.writeBack !== null ? (
+              <FolderFiles writeBack={card.writeBack} onChanged={onChanged} />
+            ) : null}
             {held}
             {release}
           </div>
@@ -364,7 +391,9 @@ export function DriveCard({
       <p>{releaseModeLine(card.mode)}</p>
       {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
       {faults}
-      {card.writeBack !== null ? <WriteBackLines writeBack={card.writeBack} /> : null}
+      {card.writeBack !== null ? (
+        <WriteBackLines writeBack={card.writeBack} onChanged={onChanged} />
+      ) : null}
       {held}
       {release}
     </section>
@@ -377,11 +406,17 @@ export function DriveCard({
  * cannot be sent, each with its sentence; and the conflict copies the drive
  * holds (119.3), in the Sync pane's words. Rust decides every line.
  */
-export function WriteBackLines({ writeBack }: { writeBack: WriteBackVm }) {
+export function WriteBackLines({
+  writeBack,
+  onChanged = onNothing,
+}: {
+  writeBack: WriteBackVm;
+  onChanged?: () => unknown;
+}) {
   return (
     <>
       <FolderFaults writeBack={writeBack} />
-      <FolderFiles writeBack={writeBack} />
+      <FolderFiles writeBack={writeBack} onChanged={onChanged} />
     </>
   );
 }
@@ -400,7 +435,14 @@ function FolderFaults({ writeBack }: { writeBack: WriteBackVm }) {
   );
 }
 
-function FolderFiles({ writeBack }: { writeBack: WriteBackVm }) {
+function FolderFiles({
+  writeBack,
+  onChanged = onNothing,
+}: {
+  writeBack: WriteBackVm;
+  onChanged?: () => unknown;
+}) {
+  const [removing, setRemoving] = useState<string | null>(null);
   const { uploading } = writeBack;
   const percent =
     uploading === null || uploading.total === 0
@@ -428,9 +470,33 @@ function FolderFiles({ writeBack }: { writeBack: WriteBackVm }) {
       {writeBack.problems.length > 0 ? (
         <ul aria-label={WRITE_BACK_PROBLEMS_LABEL} className="flex flex-col gap-1">
           {writeBack.problems.map((line) => (
-            <li key={`${line.problem}:${line.escaped ?? line.path}`}>
-              <span className="font-medium break-all">{line.escaped ?? line.path}</span>
-              <span className="block text-muted-foreground">{line.sentence}</span>
+            <li
+              key={`${line.problem}:${line.escaped ?? line.path}`}
+              className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1"
+            >
+              <div className="min-w-48 flex-1">
+                <span className="font-medium break-all">{line.escaped ?? line.path}</span>
+                <span className="block text-muted-foreground">{line.sentence}</span>
+              </div>
+              {line.problem === "openUnknown" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  disabled={removing === line.path}
+                  aria-label={`${REMOVE_DELETED_HERE_LABEL}: ${line.escaped ?? line.path}`}
+                  onClick={() => {
+                    setRemoving(line.path);
+                    void filesRemoveDeletedHere(writeBack.domain, writeBack.drive, line.path)
+                      .then(() => onChanged())
+                      .catch(sayFailure("files.removeDeletedHere", REMOVE_DELETED_HERE_FAILED))
+                      .finally(() => setRemoving((cur) => (cur === line.path ? null : cur)));
+                  }}
+                >
+                  {REMOVE_DELETED_HERE_LABEL}
+                </Button>
+              ) : null}
             </li>
           ))}
         </ul>

@@ -222,6 +222,14 @@ impl Drives {
         cards.get(drive).cloned()
     }
 
+    /// Clear a resolved `OpenUnknown` line from `drive`'s cached write-back
+    /// card immediately after `files_remove_deleted_here` removes it.
+    pub fn clear_open_unknown(&self, domain: &str, drive: &str, path: &str) {
+        if let Some(cards) = self.cards().get(domain).cloned() {
+            keeper_files::writeback::clear_open_unknown(&cards, drive, path);
+        }
+    }
+
     /// How many places in the folders of `domain`'s drives have a change that is not sent;
     /// `None` until write-back has looked through them once to the end, which takes its time
     /// in a large folder, and after a pass that failed: the cards are as the one before it
@@ -258,7 +266,6 @@ impl Drives {
         self.pretends.fetch_or(failed, Ordering::SeqCst);
         failed
     }
-
     /// The domains write-back follows now.
     #[must_use]
     pub fn followed(&self) -> Vec<String> {

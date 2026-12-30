@@ -426,7 +426,7 @@ async fn sidecar_begin(
 /// The drives whose recordings folder can be written now, in the order keeper lists them.
 #[cfg(desktop)]
 fn destinations() -> Vec<RecordingAudioDestinationVm> {
-    crate::files_drives::held()
+    crate::files_drives::held_linked()
         .iter()
         .filter_map(|held| {
             let folder = held.roles.get(keeper_files_api::roles::RECORDINGS)?;
@@ -465,7 +465,7 @@ fn test_destination() -> Option<RecordingDestination> {
 /// The chosen drive's recordings folder, or `None` when this device holds it no more.
 #[cfg(desktop)]
 fn drive_destination(profile_id: &str) -> Option<RecordingDestination> {
-    ipc::drive_destination(&crate::files_drives::by_id(profile_id)?)
+    ipc::drive_destination(&crate::files_drives::linked_by_id(profile_id)?)
 }
 
 /// A phone records nothing.

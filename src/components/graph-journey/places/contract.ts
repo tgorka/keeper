@@ -391,7 +391,8 @@ export interface PlaceFace {
   nodeRef?: PlaceNodeRef;
   /**
    * Loads an inline body inside the ordinary `Stone` (keeping constant stone width, Pin, Ask beside,
-   * and visit history — unlike `draw`, which stays reserved for D-122 conversations).
+   * and visit history — unlike `draw`, which omits them for wide full-stone surfaces such as D-122
+   * conversations and D-125 Agent surfaces).
    */
   body?(): Promise<ComponentType<PlaceBodyProps>>;
   /** Identifies what `body` renders without replacing the loader reference. */
@@ -437,6 +438,16 @@ export interface PlaceFace {
   note?: string | null;
 }
 
+/** An inline item shown on a folder stone when its {@link PlaceTie} strip is opened. */
+export interface PlaceTieItem {
+  id: string;
+  title: string;
+  detail: string;
+  actLabel: string;
+  /** Do the action for this item; returns a refusal sentence on failure, or `null` on success. */
+  run(): Promise<string | null>;
+}
+
 /** Something true between a place and a node of the map now: it draws an edge from its flag. */
 export interface PlaceTie {
   /** The node's link: the stone or the row the edge ends on. */
@@ -449,6 +460,8 @@ export interface PlaceTie {
   says?: string;
   /** Go there: what the menu of that stone offers. */
   run?(): void;
+  /** Optional inline list opened directly on the folder stone when `says` is pressed. */
+  items?: readonly PlaceTieItem[];
 }
 
 export interface PlaceVm {

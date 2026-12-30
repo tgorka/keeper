@@ -2364,7 +2364,6 @@ impl Replica for FilesReplica {
             .clone();
         Ok(!pulled.contains(&unit.scopes) || parts.contains(&unit.scopes))
     }
-
     fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
         let revoked = self.revoked.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(self
