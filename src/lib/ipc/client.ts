@@ -5455,7 +5455,7 @@ export async function filesSetReleaseMode(
   await invoke<null>("files_set_release_mode", { domain, drive, mode });
 }
 
-/** Run one foreground keeper-files round on a phone; returns any refusal sentences (119.5). */
+/** Run one foreground keeper-files round on a phone; returns what could not be done in it (119.5). */
 export async function filesPhoneRound(): Promise<string[]> {
   return await invoke<string[]>("files_phone_round");
 }

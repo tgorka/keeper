@@ -31,6 +31,7 @@ import { IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
 import type { ReadOnlyRootVm } from "@/lib/ipc/client";
 import { filesPhoneRound } from "@/lib/ipc/client";
+import { listenFilesCardsChanged } from "@/lib/ipc/files-cards-events";
 import { useShellOffline } from "@/lib/stores/account-status";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { filesTargetStore } from "@/lib/stores/files-target";
@@ -116,6 +117,20 @@ export function FilesPhonePane() {
       setReadOnly(null);
     }
   };
+
+  // A round that nobody pressed for sent what waited, or found something: the drive's card is read again.
+  useEffect(() => {
+    let gone = false;
+    let unlisten: (() => void) | undefined;
+    listenFilesCardsChanged(() => setRootsReload((n) => n + 1)).then((off) => {
+      if (gone) off();
+      else unlisten = off;
+    }, logFailure("phoneFiles.listenCards"));
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     if (readOnly === null || refreshing) {

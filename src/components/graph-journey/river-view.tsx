@@ -1810,7 +1810,7 @@ export default function RiverView({
     const opened = !detached && count > followedLinks ? journeyFocusOf(latest) : null;
     return { focus: focus ?? opened ?? undefined, opened: focus ? null : opened, count };
   });
-  const river = useRiver(initial.focus, shell?.queries);
+  const river = useRiver(initial.focus, shell?.queries, shell?.touch);
   const { frame, shown, status, atlas, error } = river;
   const client = coreClient();
   const [selection, setSelection] = useState<Selection | null>(null);

@@ -139,6 +139,29 @@ pub fn files_state(data_dir: &Path, server: &ServerUrl, database: &str, actor: &
     replica(data_dir, server, database, actor).with_extension("files")
 }
 
+/// Whose files state lies beside a replica, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesBeside {
+    /// The server as its settings name it.
+    pub server: String,
+    pub actor: String,
+    pub state: PathBuf,
+}
+
+/// What [`replica`] and [`files_state`] put together, read from a linked `spec` of theirs. `None`:
+/// it is no such spec.
+#[must_use]
+pub fn files_beside(spec: &keeper_ports::ReplicaSpec) -> Option<FilesBeside> {
+    let base = &spec.link.as_ref()?.base_url;
+    let server = base.strip_suffix(&spec.database)?.strip_suffix('/')?;
+    let actor = spec.path.file_name()?.to_str()?.strip_suffix(".sqlite")?;
+    Some(FilesBeside {
+        server: server.to_owned(),
+        actor: actor.to_owned(),
+        state: spec.path.with_extension("files"),
+    })
+}
+
 /// Every [`files_state`] on this device, whichever server, database and actor it is of, also of those
 /// it is not signed in to now. Links are not followed.
 ///
@@ -701,13 +724,83 @@ pub fn domains_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
     server_dir(data_dir, server).join("domains.json")
 }
 
+/// How often `GET /databases` has omitted a previously held domain in
+/// consecutive answers, over how much active elapsed time, and when last
+/// (`K1-REQ-27`, mirroring `Said` in `tools/syncular-client/src/client.rs`).
+///
+/// Only intervals up to [`Self::PAUSE_MS`] count toward [`Self::over_ms`]: a
+/// longer pause (such as a closed lid) keeps the count without adding gap
+/// time. A clock set back (`now_ms < last_ms`) resets the count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmissionSaid {
+    pub times: u32,
+    pub over_ms: i64,
+    pub last_ms: i64,
+}
+
+impl OmissionSaid {
+    /// Minimum equal omitting answers required before believing a departure.
+    pub const TIMES: u32 = 5;
+    /// Minimum active elapsed time (10 minutes) across omitting answers.
+    pub const OVER_MS: i64 = 10 * 60 * 1000;
+    /// Longest gap between consecutive answers that counts as active elapsed time (5 minutes).
+    pub const PAUSE_MS: i64 = 5 * 60 * 1000;
+
+    /// Record another omitting `GET /databases` answer at `now_ms`.
+    #[must_use]
+    pub fn again(self, now_ms: i64) -> Self {
+        if self.times == 0 || now_ms < self.last_ms {
+            return Self {
+                times: 1,
+                over_ms: 0,
+                last_ms: now_ms,
+            };
+        }
+        let passed = now_ms.saturating_sub(self.last_ms);
+        let counts = passed <= Self::PAUSE_MS;
+        Self {
+            times: self.times.saturating_add(1),
+            over_ms: self
+                .over_ms
+                .max(0)
+                .saturating_add(if counts { passed } else { 0 }),
+            last_ms: now_ms,
+        }
+    }
+
+    /// Whether the omission has been repeated often enough and over enough
+    /// active elapsed time to be believed.
+    #[must_use]
+    pub fn is_believed(self) -> bool {
+        self.is_believed_with(Self::TIMES, Self::OVER_MS)
+    }
+
+    /// Same as [`Self::is_believed`] with explicit thresholds.
+    #[must_use]
+    pub fn is_believed_with(self, min_times: u32, min_over_ms: i64) -> bool {
+        self.times >= min_times && self.over_ms >= min_over_ms
+    }
+}
+
+/// Persisted withdrawal-doubt progress for one `(database, actor_id)` pair
+/// inside `domains.json` (`K1-REQ-27`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawalDoubt {
+    pub database: String,
+    pub actor_id: String,
+    #[serde(flatten)]
+    pub said: OmissionSaid,
+}
+
 /// On-disk envelope for `hq/servers/<server>/domains.json`: flattens the
 /// public [`keeper_accounts::DomainsVm`] so `keeper-accounts::read_kept_view`
 /// and the UI read the exact same fields unchanged, while carrying private
-/// actor-scoped fallback departure markers (`private_stale`) whenever
-/// `waiting-stale.json` cannot be written for unconfirmed/uninspectable
-/// directories — without ever exposing another actor's domain names in
-/// user-visible `domains.left` ("You left") (INV-2).
+/// actor-scoped fallback departure markers (`private_stale`), withdrawal-doubt
+/// progress (`withdrawal_doubt`), and explicit self-leave markers (`self_left`)
+/// without creating unmapped sidecar files or exposing private metadata in
+/// user-visible `domains.left` ("You left") (INV-2, K1-REQ-27).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeptDomains {
@@ -715,6 +808,10 @@ pub struct KeptDomains {
     pub view: keeper_accounts::DomainsVm,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_stale: Vec<StaleWaiting>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawal_doubt: Vec<WithdrawalDoubt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub self_left: Vec<StaleWaiting>,
 }
 
 /// Load `domains.json` including its private fallback markers, failing closed
@@ -784,7 +881,7 @@ pub fn save_domains(
         server,
         &KeptDomains {
             view: domains.clone(),
-            private_stale: Vec::new(),
+            ..KeptDomains::default()
         },
     )
 }
@@ -1204,6 +1301,34 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_spec_says_whose_files_lie_beside_it() {
+        let data = Path::new("/data");
+        for raw in ["http://100.64.0.7:8790", "https://hq.example.org/keeper"] {
+            let at = server(raw);
+            for actor in ["ana", "ana.b", "01J0000000000000000000KB01"] {
+                let mut spec = keeper_ports::ReplicaSpec {
+                    database: "alpha".to_owned(),
+                    path: replica(data, &at, "alpha", actor),
+                    client_id: Some("ana.dev".to_owned()),
+                    link: Some(keeper_ports::Link {
+                        base_url: at.mount("alpha"),
+                        token: String::new(),
+                        store: keeper_ports::StoreSlot::default(),
+                    }),
+                    units: Vec::new(),
+                    watch_presence: None,
+                };
+                let beside = files_beside(&spec).expect("known");
+                assert_eq!(beside.server, at.as_str());
+                assert_eq!(beside.actor, actor);
+                assert_eq!(beside.state, files_state(data, &at, "alpha", actor));
+                spec.link = None;
+                assert_eq!(files_beside(&spec), None);
+            }
+        }
+    }
+
+    #[test]
     fn one_replica_per_server_database_and_actor_and_none_in_the_local_namespace() {
         let data = Path::new("/data");
         let a = server("http://100.64.0.7:8790");
@@ -1514,5 +1639,118 @@ mod tests {
             "symlink must be removed after refusal"
         );
         assert_eq!(std::fs::read(&target).expect("read target"), b"keep me");
+    }
+
+    #[test]
+    fn omission_said_requires_five_answers_over_ten_minutes_handles_pauses_and_resets_on_clock_setback(
+    ) {
+        const MIN: i64 = 60_000;
+        assert_eq!(OmissionSaid::TIMES, 5);
+        assert_eq!(OmissionSaid::OVER_MS, 10 * MIN);
+        assert_eq!(OmissionSaid::PAUSE_MS, 5 * MIN);
+
+        // 1..4 answers even spanning 12 minutes -> not believed.
+        let mut s = OmissionSaid::default();
+        for minute in [0, 4, 8, 12] {
+            s = s.again(minute * MIN);
+            assert!(!s.is_believed(), "times={} over_ms={}", s.times, s.over_ms);
+        }
+        assert_eq!((s.times, s.over_ms), (4, 12 * MIN));
+        // 5th answer -> believed.
+        s = s.again(13 * MIN);
+        assert_eq!((s.times, s.over_ms), (5, 13 * MIN));
+        assert!(s.is_believed());
+
+        // Many rapid answers within < 10 minutes -> not believed.
+        let mut rapid = OmissionSaid::default();
+        for second in 0..20 {
+            rapid = rapid.again(MIN + second * 1_000);
+            assert!(!rapid.is_believed());
+        }
+        assert_eq!(rapid.times, 20);
+        assert_eq!(rapid.over_ms, 19_000);
+
+        // Exact 5-minute pause counts; 5 min + 1 ms adds 0 without resetting count.
+        let mut paused = OmissionSaid::default().again(0);
+        paused = paused.again(5 * MIN);
+        assert_eq!((paused.times, paused.over_ms), (2, 5 * MIN));
+        paused = paused.again(10 * MIN + 1);
+        assert_eq!((paused.times, paused.over_ms), (3, 5 * MIN));
+        // Short sessions separated by long lid-closed gaps add up cleanly.
+        let mut sessions = OmissionSaid::default().again(0).again(4 * MIN);
+        sessions = sessions.again(64 * MIN).again(68 * MIN);
+        assert_eq!((sessions.times, sessions.over_ms), (4, 8 * MIN));
+        assert!(!sessions.is_believed());
+        sessions = sessions.again(200 * MIN).again(202 * MIN);
+        assert_eq!((sessions.times, sessions.over_ms), (6, 10 * MIN));
+        assert!(sessions.is_believed());
+
+        // Clock set back resets the count to a fresh observation at now_ms.
+        let mut rewound = OmissionSaid::default();
+        for minute in [100, 103, 106, 109] {
+            rewound = rewound.again(minute * MIN);
+        }
+        assert_eq!((rewound.times, rewound.over_ms), (4, 9 * MIN));
+        rewound = rewound.again(20 * MIN);
+        assert_eq!(
+            rewound,
+            OmissionSaid {
+                times: 1,
+                over_ms: 0,
+                last_ms: 20 * MIN,
+            }
+        );
+        rewound = rewound.again(21 * MIN);
+        assert!(
+            !rewound.is_believed(),
+            "clock setback must reset prior progress"
+        );
+    }
+
+    #[test]
+    fn kept_domains_withdrawal_doubt_and_self_left_serde_compat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = server("https://hq.example.org");
+
+        // Empty doubt & self_left are omitted from JSON.
+        let empty = KeptDomains::default();
+        save_kept_domains(dir.path(), &a, &empty).expect("saves empty");
+        let raw = std::fs::read_to_string(domains_file(dir.path(), &a)).expect("reads");
+        assert!(!raw.contains("withdrawalDoubt"), "{raw}");
+        assert!(!raw.contains("selfLeft"), "{raw}");
+
+        // Legacy JSON without the new fields reads cleanly.
+        let legacy = r#"{"state":"current","readAtMs":1,"domains":[],"left":[]}"#;
+        std::fs::write(domains_file(dir.path(), &a), legacy).expect("writes legacy");
+        let loaded = load_kept_domains_strict(dir.path(), &a).expect("loads legacy");
+        assert!(loaded.withdrawal_doubt.is_empty());
+        assert!(loaded.self_left.is_empty());
+
+        // Populated withdrawal_doubt & self_left round-trip and are ignored by keeper-accounts.
+        let populated = KeptDomains {
+            view: loaded.view,
+            private_stale: Vec::new(),
+            withdrawal_doubt: vec![WithdrawalDoubt {
+                database: "crew".to_owned(),
+                actor_id: "ana".to_owned(),
+                said: OmissionSaid {
+                    times: 3,
+                    over_ms: 360_000,
+                    last_ms: 900_000,
+                },
+            }],
+            self_left: vec![StaleWaiting {
+                database: "old".to_owned(),
+                actor_id: "ana".to_owned(),
+            }],
+        };
+        save_kept_domains(dir.path(), &a, &populated).expect("saves populated");
+        assert_eq!(
+            load_kept_domains_strict(dir.path(), &a).expect("reloads"),
+            populated
+        );
+        let public = keeper_accounts::read_kept_view(dir.path(), a.as_str())
+            .expect("keeper-accounts reads domains.json cleanly");
+        assert_eq!(public, populated.view);
     }
 }

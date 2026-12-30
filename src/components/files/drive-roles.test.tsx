@@ -49,4 +49,21 @@ describe("119.4-AC12 — a drive's roles on this device", () => {
       sessions: "60-sessions",
     });
   });
+
+  it("offers the drive itself for no notes vault, and says why it is not saved", async () => {
+    const why = "The notes vault needs a folder in the drive, for example notes.";
+    filesSetRoles.mockRejectedValueOnce({ code: "internal", message: why });
+    render(<DriveRoles domain="tgdrive" drive="main" />);
+    const folder = await screen.findByLabelText("Notes vault folder");
+    expect(folder).toHaveAttribute("placeholder", "A folder in the drive, for example notes");
+    expect(screen.getByLabelText("Recordings folder")).toHaveAttribute(
+      "placeholder",
+      "The drive's top folder",
+    );
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Notes vault" }));
+    fireEvent.click(screen.getByRole("button", { name: DRIVE_ROLES_SAVE_LABEL }));
+    expect(await screen.findByText(why)).toBeInTheDocument();
+    expect(screen.queryByText("Saved.")).toBeNull();
+  });
 });

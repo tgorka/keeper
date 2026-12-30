@@ -2467,9 +2467,14 @@ impl Hq {
         KeepOutcome::Kept
     }
 
-    /// The wall clock the attestation timers read, ms since the epoch. Tests
-    /// move it on as a computer asleep would ([`Hq::advance_wall`]).
+    /// The wall clock read by attestation timers and withdrawal-doubt checks,
+    /// ms since the epoch. Tests move or pin it as a computer asleep or with a
+    /// clock jump would ([`Hq::advance_wall`], [`Hq::set_wall_ms`]).
     pub(super) fn wall_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(pinned) = *lock(&self.wall_pin) {
+            return pinned;
+        }
         #[cfg(test)]
         let offset = self.wall_offset.load(Ordering::SeqCst);
         #[cfg(not(test))]
