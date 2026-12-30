@@ -3598,11 +3598,21 @@ impl Files {
 
     /// `drive`'s card: its folder, its mode, and what it holds here.
     pub fn drive_card(&self, drive: &str) -> Result<DriveCardVm, FilesError> {
-        let unreadable = self
-            .unreadable_drafts()?
-            .into_iter()
-            .filter(|item| item.drive.as_deref() == Some(drive))
-            .collect();
+        let unreadable = match self.unreadable_drafts() {
+            Ok(items) => items
+                .into_iter()
+                .filter(|item| item.drive.as_deref() == Some(drive))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    domain = %self.at.domain,
+                    %drive,
+                    "files: unreadable drafts could not be scanned for drive card"
+                );
+                Vec::new()
+            }
+        };
         self.drive_card_with_unreadable(drive, unreadable)
     }
 

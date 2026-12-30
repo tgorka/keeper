@@ -351,7 +351,17 @@ impl Files {
         let window = self.source.replica.window_state(&base)?;
         let revoked = self.source.replica.revoked_units(&base)?;
         let queue = queue_vm(&self.pending()?);
-        let mut all_unreadable = self.unreadable_drafts()?;
+        let mut all_unreadable = match self.unreadable_drafts() {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    domain = %self.at.domain,
+                    "files: unreadable drafts could not be scanned for sync view"
+                );
+                Vec::new()
+            }
+        };
         let mut out = Vec::with_capacity(drives.len());
         for drive in &drives {
             let mut drive_unreadable = Vec::new();
