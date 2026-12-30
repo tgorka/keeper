@@ -119,13 +119,16 @@ export function openEveryPanel(): void {
   shown = true;
   const place = document.body.appendChild(document.createElement("div"));
   const root = createRoot(place);
+  let gone = false;
   root.render(
     <EveryPanel
       onGone={() => {
+        if (gone) return;
+        gone = true;
         shown = false;
         // After the dialog gave the focus back.
         setTimeout(() => {
-          root.unmount();
+          if (typeof window !== "undefined") root.unmount();
           place.remove();
         }, 200);
       }}

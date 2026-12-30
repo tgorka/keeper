@@ -50,7 +50,7 @@ const NO_COVER: Cover = { inert: false, hidden: false };
 
 /** In the narrowest panel the strip has (280px) its three buttons stand in one row, a little closer. */
 export const BAR_CLASS =
-  "flex min-h-10 shrink-0 flex-wrap items-center justify-end gap-1.5 border-b border-border px-3 py-1 @max-[340px]/panel:gap-1 @max-[340px]/panel:px-2 @max-[340px]/panel:[&>button]:px-2";
+  "flex min-h-10 shrink-0 flex-wrap items-center justify-end gap-1.5 border-b border-border px-3 py-1 @max-[340px]/panel:gap-1 @max-[340px]/panel:px-2 @max-[340px]/panel:[&>button]:px-2 @max-[280px]/panel:min-h-8 @max-[280px]/panel:gap-0.5 @max-[280px]/panel:px-1.5 @max-[280px]/panel:py-0.5 @max-[280px]/panel:[&>button]:h-7 @max-[280px]/panel:[&>button]:px-1.5 @max-[280px]/panel:[&>button]:text-xs";
 
 const BareBar: ComponentType<PanelBarProps> = ({ dismiss }) => (
   <div className={BAR_CLASS}>{dismiss}</div>

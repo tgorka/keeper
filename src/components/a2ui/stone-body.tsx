@@ -481,15 +481,15 @@ function OpenSurface({
     <section
       ref={box}
       aria-labelledby={`${heading} ${badge}`}
-      className="flex min-h-0 flex-1 flex-col"
+      className="@container/stone flex min-h-0 flex-1 flex-col"
     >
-      <header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pt-1 pb-1.5">
+      <header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pt-1 pb-1.5 @max-[360px]/stone:gap-y-0.5 @max-[360px]/stone:px-2 @max-[360px]/stone:py-1">
         <Button
           type="button"
           variant="ghost"
           size="sm"
           data-all-surfaces=""
-          className="shrink-0"
+          className="shrink-0 @max-[360px]/stone:h-7 @max-[360px]/stone:px-1.5"
           onClick={() => openSurface(null)}
         >
           <ArrowLeft aria-hidden />
@@ -501,7 +501,7 @@ function OpenSurface({
           tabIndex={-1}
           data-focus-home=""
           title={name}
-          className="min-w-0 flex-1 break-words text-title outline-none focus-visible:underline"
+          className="min-w-[min(10rem,100%)] flex-1 break-words text-title outline-none focus-visible:underline @max-[360px]/stone:order-last @max-[360px]/stone:basis-full @max-[360px]/stone:text-sm @max-[360px]/stone:leading-snug"
         >
           <bdi>{name}</bdi>
         </h3>

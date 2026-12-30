@@ -737,7 +737,7 @@ async fn a_saved_panel_has_its_nodes_by_the_edits_there_are() {
             let node = made[[TRIP, PAGE, STATE]
                 .iter()
                 .position(|one| *one == n)
-                .unwrap()]
+                .expect("panel entry id must be one of TRIP, PAGE, STATE")]
             .clone();
             for (key, value) in [("okf:integrity", "untrusted"), ("okf:type", says)] {
                 // The mark is there already on what the name tells.
@@ -767,8 +767,8 @@ async fn a_saved_panel_has_its_nodes_by_the_edits_there_are() {
             let held = &node["properties"];
             let of = |key: &str| held.get(key).and_then(Value::as_str).unwrap_or_default();
             (
-                node["kind"].as_str().unwrap(),
-                node["title"].as_str().unwrap(),
+                node["kind"].as_str().expect("create_node kind string"),
+                node["title"].as_str().expect("create_node title string"),
                 of("okf:integrity"),
                 of("okf:type"),
             )
