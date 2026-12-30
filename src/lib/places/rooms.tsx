@@ -147,7 +147,6 @@ export function RoomsPlace() {
 
   useEffect(() => {
     if (!seen && loaded.current) return;
-    loaded.current = true;
     let active = true;
     const watches: CoreWatch[] = [];
 
@@ -168,6 +167,7 @@ export function RoomsPlace() {
           }),
         );
         if (!active) return;
+        loaded.current = true;
         setDomains(results);
         setLoading(false);
 
@@ -188,7 +188,10 @@ export function RoomsPlace() {
         }
       } catch (raw: unknown) {
         logFailure("places.rooms.load")(raw);
-        if (active) setLoading(false);
+        if (active) {
+          loaded.current = true;
+          setLoading(false);
+        }
       }
     };
 

@@ -20,11 +20,24 @@ export function useViewsHere(): ReadonlySet<string> {
   );
 }
 
+/**
+ * Whether place `id` is currently shown on the map (or in the bar line), independent of whether
+ * the top-level window holds focus. Use this when display state or open confirmations must stay
+ * intact across window blur while polling is paused separately.
+ */
+export function useOnMap(id: string): boolean {
+  return useSyncExternalStore(followOnMap, () => showingStore.getState().ids.includes(id));
+}
+
 /** Whether a person can see place `id` now: its flag or its stone, in a focused visible window. */
 export function useSeen(id: string): boolean {
   return useSyncExternalStore(followSeen, () => {
     return isWindowInFront() && showingStore.getState().ids.includes(id);
   });
+}
+
+function followOnMap(changed: () => void): () => void {
+  return showingStore.subscribe(changed);
 }
 
 function followSeen(changed: () => void): () => void {

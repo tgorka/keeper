@@ -5,16 +5,19 @@
  * anybody. {@link isInFront} is the one answer, for whoever acts later than it was drawn: ask it again at
  * that moment. {@link useInFront} draws by the same.
  *
- * {@link isWindowInFront} and {@link onWindowInFront} track native top-level window focus on desktop
- * Tauri's `main` window (via `getCurrentWindow().onFocusChanged`), falling back to DOM focus on
- * secondary windows (which lack `core:window` permissions), web, and tests. This distinguishes an
- * unfocused window on another Wayland/Hyprland workspace (where `document.visibilityState` remains
- * `"visible"`) from moving DOM focus into an embedded child webview (where the top-level window is
- * still focused).
+ * {@link isWindowInFront} and {@link onWindowInFront} track top-level window focus for throttling
+ * background work. This module stays strictly platform-neutral (no Tauri API imports) so the web
+ * extension can share River components cleanly. Desktop's composition root (`src/main.tsx`) attaches
+ * native window focus via {@link attachNativeWindowFocus} so embedded child webviews do not look
+ * like background blur and Wayland workspace switches are observed reliably.
  */
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useSyncExternalStore } from "react";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+
+export interface NativeWindowFocusSource {
+  onChange(cb: (focused: boolean) => void): Promise<() => void>;
+  isFocused(): Promise<boolean>;
+}
 
 /**
  * Whether the window has the focus, by what its own events said last. `document.hasFocus()` is asked
@@ -26,13 +29,13 @@ const hearers = new Set<() => void>();
 
 /**
  * Top-level window focus for background work throttling. Defaults to `true` (so tests/jsdom, where
- * `document.hasFocus()` is `false`, start in foreground) and upgrades immediately on the desktop
- * Tauri `main` window to native `isFocused()` + `onFocusChanged` so embedded child webviews do not
- * look like background blur and Wayland workspace switches are observed reliably.
+ * `document.hasFocus()` is `false`, start in foreground) and upgrades on the desktop `main` window
+ * once {@link attachNativeWindowFocus} registers native listeners and resolves `isFocused()`.
  */
 let windowFocused = true;
 let nativeAttached = false;
-let nativeHeard = false;
+let nativeEventSeq = 0;
+let nativeGeneration = 0;
 const windowHearers = new Set<() => void>();
 
 const notifyWindowHearers = () => {
@@ -69,34 +72,79 @@ if (typeof window !== "undefined") {
   for (const press of ["pointerdown", "keydown"]) {
     window.addEventListener(press, pressed, { capture: true, passive: true });
   }
-  if ("__TAURI_INTERNALS__" in window) {
+}
+
+/**
+ * Upgrade top-level window focus tracking to an authoritative native focus source (called from the
+ * desktop composition root). Captures an event sequence strictly *after* listener registration
+ * completes and *before* querying `isFocused()`, so an early event emitted mid-registration cannot
+ * suppress a newer `isFocused()` snapshot while a live event arriving during `isFocused()` still wins.
+ * If registration or `isFocused()` fails, cleans up and keeps DOM focus/blur fallback active.
+ */
+export function attachNativeWindowFocus(source: NativeWindowFocusSource): () => void {
+  const gen = ++nativeGeneration;
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+
+  void (async () => {
+    let stop: (() => void) | null = null;
     try {
-      const current = getCurrentWindow();
-      if (current.label === "main") {
-        void current
-          .onFocusChanged(({ payload }) => {
-            nativeAttached = true;
-            nativeHeard = true;
-            setWindowFocused(payload);
-          })
-          .then(() => {
-            nativeAttached = true;
-            return current.isFocused();
-          })
-          .then((isNow) => {
-            // Never overwrite a live `onFocusChanged` event that arrived before `isFocused()` resolved.
-            if (!nativeHeard) {
-              setWindowFocused(isNow);
-            }
-          })
-          .catch(() => {
-            // Fall back to DOM focus/blur when native window permissions are unavailable.
-          });
+      stop = await source.onChange((isFocusedNow) => {
+        if (disposed || gen !== nativeGeneration) return;
+        nativeEventSeq += 1;
+        setWindowFocused(isFocusedNow);
+      });
+      if (disposed || gen !== nativeGeneration) {
+        stop();
+        return;
+      }
+      unlisten = stop;
+      const seqBeforeQuery = nativeEventSeq;
+      const isNow = await source.isFocused();
+      if (disposed || gen !== nativeGeneration) {
+        unlisten();
+        unlisten = null;
+        return;
+      }
+      nativeAttached = true;
+      if (nativeEventSeq === seqBeforeQuery) {
+        setWindowFocused(isNow);
       }
     } catch {
-      // Non-Tauri or restricted window context: DOM focus/blur remains active.
+      if (stop !== null) {
+        try {
+          stop();
+        } catch {
+          // Ignore cleanup failure after partial native registration.
+        }
+      }
+      if (gen === nativeGeneration) {
+        unlisten = null;
+        nativeAttached = false;
+      }
     }
-  }
+  })();
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (unlisten !== null) {
+      unlisten();
+      unlisten = null;
+    }
+    if (gen === nativeGeneration) {
+      nativeGeneration += 1;
+      nativeAttached = false;
+    }
+  };
+}
+
+/** Test-only: reset window focus tracking to default foreground DOM-fallback mode. */
+export function resetWindowFocusForTest(initialFocused = true): void {
+  nativeGeneration += 1;
+  nativeAttached = false;
+  nativeEventSeq = 0;
+  setWindowFocused(initialFocused);
 }
 
 /** Whether this document is in front and holds DOM focus at this moment. */

@@ -10,7 +10,7 @@
  * confirmation.
  */
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useWindowInFront } from "@/hooks/use-in-front";
+import { isWindowInFront, onWindowInFront } from "@/hooks/use-in-front";
 import { type CoreClient, type CoreWatch, coreClient, isCoreError } from "@/lib/core";
 import type { CompanionNeighboursVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -701,6 +701,7 @@ interface CoordinatorRunner {
   unsubSessions: (() => void) | null;
   stopDrives: (() => void) | null;
   onFocus: (() => void) | null;
+  unlistenFront: (() => void) | null;
   scheduleRefresh(options?: RefreshOptions): void;
   resumePending(freshnessChanged: boolean): void;
 }
@@ -757,6 +758,10 @@ function stopFocusListener(runner: CoordinatorRunner): void {
   if (runner.onFocus !== null && typeof window !== "undefined") {
     window.removeEventListener("focus", runner.onFocus);
     runner.onFocus = null;
+  }
+  if (runner.unlistenFront !== null) {
+    runner.unlistenFront();
+    runner.unlistenFront = null;
   }
 }
 
@@ -834,15 +839,37 @@ function ensureStoneSideEffects(runner: CoordinatorRunner): void {
 }
 
 function ensureFocusListener(runner: CoordinatorRunner): void {
-  if (runner.onFocus !== null || typeof window === "undefined") return;
-  const onFocus = () => {
-    if (!runner.live || currentRunner !== runner || document.visibilityState === "hidden") return;
-    if (runner.partialNow || Date.now() - runner.lastFetchAtMs >= NEIGHBOURS_RETURN_MS) {
-      runner.scheduleRefresh({ invalidateDisplayed: false });
-    }
-  };
-  runner.onFocus = onFocus;
-  window.addEventListener("focus", onFocus);
+  if (runner.onFocus === null && typeof window !== "undefined") {
+    const onFocus = () => {
+      if (!runner.live || currentRunner !== runner || !isWindowInFront()) return;
+      if (hasOutstandingRefresh(runner)) {
+        runner.resumePending(false);
+      } else if (runner.partialNow || Date.now() - runner.lastFetchAtMs >= NEIGHBOURS_RETURN_MS) {
+        runner.scheduleRefresh({ invalidateDisplayed: false });
+      }
+    };
+    runner.onFocus = onFocus;
+    window.addEventListener("focus", onFocus);
+  }
+  if (runner.unlistenFront === null) {
+    let wasInFront = isWindowInFront();
+    runner.unlistenFront = onWindowInFront(() => {
+      const nowInFront = isWindowInFront();
+      if (nowInFront === wasInFront) return;
+      wasInFront = nowInFront;
+      if (!runner.live || currentRunner !== runner) return;
+      if (!nowInFront) {
+        // Pause active timers while unfocused without discarding display state, pending PRs, or deadlines.
+        clearRunnerTimers(runner);
+        return;
+      }
+      if (hasOutstandingRefresh(runner)) {
+        runner.resumePending(false);
+      } else if (runner.partialNow || Date.now() - runner.lastFetchAtMs >= NEIGHBOURS_RETURN_MS) {
+        runner.scheduleRefresh({ invalidateDisplayed: false });
+      }
+    });
+  }
 }
 
 // Keep immediate first-fetch synchronous (matching existing 3.3 behavior and tests!).
@@ -876,6 +903,7 @@ function createManagedRunner(owner: OwnerRecord): {
     unsubSessions: null,
     stopDrives: null,
     onFocus: null,
+    unlistenFront: null,
     scheduleRefresh: () => {},
     resumePending: () => {},
   };
@@ -885,6 +913,7 @@ function createManagedRunner(owner: OwnerRecord): {
     const clamped = Math.max(0, delayMs);
     runner.busyNextStep = nextStep;
     runner.busyDeadlineMs = Date.now() + clamped;
+    if (!isWindowInFront()) return;
     runner.busyTimer = setTimeout(() => {
       runner.busyTimer = null;
       runner.busyDeadlineMs = null;
@@ -905,6 +934,7 @@ function createManagedRunner(owner: OwnerRecord): {
     }
     const clamped = Math.max(0, delayMs);
     runner.coalesceDeadlineMs = Date.now() + clamped;
+    if (!isWindowInFront()) return;
     runner.coalesceTimer = setTimeout(() => {
       runner.coalesceTimer = null;
       runner.coalesceDeadlineMs = null;
@@ -921,7 +951,7 @@ function createManagedRunner(owner: OwnerRecord): {
       runner.enrichedRev = 0;
       deliverToStone(runner, null);
     }
-    if (runner.inFlight || runner.busyTimer !== null) {
+    if (runner.inFlight || runner.busyTimer !== null || !isWindowInFront()) {
       runner.dirty = true;
       return;
     }
@@ -934,7 +964,7 @@ function createManagedRunner(owner: OwnerRecord): {
       runner.fetchRev += 1;
       runner.dirty = true;
     }
-    if (runner.inFlight) return;
+    if (runner.inFlight || !isWindowInFront()) return;
     if (runner.busyDeadlineMs !== null && runner.busyNextStep !== null) {
       const remaining = Math.max(0, runner.busyDeadlineMs - Date.now());
       scheduleBusyRetry(runner.busyNextStep, remaining);
@@ -957,6 +987,10 @@ function createManagedRunner(owner: OwnerRecord): {
       runner.env !== envVersion ||
       runner.epoch !== connectionEpoch
     ) {
+      return;
+    }
+    if (!isWindowInFront()) {
+      runner.dirty = true;
       return;
     }
     if (runner.inFlight) {
@@ -1414,9 +1448,8 @@ export function useFullScreenConversationObserver(): void {
   const active = useCompanion((s) => s.active);
   const other = useCompanion((s) => s.other?.page ?? null);
   const primaryView = usePrimaryView();
-  const inFront = useWindowInFront();
 
-  const seen = primaryView === COMPANION_VIEW && inFront;
+  const seen = primaryView === COMPANION_VIEW;
   const activeLive = active?.live === true;
   const otherLive = other?.live === true;
   const row = useMemo(

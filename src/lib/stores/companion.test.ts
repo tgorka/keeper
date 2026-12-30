@@ -25,6 +25,7 @@ import {
   BETWEEN_MS,
   chooseShelf,
   companionLocalEnvironment,
+  companionSaid,
   companionStore,
   companionSwitched,
   lookAtCompanion,
@@ -444,6 +445,98 @@ describe("following", () => {
     await later();
     expect(state().active?.revision).toBe(5);
     expect(ids()).toEqual(["t0", "t1", "t2", "t3"]);
+
+    stop();
+  });
+
+  it("refreshes a selected non-active shelf on focus return even when the last watcher stopped on blur", async () => {
+    await lookAtCompanion();
+    chooseShelf("settled");
+    await later();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    // Simulate map-only CompanionPlace: window blurs and its useSeen effect releases the last watcher.
+    window.dispatchEvent(new Event("blur"));
+    stop();
+    // Pre-blur wait answering in the background must neither paginate nor mutate store state.
+    waits[0].answer(companionPage(rows(3), { revision: 2, nextCursor: "more" }));
+    await later(5_000);
+    expect(named("companion.threads")).toHaveLength(0);
+    expect(state().active?.revision).toBe(1);
+
+    // Focus returns and CompanionPlace mounts a new watcher: both active and settled shelves refresh.
+    answers["companion.threads"] = (input) =>
+      input.shelf === "settled"
+        ? companionPage([one("settled-new")], { revision: 5 })
+        : companionPage(rows(3), { revision: 5 });
+    window.dispatchEvent(new Event("focus"));
+    const stopAgain = watchCompanion();
+    await later();
+    expect(named("companion.threads").map(([, i]) => i.shelf)).toEqual(["active", "settled"]);
+    expect(state().other?.page?.rows.map((r) => r.id)).toEqual(["settled-new"]);
+
+    stopAgain();
+  });
+
+  it("drops superseded pre-blur waits even when their revision is numerically higher after daemon restart", async () => {
+    answers["companion.threads"] = () => companionPage(rows(2), { revision: 90 });
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    expect(waits).toHaveLength(1);
+    calls.length = 0;
+
+    // Blur while wait[0] (rev 90) is open, daemon restarts at rev 2, and foreground refresh begins.
+    window.dispatchEvent(new Event("blur"));
+    let finishRefresh: (page: ThreadsPageVm) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        finishRefresh = resolve;
+      });
+    window.dispatchEvent(new Event("focus"));
+    await later();
+
+    // Old wait answers with higher revision 91 DURING the foreground refresh -> must be dropped.
+    waits[0].answer(companionPage(rows(5), { revision: 91, nextCursor: "stale" }));
+    await later();
+    expect(state().active?.revision).toBe(90);
+
+    // Foreground refresh lands at restarted revision 2 and stays authoritative.
+    finishRefresh(companionPage(rows(1), { revision: 2 }));
+    await later();
+    expect(state().active?.revision).toBe(2);
+    expect(ids()).toEqual(["t0"]);
+    expect(named("companion.next")).toHaveLength(1);
+    expect(named("companion.next")[0][1]).toMatchObject({ revision: 2 });
+
+    stop();
+  });
+
+  it("enforces STATUS_EVERY_MS during an open wait and ignores stale status after Settings updates", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    // Status timer fires at STATUS_EVERY_MS even while companion.next stays open.
+    let resolveStatus: (s: ReturnType<typeof companionStatus>) => void = () => {};
+    answers["companion.status"] = () =>
+      new Promise((resolve) => {
+        resolveStatus = resolve;
+      });
+    await later(STATUS_EVERY_MS);
+    expect(named("companion.status")).toHaveLength(1);
+
+    // Authoritative Settings update arrives while that status poll is still in flight.
+    companionSaid(companionStatus("not_running"));
+    expect(state().status?.reason).toBe("not_running");
+
+    // Older in-flight status poll resolves "connected" and must not overwrite Settings' newer status.
+    resolveStatus(companionStatus(null));
+    await later();
+    expect(state().status?.reason).toBe("not_running");
 
     stop();
   });

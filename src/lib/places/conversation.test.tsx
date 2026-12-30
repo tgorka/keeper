@@ -3009,4 +3009,66 @@ describe("the feed", () => {
 
     view.unmount();
   });
+
+  it("retains displayed enrichment and pending PR confirmation across window blur while pausing background refreshes", async () => {
+    vi.useFakeTimers();
+    try {
+      neighboursCall
+        .mockResolvedValueOnce({
+          nodes: [],
+          pulls: [{ repository: "tgorka/keeper", number: 77 }],
+          partial: false,
+        })
+        .mockResolvedValueOnce({
+          nodes: [],
+          pulls: [{ repository: "tgorka/keeper", number: 77 }],
+          partial: false,
+        });
+
+      const view = render(<ConversationPlace />);
+      await act(async () => {
+        showPlaces(["conversation"]);
+        lives("t-a");
+        await Promise.resolve();
+      });
+
+      expect(neighboursCall).toHaveBeenCalledTimes(1);
+      expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#77")).toBe(true);
+      expect(lookupPendingPull("pr:tgorka/keeper#77")?.number).toBe(77);
+
+      // Blur while conversation stone is shown: display links and pending PR remain intact,
+      // and companion revision movement must NOT trigger a background neighbours fetch.
+      act(() => {
+        window.dispatchEvent(new Event("blur"));
+      });
+      await act(async () => {
+        companionStore.setState((prev) => ({
+          active:
+            prev.active === null
+              ? null
+              : {
+                  ...prev.active,
+                  revision: prev.active.revision + 1,
+                },
+        }));
+        await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS * 4);
+      });
+      expect(neighboursCall).toHaveBeenCalledTimes(1);
+      expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#77")).toBe(true);
+      expect(lookupPendingPull("pr:tgorka/keeper#77")?.number).toBe(77);
+
+      // Returning focus resumes the deferred refresh cleanly.
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS + 10);
+      });
+      expect(neighboursCall).toHaveBeenCalledTimes(2);
+      expect(lookupPendingPull("pr:tgorka/keeper#77")?.number).toBe(77);
+
+      view.unmount();
+    } finally {
+      window.dispatchEvent(new Event("focus"));
+      vi.useRealTimers();
+    }
+  });
 });

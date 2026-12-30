@@ -43,6 +43,9 @@ use crate::notes_vault::{self, Vault};
 const EVERY: Duration = Duration::from_secs(3);
 /// How often an unfocused, idle vault asks the map (no pending local edits).
 const IDLE_EVERY: Duration = Duration::from_secs(60);
+/// How many fast confirmation rounds to keep after `settle()` succeeds if the
+/// immediate confirming `ask()` fails transiently.
+const CONFIRM_TRIES: u8 = 5;
 /// The same where the operation is not there.
 const SELDOM: Duration = Duration::from_secs(30);
 /// How long a title or a block holds still before it is told: every edit of a
@@ -144,13 +147,19 @@ struct Known {
     following: BTreeMap<String, Since<Following>>,
     /// By path; only where the file has another block than its node was told of.
     owed: BTreeMap<String, Since<Owed>>,
-    /// Files gone here that the drive still has.
-    left: HashSet<String>,
+    /// Files gone here that the drive still has (path -> departed entry id).
+    left: HashMap<String, String>,
     /// Files moved here before the drive has them there: where to, from where.
     moved: HashMap<String, String>,
     again: HashMap<String, Again>,
     /// The made ids an editor held at the last look.
     open: HashSet<String>,
+    /// Unplaced `made` ids observed untouched/blank on disk, so an idle capture
+    /// draft does not pin an unfocused vault to the 3 s cadence until edited.
+    untouched_made: HashSet<String>,
+    /// Remaining fast-cadence confirmation rounds after `settle()` wrote to the
+    /// graph and the confirming `ask()` has not yet succeeded.
+    confirm_pending: u8,
     /// Something here is not in the index yet.
     stirred: bool,
     /// A move is not in [`KEPT_FILE`] yet.
@@ -507,7 +516,7 @@ pub(crate) fn in_drive(vault: &Vault) -> Vec<(String, Option<String>)> {
 pub(crate) fn names_in(vault: &Vault, dir: &str) -> Vec<String> {
     with(&vault.id, |known| {
         // Of a file moved here, both: the drive has it where it was.
-        let paths = known.files.keys().chain(&known.left);
+        let paths = known.files.keys().chain(known.left.keys());
         let paths = paths.chain(known.moved.values());
         paths
             .filter_map(|rel| {
@@ -521,6 +530,7 @@ pub(crate) fn names_in(vault: &Vault, dir: &str) -> Vec<String> {
 /// A note is about to be written at `made.path` as its text alone.
 pub(crate) fn made(vault: &Vault, made: MadeNote) {
     with(&vault.id, |known| {
+        known.untouched_made.remove(&made.id);
         known.made.retain(|other| other.id != made.id);
         // Oldest first, and never one still to be placed.
         let mut over = known.made.len().saturating_sub(MOST_MADE);
@@ -540,6 +550,7 @@ pub(crate) fn made(vault: &Vault, made: MadeNote) {
 pub(crate) fn made_is(vault: &Vault, id: &str, written: bool) {
     let was = with(&vault.id, |known| {
         let before = known.made.len();
+        known.untouched_made.remove(id);
         let path = known.made.iter().find(|made| made.id == id);
         let path = path.map(|made| made.path.clone());
         known.made.retain(|made| match written {
@@ -559,11 +570,13 @@ pub(crate) fn gone(vault: &Vault, rel: &str) {
     let was = with(&vault.id, |known| {
         known.following.remove(rel);
         known.owed.remove(rel);
+        known.clear_untouched_path(rel);
+        let origin = known.moved.remove(rel);
         // A note made there next is another one, until the drive says otherwise.
-        if known.files.remove(rel).is_some() {
-            known.left.insert(rel.to_owned());
+        if let Some(facts) = known.files.remove(rel) {
+            let departed = origin.unwrap_or_else(|| rel.to_owned());
+            known.left.insert(departed, facts.entry);
         }
-        known.left.extend(known.moved.remove(rel));
         known.mark = None;
         let before = known.made.len();
         known
@@ -582,6 +595,8 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
         if from == to {
             return false;
         }
+        known.clear_untouched_path(from);
+        known.clear_untouched_path(to);
         // Another device's file takes its place, and what the map says of that
         // place is said of the other: this one is a note of its own now.
         let copy = |rel| !originals_of(rel).is_empty();
@@ -589,11 +604,25 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
             known.following.remove(from);
             known.owed.remove(from);
         } else if let Some(facts) = known.files.remove(from) {
-            known.files.insert(to.to_owned(), facts);
-            let first = known.moved.remove(from).unwrap_or_else(|| from.to_owned());
-            known.moved.insert(to.to_owned(), first);
-            // Another file there would be this one to the drive.
-            known.left.insert(from.to_owned());
+            let entry_id = facts.entry.clone();
+            if let Some(replaced) = known.files.insert(to.to_owned(), facts) {
+                known.left.insert(to.to_owned(), replaced.entry);
+            }
+            match known.moved.remove(from) {
+                Some(first) if first == to => {
+                    // Round-trip move (A -> B -> A): back at its original path.
+                    known.left.remove(to);
+                }
+                Some(first) => {
+                    // Chained move (A -> B -> C): original drive path stays in `left`.
+                    known.moved.insert(to.to_owned(), first);
+                }
+                None => {
+                    // First move (A -> B): record `from` as departed with its entry id.
+                    known.moved.insert(to.to_owned(), from.to_owned());
+                    known.left.insert(from.to_owned(), entry_id);
+                }
+            }
             known.unkept = true;
         }
         if let Some(since) = known.following.remove(from) {
@@ -614,7 +643,14 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
 /// The file at `rel` was read anew: with `before`, it had another block when it
 /// was read last. Its node is told once the drive has this version ([`settle`]).
 pub(crate) fn read_anew(vault: &Vault, rel: &str, before: &Filed, now: &Filed) {
-    if before.block == now.block || !crate::notes_files::is_files_vault(vault) {
+    if !crate::notes_files::is_files_vault(vault) {
+        return;
+    }
+    // Even body-only edits (same frontmatter block) invalidate untouched-draft status.
+    if before.content != now.content {
+        with(&vault.id, |known| known.clear_untouched_path(rel));
+    }
+    if before.block == now.block {
         return;
     }
     with(&vault.id, |known| {
@@ -650,14 +686,17 @@ pub(crate) fn saved(vault: &Vault, rel: &str, was: &str, now: &str) {
     let (made, follows) = with(&vault.id, |known| {
         let at = Instant::now();
         if let Some(made) = known.unplaced_mut(rel) {
-            let Some(title) = title_after(&made.title, was, now) else {
-                return (false, false);
-            };
-            made.title = title;
             let id = made.id.clone();
-            known.titled.insert(id, at);
-            known.stirred = true;
-            return (true, false);
+            let title = title_after(&made.title, was, now);
+            if let Some(title) = title {
+                made.title = title;
+                known.untouched_made.remove(&id);
+                known.titled.insert(id, at);
+                known.stirred = true;
+                return (true, false);
+            }
+            known.untouched_made.remove(&id);
+            return (false, false);
         }
         let Some(node) = known.node(rel) else {
             return (false, false);
@@ -695,19 +734,37 @@ fn look_who_is_open(vault: &Vault) -> bool {
         let made = known.made.iter().map(|made| &made.id);
         let open: HashSet<String> = made.filter(|id| open.contains(*id)).cloned().collect();
         let moved = open != known.open;
+        if moved {
+            for id in known.open.symmetric_difference(&open) {
+                known.untouched_made.remove(id);
+            }
+        }
         known.open = open;
         moved
     })
 }
 
 impl Known {
+    fn clear_untouched_path(&mut self, rel: &str) {
+        let ids: Vec<String> = self
+            .made
+            .iter()
+            .filter(|made| made.entry.is_none() && made.path == rel)
+            .map(|made| made.id.clone())
+            .collect();
+        for id in ids {
+            self.untouched_made.remove(&id);
+        }
+    }
+
     /// Whether local changes or open-editor state transitions await
     /// reconciliation with the map (kept on the fast [`EVERY`] cadence even
     /// while keeper is unfocused). Historical placed `made` entries
-    /// (`entry.is_some()`) and backed-off retries (`!self.may(...)`) are not
-    /// counted as pending.
+    /// (`entry.is_some()`), untouched blank drafts (`untouched_made`), and
+    /// backed-off retries (`!self.may(...)`) are not counted as pending.
     fn has_pending(&self, open: &HashSet<String>) -> bool {
         if self.stirred
+            || self.confirm_pending > 0
             || !self.left.is_empty()
             || !self.moved.is_empty()
             || self
@@ -723,6 +780,7 @@ impl Known {
         }
         if self.made.iter().any(|made| {
             made.entry.is_none()
+                && !self.untouched_made.contains(&made.id)
                 && (made.of.is_none() || made.told != Some(made.facts()))
                 && self.may(&format!("make:{}", made.id))
         }) {
@@ -753,14 +811,19 @@ pub(crate) fn due(vault: &Vault) -> bool {
         let Some(asked) = known.asked else {
             return true;
         };
+        let pending = !focused && open.as_ref().is_some_and(|ids| known.has_pending(ids));
         if known.rare {
-            let every = if focused { SELDOM } else { IDLE_EVERY };
+            let every = if focused || pending {
+                SELDOM
+            } else {
+                IDLE_EVERY
+            };
             return asked.elapsed() >= every;
         }
         if woke_at.is_some_and(|woke| asked < woke) {
             return true;
         }
-        let every = if focused || open.as_ref().is_some_and(|ids| known.has_pending(ids)) {
+        let every = if focused || pending {
             EVERY
         } else {
             IDLE_EVERY
@@ -774,6 +837,7 @@ pub(crate) fn due(vault: &Vault) -> bool {
 pub(crate) async fn round(map: &dyn Map, vault: &Vault) -> bool {
     ask(map, vault).await;
     if settle(map, vault).await {
+        with(&vault.id, |known| known.confirm_pending = CONFIRM_TRIES);
         ask(map, vault).await;
     }
     take_stirred(vault)
@@ -833,6 +897,7 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
         with(&vault.id, |known| {
             known.nowhere = known.nowhere.saturating_add(1);
             known.rare = known.nowhere > 10;
+            known.confirm_pending = known.confirm_pending.saturating_sub(1);
         });
         return;
     };
@@ -860,6 +925,9 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
                 ..told
             },
             Err(error) => {
+                with(&vault.id, |known| {
+                    known.confirm_pending = known.confirm_pending.saturating_sub(1);
+                });
                 tracing::warn!(vault = %vault.id, %error, "notes: the map's answer did not read");
                 return;
             }
@@ -874,6 +942,7 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
     };
     let moved = with(&vault.id, |known| {
         known.rare = false;
+        known.confirm_pending = 0;
         (known.nowhere, known.unmapped) = (0, 0);
         if told.unchanged {
             known.mark = Some(told.mark);
@@ -881,7 +950,15 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
             known.placed = told.placed;
             return moved;
         }
-        known.left.retain(|rel| files.contains_key(rel));
+        known.left.retain(|rel, departed| {
+            files
+                .get(rel)
+                .is_some_and(|remote| remote.entry == *departed)
+                && !known
+                    .files
+                    .get(rel)
+                    .is_some_and(|local| local.entry == *departed)
+        });
         let was = std::mem::replace(&mut known.files, files);
         let ways = known.moved.clone();
         known.mark = Some(told.mark);
@@ -908,6 +985,15 @@ fn weigh(vault: &Vault) {
         let holds = holds(vault, &made.path);
         let copy = own_copy(vault, &made, holds.as_ref());
         changed |= with(&vault.id, |known| {
+            if copy.is_some() {
+                known.untouched_made.remove(&made.id);
+            } else if made.blank.is_some() {
+                if holds == made.blank {
+                    known.untouched_made.insert(made.id.clone());
+                } else {
+                    known.untouched_made.remove(&made.id);
+                }
+            }
             let changed = match copy {
                 Some(copy) => {
                     let held = known.made.iter_mut().find(|held| held.id == made.id);
@@ -978,6 +1064,7 @@ fn not_told(vault: &Vault, error: &CoreError) {
         "graph_unavailable" | "unknown_operation"
     );
     let had = with(&vault.id, |known| {
+        known.confirm_pending = known.confirm_pending.saturating_sub(1);
         if !none {
             known.rare = !error.retryable;
             return false;
@@ -1086,6 +1173,7 @@ pub(crate) async fn set(
         let Some(made) = known.unplaced_mut(rel) else {
             return known.node(rel).map(|node| node.id.clone());
         };
+        let id = made.id.clone();
         if let Some(title) = &fields.title {
             title.trim().clone_into(&mut made.title);
         }
@@ -1097,6 +1185,7 @@ pub(crate) async fn set(
         made.tags.extend(add.iter().cloned());
         made.tags.sort();
         made.tags.dedup();
+        known.untouched_made.remove(&id);
         known.stirred = true;
         Some(String::new())
     });
@@ -1261,8 +1350,14 @@ async fn make(map: &dyn Map, vault: &Vault, made: &MadeNote) -> bool {
             if made.blank.as_deref() == Some(content_of(text.as_bytes()).as_str())
                 || crate::notes_ipc::is_untouched(&made.id, &text)
             {
+                with(&vault.id, |known| {
+                    known.untouched_made.insert(made.id.clone());
+                });
                 return false;
             }
+            with(&vault.id, |known| {
+                known.untouched_made.remove(&made.id);
+            });
             json!({"kind": "add_entry", "entry_id": made.of, "text": text, "said": {
                 "title": made.title, "description": made.description, "tags": made.tags,
                 "captured": made.captured, "from_template": made.from_template,
@@ -1591,7 +1686,8 @@ mod focus_due_tests {
             "returning focus must make idle vault due immediately"
         );
 
-        // Rare (unavailable) vault keeps SELDOM (30 s) when focused and IDLE_EVERY (60 s) when unfocused.
+        // Rare (unavailable) vault keeps SELDOM (30 s) when focused or when pending
+        // local work exists, and slows to IDLE_EVERY (60 s) when unfocused and idle.
         with(&vault.id, |known| {
             known.rare = true;
             known.asked = Some(Instant::now() - Duration::from_secs(35));
@@ -1600,7 +1696,108 @@ mod focus_due_tests {
         note_window_focus("main", false);
         assert!(
             !due(&vault),
-            "unfocused rare vault slows to IDLE_EVERY (60 s)"
+            "unfocused idle rare vault slows to IDLE_EVERY (60 s)"
+        );
+        with(&vault.id, |known| {
+            known.confirm_pending = CONFIRM_TRIES;
+        });
+        assert!(
+            due(&vault),
+            "unfocused rare vault with pending confirmation keeps SELDOM (30 s)"
+        );
+
+        // Unconfirmed graph edit (`confirm_pending > 0`) keeps healthy unfocused vault at 3 s
+        // until cleared.
+        with(&vault.id, |known| {
+            known.rare = false;
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+        });
+        assert!(
+            due(&vault),
+            "unconfirmed edit keeps unfocused vault on 3 s cadence"
+        );
+        with(&vault.id, |known| {
+            known.confirm_pending = 0;
+        });
+        assert!(!due(&vault), "cleared confirmation returns to 60 s cadence");
+
+        // Untouched capture draft does not pin unfocused vault to 3 s, and body-only edits
+        // (via `saved()` or `read_anew()` with identical frontmatter block) wake it immediately.
+        let draft_id = "01JF0000000000000000000097".to_owned();
+        with(&vault.id, |known| {
+            known.made.push(MadeNote {
+                id: draft_id.clone(),
+                path: "capture.md".to_owned(),
+                title: "Capture".to_owned(),
+                description: None,
+                tags: Vec::new(),
+                captured: true,
+                from_template: None,
+                from_template_id: None,
+                held: None,
+                blank: Some("sha256:blank".to_owned()),
+                of: Some("01JF0000000000000000000002".to_owned()),
+                entry: None,
+                told: None,
+            });
+            known.untouched_made.insert(draft_id.clone());
+        });
+        assert!(
+            !due(&vault),
+            "untouched capture draft must not keep unfocused vault on 3 s cadence"
+        );
+        saved(&vault, "capture.md", "", "Typed body without heading\n");
+        assert!(
+            due(&vault),
+            "body-only save on untouched draft must restore 3 s cadence"
+        );
+
+        with(&vault.id, |known| {
+            known.untouched_made.insert(draft_id.clone());
+        });
+        assert!(!due(&vault));
+        let before = Filed {
+            block: String::new(),
+            content: "sha256:blank".to_owned(),
+            ..Filed::default()
+        };
+        let after = Filed {
+            block: String::new(),
+            content: "sha256:edited".to_owned(),
+            ..Filed::default()
+        };
+        read_anew(&vault, "capture.md", &before, &after);
+        assert!(
+            due(&vault),
+            "external body-only content edit must clear untouched status and restore 3 s cadence"
+        );
+
+        // Round-trip rename (A -> B -> A and A -> B -> C -> A) must collapse `moved` and `left`
+        // so the settled vault does not remain pinned at 3 s.
+        with(&vault.id, |known| {
+            known.made.retain(|m| m.entry.is_some());
+            known.untouched_made.clear();
+            known.stirred = false;
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000010".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&vault, "a.md", "b.md");
+        renamed(&vault, "b.md", "c.md");
+        renamed(&vault, "c.md", "a.md");
+        with(&vault.id, |known| {
+            known.stirred = false;
+            assert!(known.moved.is_empty(), "round-trip rename must clear moved");
+            assert!(known.left.is_empty(), "round-trip rename must clear left");
+        });
+        assert!(
+            !due(&vault),
+            "settled vault after round-trip rename must return to 60 s cadence"
         );
 
         forget(&vault);
