@@ -410,38 +410,44 @@ impl Known {
         // overlapping moves (e.g. `A -> B` and `C -> A`) are independent of HashMap order.
         let mut extracted: Vec<(String, String, String, FileFacts)> = Vec::new();
         for (to, from) in std::mem::take(&mut self.moved) {
-            let expected = pending_entries.get(&to).cloned();
-            let already_at_to = self
+            let Some(expected) = pending_entries.get(&to).cloned() else {
+                // Legacy move with no recorded entry identity (e.g. cached `files` was
+                // cleared during a graph outage): reject unverified source matches rather
+                // than misassigning an unrelated replacement entry at `from`.
+                continue;
+            };
+            if self
                 .files
                 .get(&to)
-                .is_some_and(|facts| expected.as_ref().is_none_or(|exp| facts.entry == *exp));
-            if already_at_to {
+                .is_some_and(|facts| facts.entry == expected)
+            {
+                // Drive confirmed `expected` at `to`: clear any stale reservation of
+                // `expected` at `to` (e.g. after `A -> B -> C -> B`) so `reconcile_left`
+                // can settle it and release departed names.
+                self.release_left(&to, &expected);
                 continue;
             }
             let from_matches = self
                 .files
                 .get(&from)
-                .is_some_and(|facts| expected.as_ref().is_none_or(|exp| facts.entry == *exp));
+                .is_some_and(|facts| facts.entry == expected);
             if from_matches {
                 if let Some(facts) = self.files.remove(&from) {
-                    let entry = expected.unwrap_or_else(|| facts.entry.clone());
-                    extracted.push((to, from, entry, facts));
+                    extracted.push((to, from, expected, facts));
                     continue;
                 }
             }
-            if let Some(expected) = expected {
-                let mid = self.files.iter().find_map(|(rel, facts)| {
-                    (facts.entry == expected
-                        && self
-                            .left
-                            .get(rel)
-                            .is_some_and(|entries| entries.contains(&expected)))
-                    .then(|| rel.clone())
-                });
-                if let Some(mid) = mid {
-                    if let Some(facts) = self.files.remove(&mid) {
-                        extracted.push((to, mid, expected, facts));
-                    }
+            let mid = self.files.iter().find_map(|(rel, facts)| {
+                (facts.entry == expected
+                    && self
+                        .left
+                        .get(rel)
+                        .is_some_and(|entries| entries.contains(&expected)))
+                .then(|| rel.clone())
+            });
+            if let Some(mid) = mid {
+                if let Some(facts) = self.files.remove(&mid) {
+                    extracted.push((to, mid, expected, facts));
                 }
             }
         }
@@ -684,13 +690,13 @@ fn record_gone(vault_id: &str, rel: &str) -> (bool, bool) {
         known.clear_untouched_path(rel);
         let origin = known.moved.remove(rel);
         let moved_entry = known.moved_entries.remove(rel);
+        let removed_facts = known.files.remove(rel);
         // A note made there next is another one, until the drive says otherwise.
-        // When a renamed file (`A -> B`) is deleted before reconciliation, reserve
-        // BOTH `B` and `A` under its entry id without overwriting any other entry's
-        // reservation on those paths.
-        let mut kept_changed = origin.is_some() || moved_entry.is_some();
-        if let Some(facts) = known.files.remove(rel) {
-            let entry = moved_entry.unwrap_or(facts.entry);
+        // When a renamed file (`A -> B`) is deleted before reconciliation (even if a
+        // graph outage cleared `files`), reserve BOTH `B` and `A` under its saved
+        // entry id without overwriting any other entry's reservation on those paths.
+        let mut kept_changed = origin.is_some() || moved_entry.is_some() || removed_facts.is_some();
+        if let Some(entry) = moved_entry.or_else(|| removed_facts.map(|facts| facts.entry)) {
             known.reserve_left(rel, entry.clone());
             if let Some(origin) = origin {
                 known.reserve_left(&origin, entry);
@@ -771,14 +777,17 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
                     known.release_left(to, &entry_id);
                 }
                 Some(first) => {
-                    // Chained move (A -> B -> C): preserve intermediate `from` (`B`) in `left`
-                    // alongside `first` (`A`) and record `to -> entry_id` in `moved_entries`.
+                    // Chained move (A -> B -> C, or return to intermediate A -> B -> C -> B):
+                    // release any stale reservation of `entry_id` at `to`, preserve `from` in
+                    // `left`, and record `to -> entry_id` in `moved_entries`.
+                    known.release_left(to, &entry_id);
                     known.moved.insert(to.to_owned(), first);
                     known.moved_entries.insert(to.to_owned(), entry_id.clone());
                     known.reserve_left(from, entry_id);
                 }
                 None => {
                     // First move (A -> B): record `from` as departed with its entry id.
+                    known.release_left(to, &entry_id);
                     known.moved.insert(to.to_owned(), from.to_owned());
                     known.moved_entries.insert(to.to_owned(), entry_id.clone());
                     known.reserve_left(from, entry_id);
@@ -2197,6 +2206,104 @@ mod focus_due_tests {
                 "legacy cache upgrade must recover pending move entry identity from cached destination"
             );
         });
+
+        // Legacy cache whose `files` was cleared during an outage (so no move entry identity can
+        // be verified): must reject unverified `{A: Y}` rather than misassigning Y to B.
+        let legacy_empty = json!({
+            "placed": false,
+            "files": {},
+            "moved": { "b.md": "a.md" }
+        });
+        std::fs::write(
+            restart_vault.keeper_dir().join(KEPT_FILE),
+            serde_json::to_vec(&legacy_empty).expect("json"),
+        )
+        .expect("write legacy empty kept");
+        forget(&restart_vault);
+        load(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000099".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            assert_eq!(
+                known.files.get("a.md").map(|f| f.entry.as_str()),
+                Some("01JF0000000000000000000099"),
+                "unverified legacy move must not steal replacement entry Y from A"
+            );
+            assert!(
+                !known.files.contains_key("b.md"),
+                "unverified legacy move must not misassign Y to B"
+            );
+        });
+
+        // Returning to an intermediate path (`A -> B -> C -> B`) followed by drive confirming
+        // `{B: X}` must settle X and release both A and C reservations.
+        forget(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000030".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&restart_vault, "a.md", "b.md");
+        renamed(&restart_vault, "b.md", "c.md");
+        renamed(&restart_vault, "c.md", "b.md");
+        with(&restart_vault.id, |known| {
+            let remote_live = HashSet::from(["01JF0000000000000000000030".to_owned()]);
+            known.files.clear();
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000030".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            assert!(known.moved.is_empty());
+            assert!(known.moved_entries.is_empty());
+            assert!(
+                known.left.is_empty(),
+                "returning to intermediate path B and confirming B = X must release A and C"
+            );
+        });
+
+        // Rename followed by graph outage (clearing `files`) then `gone(B)` must still reserve
+        // BOTH A and B using the saved move identity in `moved_entries`.
+        forget(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000040".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&restart_vault, "a.md", "b.md");
+        with(&restart_vault.id, |known| {
+            // Simulate repeated `not_told` outage clearing `files` while `moved`/`moved_entries` remain.
+            known.files.clear();
+        });
+        gone(&restart_vault, "b.md");
+        let outage_reserved = names_in(&restart_vault, "");
+        assert!(
+            outage_reserved.contains(&"a.md".to_owned())
+                && outage_reserved.contains(&"b.md".to_owned()),
+            "gone(B) during graph outage must still reserve both A and B from moved_entries"
+        );
 
         // Rename followed by deletion (`A -> B`, then `gone_many(B)`) preserves BOTH `A` and `B`
         // across an intervening snapshot `{A: X}`, and clears both once `X` disappears from drive.
