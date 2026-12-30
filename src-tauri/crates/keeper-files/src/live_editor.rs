@@ -1524,26 +1524,25 @@ pub(crate) fn less_what_arrived(
     if served.has(&draft.letters()?) {
         return Some(None);
     }
-    let sent = draft.sent();
-    let known = sent
+    // Taken, and with its place there: a letter has one only behind all before it.
+    let known = draft
+        .sent
         .iter()
-        .take_while(|sent| {
-            // Taken, and with its place there: a letter has one only behind all before it.
-            arrived(&sent.commit) && (sent.clock == 0 || served.has_letter(sent.client, sent.clock))
+        .take_while(|step| {
+            arrived(&step.commit) && (step.clock == 0 || served.has_letter(step.client, step.clock))
         })
         .count();
-    let last = sent[..known].last()?;
-    Some(Some(LiveDraft {
-        synced_text: last.text.clone(),
-        sent: LiveDraft::steps_of(&last.text, &sent[known..]),
-        commits: draft
-            .commits
-            .iter()
-            .filter(|commit| !arrived(commit))
-            .cloned()
-            .collect(),
-        ..draft.clone()
-    }))
+    draft
+        .over_the_first(known, |applied, commit| {
+            if applied == known {
+                arrived(commit)
+            } else {
+                draft.sent[..applied]
+                    .iter()
+                    .any(|step| !step.commit.is_empty() && step.commit == *commit)
+            }
+        })
+        .map(Some)
 }
 
 fn read_entry_size_and_revision(
@@ -1806,6 +1805,14 @@ impl OnItsWay {
     }
 }
 
+/// What a look at this disk alone has shown of the opening a session is in: the page has not been
+/// told of it, and its text and what it says of itself are as they were.
+struct SeenOnDisk {
+    version: Option<i64>,
+    /// The letters of the server's document.
+    letters: Letters,
+}
+
 /// An edit on its way, with the text it makes over what the server has.
 pub(crate) struct Sent {
     pub(crate) commit: String,
@@ -1891,6 +1898,9 @@ pub struct LiveSession {
     /// When it looked last.
     looked_at: i64,
     row_version: Option<i64>,
+    /// What this disk has shown since the page looked. It holds until the page has seen as much, or
+    /// is in another opening: a later look that is not answered takes nothing back.
+    seen: Option<SeenOnDisk>,
     doc_version: u64,
     last_applied_edit_id: u64,
     /// The highest edit of each writer that is in the document, and the writers by when they
@@ -2525,6 +2535,7 @@ impl LiveSession {
             unsaved_since: None,
             looked_at: now,
             row_version: row.row_version,
+            seen: None,
             doc_version: 1,
             last_applied_edit_id: 0,
             applied: BTreeMap::new(),
@@ -2933,17 +2944,51 @@ impl LiveSession {
         }
     }
 
-    /// The app is being left and may be killed: everything typed goes into the outbox, and what
-    /// the server has not taken is kept as a draft, both on the disk when this returns.
+    /// The app is being left and may be killed: what the server has not taken is kept as a draft,
+    /// and everything typed goes into the outbox, both on the disk when this returns. The draft
+    /// goes first. A replica in the middle of a round takes an edit only after it, and a server
+    /// that does not answer makes that longer than a phone gives an app that was left.
     pub fn suspend(&mut self) {
+        self.suspend_draft();
+        self.suspend_push();
+    }
+
+    /// Pass 1 of [`Self::suspend`]: keep the draft on disk without waiting on the replica's writer
+    /// thread.
+    pub(crate) fn suspend_draft(&mut self) {
         if self.is_departed_or_closed() {
             if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
                 self.close_departed();
             }
             return;
         }
-        let _ = self.push(Vec::new());
         self.keep_owed(Keep::Now);
+    }
+
+    /// Pass 2 of [`Self::suspend`]: hand any pending local edits over to the outbox and refresh
+    /// the draft so it names the new commit. If another edit arrived after Pass 1 released this
+    /// session's lock, keep its draft before blocking on `push()` (or before returning when that
+    /// edit flushed within `OWED_GRACE`).
+    pub(crate) fn suspend_push(&mut self) {
+        if self.is_departed_or_closed() {
+            if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+                self.close_departed();
+            }
+            return;
+        }
+        if !self
+            .draft_kept
+            .is_some_and(|(version, _)| version == self.doc_version)
+            && !self.everything_arrived()
+            && !self.all_seen_on_disk()
+        {
+            self.keep_owed(Keep::Now);
+        }
+        if self.pending_local_edits {
+            let _ = self.push(Vec::new());
+            // From here on it names the edit: whether that arrived is asked of its commit.
+            self.keep_owed(Keep::Now);
+        }
     }
 
     /// The app is in front again. The server may have closed the file meanwhile, and nobody
@@ -3075,13 +3120,7 @@ impl LiveSession {
         };
         // It goes on one ground alone: the server's document has every letter of this one.
         if self.everything_arrived() {
-            self.owed_since = None;
-            self.draft_failed = false;
-            if let Some(place) = self.draft_place.take() {
-                place.remove();
-            }
-            self.draft_kept = None;
-            return true;
+            return self.owes_nothing();
         }
         let since = *self.owed_since.get_or_insert_with(Instant::now);
         // When an unverified draft sits on disk (`draft_place.is_some()` and `draft_kept.is_none()`),
@@ -3102,6 +3141,12 @@ impl LiveSession {
             if arriving || fresh {
                 return false;
             }
+        }
+        // Look at this disk before claiming a lock file or hex-encoding the full document: if
+        // everything has already arrived on disk, nothing is owed and no draft path is touched.
+        self.look_at_the_disk();
+        if self.all_seen_on_disk() {
+            return self.owes_nothing();
         }
         // The words are kept whether or not the outbox can be read: without it only the commits
         // known here are named.
@@ -3154,6 +3199,7 @@ impl LiveSession {
             membership_unverified: false,
             ambiguous_owner: false,
         };
+        let draft = self.less_what_came_unseen(draft);
         match drafts.save(&mut place, &draft) {
             Ok(SavedDraft::Verified) => {
                 self.draft_kept = Some((self.doc_version, Instant::now()));
@@ -3185,6 +3231,87 @@ impl LiveSession {
                 self.draft_was_not_kept()
             }
         }
+    }
+
+    /// The server's document has every letter: no draft is kept, and there is nothing to say.
+    fn owes_nothing(&mut self) -> bool {
+        self.owed_since = None;
+        self.draft_failed = false;
+        if let Some(place) = self.draft_place.take() {
+            place.remove();
+        }
+        self.draft_kept = None;
+        true
+    }
+
+    /// Whether every insertion, deletion, and hold of this session's document is already present
+    /// in what [`Self::look_at_the_disk`] has seen for this opening.
+    fn all_seen_on_disk(&self) -> bool {
+        let Some(seen) = &self.seen else {
+            return false;
+        };
+        self.doc
+            .letters()
+            .is_some_and(|mine| seen.letters.has(&mine))
+    }
+
+    /// `draft` without the edits whose row came to this disk after the page's last look. The line
+    /// may be gone and the app killed before the next look, and an edit that the draft calls on its
+    /// way is brought once more into a file that others have opened anew. Where the disk does not
+    /// answer, only what it has shown before is left out: twice is bad, and lost is worse.
+    fn less_what_came_unseen(&self, draft: LiveDraft) -> LiveDraft {
+        if self.seen.is_none() {
+            return draft;
+        }
+        // A step for each edit, or none at all where they could not be told apart.
+        let there = self.seen_to_have_arrived();
+        let less = draft.over_the_first(there, |applied, commit| {
+            self.sent[..applied]
+                .iter()
+                .flat_map(OnItsWay::commits)
+                .any(|c| c == commit)
+        });
+        less.unwrap_or(draft)
+    }
+
+    /// Note what the row on this disk has, as long as it is this opening's. The document is read
+    /// only for a row newer than the page or an earlier look has seen.
+    fn look_at_the_disk(&mut self) {
+        let replica = self.source.replica.as_ref();
+        let Ok(version) = replica.served_version(LIVE_TABLE, &self.entry_id) else {
+            return;
+        };
+        let before = self.seen.as_ref().and_then(|seen| seen.version);
+        if matches!((version, self.row_version), (Some(v), Some(r)) if v <= r)
+            || matches!((version, before), (Some(v), Some(b)) if v <= b)
+        {
+            return;
+        }
+        let Ok(Some(row)) = read_live_row(replica, &self.entry_id) else {
+            return;
+        };
+        if row.opened_at_ms != self.opened_at_ms || row.opened_by_actor != self.opened_by_actor {
+            return;
+        }
+        let served = LiveCrdtDoc::from_crdt_bytes(&row.crdt).ok();
+        if let Some(letters) = served.and_then(|served| served.letters()) {
+            self.seen = Some(SeenOnDisk {
+                version: row.row_version,
+                letters,
+            });
+        }
+    }
+
+    /// How many of the edits on their way, from the first on, have arrived by what this disk has
+    /// shown: by the same rule as in [`Self::see_what_is_served`].
+    fn seen_to_have_arrived(&self) -> usize {
+        let Some(seen) = &self.seen else {
+            return 0;
+        };
+        let there = self.sent.iter().take_while(|edit| {
+            Letters::of(&edit.update).is_some_and(|edit| seen.letters.has(&edit))
+        });
+        there.count()
     }
 
     /// The person is told: until everything arrived, their last words are on the screen alone.
@@ -3278,6 +3405,8 @@ impl LiveSession {
             }
         }
         self.sent.push(edit);
+        // The draft on the disk does not name this commit yet.
+        self.draft_kept = self.draft_kept.map(|(_, at)| (0, at));
     }
 
     /// [`Self::sent_over_served`] as a draft has them; `text` is the session's now. While the server
@@ -3363,6 +3492,7 @@ impl LiveSession {
             self.steps = None;
             self.arrived = letters;
             self.all_there = None;
+            self.seen = None;
         }
         // Also of a document that is as it was: an edit may have brought nothing new to it.
         let (arrived, before) = (&self.arrived, self.sent.len());
@@ -4737,7 +4867,14 @@ impl LiveSession {
         let reopened_sv = new_doc.state_vector();
         let reopened_text = new_doc.text();
         let sent = self.sent_over_served();
-        let splices = self.carried(&new_doc, &self.last_synced_text, &sent, &local_text);
+        // What this disk has shown to be in the opening from before was taken along by whoever
+        // opened the file anew.
+        let there = self.seen_to_have_arrived().min(sent.len());
+        let (there, left) = sent.split_at(there);
+        let ground = there
+            .last()
+            .map_or(&self.last_synced_text, |sent| &sent.text);
+        let splices = self.carried(&new_doc, ground, left, &local_text);
         if !splices.is_empty() {
             new_doc.apply_local_splices(&splices)?;
         }
@@ -4758,6 +4895,7 @@ impl LiveSession {
         self.checkpoint_at_ms = reopened.checkpoint_at_ms;
         self.unsaved_since = None;
         self.row_version = reopened.row_version;
+        self.seen = None;
         self.arrived = LiveCrdtDoc::from_crdt_bytes(&reopened.crdt)?
             .letters()
             .unwrap_or_default();

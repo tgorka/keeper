@@ -93,9 +93,9 @@ pub(crate) struct LiveDraft {
 /// One edit on its way ([`Sent`]), as what it changed.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DraftStep {
-    commit: String,
-    client: u64,
-    clock: u32,
+    pub(crate) commit: String,
+    pub(crate) client: u64,
+    pub(crate) clock: u32,
     splices: Vec<LiveTextSplice>,
 }
 
@@ -140,6 +140,35 @@ impl LiveDraft {
     /// Whether this draft is provably from an earlier (departed) generation and may be purged.
     pub(crate) fn is_stale(&self, current_departures: i64) -> bool {
         crate::membership_is_stale(self.membership, current_departures)
+    }
+
+    /// This draft over its first `arrived` steps, or as many of them as can be laid over its
+    /// ground: each is made over the text of the one before, so those after them stay as they are.
+    /// It names no commit any more of which `there` (given how many steps applied) says that it
+    /// arrived. `None`: not one step.
+    pub(crate) fn over_the_first(
+        &self,
+        arrived: usize,
+        there: impl Fn(usize, &String) -> bool,
+    ) -> Option<Self> {
+        let mut ground = None;
+        let mut known = 0;
+        for step in self.sent.iter().take(arrived) {
+            let before = ground.as_ref().unwrap_or(&self.synced_text);
+            let Ok(text) = apply_splices_to_str(before, &step.splices) else {
+                break;
+            };
+            ground = Some(text);
+            known += 1;
+        }
+        let ground = ground?;
+        let commits = self.commits.iter().filter(|commit| !there(known, commit));
+        Some(Self {
+            synced_text: ground,
+            sent: self.sent[known..].to_vec(),
+            commits: commits.cloned().collect(),
+            ..self.clone()
+        })
     }
 
     /// The edits that were on their way, each with the text after it.
@@ -2406,8 +2435,12 @@ impl Files {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
-        let mut copy = self.conflict_copy_among(&refused, queue)?;
+        let mut copy = match self.plan_conflict_copy_among(&refused, None, queue)? {
+            crate::put::ConflictPlan::Put(copy) => *copy,
+            crate::put::ConflictPlan::AlreadyCopied { .. } => return Ok(None),
+        };
         copy.request_id = first_request(id);
         if let PendingOp::Create { entry_id, .. } = &mut copy.op {
             id.clone_into(entry_id);
@@ -2462,6 +2495,47 @@ mod tests {
         let store = Arc::new(store.expect("a store"));
         let membership = Membership::now(&store).expect("held");
         LiveDrafts::new(layout, &store, membership)
+    }
+
+    /// If `over_the_first` stops early on a damaged step (`0 < known < arrived`), it passes the
+    /// applied count `known` so commits belonging to unapplied steps stay in the draft.
+    #[test]
+    fn over_the_first_stopping_early_keeps_unapplied_commits() {
+        let mut d = draft("e-1");
+        d.synced_text = "ab".to_owned();
+        d.text = "abxy".to_owned();
+        d.commits = vec!["c1".to_owned(), "c2".to_owned()];
+        d.sent = vec![
+            DraftStep {
+                commit: "c1".to_owned(),
+                client: 1,
+                clock: 1,
+                splices: vec![LiveTextSplice {
+                    from: 2,
+                    to: 2,
+                    insert: "x".to_owned(),
+                }],
+            },
+            DraftStep {
+                commit: "c2".to_owned(),
+                client: 1,
+                clock: 2,
+                splices: vec![LiveTextSplice {
+                    from: 99,
+                    to: 99,
+                    insert: "y".to_owned(),
+                }],
+            },
+        ];
+        let trimmed = d
+            .over_the_first(2, |applied, commit| {
+                d.sent[..applied].iter().any(|step| step.commit == *commit)
+            })
+            .expect("first step applied");
+        assert_eq!(trimmed.synced_text, "abx");
+        assert_eq!(trimmed.sent.len(), 1);
+        assert_eq!(trimmed.sent[0].commit, "c2");
+        assert_eq!(trimmed.commits, vec!["c2".to_owned()]);
     }
 
     /// The domain is left: nothing of it is written any more by the departed handle, not even once
@@ -2814,6 +2888,7 @@ mod tests {
                     ambiguous_owner: false,
                     again: None,
                     typed: false,
+                    unseen_holder: None,
                 }
             };
         let seeded_queue = vec![
@@ -3122,6 +3197,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
         queue1.save(std::slice::from_ref(&entry1)).expect("save q1");
 
@@ -3258,6 +3334,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
         let alpha_owned = make_put("req-alpha-owned", "e-alpha-1", "root-a");
         let alpha_orphan = make_put("req-alpha-orphan", "e-orphan-1", "root-orphan");
@@ -3451,6 +3528,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
         alpha_q0
             .save(std::slice::from_ref(&alpha_entry))
@@ -3506,6 +3584,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
         beta_q
             .save(std::slice::from_ref(&beta_entry))
@@ -3920,6 +3999,7 @@ mod tests {
                 ambiguous_owner: false,
                 again: None,
                 typed: false,
+                unseen_holder: None,
             };
             crate::queue::Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&queued))

@@ -2045,6 +2045,61 @@
   flex: 1 1 100%;
 }
 
+.place-strip-spoken {
+  display: flex;
+  flex: 1 1 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.place-strip-spoken-panel {
+  width: 100%;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.place-strip-spoken-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 0 0;
+  list-style: none;
+}
+
+.place-strip-spoken-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.place-strip-spoken-words {
+  display: flex;
+  flex: 1 1 14em;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.place-strip-spoken-path {
+  font-family: var(--font-mono);
+  font-size: var(--place-small);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.place-strip-spoken-detail {
+  color: var(--face-mist);
+  font-size: var(--place-small);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 /* A feature's rows on its own folder, where that holds nothing: they take what the strip leaves. */
 .place-bare {
   display: flex;

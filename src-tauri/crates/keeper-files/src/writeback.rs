@@ -69,7 +69,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::after_stop::{HeldHere, Looked};
+use crate::after_stop::{HeldHere, HeldWhy, Looked};
 use crate::command::{unreachable, word_of, Delivered};
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
 use crate::live_tree::{LiveTree, Named};
@@ -97,6 +97,14 @@ pub const CHANGED_SENTENCE: &str =
 /// A change that waits in the outbox.
 pub const WAITING_SENTENCE: &str =
     "Waiting for the network. It stays here and goes up when keeper is back online.";
+/// A new file whose name is already held on the drive by an entry this device
+/// has not received yet: it waits quietly here instead of making conflict copies.
+pub const NAME_TAKEN_UNSEEN_SENTENCE: &str =
+    "The drive already has a file with this name that this device has not received yet. Your file waits here.";
+/// A conflict copy of these exact bytes from this place was already made on this
+/// device while this device's list does not show it yet.
+pub const ALREADY_COPIED_SENTENCE: &str =
+    "This device already kept a conflict copy of these bytes here. Your file stays here without making another copy.";
 /// A large transfer in flight.
 pub const UPLOADING_SENTENCE: &str = "Uploading.";
 /// The folder's disk is not attached.
@@ -317,6 +325,17 @@ struct DriveState {
 
 /// The cards, readable while a pass runs (a transfer's progress).
 pub type Cards = Arc<Mutex<BTreeMap<String, WriteBackVm>>>;
+
+/// Remove a resolved [`WriteBackProblem::OpenUnknown`] line from the cached
+/// cards immediately after [`Files::remove_deleted_here`] succeeds, so the
+/// next overview read reflects the removal before the background pass runs.
+pub fn clear_open_unknown(cards: &Cards, drive: &str, path: &str) {
+    let mut cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(card) = cards.get_mut(drive) {
+        card.problems
+            .retain(|line| !(line.problem == WriteBackProblem::OpenUnknown && line.path == path));
+    }
+}
 
 /// One domain's write-back state between passes: a watcher and a gate per
 /// drive folder, made on the first pass that sees the folder.
@@ -2297,7 +2316,19 @@ impl Files {
                     .iter()
                     .any(|line| line.path == rel && line.problem == problem);
                 match lines.iter_mut().find(|line| line.path == rel) {
-                    Some(line) if line.problem == WriteBackProblem::WaitingForNetwork => {
+                    Some(line)
+                        if line.problem == WriteBackProblem::WaitingForNetwork
+                            && (line.sentence == WAITING_SENTENCE
+                                || told.sentence != WAITING_SENTENCE) =>
+                    {
+                        *line = told;
+                    }
+                    Some(line)
+                        if line.problem == WriteBackProblem::Failed
+                            && problem == WriteBackProblem::Failed
+                            && line.sentence == FAILED_SENTENCE
+                            && told.sentence != FAILED_SENTENCE =>
+                    {
                         *line = told;
                     }
                     // Of two versions one waits because the other fails: that it waits is
@@ -2910,6 +2941,198 @@ impl Files {
         self.local.delete_row(&seen.entry_id)?;
         prune_emptied(&chain, folders, emptied);
         Ok(TakeOut::Removed)
+    }
+
+    /// Explicitly remove a file deleted elsewhere that stayed on this disk
+    /// because keeper could not tell whether a program had it open
+    /// ([`WriteBackProblem::OpenUnknown`], Story 0.5 / E00-REQ-12).
+    ///
+    /// Re-verifies every safety invariant before touching disk: the drive's
+    /// file list is whole here (`!awaits_file_list`, `#1063`); `path` is
+    /// validated through `keeper-paths` and walked through `DirHandle` without
+    /// following symlinks; a `seen` row exists whose remote entry is deleted
+    /// with the same `content_id` and no live entry occupies `path`; no
+    /// replacement put waits in the outbox; disk identity and content digest
+    /// still match `seen` (any local edit is kept); and the open-file probe
+    /// must not answer [`OpenFileState::Open`] (refused with
+    /// [`FilesError::Open`], while [`OpenFileState::Closed`] and
+    /// [`OpenFileState::Unknown`] proceed because the person asked to remove it).
+    ///
+    /// Returns `Ok(true)` when removed, `Ok(false)` when already gone, changed,
+    /// awaiting a whole file list, or no longer eligible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::PathRefused`] for an invalid drive-relative path,
+    /// [`FilesError::Open`] when a program definitively holds the file open,
+    /// [`FilesError::Private`] when hidden behind a restricted door, or
+    /// [`FilesError::Local`] / [`FilesError::Storage`] / [`FilesError::Replica`].
+    pub fn remove_deleted_here(&self, drive: &str, path: &str) -> Result<bool, FilesError> {
+        self.guard_left()?;
+        if self.awaits_file_list(drive)? {
+            return Ok(false);
+        }
+        let segments = keeper_paths::plain_segments(path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
+        let names = segments
+            .iter()
+            .map(|segment| {
+                segment
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| FilesError::PathRefused(path.to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if names.is_empty() {
+            return Err(FilesError::PathRefused(path.to_owned()));
+        }
+        let normalized = names.join("/");
+        if self.lesser
+            && !self
+                .source
+                .replica
+                .lets_out(&json!({ "drive": drive, "path": normalized }))?
+        {
+            return Err(FilesError::Private);
+        }
+        let _follow_guard = self
+            .locks
+            .follow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(folder) = self.local.folder_binding(drive)?.folder else {
+            return Ok(false);
+        };
+        let Ok(bound) = self.bound_folder(drive, &folder)? else {
+            return Ok(false);
+        };
+        let generation = bound.generation.clone();
+        let held_entries = self.local.held_rows(drive)?;
+        if self
+            .local
+            .holds(drive)?
+            .into_iter()
+            .any(|hold| hold.why != HeldWhy::Back && hold.file.path == normalized)
+        {
+            return Ok(false);
+        }
+        let mut excludes = Excludes::new(
+            ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()))?,
+        );
+        excludes.sessions_of(self.device_only(drive)?);
+        let tree = match self.live_tree(drive) {
+            Ok(tree) => tree,
+            Err(FilesError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // Never remove a path that a live entry now occupies.
+        if tree.at(&normalized)?.is_some() {
+            return Ok(false);
+        }
+        let mut rules = Rules {
+            excludes,
+            tree,
+            listings: HashMap::new(),
+            listed: 0,
+        };
+        let parts: Vec<&str> = normalized.split('/').collect();
+        let Some((&leaf_name, folders)) = parts.split_last() else {
+            return Ok(false);
+        };
+        let Ok(sync) = bound
+            .dir
+            .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
+        else {
+            return Ok(false);
+        };
+        let mut chain: Vec<Option<DirHandle>> = vec![Some(bound.dir)];
+        let mut prefix = String::new();
+        for name in folders {
+            let child = {
+                let Some(Some(dir)) = chain.last() else {
+                    return Ok(false);
+                };
+                if !rules.takes(dir, &prefix, name, ItemKind::Dir)? {
+                    return Ok(false);
+                }
+                let Ok(child) = dir.child(OsStr::new(name)) else {
+                    return Ok(false);
+                };
+                child
+            };
+            if chain.iter().flatten().count() >= crate::folder::HANDLE_BUDGET {
+                if let Some(shallowest) = chain.iter_mut().find(|dir| dir.is_some()) {
+                    *shallowest = None;
+                }
+            }
+            chain.push(Some(child));
+            prefix = join(&prefix, name);
+        }
+        let Some(Some(dir)) = chain.last() else {
+            return Ok(false);
+        };
+        if !rules.takes(dir, &prefix, leaf_name, ItemKind::File)? {
+            return Ok(false);
+        }
+        let leaf = OsStr::new(leaf_name);
+        let Ok(Some((_, sample))) = dir.file(leaf) else {
+            return Ok(false);
+        };
+        let abs = dir.path().join(leaf);
+        let waiting = self.waiting_places()?;
+        let digest = std::cell::OnceCell::new();
+        let mut candidate = None;
+        for seen in self.local.seen_in(drive)? {
+            if seen.path != normalized
+                || held_entries.contains(&seen.entry_id)
+                || !identity_of(&seen, &sample)
+            {
+                continue;
+            }
+            if self
+                .local
+                .row(&seen.entry_id)?
+                .is_some_and(|row| row.fetch_tmp.is_some())
+            {
+                continue;
+            }
+            let Some(entry) = self.entry(&seen.entry_id)? else {
+                continue;
+            };
+            if entry.lifecycle == Lifecycle::Live
+                || entry.content_id.as_deref() != Some(seen.content_id.as_str())
+                || waiting.replaces.contains_key(&entry.id)
+            {
+                continue;
+            }
+            let actual = digest.get_or_init(|| content_of(&abs, &sample));
+            if actual.as_deref() != Some(seen.content_id.as_str()) {
+                continue;
+            }
+            candidate = Some(seen);
+            break;
+        }
+        let Some(seen) = candidate else {
+            return Ok(false);
+        };
+        match (self.probes.open)(&abs) {
+            OpenFileState::Open => return Err(FilesError::Open(seen.path.clone())),
+            OpenFileState::Closed | OpenFileState::Unknown => {}
+        }
+        if self.awaits_file_list(&seen.drive)?
+            || self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation.as_str())
+        {
+            return Ok(false);
+        }
+        let emptied = not_live_from_below(folders, &rules.tree)?;
+        if !self.remove_as_seen(dir, leaf, &sync, &seen, &generation) {
+            return Ok(false);
+        }
+        self.local.forget_seen(&seen.entry_id)?;
+        self.local.delete_row(&seen.entry_id)?;
+        prune_emptied(&chain, folders, emptied);
+        self.tap(&seen.drive, &seen.path);
+        Ok(true)
     }
 
     /// Remove `leaf` from `dir` only while it is the file `seen` names. It
@@ -4412,12 +4635,13 @@ impl Files {
                     scan.report.settling.push(file.rel.clone());
                     continue;
                 };
+                let queued = self.queue.load()?;
                 let had = entry.content_id.as_deref() == Some(content_id.as_str())
                     || self
                         .local
                         .seen(&entry.id)?
                         .is_some_and(|seen| seen.content_id == content_id)
-                    || self.queue.load()?.iter().any(|put| {
+                    || queued.iter().any(|put| {
                         // On its way as a copy, of which the ledger says nothing yet.
                         put.conflict_of.as_deref() == Some(entry.id.as_str())
                             && put.content_id == content_id
@@ -4431,6 +4655,19 @@ impl Files {
                         &sample,
                         &scan.generation,
                     )?;
+                    continue;
+                }
+                if queued.iter().any(|put| {
+                    put.content_id == content_id
+                        && put.refused.as_deref() == Some(crate::put::ALREADY_COPIED)
+                        && (put.entry_id() == entry.id
+                            || matches!(
+                                &put.op,
+                                PendingOp::Create { parent_id, name, .. }
+                                    if *parent_id == entry.parent_id
+                                        && name_fold(name) == entry.name_fold
+                            ))
+                }) {
                     continue;
                 }
             } else if !structure_ok && scan.tree.at(parent_of(&file.rel))?.is_none() {
@@ -4523,6 +4760,67 @@ impl Files {
                 return Ok(Went::Not);
             }
         }
+        // Never mint a second conflict copy of the same bytes from the same place.
+        if let (Some(of), Some(entry)) = (conflict_of.as_deref(), entry.as_ref()) {
+            let cid = content_id.clone().or_else(|| content_of(&abs, &sample));
+            if let Some(cid) = cid.as_deref() {
+                let queued = self.queue.load()?;
+                let existing = match self.existing_conflict_copy(
+                    &drive,
+                    &entry.parent_id,
+                    &entry.name,
+                    cid,
+                    &queued,
+                    None,
+                    None,
+                ) {
+                    Ok(existing) => existing,
+                    Err(FilesError::NoFileList(_)) => return Ok(Went::ListUnavailable),
+                    Err(error) => return Err(error),
+                };
+                if let Some(found) = existing {
+                    return match found {
+                        crate::put::FoundCopy::Live(copy_entry) => {
+                            let existing_copy = crate::queue::Pending {
+                                request_id: String::new(),
+                                drive: drive.clone(),
+                                op: PendingOp::Create {
+                                    entry_id: copy_entry.id.clone(),
+                                    parent_id: copy_entry.parent_id.clone(),
+                                    name: copy_entry.name.clone(),
+                                },
+                                content_id: cid.to_owned(),
+                                size: sample.size,
+                                mtime_ms: None,
+                                body: None,
+                                conflict_of: Some(of.to_owned()),
+                                recreates: false,
+                                refused: None,
+                                written: false,
+                                landed: false,
+                                domain: None,
+                                membership: None,
+                                ambiguous_owner: false,
+                                again: None,
+                                typed: false,
+                                unseen_holder: None,
+                            };
+                            self.record_conflict_copy_guard(of, &existing_copy)?;
+                            self.place_after_conflict(of, &existing_copy)?;
+                            Ok(Went::Accepted)
+                        }
+                        crate::put::FoundCopy::Queued => Ok(after_a_save(report)),
+                        crate::put::FoundCopy::Persisted => {
+                            report.problems.push(WriteBackProblemVm {
+                                sentence: ALREADY_COPIED_SENTENCE.to_owned(),
+                                ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                            });
+                            Ok(Went::Not)
+                        }
+                    };
+                }
+            }
+        }
         // A copy planned before any send (no base known): what this device
         // has at the path is the original's place here, so the copy's bytes
         // can leave it once the server takes them (119.3).
@@ -4604,6 +4902,7 @@ impl Files {
         // file here.
         let seen_entry = match &put.outcome {
             PutOutcome::ConflictCopy { .. } => None,
+            PutOutcome::Refused { reason } if reason == crate::put::FOLDER_AT_NAME => None,
             PutOutcome::Queued | PutOutcome::Sent | PutOutcome::Refused { .. } => {
                 Some(planned_copy.unwrap_or_else(|| put.entry_id.clone()))
             }
@@ -4623,10 +4922,18 @@ impl Files {
                 ));
                 Went::Not
             }
-            PutOutcome::Refused { .. } => {
-                report
-                    .problems
-                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+            PutOutcome::Refused { reason } => {
+                let line = if reason == crate::put::FOLDER_AT_NAME {
+                    WriteBackProblemVm::new(&rel, WriteBackProblem::NameRefused)
+                } else if reason == crate::put::ALREADY_COPIED {
+                    WriteBackProblemVm {
+                        sentence: ALREADY_COPIED_SENTENCE.to_owned(),
+                        ..WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                    }
+                } else {
+                    WriteBackProblemVm::new(&rel, WriteBackProblem::Failed)
+                };
+                report.problems.push(line);
                 Went::Not
             }
             // Its folder became `temp` meanwhile: it stays here, and is no problem.

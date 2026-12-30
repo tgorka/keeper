@@ -416,6 +416,33 @@ pub async fn files_held_choose(
     Ok(Relayed::Here(done))
 }
 
+/// Remove one file deleted elsewhere that stayed on this disk because keeper
+/// could not tell whether a program had it open (`WriteBackProblem::OpenUnknown`,
+/// Story 0.5).
+#[tauri::command]
+pub async fn files_remove_deleted_here(
+    domain: String,
+    drive: String,
+    path: String,
+) -> Result<Relayed<bool>, IpcError> {
+    relayed!(
+        "files_remove_deleted_here",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
+    let of = domain.clone();
+    let drive_for_card = drive.clone();
+    let path_for_card = path.clone();
+    let removed = with_files(domain, move |files| {
+        files.remove_deleted_here(&drive, &path)
+    })
+    .await?;
+    if let Some(cards) = write_back_cards().get(&of).cloned() {
+        keeper_files::writeback::clear_open_unknown(&cards, &drive_for_card, &path_for_card);
+    }
+    wake_write_back(Some(&of));
+    Ok(Relayed::Here(removed))
+}
+
 /// *Release now*: one pass over every drive of `domain` with a folder.
 #[tauri::command]
 pub async fn files_release_now(domain: String) -> Result<Relayed<Vec<DriveRelease>>, IpcError> {

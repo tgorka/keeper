@@ -121,6 +121,7 @@ pub const COMMANDS: &[&str] = &[
     "files_materialize",
     "files_dehydrate",
     "files_held_choose",
+    "files_remove_deleted_here",
     "files_release_now",
     "files_set_release_mode",
     "files_sync_overview",
@@ -1218,6 +1219,26 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             })
             .await;
             if done.is_ok() {
+                host.drives.wake(&domain);
+            }
+            done
+        }
+        "files_remove_deleted_here" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            let asked = domain.clone();
+            let drive_for_card = drive.clone();
+            let path_for_card = path.clone();
+            let done = with_files(host, asked, move |files| {
+                files.remove_deleted_here(&drive, &path)
+            })
+            .await;
+            if done.is_ok() {
+                host.drives
+                    .clear_open_unknown(&domain, &drive_for_card, &path_for_card);
                 host.drives.wake(&domain);
             }
             done

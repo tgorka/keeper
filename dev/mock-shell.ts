@@ -13580,6 +13580,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     );
     return before - MOCK_TO_CHECK.lines.length;
   },
+  files_remove_deleted_here: (): boolean => true,
   files_dehydrate: (payload): null => {
     MOCK_FILES_LOCAL.here.delete(String(payload.path ?? ""));
     return null;
