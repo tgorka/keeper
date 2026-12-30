@@ -4525,6 +4525,7 @@ async fn a_waiting_file_save_is_laid_by_across_restart_and_returned_on_rejoin() 
         ambiguous_owner: false,
         again: None,
         typed: false,
+        unseen_holder: None,
     };
     Queue::new(layout.queue_file.clone())
         .save(std::slice::from_ref(&pending))
@@ -4684,6 +4685,7 @@ async fn left_domain_with_both_kept_replica_and_unsent_files_reports_both() {
         ambiguous_owner: false,
         again: None,
         typed: false,
+        unseen_holder: None,
     };
     Queue::new(layout.queue_file.clone())
         .save(std::slice::from_ref(&pending))

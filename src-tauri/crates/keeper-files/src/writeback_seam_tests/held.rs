@@ -13,6 +13,7 @@ use crate::writeback::WriteBackReport;
 
 mod gone;
 mod no_list;
+mod one_copy;
 mod puts;
 mod trials;
 mod waits;

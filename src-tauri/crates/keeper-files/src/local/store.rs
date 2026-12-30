@@ -728,6 +728,7 @@ impl LocalStore {
             "stop_dirat",
             "held_id",
             "last_copy",
+            "conflict_copy",
             "server_had",
         ];
         for key in keys {
@@ -1041,6 +1042,7 @@ impl LocalStore {
             format!("held_id:{}:{}:", self.server, self.domain),
             format!("last_copy:{}:{}:", self.server, self.domain),
             format!("own_save:{}:{}:", self.server, self.domain),
+            format!("conflict_copy:{}:{}:", self.server, self.domain),
             format!("server_had:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
@@ -1339,6 +1341,90 @@ impl LocalStore {
 
     fn own_save_key(&self, entry_id: &str) -> String {
         format!("own_save:{}:{}:{entry_id}", self.server, self.domain)
+    }
+
+    /// The conflict-copy entry id this device already minted for
+    /// `(drive, parent_id, base_fold, content_id)`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn conflict_copy_recorded(
+        &self,
+        drive: &str,
+        parent_id: &str,
+        base_fold: &str,
+        content_id: &str,
+    ) -> Result<Option<String>, FilesError> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![self.conflict_copy_key(drive, parent_id, base_fold, content_id)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Record that this device minted `copy_entry_id` as a conflict copy of
+    /// `(drive, parent_id, base_fold, content_id)` so a replica hole cannot
+    /// cause a second copy of the same bytes from the same place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn record_conflict_copy(
+        &self,
+        drive: &str,
+        parent_id: &str,
+        base_fold: &str,
+        content_id: &str,
+        copy_entry_id: &str,
+    ) -> Result<(), FilesError> {
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![
+                    self.conflict_copy_key(drive, parent_id, base_fold, content_id),
+                    copy_entry_id,
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    fn conflict_copy_drive_prefix(&self, drive: &str) -> String {
+        format!("conflict_copy:{}:{}:{drive}:", self.server, self.domain)
+    }
+
+    fn conflict_copy_key(
+        &self,
+        drive: &str,
+        parent_id: &str,
+        base_fold: &str,
+        content_id: &str,
+    ) -> String {
+        format!(
+            "conflict_copy:{}:{}:{drive}:{parent_id}:{base_fold}:{content_id}",
+            self.server, self.domain
+        )
+    }
+
+    fn clear_conflict_copies(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        drive: &str,
+    ) -> rusqlite::Result<()> {
+        let prefix = self.conflict_copy_drive_prefix(drive);
+        let upper = prefix
+            .strip_suffix(':')
+            .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
+        tx.execute(
+            "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+            params![prefix, upper],
+        )?;
+        Ok(())
     }
 
     /// The change time (ns) a folder write-back cannot list (`dev`, `ino`)
@@ -1901,6 +1987,7 @@ impl LocalStore {
             self.drop_rows(&tx, drive, &["seen", "materialized"])
                 .map_err(db_err)?;
             self.clear_stop_folders(&tx, drive).map_err(db_err)?;
+            self.clear_conflict_copies(&tx, drive).map_err(db_err)?;
             tx.execute(
                 "DELETE FROM meta WHERE key = ?1",
                 params![self.volume_key(drive)],
@@ -1940,6 +2027,7 @@ impl LocalStore {
             self.drop_rows(&tx, drive, &["seen", "materialized"])
                 .map_err(db_err)?;
             self.clear_stop_folders(&tx, drive).map_err(db_err)?;
+            self.clear_conflict_copies(&tx, drive).map_err(db_err)?;
             for key in [
                 self.volume_key(drive),
                 self.generation_key(drive),
@@ -4218,6 +4306,57 @@ mod tests {
         assert!(
             !drives_exists,
             "second CREATE TABLE (drives) must not run after cancellation during first table"
+        );
+    }
+
+    #[test]
+    fn conflict_copy_guard_uses_v4_meta_and_prunes_on_unbind_and_leave() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("files.sqlite");
+        let server = "https://hq.example:8443/path";
+        let alpha = LocalStore::open(&db, server, "alpha").expect("alpha");
+        let beta = LocalStore::open(&db, server, "beta").expect("beta");
+        let version: i64 = alpha
+            .conn()
+            .expect("conn")
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, 4);
+
+        alpha
+            .record_conflict_copy("notes", "p1", "a.md", "sha256:11", "copy-1")
+            .expect("record notes");
+        alpha
+            .record_conflict_copy("other", "p2", "b.md", "sha256:22", "copy-2")
+            .expect("record other");
+        assert_eq!(
+            alpha
+                .conflict_copy_recorded("notes", "p1", "a.md", "sha256:11")
+                .expect("read"),
+            Some("copy-1".to_owned())
+        );
+        assert!(beta.has_other_domain().expect("other domain"));
+
+        alpha.unbind_folder("notes").expect("unbind notes");
+        assert_eq!(
+            alpha
+                .conflict_copy_recorded("notes", "p1", "a.md", "sha256:11")
+                .expect("pruned on unbind"),
+            None
+        );
+        assert_eq!(
+            alpha
+                .conflict_copy_recorded("other", "p2", "b.md", "sha256:22")
+                .expect("other drive intact"),
+            Some("copy-2".to_owned())
+        );
+
+        alpha.mark_left().expect("leave alpha");
+        assert_eq!(
+            alpha
+                .conflict_copy_recorded("other", "p2", "b.md", "sha256:22")
+                .expect("pruned on domain leave"),
+            None
         );
     }
 }

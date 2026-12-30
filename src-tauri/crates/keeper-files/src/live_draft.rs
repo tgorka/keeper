@@ -2406,8 +2406,12 @@ impl Files {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
-        let mut copy = self.conflict_copy_among(&refused, queue)?;
+        let mut copy = match self.plan_conflict_copy_among(&refused, None, queue)? {
+            crate::put::ConflictPlan::Put(copy) => *copy,
+            crate::put::ConflictPlan::AlreadyCopied { .. } => return Ok(None),
+        };
         copy.request_id = first_request(id);
         if let PendingOp::Create { entry_id, .. } = &mut copy.op {
             id.clone_into(entry_id);
@@ -2814,6 +2818,7 @@ mod tests {
                     ambiguous_owner: false,
                     again: None,
                     typed: false,
+                    unseen_holder: None,
                 }
             };
         let seeded_queue = vec![
@@ -3122,6 +3127,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
         queue1.save(std::slice::from_ref(&entry1)).expect("save q1");
 
@@ -3258,6 +3264,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
         let alpha_owned = make_put("req-alpha-owned", "e-alpha-1", "root-a");
         let alpha_orphan = make_put("req-alpha-orphan", "e-orphan-1", "root-orphan");
@@ -3451,6 +3458,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
         alpha_q0
             .save(std::slice::from_ref(&alpha_entry))
@@ -3506,6 +3514,7 @@ mod tests {
             ambiguous_owner: false,
             again: None,
             typed: false,
+            unseen_holder: None,
         };
         beta_q
             .save(std::slice::from_ref(&beta_entry))
@@ -3920,6 +3929,7 @@ mod tests {
                 ambiguous_owner: false,
                 again: None,
                 typed: false,
+                unseen_holder: None,
             };
             crate::queue::Queue::new(layout.queue_file.clone())
                 .save(std::slice::from_ref(&queued))

@@ -185,6 +185,8 @@ describe("what a drive has to check after the computer stopped", () => {
       lines,
       choiceToken: "sha256:mixed-two",
     });
+    expect(HELD_LOOSE_NOTE).toBe("One this device does not have a version of stays on this list.");
+    expect(HELD_LOOSE_NOTE).not.toContain("the drive has no version");
     expect(screen.getByText(new RegExp(HELD_LOOSE_NOTE))).toBeVisible();
     filesHeldChoose.mockResolvedValue(0);
     press("Use the drive's version for all: 2 files, notes");
