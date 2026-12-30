@@ -797,9 +797,14 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
                     Some(first) if first == to => {
                         // Round-trip back to the drive's last-known path for `entry_id`
                         // (e.g. `A -> B -> A`, or `A -> B -> C` after drive saw `B` then `C -> B`).
-                        // Release `to`; if older departed reservations for `entry_id` remain
-                        // (e.g. `A`), invalidate `mark` so the next `ask()` reconciles them.
+                        // Release `to`; if an outage cleared `files`, retain `moved_entries[to]`
+                        // until a fresh snapshot confirms its location so a subsequent rename
+                        // before recovery (`B -> D`) keeps `entry_id`. If older departed
+                        // reservations remain (e.g. `A`), invalidate `mark` to force reconciliation.
                         known.release_left(to, &entry_id);
+                        if !known.files.contains_key(to) {
+                            known.moved_entries.insert(to.to_owned(), entry_id.clone());
+                        }
                         if known
                             .left
                             .values()
@@ -2439,6 +2444,60 @@ mod focus_due_tests {
                 known.left.is_empty(),
                 "reconciling settled B = X must clear remaining reservation A"
             );
+        });
+
+        // Combined outage round-trip + subsequent rename (`A -> B -> C`, drive sees `{B: X}`,
+        // outage clears `files`, `C -> B`, `B -> D`, recovery `{B: X}`): X must move to D.
+        forget(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000070".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&restart_vault, "a.md", "b.md");
+        renamed(&restart_vault, "b.md", "c.md");
+        with(&restart_vault.id, |known| {
+            let remote_live = HashSet::from(["01JF0000000000000000000070".to_owned()]);
+            known.files.clear();
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000070".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            // Outage clears `files` while `moved = {C: B}` and `moved_entries = {C: X}`.
+            known.files.clear();
+        });
+        renamed(&restart_vault, "c.md", "b.md");
+        renamed(&restart_vault, "b.md", "d.md");
+        with(&restart_vault.id, |known| {
+            let remote_live = HashSet::from(["01JF0000000000000000000070".to_owned()]);
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000070".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            assert_eq!(
+                known.files.get("d.md").map(|f| f.entry.as_str()),
+                Some("01JF0000000000000000000070"),
+                "round-trip C -> B during outage followed by B -> D must keep X mapped to D"
+            );
+            assert!(!known.files.contains_key("b.md"));
+            assert_eq!(known.moved.get("d.md").map(String::as_str), Some("b.md"));
         });
 
         // Rename followed by deletion (`A -> B`, then `gone_many(B)`) preserves BOTH `A` and `B`
