@@ -452,7 +452,11 @@ export function Connections({
       onFollow={() => follow(start + i)}
     />
   ));
-  const edges = stones.length > 0 && (
+  const edgePaths = stones.map(({ id, bounds }) => {
+    const there = { x: bounds.left + bounds.width * 0.1, y: bounds.top + bounds.height / 2 };
+    return { id, path: active?.incoming ? edgePath(there, here) : edgePath(here, there) };
+  });
+  const edges = edgePaths.length > 0 && (
     <svg className="connections-lines" aria-hidden="true">
       <defs>
         <marker
@@ -467,17 +471,12 @@ export function Connections({
           <path d="M0 0L10 5L0 10Z" fill="currentColor" />
         </marker>
       </defs>
-      {stones.map(({ id, bounds }) => {
-        const there = { x: bounds.left + bounds.width * 0.1, y: bounds.top + bounds.height / 2 };
-        return (
-          <path
-            key={id}
-            className="connections-line"
-            markerEnd={`url(#${marker})`}
-            d={active?.incoming ? edgePath(there, here) : edgePath(here, there)}
-          />
-        );
-      })}
+      {edgePaths.map(({ id, path }) => (
+        <path key={`${id}-shade`} className="connections-line-shade" d={path} />
+      ))}
+      {edgePaths.map(({ id, path }) => (
+        <path key={id} className="connections-line" markerEnd={`url(#${marker})`} d={path} />
+      ))}
     </svg>
   );
   return children({ face, side: bank, edges });

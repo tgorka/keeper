@@ -234,7 +234,7 @@ export function NoteList({
     <div
       {...list.viewportProps}
       onKeyDown={onKeyDown}
-      className="min-h-0 flex-1 overflow-y-auto outline-none"
+      className="min-h-0 flex-1 overflow-y-auto outline-none [contain:layout_paint]"
     >
       <ul aria-label="Notes" className="relative w-full" style={{ height: `${list.totalSize}px` }}>
         {list.rows.map((item) => {

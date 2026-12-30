@@ -23,8 +23,29 @@ nav[data-river-menu] [aria-current="page"] {
   --face-text: 15.5px;
   inset: 13.5% 10% 11% 14%;
 }
+/* Feather the wider writing-stone scrim into the rock via an alpha mask instead of a live
+ * Gaussian blur filter, which otherwise forces WebKitGTK to re-rasterize behind typing and
+ * scrolling on the writing stone. */
 [data-writing] .journey-face::before {
-  filter: blur(7px);
+  inset: -12% -10%;
+  border-radius: 10% 11% 10% 9% / 12% 10% 9% 10%;
+  mask-image:
+    linear-gradient(
+      90deg,
+      transparent,
+      color-mix(in srgb, black 55%, transparent) 4%,
+      black 8.5% 91.5%,
+      color-mix(in srgb, black 55%, transparent) 96%,
+      transparent
+    ),
+    linear-gradient(
+      0deg,
+      transparent,
+      color-mix(in srgb, black 55%, transparent) 5%,
+      black 10% 90%,
+      color-mix(in srgb, black 55%, transparent) 95%,
+      transparent
+    );
 }
 [data-writing] .journey-face-title-button {
   font-size: 26px;

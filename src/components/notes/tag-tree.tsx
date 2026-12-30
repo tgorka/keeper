@@ -98,7 +98,7 @@ function TagNode({
               <button
                 type="button"
                 aria-label={`Include tag ${node.path}`}
-                className="flex size-6 shrink-0 items-center justify-center rounded-full outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex size-6 shrink-0 items-center justify-center rounded-full outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                 onClick={() => notesFiltersStore.getState().setTagTerm(node.path, "include")}
               >
                 <Plus aria-hidden="true" className="size-3" />
@@ -198,7 +198,11 @@ export function TagTree({ vaultId, driveName }: { vaultId: string | null; driveN
       bodyClassName="flex min-h-0 flex-1 flex-col"
     >
       {driveName && <DriveHeading name={driveName} />}
-      <div aria-label="Tag tree" className="min-h-0 flex-1 overflow-y-auto" role="tree">
+      <div
+        aria-label="Tag tree"
+        className="min-h-0 flex-1 overflow-y-auto [contain:layout_paint]"
+        role="tree"
+      >
         {nodes.map((node, index) => (
           <TagNode
             key={node.path}

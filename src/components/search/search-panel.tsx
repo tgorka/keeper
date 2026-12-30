@@ -476,7 +476,7 @@ export function SearchPanel({
         )}
       </div>
 
-      <div className={cn("max-h-[50vh] overflow-y-auto", resultsClassName)}>
+      <div className={cn("max-h-[50vh] overflow-y-auto [contain:layout_paint]", resultsClassName)}>
         {error !== null ? (
           <div role="alert" className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
             <p>Search failed: {error.message}</p>

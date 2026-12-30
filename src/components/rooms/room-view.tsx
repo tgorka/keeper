@@ -1049,7 +1049,7 @@ export const RoomView = forwardRef<RoomViewHandle, RoomViewProps>(function RoomV
         <div
           ref={timelineRef}
           onScroll={handleTimelineScroll}
-          className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3"
+          className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3 [contain:layout_paint]"
           data-testid="room-timeline"
         >
           {hasMore && (
