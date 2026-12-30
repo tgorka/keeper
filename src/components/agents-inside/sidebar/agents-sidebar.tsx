@@ -60,7 +60,9 @@ import {
   openPanel,
   type Panel,
   pathTo,
+  readSidebarScroll,
   setOpen,
+  setSearchQuery,
   shortAge,
   showList,
   threadItemId,
@@ -68,6 +70,7 @@ import {
   treeOf,
   useList,
   workingRows,
+  writeSidebarScroll,
 } from "./list-state";
 import { NoticeLine } from "./notice-line";
 import { Filters, Machines, openSaved, PanelHead, Say, ThreadDetails, Workflows } from "./panels";
@@ -611,49 +614,9 @@ export function AgentsSidebar({
     [],
   );
 
-  // It comes back as it was left: the list, and how far down it. Scroll offsets are kept in a ref
-  // during active scrolling and flushed when scrolling settles or on unmount so scrolling never
-  // triggers per-pixel Zustand store updates.
-  const pendingScroll = useRef<number | null>(null);
-  const scrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const flushScroll = () => {
-    if (scrollTimer.current !== null) {
-      clearTimeout(scrollTimer.current);
-      scrollTimer.current = null;
-    }
-    const next = pendingScroll.current;
-    if (next === null) return;
-    pendingScroll.current = null;
-    if (listStore.getState().scroll !== next) listStore.setState({ scroll: next });
-  };
+  // It comes back as it was left: the list, and how far down it.
   useLayoutEffect(() => {
-    if (scroller.current !== null) scroller.current.scrollTop = listStore.getState().scroll;
-    const unsub = listStore.subscribe((state, prev) => {
-      // Cancel any deferred scroll write if an explicit reset (search, genuine stack change, or
-      // store scroll update) happened while scrolling — even when `prev.scroll` was already 0.
-      const stackChanged =
-        state.stack.length !== prev.stack.length ||
-        state.stack.some((panel, i) => panel !== prev.stack[i]);
-      if (state.scroll !== prev.scroll || state.query !== prev.query || stackChanged) {
-        if (scrollTimer.current !== null) {
-          clearTimeout(scrollTimer.current);
-          scrollTimer.current = null;
-        }
-        pendingScroll.current = null;
-      }
-    });
-    return () => {
-      unsub();
-      if (scrollTimer.current !== null) {
-        clearTimeout(scrollTimer.current);
-        scrollTimer.current = null;
-      }
-      const next = pendingScroll.current;
-      pendingScroll.current = null;
-      if (next !== null && listStore.getState().scroll !== next) {
-        listStore.setState({ scroll: next });
-      }
-    };
+    if (scroller.current !== null) scroller.current.scrollTop = readSidebarScroll();
   }, []);
 
   /** One step back in the list, and never out of it: Escape changes nothing around the client. */
@@ -764,9 +727,7 @@ export function AgentsSidebar({
             placeholder="Search conversations"
             value={query}
             className="appearance-none min-w-0 flex-1 bg-transparent text-foreground text-sm outline-none placeholder:text-muted-foreground [&::-webkit-search-cancel-button]:hidden"
-            onChange={(event) =>
-              listStore.setState({ query: event.target.value, stack: [], scroll: 0 })
-            }
+            onChange={(event) => setSearchQuery(event.target.value)}
           />
           {query !== "" ? (
             <button
@@ -813,12 +774,7 @@ export function AgentsSidebar({
       <div
         ref={scroller}
         className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 pb-1.5 [scrollbar-color:var(--input)_transparent] [scrollbar-width:thin]"
-        onScroll={(event) => {
-          pendingScroll.current = event.currentTarget.scrollTop;
-          if (scrollTimer.current !== null) clearTimeout(scrollTimer.current);
-          scrollTimer.current = setTimeout(flushScroll, 120);
-        }}
-        onScrollEnd={flushScroll}
+        onScroll={(event) => writeSidebarScroll(event.currentTarget.scrollTop)}
       >
         {/* Without the client in sight, what stands in its place says this. */}
         {status !== null && !connected && !private_ && inClient && <Say>{status.sentence}</Say>}
