@@ -18,8 +18,7 @@
 //!
 //! No function here writes a note.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -39,13 +38,15 @@ use crate::core_ipc::CoreError;
 use crate::notes_vault::{self, Vault};
 
 /// How often a vault's map is asked whether it says something else while a
-/// keeper window is focused or local edits await reconciliation.
+/// keeper window is focused or a recent local edit is reconciling.
 const EVERY: Duration = Duration::from_secs(3);
-/// How often an unfocused, idle vault asks the map (no pending local edits).
+/// How often an unfocused, idle vault asks the map.
 const IDLE_EVERY: Duration = Duration::from_secs(60);
-/// How many fast confirmation rounds to keep after `settle()` succeeds if the
-/// immediate confirming `ask()` fails transiently.
-const CONFIRM_TRIES: u8 = 5;
+/// Bounded wall-clock window during which an unfocused vault keeps the fast
+/// [`EVERY`] cadence after a local edit, file mutation, or graph write before
+/// always returning to [`IDLE_EVERY`] (regardless of stalled uploads, untouched
+/// drafts, offline deletions, or retryable graph failures).
+const FAST_WINDOW: Duration = Duration::from_secs(30);
 /// The same where the operation is not there.
 const SELDOM: Duration = Duration::from_secs(30);
 /// How long a title or a block holds still before it is told: every edit of a
@@ -129,7 +130,6 @@ struct Owed {
 #[derive(Debug, Clone, Copy)]
 struct Again {
     tries: u32,
-    deferred: u32,
     at: Instant,
 }
 
@@ -148,39 +148,16 @@ struct Known {
     following: BTreeMap<String, Since<Following>>,
     /// By path; only where the file has another block than its node was told of.
     owed: BTreeMap<String, Since<Owed>>,
-    /// Departed paths reserved until the drive confirms their entry settled or deleted
-    /// (path -> set of departed entry ids, so reusing a path cannot overwrite an older entry).
-    left: BTreeMap<String, BTreeSet<String>>,
+    /// Files gone here that the drive still has.
+    left: HashSet<String>,
     /// Files moved here before the drive has them there: where to, from where.
     moved: HashMap<String, String>,
-    /// Expected graph entry id for each pending move destination (`to -> entry_id`),
-    /// kept independent of `left` path reservations so reusing a departed path cannot
-    /// misassign another entry to `to`.
-    moved_entries: HashMap<String, String>,
     again: HashMap<String, Again>,
     /// The made ids an editor held at the last look.
     open: HashSet<String>,
-    /// Unplaced `made` ids observed untouched/blank on disk, so an idle capture
-    /// draft does not pin an unfocused vault to the 3 s cadence until edited.
-    untouched_made: HashSet<String>,
-    /// Unplaced `made` ids whose file write in `write_bare()` is currently in flight
-    /// (registered before the file hits disk), so concurrent cold-start scans or
-    /// watcher `NotFound` events never erase an in-progress creation.
-    creating: HashSet<String>,
-    /// When each unplaced `made` id last changed locally (or was loaded at startup),
-    /// so a readable non-blank draft whose drive upload stalls backs off after
-    /// [`RETRY`] instead of pinning unfocused polling to 3 s forever.
-    made_since: HashMap<String, Instant>,
-    /// Remaining fast-cadence confirmation rounds after `settle()` wrote to the
-    /// graph and the confirming `ask()` has not yet succeeded.
-    confirm_pending: u8,
-    /// Monotonic generation bumped whenever a new edit arms `confirm_pending`,
-    /// so an older in-flight `ask()` cannot clear or consume a newer edit's retries.
-    confirm_gen: u64,
-    /// Monotonic generation bumped on every local rename or deletion, so an
-    /// in-flight `graph.notes` snapshot (full or unchanged) started before the
-    /// mutation cannot overwrite or prematurely settle post-mutation reservations.
-    snap_gen: u64,
+    /// Wall-clock deadline until which an unfocused vault keeps the fast
+    /// [`EVERY`] cadence to reconcile recent local changes.
+    fast_until: Option<Instant>,
     /// Something here is not in the index yet.
     stirred: bool,
     /// A move is not in [`KEPT_FILE`] yet.
@@ -200,10 +177,6 @@ struct Kept {
     files: BTreeMap<String, FileFacts>,
     #[serde(default)]
     moved: HashMap<String, String>,
-    #[serde(default)]
-    moved_entries: HashMap<String, String>,
-    #[serde(default)]
-    left: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// [`DUE_FILE`]: titles that follow a heading, and the blocks told last.
@@ -216,55 +189,48 @@ struct KeptDue {
 static KNOWN: LazyLock<Mutex<HashMap<String, Known>>> = LazyLock::new(Mutex::default);
 /// One question at a time, so an older answer never lands on a newer one.
 static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Whether any native window focus event has been observed in this process.
-/// Remains `false` during early startup and headless/unit tests so `due()`
-/// keeps the foreground cadence until focus state is known.
-static FOCUS_OBSERVED: AtomicBool = AtomicBool::new(false);
-/// Labels of currently focused native keeper windows (main, journey, capture).
-static FOCUSED_WINDOWS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
-/// Timestamp of the latest unfocused -> focused transition so idle vaults
-/// refresh on the very next cadence tick when the user returns to keeper.
-static WOKE_AT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(Mutex::default);
+/// Process-wide native window focus state shared across `main`, `journey`, and
+/// `capture` windows. `observed` remains `false` during early startup, mobile
+/// builds, and headless/unit tests so `due()` keeps foreground cadence until
+/// focus state is known.
+#[derive(Default)]
+struct FocusState {
+    observed: bool,
+    windows: HashSet<String>,
+    woke_at: Option<Instant>,
+}
 
-/// Record a native window focus or destroy transition so background `graph.notes`
-/// polling slows down while no keeper window is focused and catches up
-/// immediately on focus return.
+static FOCUS: LazyLock<Mutex<FocusState>> = LazyLock::new(Mutex::default);
+
+/// Record a native window focus, hide, or destroy transition so background
+/// `graph.notes` polling slows down while no keeper window is focused and
+/// catches up immediately on focus return.
 #[cfg(desktop)]
 pub(crate) fn note_window_focus(label: &str, focused: bool) {
-    FOCUS_OBSERVED.store(true, Ordering::Release);
-    let woke = {
-        let mut set = FOCUSED_WINDOWS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let was_empty = set.is_empty();
-        if focused {
-            set.insert(label.to_owned());
-        } else {
-            set.remove(label);
-        }
-        was_empty && !set.is_empty()
-    };
-    if woke {
-        *WOKE_AT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    let mut state = FOCUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let was_empty = state.windows.is_empty();
+    if focused {
+        state.windows.insert(label.to_owned());
+    } else {
+        state.windows.remove(label);
+    }
+    state.observed = true;
+    if was_empty && !state.windows.is_empty() {
+        state.woke_at = Some(Instant::now());
     }
 }
 
-fn any_window_focused() -> bool {
-    if !FOCUS_OBSERVED.load(Ordering::Acquire) {
-        return true;
+fn focus_snapshot() -> (bool, Option<Instant>) {
+    let state = FOCUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !state.observed {
+        return (true, None);
     }
-    !FOCUSED_WINDOWS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty()
-}
-
-fn last_woke_at() -> Option<Instant> {
-    *WOKE_AT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    let focused = !state.windows.is_empty();
+    (focused, focused.then_some(state.woke_at).flatten())
 }
 
 fn known() -> MutexGuard<'static, HashMap<String, Known>> {
@@ -354,68 +320,7 @@ impl Known {
     fn later(&mut self, key: &str) {
         let tries = self.again.get(key).map_or(0, |again| again.tries);
         let at = Instant::now() + RETRY;
-        self.again.insert(
-            key.to_owned(),
-            Again {
-                tries,
-                deferred: 0,
-                at,
-            },
-        );
-    }
-
-    /// An unresolved precondition (missing file, missing graph node, or stalled
-    /// drive content) backs off exponentially up to [`LONGEST`] without counting
-    /// against refusal [`TRIES`].
-    fn defer(&mut self, key: &str) {
-        let (tries, deferred) = self.again.get(key).map_or((0, 1), |again| {
-            (again.tries, again.deferred.saturating_add(1))
-        });
-        let wait = RETRY.saturating_mul(1 << deferred.min(6).saturating_sub(1));
-        let at = Instant::now() + wait.min(LONGEST);
-        self.again.insert(
-            key.to_owned(),
-            Again {
-                tries,
-                deferred,
-                at,
-            },
-        );
-    }
-
-    /// Clear a defer-only backoff (`tries == 0 && deferred > 0`) when fresh
-    /// local edits or new graph facts make `key` immediately actionable again.
-    fn clear_deferred(&mut self, key: &str) {
-        if self
-            .again
-            .get(key)
-            .is_some_and(|again| again.tries == 0 && again.deferred > 0)
-        {
-            self.again.remove(key);
-        }
-    }
-
-    /// Wake defer-only backoffs for pending edits whose drive facts changed.
-    fn wake_deferred_on_change(&mut self, prev_files: &BTreeMap<String, FileFacts>) {
-        let mut keys: Vec<String> = Vec::new();
-        for rel in self.following.keys() {
-            if self.files.get(rel) != prev_files.get(rel) {
-                keys.push(format!("title:{rel}"));
-            }
-        }
-        for rel in self.owed.keys() {
-            if self.files.get(rel) != prev_files.get(rel) {
-                keys.push(format!("block:{rel}"));
-            }
-        }
-        for made in self.made.iter().filter(|made| made.entry.is_none()) {
-            if self.files.get(&made.path) != prev_files.get(&made.path) {
-                keys.push(format!("make:{}", made.id));
-            }
-        }
-        for key in keys {
-            self.clear_deferred(&key);
-        }
+        self.again.insert(key.to_owned(), Again { tries, at });
     }
 
     /// `key` was refused: offered again later. How often it was by now.
@@ -423,173 +328,20 @@ impl Known {
         let tries = self.again.get(key).map_or(1, |again| again.tries + 1);
         let wait = RETRY.saturating_mul(1 << tries.min(6).saturating_sub(1));
         let at = Instant::now() + wait.min(LONGEST);
-        self.again.insert(
-            key.to_owned(),
-            Again {
-                tries,
-                deferred: 0,
-                at,
-            },
-        );
+        self.again.insert(key.to_owned(), Again { tries, at });
         tries
     }
 
-    fn reserve_left(&mut self, path: &str, entry_id: String) {
-        self.left
-            .entry(path.to_owned())
-            .or_default()
-            .insert(entry_id);
-    }
-
-    fn release_left(&mut self, path: &str, entry_id: &str) {
-        if let Some(entries) = self.left.get_mut(path) {
-            entries.remove(entry_id);
-            if entries.is_empty() {
-                self.left.remove(path);
-            }
-        }
-    }
-
-    fn settled_entries(&self) -> HashSet<String> {
-        self.files
-            .iter()
-            .filter(|(rel, facts)| {
-                !self.moved.contains_key(rel.as_str())
-                    && !self.moved_entries.contains_key(rel.as_str())
-                    && !self
-                        .left
-                        .get(rel.as_str())
-                        .is_some_and(|entries| entries.contains(&facts.entry))
-            })
-            .map(|(_, facts)| facts.entry.clone())
-            .collect()
-    }
-
-    /// Release reservations for entries already settled in `self.files` (safe even on
-    /// `told.unchanged` because unsettled deleted entries are never dropped without a
-    /// full remote snapshot).
-    fn release_settled_left(&mut self) {
-        let settled = self.settled_entries();
-        if settled.is_empty() {
-            return;
-        }
-        self.left.retain(|_, entries| {
-            entries.retain(|departed| !settled.contains(departed));
-            !entries.is_empty()
-        });
-    }
-
-    /// Reconcile `left` path reservations against a new drive snapshot.
-    /// An entry is settled once it appears in `self.files` at a path that is neither
-    /// still in `self.moved` nor reserved in `self.left` for that entry. Unsettled
-    /// entries stay reserved until they disappear from `remote_live_entries` and
-    /// `self.moved_entries`.
-    fn reconcile_left(&mut self, remote_live_entries: &HashSet<String>) {
-        let settled_entries = self.settled_entries();
-        let unresolved_move_entries: HashSet<String> =
-            self.moved_entries.values().cloned().collect();
-        self.left.retain(|_, entries| {
-            entries.retain(|departed| {
-                !settled_entries.contains(departed)
-                    && (remote_live_entries.contains(departed)
-                        || unresolved_move_entries.contains(departed))
-            });
-            !entries.is_empty()
-        });
-    }
-
     /// The facts of a file moved here go with it until the drive has it there.
-    /// Uses `moved_entries` (independent of `left` path reservations) to validate
-    /// entry identity so reusing a departed path or seeing a replacement entry at
-    /// `from` never misassigns the wrong entry to `to`, and follows intermediate
-    /// paths in chained renames (`A -> B -> C`) by entry identity.
     fn follow_moves(&mut self) {
-        let mut pending_entries = std::mem::take(&mut self.moved_entries);
-        // Pass 1: extract all matched source facts before inserting destinations so
-        // overlapping moves (e.g. `A -> B` and `C -> A`) are independent of HashMap order.
-        let mut extracted: Vec<(String, String, String, FileFacts)> = Vec::new();
         for (to, from) in std::mem::take(&mut self.moved) {
-            let Some(expected) = pending_entries.remove(&to) else {
-                // Legacy move with no recorded entry identity (e.g. cached `files` was
-                // cleared during a graph outage): reject unverified source matches rather
-                // than misassigning an unrelated replacement entry at `from`.
-                continue;
-            };
-            if self
-                .files
-                .get(&to)
-                .is_some_and(|facts| facts.entry == expected)
-            {
-                // Drive confirmed `expected` at `to`: clear any stale reservation of
-                // `expected` at `to` (e.g. after `A -> B -> C -> B`) so `reconcile_left`
-                // can settle it and release departed names.
-                self.release_left(&to, &expected);
+            if self.files.contains_key(&to) {
                 continue;
             }
-            let from_matches = self
-                .files
-                .get(&from)
-                .is_some_and(|facts| facts.entry == expected);
-            if from_matches {
-                if let Some(facts) = self.files.remove(&from) {
-                    extracted.push((to, from, expected, facts));
-                    continue;
-                }
+            if let Some(facts) = self.files.remove(&from) {
+                self.files.insert(to.clone(), facts);
+                self.moved.insert(to, from);
             }
-            let mid = self.files.iter().find_map(|(rel, facts)| {
-                (facts.entry == expected
-                    && self
-                        .left
-                        .get(rel)
-                        .is_some_and(|entries| entries.contains(&expected)))
-                .then(|| rel.clone())
-            });
-            if let Some(mid) = mid {
-                if let Some(facts) = self.files.remove(&mid) {
-                    // The drive has already advanced past `from` to `mid`, so `from`
-                    // is no longer a reachable departed path for `expected`.
-                    self.release_left(&from, &expected);
-                    extracted.push((to, mid, expected, facts));
-                }
-            }
-        }
-        // Reconcile retained round-trip identities (entries left in `moved_entries` without a
-        // `moved` edge after returning to `to`, e.g. `C -> B` where the drive was at `{B: X}`
-        // and may still advance through `{C: X}` before observing `C -> B`).
-        for (to, expected) in pending_entries {
-            if self
-                .files
-                .get(&to)
-                .is_some_and(|facts| facts.entry == expected)
-            {
-                // Keep the round-trip mapping and departed reservations intact across
-                // `{to: expected}` snapshots (without adding `to` to `moved`, so idle
-                // cadence stays 60 s) until drive write-back either passes through a
-                // departed path (promoting `moved`) and settles back at `to`, or moves/
-                // deletes `expected`.
-                self.release_left(&to, &expected);
-                self.moved_entries.insert(to, expected);
-                continue;
-            }
-            let mid = self.files.iter().find_map(|(rel, facts)| {
-                (facts.entry == expected
-                    && self
-                        .left
-                        .get(rel)
-                        .is_some_and(|entries| entries.contains(&expected)))
-                .then(|| rel.clone())
-            });
-            if let Some(mid) = mid {
-                if let Some(facts) = self.files.remove(&mid) {
-                    extracted.push((to, mid, expected, facts));
-                }
-            }
-        }
-        // Pass 2: place each extracted entry at its local destination.
-        for (to, origin, entry, facts) in extracted {
-            self.files.insert(to.clone(), facts);
-            self.moved.insert(to.clone(), origin);
-            self.moved_entries.insert(to, entry);
         }
     }
 
@@ -663,8 +415,6 @@ fn keep(vault: &Vault) {
         placed: known.placed,
         files: known.files.clone(),
         moved: known.moved.clone(),
-        moved_entries: known.moved_entries.clone(),
-        left: known.left.clone(),
     });
 }
 
@@ -715,22 +465,14 @@ pub(crate) fn load(vault: &Vault) {
         known.placed = kept.placed;
         known.files = kept.files;
         known.moved = kept.moved;
-        known.moved_entries = kept.moved_entries;
-        known.left = kept.left;
-        // Recover pending move entry identities from cached destination facts when upgrading
-        // an older KEPT_FILE written before `moved_entries` existed.
-        for to in known.moved.keys() {
-            if !known.moved_entries.contains_key(to) {
-                if let Some(facts) = known.files.get(to) {
-                    known.moved_entries.insert(to.clone(), facts.entry.clone());
-                }
-            }
-        }
         known.following = since(due.following);
         known.owed = since(due.owed);
-        let now = Instant::now();
-        for item in made.iter().filter(|item| item.entry.is_none()) {
-            known.made_since.insert(item.id.clone(), now);
+        if !known.following.is_empty()
+            || !known.owed.is_empty()
+            || !known.moved.is_empty()
+            || made.iter().any(|item| item.entry.is_none())
+        {
+            known.bump_fast();
         }
         known.made = made;
     });
@@ -772,7 +514,7 @@ pub(crate) fn in_drive(vault: &Vault) -> Vec<(String, Option<String>)> {
 pub(crate) fn names_in(vault: &Vault, dir: &str) -> Vec<String> {
     with(&vault.id, |known| {
         // Of a file moved here, both: the drive has it where it was.
-        let paths = known.files.keys().chain(known.left.keys());
+        let paths = known.files.keys().chain(&known.left);
         let paths = paths.chain(known.moved.values());
         paths
             .filter_map(|rel| {
@@ -786,10 +528,6 @@ pub(crate) fn names_in(vault: &Vault, dir: &str) -> Vec<String> {
 /// A note is about to be written at `made.path` as its text alone.
 pub(crate) fn made(vault: &Vault, made: MadeNote) {
     with(&vault.id, |known| {
-        known.untouched_made.remove(&made.id);
-        known.creating.insert(made.id.clone());
-        known.made_since.insert(made.id.clone(), Instant::now());
-        known.clear_deferred(&format!("make:{}", made.id));
         known.made.retain(|other| other.id != made.id);
         // Oldest first, and never one still to be placed.
         let mut over = known.made.len().saturating_sub(MOST_MADE);
@@ -799,6 +537,7 @@ pub(crate) fn made(vault: &Vault, made: MadeNote) {
             !drop
         });
         known.made.push(made);
+        known.bump_fast();
         known.stirred = true;
     });
     keep_made(vault);
@@ -809,21 +548,13 @@ pub(crate) fn made(vault: &Vault, made: MadeNote) {
 pub(crate) fn made_is(vault: &Vault, id: &str, written: bool) {
     let was = with(&vault.id, |known| {
         let before = known.made.len();
-        known.creating.remove(id);
-        known.untouched_made.remove(id);
-        if written {
-            known.made_since.insert(id.to_owned(), Instant::now());
-            known.clear_deferred(&format!("make:{id}"));
-        } else {
-            known.made_since.remove(id);
-            known.again.remove(&format!("make:{id}"));
-        }
         let path = known.made.iter().find(|made| made.id == id);
         let path = path.map(|made| made.path.clone());
         known.made.retain(|made| match written {
             true => made.id == id || made.entry.is_some() || Some(&made.path) != path.as_ref(),
             false => made.id != id,
         });
+        known.bump_fast();
         known.stirred = true;
         known.made.len() != before
     });
@@ -832,264 +563,25 @@ pub(crate) fn made_is(vault: &Vault, id: &str, written: bool) {
     }
 }
 
-/// Snapshot of persisted pending work captured at the start of a cold-start vault
-/// scan, keyed by item identity so concurrent creations or edits during startup
-/// are never erased by offline-deletion reconciliation.
-#[derive(Default)]
-pub(crate) struct ColdPending {
-    following: Vec<(String, Instant)>,
-    owed: Vec<(String, Instant)>,
-    made: Vec<(String, String)>,
-    entries: HashMap<String, String>,
-    legacy_moved: Vec<(String, String)>,
-    paths: Vec<String>,
-}
-
-impl ColdPending {
-    pub(crate) fn paths(&self) -> &[String] {
-        &self.paths
-    }
-}
-
-/// Capture the pending work already loaded before a cold-start vault walk begins,
-/// excluding in-progress `write_bare()` creations (`creating`).
-pub(crate) fn cold_pending_snapshot(vault: &Vault) -> ColdPending {
-    with(&vault.id, |known| {
-        let following: Vec<(String, Instant)> = known
-            .following
-            .iter()
-            .map(|(rel, since)| (rel.clone(), since.at))
-            .collect();
-        let owed: Vec<(String, Instant)> = known
-            .owed
-            .iter()
-            .map(|(rel, since)| (rel.clone(), since.at))
-            .collect();
-        let made: Vec<(String, String)> = known
-            .made
-            .iter()
-            .filter(|made| made.entry.is_none() && !known.creating.contains(&made.id))
-            .map(|made| (made.path.clone(), made.id.clone()))
-            .collect();
-        let mut path_set = BTreeSet::new();
-        path_set.extend(following.iter().map(|(rel, _)| rel.clone()));
-        path_set.extend(owed.iter().map(|(rel, _)| rel.clone()));
-        path_set.extend(made.iter().map(|(rel, _)| rel.clone()));
-        path_set.extend(known.moved.keys().cloned());
-        path_set.extend(known.moved_entries.keys().cloned());
-        let mut entries = HashMap::new();
-        for rel in &path_set {
-            if let Some(entry) = known
-                .moved_entries
-                .get(rel)
-                .or_else(|| known.files.get(rel).map(|facts| &facts.entry))
-            {
-                entries.insert(rel.clone(), entry.clone());
-            }
-        }
-        let legacy_moved: Vec<(String, String)> = known
-            .moved
-            .iter()
-            .filter(|(to, _)| !entries.contains_key(to.as_str()))
-            .map(|(to, from)| (to.clone(), from.clone()))
-            .collect();
-        ColdPending {
-            following,
-            owed,
-            made,
-            entries,
-            legacy_moved,
-            paths: path_set.into_iter().collect(),
-        }
-    })
-}
-
-/// Reconcile confirmed offline deletions against a [`ColdPending`] snapshot,
-/// removing only items whose identity still matches what was loaded before the
-/// cold-start scan (leaving concurrent creations, edits, and renames intact).
-pub(crate) fn reconcile_cold_missing(
-    vault: &Vault,
-    pending: &ColdPending,
-    missing: &HashSet<String>,
-) {
-    if missing.is_empty() {
-        return;
-    }
-    let (made_changed, kept_changed) = with(&vault.id, |known| {
-        let mut made_changed = false;
-        let mut kept_changed = false;
-        let mut touched_any = false;
-
-        for (rel, expected_at) in &pending.following {
-            if missing.contains(rel)
-                && known
-                    .following
-                    .get(rel)
-                    .is_some_and(|since| since.at == *expected_at)
-            {
-                known.following.remove(rel);
-                known.again.remove(&format!("title:{rel}"));
-                touched_any = true;
-            }
-        }
-        for (rel, expected_at) in &pending.owed {
-            if missing.contains(rel)
-                && known
-                    .owed
-                    .get(rel)
-                    .is_some_and(|since| since.at == *expected_at)
-            {
-                known.owed.remove(rel);
-                known.again.remove(&format!("block:{rel}"));
-                touched_any = true;
-            }
-        }
-        for (rel, expected_id) in &pending.made {
-            if !missing.contains(rel) || known.creating.contains(expected_id) {
-                continue;
-            }
-            let before = known.made.len();
-            known.made.retain(|made| {
-                !(made.id == *expected_id && made.entry.is_none() && made.path == *rel)
-            });
-            if known.made.len() != before {
-                known.untouched_made.remove(expected_id);
-                known.made_since.remove(expected_id);
-                known.again.remove(&format!("make:{expected_id}"));
-                made_changed = true;
-                touched_any = true;
-            }
-        }
-        for (rel, expected_entry) in &pending.entries {
-            if !missing.contains(rel) {
-                continue;
-            }
-            let matches_current = known
-                .moved_entries
-                .get(rel)
-                .or_else(|| known.files.get(rel).map(|facts| &facts.entry))
-                .is_some_and(|entry| entry == expected_entry);
-            if !matches_current {
-                continue;
-            }
-            let origin = known.moved.remove(rel);
-            let moved_entry = known.moved_entries.remove(rel);
-            let removed_facts = known.files.remove(rel);
-            if let Some(entry) = moved_entry.or_else(|| removed_facts.map(|facts| facts.entry)) {
-                known.reserve_left(rel, entry.clone());
-                if let Some(origin) = origin {
-                    known.reserve_left(&origin, entry);
-                }
-                known.confirm_gen = known.confirm_gen.wrapping_add(1);
-                known.confirm_pending = CONFIRM_TRIES;
-                kept_changed = true;
-                touched_any = true;
-            }
-        }
-        for (to, expected_from) in &pending.legacy_moved {
-            if missing.contains(to)
-                && !known.moved_entries.contains_key(to)
-                && !known.files.contains_key(to)
-                && known.moved.get(to) == Some(expected_from)
-            {
-                known.moved.remove(to);
-                kept_changed = true;
-                touched_any = true;
-            }
-        }
-        if touched_any {
-            known.snap_gen = known.snap_gen.wrapping_add(1);
-            known.mark = None;
-        }
-        (made_changed, kept_changed)
-    });
-    if kept_changed {
-        keep(vault);
-    }
-    if made_changed {
-        keep_made(vault);
-    }
-}
-
-/// Paths with pending local edits, unplaced new notes, or unresolved moves.
-#[cfg(test)]
-pub(crate) fn pending_paths(vault: &Vault) -> Vec<String> {
-    cold_pending_snapshot(vault).paths
-}
-
-fn record_gone(vault_id: &str, rel: &str) -> (bool, bool) {
-    with(vault_id, |known| {
-        known.following.remove(rel);
-        known.owed.remove(rel);
-        known.again.remove(&format!("title:{rel}"));
-        known.again.remove(&format!("block:{rel}"));
-        known.clear_untouched_path(rel);
-        let origin = known.moved.remove(rel);
-        let moved_entry = known.moved_entries.remove(rel);
-        let removed_facts = known.files.remove(rel);
-        // A note made there next is another one, until the drive says otherwise.
-        // When a renamed file (`A -> B`) is deleted before reconciliation (even if a
-        // graph outage cleared `files`), reserve BOTH `B` and `A` under its saved
-        // entry id without overwriting any other entry's reservation on those paths.
-        let mut kept_changed = origin.is_some() || moved_entry.is_some() || removed_facts.is_some();
-        if let Some(entry) = moved_entry.or_else(|| removed_facts.map(|facts| facts.entry)) {
-            known.reserve_left(rel, entry.clone());
-            if let Some(origin) = origin {
-                known.reserve_left(&origin, entry);
-            }
-            known.confirm_gen = known.confirm_gen.wrapping_add(1);
-            known.confirm_pending = CONFIRM_TRIES;
-            kept_changed = true;
-        }
-        known.snap_gen = known.snap_gen.wrapping_add(1);
-        known.mark = None;
-        let removed_made_ids: Vec<String> = known
-            .made
-            .iter()
-            .filter(|made| {
-                made.entry.is_none() && made.path == rel && !known.creating.contains(&made.id)
-            })
-            .map(|made| made.id.clone())
-            .collect();
-        for id in &removed_made_ids {
-            known.made_since.remove(id);
-            known.again.remove(&format!("make:{id}"));
-        }
-        let before = known.made.len();
-        known.made.retain(|made| {
-            made.entry.is_some() || made.path != rel || known.creating.contains(&made.id)
-        });
-        (known.made.len() != before, kept_changed)
-    })
-}
-
 /// The note at `rel` is gone.
 pub(crate) fn gone(vault: &Vault, rel: &str) {
-    let (was, kept_changed) = record_gone(&vault.id, rel);
-    if kept_changed {
-        keep(vault);
-    }
+    let was = with(&vault.id, |known| {
+        known.following.remove(rel);
+        known.owed.remove(rel);
+        // A note made there next is another one, until the drive says otherwise.
+        if known.files.remove(rel).is_some() {
+            known.left.insert(rel.to_owned());
+        }
+        known.left.extend(known.moved.remove(rel));
+        known.mark = None;
+        known.bump_fast();
+        let before = known.made.len();
+        known
+            .made
+            .retain(|made| made.entry.is_some() || made.path != rel);
+        known.made.len() != before
+    });
     if was {
-        keep_made(vault);
-    }
-}
-
-/// Reconcile a batch of confirmed external deletions with at most one cache flush.
-pub(crate) fn gone_many(vault: &Vault, rels: &[String]) {
-    if rels.is_empty() {
-        return;
-    }
-    let mut any_made = false;
-    let mut any_kept = false;
-    for rel in rels {
-        let (made_changed, kept_changed) = record_gone(&vault.id, rel);
-        any_made |= made_changed;
-        any_kept |= kept_changed;
-    }
-    if any_kept {
-        keep(vault);
-    }
-    if any_made {
         keep_made(vault);
     }
 }
@@ -1100,90 +592,30 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
         if from == to {
             return false;
         }
-        known.snap_gen = known.snap_gen.wrapping_add(1);
-        known.clear_untouched_path(from);
-        known.clear_untouched_path(to);
         // Another device's file takes its place, and what the map says of that
         // place is said of the other: this one is a note of its own now.
         let copy = |rel| !originals_of(rel).is_empty();
         if copy(to) && !copy(from) {
             known.following.remove(from);
             known.owed.remove(from);
-        } else {
-            let facts = known.files.remove(from);
-            let entry_id = known
-                .moved_entries
-                .remove(from)
-                .or_else(|| facts.as_ref().map(|f| f.entry.clone()));
-            if let Some(entry_id) = entry_id {
-                let replaced_files = match facts {
-                    Some(f) => known.files.insert(to.to_owned(), f),
-                    None => known.files.remove(to),
-                };
-                let replaced_moved = known.moved_entries.remove(to);
-                if replaced_files.is_some() || replaced_moved.is_some() {
-                    if let Some(replaced_entry) =
-                        replaced_moved.or_else(|| replaced_files.map(|r| r.entry))
-                    {
-                        known.reserve_left(to, replaced_entry);
-                    }
-                    known.moved.remove(to);
-                }
-                match known.moved.remove(from) {
-                    Some(first) if first == to => {
-                        // Round-trip back to the drive's last-known path for `entry_id`
-                        // (e.g. `A -> B -> A`, or `A -> B -> C` after drive saw `B` then `C -> B`).
-                        // Release `to`, reserve departed `from` (`C`) in case the drive briefly
-                        // processed `from` before observing `from -> to`, and retain
-                        // `moved_entries[to]` until a fresh snapshot confirms `to` (without
-                        // adding `to` to `moved`, so idle cadence stays 60 s).
-                        known.release_left(to, &entry_id);
-                        known.reserve_left(from, entry_id.clone());
-                        known.moved_entries.insert(to.to_owned(), entry_id);
-                        known.mark = None;
-                    }
-                    Some(first) => {
-                        // Chained move (A -> B -> C, or return to intermediate A -> B -> C -> B):
-                        // release any stale reservation of `entry_id` at `to`, preserve `from` in
-                        // `left`, and record `to -> entry_id` in `moved_entries`.
-                        known.release_left(to, &entry_id);
-                        known.moved.insert(to.to_owned(), first);
-                        known.moved_entries.insert(to.to_owned(), entry_id.clone());
-                        known.reserve_left(from, entry_id);
-                    }
-                    None => {
-                        // First move (A -> B): record `from` as departed with its entry id.
-                        known.release_left(to, &entry_id);
-                        known.moved.insert(to.to_owned(), from.to_owned());
-                        known.moved_entries.insert(to.to_owned(), entry_id.clone());
-                        known.reserve_left(from, entry_id);
-                    }
-                }
-                known.unkept = true;
-            }
+        } else if let Some(facts) = known.files.remove(from) {
+            known.files.insert(to.to_owned(), facts);
+            let first = known.moved.remove(from).unwrap_or_else(|| from.to_owned());
+            known.moved.insert(to.to_owned(), first);
+            // Another file there would be this one to the drive.
+            known.left.insert(from.to_owned());
+            known.unkept = true;
         }
         if let Some(since) = known.following.remove(from) {
             known.following.insert(to.to_owned(), since);
-            known.again.remove(&format!("title:{from}"));
-            known.again.remove(&format!("title:{to}"));
         }
         if let Some(since) = known.owed.remove(from) {
             known.owed.insert(to.to_owned(), since);
-            known.again.remove(&format!("block:{from}"));
-            known.again.remove(&format!("block:{to}"));
         }
+        known.bump_fast();
         known.stirred = true;
-        let moved_made_id = known.unplaced_mut(from).map(|made| {
-            to.clone_into(&mut made.path);
-            made.id.clone()
-        });
-        if let Some(id) = moved_made_id {
-            known.made_since.insert(id.clone(), Instant::now());
-            known.clear_deferred(&format!("make:{id}"));
-            true
-        } else {
-            false
-        }
+        let made = known.unplaced_mut(from);
+        made.map(|made| to.clone_into(&mut made.path)).is_some()
     });
     if made {
         keep_made(vault);
@@ -1196,24 +628,16 @@ pub(crate) fn read_anew(vault: &Vault, rel: &str, before: &Filed, now: &Filed) {
     if !crate::notes_files::is_files_vault(vault) {
         return;
     }
-    // Even body-only edits (same frontmatter block) invalidate untouched-draft status
-    // and wake any stalled-upload backoff for an unplaced draft at `rel`.
-    if before.content != now.content {
-        with(&vault.id, |known| {
-            known.clear_untouched_path(rel);
-            let ids: Vec<String> = known
-                .made
-                .iter()
-                .filter(|made| made.entry.is_none() && made.path == rel)
-                .map(|made| made.id.clone())
-                .collect();
-            for id in ids {
-                known.made_since.insert(id.clone(), Instant::now());
-                known.clear_deferred(&format!("make:{id}"));
-            }
-        });
-    }
     if before.block == now.block {
+        // Even body-only edits on an unplaced draft (same frontmatter block)
+        // wake fast reconciliation so a previously idle draft gets placed promptly.
+        if before.content != now.content {
+            with(&vault.id, |known| {
+                if known.unplaced(rel).is_some() {
+                    known.bump_fast();
+                }
+            });
+        }
         return;
     }
     with(&vault.id, |known| {
@@ -1236,7 +660,7 @@ pub(crate) fn read_anew(vault: &Vault, rel: &str, before: &Filed, now: &Filed) {
         if told.iter().any(|told| *told != now.block) {
             let (what, at) = (Owed { told, ours }, Instant::now());
             known.owed.insert(rel.to_owned(), Since { what, at });
-            known.clear_deferred(&format!("block:{rel}"));
+            known.bump_fast();
         }
     });
 }
@@ -1252,19 +676,16 @@ pub(crate) fn saved(vault: &Vault, rel: &str, was: &str, now: &str) {
         if let Some(made) = known.unplaced_mut(rel) {
             let id = made.id.clone();
             let title = title_after(&made.title, was, now);
-            if let Some(title) = title {
+            known.bump_fast();
+            let Some(title) = title else {
+                return (false, false);
+            };
+            if let Some(made) = known.unplaced_mut(rel) {
                 made.title = title;
-                known.untouched_made.remove(&id);
-                known.made_since.insert(id.clone(), at);
-                known.clear_deferred(&format!("make:{id}"));
-                known.titled.insert(id, at);
-                known.stirred = true;
-                return (true, false);
             }
-            known.untouched_made.remove(&id);
-            known.made_since.insert(id.clone(), at);
-            known.clear_deferred(&format!("make:{id}"));
-            return (false, false);
+            known.titled.insert(id, at);
+            known.stirred = true;
+            return (true, false);
         }
         let Some(node) = known.node(rel) else {
             return (false, false);
@@ -1281,9 +702,9 @@ pub(crate) fn saved(vault: &Vault, rel: &str, was: &str, now: &str) {
             false => {
                 let what = Following { title, over };
                 known.following.insert(rel.to_owned(), Since { what, at });
-                known.clear_deferred(&format!("title:{rel}"));
             }
         }
+        known.bump_fast();
         known.stirred = true;
         (false, true)
     });
@@ -1304,9 +725,7 @@ fn look_who_is_open(vault: &Vault) -> bool {
         let open: HashSet<String> = made.filter(|id| open.contains(*id)).cloned().collect();
         let moved = open != known.open;
         if moved {
-            for id in known.open.symmetric_difference(&open) {
-                known.untouched_made.remove(id);
-            }
+            known.bump_fast();
         }
         known.open = open;
         moved
@@ -1314,45 +733,17 @@ fn look_who_is_open(vault: &Vault) -> bool {
 }
 
 impl Known {
-    fn clear_untouched_path(&mut self, rel: &str) {
-        let ids: Vec<String> = self
-            .made
-            .iter()
-            .filter(|made| made.entry.is_none() && made.path == rel)
-            .map(|made| made.id.clone())
-            .collect();
-        for id in ids {
-            self.untouched_made.remove(&id);
-        }
+    fn bump_fast(&mut self) {
+        self.fast_until = Some(Instant::now() + FAST_WINDOW);
     }
 
-    /// Whether local changes or open-editor state transitions await
-    /// reconciliation with the map (kept on the fast [`EVERY`] cadence even
-    /// while keeper is unfocused). Historical placed `made` entries
-    /// (`entry.is_some()`), untouched blank drafts (`untouched_made`), name
-    /// reservations (`left`), and backed-off retries (`!self.may(...)`) are not
-    /// counted as pending.
-    fn has_pending(&self, open: &HashSet<String>) -> bool {
-        if self.stirred
-            || self.confirm_pending > 0
-            || !self.moved.is_empty()
-            || self
-                .following
-                .keys()
-                .any(|rel| self.may(&format!("title:{rel}")))
-            || self
-                .owed
-                .keys()
-                .any(|rel| self.may(&format!("block:{rel}")))
-        {
-            return true;
-        }
-        if self.made.iter().any(|made| {
-            made.entry.is_none()
-                && !self.untouched_made.contains(&made.id)
-                && (made.of.is_none() || made.told != Some(made.facts()))
-                && self.may(&format!("make:{}", made.id))
-        }) {
+    /// Whether an unfocused vault should keep the fast [`EVERY`] cadence:
+    /// true only during a bounded [`FAST_WINDOW`] after a local mutation or
+    /// graph write, or until an open-editor set change is observed by `round()`.
+    /// Guaranteed to expire independently of graph responses, stalled uploads,
+    /// untouched drafts, offline deletions, or retryable errors.
+    fn fast_active(&self, now: Instant, open: &HashSet<String>) -> bool {
+        if self.fast_until.is_some_and(|until| now < until) {
             return true;
         }
         let open_made_count = self
@@ -1369,46 +760,24 @@ pub(crate) fn due(vault: &Vault) -> bool {
     if !crate::notes_files::is_files_vault(vault) {
         return false;
     }
-    let focused = any_window_focused();
-    let woke_at = focused.then(last_woke_at).flatten();
-    let open = if focused {
-        None
-    } else {
-        Some(crate::notes_ipc::open_ids(&vault.id))
-    };
+    let (focused, woke_at) = focus_snapshot();
+    let open = (!focused).then(|| crate::notes_ipc::open_ids(&vault.id));
+    let now = Instant::now();
     with(&vault.id, |known| {
         let Some(asked) = known.asked else {
             return true;
         };
-        let pending = !focused && open.as_ref().is_some_and(|ids| known.has_pending(ids));
+        let fast = !focused && open.as_ref().is_some_and(|ids| known.fast_active(now, ids));
         if known.rare {
-            let every = if focused || pending {
-                SELDOM
-            } else {
-                IDLE_EVERY
-            };
+            let every = if focused || fast { SELDOM } else { IDLE_EVERY };
             return asked.elapsed() >= every;
         }
         if woke_at.is_some_and(|woke| asked < woke) {
             return true;
         }
-        let every = if focused || pending {
-            EVERY
-        } else {
-            IDLE_EVERY
-        };
+        let every = if focused || fast { EVERY } else { IDLE_EVERY };
         asked.elapsed() >= every
     })
-}
-
-/// Confirm a successful graph write with an immediate `ask()`, keeping bounded
-/// fast-cadence confirmation retries if that immediate read fails transiently.
-async fn confirm_after_edit(map: &dyn Map, vault: &Vault) {
-    with(&vault.id, |known| {
-        known.confirm_gen = known.confirm_gen.wrapping_add(1);
-        known.confirm_pending = CONFIRM_TRIES;
-    });
-    ask(map, vault).await;
 }
 
 /// One round: what the map says, what is due to be told, and what it says then.
@@ -1416,7 +785,8 @@ async fn confirm_after_edit(map: &dyn Map, vault: &Vault) {
 pub(crate) async fn round(map: &dyn Map, vault: &Vault) -> bool {
     ask(map, vault).await;
     if settle(map, vault).await {
-        confirm_after_edit(map, vault).await;
+        with(&vault.id, Known::bump_fast);
+        ask(map, vault).await;
     }
     take_stirred(vault)
 }
@@ -1469,27 +839,16 @@ async fn place(map: &dyn Map, vault: &Vault) -> Option<Place> {
 /// Read what the map says of `vault`'s files, where it says something else than
 /// before.
 pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
-    enum AskOutcome {
-        Superseded,
-        Applied(bool),
-    }
-
     let _one = ASKING.lock().await;
-    let (confirm_gen_at_start, snap_gen_at_start, sent_mark) = with(&vault.id, |known| {
-        known.asked = Some(Instant::now());
-        (known.confirm_gen, known.snap_gen, known.mark.clone())
-    });
+    with(&vault.id, |known| known.asked = Some(Instant::now()));
     let Some(place) = place(map, vault).await else {
         with(&vault.id, |known| {
             known.nowhere = known.nowhere.saturating_add(1);
             known.rare = known.nowhere > 10;
-            if known.confirm_gen == confirm_gen_at_start {
-                known.confirm_pending = known.confirm_pending.saturating_sub(1);
-            }
         });
         return;
     };
-    let mut mark = sent_mark.clone();
+    let mut mark = with(&vault.id, |known| known.mark.clone());
     let mut first: Option<String> = None;
     let mut after: Option<String> = None;
     let mut files = BTreeMap::new();
@@ -1501,7 +860,7 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
         let answer = match map.call("graph.notes", input).await {
             Ok(answer) => answer,
             Err(error) => {
-                not_told(vault, &error, confirm_gen_at_start);
+                not_told(vault, &error);
                 return;
             }
         };
@@ -1513,11 +872,6 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
                 ..told
             },
             Err(error) => {
-                with(&vault.id, |known| {
-                    if known.confirm_gen == confirm_gen_at_start {
-                        known.confirm_pending = known.confirm_pending.saturating_sub(1);
-                    }
-                });
                 tracing::warn!(vault = %vault.id, %error, "notes: the map's answer did not read");
                 return;
             }
@@ -1530,56 +884,29 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
             break told;
         }
     };
-    let outcome = with(&vault.id, |known| {
+    let moved = with(&vault.id, |known| {
         known.rare = false;
         (known.nowhere, known.unmapped) = (0, 0);
-        // If a local rename or deletion happened while `graph.notes` was in flight,
-        // reject the superseded snapshot (full or unchanged) so older remote state
-        // cannot prematurely settle or release post-mutation reservations.
-        if known.snap_gen != snap_gen_at_start || (told.unchanged && known.mark != sent_mark) {
-            known.asked = None;
-            return AskOutcome::Superseded;
-        }
-        if known.confirm_gen == confirm_gen_at_start {
-            known.confirm_pending = 0;
-        }
         if told.unchanged {
             known.mark = Some(told.mark);
             let moved = known.placed != told.placed;
             known.placed = told.placed;
-            if !known.left.is_empty() {
-                let left_was = known.left.clone();
-                known.release_settled_left();
-                return AskOutcome::Applied(moved || known.left != left_was);
-            }
-            return AskOutcome::Applied(moved);
+            return moved;
         }
-        let remote_live_entries: HashSet<String> =
-            files.values().map(|facts| facts.entry.clone()).collect();
+        known.left.retain(|rel| files.contains_key(rel));
         let was = std::mem::replace(&mut known.files, files);
         let ways = known.moved.clone();
-        let left_was = known.left.clone();
-        let moved_entries_was = known.moved_entries.clone();
         known.mark = Some(told.mark);
         known.follow_moves();
-        known.reconcile_left(&remote_live_entries);
-        known.wake_deferred_on_change(&was);
         let moved = known.placed != told.placed || known.files != was || known.moved != ways;
         known.placed = told.placed;
         known.stirred |= moved;
-        AskOutcome::Applied(
-            moved || known.left != left_was || known.moved_entries != moved_entries_was,
-        )
+        moved
     });
-    match outcome {
-        AskOutcome::Superseded => {}
-        AskOutcome::Applied(moved) => {
-            if moved {
-                keep(vault);
-            }
-            weigh(vault);
-        }
+    if moved {
+        keep(vault);
     }
+    weigh(vault);
 }
 
 /// Look at the made notes against what the map says of their files.
@@ -1592,27 +919,7 @@ fn weigh(vault: &Vault) {
     for made in waiting {
         let holds = holds(vault, &made.path);
         let copy = own_copy(vault, &made, holds.as_ref());
-        let missing = holds.is_none() && copy.is_none();
         changed |= with(&vault.id, |known| {
-            let key = format!("make:{}", made.id);
-            let is_copy = copy.is_some();
-            if is_copy {
-                known.untouched_made.remove(&made.id);
-                known.made_since.insert(made.id.clone(), Instant::now());
-                known.clear_deferred(&key);
-            } else if missing {
-                // Missing or transiently unreadable draft: apply bounded exponential backoff
-                // instead of removing its untouched marker and pinning fast polling.
-                if known.may(&key) {
-                    known.defer(&key);
-                }
-            } else if made.blank.is_some() {
-                if holds == made.blank {
-                    known.untouched_made.insert(made.id.clone());
-                } else {
-                    known.untouched_made.remove(&made.id);
-                }
-            }
             let changed = match copy {
                 Some(copy) => {
                     let held = known.made.iter_mut().find(|held| held.id == made.id);
@@ -1620,46 +927,6 @@ fn weigh(vault: &Vault) {
                 }
                 None => known.weigh(&made.id, holds),
             };
-            if !missing && !is_copy {
-                let state = known
-                    .made
-                    .iter()
-                    .find(|held| held.id == made.id)
-                    .map(|held| (held.entry.is_some(), held.of.is_some(), held.told.is_some()));
-                match state {
-                    Some((true, _, _)) => {
-                        known.made_since.remove(&made.id);
-                        known.again.remove(&key);
-                    }
-                    Some((false, true, told_some)) => {
-                        known.made_since.remove(&made.id);
-                        if !told_some {
-                            known.clear_deferred(&key);
-                        }
-                    }
-                    Some((false, false, _)) => {
-                        if known.untouched_made.contains(&made.id) {
-                            known.clear_deferred(&key);
-                        } else if changed {
-                            known.made_since.insert(made.id.clone(), Instant::now());
-                            known.clear_deferred(&key);
-                        } else {
-                            let since = *known
-                                .made_since
-                                .entry(made.id.clone())
-                                .or_insert_with(Instant::now);
-                            if since.elapsed() >= RETRY {
-                                if known.may(&key) {
-                                    known.defer(&key);
-                                }
-                            } else {
-                                known.clear_deferred(&key);
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
             known.stirred |= changed;
             changed
         });
@@ -1717,15 +984,12 @@ fn own_copy(vault: &Vault, made: &MadeNote, holds: Option<&String>) -> Option<St
 }
 
 /// The map did not say: where it is not on this device no note has a node.
-fn not_told(vault: &Vault, error: &CoreError, confirm_gen_at_start: u64) {
+fn not_told(vault: &Vault, error: &CoreError) {
     let none = matches!(
         error.reason.as_str(),
         "graph_unavailable" | "unknown_operation"
     );
     let had = with(&vault.id, |known| {
-        if known.confirm_gen == confirm_gen_at_start {
-            known.confirm_pending = known.confirm_pending.saturating_sub(1);
-        }
         if !none {
             known.rare = !error.retryable;
             return false;
@@ -1834,7 +1098,6 @@ pub(crate) async fn set(
         let Some(made) = known.unplaced_mut(rel) else {
             return known.node(rel).map(|node| node.id.clone());
         };
-        let id = made.id.clone();
         if let Some(title) = &fields.title {
             title.trim().clone_into(&mut made.title);
         }
@@ -1846,7 +1109,7 @@ pub(crate) async fn set(
         made.tags.extend(add.iter().cloned());
         made.tags.sort();
         made.tags.dedup();
-        known.untouched_made.remove(&id);
+        known.bump_fast();
         known.stirred = true;
         Some(String::new())
     });
@@ -1877,7 +1140,8 @@ pub(crate) async fn set(
             }
         }
     }
-    confirm_after_edit(map, vault).await;
+    with(&vault.id, Known::bump_fast);
+    ask(map, vault).await;
     Ok(())
 }
 
@@ -1989,13 +1253,9 @@ async fn make(map: &dyn Map, vault: &Vault, made: &MadeNote) -> bool {
         Some(told) => {
             let node = with(&vault.id, |known| {
                 let node = known.node(&made.path).map(|node| node.id.clone());
-                let matched = node.filter(|_| {
+                node.filter(|_| {
                     known.files[&made.path].entry == made.of.clone().unwrap_or_default()
-                });
-                if matched.is_none() {
-                    known.defer(&key);
-                }
-                matched
+                })
             });
             let Some(node) = node else {
                 return false;
@@ -2009,23 +1269,14 @@ async fn make(map: &dyn Map, vault: &Vault, made: &MadeNote) -> bool {
         }
         None => {
             let Ok(text) = notes_vault::read_note(vault, &made.path) else {
-                with(&vault.id, |known| {
-                    known.defer(&key);
-                });
                 return false;
             };
             // Nobody wrote in it: it may be gone with its editor.
             if made.blank.as_deref() == Some(content_of(text.as_bytes()).as_str())
                 || crate::notes_ipc::is_untouched(&made.id, &text)
             {
-                with(&vault.id, |known| {
-                    known.untouched_made.insert(made.id.clone());
-                });
                 return false;
             }
-            with(&vault.id, |known| {
-                known.untouched_made.remove(&made.id);
-            });
             json!({"kind": "add_entry", "entry_id": made.of, "text": text, "said": {
                 "title": made.title, "description": made.description, "tags": made.tags,
                 "captured": made.captured, "from_template": made.from_template,
@@ -2061,20 +1312,15 @@ async fn make(map: &dyn Map, vault: &Vault, made: &MadeNote) -> bool {
 /// Tell the node of the file at `rel` the title its heading gives it, where the
 /// node still has the one it goes over.
 async fn title(map: &dyn Map, vault: &Vault, rel: &str) -> bool {
-    let key = format!("title:{rel}");
     let text = notes_vault::read_note(vault, rel).ok();
     let heads = text.map(|text| heading(split_note(&text).1));
     let due = with(&vault.id, |known| {
-        let Some(node) = known.node(rel) else {
-            known.defer(&key);
-            return None;
-        };
+        let node = known.node(rel)?;
         let (id, title) = (node.id.clone(), node.title.clone());
         let what = known.following.get(rel)?.what.clone();
         if what.over != title || heads.as_ref() != Some(&what.title) {
             // Somebody named the note meanwhile, or the file has another text.
             known.following.remove(rel);
-            known.again.remove(&key);
             known.stirred = true;
             return None;
         }
@@ -2086,7 +1332,7 @@ async fn title(map: &dyn Map, vault: &Vault, rel: &str) -> bool {
     let said = json!({"kind": "set_fields", "node_id": node, "title": title});
     let done = edit(map, vault, &said).await;
     let taken = done.is_ok();
-    offered(vault, &key, done, |known| {
+    offered(vault, &format!("title:{rel}"), done, |known| {
         if known
             .following
             .get(rel)
@@ -2116,32 +1362,16 @@ async fn title(map: &dyn Map, vault: &Vault, rel: &str) -> bool {
 /// changed it and the drive has that version: each value only where the node
 /// still says what one of the blocks before it said.
 async fn block(map: &dyn Map, vault: &Vault, rel: &str) -> bool {
-    let key = format!("block:{rel}");
-    let let_go = |known: &mut Known| {
-        known.owed.remove(rel);
-        known.again.remove(&key);
-    };
+    let let_go = |known: &mut Known| drop(known.owed.remove(rel));
     let Ok(text) = notes_vault::read_note(vault, rel) else {
-        with(&vault.id, |known| {
-            known.defer(&key);
-        });
         return false;
     };
     let content = content_of(text.as_bytes());
     let (now, body) = split_note(&text);
     let due = with(&vault.id, |known| {
-        let Some(facts) = known.files.get(rel).cloned() else {
-            known.defer(&key);
-            return None;
-        };
+        let facts = known.files.get(rel)?.clone();
         let since = known.owed.get_mut(rel)?;
         if facts.content.as_ref() != Some(&content) {
-            // Keep fast polling while the drive uploads a fresh edit; once RETRY
-            // elapses without matching content, back off exponentially (waking as
-            // soon as `ask()` observes `files[rel]` change).
-            if since.at.elapsed() >= RETRY {
-                known.defer(&key);
-            }
             return None;
         }
         if facts.here {
@@ -2172,7 +1402,7 @@ async fn block(map: &dyn Map, vault: &Vault, rel: &str) -> bool {
             break;
         }
     }
-    offered(vault, &key, done, |known| {
+    offered(vault, &format!("block:{rel}"), done, |known| {
         // Changed again meanwhile: that is told next, over this one.
         match known.owed.get_mut(rel) {
             Some(since) if since.at != at => since.what.told = vec![now.to_owned()],
@@ -2218,14 +1448,9 @@ mod focus_due_tests {
     use std::sync::Arc;
 
     fn reset_focus() {
-        FOCUS_OBSERVED.store(false, Ordering::Release);
-        FOCUSED_WINDOWS
+        *FOCUS
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        *WOKE_AT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = FocusState::default();
     }
 
     fn test_vault(id: &str) -> Vault {
@@ -2242,1323 +1467,221 @@ mod focus_due_tests {
     }
 
     /// Unfocused idle vaults slow `graph.notes` polling from 3 s (`EVERY`) to 60 s
-    /// (`IDLE_EVERY`), keep 3 s while local edits or another focused window remain,
-    /// ignore historical placed `made` entries and backed-off retries, preserve
-    /// `rare` backoff, and become due immediately when focus returns.
+    /// (`IDLE_EVERY`), wake immediately when focus returns, keep 3 s during the
+    /// bounded [`FAST_WINDOW`] after local mutations, and always return to 60 s once
+    /// that window expires (even with untouched drafts, offline-deleted edits,
+    /// round-trip renames, or `rare` unavailability).
     #[test]
-    fn due_slows_unfocused_idle_vaults_and_wakes_immediately_on_focus() {
+    fn due_slows_unfocused_idle_vaults_and_bounds_fast_reconciliation() {
         reset_focus();
         let vault = test_vault("files-focus-due-test");
         assert!(crate::notes_files::is_files_vault(&vault));
         forget(&vault);
 
+        // Initial mount (`asked == None`) is always due immediately even when unfocused.
+        note_window_focus("main", true);
+        note_window_focus("main", false);
+        assert!(
+            due(&vault),
+            "initial unobserved poll must be immediately due"
+        );
+
+        // After first ask, unfocused idle vault slows to 60 s (`IDLE_EVERY`).
         with(&vault.id, |known| {
             known.asked = Some(Instant::now() - Duration::from_secs(10));
-            known.stirred = false;
-            // Historical placed `made` entry (`entry: Some(...)`) must NOT count as pending.
-            known.made.push(MadeNote {
-                id: "01JF0000000000000000000099".to_owned(),
-                path: "a.md".to_owned(),
-                title: "Alpha".to_owned(),
-                description: None,
-                tags: Vec::new(),
-                captured: false,
-                from_template: None,
-                from_template_id: None,
-                held: None,
-                blank: None,
-                of: Some("01JF0000000000000000000001".to_owned()),
-                entry: Some("01JF0000000000000000000001".to_owned()),
-                told: None,
-            });
         });
+        assert!(
+            !due(&vault),
+            "unfocused idle vault must wait until IDLE_EVERY (60 s)"
+        );
 
-        // Before any focus event is observed, keep foreground cadence.
-        assert!(due(&vault), "initial unobserved focus keeps 3 s cadence");
+        // At >= 60 s while still unfocused, it becomes due again.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(61));
+        });
+        assert!(due(&vault), "unfocused idle vault becomes due after 60 s");
 
-        // Focused main window -> due at 10 s (>= 3 s).
+        // Multi-window focus: focusing capture then blurring main stays foregrounded.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+        });
         note_window_focus("main", true);
-        assert!(due(&vault), "focused vault due after 10 s");
-
-        // Multi-window: focusing capture then blurring main stays foregrounded.
         note_window_focus("capture", true);
         note_window_focus("main", false);
         assert!(
             due(&vault),
             "remaining focused capture window keeps 3 s cadence"
         );
-
-        // Blurring the last focused window -> idle vault slows to 60 s.
         note_window_focus("capture", false);
         assert!(
             !due(&vault),
-            "unfocused idle vault must wait until IDLE_EVERY (60 s)"
+            "blurring last focused window returns idle vault to 60 s cadence"
         );
 
-        // Past 60 s -> due even unfocused.
+        // Returning focus after being idle wakes immediately even if < 3 s since last ask.
         with(&vault.id, |known| {
-            known.asked = Some(Instant::now() - Duration::from_secs(65));
-        });
-        assert!(
-            due(&vault),
-            "unfocused idle vault becomes due after IDLE_EVERY (60 s)"
-        );
-
-        // Unfocused with pending local heading change -> stays on 3 s cadence.
-        with(&vault.id, |known| {
-            known.asked = Some(Instant::now() - Duration::from_secs(10));
-            known.following.insert(
-                "a.md".to_owned(),
-                Since {
-                    what: Following {
-                        title: "Beta".to_owned(),
-                        over: "Alpha".to_owned(),
-                    },
-                    at: Instant::now() - Duration::from_secs(5),
-                },
-            );
-        });
-        assert!(
-            due(&vault),
-            "unfocused vault with pending local edit must stay on 3 s cadence"
-        );
-
-        // Backed-off retry on that heading must NOT keep the 3 s cadence active.
-        with(&vault.id, |known| {
-            known.again.insert(
-                "title:a.md".to_owned(),
-                Again {
-                    tries: 1,
-                    deferred: 0,
-                    at: Instant::now() + Duration::from_secs(30),
-                },
-            );
-        });
-        assert!(
-            !due(&vault),
-            "backed-off retry must not pin unfocused vault to 3 s cadence"
-        );
-
-        // Unplaced new note (`entry: None`) counts as pending -> stays on 3 s cadence.
-        with(&vault.id, |known| {
-            known.following.clear();
-            known.again.clear();
-            known.made.push(MadeNote {
-                id: "01JF0000000000000000000098".to_owned(),
-                path: "new.md".to_owned(),
-                title: "New".to_owned(),
-                description: None,
-                tags: Vec::new(),
-                captured: false,
-                from_template: None,
-                from_template_id: None,
-                held: None,
-                blank: None,
-                of: None,
-                entry: None,
-                told: None,
-            });
-        });
-        assert!(
-            due(&vault),
-            "unplaced new note keeps 3 s cadence while unfocused"
-        );
-
-        // Clear pending work, ask 1 s ago, then regain focus -> due immediately via WOKE_AT.
-        with(&vault.id, |known| {
-            known.made.retain(|m| m.entry.is_some());
             known.asked = Some(Instant::now() - Duration::from_secs(1));
         });
-        assert!(!due(&vault));
         note_window_focus("main", true);
         assert!(
             due(&vault),
-            "returning focus must make idle vault due immediately"
+            "focus return must trigger immediate catch-up refresh"
         );
 
-        // Rare (unavailable) vault keeps SELDOM (30 s) when focused or when pending
-        // local work exists, and slows to IDLE_EVERY (60 s) when unfocused and idle.
+        // Once asked after wake, focused vault settles to 3 s cadence.
         with(&vault.id, |known| {
-            known.rare = true;
-            known.asked = Some(Instant::now() - Duration::from_secs(35));
+            known.asked = Some(Instant::now());
         });
-        assert!(due(&vault), "focused rare vault due after SELDOM (30 s)");
+        assert!(
+            !due(&vault),
+            "freshly asked focused vault must wait EVERY (3 s)"
+        );
+
+        // Blur again and test bounded FAST_WINDOW for local edits while unfocused.
         note_window_focus("main", false);
-        assert!(
-            !due(&vault),
-            "unfocused idle rare vault slows to IDLE_EVERY (60 s)"
-        );
         with(&vault.id, |known| {
-            known.confirm_pending = CONFIRM_TRIES;
-        });
-        assert!(
-            due(&vault),
-            "unfocused rare vault with pending confirmation keeps SELDOM (30 s)"
-        );
-
-        // Unconfirmed graph edit (`confirm_pending > 0`) keeps healthy unfocused vault at 3 s
-        // until cleared.
-        with(&vault.id, |known| {
-            known.rare = false;
             known.asked = Some(Instant::now() - Duration::from_secs(10));
-        });
-        assert!(
-            due(&vault),
-            "unconfirmed edit keeps unfocused vault on 3 s cadence"
-        );
-        with(&vault.id, |known| {
-            known.confirm_pending = 0;
-        });
-        assert!(!due(&vault), "cleared confirmation returns to 60 s cadence");
-
-        // Untouched capture draft does not pin unfocused vault to 3 s, and body-only edits
-        // (via `saved()` or `read_anew()` with identical frontmatter block) wake it immediately.
-        let draft_id = "01JF0000000000000000000097".to_owned();
-        with(&vault.id, |known| {
-            known.made.push(MadeNote {
-                id: draft_id.clone(),
-                path: "capture.md".to_owned(),
-                title: "Capture".to_owned(),
-                description: None,
-                tags: Vec::new(),
-                captured: true,
-                from_template: None,
-                from_template_id: None,
-                held: None,
-                blank: Some("sha256:blank".to_owned()),
-                of: Some("01JF0000000000000000000002".to_owned()),
-                entry: None,
-                told: None,
-            });
-            known.untouched_made.insert(draft_id.clone());
-        });
-        assert!(
-            !due(&vault),
-            "untouched capture draft must not keep unfocused vault on 3 s cadence"
-        );
-        saved(&vault, "capture.md", "", "Typed body without heading\n");
-        assert!(
-            due(&vault),
-            "body-only save on untouched draft must restore 3 s cadence"
-        );
-
-        with(&vault.id, |known| {
-            known.untouched_made.insert(draft_id.clone());
+            known.fast_until = None;
         });
         assert!(!due(&vault));
+
+        // Body-only external edit (`before.block == now.block`, `before.content != now.content`)
+        // on an unplaced draft wakes fast polling; on an ordinary placed note it does not.
         let before = Filed {
             block: String::new(),
-            content: "sha256:blank".to_owned(),
+            content: "sha256:aaa".to_owned(),
             ..Filed::default()
         };
         let after = Filed {
             block: String::new(),
-            content: "sha256:edited".to_owned(),
+            content: "sha256:bbb".to_owned(),
             ..Filed::default()
         };
-        read_anew(&vault, "capture.md", &before, &after);
-        assert!(
-            due(&vault),
-            "external body-only content edit must clear untouched status and restore 3 s cadence"
-        );
-
-        // Chained rename (A -> B -> C) survives an intervening snapshot still reporting A,
-        // refuses to misassign a replacement entry Y at A to C, tracks original entry X
-        // from intermediate B to C, and clears all reservations once C arrives.
-        with(&vault.id, |known| {
-            known.made.retain(|m| m.entry.is_some());
-            known.untouched_made.clear();
-            known.stirred = false;
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&vault, "a.md", "b.md");
-        renamed(&vault, "b.md", "c.md");
-        with(&vault.id, |known| {
-            // Intervening snapshot #1: drive still reports A = X (not B yet).
-            let remote_live_1 = HashSet::from(["01JF0000000000000000000010".to_owned()]);
-            known.files.clear();
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live_1);
-            assert!(
-                known
-                    .left
-                    .get("b.md")
-                    .is_some_and(|s| s.contains("01JF0000000000000000000010")),
-                "intermediate reservation B must survive intervening snapshot still reporting A"
-            );
-
-            // Snapshot #2: replacement entry Y now occupies A while original X is at intermediate B.
-            known.files.clear();
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000099".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            assert_eq!(
-                known.files.get("a.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000099"),
-                "replacement entry Y at A must not be misassigned to C"
-            );
-            assert_eq!(
-                known.files.get("c.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000010"),
-                "follow_moves must track original entry X from intermediate B to C"
-            );
-            assert_eq!(known.moved.get("c.md").map(String::as_str), Some("b.md"));
-
-            // Final snapshot #3: C = X arrives -> move resolves and all reservations for X clear.
-            let remote_live_3 = HashSet::from([
-                "01JF0000000000000000000099".to_owned(),
-                "01JF0000000000000000000010".to_owned(),
-            ]);
-            known.files.clear();
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000099".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.files.insert(
-                "c.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live_3);
-            assert!(known.moved.is_empty());
-            assert!(known.moved_entries.is_empty());
-            assert!(known.left.is_empty());
-        });
-
-        // Reusing a departed path (`A:X, C:Y` -> `A->B`, `C->A`, `gone(A)`):
-        // snapshot `{A:X, C:Y}` must assign X (not Y!) to B.
-        let restart_dir =
-            std::env::temp_dir().join(format!("keeper-notes-restart-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&restart_dir);
-        let _ = std::fs::create_dir_all(&restart_dir);
-        let restart_vault = Vault {
-            id: "files-focus-restart-test".to_owned(),
-            name: "Restart".to_owned(),
-            root: restart_dir.clone(),
-            local_path: restart_dir.clone(),
-            config: notes_vault::VaultConfig::default(),
-            excludes: Arc::new(
-                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
-            ),
-        };
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.files.insert(
-                "c.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000020".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        renamed(&restart_vault, "c.md", "a.md");
-        gone(&restart_vault, "a.md");
-        with(&restart_vault.id, |known| {
-            known.files.clear();
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.files.insert(
-                "c.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000020".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            assert_eq!(
-                known.files.get("b.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000010"),
-                "reusing departed path A for C and deleting A must still map X (not Y) to B"
-            );
-        });
-
-        // Chained rename persists entry identities and intermediate reservations across restart:
-        // after `A -> B -> C`, persist (`keep_due`), `forget`, `load`, then snapshot `{A: Y, B: X}`.
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        renamed(&restart_vault, "b.md", "c.md");
-        keep_due(&restart_vault);
-        forget(&restart_vault);
-        load(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.clear();
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000099".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            assert_eq!(
-                known.files.get("a.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000099"),
-                "after restart, replacement entry Y at A must stay at A"
-            );
-            assert_eq!(
-                known.files.get("c.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000010"),
-                "after restart, original entry X at B must move to C"
-            );
-        });
-
-        // Upgrade from older KEPT_FILE without `moved_entries` or `left`: recovers move entry
-        // identity from cached destination facts on `load()`.
-        let legacy = json!({
-            "placed": true,
-            "files": {
-                "b.md": {
-                    "entry": "01JF0000000000000000000010",
-                    "here": true
-                }
-            },
-            "moved": { "b.md": "a.md" }
-        });
-        let _ = std::fs::create_dir_all(restart_vault.keeper_dir());
-        std::fs::write(
-            restart_vault.keeper_dir().join(KEPT_FILE),
-            serde_json::to_vec(&legacy).expect("json"),
-        )
-        .expect("write legacy kept");
-        forget(&restart_vault);
-        load(&restart_vault);
-        with(&restart_vault.id, |known| {
-            assert_eq!(
-                known.moved_entries.get("b.md").map(String::as_str),
-                Some("01JF0000000000000000000010"),
-                "legacy cache upgrade must recover pending move entry identity from cached destination"
-            );
-        });
-
-        // Legacy cache whose `files` was cleared during an outage (so no move entry identity can
-        // be verified): must reject unverified `{A: Y}` rather than misassigning Y to B.
-        let legacy_empty = json!({
-            "placed": false,
-            "files": {},
-            "moved": { "b.md": "a.md" }
-        });
-        std::fs::write(
-            restart_vault.keeper_dir().join(KEPT_FILE),
-            serde_json::to_vec(&legacy_empty).expect("json"),
-        )
-        .expect("write legacy empty kept");
-        forget(&restart_vault);
-        load(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000099".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            assert_eq!(
-                known.files.get("a.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000099"),
-                "unverified legacy move must not steal replacement entry Y from A"
-            );
-            assert!(
-                !known.files.contains_key("b.md"),
-                "unverified legacy move must not misassign Y to B"
-            );
-        });
-
-        // Returning to an intermediate path (`A -> B -> C -> B`) followed by drive confirming
-        // `{B: X}` must settle X and release both A and C reservations.
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000030".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        renamed(&restart_vault, "b.md", "c.md");
-        renamed(&restart_vault, "c.md", "b.md");
-        with(&restart_vault.id, |known| {
-            let remote_live = HashSet::from(["01JF0000000000000000000030".to_owned()]);
-            known.files.clear();
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000030".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert!(known.moved.is_empty());
-            assert!(known.moved_entries.is_empty());
-            assert!(
-                known.left.is_empty(),
-                "returning to intermediate path B and confirming B = X must release A and C"
-            );
-        });
-
-        // Rename followed by graph outage (clearing `files`) then `gone(B)` must still reserve
-        // BOTH A and B using the saved move identity in `moved_entries`.
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000040".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        with(&restart_vault.id, |known| {
-            // Simulate repeated `not_told` outage clearing `files` while `moved`/`moved_entries` remain.
-            known.files.clear();
-        });
-        gone(&restart_vault, "b.md");
-        let outage_reserved = names_in(&restart_vault, "");
-        assert!(
-            outage_reserved.contains(&"a.md".to_owned())
-                && outage_reserved.contains(&"b.md".to_owned()),
-            "gone(B) during graph outage must still reserve both A and B from moved_entries"
-        );
-
-        // Chained rename during graph outage (`A -> B -> C`, outage clears `files`, then `C -> B`):
-        // must update pending destination from C to B via `moved_entries` so recovering with `{B: X}`
-        // settles at B instead of moving X back to C.
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000050".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        renamed(&restart_vault, "b.md", "c.md");
-        with(&restart_vault.id, |known| {
-            known.files.clear();
-        });
-        renamed(&restart_vault, "c.md", "b.md");
-        with(&restart_vault.id, |known| {
-            assert_eq!(
-                known.moved.get("b.md").map(String::as_str),
-                Some("a.md"),
-                "chained rename during outage must retarget pending move to B"
-            );
-            assert!(
-                !known.moved.contains_key("c.md"),
-                "old destination C must be removed during outage retarget"
-            );
-            let remote_live = HashSet::from(["01JF0000000000000000000050".to_owned()]);
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000050".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert_eq!(
-                known.files.get("b.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000050"),
-                "recovering with B = X must keep X at B (not move back to C)"
-            );
-            assert!(!known.files.contains_key("c.md"));
-            assert!(known.moved.is_empty());
-            assert!(known.moved_entries.is_empty());
-            assert!(known.left.is_empty());
-        });
-
-        // Returning to an already-observed intermediate path (`A -> B -> C`, drive reports `{B: X}`
-        // so `moved = {C: B}`, then `C -> B` takes round-trip branch): must invalidate `mark` so
-        // next snapshot reconciles and clears `A` instead of leaving `A` reserved indefinitely.
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.mark = Some("m1".to_owned());
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000060".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        renamed(&restart_vault, "b.md", "c.md");
-        with(&restart_vault.id, |known| {
-            let remote_live = HashSet::from(["01JF0000000000000000000060".to_owned()]);
-            known.files.clear();
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000060".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert_eq!(known.moved.get("c.md").map(String::as_str), Some("b.md"));
-        });
-        renamed(&restart_vault, "c.md", "b.md");
-        with(&restart_vault.id, |known| {
-            assert!(
-                known.mark.is_none(),
-                "round-trip rename must invalidate mark to force reconciliation"
-            );
-            assert!(
-                !known.left.contains_key("a.md"),
-                "advancing drive to B = X must have already released obsolete reservation A"
-            );
-            assert!(
-                !known.left.contains_key("b.md"),
-                "round-trip C -> B must release current path B"
-            );
-            assert!(
-                known
-                    .left
-                    .get("c.md")
-                    .is_some_and(|entries| entries.contains("01JF0000000000000000000060")),
-                "round-trip C -> B must preserve departed path C until drive settles"
-            );
-            let live = HashSet::from(["01JF0000000000000000000060".to_owned()]);
-            known.follow_moves();
-            known.reconcile_left(&live);
-            assert!(
-                !known.left.contains_key("a.md") && !known.left.contains_key("b.md"),
-                "reconciling B = X must keep A and B released while retaining C for async write-back"
-            );
-            assert!(
-                known
-                    .left
-                    .get("c.md")
-                    .is_some_and(|entries| entries.contains("01JF0000000000000000000060")),
-                "reconciling B = X must retain C reservation until drive confirms settlement"
-            );
-        });
-
-        // Combined outage round-trip recovery when the drive advanced to `{C: X}`:
-        // (a) with subsequent rename `C -> B -> D`: `{C: X}` must move X to D.
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000070".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        renamed(&restart_vault, "b.md", "c.md");
-        with(&restart_vault.id, |known| {
-            let remote_live = HashSet::from(["01JF0000000000000000000070".to_owned()]);
-            known.files.clear();
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000070".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            // Outage clears `files` while `moved = {C: B}` and `moved_entries = {C: X}`.
-            known.files.clear();
-        });
-        renamed(&restart_vault, "c.md", "b.md");
-        renamed(&restart_vault, "b.md", "d.md");
-        with(&restart_vault.id, |known| {
-            let remote_live = HashSet::from(["01JF0000000000000000000070".to_owned()]);
-            known.files.insert(
-                "c.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000070".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert_eq!(
-                known.files.get("d.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000070"),
-                "round-trip C -> B -> D during outage with drive advancing to C = X must map X to D"
-            );
-            assert!(!known.files.contains_key("c.md"));
-            assert_eq!(known.moved.get("d.md").map(String::as_str), Some("c.md"));
-        });
-
-        // (b) without subsequent rename (`C -> B` only during outage, drive advances to `{C: X}`,
-        // then settles at `{B: X}`): `{C: X}` must map X back to B, then `{B: X}` clears all.
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000071".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        renamed(&restart_vault, "b.md", "c.md");
-        with(&restart_vault.id, |known| {
-            let remote_live = HashSet::from(["01JF0000000000000000000071".to_owned()]);
-            known.files.clear();
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000071".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            known.files.clear();
-        });
-        renamed(&restart_vault, "c.md", "b.md");
-        with(&restart_vault.id, |known| {
-            let remote_live = HashSet::from(["01JF0000000000000000000071".to_owned()]);
-            known.files.insert(
-                "c.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000071".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert_eq!(
-                known.files.get("b.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000071"),
-                "round-trip C -> B during outage with drive at C = X must map X back to B"
-            );
-            assert_eq!(known.moved.get("b.md").map(String::as_str), Some("c.md"));
-
-            // Drive catches up to `{B: X}`: clears move and all reservations.
-            known.files.clear();
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000071".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert!(known.moved.is_empty());
-            assert!(known.moved_entries.is_empty());
-            assert!(known.left.is_empty());
-        });
-
-        // Rename followed by deletion (`A -> B`, then `gone_many(B)`) preserves BOTH `A` and `B`
-        // across an intervening snapshot `{A: X}`, and clears both once `X` disappears from drive.
-        forget(&restart_vault);
-        with(&restart_vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000020".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&restart_vault, "a.md", "b.md");
-        gone_many(&restart_vault, &["b.md".to_owned()]);
-        // Intervening snapshot still reporting A = X: both A and B must remain reserved.
-        with(&restart_vault.id, |known| {
-            let remote_live = HashSet::from(["01JF0000000000000000000020".to_owned()]);
-            known.files.clear();
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000020".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-        });
-        let reserved = names_in(&restart_vault, "");
-        assert!(
-            reserved.contains(&"a.md".to_owned()) && reserved.contains(&"b.md".to_owned()),
-            "rename-then-delete must keep both A and B reserved while X still exists on drive"
-        );
-        // Confirmed deletion snapshot `{}`: X is gone from drive, so both reservations clear.
-        with(&restart_vault.id, |known| {
-            known.files.clear();
-            known.follow_moves();
-            known.reconcile_left(&HashSet::new());
-            assert!(
-                known.left.is_empty(),
-                "both A and B reservations must clear once X disappears from drive"
-            );
-        });
-        forget(&restart_vault);
-        let _ = std::fs::remove_dir_all(&restart_dir);
-
-        // Round-trip rename (C -> A after A -> B -> C) clears `moved` and releases `a.md`
-        // so the settled vault returns to 60 s cadence even if an intermediate reservation remains.
-        with(&vault.id, |known| {
-            known.moved.clear();
-            known.moved_entries.clear();
-            known.left.clear();
-            known.files.clear();
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&vault, "a.md", "b.md");
-        renamed(&vault, "b.md", "c.md");
-        renamed(&vault, "c.md", "a.md");
-        with(&vault.id, |known| {
-            known.stirred = false;
-            assert!(known.moved.is_empty(), "round-trip rename must clear moved");
-            assert!(
-                !known.left.contains_key("a.md"),
-                "round-trip rename must release original path from left"
-            );
-        });
+        read_anew(&vault, "placed.md", &before, &after);
         assert!(
             !due(&vault),
-            "settled vault after round-trip rename must return to 60 s cadence"
+            "body-only edit on placed note must not wake fast polling"
         );
-        // Snapshot `{A: X}` preserves retained round-trip identity and departed
-        // reservations (while keeping `moved` empty so idle cadence stays 60 s) so
-        // asynchronous drive write-back through `{C: X}` still recovers `A: X`;
-        // subsequent `{A: X}` after `{C: X}` settles and clears everything.
-        with(&vault.id, |known| {
-            let remote_live = HashSet::from(["01JF0000000000000000000010".to_owned()]);
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert!(known.moved.is_empty());
-            assert_eq!(
-                known.moved_entries.get("a.md").map(String::as_str),
-                Some("01JF0000000000000000000010")
-            );
-            assert!(known
-                .left
-                .get("c.md")
-                .is_some_and(|entries| entries.contains("01JF0000000000000000000010")));
-
-            // Async drive write-back visits `{C: X}` -> maps back to `a.md` with `moved[a.md] = c.md`.
-            known.files.clear();
-            known.files.insert(
-                "c.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert_eq!(
-                known.files.get("a.md").map(|f| f.entry.as_str()),
-                Some("01JF0000000000000000000010")
-            );
-            assert_eq!(known.moved.get("a.md").map(String::as_str), Some("c.md"));
-
-            // Final `{A: X}` settles the active `moved` edge and clears all reservations.
-            known.files.clear();
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: "01JF0000000000000000000010".to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            assert!(known.moved.is_empty());
-            assert!(known.moved_entries.is_empty());
-            assert!(known.left.is_empty());
-        });
-
-        // Missing draft file on disk gets bounded backoff in `weigh()` instead of clearing
-        // untouched status and pinning 3 s polling forever.
         with(&vault.id, |known| {
             known.made.push(MadeNote {
-                id: "01JF0000000000000000000096".to_owned(),
-                path: "missing-externally-deleted.md".to_owned(),
-                title: "Gone".to_owned(),
+                id: "01JF0000000000000000000090".to_owned(),
+                path: "draft.md".to_owned(),
+                title: "Draft".to_owned(),
                 description: None,
                 tags: Vec::new(),
                 captured: true,
                 from_template: None,
                 from_template_id: None,
                 held: None,
-                blank: Some("sha256:blank".to_owned()),
+                blank: Some("sha256:aaa".to_owned()),
                 of: None,
                 entry: None,
                 told: None,
             });
-            known.stirred = false;
         });
-        weigh(&vault);
+        read_anew(&vault, "draft.md", &before, &after);
         assert!(
-            !due(&vault),
-            "missing unplaced draft must back off rather than pin 3 s cadence"
+            due(&vault),
+            "body-only edit on unplaced draft must wake 3 s cadence"
         );
 
-        forget(&vault);
-        reset_focus();
-    }
-
-    /// A delayed in-flight full `graph.notes` snapshot started during outage recovery
-    /// before a round-trip rename (`C -> B`) must be rejected via `snap_gen` so it
-    /// cannot prematurely settle `{B: X}` and release `left[C]` before the drive
-    /// advances to `{C: X}`.
-    #[tokio::test]
-    async fn inflight_full_snapshot_rejected_after_round_trip_rename() {
-        struct DelayedMap {
-            started: Arc<tokio::sync::Notify>,
-            release: Arc<tokio::sync::Notify>,
-            replies: Arc<Mutex<std::collections::VecDeque<Value>>>,
-            delay_first: Arc<AtomicBool>,
-        }
-
-        impl Map for DelayedMap {
-            fn call(
-                &self,
-                operation: &'static str,
-                _input: Value,
-            ) -> BoxFuture<'_, Result<Value, CoreError>> {
-                assert_eq!(operation, "graph.notes");
-                let started = Arc::clone(&self.started);
-                let release = Arc::clone(&self.release);
-                let replies = Arc::clone(&self.replies);
-                let delay = self.delay_first.swap(false, Ordering::AcqRel);
-                Box::pin(async move {
-                    if delay {
-                        started.notify_one();
-                        release.notified().await;
-                    }
-                    let reply = replies
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pop_front()
-                        .expect("queued reply");
-                    Ok(reply)
-                })
-            }
-        }
-
-        let vault_dir = std::env::temp_dir().join(format!(
-            "keeper-notes-inflight-roundtrip-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&vault_dir);
-        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
-        let vault = Vault {
-            id: "files-inflight-roundtrip-test".to_owned(),
-            name: "Notes".to_owned(),
-            root: vault_dir.clone(),
-            local_path: vault_dir.clone(),
-            config: notes_vault::VaultConfig::default(),
-            excludes: Arc::new(
-                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
-            ),
-        };
-        forget(&vault);
-        placed_at(
-            &vault,
-            Place {
-                server: "s".to_owned(),
-                domain: "d".to_owned(),
-                drive: "main".to_owned(),
-            },
-        );
-
-        let entry_id = "01JF0000000000000000000081";
+        // Once FAST_WINDOW expires, even unresolved drafts/following/owed/moved/left
+        // cannot pin an unfocused vault to 3 s polling.
         with(&vault.id, |known| {
-            known.files.insert(
-                "a.md".to_owned(),
-                FileFacts {
-                    entry: entry_id.to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-        });
-        renamed(&vault, "a.md", "b.md");
-        renamed(&vault, "b.md", "c.md");
-        // Drive reports `{B: X}`, then an outage clears `files` and `mark`.
-        with(&vault.id, |known| {
-            let remote_live = HashSet::from([entry_id.to_owned()]);
-            known.files.clear();
-            known.files.insert(
-                "b.md".to_owned(),
-                FileFacts {
-                    entry: entry_id.to_owned(),
-                    here: true,
-                    ..FileFacts::default()
-                },
-            );
-            known.follow_moves();
-            known.reconcile_left(&remote_live);
-            known.files.clear();
-            known.mark = None;
-        });
-
-        let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
-            // 1. Stale in-flight full snapshot `{B: X}` read before `C -> B`.
-            json!({
-                "mark": "m1",
-                "unchanged": false,
-                "placed": true,
-                "notes": [{"path": "b.md", "entry": entry_id, "here": true}]
-            }),
-            // 2. Immediate fresh retry still returning `{B: X}` before async drive
-            // write-back advances to `{C: X}`.
-            json!({
-                "mark": "m2",
-                "unchanged": false,
-                "placed": true,
-                "notes": [{"path": "b.md", "entry": entry_id, "here": true}]
-            }),
-            // 3. Next snapshot `{C: X}` after drive processed earlier `B -> C`.
-            json!({
-                "mark": "m3",
-                "unchanged": false,
-                "placed": true,
-                "notes": [{"path": "c.md", "entry": entry_id, "here": true}]
-            }),
-            // 4. Final snapshot `{B: X}` after drive catches up to `C -> B`.
-            json!({
-                "mark": "m4",
-                "unchanged": false,
-                "placed": true,
-                "notes": [{"path": "b.md", "entry": entry_id, "here": true}]
-            }),
-        ])));
-        let map = Arc::new(DelayedMap {
-            started: Arc::clone(&started),
-            release: Arc::clone(&release),
-            replies,
-            delay_first: Arc::new(AtomicBool::new(true)),
-        });
-
-        let ask_vault = vault.clone();
-        let ask_map = Arc::clone(&map);
-        let first_ask = tokio::spawn(async move {
-            ask(ask_map.as_ref(), &ask_vault).await;
-        });
-        started.notified().await;
-
-        // While the stale full `{B: X}` read is in flight, user renames `C -> B`.
-        renamed(&vault, "c.md", "b.md");
-        release.notify_one();
-        first_ask.await.expect("first ask finished");
-
-        // Stale `{B: X}` reply must have been rejected: `left[C]` and `moved_entries[B]`
-        // remain intact, and `asked` is cleared so the next tick immediately re-asks.
-        with(&vault.id, |known| {
-            assert!(
-                known
-                    .left
-                    .get("c.md")
-                    .is_some_and(|entries| entries.contains(entry_id)),
-                "stale full reply must not release c.md reservation"
-            );
-            assert_eq!(
-                known.moved_entries.get("b.md").map(String::as_str),
-                Some(entry_id),
-                "stale full reply must not drop retained round-trip identity"
-            );
-            assert!(
-                known.asked.is_none(),
-                "rejected superseded ask must clear asked for immediate refresh"
-            );
-        });
-
-        // Immediate fresh retry returning `{B: X}` before async drive write-back
-        // advances to `{C: X}` must preserve `moved_entries[B]` and `left[C]`
-        // (without activating `moved` / 3 s polling).
-        ask(map.as_ref(), &vault).await;
-        with(&vault.id, |known| {
-            assert!(
-                known.moved.is_empty(),
-                "fresh {{B: X}} retry after round-trip must not reactivate moved"
-            );
-            assert_eq!(
-                known.moved_entries.get("b.md").map(String::as_str),
-                Some(entry_id),
-                "fresh {{B: X}} retry must preserve round-trip identity until drive advances"
-            );
-            assert!(
-                known
-                    .left
-                    .get("c.md")
-                    .is_some_and(|entries| entries.contains(entry_id)),
-                "fresh {{B: X}} retry must preserve c.md reservation for subsequent {{C: X}}"
-            );
-        });
-
-        // Fresh snapshot `{C: X}` recovers X at B with pending move `B <- C`.
-        ask(map.as_ref(), &vault).await;
-        with(&vault.id, |known| {
-            assert_eq!(
-                known.files.get("b.md").map(|f| f.entry.as_str()),
-                Some(entry_id),
-                "post-rejection snapshot {{C: X}} must map X back to b.md"
-            );
-            assert_eq!(known.moved.get("b.md").map(String::as_str), Some("c.md"));
-        });
-
-        // Final snapshot `{B: X}` settles cleanly and drops all reservations.
-        ask(map.as_ref(), &vault).await;
-        with(&vault.id, |known| {
-            assert!(known.moved.is_empty());
-            assert!(known.moved_entries.is_empty());
-            assert!(known.left.is_empty());
-        });
-
-        forget(&vault);
-        let _ = std::fs::remove_dir_all(&vault_dir);
-    }
-
-    /// Persisted `following` and `owed` edits whose files and graph entries vanished
-    /// offline must back off exponentially in `settle()` rather than pinning an
-    /// unfocused vault to 3 s polling forever.
-    #[tokio::test]
-    async fn unresolved_following_and_owed_back_off_instead_of_pinning_idle_cadence() {
-        struct UnusedMap;
-        impl Map for UnusedMap {
-            fn call(
-                &self,
-                operation: &'static str,
-                _input: Value,
-            ) -> BoxFuture<'_, Result<Value, CoreError>> {
-                panic!("unexpected graph call {operation} for missing file/entry");
-            }
-        }
-
-        reset_focus();
-        let vault_dir = std::env::temp_dir().join(format!(
-            "keeper-notes-offline-delete-backoff-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&vault_dir);
-        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
-        let vault = Vault {
-            id: "files-offline-delete-backoff-test".to_owned(),
-            name: "Notes".to_owned(),
-            root: vault_dir.clone(),
-            local_path: vault_dir.clone(),
-            config: notes_vault::VaultConfig::default(),
-            excludes: Arc::new(
-                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
-            ),
-        };
-        forget(&vault);
-        note_window_focus("main", true);
-        note_window_focus("main", false);
-
-        let past = Instant::now() - Duration::from_secs(10);
-        with(&vault.id, |known| {
-            known.asked = Some(past);
-            known.stirred = false;
             known.following.insert(
-                "gone-title.md".to_owned(),
+                "deleted-offline.md".to_owned(),
                 Since {
                     what: Following {
-                        title: "Renamed".to_owned(),
+                        title: "New".to_owned(),
                         over: "Old".to_owned(),
                     },
-                    at: past,
+                    at: Instant::now() - Duration::from_secs(60),
                 },
             );
             known.owed.insert(
-                "gone-block.md".to_owned(),
+                "deleted-offline.md".to_owned(),
                 Since {
                     what: Owed {
                         told: vec!["---\ntitle: Old\n---\n".to_owned()],
-                        ours: Some("---\ntitle: New\n---\n".to_owned()),
+                        ours: None,
                     },
-                    at: past,
+                    at: Instant::now() - Duration::from_secs(60),
                 },
             );
+            known.moved.insert("b.md".to_owned(), "a.md".to_owned());
+            known.left.insert("a.md".to_owned());
+            known.fast_until = Some(Instant::now() - Duration::from_secs(1));
         });
-
-        let paths = pending_paths(&vault);
-        assert!(paths.contains(&"gone-title.md".to_owned()));
-        assert!(paths.contains(&"gone-block.md".to_owned()));
-        assert!(
-            due(&vault),
-            "before settle runs, unresolved edits are initially due"
-        );
-
-        assert!(!settle(&UnusedMap, &vault).await);
         assert!(
             !due(&vault),
-            "after settle defers missing title/block work, unfocused vault must return to 60 s cadence"
+            "expired FAST_WINDOW must always return unfocused vault to 60 s idle cadence"
+        );
+
+        // `rare` (unavailable graph) keeps SELDOM (30 s) when focused or fast_active,
+        // and slows to IDLE_EVERY (60 s) when unfocused and idle (and does not burst on focus).
+        with(&vault.id, |known| {
+            known.rare = true;
+            known.asked = Some(Instant::now() - Duration::from_secs(35));
+            known.fast_until = None;
+        });
+        assert!(
+            !due(&vault),
+            "unfocused idle rare vault must wait IDLE_EVERY (60 s)"
         );
         with(&vault.id, |known| {
-            let title_again = known
-                .again
-                .get("title:gone-title.md")
-                .expect("title backoff");
-            let block_again = known
-                .again
-                .get("block:gone-block.md")
-                .expect("block backoff");
-            assert_eq!((title_again.tries, title_again.deferred), (0, 1));
-            assert_eq!((block_again.tries, block_again.deferred), (0, 1));
+            known.bump_fast();
         });
+        assert!(
+            due(&vault),
+            "unfocused rare vault with active FAST_WINDOW keeps SELDOM (30 s) bound"
+        );
+        with(&vault.id, |known| {
+            known.fast_until = None;
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+        });
+        note_window_focus("main", true);
+        assert!(
+            !due(&vault),
+            "focus return must not bypass SELDOM backoff while graph is rare"
+        );
 
         forget(&vault);
         reset_focus();
-        let _ = std::fs::remove_dir_all(&vault_dir);
     }
 
-    /// A readable, non-blank draft waiting for its drive upload (`made.of == None`)
-    /// stays on 3 s polling during the initial [`RETRY`] grace period, backs off
-    /// exponentially when the upload stalls, and wakes immediately on a local edit
-    /// or when the drive entry arrives in `ask()`.
+    /// Repeated retryable graph failures (e.g. `storage_unavailable`, which keeps
+    /// `rare == false`) must NOT extend `fast_until` or pin an unfocused vault with
+    /// an unbound draft to 3 s polling past [`FAST_WINDOW`].
     #[tokio::test]
-    async fn stalled_upload_draft_backs_off_after_grace_and_wakes_on_edit_or_drive() {
-        struct DriveArrivesMap {
-            entry_id: String,
-            content: String,
-        }
-
-        impl Map for DriveArrivesMap {
+    async fn retryable_graph_failures_do_not_bypass_fast_window_bound() {
+        struct RetryableFailMap;
+        impl Map for RetryableFailMap {
             fn call(
                 &self,
                 operation: &'static str,
                 _input: Value,
             ) -> BoxFuture<'_, Result<Value, CoreError>> {
                 assert_eq!(operation, "graph.notes");
-                let entry = self.entry_id.clone();
-                let content = self.content.clone();
-                Box::pin(async move {
-                    Ok(json!({
-                        "mark": "m-arrived",
-                        "unchanged": false,
-                        "placed": true,
-                        "notes": [{
-                            "path": "draft.md",
-                            "entry": entry,
-                            "content": content,
-                            "here": true
-                        }]
-                    }))
+                Box::pin(async {
+                    Err(CoreError {
+                        code: "UNAVAILABLE".to_owned(),
+                        reason: "storage_unavailable".to_owned(),
+                        message: "temporary storage error".to_owned(),
+                        retryable: true,
+                    })
                 })
             }
         }
 
         reset_focus();
         let vault_dir = std::env::temp_dir().join(format!(
-            "keeper-notes-stalled-upload-{}",
+            "keeper-notes-retryable-fail-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&vault_dir);
         std::fs::create_dir_all(&vault_dir).expect("create vault dir");
         let vault = Vault {
-            id: "files-stalled-upload-test".to_owned(),
+            id: "files-retryable-fail-test".to_owned(),
             name: "Notes".to_owned(),
             root: vault_dir.clone(),
             local_path: vault_dir.clone(),
@@ -3579,226 +1702,56 @@ mod focus_due_tests {
         note_window_focus("main", true);
         note_window_focus("main", false);
 
-        let draft_text = "# Real draft content\n";
-        std::fs::write(vault_dir.join("draft.md"), draft_text).expect("write draft");
-        let made_id = "01JF0000000000000000000090";
+        std::fs::write(vault_dir.join("draft.md"), "# Stalled draft\n").expect("write draft");
         made(
             &vault,
             MadeNote {
-                id: made_id.to_owned(),
+                id: "01JF0000000000000000000097".to_owned(),
                 path: "draft.md".to_owned(),
-                title: "Real draft content".to_owned(),
+                title: "Stalled draft".to_owned(),
                 description: None,
                 tags: Vec::new(),
                 captured: true,
                 from_template: None,
                 from_template_id: None,
-                held: Some(content_of(draft_text.as_bytes())),
+                held: None,
                 blank: Some("sha256:blank".to_owned()),
                 of: None,
                 entry: None,
                 told: None,
             },
         );
-        made_is(&vault, made_id, true);
+        made_is(&vault, "01JF0000000000000000000097", true);
 
-        // Within the RETRY grace period, unfocused polling stays fast (3 s).
+        // Simulate repeated retryable `storage_unavailable` failures.
+        for _ in 0..5 {
+            ask(&RetryableFailMap, &vault).await;
+        }
         with(&vault.id, |known| {
-            known.asked = Some(Instant::now() - Duration::from_secs(10));
-            known.stirred = false;
-        });
-        weigh(&vault);
-        assert!(
-            due(&vault),
-            "fresh non-blank draft within grace period must stay on 3 s cadence"
-        );
-
-        // Once RETRY elapses without the drive uploading the file, `weigh()` backs off.
-        with(&vault.id, |known| {
-            known.made_since.insert(
-                made_id.to_owned(),
-                Instant::now() - RETRY - Duration::from_secs(5),
+            assert!(
+                !known.rare,
+                "retryable storage_unavailable must leave rare == false"
             );
-            known.stirred = false;
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+            // Simulate FAST_WINDOW elapsing while retryable errors continue.
+            known.fast_until = Some(Instant::now() - Duration::from_secs(1));
         });
-        weigh(&vault);
         assert!(
             !due(&vault),
-            "stalled draft upload past grace period must back off to 60 s idle cadence"
+            "unfocused vault with unbound draft must return to 60 s cadence after FAST_WINDOW even under retryable failures"
         );
+        // Another retryable failure after FAST_WINDOW must not re-arm fast polling.
+        ask(&RetryableFailMap, &vault).await;
         with(&vault.id, |known| {
-            let again = known
-                .again
-                .get(&format!("make:{made_id}"))
-                .expect("stalled upload backoff");
-            assert_eq!((again.tries, again.deferred), (0, 1));
-        });
-
-        // A local edit immediately wakes the draft back to 3 s cadence.
-        let edited_text = "# Updated draft content\n";
-        std::fs::write(vault_dir.join("draft.md"), edited_text).expect("update draft");
-        saved(&vault, "draft.md", draft_text, edited_text);
-        with(&vault.id, |known| {
-            known.stirred = false;
-        });
-        assert!(
-            due(&vault),
-            "local edit must immediately wake a backed-off draft"
-        );
-
-        // Stall again, then have the drive upload arrive in `ask()`: must wake and bind `of`.
-        with(&vault.id, |known| {
-            known.made[0].held = Some(content_of(edited_text.as_bytes()));
-            known.made_since.insert(
-                made_id.to_owned(),
-                Instant::now() - RETRY - Duration::from_secs(5),
-            );
-            known.stirred = false;
-        });
-        weigh(&vault);
-        assert!(!due(&vault));
-
-        let entry_id = "01JF0000000000000000000091";
-        let map = DriveArrivesMap {
-            entry_id: entry_id.to_owned(),
-            content: content_of(edited_text.as_bytes()),
-        };
-        ask(&map, &vault).await;
-        with(&vault.id, |known| {
-            assert_eq!(known.made[0].of.as_deref(), Some(entry_id));
-            assert!(
-                !known.again.contains_key(&format!("make:{made_id}")),
-                "drive entry arrival must clear stalled-upload backoff"
-            );
             known.asked = Some(Instant::now() - Duration::from_secs(10));
-            known.stirred = false;
         });
         assert!(
-            due(&vault),
-            "bound draft ready for add_entry must immediately resume 3 s cadence"
+            !due(&vault),
+            "retryable graph failure must not re-arm fast_until"
         );
 
         forget(&vault);
         reset_focus();
-        let _ = std::fs::remove_dir_all(&vault_dir);
-    }
-
-    /// In-progress `write_bare()` creations (`creating`) and concurrent notes created
-    /// after `cold_pending_snapshot()` must never be erased by cold-start deletion
-    /// reconciliation or `gone_many()`.
-    #[test]
-    fn in_progress_creation_and_concurrent_writes_survive_cold_reconcile() {
-        let vault_dir = std::env::temp_dir().join(format!(
-            "keeper-notes-cold-create-race-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&vault_dir);
-        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
-        let vault = Vault {
-            id: "files-cold-create-race-test".to_owned(),
-            name: "Notes".to_owned(),
-            root: vault_dir.clone(),
-            local_path: vault_dir.clone(),
-            config: notes_vault::VaultConfig::default(),
-            excludes: Arc::new(
-                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
-            ),
-        };
-        forget(&vault);
-
-        // 1. Seed a persisted offline-deleted draft `old_id` at `reused.md`, plus an
-        // in-progress creation `inflight_id` at `creating.md` (before its file hits disk).
-        let old_id = "01JF0000000000000000000092";
-        let inflight_id = "01JF0000000000000000000093";
-        let concurrent_id = "01JF0000000000000000000094";
-        with(&vault.id, |known| {
-            known.made.push(MadeNote {
-                id: old_id.to_owned(),
-                path: "reused.md".to_owned(),
-                title: "Deleted Offline".to_owned(),
-                description: None,
-                tags: Vec::new(),
-                captured: false,
-                from_template: None,
-                from_template_id: None,
-                held: None,
-                blank: None,
-                of: None,
-                entry: None,
-                told: None,
-            });
-        });
-        made(
-            &vault,
-            MadeNote {
-                id: inflight_id.to_owned(),
-                path: "creating.md".to_owned(),
-                title: "In-flight Create".to_owned(),
-                description: Some("Must survive".to_owned()),
-                tags: vec!["important".to_owned()],
-                captured: false,
-                from_template: None,
-                from_template_id: None,
-                held: None,
-                blank: None,
-                of: None,
-                entry: None,
-                told: None,
-            },
-        );
-
-        let snapshot = cold_pending_snapshot(&vault);
-        assert!(
-            !snapshot.paths().contains(&"creating.md".to_owned()),
-            "in-progress creation must be excluded from cold_pending_snapshot"
-        );
-        assert!(snapshot.paths().contains(&"reused.md".to_owned()));
-
-        // 2. Before `reconcile_cold_missing` lands, a concurrent creation registers a
-        // brand-new note `concurrent_id` at `reused.md`.
-        made(
-            &vault,
-            MadeNote {
-                id: concurrent_id.to_owned(),
-                path: "reused.md".to_owned(),
-                title: "Brand New".to_owned(),
-                description: None,
-                tags: vec!["fresh".to_owned()],
-                captured: false,
-                from_template: None,
-                from_template_id: None,
-                held: None,
-                blank: None,
-                of: None,
-                entry: None,
-                told: None,
-            },
-        );
-        made_is(&vault, concurrent_id, true);
-
-        // Even if `reused.md` and `creating.md` were observed missing, reconcile only
-        // removes `old_id` and preserves both `inflight_id` and `concurrent_id`.
-        let missing = HashSet::from(["reused.md".to_owned(), "creating.md".to_owned()]);
-        reconcile_cold_missing(&vault, &snapshot, &missing);
-        gone_many(&vault, &["creating.md".to_owned()]);
-
-        with(&vault.id, |known| {
-            assert!(
-                !known.made.iter().any(|m| m.id == old_id),
-                "stale offline-deleted draft must be removed"
-            );
-            assert!(
-                known.made.iter().any(|m| m.id == inflight_id),
-                "in-progress write_bare creation must survive cold reconcile and gone_many"
-            );
-            assert!(
-                known.made.iter().any(|m| m.id == concurrent_id),
-                "concurrent post-snapshot creation at same path must survive cold reconcile"
-            );
-        });
-
-        made_is(&vault, inflight_id, true);
-        forget(&vault);
         let _ = std::fs::remove_dir_all(&vault_dir);
     }
 }

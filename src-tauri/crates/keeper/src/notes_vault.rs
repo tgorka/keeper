@@ -1246,14 +1246,13 @@ async fn read_vault(
     state: &mut ReconcilerState,
     progress: &watch::Sender<NoteIndexProgressVm>,
 ) -> u32 {
-    let cold_pending = crate::notes_nodes::cold_pending_snapshot(vault);
     let (cached, mut kept) = load_cache(vault);
     let inodes: HashMap<u64, IndexEntry> = cached
         .iter()
         .filter(|entry| entry.ino != 0)
         .map(|entry| (entry.ino, entry.clone()))
         .collect();
-    let (seen, walk_ok) = {
+    let seen = {
         let vault = vault.clone();
         // The walk is `read_dir` plus one `lstat` per entry — blocking IO, so it
         // belongs on the blocking pool and not on a runtime worker.
@@ -1265,10 +1264,10 @@ async fn read_vault(
         })
         .await
         {
-            Ok(seen) => (seen, true),
+            Ok(seen) => seen,
             Err(error) => {
                 tracing::warn!(%error, "notes: the vault walk failed; leaving the index empty");
-                (Vec::new(), false)
+                Vec::new()
             }
         }
     };
@@ -1297,6 +1296,7 @@ async fn read_vault(
             crate::notes_nodes::renamed(vault, &from.path, &entry.path);
         }
     }
+    crate::notes_nodes::keep_due(vault);
     let adopt = plan
         .adopt
         .into_iter()
@@ -1306,25 +1306,6 @@ async fn read_vault(
         .chain(parsed)
         .map(|(entry, filed)| (entry.path.clone(), (entry, filed)))
         .collect();
-    // Reconcile persisted pending edits/moves/drafts whose files were deleted offline
-    // while keeper was stopped (confirmed `NotFound` only, after rename detection,
-    // validated against the pre-scan `cold_pending` snapshot so concurrent creations
-    // or edits during startup are never erased).
-    if walk_ok && std::fs::read_dir(&vault.root).is_ok() {
-        let mut missing = HashSet::new();
-        for rel in cold_pending.paths() {
-            if !state.filed.contains_key(rel)
-                && contained(vault, rel).ok().is_some_and(|path| {
-                    std::fs::symlink_metadata(path)
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                })
-            {
-                missing.insert(rel.clone());
-            }
-        }
-        crate::notes_nodes::reconcile_cold_missing(vault, &cold_pending, &missing);
-    }
-    crate::notes_nodes::keep_due(vault);
     crate::notes_nodes::take_stirred(vault);
     state.entries = state
         .filed
@@ -1431,8 +1412,6 @@ async fn apply_batch(
         .filter(|rel| !vault.join(rel).exists())
         .filter_map(|rel| state.filed.get(rel).cloned())
         .collect();
-    let mut removed_paths: Vec<String> = Vec::new();
-    let mut renamed_from: HashSet<String> = HashSet::new();
     for rel in batch {
         // Attachments and other vault files are not notes. They still sync; they
         // are simply not index entries.
@@ -1460,11 +1439,7 @@ async fn apply_batch(
                     Some((_, before)) => {
                         crate::notes_nodes::read_anew(vault, rel, before, &filed);
                     }
-                    None => {
-                        if let Some(from_path) = followed(vault, state, &left, &own, &filed) {
-                            renamed_from.insert(from_path);
-                        }
-                    }
+                    None => followed(vault, state, &left, &own, &filed),
                 }
                 let entry = laid(vault, &own, &filed);
                 state.filed.insert(rel.clone(), (own, filed));
@@ -1476,33 +1451,14 @@ async fn apply_batch(
                 changed = true;
             }
             // Gone, or replaced by something that is not a regular file.
-            meta_res => {
+            _ => {
                 if let Some(entry) = state.entries.get(rel) {
                     changes.push(SearchChange::Remove(entry.id.clone()));
                 }
-                if remove(state, rel) {
-                    if matches!(meta_res, Err(ref error) if error.kind() == std::io::ErrorKind::NotFound)
-                    {
-                        removed_paths.push(rel.clone());
-                    }
-                    changed = true;
-                }
+                changed |= remove(state, rel);
             }
         }
     }
-    // Reconcile confirmed external deletions (`NotFound` only, never transient I/O or
-    // permission errors) after rename detection finishes for the batch, flushing cache once.
-    let confirmed_removed: Vec<String> = removed_paths
-        .into_iter()
-        .filter(|rel| {
-            !renamed_from.contains(rel)
-                && matches!(
-                    std::fs::symlink_metadata(vault.join(rel)),
-                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
-                )
-        })
-        .collect();
-    crate::notes_nodes::gone_many(vault, &confirmed_removed);
     if !changed {
         return changes;
     }
@@ -1536,15 +1492,13 @@ fn followed(
     left: &[(IndexEntry, Filed)],
     own: &IndexEntry,
     filed: &Filed,
-) -> Option<String> {
+) {
     let from = state.filed.values().chain(left).find(|(was, held)| {
         same_file((was, held), (own, filed)) && !vault.join(&was.path).exists()
     });
     if let Some((from, _)) = from {
         crate::notes_nodes::renamed(vault, &from.path, &own.path);
-        return Some(from.path.clone());
     }
-    None
 }
 
 /// Lay every entry out by what is known of the nodes now, and look again at each
