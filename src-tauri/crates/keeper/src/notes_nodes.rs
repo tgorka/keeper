@@ -422,12 +422,12 @@ impl Known {
     /// `from` never misassigns the wrong entry to `to`, and follows intermediate
     /// paths in chained renames (`A -> B -> C`) by entry identity.
     fn follow_moves(&mut self) {
-        let pending_entries = std::mem::take(&mut self.moved_entries);
+        let mut pending_entries = std::mem::take(&mut self.moved_entries);
         // Pass 1: extract all matched source facts before inserting destinations so
         // overlapping moves (e.g. `A -> B` and `C -> A`) are independent of HashMap order.
         let mut extracted: Vec<(String, String, String, FileFacts)> = Vec::new();
         for (to, from) in std::mem::take(&mut self.moved) {
-            let Some(expected) = pending_entries.get(&to).cloned() else {
+            let Some(expected) = pending_entries.remove(&to) else {
                 // Legacy move with no recorded entry identity (e.g. cached `files` was
                 // cleared during a graph outage): reject unverified source matches rather
                 // than misassigning an unrelated replacement entry at `from`.
@@ -453,6 +453,32 @@ impl Known {
                     extracted.push((to, from, expected, facts));
                     continue;
                 }
+            }
+            let mid = self.files.iter().find_map(|(rel, facts)| {
+                (facts.entry == expected
+                    && self
+                        .left
+                        .get(rel)
+                        .is_some_and(|entries| entries.contains(&expected)))
+                .then(|| rel.clone())
+            });
+            if let Some(mid) = mid {
+                if let Some(facts) = self.files.remove(&mid) {
+                    extracted.push((to, mid, expected, facts));
+                }
+            }
+        }
+        // Reconcile retained round-trip identities (entries left in `moved_entries` without a
+        // `moved` edge after returning to `to`, e.g. `C -> B` where the drive briefly advanced
+        // to `{C: X}` before observing `C -> B`).
+        for (to, expected) in pending_entries {
+            if self
+                .files
+                .get(&to)
+                .is_some_and(|facts| facts.entry == expected)
+            {
+                self.release_left(&to, &expected);
+                continue;
             }
             let mid = self.files.iter().find_map(|(rel, facts)| {
                 (facts.entry == expected
@@ -783,7 +809,10 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
                 .remove(from)
                 .or_else(|| facts.as_ref().map(|f| f.entry.clone()));
             if let Some(entry_id) = entry_id {
-                let replaced_files = facts.and_then(|f| known.files.insert(to.to_owned(), f));
+                let replaced_files = match facts {
+                    Some(f) => known.files.insert(to.to_owned(), f),
+                    None => known.files.remove(to),
+                };
                 let replaced_moved = known.moved_entries.remove(to);
                 if replaced_files.is_some() || replaced_moved.is_some() {
                     if let Some(replaced_entry) =
@@ -797,21 +826,14 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
                     Some(first) if first == to => {
                         // Round-trip back to the drive's last-known path for `entry_id`
                         // (e.g. `A -> B -> A`, or `A -> B -> C` after drive saw `B` then `C -> B`).
-                        // Release `to`; if an outage cleared `files`, retain `moved_entries[to]`
-                        // until a fresh snapshot confirms its location so a subsequent rename
-                        // before recovery (`B -> D`) keeps `entry_id`. If older departed
-                        // reservations remain (e.g. `A`), invalidate `mark` to force reconciliation.
+                        // Release `to`, reserve departed `from` (`C`) in case the drive briefly
+                        // processed `from` before observing `from -> to`, and retain
+                        // `moved_entries[to]` until a fresh snapshot confirms `to` (without
+                        // adding `to` to `moved`, so idle cadence stays 60 s).
                         known.release_left(to, &entry_id);
-                        if !known.files.contains_key(to) {
-                            known.moved_entries.insert(to.to_owned(), entry_id.clone());
-                        }
-                        if known
-                            .left
-                            .values()
-                            .any(|entries| entries.contains(&entry_id))
-                        {
-                            known.mark = None;
-                        }
+                        known.reserve_left(from, entry_id.clone());
+                        known.moved_entries.insert(to.to_owned(), entry_id);
+                        known.mark = None;
                     }
                     Some(first) => {
                         // Chained move (A -> B -> C, or return to intermediate A -> B -> C -> B):
@@ -1123,7 +1145,8 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
         });
         return;
     };
-    let mut mark = with(&vault.id, |known| known.mark.clone());
+    let sent_mark = with(&vault.id, |known| known.mark.clone());
+    let mut mark = sent_mark.clone();
     let mut first: Option<String> = None;
     let mut after: Option<String> = None;
     let mut files = BTreeMap::new();
@@ -1171,6 +1194,12 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
         }
         (known.nowhere, known.unmapped) = (0, 0);
         if told.unchanged {
+            // If `mark` was invalidated while this request was in flight (e.g. by a
+            // concurrent `gone()` or round-trip rename), do not restore the stale mark
+            // or release reservations against it; the next `ask()` fetches full state.
+            if known.mark != sent_mark {
+                return false;
+            }
             known.mark = Some(told.mark);
             let moved = known.placed != told.placed;
             known.placed = told.placed;
@@ -2446,8 +2475,8 @@ mod focus_due_tests {
             );
         });
 
-        // Combined outage round-trip + subsequent rename (`A -> B -> C`, drive sees `{B: X}`,
-        // outage clears `files`, `C -> B`, `B -> D`, recovery `{B: X}`): X must move to D.
+        // Combined outage round-trip recovery when the drive advanced to `{C: X}`:
+        // (a) with subsequent rename `C -> B -> D`: `{C: X}` must move X to D.
         forget(&restart_vault);
         with(&restart_vault.id, |known| {
             known.files.insert(
@@ -2482,7 +2511,7 @@ mod focus_due_tests {
         with(&restart_vault.id, |known| {
             let remote_live = HashSet::from(["01JF0000000000000000000070".to_owned()]);
             known.files.insert(
-                "b.md".to_owned(),
+                "c.md".to_owned(),
                 FileFacts {
                     entry: "01JF0000000000000000000070".to_owned(),
                     here: true,
@@ -2494,10 +2523,77 @@ mod focus_due_tests {
             assert_eq!(
                 known.files.get("d.md").map(|f| f.entry.as_str()),
                 Some("01JF0000000000000000000070"),
-                "round-trip C -> B during outage followed by B -> D must keep X mapped to D"
+                "round-trip C -> B -> D during outage with drive advancing to C = X must map X to D"
             );
-            assert!(!known.files.contains_key("b.md"));
-            assert_eq!(known.moved.get("d.md").map(String::as_str), Some("b.md"));
+            assert!(!known.files.contains_key("c.md"));
+            assert_eq!(known.moved.get("d.md").map(String::as_str), Some("c.md"));
+        });
+
+        // (b) without subsequent rename (`C -> B` only during outage, drive advances to `{C: X}`,
+        // then settles at `{B: X}`): `{C: X}` must map X back to B, then `{B: X}` clears all.
+        forget(&restart_vault);
+        with(&restart_vault.id, |known| {
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000071".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+        });
+        renamed(&restart_vault, "a.md", "b.md");
+        renamed(&restart_vault, "b.md", "c.md");
+        with(&restart_vault.id, |known| {
+            let remote_live = HashSet::from(["01JF0000000000000000000071".to_owned()]);
+            known.files.clear();
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000071".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            known.files.clear();
+        });
+        renamed(&restart_vault, "c.md", "b.md");
+        with(&restart_vault.id, |known| {
+            let remote_live = HashSet::from(["01JF0000000000000000000071".to_owned()]);
+            known.files.insert(
+                "c.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000071".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            assert_eq!(
+                known.files.get("b.md").map(|f| f.entry.as_str()),
+                Some("01JF0000000000000000000071"),
+                "round-trip C -> B during outage with drive at C = X must map X back to B"
+            );
+            assert_eq!(known.moved.get("b.md").map(String::as_str), Some("c.md"));
+
+            // Drive catches up to `{B: X}`: clears move and all reservations.
+            known.files.clear();
+            known.files.insert(
+                "b.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000071".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            assert!(known.moved.is_empty());
+            assert!(known.moved_entries.is_empty());
+            assert!(known.left.is_empty());
         });
 
         // Rename followed by deletion (`A -> B`, then `gone_many(B)`) preserves BOTH `A` and `B`
@@ -2571,10 +2667,6 @@ mod focus_due_tests {
             known.stirred = false;
             assert!(known.moved.is_empty(), "round-trip rename must clear moved");
             assert!(
-                known.moved_entries.is_empty(),
-                "round-trip rename must clear moved_entries"
-            );
-            assert!(
                 !known.left.contains_key("a.md"),
                 "round-trip rename must release original path from left"
             );
@@ -2583,6 +2675,14 @@ mod focus_due_tests {
             !due(&vault),
             "settled vault after round-trip rename must return to 60 s cadence"
         );
+        // Next snapshot confirming `{A: X}` clears retained round-trip identity and reservations.
+        with(&vault.id, |known| {
+            let remote_live = HashSet::from(["01JF0000000000000000000010".to_owned()]);
+            known.follow_moves();
+            known.reconcile_left(&remote_live);
+            assert!(known.moved_entries.is_empty());
+            assert!(known.left.is_empty());
+        });
 
         // Missing draft file on disk gets bounded backoff in `weigh()` instead of clearing
         // untouched status and pinning 3 s polling forever.
