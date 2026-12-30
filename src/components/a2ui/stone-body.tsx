@@ -501,14 +501,20 @@ function OpenSurface({
           tabIndex={-1}
           data-focus-home=""
           title={name}
-          className="min-w-[min(10rem,100%)] flex-1 break-words text-title outline-none focus-visible:underline @max-[360px]/stone:order-last @max-[360px]/stone:basis-full @max-[360px]/stone:text-sm @max-[360px]/stone:leading-snug"
+          className="min-w-[min(10rem,100%)] flex-1 break-words text-title outline-none focus-visible:underline @max-[360px]/stone:order-1 @max-[360px]/stone:basis-full @max-[360px]/stone:text-sm @max-[360px]/stone:leading-snug"
         >
           <bdi>{name}</bdi>
         </h3>
         <Badge id={badge} variant="outline" className="shrink-0">
           {A2UI_SOURCE_BADGE}
         </Badge>
-        {subject !== null && <AskAboutThis subject={subject} onRefused={setRefused} />}
+        {subject !== null && (
+          <AskAboutThis
+            subject={subject}
+            onRefused={setRefused}
+            className="@max-[360px]/stone:order-2 @max-[360px]/stone:h-7 @max-[360px]/stone:px-2"
+          />
+        )}
       </header>
       {refused !== null && (
         <p role="alert" className="shrink-0 px-3 pb-1.5 text-sm font-medium text-destructive">
