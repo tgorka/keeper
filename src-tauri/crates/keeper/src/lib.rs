@@ -57,6 +57,9 @@ mod debug_log;
 // How this desktop names and binds things, and the Linux session's answers
 // (Lane L): every target, `None`/no-op off the desktop.
 mod desktop_facts;
+// Unprivileged startup disk-encryption check (Story 8.2, E08-REQ-02): desktop
+// only, spawned away from the path to the first window; phones need none.
+mod disk_encryption;
 mod failure_notice;
 // What closing keeper costs a person, window by window, and the texts of files nobody
 // saved, which it does not cost them; and whose they are. Every target.
@@ -1534,6 +1537,8 @@ pub fn run_with(mode: Mode) {
             }
 
             notify_permission::at_start(app.handle());
+            #[cfg(desktop)]
+            disk_encryption::start(app.handle());
 
             // What earlier connections' companion windows left on disk, where
             // it could not go when it was to (CO/AD-8): nothing uses it, and it

@@ -152,7 +152,11 @@ use store::{
 };
 pub use store::{Graph, ReadError};
 use views::find;
+#[cfg(test)]
+pub(crate) use views::node_vm;
 pub use views::{
     collections, domain_vm, entry_answer, link_word, neighbourhood, node_answer, suggest,
 };
-pub(crate) use views::{generated_key, kept_key, left_out, like, node_vm, parent_locked};
+pub(crate) use views::{
+    generated_key, kept_key, left_out, like, node_vm_for_inspector, parent_locked,
+};

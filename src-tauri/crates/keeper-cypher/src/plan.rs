@@ -406,6 +406,8 @@ pub(crate) enum By {
     Kinds(Vec<u32>),
     /// Property `key` is this.
     Value(u32, Ex),
+    /// Property `key` is in this list.
+    In(u32, Ex),
 }
 
 #[derive(Debug)]

@@ -235,6 +235,62 @@ impl<'a> Run<'a> {
                     let all = having.nodes().iter().copied();
                     self.scan(hunt, k, row, unsure, (*node, kinds), all)
                 }
+                By::In(key, list_expr) => {
+                    let list_val = self.eval(list_expr, row)?;
+                    match list_val {
+                        Value::Null => Ok(true),
+                        Value::List(list) => {
+                            let mut all_told = true;
+                            for item in list.items() {
+                                self.meter.step(1, hunt.span)?;
+                                if !item.is_null() && !self.graph.tells(*key, item) {
+                                    all_told = false;
+                                    break;
+                                }
+                            }
+                            if !all_told {
+                                let graph = self.graph;
+                                let Some(mask) = kinds else {
+                                    return self.scan(
+                                        hunt,
+                                        k,
+                                        row,
+                                        unsure,
+                                        (*node, kinds),
+                                        graph.all(),
+                                    );
+                                };
+                                let some = (0..).zip(mask.iter()).filter(|(_, wanted)| **wanted);
+                                let all = some.flat_map(|(kind, _)| graph.of_kind(kind)).copied();
+                                return self.scan(hunt, k, row, unsure, (*node, kinds), all);
+                            }
+                            let (matched, _matched_weight) = self.lookups.nodes_in(
+                                self.graph,
+                                *key,
+                                list.items(),
+                                &mut self.meter,
+                                hunt.span,
+                            )?;
+                            self.scan(hunt, k, row, unsure, (*node, kinds), matched.into_iter())
+                        }
+                        _ => {
+                            let graph = self.graph;
+                            let Some(mask) = kinds else {
+                                return self.scan(
+                                    hunt,
+                                    k,
+                                    row,
+                                    unsure,
+                                    (*node, kinds),
+                                    graph.all(),
+                                );
+                            };
+                            let some = (0..).zip(mask.iter()).filter(|(_, wanted)| **wanted);
+                            let all = some.flat_map(|(kind, _)| graph.of_kind(kind)).copied();
+                            self.scan(hunt, k, row, unsure, (*node, kinds), all)
+                        }
+                    }
+                }
             },
             Act::Hop { .. } => self.hop(hunt, k, row, unsure),
             Act::Far(way) => {

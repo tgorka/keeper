@@ -2,6 +2,7 @@
 // Rust decides every state; this module only renders it.
 
 import { ChevronRight, Cloud, CloudDownload, HardDrive, Pin, PinOff, Tag } from "lucide-react";
+import { useState } from "react";
 
 import { HeldFiles } from "@/components/files/held-files";
 import {
@@ -10,6 +11,8 @@ import {
   SYNC_CONFLICT_TITLE,
 } from "@/components/sync/conflict-copies";
 import { Button } from "@/components/ui/button";
+import { sayFailure } from "@/lib/failure";
+import { filesRemoveDeletedHere } from "@/lib/ipc/client";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { LocalState } from "@/lib/ipc/gen/LocalState";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
@@ -33,6 +36,8 @@ export const DOWNLOAD_LABEL = "Download";
 export const RELEASE_LABEL = "Release";
 export const WRITE_BACK_SETTLING_LABEL = "Still being written";
 export const WRITE_BACK_PROBLEMS_LABEL = "Not sent from this folder";
+export const REMOVE_DELETED_HERE_LABEL = "Remove it here";
+export const REMOVE_DELETED_HERE_FAILED = "Could not remove this file here.";
 
 /**
  * What a row says of its bytes here. A folder holds none, so it says only
@@ -369,7 +374,9 @@ export function DriveCard({
           <div className="flex flex-col gap-1 pb-2">
             <p>{card.folder ?? "No folder on this device"}</p>
             <p>{releaseModeLine(card.mode)}</p>
-            {card.writeBack !== null ? <FolderFiles writeBack={card.writeBack} /> : null}
+            {card.writeBack !== null ? (
+              <FolderFiles writeBack={card.writeBack} onChanged={onChanged} />
+            ) : null}
             {held}
             {release}
           </div>
@@ -384,7 +391,9 @@ export function DriveCard({
       <p>{releaseModeLine(card.mode)}</p>
       {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
       {faults}
-      {card.writeBack !== null ? <WriteBackLines writeBack={card.writeBack} /> : null}
+      {card.writeBack !== null ? (
+        <WriteBackLines writeBack={card.writeBack} onChanged={onChanged} />
+      ) : null}
       {held}
       {release}
     </section>
@@ -397,11 +406,17 @@ export function DriveCard({
  * cannot be sent, each with its sentence; and the conflict copies the drive
  * holds (119.3), in the Sync pane's words. Rust decides every line.
  */
-export function WriteBackLines({ writeBack }: { writeBack: WriteBackVm }) {
+export function WriteBackLines({
+  writeBack,
+  onChanged = onNothing,
+}: {
+  writeBack: WriteBackVm;
+  onChanged?: () => unknown;
+}) {
   return (
     <>
       <FolderFaults writeBack={writeBack} />
-      <FolderFiles writeBack={writeBack} />
+      <FolderFiles writeBack={writeBack} onChanged={onChanged} />
     </>
   );
 }
@@ -420,7 +435,14 @@ function FolderFaults({ writeBack }: { writeBack: WriteBackVm }) {
   );
 }
 
-function FolderFiles({ writeBack }: { writeBack: WriteBackVm }) {
+function FolderFiles({
+  writeBack,
+  onChanged = onNothing,
+}: {
+  writeBack: WriteBackVm;
+  onChanged?: () => unknown;
+}) {
+  const [removing, setRemoving] = useState<string | null>(null);
   const { uploading } = writeBack;
   const percent =
     uploading === null || uploading.total === 0
@@ -448,9 +470,33 @@ function FolderFiles({ writeBack }: { writeBack: WriteBackVm }) {
       {writeBack.problems.length > 0 ? (
         <ul aria-label={WRITE_BACK_PROBLEMS_LABEL} className="flex flex-col gap-1">
           {writeBack.problems.map((line) => (
-            <li key={`${line.problem}:${line.escaped ?? line.path}`}>
-              <span className="font-medium break-all">{line.escaped ?? line.path}</span>
-              <span className="block text-muted-foreground">{line.sentence}</span>
+            <li
+              key={`${line.problem}:${line.escaped ?? line.path}`}
+              className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1"
+            >
+              <div className="min-w-48 flex-1">
+                <span className="font-medium break-all">{line.escaped ?? line.path}</span>
+                <span className="block text-muted-foreground">{line.sentence}</span>
+              </div>
+              {line.problem === "openUnknown" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  disabled={removing === line.path}
+                  aria-label={`${REMOVE_DELETED_HERE_LABEL}: ${line.escaped ?? line.path}`}
+                  onClick={() => {
+                    setRemoving(line.path);
+                    void filesRemoveDeletedHere(writeBack.domain, writeBack.drive, line.path)
+                      .then(() => onChanged())
+                      .catch(sayFailure("files.removeDeletedHere", REMOVE_DELETED_HERE_FAILED))
+                      .finally(() => setRemoving((cur) => (cur === line.path ? null : cur)));
+                  }}
+                >
+                  {REMOVE_DELETED_HERE_LABEL}
+                </Button>
+              ) : null}
             </li>
           ))}
         </ul>

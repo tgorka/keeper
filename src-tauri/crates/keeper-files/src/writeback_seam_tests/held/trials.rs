@@ -603,8 +603,7 @@ fn case_only_rollback() {
     replace_on_server(&h.world, &id, b"version two");
     h.passes(2);
     h.fetch("A.md");
-    assert_eq!(h.read("A.md").as_deref(), Some(&b"version two"[..]));
-    assert!(h.read("a.md").is_none());
+    assert_eq!(h.files(), vec![("A.md".into(), b"version two".to_vec())]);
     fs::remove_file(h.path("A.md")).unwrap();
     fs::write(h.path("a.md"), WHOLE).unwrap();
     h.stop();

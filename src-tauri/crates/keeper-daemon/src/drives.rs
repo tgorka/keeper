@@ -201,6 +201,14 @@ impl Drives {
         cards.get(drive).cloned()
     }
 
+    /// Clear a resolved `OpenUnknown` line from `drive`'s cached write-back
+    /// card immediately after `files_remove_deleted_here` removes it.
+    pub fn clear_open_unknown(&self, domain: &str, drive: &str, path: &str) {
+        if let Some(cards) = self.cards().get(domain).cloned() {
+            keeper_files::writeback::clear_open_unknown(&cards, drive, path);
+        }
+    }
+
     /// The domains write-back follows now.
     #[must_use]
     pub fn followed(&self) -> Vec<String> {

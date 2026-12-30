@@ -202,9 +202,12 @@ export function Spike({
     flock: boolean;
     body: SpikeFrame | null;
     raf: number;
+    sleepTimer: ReturnType<typeof setTimeout> | null;
+    sleepAt: number;
     initializedFocus: string | null;
     paint: () => void;
     pet: () => void;
+    wake: () => void;
   }>({
     images: {},
     loaded: false,
@@ -228,9 +231,12 @@ export function Spike({
     flock: false,
     body: null,
     raf: 0,
+    sleepTimer: null,
+    sleepAt: 0,
     initializedFocus: null,
     paint: () => {},
     pet: () => {},
+    wake: () => {},
   });
 
   // Load the three sprite sheets once (preferring AVIF/WebP fallback URL from artSources).
@@ -260,6 +266,7 @@ export function Spike({
       engine.current.loaded = true;
       engine.current.drawKey = "";
       engine.current.paint();
+      engine.current.wake();
     });
     return () => {
       alive = false;
@@ -297,7 +304,21 @@ export function Spike({
         ? mix(st.step.from, st.step.to, clamp(st.elapsed / Math.max(1, st.step.duration)))
         : st.place;
 
+    const clearSleep = (advanceElapsed = true) => {
+      if (st.sleepTimer !== null) {
+        clearTimeout(st.sleepTimer);
+        st.sleepTimer = null;
+        if (st.sleepAt > 0 && ambientRef.current === "running") {
+          const slept = Math.max(0, performance.now() - st.sleepAt);
+          st.now += slept;
+          if (advanceElapsed) st.elapsed += slept;
+        }
+        st.sleepAt = 0;
+      }
+    };
+
     const setStep = (next: SpikeStep) => {
+      clearSleep(false);
       if (next.type === "walk") {
         const from = st.place ?? BRANCH_MAX_T;
         const m = walkMetrics(from, next.to, envRef.current);
@@ -562,6 +583,17 @@ export function Spike({
       st.gazeY = mix(st.gazeY, st.aimY, clamp(dt * 0.0035));
     };
 
+    const wake = () => {
+      if (ambientRef.current !== "running") return;
+      clearSleep(true);
+      if (st.raf === 0) {
+        st.last = 0;
+        st.nextPaint = 0;
+        st.raf = requestAnimationFrame(loop);
+      }
+    };
+    st.wake = wake;
+
     const loop = (ts: number) => {
       st.raf = 0;
       if (ambientRef.current !== "running") return;
@@ -573,21 +605,54 @@ export function Spike({
       st.last = ts;
       st.nextPaint = ts + (st.step.type === "pose" ? 56 : 16);
       const still =
+        st.loaded &&
+        !st.patting &&
         st.step.type === "pose" &&
         st.now < st.nextBlink - 140 &&
         st.elapsed + dt < st.step.duration &&
         Math.abs(st.aimX - st.gazeX) + Math.abs(st.aimY - st.gazeY) < 0.01;
       tick(dt);
       if (!still) paint();
-      if (ambientRef.current === "running") st.raf = requestAnimationFrame(loop);
+      if (ambientRef.current !== "running") return;
+      if (still) {
+        // Sleep until the next blink or pose transition instead of spinning 60 Hz rAF while idle.
+        const waitMs = Math.min(
+          Math.max(0, st.nextBlink - 140 - st.now),
+          Math.max(0, st.step.duration - st.elapsed),
+        );
+        if (waitMs > 80) {
+          st.sleepAt = performance.now();
+          st.sleepTimer = setTimeout(
+            () => {
+              st.sleepTimer = null;
+              if (ambientRef.current !== "running") {
+                st.sleepAt = 0;
+                return;
+              }
+              const slept = st.sleepAt > 0 ? Math.max(0, performance.now() - st.sleepAt) : 0;
+              st.sleepAt = 0;
+              st.now += slept;
+              st.elapsed += slept;
+              st.last = 0;
+              st.nextPaint = 0;
+              if (st.raf === 0) st.raf = requestAnimationFrame(loop);
+            },
+            Math.min(waitMs, 60_000),
+          );
+          return;
+        }
+      }
+      st.raf = requestAnimationFrame(loop);
     };
 
     if (ambient === "running") {
+      clearSleep();
       st.last = 0;
       st.nextPaint = 0;
       paint();
       st.raf = requestAnimationFrame(loop);
     } else {
+      clearSleep();
       if (st.raf) {
         cancelAnimationFrame(st.raf);
         st.raf = 0;
@@ -604,6 +669,8 @@ export function Spike({
     }
 
     return () => {
+      st.wake = () => {};
+      clearSleep();
       if (st.raf) {
         cancelAnimationFrame(st.raf);
         st.raf = 0;
@@ -641,6 +708,9 @@ export function Spike({
       clearTimeout(st.petTimer);
       st.petTimer = null;
     }
+    // Wake and consume any prior idle sleep BEFORE replacing `st.step` and
+    // resetting `st.elapsed = 0`, so old sleep time cannot expire the new pose.
+    st.wake();
     const firstMount = st.initializedFocus === null;
     st.initializedFocus = focus;
     const hasRock = envRef.current.hasParentRock;
@@ -688,10 +758,12 @@ export function Spike({
       if (r.width === 0 || r.height === 0) return;
       engine.current.aimX = clamp((ev.clientX - r.left - r.width * 0.5) / (r.width * 4), -1, 1);
       engine.current.aimY = clamp((ev.clientY - r.top - r.height * 0.25) / (r.height * 4), -1, 1);
+      engine.current.wake();
     };
     const onLeave = () => {
       engine.current.aimX = 0;
       engine.current.aimY = 0;
+      engine.current.wake();
     };
     window.addEventListener("pointermove", onMove, { passive: true });
     window.addEventListener("pointerleave", onLeave);
@@ -705,6 +777,7 @@ export function Spike({
     if (ev.button !== 0) return;
     ev.stopPropagation();
     ev.currentTarget.setPointerCapture?.(ev.pointerId);
+    engine.current.wake();
     engine.current.patting = engine.current.step.type !== "jump";
     engine.current.pet();
   };
