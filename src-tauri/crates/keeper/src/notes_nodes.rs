@@ -19,6 +19,7 @@
 //! No function here writes a note.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -37,8 +38,11 @@ use sha2::{Digest as _, Sha256};
 use crate::core_ipc::CoreError;
 use crate::notes_vault::{self, Vault};
 
-/// How often a vault's map is asked whether it says something else.
+/// How often a vault's map is asked whether it says something else while a
+/// keeper window is focused or local edits await reconciliation.
 const EVERY: Duration = Duration::from_secs(3);
+/// How often an unfocused, idle vault asks the map (no pending local edits).
+const IDLE_EVERY: Duration = Duration::from_secs(60);
 /// The same where the operation is not there.
 const SELDOM: Duration = Duration::from_secs(30);
 /// How long a title or a block holds still before it is told: every edit of a
@@ -178,6 +182,56 @@ struct KeptDue {
 static KNOWN: LazyLock<Mutex<HashMap<String, Known>>> = LazyLock::new(Mutex::default);
 /// One question at a time, so an older answer never lands on a newer one.
 static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Whether any native window focus event has been observed in this process.
+/// Remains `false` during early startup and headless/unit tests so `due()`
+/// keeps the foreground cadence until focus state is known.
+static FOCUS_OBSERVED: AtomicBool = AtomicBool::new(false);
+/// Labels of currently focused native keeper windows (main, journey, capture).
+static FOCUSED_WINDOWS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+/// Timestamp of the latest unfocused -> focused transition so idle vaults
+/// refresh on the very next cadence tick when the user returns to keeper.
+static WOKE_AT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(Mutex::default);
+
+/// Record a native window focus or destroy transition so background `graph.notes`
+/// polling slows down while no keeper window is focused and catches up
+/// immediately on focus return.
+#[cfg(desktop)]
+pub(crate) fn note_window_focus(label: &str, focused: bool) {
+    FOCUS_OBSERVED.store(true, Ordering::Release);
+    let woke = {
+        let mut set = FOCUSED_WINDOWS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_empty = set.is_empty();
+        if focused {
+            set.insert(label.to_owned());
+        } else {
+            set.remove(label);
+        }
+        was_empty && !set.is_empty()
+    };
+    if woke {
+        *WOKE_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+}
+
+fn any_window_focused() -> bool {
+    if !FOCUS_OBSERVED.load(Ordering::Acquire) {
+        return true;
+    }
+    !FOCUSED_WINDOWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty()
+}
+
+fn last_woke_at() -> Option<Instant> {
+    *WOKE_AT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn known() -> MutexGuard<'static, HashMap<String, Known>> {
     KNOWN
@@ -646,13 +700,73 @@ fn look_who_is_open(vault: &Vault) -> bool {
     })
 }
 
+impl Known {
+    /// Whether local changes or open-editor state transitions await
+    /// reconciliation with the map (kept on the fast [`EVERY`] cadence even
+    /// while keeper is unfocused). Historical placed `made` entries
+    /// (`entry.is_some()`) and backed-off retries (`!self.may(...)`) are not
+    /// counted as pending.
+    fn has_pending(&self, open: &HashSet<String>) -> bool {
+        if self.stirred
+            || !self.left.is_empty()
+            || !self.moved.is_empty()
+            || self
+                .following
+                .keys()
+                .any(|rel| self.may(&format!("title:{rel}")))
+            || self
+                .owed
+                .keys()
+                .any(|rel| self.may(&format!("block:{rel}")))
+        {
+            return true;
+        }
+        if self.made.iter().any(|made| {
+            made.entry.is_none()
+                && (made.of.is_none() || made.told != Some(made.facts()))
+                && self.may(&format!("make:{}", made.id))
+        }) {
+            return true;
+        }
+        let open_made_count = self
+            .made
+            .iter()
+            .filter(|made| open.contains(&made.id))
+            .count();
+        open_made_count != self.open.len() || self.open.iter().any(|id| !open.contains(id))
+    }
+}
+
 /// Whether it is time to ask `vault`'s map again.
 pub(crate) fn due(vault: &Vault) -> bool {
-    crate::notes_files::is_files_vault(vault)
-        && with(&vault.id, |known| {
-            let every = if known.rare { SELDOM } else { EVERY };
-            known.asked.is_none_or(|asked| asked.elapsed() >= every)
-        })
+    if !crate::notes_files::is_files_vault(vault) {
+        return false;
+    }
+    let focused = any_window_focused();
+    let woke_at = focused.then(last_woke_at).flatten();
+    let open = if focused {
+        None
+    } else {
+        Some(crate::notes_ipc::open_ids(&vault.id))
+    };
+    with(&vault.id, |known| {
+        let Some(asked) = known.asked else {
+            return true;
+        };
+        if known.rare {
+            let every = if focused { SELDOM } else { IDLE_EVERY };
+            return asked.elapsed() >= every;
+        }
+        if woke_at.is_some_and(|woke| asked < woke) {
+            return true;
+        }
+        let every = if focused || open.as_ref().is_some_and(|ids| known.has_pending(ids)) {
+            EVERY
+        } else {
+            IDLE_EVERY
+        };
+        asked.elapsed() >= every
+    })
 }
 
 /// One round: what the map says, what is due to be told, and what it says then.
@@ -1311,4 +1425,185 @@ pub(crate) fn hold_still(vault: &Vault) {
             again.at = past;
         }
     });
+}
+
+#[cfg(all(test, desktop))]
+mod focus_due_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn reset_focus() {
+        FOCUS_OBSERVED.store(false, Ordering::Release);
+        FOCUSED_WINDOWS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *WOKE_AT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn test_vault(id: &str) -> Vault {
+        Vault {
+            id: id.to_owned(),
+            name: "Notes".to_owned(),
+            root: PathBuf::from("/tmp/keeper-notes-due-test"),
+            local_path: PathBuf::from("/tmp/keeper-notes-due-test"),
+            config: notes_vault::VaultConfig::default(),
+            excludes: Arc::new(
+                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
+            ),
+        }
+    }
+
+    /// Unfocused idle vaults slow `graph.notes` polling from 3 s (`EVERY`) to 60 s
+    /// (`IDLE_EVERY`), keep 3 s while local edits or another focused window remain,
+    /// ignore historical placed `made` entries and backed-off retries, preserve
+    /// `rare` backoff, and become due immediately when focus returns.
+    #[test]
+    fn due_slows_unfocused_idle_vaults_and_wakes_immediately_on_focus() {
+        reset_focus();
+        let vault = test_vault("files-focus-due-test");
+        assert!(crate::notes_files::is_files_vault(&vault));
+        forget(&vault);
+
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+            known.stirred = false;
+            // Historical placed `made` entry (`entry: Some(...)`) must NOT count as pending.
+            known.made.push(MadeNote {
+                id: "01JF0000000000000000000099".to_owned(),
+                path: "a.md".to_owned(),
+                title: "Alpha".to_owned(),
+                description: None,
+                tags: Vec::new(),
+                captured: false,
+                from_template: None,
+                from_template_id: None,
+                held: None,
+                blank: None,
+                of: Some("01JF0000000000000000000001".to_owned()),
+                entry: Some("01JF0000000000000000000001".to_owned()),
+                told: None,
+            });
+        });
+
+        // Before any focus event is observed, keep foreground cadence.
+        assert!(due(&vault), "initial unobserved focus keeps 3 s cadence");
+
+        // Focused main window -> due at 10 s (>= 3 s).
+        note_window_focus("main", true);
+        assert!(due(&vault), "focused vault due after 10 s");
+
+        // Multi-window: focusing capture then blurring main stays foregrounded.
+        note_window_focus("capture", true);
+        note_window_focus("main", false);
+        assert!(
+            due(&vault),
+            "remaining focused capture window keeps 3 s cadence"
+        );
+
+        // Blurring the last focused window -> idle vault slows to 60 s.
+        note_window_focus("capture", false);
+        assert!(
+            !due(&vault),
+            "unfocused idle vault must wait until IDLE_EVERY (60 s)"
+        );
+
+        // Past 60 s -> due even unfocused.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(65));
+        });
+        assert!(
+            due(&vault),
+            "unfocused idle vault becomes due after IDLE_EVERY (60 s)"
+        );
+
+        // Unfocused with pending local heading change -> stays on 3 s cadence.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+            known.following.insert(
+                "a.md".to_owned(),
+                Since {
+                    what: Following {
+                        title: "Beta".to_owned(),
+                        over: "Alpha".to_owned(),
+                    },
+                    at: Instant::now() - Duration::from_secs(5),
+                },
+            );
+        });
+        assert!(
+            due(&vault),
+            "unfocused vault with pending local edit must stay on 3 s cadence"
+        );
+
+        // Backed-off retry on that heading must NOT keep the 3 s cadence active.
+        with(&vault.id, |known| {
+            known.again.insert(
+                "title:a.md".to_owned(),
+                Again {
+                    tries: 1,
+                    at: Instant::now() + Duration::from_secs(30),
+                },
+            );
+        });
+        assert!(
+            !due(&vault),
+            "backed-off retry must not pin unfocused vault to 3 s cadence"
+        );
+
+        // Unplaced new note (`entry: None`) counts as pending -> stays on 3 s cadence.
+        with(&vault.id, |known| {
+            known.following.clear();
+            known.again.clear();
+            known.made.push(MadeNote {
+                id: "01JF0000000000000000000098".to_owned(),
+                path: "new.md".to_owned(),
+                title: "New".to_owned(),
+                description: None,
+                tags: Vec::new(),
+                captured: false,
+                from_template: None,
+                from_template_id: None,
+                held: None,
+                blank: None,
+                of: None,
+                entry: None,
+                told: None,
+            });
+        });
+        assert!(
+            due(&vault),
+            "unplaced new note keeps 3 s cadence while unfocused"
+        );
+
+        // Clear pending work, ask 1 s ago, then regain focus -> due immediately via WOKE_AT.
+        with(&vault.id, |known| {
+            known.made.retain(|m| m.entry.is_some());
+            known.asked = Some(Instant::now() - Duration::from_secs(1));
+        });
+        assert!(!due(&vault));
+        note_window_focus("main", true);
+        assert!(
+            due(&vault),
+            "returning focus must make idle vault due immediately"
+        );
+
+        // Rare (unavailable) vault keeps SELDOM (30 s) when focused and IDLE_EVERY (60 s) when unfocused.
+        with(&vault.id, |known| {
+            known.rare = true;
+            known.asked = Some(Instant::now() - Duration::from_secs(35));
+        });
+        assert!(due(&vault), "focused rare vault due after SELDOM (30 s)");
+        note_window_focus("main", false);
+        assert!(
+            !due(&vault),
+            "unfocused rare vault slows to IDLE_EVERY (60 s)"
+        );
+
+        forget(&vault);
+        reset_focus();
+    }
 }

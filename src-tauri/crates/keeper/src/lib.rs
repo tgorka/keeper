@@ -1618,6 +1618,17 @@ pub fn run_with(mode: Mode) {
         attach_files::heard(window.label(), event);
         // Any window: dictation ends with it, or when it is closed out of sight.
         dictation_ipc::window_event(window.label(), event);
+        // Any window: track top-level focus so idle background vaults slow their
+        // `graph.notes` polling and refresh immediately when focus returns.
+        match event {
+            WindowEvent::Focused(focused) => {
+                notes_nodes::note_window_focus(window.label(), *focused);
+            }
+            WindowEvent::Destroyed => {
+                notes_nodes::note_window_focus(window.label(), false);
+            }
+            _ => {}
+        }
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
@@ -1643,6 +1654,8 @@ pub fn run_with(mode: Mode) {
                     }
                     if let Err(error) = window.hide() {
                         tracing::warn!(%error, "could not hide main window on close");
+                    } else {
+                        notes_nodes::note_window_focus(window.label(), false);
                     }
                 }
                 // Keeper back in front is one of the things that clear a
