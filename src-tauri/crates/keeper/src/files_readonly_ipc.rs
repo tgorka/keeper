@@ -1199,6 +1199,7 @@ mod tests {
         }
 
         routes.set(&["makidrive"]);
+        hq.note_self_leave("crew").expect("self-leave");
         hq.start().await.expect("restart after leave");
         until("crew left", || {
             hq.domain_link("crew").is_none()
@@ -1280,7 +1281,10 @@ mod tests {
 
             match last_word {
                 "removed" => server.remove(),
-                "left" => server.leave(),
+                "left" => {
+                    server.leave();
+                    hq.note_self_leave("tgdrive").expect("self-leave");
+                }
                 _ => {}
             }
             hq.start().await.expect("starts");
