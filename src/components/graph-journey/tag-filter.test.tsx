@@ -17,7 +17,7 @@ import {
   type RiverTransportOptions,
   riverTransport,
 } from "../../../dev/river-transport";
-import { Atlas, driveKey } from "./atlas";
+import { Atlas, bySearch, driveKey } from "./atlas";
 import {
   addTagFilter,
   MAX_FILTERS,
@@ -34,7 +34,7 @@ import { namedFilters } from "./search-bar";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import { filterTagOptions } from "./tag-input";
 
-beforeAll(() => FACE_FILTER.load());
+beforeAll(() => Promise.all([FACE_FILTER.load(), bySearch()]));
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport(options);

@@ -15,6 +15,7 @@ import { RIVER_DOMAIN, RIVER_DRIVES } from "../../../dev/river-fixture";
 import { growSearch } from "../../../dev/river-search-fixture";
 import { type RiverTransportOptions, riverTransport } from "../../../dev/river-transport";
 import { withRangeRects } from "../../test/layout";
+import { bySearch } from "./atlas";
 import { FACE_FILTER, SEARCH_ANSWER } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
@@ -23,7 +24,7 @@ import { ASK_PAUSE_MS } from "./use-search";
 let restore = () => {};
 
 // The first unfolding loads the bar's chips; `tag-filter.test.tsx` has the bar without them.
-beforeAll(() => FACE_FILTER.load());
+beforeAll(() => Promise.all([FACE_FILTER.load(), bySearch()]));
 
 beforeEach(() => {
   restore = withRangeRects();
