@@ -382,7 +382,9 @@ export function Connections({
                                 const next: LinkPosition = {
                                   group: group.key,
                                   offset: 0,
-                                  groupsTop: list.current?.scrollTop,
+                                  edge: group.members[0]?.id,
+                                  top: 0,
+                                  groupsTop: list.current?.scrollTop ?? 0,
                                 };
                                 lastSaved.current = next;
                                 onPosition(next);

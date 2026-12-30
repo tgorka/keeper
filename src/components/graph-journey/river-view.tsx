@@ -485,6 +485,8 @@ function JourneyMap(
       atlas: Atlas | null;
       connections: ReturnType<typeof CONNECTIONS.get>;
       subject: Selection | null;
+      /** Resolves the owner-matched live Connections position on remount without re-rendering on scroll. */
+      livePosition?(base: LinkPosition): LinkPosition;
       onLinks(hit: FinderHit): void;
       onVisit(hit: FinderHit): void;
       onPosition(position: LinkPosition): void;
@@ -1394,7 +1396,7 @@ function JourneyMap(
                     cutout={landscape.recordsCutout}
                     layout={writing}
                     talking={talking}
-                    position={connected}
+                    position={props.livePosition ? props.livePosition(connected) : connected}
                     onPosition={props.onPosition}
                     onBack={props.onCameFrom}
                     onVisit={props.onVisit}
@@ -1838,13 +1840,12 @@ export default function RiverView({
   const [selection, setSelection] = useState<Selection | null>(null);
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
-  // Live Connections scroll offsets held outside React state so scrolling a long connections
-  // list does not re-render RiverView on every scroll pixel while staying synchronous for
-  // walk history capture, Back/Forward, Files, unmount, and agentShow snapshots.
+  // Live Connections position held outside React state so scrolling a long connections list does
+  // not re-render RiverView on every scroll pixel while staying synchronous for walk history
+  // capture, Back/Forward, Files, remounts, unmount, and agentShow snapshots.
   const connectionsScroll = useRef<{
     owner: LinkPosition;
-    top?: number;
-    groupsTop?: number;
+    position: LinkPosition;
   } | null>(null);
   useLayoutEffect(() => {
     if (
@@ -1854,13 +1855,17 @@ export default function RiverView({
       connectionsScroll.current = null;
     }
   }, [selection?.connections]);
+  const liveConnections = useCallback((base: LinkPosition): LinkPosition => {
+    const saved = connectionsScroll.current;
+    return saved !== null && saved.owner === base ? saved.position : base;
+  }, []);
   const liveSelection = useCallback((): Selection | null => {
     const cur = selectionRef.current;
     const saved = connectionsScroll.current;
     if (cur?.connections !== undefined && saved !== null && saved.owner === cur.connections) {
       return {
         ...cur,
-        connections: { ...cur.connections, top: saved.top, groupsTop: saved.groupsTop },
+        connections: saved.position,
       };
     }
     return cur;
@@ -3710,6 +3715,7 @@ export default function RiverView({
       if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
       else cur.endSearch();
       if (!stays(snap)) putFile(snap.openLeaf);
+      connectionsScroll.current = null;
       setSelection(snap.selection);
       void cur.revisit(snap.request, snap.bankOffset);
     };
@@ -5391,6 +5397,7 @@ export default function RiverView({
                 <JourneyMap
                   connections={Connections}
                   subject={selection}
+                  livePosition={liveConnections}
                   onLinks={(hit) => {
                     walk.leave(hit.node.id);
                     keepIncomingOf(null);
@@ -5407,20 +5414,18 @@ export default function RiverView({
                     const cur = selectionRef.current;
                     if (!cur) return;
                     const prev = cur.connections;
-                    if (
-                      prev !== undefined &&
-                      prev.group === connections.group &&
-                      prev.offset === connections.offset &&
-                      prev.edge === connections.edge
-                    ) {
-                      connectionsScroll.current = {
-                        owner: prev,
-                        top: connections.top,
-                        groupsTop: connections.groupsTop,
-                      };
-                      return;
+                    if (prev !== undefined) {
+                      // Publish the complete position synchronously before scheduling any semantic
+                      // state update so a batched Back/Forward/leave in the same turn captures it.
+                      connectionsScroll.current = { owner: prev, position: connections };
+                      if (
+                        prev.group === connections.group &&
+                        prev.offset === connections.offset &&
+                        prev.edge === connections.edge
+                      ) {
+                        return;
+                      }
                     }
-                    connectionsScroll.current = null;
                     setSelection({ ...cur, connections });
                   }}
                   onSelectionRows={pairing ? updateJourneyRows : undefined}

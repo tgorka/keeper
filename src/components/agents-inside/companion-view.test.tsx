@@ -659,9 +659,21 @@ describe("shared single-thread local observation in full-screen CompanionView (s
     fireEvent(scroller, new Event("scrollend", { bubbles: false }));
     expect(listStore.getState().scroll).toBe(180);
 
-    // Scrolling again and immediately typing in search resets scroll to 0 and cancels the pending timer.
-    scroller.scrollTop = 320;
+    // Scrolling again and immediately pressing Alt+/ while already on the tree (empty stack)
+    // must keep the pending scroll offset across folding and reopening the sidebar.
+    scroller.scrollTop = 260;
     fireEvent.scroll(scroller);
+    fireEvent.keyDown(window, { key: "/", altKey: true });
+    expect(within(list()).getByRole("searchbox")).toHaveFocus();
+    fireEvent.keyDown(window, { key: "b", altKey: true });
+    expect(listStore.getState().scroll).toBe(260);
+    fireEvent.keyDown(window, { key: "b", altKey: true });
+    const reopenedScroller = list().querySelector<HTMLElement>(".overflow-y-auto") as HTMLElement;
+    expect(reopenedScroller.scrollTop).toBe(260);
+
+    // Scrolling again and immediately typing in search resets scroll to 0 and cancels the pending timer.
+    reopenedScroller.scrollTop = 320;
+    fireEvent.scroll(reopenedScroller);
     const search = within(list()).getByRole("searchbox");
     fireEvent.change(search, { target: { value: "tiles" } });
     expect(listStore.getState().scroll).toBe(0);

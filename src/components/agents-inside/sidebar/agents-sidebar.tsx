@@ -596,7 +596,7 @@ export function AgentsSidebar({
         (was?.isConnected ? was : head)?.focus();
       },
       search() {
-        listStore.setState({ stack: [] });
+        if (listStore.getState().stack.length > 0) listStore.setState({ stack: [] });
         field.current?.focus();
         field.current?.select();
       },
@@ -629,13 +629,12 @@ export function AgentsSidebar({
   useLayoutEffect(() => {
     if (scroller.current !== null) scroller.current.scrollTop = listStore.getState().scroll;
     const unsub = listStore.subscribe((state, prev) => {
-      // Cancel any deferred scroll write if an explicit reset (search, stack change, or store
-      // scroll update) happened while scrolling — even when `prev.scroll` was already 0.
-      if (
-        state.scroll !== prev.scroll ||
-        state.query !== prev.query ||
-        state.stack !== prev.stack
-      ) {
+      // Cancel any deferred scroll write if an explicit reset (search, genuine stack change, or
+      // store scroll update) happened while scrolling — even when `prev.scroll` was already 0.
+      const stackChanged =
+        state.stack.length !== prev.stack.length ||
+        state.stack.some((panel, i) => panel !== prev.stack[i]);
+      if (state.scroll !== prev.scroll || state.query !== prev.query || stackChanged) {
         if (scrollTimer.current !== null) {
           clearTimeout(scrollTimer.current);
           scrollTimer.current = null;
