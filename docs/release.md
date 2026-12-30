@@ -101,11 +101,13 @@ release in between:
    *Settings → Developer → Use the SSH agent* and *Ask for approval: every time*.
    `scripts/sign-release.py try` must show the fingerprint that 1Password shows at the item, and ask twice.
    `scripts/sign-release.py key` prints the line for `plugins.updater.pubkey` in
-   `src-tauri/crates/keeper/tauri.conf.json`. Merge it.
+   `src-tauri/crates/keeper/tauri.conf.json`. This line decides whom apps trust, so the owner compares it
+   with 1Password before it is merged. Merge it as the last change before the next release.
 2. Cut the next release as always. `sign-release.py` sees that installed apps still know the old key, says
    `NEW KEY` and signs this one with the old key. For the first change it reads the item
    `keeper-updater-signing-key` in the owner's vault, in memory only. Use Linux for this one: Apple's Python
-   may lack what opens it.
+   may lack what opens it. **An app built from `main` after step 1 knows only the new key and refuses this
+   one release:** install it there by hand, from the dmg. The releases after it update by themselves again.
 3. Every later release is signed with the new key. An app that missed the release in between cannot update
    itself any more and needs the dmg once. Then delete the old key.
 
