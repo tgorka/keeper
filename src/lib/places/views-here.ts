@@ -1,5 +1,6 @@
 /** What this device and this window show now, as a feed asks it. */
 import { useMemo, useSyncExternalStore } from "react";
+import { isWindowInFront, onWindowInFront } from "@/hooks/use-in-front";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -19,18 +20,18 @@ export function useViewsHere(): ReadonlySet<string> {
   );
 }
 
-/** Whether a person can see place `id` now: its flag or its stone, in a window that is not hidden. */
+/** Whether a person can see place `id` now: its flag or its stone, in a focused visible window. */
 export function useSeen(id: string): boolean {
   return useSyncExternalStore(followSeen, () => {
-    return document.visibilityState !== "hidden" && showingStore.getState().ids.includes(id);
+    return isWindowInFront() && showingStore.getState().ids.includes(id);
   });
 }
 
 function followSeen(changed: () => void): () => void {
   const leave = showingStore.subscribe(changed);
-  document.addEventListener("visibilitychange", changed);
+  const leaveFront = onWindowInFront(changed);
   return () => {
     leave();
-    document.removeEventListener("visibilitychange", changed);
+    leaveFront();
   };
 }

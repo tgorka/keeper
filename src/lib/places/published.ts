@@ -46,9 +46,16 @@ export const publishedStore = createStore<{ places: readonly PlaceVm[] }>(() => 
 
 /** Say what place `id` is now; `null` takes it off the map. */
 export function publishPlace(id: string, vm: PlaceVm | null): void {
-  publishedStore.setState(({ places }) => {
-    const others = places.filter((place) => place.id !== id);
-    if (vm === null) return others.length === places.length ? { places } : { places: others };
+  publishedStore.setState((state) => {
+    const { places } = state;
+    const existingIndex = places.findIndex((place) => place.id === id);
+    if (vm === null) {
+      return existingIndex < 0 ? state : { places: places.filter((place) => place.id !== id) };
+    }
+    if (existingIndex >= 0 && Object.is(places[existingIndex], vm)) {
+      return state;
+    }
+    const others = existingIndex < 0 ? places : places.filter((place) => place.id !== id);
     return {
       places: [...others, vm].sort((a, b) => rank(a.id) - rank(b.id) || (a.id < b.id ? -1 : 1)),
     };

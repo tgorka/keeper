@@ -7,6 +7,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { createStore } from "zustand/vanilla";
 import type { Live } from "@/components/graph-journey/places/contract";
+import { isWindowInFront, onWindowInFront } from "@/hooks/use-in-front";
 import { isLiveRecording } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
@@ -166,27 +167,11 @@ const TURNS = 8;
 let turns = 0;
 
 /**
- * Unfocused state on Wayland/X11 workspaces where `document.visibilityState`
- * stays `"visible"`. Tracked at module scope so subscribers mounted while the
- * window is already unfocused start throttled immediately.
- */
-let windowBlurred = false;
-const focusListeners = new Set<() => void>();
-if (typeof window !== "undefined") {
-  window.addEventListener("blur", () => {
-    windowBlurred = true;
-  });
-  window.addEventListener("focus", () => {
-    windowBlurred = false;
-    for (const listener of focusListeners) listener();
-  });
-}
-
-/**
  * Ask every `everyMs` while a person can see one of `places` (`null`: the map, whatever it shows) in a
- * window that is not hidden, and at once when that begins. While it is quiet (`quiet.ts`) it waits, for a while; what somebody
- * has to be told at once does not (`waits`). A question still open when its turn comes is not asked twice: `late` hears
- * of it instead. `ask` handles its own failure.
+ * window that is not hidden, and at once when that begins. While it is quiet (`quiet.ts`) or unfocused
+ * (`use-in-front.ts`) it waits, for a while; what somebody has to be told at once does not (`waits`).
+ * A question still open when its turn comes is not asked twice: `late` hears of it instead. `ask`
+ * handles its own failure.
  */
 export function polled(
   places: readonly PlaceId[] | null,
@@ -203,7 +188,7 @@ export function polled(
   /** Its turn came while it was quiet or unfocused. */
   let missed = false;
   let askedAt = Number.NEGATIVE_INFINITY;
-  const isSlow = () => isQuiet() || windowBlurred;
+  const isSlow = () => isQuiet() || !isWindowInFront();
   const tick = () => {
     missed = waits && isSlow() && performance.now() - askedAt < Math.max(QUIET_AT_MOST_MS, everyMs);
     if (missed) return;
@@ -243,14 +228,14 @@ export function polled(
     }
   };
   const leaveQuiet = onQuiet(wakeIfMissed);
-  focusListeners.add(wakeIfMissed);
+  const leaveFront = onWindowInFront(wakeIfMissed);
   document.addEventListener("visibilitychange", follow);
   follow();
   return () => {
     leave();
     leaveQuiet();
+    leaveFront();
     clearTimeout(after);
-    focusListeners.delete(wakeIfMissed);
     document.removeEventListener("visibilitychange", follow);
     if (timer !== null) clearInterval(timer);
   };

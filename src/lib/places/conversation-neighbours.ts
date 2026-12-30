@@ -10,6 +10,7 @@
  * confirmation.
  */
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useWindowInFront } from "@/hooks/use-in-front";
 import { type CoreClient, type CoreWatch, coreClient, isCoreError } from "@/lib/core";
 import type { CompanionNeighboursVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -1413,18 +1414,9 @@ export function useFullScreenConversationObserver(): void {
   const active = useCompanion((s) => s.active);
   const other = useCompanion((s) => s.other?.page ?? null);
   const primaryView = usePrimaryView();
-  const [docVisible, setDocVisible] = useState(
-    () => typeof document === "undefined" || document.visibilityState !== "hidden",
-  );
+  const inFront = useWindowInFront();
 
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const onVisibility = () => setDocVisible(document.visibilityState !== "hidden");
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, []);
-
-  const seen = primaryView === COMPANION_VIEW && docVisible;
+  const seen = primaryView === COMPANION_VIEW && inFront;
   const activeLive = active?.live === true;
   const otherLive = other?.live === true;
   const row = useMemo(

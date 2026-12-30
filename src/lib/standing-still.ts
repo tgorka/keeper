@@ -15,6 +15,7 @@
  * buttons (`in-sight.ts`); a press before that shows the next part instead, so that a key alone leads through it.
  */
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isWindowInFront, onWindowInFront } from "@/hooks/use-in-front";
 import {
   areInSight,
   bringIntoSight,
@@ -44,12 +45,7 @@ function hasActiveOverlay(card: Element): boolean {
 
 /** Where a card stands and how large it is, in whole pixels: what nobody sees is no movement. `null`: nobody sees the card. */
 function placeOf(card: Element): string | null {
-  if (
-    document.visibilityState === "hidden" ||
-    card.closest(COVERED) !== null ||
-    hasActiveOverlay(card)
-  )
-    return null;
+  if (!isWindowInFront() || card.closest(COVERED) !== null || hasActiveOverlay(card)) return null;
   const { left, top, width, height } = card.getBoundingClientRect();
   return [left, top, width, height].map(Math.round).join(" ");
 }
@@ -178,7 +174,7 @@ export function useStandsStill(
       cancelAnimationFrame(frame);
       clearTimeout(timer);
       const { readyMs } = look();
-      if (document.visibilityState === "hidden") return;
+      if (!isWindowInFront()) return;
       const now = Date.now();
       if ((readyMs !== null && now - readyMs < RIPE_MS) || now < holdReadUntil.current)
         frame = requestAnimationFrame(watch);
@@ -245,7 +241,7 @@ export function useStandsStill(
     window.addEventListener("blur", onUp);
     window.addEventListener("scroll", watch, true);
     window.addEventListener("resize", resize);
-    document.addEventListener("visibilitychange", watch);
+    const leaveFront = onWindowInFront(watch);
     return () => {
       cancelAnimationFrame(frame);
       clearTimeout(timer);
@@ -260,7 +256,7 @@ export function useStandsStill(
       window.removeEventListener("blur", onUp);
       window.removeEventListener("scroll", watch, true);
       window.removeEventListener("resize", resize);
-      document.removeEventListener("visibilitychange", watch);
+      leaveFront();
     };
   }, [says, look, card]);
 
