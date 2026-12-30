@@ -244,6 +244,12 @@ describe("writing-stone scrim, hover brightness, and drop-shadow filter budget",
     expect(river).toMatch(
       /\.journey-view\[data-light="dusk"\]\s+\.journey-spike-pine\s*\{[^}]*brightness\(/,
     );
+    expect(river).toMatch(
+      /\.journey-view\[data-light="dusk"\]\s+\.journey-spike-heart\s+path\s*\{[^}]*color-mix\(in srgb,\s*var\(--river-edge-links-to\)\s+86%,\s*black\)/,
+    );
+    const spikeTsx = readSrc("components/graph-journey/spike.tsx");
+    expect(spikeTsx).toContain('ctx.globalCompositeOperation = "source-atop"');
+    expect(spikeTsx).toContain("const DUSK_DIM_ALPHA = 0.14;");
   });
 });
 
@@ -600,7 +606,7 @@ describe("scroll containment and bounded box-shadow radii", () => {
     // and entry rows keep left padding so wrapped action buttons do not clip their focus ring.
     const readOnlyRoot = readSrc("components/files/read-only-root.tsx");
     expect(readOnlyRoot).toContain(
-      'className="-my-1 flex flex-col gap-1 py-1 [contain:layout_paint]"',
+      'className="-my-1 flex flex-col gap-1 py-1 [contain:layout_paint] [overflow-wrap:anywhere]"',
     );
     expect(readOnlyRoot).toContain('"flex flex-wrap items-center gap-1 rounded-md pr-3 pl-1"');
   });

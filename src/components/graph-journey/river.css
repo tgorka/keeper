@@ -3303,6 +3303,16 @@
   animation: journey-spike-heart 1.45s ease-out forwards;
 }
 
+.journey-spike-heart path {
+  fill: var(--river-edge-links-to);
+  stroke: var(--journey-ink);
+}
+
+.journey-view[data-light="dusk"] .journey-spike-heart path {
+  fill: color-mix(in srgb, var(--river-edge-links-to) 86%, black);
+  stroke: color-mix(in srgb, var(--journey-ink) 86%, black);
+}
+
 @keyframes journey-spike-heart {
   0% {
     opacity: 0;
