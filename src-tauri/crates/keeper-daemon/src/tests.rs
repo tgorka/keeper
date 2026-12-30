@@ -1581,13 +1581,15 @@ async fn a_phone_lists_app_and_files() {
     assert_eq!(module_ids(&core.local()).await, ["app", "files", "link"]);
 }
 
-/// The workspace denies unsafe code, and this crate may lift that eight times: on the helpers by
-/// which a Mac is asked what is open (`macos_open_probe.rs`, the audited inventory in
-/// `docs/constraints-and-limitations.md`). A ninth, or one anywhere else, needs a decision first.
+/// The workspace denies unsafe code, and this crate may lift that ten times: on the eight helpers
+/// by which a Mac is asked what is open (`macos_open_probe.rs`, D-42) and on the two helpers by
+/// which Linux takes and releases a transient write lease (`linux_open_probe.rs`, Story 0.5),
+/// each listed in `docs/constraints-and-limitations.md`. Another, or one anywhere else, needs a
+/// decision first.
 #[test]
-fn only_eight_helpers_of_one_file_may_be_unsafe() {
+fn only_audited_open_probe_helpers_may_be_unsafe() {
     const LINT: &str = concat!("unsafe", "_code");
-    const HELPERS: [&str; 8] = [
+    const MACOS_HELPERS: [&str; 8] = [
         "clear_errno",
         "last_errno",
         "current_euid",
@@ -1597,6 +1599,7 @@ fn only_eight_helpers_of_one_file_may_be_unsafe() {
         "proc_list_fds_fill",
         "proc_fd_vnode_info",
     ];
+    const LINUX_HELPERS: [&str; 2] = ["ignore_sigio", "probe_write_lease_fd"];
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut left = vec![here.to_owned()];
     let mut lifted: Vec<(String, String)> = Vec::new();
@@ -1636,11 +1639,20 @@ fn only_eight_helpers_of_one_file_may_be_unsafe() {
         }
     }
     lifted.sort();
-    let mut audited = HELPERS.map(|f| ("macos_open_probe.rs".to_owned(), f.to_owned()));
+    let mut audited: Vec<(String, String)> = MACOS_HELPERS
+        .into_iter()
+        .map(|f| ("macos_open_probe.rs".to_owned(), f.to_owned()))
+        .chain(
+            LINUX_HELPERS
+                .into_iter()
+                .map(|f| ("linux_open_probe.rs".to_owned(), f.to_owned())),
+        )
+        .collect();
     audited.sort();
     assert_eq!(lifted, audited);
     let library = include_str!("lib.rs");
     assert!(library.contains("\n#[cfg(target_os = \"macos\")]\nmod macos_open_probe;\n"));
+    assert!(library.contains("\n#[cfg(target_os = \"linux\")]\nmod linux_open_probe;\n"));
     let manifest = include_str!("../Cargo.toml");
     assert!(manifest.contains("\n[lints]\nworkspace = true\n"));
 }

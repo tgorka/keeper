@@ -1,5 +1,11 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const filesRemoveDeletedHere = vi.fn();
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  filesRemoveDeletedHere: (...args: unknown[]) => filesRemoveDeletedHere(...args),
+}));
 
 import {
   SYNC_CONFLICT_NOTE,
@@ -24,10 +30,15 @@ import {
   PinButton,
   RELEASE_LABEL,
   RELEASE_NOW_LABEL,
+  REMOVE_DELETED_HERE_LABEL,
   UNPIN_LABEL,
   WRITE_BACK_PROBLEMS_LABEL,
   WRITE_BACK_SETTLING_LABEL,
 } from "./local-state";
+
+beforeEach(() => {
+  filesRemoveDeletedHere.mockReset().mockResolvedValue(true);
+});
 
 afterEach(() => {
   cleanup();
@@ -471,5 +482,54 @@ describe("the drive card on a phone", () => {
     fireEvent.click(screen.getByText(COUNT));
     expect(screen.getAllByText(looking)).toHaveLength(1);
     unmount();
+  });
+
+  it("offers Remove it here on openUnknown lines in DriveCard and calls onChanged", async () => {
+    const onChanged = vi.fn();
+    render(
+      <DriveCard
+        card={makeDriveCard({
+          writeBack: {
+            domain: "acme",
+            drive: "Shared",
+            warning: null,
+            error: null,
+            problems: [
+              {
+                path: "notes/gone.md",
+                escaped: null,
+                problem: "openUnknown",
+                sentence:
+                  "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.",
+              },
+              {
+                path: "notes/failed.md",
+                escaped: null,
+                problem: "failed",
+                sentence: "This file could not be sent. keeper tries again.",
+              },
+            ],
+            settling: [],
+            uploading: null,
+            conflicts: [],
+          },
+        })}
+        busy={false}
+        onReleaseNow={vi.fn()}
+        onChanged={onChanged}
+      />,
+    );
+
+    const removeButton = screen.getByRole("button", {
+      name: `${REMOVE_DELETED_HERE_LABEL}: notes/gone.md`,
+    });
+    expect(
+      screen.queryByRole("button", { name: `${REMOVE_DELETED_HERE_LABEL}: notes/failed.md` }),
+    ).toBeNull();
+    fireEvent.click(removeButton);
+    await waitFor(() =>
+      expect(filesRemoveDeletedHere).toHaveBeenCalledWith("acme", "Shared", "notes/gone.md"),
+    );
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
   });
 });

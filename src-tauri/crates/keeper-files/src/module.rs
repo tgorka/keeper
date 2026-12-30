@@ -507,6 +507,7 @@ pub fn code_of(error: &FilesError) -> String {
         FilesError::Exists(_) => "files.exists".to_owned(),
         FilesError::NoFileList(_) => "no_file_list".to_owned(),
         FilesError::Private => keeper_private::CODE.to_owned(),
+        FilesError::Open(_) => "open".to_owned(),
     }
 }
 
@@ -528,6 +529,7 @@ fn detail_of(error: &FilesError) -> Option<Value> {
             waiting,
         } => Some(json!({"entry_id": entry_id, "revision": revision, "waiting": waiting})),
         FilesError::Exists(there) => Some(json!({"there": there})),
+        FilesError::Open(path) => Some(json!({"path": path})),
         _ => None,
     }
 }
@@ -724,6 +726,7 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Marked(_)
         | FilesError::NoFileList(_)
         | FilesError::Private
+        | FilesError::Open(_)
         | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
             ErrorCode::Refused
         }

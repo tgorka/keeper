@@ -22,7 +22,7 @@ import type { SyncShown } from "@/components/sync/drives-sync-panel";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
 import { logFailure } from "@/lib/failure";
-import { filesSyncNow } from "@/lib/ipc/client";
+import { filesRemoveDeletedHere, filesSyncNow } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type Drill, drillOf, useDrill } from "./drill";
@@ -38,12 +38,17 @@ import { loadingPlace, SYNC_SIGN } from "./later";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { publishPlace } from "./published";
+import { openOnRiver } from "./requested-place";
 import { CONFLICTS_LISTED, readSyncAgain, syncSignal, useSignal } from "./signals";
 import {
   conflictsOf,
   conflictTitle,
+  deletedStillHereLabel,
+  deletedStillHereOf,
+  driveFolderKey,
   type ListedDrive,
   listedDrives,
+  REMOVE_DELETED_HERE_LABEL,
   refusedOf,
   STATE_LOOK,
   type SyncRead,
@@ -223,6 +228,66 @@ function onTheMap(read: SyncRead, drives: readonly ListedDrive[]) {
   return [...links].map(([link, at]) => ({ link, ...at }));
 }
 
+export const REMOVE_DELETED_HERE_FAILED = "Could not remove this file here.";
+
+async function removeDeletedHere(
+  domain: string,
+  drive: string,
+  path: string,
+): Promise<string | null> {
+  try {
+    await filesRemoveDeletedHere(domain, drive, path);
+    await readSyncAgain();
+    return null;
+  } catch (raw: unknown) {
+    logFailure("places.removeDeletedHere")(raw);
+    return syncErrorMessage(raw, REMOVE_DELETED_HERE_FAILED);
+  }
+}
+
+/** Ties placed on each drive's folder node when files deleted elsewhere remain on disk. */
+function deletedTies(
+  read: SyncRead,
+  drives: readonly ListedDrive[],
+  removeDeleted: (domain: string, drive: string, path: string) => Promise<string | null>,
+  go: Opens,
+): PlaceTie[] {
+  const out: PlaceTie[] = [];
+  for (const { domain, drive } of drives) {
+    if (drive === null) continue;
+    const items = deletedStillHereOf(domain.domain, drive);
+    if (items.length === 0) continue;
+    const link = read.driveFolders[driveFolderKey(domain.domain, drive.drive)];
+    if (link === undefined) continue;
+    const first = items[0];
+    out.push({
+      link,
+      verb: "Deleted elsewhere",
+      says: deletedStillHereLabel(items.length),
+      run: () => {
+        go.open(
+          {
+            domain: domain.domain,
+            drive: drive.drive,
+            file: { drive: drive.drive, path: first.path },
+            conflicts: false,
+          },
+          `sync:deleted:${domain.domain}:${drive.drive}`,
+        );
+        openOnRiver(SYNC_SIGN.id, { own: true });
+      },
+      items: items.map((item) => ({
+        id: `${item.domain}:${item.drive}:${item.escaped ?? item.path}`,
+        title: item.escaped ?? item.path,
+        detail: item.sentence,
+        actLabel: REMOVE_DELETED_HERE_LABEL,
+        run: () => removeDeleted(item.domain, item.drive, item.path),
+      })),
+    });
+  }
+  return out;
+}
+
 const isAt = ({ domain, drive }: ListedDrive, at: SyncAt): boolean =>
   domain.domain === at.domain && (drive?.drive ?? null) === at.drive;
 
@@ -241,6 +306,8 @@ interface SyncStands {
   open?: SyncAt | null;
   returnTo?: PlaceReturn | null;
   go?: Opens;
+  /** Explicit override removing one `openUnknown` deleted file on disk. */
+  removeDeleted?: (domain: string, drive: string, path: string) => Promise<string | null>;
 }
 
 /** `null` where this device keeps no drive in step with a server; until that is known it says that it is loading. */
@@ -258,6 +325,7 @@ export function syncVm(
     open = null,
     returnTo = null,
     go = syncDrill,
+    removeDeleted = removeDeletedHere,
   }: SyncStands = {},
 ): PlaceVm | null {
   const { vm, failed } = read;
@@ -342,7 +410,10 @@ export function syncVm(
     folders: stonesOf(at, []),
     reading: readingWith(syncReading(read), follows),
     face: { ...face, refused },
-    ties: conflicts.map(({ link }): PlaceTie => ({ link, verb: "Two versions" })),
+    ties: [
+      ...conflicts.map(({ link }): PlaceTie => ({ link, verb: "Two versions" })),
+      ...deletedTies(read, drives, removeDeleted, go),
+    ],
     within(domains): PlaceSaid | null {
       const sub = syncIn(read, domains);
       const vm = syncVm(sub, runs, run, {
@@ -353,6 +424,7 @@ export function syncVm(
         versions,
         refused,
         go,
+        removeDeleted,
       });
       if (vm === null) return null;
       const subDrives = listedDrives(sub);

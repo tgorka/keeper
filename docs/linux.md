@@ -412,22 +412,22 @@ and home do not exist in there.
   client: `{"command": "keeper-cli", "args": ["mcp"]}`), run as you with your
   `HOME` and `XDG_DATA_HOME`.
 - **A file another device deleted or a release frees** leaves this disk only
-  when keeper can see that no program has it open: it reads every process's
-  `/proc/<pid>/fd`. A process of yours whose descriptors the kernel will not
-  show keeper (one running with a capability keeper lacks, or under another
-  primary group) makes keeper answer "cannot tell", and the file stays, listed
-  in Sync under its drive with "keeper cannot tell on this system whether
-  another program has it open" — nothing is lost, but deletes from other
-  devices are not applied while it runs. On NixOS this is likely
-  `gnome-keyring-daemon`, which the `services.gnome.gnome-keyring` module starts
-  through a capability wrapper (`cap_ipc_lock`); check with
-  `grep -E 'Name|CapEff' /proc/$(pgrep -f gnome-keyring-daemon)/status`. If its
-  `CapEff` is not all zeros and Sync lists such files, use gnome-keyring built
-  with `useWrappedDaemon = false` (an overlay:
-  `gnome-keyring = prev.gnome-keyring.override { useWrappedDaemon = false; }`),
-  at the cost of its secrets not being locked in memory. keeper does not skip
-  such processes itself: telling a daemon from an editor with an extra
-  capability is not something it can do safely.
+  when keeper can confirm no program has it open. On Linux, `keeper` and
+  `keeperd` first ask the kernel directly with a transient write lease
+  (`fcntl(F_SETLEASE, F_WRLCK)`, released immediately with `F_UNLCK`, with
+  `SIGIO` ignored process-wide so a concurrent opener cannot interrupt the
+  daemon). That answers in microseconds on local filesystems (`ext4`, `btrfs`,
+  `xfs`, `tmpfs`) without reading `/proc`, so processes of yours that carry
+  capabilities keeper lacks — such as `systemd --user` or a capability-wrapped
+  `gnome-keyring-daemon` — no longer block remote deletes or release sweeps.
+  On filesystems or paths where leases do not apply (FUSE, `gocryptfs`, NFS,
+  non-owned files), keeper falls back lazily to the AD-125 `/proc/<pid>/fd`
+  walk (at most one `/proc` snapshot per release sweep). If a capability-wrapped
+  process still blinds `/proc` on such a filesystem, the file stays safely on
+  disk rather than risking data loss, Sync stops reporting "Up to date", and
+  the drive's folder node on the map and its Sync card offer **Remove it here**
+  so you can remove each untouched file explicitly (refused if a program is
+  confirmed to hold it open or if you edited the file locally).
 - **Light and dark** follow the desktop through the portal's Settings
   interface, which `xdg-desktop-portal-gtk` provides (the Hyprland portal alone
   does not).

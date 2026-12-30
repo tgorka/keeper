@@ -69,7 +69,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::after_stop::{HeldHere, Looked};
+use crate::after_stop::{HeldHere, HeldWhy, Looked};
 use crate::command::{unreachable, word_of, Delivered};
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
 use crate::live_tree::{LiveTree, Named};
@@ -317,6 +317,17 @@ struct DriveState {
 
 /// The cards, readable while a pass runs (a transfer's progress).
 pub type Cards = Arc<Mutex<BTreeMap<String, WriteBackVm>>>;
+
+/// Remove a resolved [`WriteBackProblem::OpenUnknown`] line from the cached
+/// cards immediately after [`Files::remove_deleted_here`] succeeds, so the
+/// next overview read reflects the removal before the background pass runs.
+pub fn clear_open_unknown(cards: &Cards, drive: &str, path: &str) {
+    let mut cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(card) = cards.get_mut(drive) {
+        card.problems
+            .retain(|line| !(line.problem == WriteBackProblem::OpenUnknown && line.path == path));
+    }
+}
 
 /// One domain's write-back state between passes: a watcher and a gate per
 /// drive folder, made on the first pass that sees the folder.
@@ -2910,6 +2921,198 @@ impl Files {
         self.local.delete_row(&seen.entry_id)?;
         prune_emptied(&chain, folders, emptied);
         Ok(TakeOut::Removed)
+    }
+
+    /// Explicitly remove a file deleted elsewhere that stayed on this disk
+    /// because keeper could not tell whether a program had it open
+    /// ([`WriteBackProblem::OpenUnknown`], Story 0.5 / E00-REQ-12).
+    ///
+    /// Re-verifies every safety invariant before touching disk: the drive's
+    /// file list is whole here (`!awaits_file_list`, `#1063`); `path` is
+    /// validated through `keeper-paths` and walked through `DirHandle` without
+    /// following symlinks; a `seen` row exists whose remote entry is deleted
+    /// with the same `content_id` and no live entry occupies `path`; no
+    /// replacement put waits in the outbox; disk identity and content digest
+    /// still match `seen` (any local edit is kept); and the open-file probe
+    /// must not answer [`OpenFileState::Open`] (refused with
+    /// [`FilesError::Open`], while [`OpenFileState::Closed`] and
+    /// [`OpenFileState::Unknown`] proceed because the person asked to remove it).
+    ///
+    /// Returns `Ok(true)` when removed, `Ok(false)` when already gone, changed,
+    /// awaiting a whole file list, or no longer eligible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::PathRefused`] for an invalid drive-relative path,
+    /// [`FilesError::Open`] when a program definitively holds the file open,
+    /// [`FilesError::Private`] when hidden behind a restricted door, or
+    /// [`FilesError::Local`] / [`FilesError::Storage`] / [`FilesError::Replica`].
+    pub fn remove_deleted_here(&self, drive: &str, path: &str) -> Result<bool, FilesError> {
+        self.guard_left()?;
+        if self.awaits_file_list(drive)? {
+            return Ok(false);
+        }
+        let segments = keeper_paths::plain_segments(path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
+        let names = segments
+            .iter()
+            .map(|segment| {
+                segment
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| FilesError::PathRefused(path.to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if names.is_empty() {
+            return Err(FilesError::PathRefused(path.to_owned()));
+        }
+        let normalized = names.join("/");
+        if self.lesser
+            && !self
+                .source
+                .replica
+                .lets_out(&json!({ "drive": drive, "path": normalized }))?
+        {
+            return Err(FilesError::Private);
+        }
+        let _follow_guard = self
+            .locks
+            .follow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(folder) = self.local.folder_binding(drive)?.folder else {
+            return Ok(false);
+        };
+        let Ok(bound) = self.bound_folder(drive, &folder)? else {
+            return Ok(false);
+        };
+        let generation = bound.generation.clone();
+        let held_entries = self.local.held_rows(drive)?;
+        if self
+            .local
+            .holds(drive)?
+            .into_iter()
+            .any(|hold| hold.why != HeldWhy::Back && hold.file.path == normalized)
+        {
+            return Ok(false);
+        }
+        let mut excludes = Excludes::new(
+            ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()))?,
+        );
+        excludes.sessions_of(self.device_only(drive)?);
+        let tree = match self.live_tree(drive) {
+            Ok(tree) => tree,
+            Err(FilesError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // Never remove a path that a live entry now occupies.
+        if tree.at(&normalized)?.is_some() {
+            return Ok(false);
+        }
+        let mut rules = Rules {
+            excludes,
+            tree,
+            listings: HashMap::new(),
+            listed: 0,
+        };
+        let parts: Vec<&str> = normalized.split('/').collect();
+        let Some((&leaf_name, folders)) = parts.split_last() else {
+            return Ok(false);
+        };
+        let Ok(sync) = bound
+            .dir
+            .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
+        else {
+            return Ok(false);
+        };
+        let mut chain: Vec<Option<DirHandle>> = vec![Some(bound.dir)];
+        let mut prefix = String::new();
+        for name in folders {
+            let child = {
+                let Some(Some(dir)) = chain.last() else {
+                    return Ok(false);
+                };
+                if !rules.takes(dir, &prefix, name, ItemKind::Dir)? {
+                    return Ok(false);
+                }
+                let Ok(child) = dir.child(OsStr::new(name)) else {
+                    return Ok(false);
+                };
+                child
+            };
+            if chain.iter().flatten().count() >= crate::folder::HANDLE_BUDGET {
+                if let Some(shallowest) = chain.iter_mut().find(|dir| dir.is_some()) {
+                    *shallowest = None;
+                }
+            }
+            chain.push(Some(child));
+            prefix = join(&prefix, name);
+        }
+        let Some(Some(dir)) = chain.last() else {
+            return Ok(false);
+        };
+        if !rules.takes(dir, &prefix, leaf_name, ItemKind::File)? {
+            return Ok(false);
+        }
+        let leaf = OsStr::new(leaf_name);
+        let Ok(Some((_, sample))) = dir.file(leaf) else {
+            return Ok(false);
+        };
+        let abs = dir.path().join(leaf);
+        let waiting = self.waiting_places()?;
+        let digest = std::cell::OnceCell::new();
+        let mut candidate = None;
+        for seen in self.local.seen_in(drive)? {
+            if seen.path != normalized
+                || held_entries.contains(&seen.entry_id)
+                || !identity_of(&seen, &sample)
+            {
+                continue;
+            }
+            if self
+                .local
+                .row(&seen.entry_id)?
+                .is_some_and(|row| row.fetch_tmp.is_some())
+            {
+                continue;
+            }
+            let Some(entry) = self.entry(&seen.entry_id)? else {
+                continue;
+            };
+            if entry.lifecycle == Lifecycle::Live
+                || entry.content_id.as_deref() != Some(seen.content_id.as_str())
+                || waiting.replaces.contains_key(&entry.id)
+            {
+                continue;
+            }
+            let actual = digest.get_or_init(|| content_of(&abs, &sample));
+            if actual.as_deref() != Some(seen.content_id.as_str()) {
+                continue;
+            }
+            candidate = Some(seen);
+            break;
+        }
+        let Some(seen) = candidate else {
+            return Ok(false);
+        };
+        match (self.probes.open)(&abs) {
+            OpenFileState::Open => return Err(FilesError::Open(seen.path.clone())),
+            OpenFileState::Closed | OpenFileState::Unknown => {}
+        }
+        if self.awaits_file_list(&seen.drive)?
+            || self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation.as_str())
+        {
+            return Ok(false);
+        }
+        let emptied = not_live_from_below(folders, &rules.tree)?;
+        if !self.remove_as_seen(dir, leaf, &sync, &seen, &generation) {
+            return Ok(false);
+        }
+        self.local.forget_seen(&seen.entry_id)?;
+        self.local.delete_row(&seen.entry_id)?;
+        prune_emptied(&chain, folders, emptied);
+        self.tap(&seen.drive, &seen.path);
+        Ok(true)
     }
 
     /// Remove `leaf` from `dir` only while it is the file `seen` names. It
