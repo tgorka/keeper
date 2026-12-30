@@ -1472,16 +1472,18 @@ async fn apply_batch(
         }
     }
     // Reconcile confirmed external deletions (`NotFound` only, never transient I/O or
-    // permission errors) after rename detection finishes for the batch.
-    for rel in &removed_paths {
-        let confirmed_gone = matches!(
-            std::fs::symlink_metadata(vault.join(rel)),
-            Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
-        );
-        if !renamed_from.contains(rel) && confirmed_gone {
-            crate::notes_nodes::gone(vault, rel);
-        }
-    }
+    // permission errors) after rename detection finishes for the batch, flushing cache once.
+    let confirmed_removed: Vec<String> = removed_paths
+        .into_iter()
+        .filter(|rel| {
+            !renamed_from.contains(rel)
+                && matches!(
+                    std::fs::symlink_metadata(vault.join(rel)),
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+        })
+        .collect();
+    crate::notes_nodes::gone_many(vault, &confirmed_removed);
     if !changed {
         return changes;
     }
