@@ -624,6 +624,61 @@ describe("following", () => {
 
     stop();
   });
+
+  it("ignores stale rejections from a superseded foreground snapshot and detaches pre-blur status reads", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    calls.length = 0;
+
+    // Blur #1 -> Focus #1 starts snapshot #1 and status #1 that both remain pending.
+    window.dispatchEvent(new Event("blur"));
+    const rejectThreads: Array<(err: unknown) => void> = [];
+    const resolveThreads: Array<(p: ThreadsPageVm) => void> = [];
+    const statusResolvers: Array<{
+      resolve: (s: ReturnType<typeof companionStatus>) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    answers["companion.threads"] = () =>
+      new Promise((resolve, reject) => {
+        resolveThreads.push(resolve);
+        rejectThreads.push(reject);
+      });
+    answers["companion.status"] = () =>
+      new Promise((resolve, reject) => {
+        statusResolvers.push({ resolve, reject });
+      });
+
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(1);
+    expect(named("companion.status")).toHaveLength(1);
+
+    // Blur #2 detaches pre-blur status #1 and supersedes snapshot #1; Focus #2 starts fresh calls.
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await later();
+    expect(named("companion.threads")).toHaveLength(2);
+    expect(named("companion.status")).toHaveLength(2);
+
+    // Snapshot #2 and status #2 succeed with live fresh state.
+    resolveThreads[1](companionPage(rows(4), { revision: 12, live: true }));
+    statusResolvers[1].resolve(companionStatus(null));
+    await later();
+    expect(state().on).toBe(true);
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(12);
+
+    // Superseded snapshot #1 and pre-blur status #1 reject with OFF / UNAVAILABLE -> must be ignored.
+    rejectThreads[0]({ ...UNAVAILABLE, reason: "off", message: "stale off" });
+    statusResolvers[0].reject({ ...UNAVAILABLE, reason: "off", message: "stale status off" });
+    await later();
+    expect(state().on).toBe(true);
+    expect(state().active?.live).toBe(true);
+    expect(state().active?.revision).toBe(12);
+
+    stop();
+  });
 });
 
 describe("the other machines", () => {

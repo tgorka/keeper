@@ -1457,20 +1457,28 @@ async fn apply_batch(
                 changed = true;
             }
             // Gone, or replaced by something that is not a regular file.
-            _ => {
+            meta_res => {
                 if let Some(entry) = state.entries.get(rel) {
                     changes.push(SearchChange::Remove(entry.id.clone()));
                 }
                 if remove(state, rel) {
-                    removed_paths.push(rel.clone());
+                    if matches!(meta_res, Err(ref error) if error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        removed_paths.push(rel.clone());
+                    }
                     changed = true;
                 }
             }
         }
     }
-    // Reconcile confirmed external deletions after rename detection finishes for the batch.
+    // Reconcile confirmed external deletions (`NotFound` only, never transient I/O or
+    // permission errors) after rename detection finishes for the batch.
     for rel in &removed_paths {
-        if !renamed_from.contains(rel) && !vault.join(rel).exists() {
+        let confirmed_gone = matches!(
+            std::fs::symlink_metadata(vault.join(rel)),
+            Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if !renamed_from.contains(rel) && confirmed_gone {
             crate::notes_nodes::gone(vault, rel);
         }
     }

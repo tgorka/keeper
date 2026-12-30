@@ -416,12 +416,16 @@ async function gathered(
   let failed: string | null = null;
   while (last.nextCursor !== null && rows.length < wanted && failed === null && current()) {
     try {
-      last = await ask("companion.threads", {
-        shelf,
-        cursor: last.nextCursor,
-        limit: Math.min(PAGE_MOST, wanted - rows.length),
-        ...everywhere(shelf),
-      });
+      last = await ask(
+        "companion.threads",
+        {
+          shelf,
+          cursor: last.nextCursor,
+          limit: Math.min(PAGE_MOST, wanted - rows.length),
+          ...everywhere(shelf),
+        },
+        current,
+      );
     } catch (raw: unknown) {
       logFailure("companion.page")(raw);
       failed = syncErrorMessage(raw, NOT_READ);
@@ -444,12 +448,16 @@ const archivedIn = (page: ThreadsPageVm, shelf: Shelf): Partial<CompanionState> 
 /** The active shelf is asked for with every machine's; the others are this device's alone. */
 const everywhere = (shelf: Shelf) => (shelf === "active" ? { machines: true } : {});
 
-const first = (shelf: Shelf, wanted: number) =>
-  ask("companion.threads", {
-    shelf,
-    limit: Math.min(PAGE_MOST, wanted),
-    ...everywhere(shelf),
-  });
+const first = (shelf: Shelf, wanted: number, isCurrent?: () => boolean) =>
+  ask(
+    "companion.threads",
+    {
+      shelf,
+      limit: Math.min(PAGE_MOST, wanted),
+      ...everywhere(shelf),
+    },
+    isCurrent,
+  );
 
 /** How many of the active ones the list beside the companion asked for, whatever shelf the map is on. */
 let activeWanted = 0;
@@ -518,13 +526,15 @@ async function keepActive(
 }
 
 const readActive = () => {
-  // Supersede any older open wait so a pre-refresh long poll (even with a numerically higher
-  // revision from before a daemon restart) cannot paginate or overwrite this fresh read.
+  // Supersede any older open wait or earlier foreground snapshot so a stale rejection
+  // (or stale `"off"`) cannot mark fresh active state lost or disable the companion.
   waitGen += 1;
+  const myGen = waitGen;
+  const activeCurrent = () => myGen === waitGen;
   waiting = null;
   waitingApplied = null;
   waitingRevision = null;
-  return keepActive(first("active", PAGE_MOST));
+  return keepActive(first("active", PAGE_MOST, activeCurrent), false, activeCurrent);
 };
 
 /** The active shelf could not be read: the last list stays, and is not known to be how things are. */
@@ -546,7 +556,12 @@ async function readOther(): Promise<void> {
   const current = () =>
     asked === epoch && turn === otherTurn && companionStore.getState().shelf === shelf;
   try {
-    const { page, failed } = await gathered(await first(shelf, wanted), shelf, wanted, current);
+    const { page, failed } = await gathered(
+      await first(shelf, wanted, current),
+      shelf,
+      wanted,
+      current,
+    );
     if (current()) {
       const prev = companionStore.getState();
       const prevOther = prev.other?.shelf === shelf ? prev.other : null;
@@ -707,6 +722,8 @@ function startWatcher(): () => void {
       needsForegroundRefresh = true;
       lookGen += 1;
       waitGen += 1;
+      statusGen += 1;
+      readingStatus = null;
       waiting = null;
       waitingApplied = null;
       waitingRevision = null;

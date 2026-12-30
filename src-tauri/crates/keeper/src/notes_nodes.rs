@@ -160,6 +160,9 @@ struct Known {
     /// Remaining fast-cadence confirmation rounds after `settle()` wrote to the
     /// graph and the confirming `ask()` has not yet succeeded.
     confirm_pending: u8,
+    /// Monotonic generation bumped whenever a new edit arms `confirm_pending`,
+    /// so an older in-flight `ask()` cannot clear or consume a newer edit's retries.
+    confirm_gen: u64,
     /// Something here is not in the index yet.
     stirred: bool,
     /// A move is not in [`KEPT_FILE`] yet.
@@ -342,20 +345,27 @@ impl Known {
     }
 
     /// The facts of a file moved here go with it until the drive has it there.
-    /// Also follows intermediate paths in chained renames (A -> B -> C) by entry
-    /// identity when the drive already observed an intermediate name `B`.
+    /// Validates entry identity whenever known so a replacement entry at `from`
+    /// is never misassigned to `to`, and follows intermediate paths in chained
+    /// renames (A -> B -> C) by entry identity when the drive already observed `B`.
     fn follow_moves(&mut self) {
         for (to, from) in std::mem::take(&mut self.moved) {
             if self.files.contains_key(&to) {
                 continue;
             }
-            if let Some(facts) = self.files.remove(&from) {
-                self.files.insert(to.clone(), facts);
-                self.moved.insert(to, from);
-                continue;
+            let expected = self.left.get(&from).cloned();
+            let from_matches = self
+                .files
+                .get(&from)
+                .is_some_and(|facts| expected.as_ref().is_none_or(|exp| facts.entry == *exp));
+            if from_matches {
+                if let Some(facts) = self.files.remove(&from) {
+                    self.files.insert(to.clone(), facts);
+                    self.moved.insert(to, from);
+                    continue;
+                }
             }
-            let expected_entry = self.left.get(&from).cloned();
-            if let Some(expected) = expected_entry {
+            if let Some(expected) = expected {
                 let mid = self.files.iter().find_map(|(rel, facts)| {
                     (facts.entry == expected && self.left.get(rel) == Some(&expected))
                         .then(|| rel.clone())
@@ -592,6 +602,7 @@ pub(crate) fn gone(vault: &Vault, rel: &str) {
         if let Some(facts) = known.files.remove(rel) {
             let departed = origin.unwrap_or_else(|| rel.to_owned());
             known.left.insert(departed, facts.entry);
+            known.confirm_gen = known.confirm_gen.wrapping_add(1);
             known.confirm_pending = CONFIRM_TRIES;
         }
         known.mark = None;
@@ -857,7 +868,10 @@ pub(crate) fn due(vault: &Vault) -> bool {
 /// Confirm a successful graph write with an immediate `ask()`, keeping bounded
 /// fast-cadence confirmation retries if that immediate read fails transiently.
 async fn confirm_after_edit(map: &dyn Map, vault: &Vault) {
-    with(&vault.id, |known| known.confirm_pending = CONFIRM_TRIES);
+    with(&vault.id, |known| {
+        known.confirm_gen = known.confirm_gen.wrapping_add(1);
+        known.confirm_pending = CONFIRM_TRIES;
+    });
     ask(map, vault).await;
 }
 
@@ -920,12 +934,17 @@ async fn place(map: &dyn Map, vault: &Vault) -> Option<Place> {
 /// before.
 pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
     let _one = ASKING.lock().await;
-    with(&vault.id, |known| known.asked = Some(Instant::now()));
+    let confirm_gen_at_start = with(&vault.id, |known| {
+        known.asked = Some(Instant::now());
+        known.confirm_gen
+    });
     let Some(place) = place(map, vault).await else {
         with(&vault.id, |known| {
             known.nowhere = known.nowhere.saturating_add(1);
             known.rare = known.nowhere > 10;
-            known.confirm_pending = known.confirm_pending.saturating_sub(1);
+            if known.confirm_gen == confirm_gen_at_start {
+                known.confirm_pending = known.confirm_pending.saturating_sub(1);
+            }
         });
         return;
     };
@@ -941,7 +960,7 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
         let answer = match map.call("graph.notes", input).await {
             Ok(answer) => answer,
             Err(error) => {
-                not_told(vault, &error);
+                not_told(vault, &error, confirm_gen_at_start);
                 return;
             }
         };
@@ -954,7 +973,9 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
             },
             Err(error) => {
                 with(&vault.id, |known| {
-                    known.confirm_pending = known.confirm_pending.saturating_sub(1);
+                    if known.confirm_gen == confirm_gen_at_start {
+                        known.confirm_pending = known.confirm_pending.saturating_sub(1);
+                    }
                 });
                 tracing::warn!(vault = %vault.id, %error, "notes: the map's answer did not read");
                 return;
@@ -970,7 +991,9 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
     };
     let moved = with(&vault.id, |known| {
         known.rare = false;
-        known.confirm_pending = 0;
+        if known.confirm_gen == confirm_gen_at_start {
+            known.confirm_pending = 0;
+        }
         (known.nowhere, known.unmapped) = (0, 0);
         if told.unchanged {
             known.mark = Some(told.mark);
@@ -986,9 +1009,22 @@ pub(crate) async fn ask(map: &dyn Map, vault: &Vault) {
         let ways = known.moved.clone();
         known.mark = Some(told.mark);
         known.follow_moves();
+        // Retain intermediate reservations while their move remains unresolved, so an
+        // intervening snapshot still reporting `A` does not drop `B` before a later
+        // snapshot reports `B`.
+        let unresolved_move_entries: HashSet<String> = known
+            .moved
+            .keys()
+            .filter_map(|to| known.files.get(to).map(|f| f.entry.clone()))
+            .collect();
         known.left.retain(|rel, departed| {
-            remote_entries.get(rel) == Some(departed)
-                && known.files.get(rel).map(|local| &local.entry) != Some(departed)
+            let local_has_same = known
+                .files
+                .get(rel)
+                .is_some_and(|local| local.entry == *departed);
+            !local_has_same
+                && (remote_entries.get(rel) == Some(departed)
+                    || unresolved_move_entries.contains(departed))
         });
         let moved = known.placed != told.placed || known.files != was || known.moved != ways;
         known.placed = told.placed;
@@ -1090,13 +1126,15 @@ fn own_copy(vault: &Vault, made: &MadeNote, holds: Option<&String>) -> Option<St
 }
 
 /// The map did not say: where it is not on this device no note has a node.
-fn not_told(vault: &Vault, error: &CoreError) {
+fn not_told(vault: &Vault, error: &CoreError, confirm_gen_at_start: u64) {
     let none = matches!(
         error.reason.as_str(),
         "graph_unavailable" | "unknown_operation"
     );
     let had = with(&vault.id, |known| {
-        known.confirm_pending = known.confirm_pending.saturating_sub(1);
+        if known.confirm_gen == confirm_gen_at_start {
+            known.confirm_pending = known.confirm_pending.saturating_sub(1);
+        }
         if !none {
             known.rare = !error.retryable;
             return false;
@@ -1807,8 +1845,9 @@ mod focus_due_tests {
             "external body-only content edit must clear untouched status and restore 3 s cadence"
         );
 
-        // Chained rename (A -> B -> C) preserves intermediate reservation B and follows
-        // entry identity across an intermediate snapshot reporting B, then settles at C.
+        // Chained rename (A -> B -> C) survives an intervening snapshot still reporting A,
+        // refuses to misassign a replacement entry Y at A to C, tracks original entry X
+        // from intermediate B to C, and clears all reservations once C arrives.
         with(&vault.id, |known| {
             known.made.retain(|m| m.entry.is_some());
             known.untouched_made.clear();
@@ -1825,17 +1864,48 @@ mod focus_due_tests {
         renamed(&vault, "a.md", "b.md");
         renamed(&vault, "b.md", "c.md");
         with(&vault.id, |known| {
-            assert_eq!(
-                known.left.get("a.md").map(String::as_str),
-                Some("01JF0000000000000000000010")
+            // Intervening snapshot #1: drive still reports A = X (not B yet).
+            let remote_1 =
+                HashMap::from([("a.md".to_owned(), "01JF0000000000000000000010".to_owned())]);
+            known.files.clear();
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000010".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
             );
+            known.follow_moves();
+            let unresolved: HashSet<String> = known
+                .moved
+                .keys()
+                .filter_map(|to| known.files.get(to).map(|f| f.entry.clone()))
+                .collect();
+            known.left.retain(|rel, departed| {
+                let local_same = known
+                    .files
+                    .get(rel)
+                    .is_some_and(|local| local.entry == *departed);
+                !local_same
+                    && (remote_1.get(rel) == Some(departed) || unresolved.contains(departed))
+            });
             assert_eq!(
                 known.left.get("b.md").map(String::as_str),
                 Some("01JF0000000000000000000010"),
-                "intermediate path B must stay reserved"
+                "intermediate reservation B must survive intervening snapshot still reporting A"
             );
-            // Simulate a remote snapshot that already saw intermediate B (not yet C).
+
+            // Snapshot #2: replacement entry Y now occupies A while original X is at intermediate B.
             known.files.clear();
+            known.files.insert(
+                "a.md".to_owned(),
+                FileFacts {
+                    entry: "01JF0000000000000000000099".to_owned(),
+                    here: true,
+                    ..FileFacts::default()
+                },
+            );
             known.files.insert(
                 "b.md".to_owned(),
                 FileFacts {
@@ -1845,9 +1915,15 @@ mod focus_due_tests {
                 },
             );
             known.follow_moves();
-            assert!(
-                known.files.contains_key("c.md"),
-                "follow_moves must track entry from intermediate B to C"
+            assert_eq!(
+                known.files.get("a.md").map(|f| f.entry.as_str()),
+                Some("01JF0000000000000000000099"),
+                "replacement entry Y at A must not be misassigned to C"
+            );
+            assert_eq!(
+                known.files.get("c.md").map(|f| f.entry.as_str()),
+                Some("01JF0000000000000000000010"),
+                "follow_moves must track original entry X from intermediate B to C"
             );
             assert_eq!(known.moved.get("c.md").map(String::as_str), Some("b.md"));
         });
