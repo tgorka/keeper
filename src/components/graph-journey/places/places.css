@@ -2221,7 +2221,7 @@
   text-underline-offset: 3px;
 }
 
-.place-strip-part:focus-visible {
+.journey-map .place-strip-part:focus-visible {
   outline: 2px solid var(--river-lantern);
   outline-offset: -2px;
 }

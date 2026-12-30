@@ -68,9 +68,14 @@ function parseBoxShadowBlurs(value: string): number[] {
 }
 
 /**
- * Extract only animation-related rules (`animation:` and `animation-play-state:`) from a CSS file
- * so jsdom's CSSOM evaluates the exact selectors, `:has()`/`:is()` clauses, and cascade specificity
+ * Extract animation-related rules (`animation:` and `animation-play-state:`) from a CSS file so
+ * jsdom's CSSOM evaluates the exact selectors, `:has()`/`:is()` clauses, and cascade specificity
  * without stumbling on unrelated CSS nesting blocks elsewhere in the stylesheet.
+ *
+ * jsdom's CSSOM does not expand the `animation` shorthand into its `animation-play-state: running`
+ * longhand, so any non-`none` `animation:` declaration is paired with explicit
+ * `animation-play-state: running` in the same rule. That makes specificity regressions (e.g. a
+ * `(0,4,0)` pause rule losing to a `(0,5,0)` shorthand) fail immediately in jsdom as in WebKitGTK.
  */
 function extractAnimationCss(css: string): string {
   const clean = stripComments(css);
@@ -93,6 +98,13 @@ function extractAnimationCss(css: string): string {
         .split(";")
         .map((d) => d.trim())
         .filter((d) => /^animation(?:-play-state)?\s*:/.test(d));
+      const hasRunningShorthand = decls.some(
+        (d) => /^animation\s*:/.test(d) && !/^animation\s*:\s*none\b/.test(d),
+      );
+      const hasExplicitPlayState = decls.some((d) => /^animation-play-state\s*:/.test(d));
+      if (hasRunningShorthand && !hasExplicitPlayState) {
+        decls.push("animation-play-state: running");
+      }
       if (decls.length > 0) {
         rules.push(`${header} { ${decls.join("; ")}; }`);
       }
@@ -238,7 +250,7 @@ describe("pure-CSS ambient animation pausing verified via computed styles", () =
     style.dataset.compositorTest = "";
     style.textContent = [
       // Tailwind utilities present at runtime in `src/index.css`.
-      ".animate-spin, .motion-safe\\:animate-spin { animation: spin 1s linear infinite; }",
+      ".animate-spin, .motion-safe\\:animate-spin { animation: spin 1s linear infinite; animation-play-state: running; }",
       extractAnimationCss(river),
       extractAnimationCss(riverSearch),
       extractAnimationCss(places),
@@ -453,6 +465,58 @@ describe("pure-CSS ambient animation pausing verified via computed styles", () =
     f.expectAll(f.spinnerTargets, "running", 'data-ambient="running" spinners');
   });
 
+  it("detects shorthand specificity regressions in the test harness itself", () => {
+    const style = document.createElement("style");
+    style.dataset.compositorTest = "";
+    style.textContent = extractAnimationCss(`
+      .v[data-motion="full"] .s[data-tone="live"] .dot { animation: breathe 1s infinite; }
+      .p[data-filed] .s .dot { animation-play-state: paused; }
+    `);
+    document.head.appendChild(style);
+    const { container } = render(
+      <div className="v" data-motion="full">
+        <div className="p" data-filed="">
+          <div className="s" data-tone="live">
+            <span className="dot" />
+          </div>
+        </div>
+      </div>,
+    );
+    const dot = container.querySelector<HTMLElement>(".dot");
+    expect(dot).not.toBeNull();
+    // Lower-specificity `(0,4,0)` pause rule must lose to `(0,5,0)` animation shorthand.
+    expect(getComputedStyle(dot as HTMLElement).animationPlayState).toBe("running");
+  });
+
+  it("keeps .place-strip-part focus outline inset inside .journey-map", () => {
+    const riverClean = stripComments(river);
+    const placesClean = stripComments(places);
+    const mapFocus =
+      /\.journey-map\s+:is\(button,\s*input,\s*select\):focus-visible[^{]*\{[^}]*\}/.exec(
+        riverClean,
+      )?.[0];
+    const stripFocus = /\.journey-map\s+\.place-strip-part:focus-visible\s*\{[^}]*\}/.exec(
+      placesClean,
+    )?.[0];
+    expect(mapFocus).toBeDefined();
+    expect(stripFocus).toBeDefined();
+    const style = document.createElement("style");
+    style.dataset.compositorTest = "";
+    // Replace `:focus-visible` with `[data-focus]` so jsdom computes the exact cascade specificity.
+    style.textContent = `${mapFocus}\n${stripFocus}`.replace(/:focus-visible/g, "[data-focus]");
+    document.head.appendChild(style);
+    const { container } = render(
+      <div className="journey-map">
+        <button type="button" className="place-strip-part" data-focus="">
+          Part
+        </button>
+      </div>,
+    );
+    const btn = container.querySelector<HTMLElement>(".place-strip-part");
+    expect(btn).not.toBeNull();
+    expect(getComputedStyle(btn as HTMLElement).outlineOffset).toBe("-2px");
+  });
+
   it("keeps :has() selectors inside pause rules bounded to direct child/sibling combinators", () => {
     const pausedBlocks = (css: string) =>
       [...stripComments(css).matchAll(/([^{}]+)\{\s*animation-play-state:\s*paused;\s*\}/g)].map(
@@ -525,9 +589,9 @@ describe("scroll containment and bounded box-shadow radii", () => {
     expect(readSrc("components/files/files-phone-pane.tsx")).not.toMatch(
       /ref=\{scrollRef\}[^>]*\[contain:layout_paint\]/,
     );
-    // List-only branch in read-only-root carries containment safely outside the viewer branch.
+    // List-only branch in read-only-root carries containment with vertical focus-ring padding.
     expect(readSrc("components/files/read-only-root.tsx")).toContain(
-      'className="flex flex-col gap-1 [contain:layout_paint]"',
+      'className="-my-1 flex flex-col gap-1 py-1 [contain:layout_paint]"',
     );
   });
 
