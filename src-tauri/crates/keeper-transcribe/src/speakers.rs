@@ -30,8 +30,9 @@ pub const CENTROID_SAME: f32 = 0.65;
 const WINDOW: usize = 10 * RATE;
 const STEP: usize = 5 * RATE / 4;
 const LOCAL: usize = 3;
-/// The segmentation's frames: 270 samples apart.
+/// The segmentation's frames: 270 samples apart, 589 frames per 10 s window.
 const FRAME: usize = 270;
+const FRAMES_PER_WINDOW: usize = 589;
 /// A frame tells of what lies around its middle, half its reach in: this much
 /// later than where the frame's own samples begin.
 const LATER: usize = 360;
@@ -440,13 +441,15 @@ fn turns(windows: &[Window], people: &[Vec<f32>], frames: usize) -> Vec<(usize, 
 /// noise/rustle blips that would otherwise expand into >= 800 ms padded regions.
 const MIN_SPEECH_FRAMES: usize = 3;
 
-/// Turns per-window segmentation speech flags into padded, merged sample regions.
+/// Turns per-window segmentation speech flags into padded, merged sample regions
+/// restricted strictly to the selected (non-empty) windows.
 fn speech_regions(
     total_samples: usize,
     spoken: &[Vec<bool>],
 ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
-    let filtered = drop_brief_speech_blips(spoken, MIN_SPEECH_FRAMES);
-    crate::vad::regions_where(total_samples, |sample| {
+    let in_bounds = mask_padded_frames(total_samples, spoken);
+    let filtered = drop_brief_speech_blips(&in_bounds, MIN_SPEECH_FRAMES);
+    let regions = crate::vad::regions_where(total_samples, |sample| {
         filtered
             .get(sample / WINDOW)
             .and_then(|frames| {
@@ -455,7 +458,74 @@ fn speech_regions(
                 Some(frames[within])
             })
             .unwrap_or(false)
-    })
+    })?;
+    Ok(clip_to_selected_windows(&regions, spoken, total_samples))
+}
+
+/// Clears predictions whose frame center falls past `total_samples` (inside the
+/// zero-padded tail of a partial final window) before the minimum-run blip filter runs.
+fn mask_padded_frames(total_samples: usize, spoken: &[Vec<bool>]) -> Vec<Vec<bool>> {
+    spoken
+        .iter()
+        .enumerate()
+        .map(|(window_idx, frames)| {
+            let window_start = window_idx.saturating_mul(WINDOW);
+            frames
+                .iter()
+                .enumerate()
+                .map(|(frame_idx, &active)| {
+                    let center = window_start
+                        .saturating_add(LATER)
+                        .saturating_add(frame_idx.saturating_mul(FRAME));
+                    active && center < total_samples
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Intersects sorted fallback regions with the merged union of selected (non-empty)
+/// windows so downstream padding or EOF silence hysteresis never re-admits skipped loud audio.
+fn clip_to_selected_windows(
+    regions: &[std::ops::Range<usize>],
+    spoken: &[Vec<bool>],
+    total_samples: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut allowed: Vec<std::ops::Range<usize>> = Vec::new();
+    for (idx, frames) in spoken.iter().enumerate() {
+        if frames.is_empty() {
+            continue;
+        }
+        let start = idx.saturating_mul(WINDOW).min(total_samples);
+        let end = start.saturating_add(WINDOW).min(total_samples);
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = allowed.last_mut() {
+            if start <= last.end {
+                last.end = last.end.max(end);
+                continue;
+            }
+        }
+        allowed.push(start..end);
+    }
+    let mut clipped = Vec::with_capacity(regions.len());
+    let mut ai = 0;
+    for region in regions {
+        while ai < allowed.len() && allowed[ai].end <= region.start {
+            ai += 1;
+        }
+        let mut aj = ai;
+        while aj < allowed.len() && allowed[aj].start < region.end {
+            let lo = region.start.max(allowed[aj].start);
+            let hi = region.end.min(allowed[aj].end);
+            if lo < hi {
+                clipped.push(lo..hi);
+            }
+            aj += 1;
+        }
+    }
+    clipped
 }
 
 /// Clears runs of fewer than `min_run` consecutive `true` frames across adjacent
@@ -524,7 +594,7 @@ fn quiet_window_starts(samples: &[f32], max_window_rms: Option<f64>) -> Vec<(usi
         .collect()
 }
 
-/// Validates a segmentation output tensor (`[batch, frames, 7]`, finite logits)
+/// Validates a segmentation output tensor (`[batch, FRAMES_PER_WINDOW, 7]`, finite logits)
 /// and picks each frame's top speaker combination.
 fn decode_answers(
     dims: &[i64],
@@ -533,15 +603,20 @@ fn decode_answers(
 ) -> Result<Vec<Vec<[bool; LOCAL]>>, EngineError> {
     let expected_batch = i64::try_from(batch)
         .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
+    let expected_frames = i64::try_from(FRAMES_PER_WINDOW)
+        .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
     let expected_answers = i64::try_from(ANSWERS.len())
         .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
-    if dims.len() != 3 || dims[0] != expected_batch || dims[1] <= 0 || dims[2] != expected_answers {
+    if dims.len() != 3
+        || dims[0] != expected_batch
+        || dims[1] != expected_frames
+        || dims[2] != expected_answers
+    {
         return Err(EngineError(
             "the speaker model returned an unexpected shape".to_owned(),
         ));
     }
-    let frames = usize::try_from(dims[1])
-        .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
+    let frames = FRAMES_PER_WINDOW;
     let expected_len = batch
         .checked_mul(frames)
         .and_then(|n| n.checked_mul(ANSWERS.len()));
@@ -1317,29 +1392,44 @@ mod tests {
         assert!(speech_regions(total, &[silent, tail_only])
             .expect("ok")
             .is_empty());
+
+        // A 1-frame real blip at EOF followed by 2 active frames in zero padding must NOT
+        // combine to survive the 3-frame minimum-run filter.
+        let mut straddling = vec![false; frames_per_window];
+        straddling[1..4].fill(true); // centers at 630 (in-bounds), 900 & 1170 (padded for 800 samples)
+        assert!(
+            speech_regions(WINDOW + 800, &[vec![false; frames_per_window], straddling])
+                .expect("ok")
+                .is_empty()
+        );
     }
 
     #[test]
     fn decode_answers_validates_3d_shape_and_rejects_non_finite_scores() {
-        // Valid `[1, 2, 7]`: frame 0 silent (index 0), frame 1 speaker 0 (index 1).
-        let mut valid = vec![0.0_f32; 2 * ANSWERS.len()];
+        // Valid `[1, FRAMES_PER_WINDOW, 7]`: frame 0 silent (index 0), frame 1 speaker 0 (index 1).
+        let mut valid = vec![0.0_f32; FRAMES_PER_WINDOW * ANSWERS.len()];
         valid[0] = 1.0;
         valid[ANSWERS.len() + 1] = 1.0;
-        let decoded = decode_answers(&[1, 2, 7], &valid, 1).expect("valid");
-        assert_eq!(decoded, vec![vec![ANSWERS[0], ANSWERS[1]]]);
+        let decoded = decode_answers(&[1, FRAMES_PER_WINDOW as i64, 7], &valid, 1).expect("valid");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].len(), FRAMES_PER_WINDOW);
+        assert_eq!(decoded[0][0], ANSWERS[0]);
+        assert_eq!(decoded[0][1], ANSWERS[1]);
 
-        // Zero frames, transposed `[1, 7, 2]`, wrong rank, and mismatched length all fail.
+        // Zero frames, incompatible frame count (`[1, 3, 7]`), transposed, wrong rank, and
+        // mismatched length all fail.
         assert!(decode_answers(&[1, 0, 7], &[], 1).is_err());
-        assert!(decode_answers(&[1, 7, 2], &valid, 1).is_err());
-        assert!(decode_answers(&[2, 7], &valid, 1).is_err());
-        assert!(decode_answers(&[1, 2, 7], &valid[..7], 1).is_err());
+        assert!(decode_answers(&[1, 3, 7], &vec![0.0_f32; 3 * ANSWERS.len()], 1).is_err());
+        assert!(decode_answers(&[1, 7, FRAMES_PER_WINDOW as i64], &valid, 1).is_err());
+        assert!(decode_answers(&[FRAMES_PER_WINDOW as i64, 7], &valid, 1).is_err());
+        assert!(decode_answers(&[1, FRAMES_PER_WINDOW as i64, 7], &valid[..7], 1).is_err());
 
         // Non-finite logits (+NaN, -NaN, +inf, -inf) must error rather than fabricate speech.
         for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut corrupted = valid.clone();
             corrupted[6] = bad;
             assert!(
-                decode_answers(&[1, 2, 7], &corrupted, 1).is_err(),
+                decode_answers(&[1, FRAMES_PER_WINDOW as i64, 7], &corrupted, 1).is_err(),
                 "expected error for {bad}"
             );
         }
@@ -1397,5 +1487,29 @@ mod tests {
             regions[0].start >= 2 * WINDOW && regions[0].end <= 3 * WINDOW,
             "expected region inside window 2, got {regions:?}"
         );
+
+        // Padding from speech right against an interior skipped loud window never spills into it.
+        let mut w0_edge = vec![false; frames_per_window];
+        w0_edge[frames_per_window - 5..].fill(true);
+        let mut w2_edge = vec![false; frames_per_window];
+        w2_edge[..5].fill(true);
+        let interior = speech_regions(3 * WINDOW, &[w0_edge, Vec::new(), w2_edge]).expect("ok");
+        assert_eq!(interior.len(), 2, "{interior:?}");
+        assert!(
+            interior[0].end <= WINDOW,
+            "spilled into window 1: {interior:?}"
+        );
+        assert!(
+            interior[1].start >= 2 * WINDOW,
+            "spilled into window 1: {interior:?}"
+        );
+
+        // EOF silence hysteresis (< MIN_SILENCE trailing skipped loud window) never swallows
+        // the skipped trailing window.
+        let mut w0_tail_edge = vec![false; frames_per_window];
+        w0_tail_edge[frames_per_window - 3..].fill(true);
+        let eof = speech_regions(WINDOW + RATE, &[w0_tail_edge, Vec::new()]).expect("ok");
+        assert_eq!(eof.len(), 1, "{eof:?}");
+        assert!(eof[0].end <= WINDOW, "swallowed skipped tail: {eof:?}");
     }
 }

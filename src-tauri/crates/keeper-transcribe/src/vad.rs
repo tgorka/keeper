@@ -72,8 +72,7 @@ impl Vad {
             return Ok((Vec::new(), 0));
         }
         let probs = self.probabilities(samples)?;
-        let spoken =
-            (probs.iter().filter(|p| **p >= THRESHOLD).count() * WINDOW).min(samples.len());
+        let spoken = spoken_samples(&probs, samples.len());
         Ok((regions_from_probs(&probs, samples.len())?, spoken))
     }
 
@@ -280,6 +279,21 @@ fn regions_from_probs(
     Ok(speeches)
 }
 
+/// Actual sample count covered by frames at or above [`THRESHOLD`], counting
+/// only real samples in a partial trailing frame rather than its zero padding.
+fn spoken_samples(probs: &[f32], total_samples: usize) -> usize {
+    probs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| **p >= THRESHOLD)
+        .map(|(idx, _)| {
+            total_samples
+                .saturating_sub(idx.saturating_mul(WINDOW))
+                .min(WINDOW)
+        })
+        .sum()
+}
+
 fn vad_err(error: ort::Error) -> EngineError {
     failed("the speech-activity model", error)
 }
@@ -414,5 +428,23 @@ mod tests {
             500,
         );
         assert_eq!(out, vec![100..300, 400..500]);
+    }
+
+    #[test]
+    fn spoken_samples_counts_exact_partial_final_frame() {
+        // 2,880,001 samples = 5,625 full 512-sample frames + 1 trailing 1-sample frame.
+        // 56 full positive frames (28,672) + the 1-sample final frame = 28,673 (< 1%),
+        // whereas multiplying frame count by 512 would overcount to 29,184 (> 1%).
+        let total: usize = 2_880_001;
+        let frames = total.div_ceil(WINDOW);
+        let mut probs = vec![0.0_f32; frames];
+        probs[..56].fill(0.9);
+        probs[frames - 1] = 0.9;
+        let spoken = spoken_samples(&probs, total);
+        assert_eq!(spoken, 56 * WINDOW + 1);
+        assert!(spoken * 100 < total);
+
+        assert_eq!(spoken_samples(&[], 0), 0);
+        assert_eq!(spoken_samples(&[0.9, 0.9], WINDOW + 7), WINDOW + 7);
     }
 }
