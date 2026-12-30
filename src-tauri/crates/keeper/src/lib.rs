@@ -1581,6 +1581,26 @@ pub fn run_with(mode: Mode) {
             #[cfg(not(desktop))]
             files_phone::phone_files_all(app.handle(), "launch");
 
+            // Seed initial top-level focus state once so a desktop launch onto an
+            // inactive workspace slows idle background `graph.notes` polling
+            // without waiting for a first focus transition.
+            #[cfg(desktop)]
+            {
+                let windows = app.webview_windows();
+                let mut any_error = false;
+                let mut focused = Vec::new();
+                for (label, window) in &windows {
+                    match window.is_focused() {
+                        Ok(true) => focused.push(label.clone()),
+                        Ok(false) => {}
+                        Err(_) => any_error = true,
+                    }
+                }
+                if windows.is_empty() || !any_error || !focused.is_empty() {
+                    notes_nodes::seed_window_focus(&focused);
+                }
+            }
+
             // Build the vault registry over the drives that hold a `notes`
             // role (119.4), and tap their folders' watcher.
             notes_vault::start(app.handle());

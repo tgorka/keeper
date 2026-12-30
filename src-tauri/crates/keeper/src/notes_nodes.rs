@@ -202,6 +202,22 @@ struct FocusState {
 
 static FOCUS: LazyLock<Mutex<FocusState>> = LazyLock::new(Mutex::default);
 
+/// Seed initial native window focus state once during desktop startup, without
+/// overwriting any live focus event that may already have been delivered.
+#[cfg(desktop)]
+pub(crate) fn seed_window_focus(focused_labels: &[String]) {
+    let mut state = FOCUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.observed {
+        return;
+    }
+    state.observed = true;
+    for label in focused_labels {
+        state.windows.insert(label.clone());
+    }
+}
+
 /// Record a native window focus, hide, or destroy transition so background
 /// `graph.notes` polling slows down while no keeper window is focused and
 /// catches up immediately on focus return.
@@ -1479,20 +1495,37 @@ mod focus_due_tests {
         forget(&vault);
 
         // Initial mount (`asked == None`) is always due immediately even when unfocused.
-        note_window_focus("main", true);
-        note_window_focus("main", false);
+        // Seeding initially unfocused startup (e.g. launched on an inactive workspace
+        // with no preceding `WindowEvent::Focused`) must allow the vault to enter
+        // 60 s idle cadence without waiting for a focus transition.
+        seed_window_focus(&[]);
         assert!(
             due(&vault),
             "initial unobserved poll must be immediately due"
         );
 
-        // After first ask, unfocused idle vault slows to 60 s (`IDLE_EVERY`).
+        // After first ask, initially unfocused idle vault slows to 60 s (`IDLE_EVERY`),
+        // even with an expired startup FAST_WINDOW and zero focus events.
         with(&vault.id, |known| {
             known.asked = Some(Instant::now() - Duration::from_secs(10));
+            known.fast_until = Some(Instant::now() - Duration::from_secs(1));
         });
         assert!(
             !due(&vault),
-            "unfocused idle vault must wait until IDLE_EVERY (60 s)"
+            "initially unfocused idle vault must wait until IDLE_EVERY (60 s) with no focus events"
+        );
+
+        // A late `seed_window_focus` must never overwrite an already-observed live event.
+        note_window_focus("main", true);
+        seed_window_focus(&[]);
+        assert!(
+            due(&vault),
+            "seed_window_focus must preserve already-observed live focus state"
+        );
+        note_window_focus("main", false);
+        assert!(
+            !due(&vault),
+            "blurring main returns idle vault to 60 s cadence"
         );
 
         // At >= 60 s while still unfocused, it becomes due again.
