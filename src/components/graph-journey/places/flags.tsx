@@ -17,6 +17,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { isWindowInFront, onWindowInFront } from "@/hooks/use-in-front";
 import { type LongPressDetail, useLongPress } from "@/hooks/use-long-press";
 import { artSources } from "../art";
 import type { Rect } from "../layout";
@@ -67,9 +68,10 @@ export interface PlaceFlagsProps {
 /** Who shows a running clock: one interval for all of them, none while nobody can see it. */
 const ticking = new Set<() => void>();
 let beat: number | null = null;
+let unlistenFront: (() => void) | null = null;
 
 function keepTime(): void {
-  const wanted = ticking.size > 0 && document.visibilityState !== "hidden";
+  const wanted = ticking.size > 0 && isWindowInFront();
   if (wanted === (beat !== null)) return;
   if (beat !== null) {
     window.clearInterval(beat);
@@ -88,13 +90,16 @@ function onVisibility(): void {
 }
 
 function onTick(tick: () => void): () => void {
-  if (ticking.size === 0) document.addEventListener("visibilitychange", onVisibility);
+  if (ticking.size === 0) unlistenFront = onWindowInFront(onVisibility);
   ticking.add(tick);
   keepTime();
   return () => {
     ticking.delete(tick);
     keepTime();
-    if (ticking.size === 0) document.removeEventListener("visibilitychange", onVisibility);
+    if (ticking.size === 0) {
+      unlistenFront?.();
+      unlistenFront = null;
+    }
   };
 }
 

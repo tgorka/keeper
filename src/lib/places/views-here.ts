@@ -1,5 +1,6 @@
 /** What this device and this window show now, as a feed asks it. */
 import { useMemo, useSyncExternalStore } from "react";
+import { isWindowInFront, onWindowInFront } from "@/hooks/use-in-front";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -19,18 +20,31 @@ export function useViewsHere(): ReadonlySet<string> {
   );
 }
 
-/** Whether a person can see place `id` now: its flag or its stone, in a window that is not hidden. */
+/**
+ * Whether place `id` is currently shown on the map (or in the bar line), independent of whether
+ * the top-level window holds focus. Use this when display state or open confirmations must stay
+ * intact across window blur while polling is paused separately.
+ */
+export function useOnMap(id: string): boolean {
+  return useSyncExternalStore(followOnMap, () => showingStore.getState().ids.includes(id));
+}
+
+/** Whether a person can see place `id` now: its flag or its stone, in a focused visible window. */
 export function useSeen(id: string): boolean {
   return useSyncExternalStore(followSeen, () => {
-    return document.visibilityState !== "hidden" && showingStore.getState().ids.includes(id);
+    return isWindowInFront() && showingStore.getState().ids.includes(id);
   });
+}
+
+function followOnMap(changed: () => void): () => void {
+  return showingStore.subscribe(changed);
 }
 
 function followSeen(changed: () => void): () => void {
   const leave = showingStore.subscribe(changed);
-  document.addEventListener("visibilitychange", changed);
+  const leaveFront = onWindowInFront(changed);
   return () => {
     leave();
-    document.removeEventListener("visibilitychange", changed);
+    leaveFront();
   };
 }

@@ -9,12 +9,84 @@
 //! prewarmed window and the voice pill are built hidden and do not count until
 //! they show; the print window is a page drawn off screen and never does.
 
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+
 use serde::Serialize;
 use tauri::{Emitter as _, Manager as _, RunEvent, Runtime, WebviewWindow, WindowEvent};
 use ts_rs::TS;
 
 use crate::journey_window::{self, Shown, WindowMode};
 use crate::messages_window;
+
+/// Process-wide native window focus state shared across keeper's desktop
+/// windows (`main`, `journey`, `capture`, etc.). `observed` remains `false`
+/// until startup seeds focus via [`seed_focus`] or a live focus event arrives
+/// via [`note_focus`], keeping foreground cadence in headless/unit tests until
+/// focus state is known.
+#[derive(Default)]
+struct FocusState {
+    observed: bool,
+    windows: HashSet<String>,
+    woke_at: Option<Instant>,
+}
+
+static FOCUS: LazyLock<Mutex<FocusState>> = LazyLock::new(Mutex::default);
+
+/// Seed initial native window focus state once during desktop startup, without
+/// overwriting any live focus event that may already have been delivered.
+pub(crate) fn seed_focus(focused_labels: &[String]) {
+    let mut state = FOCUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.observed {
+        return;
+    }
+    state.observed = true;
+    for label in focused_labels {
+        state.windows.insert(label.clone());
+    }
+}
+
+/// Record a native window focus, hide, or destroy transition so background
+/// subsystems can slow idle work while no keeper window is focused and catch up
+/// immediately on focus return.
+pub(crate) fn note_focus(label: &str, focused: bool) {
+    let mut state = FOCUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let was_empty = state.windows.is_empty();
+    if focused {
+        state.windows.insert(label.to_owned());
+    } else {
+        state.windows.remove(label);
+    }
+    state.observed = true;
+    if was_empty && !state.windows.is_empty() {
+        state.woke_at = Some(Instant::now());
+    }
+}
+
+/// Snapshot of `(any_window_focused, last_woke_at)` for desktop background
+/// cadence decisions.
+pub(crate) fn focus_snapshot() -> (bool, Option<Instant>) {
+    let state = FOCUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !state.observed {
+        return (true, None);
+    }
+    let focused = !state.windows.is_empty();
+    (focused, focused.then_some(state.woke_at).flatten())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_focus() {
+    *FOCUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = FocusState::default();
+}
 
 /// Said when a window opened, closed, was shown or hidden, or took the focus.
 /// Payload-free: keeper's app window reads the list again. Mirrors

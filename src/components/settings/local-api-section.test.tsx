@@ -81,7 +81,8 @@ vi.mock("@/lib/ipc/client", () => ({
   wireProposalDecide: vi.fn(),
 }));
 
-vi.mock("@/lib/stores/capabilities", () => ({
+vi.mock("@/lib/stores/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/stores/capabilities")>()),
   useIsReducedCapabilityPlatform: vi.fn(() => false),
 }));
 vi.mock("@/lib/open-change", () => ({ openChange: vi.fn() }));
