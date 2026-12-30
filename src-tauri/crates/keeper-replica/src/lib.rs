@@ -3759,6 +3759,19 @@ impl Replica for SyncularReplica {
         }))
     }
 
+    fn served_version(&self, table: &str, row_id: &str) -> Result<Option<i64>, ReplicaError> {
+        declared_variables(table)?;
+        let rows = self.query(
+            &format!(
+                "SELECT _syncular_version AS served_version \
+                 FROM \"_syncular_base_{table}\" WHERE id = ?1"
+            ),
+            &[Value::from(row_id)],
+        )?;
+        let version = rows.first().and_then(|row| row.get("served_version"));
+        Ok(version.and_then(Value::as_i64))
+    }
+
     fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
         Ok(self
             .query(ROW_UNHEARD, &[Value::from(table), Value::from(row_id)])?
