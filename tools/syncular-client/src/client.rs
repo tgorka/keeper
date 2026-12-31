@@ -654,6 +654,8 @@ pub struct SyncClient {
     sync_intent_queue: VecDeque<SyncIntent>,
     /// §8.7 `scopes` events received since the last drain.
     scopes_changed: usize,
+    /// keeper: [`SyncClient::deltas_taken`].
+    deltas_taken: u64,
     /// Explicit exponential retry policy for transient transport failures.
     retry_delay_ms: u64,
     /// §7.7: the background retry the current round scheduled, if any.
@@ -2259,6 +2261,7 @@ impl SyncClient {
             change_queue: VecDeque::new(),
             sync_intent_queue: VecDeque::new(),
             scopes_changed: 0,
+            deltas_taken: 0,
             retry_delay_ms: 250,
             round_retry_delay_ms: None,
             image_chunk_rows: HashMap::new(),
@@ -2771,6 +2774,13 @@ impl SyncClient {
 
     pub fn has_arrears(&self) -> bool {
         self.arrears
+    }
+
+    /// keeper: how many live deltas were taken in whole, or held only what was
+    /// here already. One that was dropped, cut or passed over is not counted,
+    /// nor one with a frame this client does not know.
+    pub fn deltas_taken(&self) -> u64 {
+        self.deltas_taken
     }
 
     /// keeper: whether this replica has ever adopted a server log epoch.
@@ -14247,10 +14257,20 @@ impl SyncClient {
                 log_epoch,
                 ..
             }) if Some(log_epoch) == epoch.as_ref());
+        // keeper: a change past the delta's own end would be passed over where
+        // that end is known here already, and nobody would ask for it.
+        dropped |= message.frames.iter().any(|frame| {
+            matches!(frame, Frame::Commit { commit_seq, .. }
+                if through.is_some_and(|through| *commit_seq > through))
+        });
         let has_commits = message
             .frames
             .iter()
             .any(|frame| matches!(frame, Frame::Commit { .. }));
+        let has_unknown = message
+            .frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Unknown { .. })); // keeper
         let mut applied: Option<i64> = None;
         dropped |= self.begin_coalesced_apply().is_err();
         let had_arrears = self.arrears;
@@ -14354,6 +14374,10 @@ impl SyncClient {
         } else if self.finish_coalesced_apply().is_err() || dropped {
             applied = None;
             dropped = true;
+        }
+        // keeper: said only here, after the COMMIT.
+        if !dropped && !has_unknown && (applied.is_some() || duplicate) {
+            self.deltas_taken += 1;
         }
         if let Some(cursor) = applied {
             // §8.2 ack point: the delta's throughSeq.

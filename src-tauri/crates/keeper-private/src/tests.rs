@@ -6737,3 +6737,263 @@ fn zero_patience_does_not_bypass_startup_asking_and_without_notes_drops_private_
         "private tag entries must be stripped from notes.tags answers: {filtered}"
     );
 }
+
+#[test]
+fn left_out_zero_patience_and_bounded_waits_stop_when_budget_expires() {
+    use keeper_ports::{
+        Arrears, BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica,
+        ReplicaState, RowOp, RowWrites, Unit, UploadRefusal, WindowBase, WindowState,
+    };
+    use serde_json::Map;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct MovingReplica {
+        inner: Arc<dyn Replica>,
+        turn: AtomicU64,
+        /// How many consecutive `query_at` calls bump `turn` mid-read
+        /// (simulating concurrent live writes landing during `current_raw`).
+        bump_for: AtomicUsize,
+        rebuilds: AtomicUsize,
+        delay: Duration,
+    }
+
+    impl Replica for MovingReplica {
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.query(sql, params)
+        }
+        fn query_at(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<(Vec<Map<String, Value>>, Option<String>), ReplicaError> {
+            let (rows, revision) = self.inner.query_at(sql, params)?;
+            // A list of an earlier turn is not taken for one of this.
+            let turn = self.turn.load(Ordering::SeqCst);
+            let revision = revision.map(|revision| format!("{revision} {turn}"));
+            if sql.contains("json_group_array") {
+                self.rebuilds.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                let prev = self.bump_for.load(Ordering::SeqCst);
+                if prev > 0 {
+                    self.bump_for.fetch_sub(1, Ordering::SeqCst);
+                    self.turn.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Ok((rows, revision))
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &WindowBase,
+            units: &[String],
+        ) -> Result<Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn unsubscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+            self.inner.unsubscribe(unit)
+        }
+        fn set_window(&self, base: &WindowBase, values: &[String]) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, values)
+        }
+        fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope: &str, value: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope, value)
+        }
+        fn presence(&self, scope: &str) -> Result<Vec<Peer>, ReplicaError> {
+            self.inner.presence(scope)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<BlobBody>,
+            ops: Vec<RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            descriptor: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(descriptor, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now();
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close();
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+        fn arrears(&self) -> Arrears {
+            Arrears {
+                behind: false,
+                asking: false,
+                turn: self.turn.load(Ordering::SeqCst),
+            }
+        }
+    }
+
+    // 1. `Duration::ZERO` probe must stop after 1 `Hidden` rebuild instead of
+    //    retrying `AGAIN` (5) times when `arrears.turn` keeps moving.
+    let world = World::new();
+    world.named("dopen", "open.md", "root", "Words.\n", true);
+    let moving = Arc::new(MovingReplica {
+        inner: Arc::clone(&world.source.replica),
+        turn: AtomicU64::new(1),
+        bump_for: AtomicUsize::new(100),
+        rebuilds: AtomicUsize::new(0),
+        delay: Duration::ZERO,
+    });
+    let source = Source {
+        replica: Arc::clone(&moving) as _,
+        ..world.source.clone()
+    };
+    assert!(
+        world
+            .door
+            .left_out(SERVER, &source, Duration::ZERO)
+            .expect("zero probe")
+            .is_none(),
+        "moving turn must return None on zero-patience probe"
+    );
+    assert_eq!(
+        moving.rebuilds.load(Ordering::SeqCst),
+        1,
+        "Duration::ZERO probe must run at most one Hidden rebuild, not AGAIN (5)"
+    );
+
+    // 2. Bounded patience stops once `until` elapses rather than running 5
+    //    slow rebuilds past the budget.
+    let moving_slow = Arc::new(MovingReplica {
+        inner: Arc::clone(&world.source.replica),
+        turn: AtomicU64::new(1),
+        bump_for: AtomicUsize::new(100),
+        rebuilds: AtomicUsize::new(0),
+        delay: Duration::from_millis(35),
+    });
+    let slow_source = Source {
+        replica: Arc::clone(&moving_slow) as _,
+        ..world.source.clone()
+    };
+    let door_slow = Door::new(None, Arc::clone(&world.shelf) as _);
+    assert!(door_slow
+        .left_out(SERVER, &slow_source, Duration::from_millis(25))
+        .expect("bounded probe")
+        .is_none());
+    assert_eq!(
+        moving_slow.rebuilds.load(Ordering::SeqCst),
+        1,
+        "expired patience budget must stop immediately after current attempt"
+    );
+
+    // 3. When writes settle within patience (1 bump then steady), `left_out`
+    //    retries once and succeeds.
+    let moving_once = Arc::new(MovingReplica {
+        inner: Arc::clone(&world.source.replica),
+        turn: AtomicU64::new(1),
+        bump_for: AtomicUsize::new(1),
+        rebuilds: AtomicUsize::new(0),
+        delay: Duration::ZERO,
+    });
+    let once_source = Source {
+        replica: Arc::clone(&moving_once) as _,
+        ..world.source.clone()
+    };
+    let door_once = Door::new(None, Arc::clone(&world.shelf) as _);
+    assert!(
+        door_once
+            .left_out(SERVER, &once_source, Duration::from_secs(20))
+            .expect("recovers")
+            .is_some(),
+        "transient turn bump within patience must retry and succeed"
+    );
+
+    // 4. Where it never settles, the fifth rebuild is the last, however much
+    //    time is left.
+    let moving_on = Arc::new(MovingReplica {
+        inner: Arc::clone(&world.source.replica),
+        turn: AtomicU64::new(1),
+        bump_for: AtomicUsize::new(100),
+        rebuilds: AtomicUsize::new(0),
+        delay: Duration::ZERO,
+    });
+    let source_on = Source {
+        replica: Arc::clone(&moving_on) as _,
+        ..world.source.clone()
+    };
+    let door_on = Door::new(None, Arc::clone(&world.shelf) as _);
+    assert!(door_on
+        .left_out(SERVER, &source_on, Duration::from_secs(20))
+        .expect("ample patience")
+        .is_none());
+    assert_eq!(moving_on.rebuilds.load(Ordering::SeqCst), 5);
+}

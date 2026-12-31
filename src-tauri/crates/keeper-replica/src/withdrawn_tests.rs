@@ -496,6 +496,42 @@ fn locked_or_excluded_units_are_never_rearmed_by_ask_again() {
     owner.stop();
 }
 
+/// A deadline that passes while a round runs is not moved on by one that did not ask: the next one does. Where the
+/// unit had been asked for before, and is withdrawn again only now, the answer is new and the wait begins anew.
+#[test]
+fn a_deadline_that_passes_during_a_round_is_kept_for_the_next() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let server = Server::start();
+    let mut owner = owner(dir.path(), &server);
+    server.says(NO_MEMBER);
+    owner.round();
+    let member = server.units.lock().expect("the units").member.clone();
+
+    let began = Instant::now();
+    let due = began + Duration::from_secs(1);
+    let ended = began + Duration::from_secs(2);
+    owner
+        .withdrawn
+        .insert(member.clone(), (due, ASK_AGAIN_LATEST));
+    let unasked = owner.ask_again(began);
+    assert_eq!(revoked(&owner), ["member"], "not before the time");
+    owner.note_withdrawn(&unasked, ended);
+    assert_eq!(owner.withdrawn.get(&member), Some(&(due, ASK_AGAIN_LATEST)));
+    assert!(owner.ask_again(ended).is_empty());
+    assert!(revoked(&owner).is_empty(), "asked by the next round");
+
+    // No answer comes for all that time, and then the same one, as the wait ends.
+    let due = ended + ASK_AGAIN_LATEST;
+    let unasked = owner.ask_again(due - Duration::from_secs(1));
+    owner.round();
+    assert_eq!(revoked(&owner), ["member"], "withdrawn again");
+    let ended = due + Duration::from_secs(1);
+    owner.note_withdrawn(&unasked, ended);
+    let anew = (ended + ASK_AGAIN_LATEST, ASK_AGAIN_LATEST);
+    assert_eq!(owner.withdrawn.get(&member), Some(&anew));
+    owner.stop();
+}
+
 /// If a retry's deadline expired while the server was unreachable and the
 /// server withdraws the unit again upon reconnect, `note_withdrawn` refreshes
 /// the deadline forward from that round so an immediate follow-up round does
@@ -516,7 +552,7 @@ fn stale_deadline_after_outage_does_not_ask_twice_back_to_back() {
         member.clone(),
         (Instant::now() - Duration::from_secs(30), escalated),
     );
-    owner.note_withdrawn(Instant::now());
+    owner.note_withdrawn(&BTreeSet::new(), Instant::now());
     let (at, waited) = *owner.withdrawn.get(&member).expect("still tracked");
     assert_eq!(waited, escalated, "wait duration preserved");
     assert!(

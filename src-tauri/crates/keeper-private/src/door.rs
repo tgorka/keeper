@@ -1134,7 +1134,7 @@ impl Door {
                 return Ok(Some(LeftOut { hidden, refused }));
             }
             tries += 1;
-            if tries >= AGAIN && Instant::now() >= until {
+            if tries >= AGAIN || Instant::now() >= until {
                 break;
             }
         }
@@ -1202,7 +1202,7 @@ impl Inner {
                 return Ok(hidden);
             }
             tries += 1;
-            if tries >= AGAIN && Instant::now() >= until {
+            if tries >= AGAIN || Instant::now() >= until {
                 break;
             }
         }
@@ -2082,7 +2082,7 @@ impl Lesser {
                 return Ok(value);
             }
             tries += 1;
-            if tries >= AGAIN && Instant::now() >= until {
+            if tries >= AGAIN || Instant::now() >= until {
                 break;
             }
         }
@@ -2111,6 +2111,9 @@ impl Lesser {
                 if !after.behind && after.turn == before.turn {
                     return Ok(rows);
                 }
+                if Instant::now() >= until {
+                    break;
+                }
                 continue;
             }
             let (hidden, expected) =
@@ -2128,6 +2131,9 @@ impl Lesser {
                 return Ok(rows);
             }
             moved = revision != expected;
+            if Instant::now() >= until {
+                break;
+            }
         }
         cancel::check()?;
         if self.inner.arrears().behind {
