@@ -2,7 +2,15 @@
  * The panels that can neither be drawn nor kept (`a2ui.kept_list`'s `left`), at the end of every panel's
  * list (D-125). All that can be done with one is to delete it, and that is asked first.
  */
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
 import type { LeftPanel, LeftWhy } from "@/lib/core/gen/modules/a2ui";
 import { formatFileSize } from "@/lib/file-size";
@@ -27,6 +35,7 @@ export function LeftPanels({
   say,
   gate,
   box,
+  closeRef,
 }: {
   left: readonly LeftPanel[];
   reload: () => Promise<unknown>;
@@ -34,6 +43,8 @@ export function LeftPanels({
   gate: Gate;
   /** The list it stands in. */
   box: HTMLElement | null;
+  /** Lets the list unwind an open delete question on Escape from anywhere in `[data-saved-list]`. */
+  closeRef?: RefObject<(() => boolean) | null>;
 }) {
   const { busy } = gate;
   const [asked, setAsked] = useState<string | null>(null);
@@ -41,20 +52,38 @@ export function LeftPanels({
   /** Deleted, and in the last reading still. */
   const [gone, setGone] = useState<readonly string[]>([]);
   const shown = left.filter((panel) => !gone.includes(panel.surface_id));
+  const askedOpen =
+    asked !== null && shown.some((panel) => panel.surface_id === asked) ? asked : null;
+  useEffect(() => {
+    if (asked !== null && askedOpen === null) setAsked(null);
+  }, [asked, askedOpen]);
   /** A question stands open, and can say why it was not done. */
   const stands = useRef(false);
-  useLayoutEffect(() => {
-    stands.current = asked !== null;
-    return () => {
-      stands.current = false;
-    };
-  }, [asked]);
   const heading = useRef<HTMLHeadingElement>(null);
   const id = useId();
-  const cancel = (surfaceId: string) => {
-    setAsked(null);
-    document.getElementById(`${id}-${surfaceId}`)?.focus();
-  };
+  const cancel = useCallback(
+    (surfaceId: string) => {
+      setAsked(null);
+      document.getElementById(`${id}-${surfaceId}`)?.focus();
+    },
+    [id],
+  );
+  useLayoutEffect(() => {
+    stands.current = askedOpen !== null;
+    if (closeRef !== undefined) {
+      closeRef.current =
+        askedOpen === null
+          ? null
+          : () => {
+              if (!busy) cancel(askedOpen);
+              return true;
+            };
+    }
+    return () => {
+      stands.current = false;
+      if (closeRef !== undefined) closeRef.current = null;
+    };
+  }, [askedOpen, busy, cancel, closeRef]);
   const remove = async ({ surface_id: surfaceId, title }: LeftPanel) => {
     const owner = ownerNow();
     const told = keptSentence(
@@ -74,7 +103,20 @@ export function LeftPanels({
     if (isHere(box)) heading.current?.focus();
   };
   return (
-    <section aria-labelledby={`${id}-heading`} className="flex flex-col pb-3">
+    <section
+      aria-labelledby={`${id}-heading`}
+      className="flex flex-col pb-3"
+      onKeyDown={(event) => {
+        // Radix `DismissableLayer` prevents Escape in capture phase while `[data-saved-part]` is
+        // mounted, so do not bail on `event.defaultPrevented` here (matching `SavedList`).
+        if (event.key !== "Escape" || askedOpen === null || event.nativeEvent.isComposing) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (!busy) cancel(askedOpen);
+      }}
+    >
       <h4
         ref={heading}
         id={`${id}-heading`}
@@ -94,7 +136,7 @@ export function LeftPanels({
         {shown.map((panel) => {
           const { surface_id: surfaceId, title, bytes, why } = panel;
           const name = plainLine(title ?? "") || NAMELESS;
-          const open = asked === surfaceId;
+          const open = askedOpen === surfaceId;
           return (
             <li key={surfaceId}>
               <div className="flex min-w-0 items-center gap-2 px-2 py-1.5">

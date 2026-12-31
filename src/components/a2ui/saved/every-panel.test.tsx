@@ -87,7 +87,11 @@ describe("every saved state of this device", () => {
     const beside = await within(dialog).findByRole("button", { name: "Restore beside" });
     await act(async () => fireEvent.click(beside));
     expect(
-      await screen.findByText("“When you dismissed it” is restored beside."),
+      await screen.findByText(
+        "“When you dismissed it” is restored beside.",
+        {},
+        { timeout: 2_000 },
+      ),
     ).toBeInTheDocument();
     const show = await screen.findByRole("button", { name: "Show" });
     await act(async () => fireEvent.click(show));

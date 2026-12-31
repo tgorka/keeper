@@ -4459,3 +4459,163 @@ fn terminal_undo_persists_across_reopen_at_i64_max_revision_boundary() {
         );
     }
 }
+
+/// Story 3.3 walk (steps 2 & 3): compare two kept states against live Rust `state_check`
+/// (exact parity with JS `state-marks.ts`), then dismiss, restart (`Store::open_local_with_owner`),
+/// and restore both beside and in place with typed text returning for the signed-in account.
+#[test]
+fn story_33_walk_compare_kept_states_and_restore_across_reopen() {
+    use keeper_a2ui_api::op::{TypedGetInput, TypedKeepInput};
+    use keeper_a2ui_api::{OwnerProvider, OwnerSnapshot, TypedOwner};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let owner: OwnerProvider =
+        Arc::new(|| OwnerSnapshot::new(TypedOwner::paired("https://hq.example", "reader_a"), 1));
+    let reopen = |clock: &Arc<ManualClock>, owner: &OwnerProvider| -> Store {
+        let clock: Arc<dyn Clock> = clock.clone();
+        Store::open_local_with_owner(dir.path(), clock, owner.clone()).expect("open store")
+    };
+
+    let store = reopen(&clock, &owner);
+    let mut drawn = upsert("orders");
+    drawn.components = vec![
+        object(
+            json!({"id": "root", "component": "Column", "children": ["heading", "note", "send"]}),
+        ),
+        object(json!({"id": "heading", "component": "Text", "text": {"@path": "/state/title"}})),
+        object(json!({
+            "id": "note",
+            "component": "TextField",
+            "label": "Field note",
+            "value": {"@path": "/draft/note"}
+        })),
+        object(json!({
+            "id": "send",
+            "component": "Button",
+            "label": "Send",
+            "action": {"event": {"name": "send"}}
+        })),
+    ];
+    drawn.state = Some(object(json!({
+        "title": "Ferry",
+        "seats": {"a/b": 2, "free": [1, 2, 3]},
+        "gone": {"x": 1, "y": {}},
+    })));
+    let token = store
+        .surface_upsert(Caller::Agent, drawn.clone())
+        .expect("drawn")
+        .owner_token
+        .expect("token");
+
+    // Person types text and keeps state k1.
+    let turn = store
+        .typed_get(TypedGetInput {
+            surface_id: "orders".to_owned(),
+        })
+        .expect("turn")
+        .turn;
+    let typed = object(json!({"/draft/note": "Bring binoculars"}));
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "orders".to_owned(),
+            typed: typed.clone(),
+            turn,
+        })
+        .expect("typed kept");
+    let k1 = keep(&store, "orders").expect("k1").kept_id;
+
+    // Identical live state + typed text -> 0 values differ, drawing_differs = false.
+    let same = check(&store, &k1);
+    let same_now = same
+        .now
+        .iter()
+        .find(|one| one.surface_id == "orders")
+        .expect("orders now");
+    assert_eq!(same_now.values_differ, 0);
+    assert!(!same_now.drawing_differs);
+    assert!(!same_now.title_differs);
+
+    // Agent redraws title, components, and the exact Step 2 comparison state (6 differing values).
+    clock.advance(1_000);
+    drawn.owner_token = Some(token);
+    drawn.title = Some("Orders later".to_owned());
+    drawn.components[0] =
+        object(json!({"id": "root", "component": "Column", "children": ["heading", "note"]}));
+    drawn.components.pop();
+    drawn.state = Some(object(json!({
+        "title": "Ferry",
+        "seats": {"a/b": "two", "free": [1, 2]},
+        "come": [true, {}],
+    })));
+    store.surface_upsert(Caller::Agent, drawn).expect("redrawn");
+
+    let diff = check(&store, &k1);
+    let diff_now = diff
+        .now
+        .iter()
+        .find(|one| one.surface_id == "orders")
+        .expect("orders diff");
+    assert_eq!(diff_now.values_differ, 6);
+    assert!(diff_now.drawing_differs);
+    assert!(diff_now.title_differs);
+
+    // Dismiss the panel, then simulate a full restart.
+    clock.advance(1_000);
+    dismiss(&store, "orders");
+    drop(store);
+
+    let store = reopen(&clock, &owner);
+    let list = kept(&store);
+    let dismissed = list
+        .iter()
+        .find(|one| one.why == KeptWhy::Dismissed)
+        .expect("dismissed copy survives restart");
+    assert!(dismissed.has_typed);
+    assert!(list.iter().any(|one| one.kept_id == k1 && one.has_typed));
+
+    // Step 3a: restore k1 beside after restart -> restored copy refuses actions + typed text intact.
+    let beside = restore(&store, &k1, None).expect("restore beside");
+    assert_ne!(beside.surface_id, "orders");
+    let refused = store.action_emit(ActionEmitInput {
+        surface_id: beside.surface_id.clone(),
+        action_id: "01J00000000000000000000991".to_owned(),
+        source_component_id: "send".to_owned(),
+        event: "send".to_owned(),
+        context: Map::new(),
+        turn: None,
+    });
+    assert_eq!(why_not(refused), Some(reason::RESTORED));
+    assert_eq!(
+        state(&store, &beside.surface_id),
+        json!({
+            "title": "Ferry",
+            "seats": {"a/b": 2, "free": [1, 2, 3]},
+            "gone": {"x": 1, "y": {}},
+        })
+    );
+    let beside_typed = store
+        .typed_get(TypedGetInput {
+            surface_id: beside.surface_id.clone(),
+        })
+        .expect("beside typed");
+    assert_eq!(beside_typed.typed, typed);
+
+    // Step 3b: restore the dismissed panel in its place after restart -> brings `orders` back with typed text.
+    let in_place = restore(&store, &dismissed.kept_id, Some("orders")).expect("restore here");
+    assert_eq!(in_place.surface_id, "orders");
+    assert_eq!(
+        state(&store, "orders"),
+        json!({
+            "title": "Ferry",
+            "seats": {"a/b": "two", "free": [1, 2]},
+            "come": [true, {}],
+        })
+    );
+    let live_typed = store
+        .typed_get(TypedGetInput {
+            surface_id: "orders".to_owned(),
+        })
+        .expect("orders typed");
+    assert_eq!(live_typed.typed, typed);
+}

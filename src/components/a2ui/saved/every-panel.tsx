@@ -35,6 +35,10 @@ function EveryPanelDialog({
       <DialogContent
         className="group/pane flex h-[min(640px,80vh)] flex-col gap-3 overflow-hidden p-0 [--pane-ground:var(--popover)] sm:max-w-3xl"
         onEscapeKeyDown={(event) => {
+          if (event.isComposing) {
+            event.preventDefault();
+            return;
+          }
           // The innermost first: what is open under a row closes there, then an open state goes back to the list.
           const from = event.target instanceof Element ? event.target : null;
           if (from?.closest("[data-saved-list]")?.querySelector("[data-saved-part]")) {

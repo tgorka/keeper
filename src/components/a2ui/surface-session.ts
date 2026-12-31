@@ -15,8 +15,8 @@
  * there, and a remount draws it again. A batch from Rust reaches only `/state`.
  *
  * A redraw takes the whole drawing away and puts another in its place. Both happen in one task, so
- * nobody sees an empty panel, its scroll stands, and no key falls between them; `field-focus.ts` gives
- * the focus and the caret back. While an
+ * nobody sees an empty panel and no key falls between them; `field-focus.ts` gives the focus, the caret
+ * and the drawing's scroll back. While an
  * input method composes a word nothing is redrawn; the mirror's last word is drawn once it is over.
  */
 import type { ReactCatalogComponent } from "@a2ui/react";
@@ -29,7 +29,7 @@ import {
 import { type RefObject, useEffect, useState } from "react";
 import { flushSync } from "react-dom";
 import { keeperA2uiCatalog } from "@/components/a2ui/catalog";
-import { heldFocus, watchComposing } from "@/components/a2ui/field-focus";
+import { heldFocus, keepScroll, watchComposing } from "@/components/a2ui/field-focus";
 import { keeperGraphCatalog } from "@/components/a2ui/graph-catalog";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import { pressRefused, unsentOf } from "@/lib/stores/a2ui/unsent";
@@ -102,6 +102,7 @@ export function useSurfaceSession(
     let draftSubscription: { unsubscribe: () => void } | null = null;
     let applyingHydratedDraft = false;
     let appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? 0;
+    const scroll = keepScroll();
 
     const refuse = (message: string) => {
       refused = { code: "CATALOG_REFUSED", message };
@@ -260,12 +261,22 @@ export function useSurfaceSession(
           },
         }));
       const giveBack = heldFocus(place?.current ?? null, surfaceId);
+      let restoreScroll: (() => void) | null = null;
+      if (surface === null || current !== null) {
+        scroll.stop();
+      } else if (redrawn) {
+        restoreScroll = scroll.hold(place?.current ?? null);
+      }
       if (giveBack === null && !redrawn) {
         say();
         return;
       }
       flushSync(say);
+      if (disposed) {
+        return;
+      }
       giveBack?.();
+      restoreScroll?.();
     };
 
     settle(build(), true);
@@ -337,6 +348,7 @@ export function useSurfaceSession(
 
     return () => {
       disposed = true;
+      scroll.stop();
       composing.stop();
       unlisten();
       unlistenHydrated();
