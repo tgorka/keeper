@@ -224,6 +224,8 @@ struct Machine {
     stop: Option<oneshot::Sender<()>>,
     /// What it reported to the service manager.
     reported: watch::Receiver<State>,
+    /// The holder's own bus-connection cache.
+    holder_system: System,
     ends: tokio::task::JoinHandle<Result<Ended, KeepError>>,
 }
 
@@ -298,7 +300,7 @@ impl Machine {
         let system = Self::system_with(&bus, pace);
         let keeping = keep_on_with_hooks(
             place,
-            system,
+            system.clone(),
             clock.clone(),
             connected,
             async move {
@@ -320,6 +322,7 @@ impl Machine {
             socket,
             stop: Some(stop),
             reported,
+            holder_system: system,
             ends: tokio::spawn(keeping),
         }
     }
@@ -1020,15 +1023,19 @@ async fn a_bus_that_dies_takes_the_key_with_it() {
 }
 
 /// A program of the person's that speaks to the bus byte by byte.
-struct Raw(std::os::unix::net::UnixStream);
+struct Raw {
+    stream: std::os::unix::net::UnixStream,
+    buf: Vec<u8>,
+    next_serial: u32,
+}
 
 impl Raw {
-    fn on(bus: &Bus) -> Self {
-        use std::io::{Read as _, Write as _};
+    fn on(address: &str) -> Self {
+        use std::io::Write as _;
         use std::os::linux::net::SocketAddrExt as _;
         use std::os::unix::net::{SocketAddr, UnixStream};
         let part = |name: &str| {
-            let parts = bus.1.split([':', ',']);
+            let parts = address.split([':', ',']);
             parts
                 .filter_map(|part| part.strip_prefix(name))
                 .next()
@@ -1039,6 +1046,7 @@ impl Raw {
             None => SocketAddr::from_abstract_name(part("abstract=").expect("a local bus")),
         };
         let mut stream = UnixStream::connect_addr(&at.unwrap()).unwrap();
+        stream.set_read_timeout(Some(SOON)).unwrap();
         let uid = rustix::process::geteuid().as_raw().to_string();
         let hex: String = uid.bytes().map(|digit| format!("{digit:02x}")).collect();
         write!(stream, "\0AUTH EXTERNAL {hex}\r\n").unwrap();
@@ -1048,44 +1056,142 @@ impl Raw {
             .unwrap();
         assert!(said.starts_with("OK "), "{said}");
         stream.write_all(b"BEGIN\r\n").unwrap();
-        let mut raw = Self(stream);
+        let mut raw = Self {
+            stream,
+            buf: Vec::new(),
+            next_serial: 1,
+        };
         let hello = zbus::Message::method_call("/org/freedesktop/DBus", "Hello")
             .and_then(|hello| hello.destination("org.freedesktop.DBus"))
             .and_then(|hello| hello.interface("org.freedesktop.DBus"))
             .and_then(|hello| hello.build(&()));
-        raw.send(&hello.unwrap(), 0);
-        // Its name is on the bus once the answer says it.
-        let mut said = Vec::new();
-        while !said.windows(3).any(|part| part == b":1.") {
-            let mut part = [0; 512];
-            let read = raw.0.read(&mut part).unwrap();
-            assert!(read > 0, "the bus hung up");
-            said.extend_from_slice(&part[..read]);
-        }
+        let serial = raw.send(&hello.unwrap(), 0);
+        let (msg_type, _, err) = raw.read_reply(serial);
+        assert_eq!(msg_type, 2, "Hello must succeed (error={err:?})");
         raw
     }
 
-    /// `message`, with `flags` beside its own.
-    fn send(&mut self, message: &zbus::Message, flags: u8) {
+    /// `message`, with `flags` beside its own and a unique serial on this socket.
+    fn send(&mut self, message: &zbus::Message, flags: u8) -> u32 {
         use std::io::Write as _;
+        let serial = self.next_serial;
+        self.next_serial += 1;
         let mut bytes = message.data().to_vec();
-        // The third byte of a header, after the byte order and the type.
+        // D-Bus fixed header: endian (0), type (1), flags (2), version (3),
+        // body_len (4..8), serial (8..12).
         bytes[2] |= flags;
-        self.0.write_all(&bytes).unwrap();
+        let serial_bytes = match bytes[0] {
+            b'l' => serial.to_le_bytes(),
+            b'B' => serial.to_be_bytes(),
+            other => panic!("unexpected D-Bus endian byte: {other}"),
+        };
+        bytes[8..12].copy_from_slice(&serial_bytes);
+        self.stream.write_all(&bytes).unwrap();
+        serial
+    }
+
+    fn read_exact_into_buf(&mut self, need: usize) {
+        use std::io::Read as _;
+        let mut chunk = [0u8; 512];
+        while self.buf.len() < need {
+            let n = self.stream.read(&mut chunk).unwrap();
+            assert!(n > 0, "the bus hung up");
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn read_frame(&mut self) -> Vec<u8> {
+        self.read_exact_into_buf(16);
+        let read_u32 = |slice: &[u8]| -> u32 {
+            let arr: [u8; 4] = slice.try_into().unwrap();
+            match self.buf[0] {
+                b'l' => u32::from_le_bytes(arr),
+                b'B' => u32::from_be_bytes(arr),
+                other => panic!("unexpected D-Bus endian byte: {other}"),
+            }
+        };
+        let body_len = read_u32(&self.buf[4..8]) as usize;
+        let fields_len = read_u32(&self.buf[12..16]) as usize;
+        let padded_header = (16 + fields_len + 7) & !7;
+        let total = padded_header + body_len;
+        self.read_exact_into_buf(total);
+        self.buf.drain(..total).collect()
+    }
+
+    /// Wait for the METHOD_RETURN (2) or ERROR (3) matching `expected_serial`, returning
+    /// `(msg_type, sender, error_name)`.
+    fn read_reply(&mut self, expected_serial: u32) -> (u8, Option<String>, Option<String>) {
+        use zbus::zvariant::serialized::{Context, Data};
+        use zbus::zvariant::{Endian, Value};
+        loop {
+            let frame = self.read_frame();
+            let msg_type = frame[1];
+            if msg_type != 2 && msg_type != 3 {
+                continue;
+            }
+            let endian = match frame[0] {
+                b'l' => Endian::Little,
+                b'B' => Endian::Big,
+                other => panic!("unexpected D-Bus endian byte: {other}"),
+            };
+            let fields_len = match endian {
+                Endian::Little => u32::from_le_bytes(frame[12..16].try_into().unwrap()),
+                Endian::Big => u32::from_be_bytes(frame[12..16].try_into().unwrap()),
+            } as usize;
+            let data = Data::new(&frame[12..16 + fields_len], Context::new_dbus(endian, 12));
+            let (fields, _): (Vec<(u8, Value<'_>)>, _) = data.deserialize().unwrap();
+            let mut reply_serial = None;
+            let mut sender = None;
+            let mut error_name = None;
+            for (code, val) in fields {
+                match code {
+                    4 => error_name = String::try_from(val).ok(),
+                    5 => reply_serial = u32::try_from(val).ok(),
+                    7 => sender = String::try_from(val).ok(),
+                    _ => {}
+                }
+            }
+            if reply_serial == Some(expected_serial) {
+                return (msg_type, sender, error_name);
+            }
+        }
+    }
+
+    /// Send an unknown-flag (`0x80`) signal to each target in `targets`, then flush the single
+    /// `raw` socket through `dbus-daemon` via `org.freedesktop.DBus.Peer.Ping`. Because
+    /// `dbus-daemon` processes messages from one sender in FIFO order, receiving `METHOD_RETURN`
+    /// from `org.freedesktop.DBus` guarantees both `0x80` signals were already dispatched onto
+    /// the targets' bus sockets ahead of any subsequent traffic.
+    fn send_unknown_flags_and_flush(&mut self, targets: &[String]) {
+        for dest in targets {
+            let signal = zbus::Message::signal("/a", "a.b", "C")
+                .and_then(|signal| signal.destination(dest.as_str()))
+                .and_then(|signal| signal.build(&()))
+                .unwrap();
+            self.send(&signal, 0x80);
+        }
+
+        let ping = zbus::Message::method_call("/org/freedesktop/DBus", "Ping")
+            .and_then(|ping| ping.destination("org.freedesktop.DBus"))
+            .and_then(|ping| ping.interface("org.freedesktop.DBus.Peer"))
+            .and_then(|ping| ping.build(&()))
+            .unwrap();
+        let ping_serial = self.send(&ping, 0);
+        let (msg_type, sender, err) = self.read_reply(ping_serial);
+        assert_eq!(
+            msg_type, 2,
+            "expected METHOD_RETURN from dbus-daemon barrier after flag 0x80 (got type={msg_type}, sender={sender:?}, error={err:?})",
+        );
     }
 }
 
-/// Who is on the bus, by the names it gave them.
-async fn on_it(asks: &fdo::DBusProxy<'_>) -> Vec<String> {
-    let names = asks.list_names().await.unwrap();
-    let names = names.iter().map(|name| name.as_str().to_owned());
-    names.filter(|name| name.starts_with(':')).collect()
-}
-
-/// RUSTSEC-2026-0724: zbus 5 reads no further on a connection once a message with a flag it does not
-/// know came on it, and a local program may send one. The holder connects again by itself: the key stays
-/// where it is, a keeperd still gets its line, and logind's word of a logout is heard on the new
-/// connection, with the next poll 60 seconds away.
+/// RUSTSEC-2026-0724: zbus 5 before 5.19.1 stopped reading on a connection once a message with an
+/// unknown header flag arrived, and a local program may send one. With zbus >= 5.19.2, both of the
+/// holder's cached connections ignore flag `0x80` and keep reading without dropping or changing
+/// generation: both complete ordered D-Bus round trips after the signal is dispatched, the key
+/// stays open, a keeperd still gets its line on the original user-bus connection, and logind's
+/// word of a logout is heard on the original system-bus connection with the next poll 60 seconds
+/// away.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_that_silences_a_connection_hides_no_logout() {
     let slow_poll = Pace {
@@ -1095,39 +1201,50 @@ async fn a_message_that_silences_a_connection_hides_no_logout() {
     let mut machine = Machine::with_pace(Device::new(), None, slow_poll).await;
     machine.unlock().await.unwrap();
     let open = machine.becomes(is_open).await;
+    // Ensure both cached holder connections (user bus + system bus) are open before snapshotting.
+    let warm = machine.line().await.unwrap();
+    database(&warm).await.unwrap();
+    drop(warm);
     // Let session_ends install its AddMatch rules.
     sleep(Duration::from_millis(200)).await;
-    let mut raw = Raw::on(&machine.bus);
-    let own = zbus::connection::Builder::address(machine.bus.1.as_str())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
-    let asks = fdo::DBusProxy::new(&own).await.unwrap();
-    let spared = [&own, machine.services.as_ref().unwrap()]
-        .map(|one| one.unique_name().unwrap().as_str().to_owned());
-    let before = on_it(&asks).await;
-    for name in before.iter().filter(|name| !spared.contains(name)) {
-        let signal = zbus::Message::signal("/a", "a.b", "C")
-            .and_then(|signal| signal.destination(name.as_str()))
-            .and_then(|signal| signal.build(&()));
-        raw.send(&signal.unwrap(), 0x80);
-    }
-    let again = async {
-        while on_it(&asks).await.iter().all(|name| before.contains(name)) {
-            sleep(Duration::from_millis(20)).await;
-        }
+
+    let before = machine.holder_system.cached_connections().await;
+    let [(user_gen, Some(ref user_name)), (sys_gen, Some(ref sys_name))] = before else {
+        panic!("expected both user and system bus connections to be cached: {before:?}");
     };
-    timeout(SOON, again)
-        .await
-        .expect("a cut connection is made again; or zbus reads on now, and the waiver can go");
+    assert!(user_gen >= 1 && sys_gen >= 1);
+    assert_ne!(user_name, sys_name);
+
+    let address = machine.bus.1.clone();
+    let targets = vec![user_name.clone(), sys_name.clone()];
+    tokio::task::spawn_blocking(move || {
+        let mut raw = Raw::on(&address);
+        raw.send_unknown_flags_and_flush(&targets);
+    })
+    .await
+    .unwrap();
+
+    // Ordered round trips on BOTH original cached connections strictly after dbus-daemon flushed
+    // the 0x80 signals onto their sockets: if zbus stopped reading or reconnected, this fails.
+    let after_ping = machine.holder_system.ping_cached().await;
+    assert_eq!(
+        after_ping,
+        [(user_gen, user_name.clone()), (sys_gen, sys_name.clone())],
+        "both original holder connections must complete a round trip without changing generation",
+    );
+
     assert_eq!(*machine.reported.borrow(), open);
-    // The other bus was cut as well.
+    // Application-level round trip on the original user-bus connection.
     let line = machine.line().await.unwrap();
     database(&line).await.unwrap();
     drop(line);
+    assert_eq!(
+        machine.holder_system.cached_connections().await,
+        before,
+        "holder connections must keep their original generation and unique name after flag 0x80",
+    );
 
-    sleep(Duration::from_millis(500)).await;
+    // Application-level signal delivery on the original system-bus connection (next poll is 60 s away).
     machine.said.lock().unwrap().sessions.clear();
     let services = machine.services.as_ref().unwrap();
     let logind = services
@@ -1140,6 +1257,11 @@ async fn a_message_that_silences_a_connection_hides_no_logout() {
         .await
         .unwrap();
     assert_eq!(machine.ended().await, Ended::Renew);
+    assert_eq!(
+        machine.holder_system.cached_connections().await,
+        before,
+        "system-bus connection must stay on its original generation through logout",
+    );
 }
 
 /// Where nobody sits, no key is taken: there would be no logout to end it.
