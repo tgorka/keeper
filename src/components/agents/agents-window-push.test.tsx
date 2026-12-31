@@ -3,11 +3,13 @@
  * `usePushOpen` hook and `AgentsWindow` mounted together over mocked IPC, so the
  * hook's selection and the window's own navigation meet as they do on the phone.
  */
+
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentsWindow } from "@/components/agents/agents-window";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { usePushOpen } from "@/hooks/use-push-open";
+import { editCounts } from "@/lib/close-edits";
 import type * as Ipc from "@/lib/ipc/client";
 import type {
   AgentSessionRowVm,
@@ -192,6 +194,7 @@ describe("a tapped notification in the Agents window", () => {
     await waitFor(() => expect(message).toBeEnabled());
     fireEvent.change(message, { target: { value: "Half a thought" } });
 
+    expect(editCounts().drafts).toBe(1);
     await tap(HELD);
     await waitFor(() =>
       expect(screen.queryByRole("region", { name: "New session" })).not.toBeInTheDocument(),
@@ -201,6 +204,7 @@ describe("a tapped notification in the Agents window", () => {
     act(() => mock.view?.(view(HELD.sessionId)));
     expect(screen.getByText("The answer in held.1")).toBeInTheDocument();
 
+    expect(editCounts().drafts).toBe(1);
     // The words are where the person left them when New session opens again.
     fireEvent.click(screen.getByRole("button", { name: "Back to sessions" }));
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
@@ -214,6 +218,7 @@ describe("a tapped notification in the Agents window", () => {
 
     // Cancel is the person leaving them.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(editCounts().drafts).toBe(0);
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
     await screen.findByRole("region", { name: "New session" });
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");

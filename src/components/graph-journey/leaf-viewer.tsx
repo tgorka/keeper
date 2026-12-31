@@ -51,6 +51,10 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
+import {
+  UnreadableDraftBanner,
+  UnreadableDraftBannerHost,
+} from "@/components/files/unreadable-drafts";
 import { safeHref } from "@/components/viewers/html-view";
 import type {
   LiveEditorBridge,
@@ -1431,6 +1435,9 @@ export function LeafViewer({
         if (heldRef.current !== null) heldRef.current.wrote = true;
         bridge.onEditChange(change);
       },
+      onComposing: () => {
+        if (heldRef.current !== null) heldRef.current.wrote = true;
+      },
     };
   }, [liveActive, liveState, liveRoleLost]);
 
@@ -2357,6 +2364,15 @@ export function LeafViewer({
           />
         </div>
       )}
+      {shownEntryId !== null && (
+        <div inert={modalLocked}>
+          <UnreadableDraftBanner
+            domain={domain.domain}
+            entryId={shownEntryId}
+            readOnlyActions={standalone}
+          />
+        </div>
+      )}
       {(saveMessage !== null || saveError !== null || isUnsent) && (
         <div
           className={saveError !== null ? "journey-viewer-banner-error" : "journey-viewer-banner"}
@@ -2593,41 +2609,43 @@ export function LeafViewer({
         >
           <div className="journey-viewer-split">
             <div className="journey-viewer-body" data-testid="journey-viewer-body">
-              <Body
-                shown={shown}
-                playsMedia={playsMedia}
-                title={name}
-                draft={draft}
-                live={liveBridge}
-                liveReadOnly={liveReadOnly}
-                onChange={(next) => {
-                  frame?.markEdited?.();
-                  const held = heldRef.current;
-                  if (liveBridge === null && held !== null) held.wrote = true;
-                  if (liveRoleLost) localAfterRoleLostRef.current = true;
-                  draftRef.current = next;
-                  setDraft(next);
-                  setSaveMessage(null);
-                  setSaveError(
-                    diskConflict !== null
-                      ? CHANGED_ON_DISK
-                      : overChangedRef.current
-                        ? CHANGED_MEANWHILE
-                        : null,
-                  );
-                  // Typed back to what the file has, there is nothing of it to keep.
-                  if (next !== savedText) held?.write(next, baseTextRef.current);
-                  else if (!overChangedRef.current) held?.discard();
-                }}
-                onSave={async (next) => {
-                  await save(next);
-                }}
-                onRetry={() => setAttempt((n) => n + 1)}
-                onPassageSelect={setPassageSelection}
-                views={stand?.views ?? null}
-                fileFrame={frame?.viewer}
-                onHolds={onHolds}
-              />
+              <UnreadableDraftBannerHost hosted={shownEntryId !== null}>
+                <Body
+                  shown={shown}
+                  playsMedia={playsMedia}
+                  title={name}
+                  draft={draft}
+                  live={liveBridge}
+                  liveReadOnly={liveReadOnly}
+                  onChange={(next) => {
+                    frame?.markEdited?.();
+                    const held = heldRef.current;
+                    if (liveBridge === null && held !== null) held.wrote = true;
+                    if (liveRoleLost) localAfterRoleLostRef.current = true;
+                    draftRef.current = next;
+                    setDraft(next);
+                    setSaveMessage(null);
+                    setSaveError(
+                      diskConflict !== null
+                        ? CHANGED_ON_DISK
+                        : overChangedRef.current
+                          ? CHANGED_MEANWHILE
+                          : null,
+                    );
+                    // Typed back to what the file has, there is nothing of it to keep.
+                    if (next !== savedText) held?.write(next, baseTextRef.current);
+                    else if (!overChangedRef.current) held?.discard();
+                  }}
+                  onSave={async (next) => {
+                    await save(next);
+                  }}
+                  onRetry={() => setAttempt((n) => n + 1)}
+                  onPassageSelect={setPassageSelection}
+                  views={stand?.views ?? null}
+                  fileFrame={frame?.viewer}
+                  onHolds={onHolds}
+                />
+              </UnreadableDraftBannerHost>
             </div>
             {commentsOpen && shown.kind === "text" && CommentsPanelView !== null && (
               <CommentsPanelView

@@ -43,7 +43,7 @@ const KEPT_BY: Record<string, [number, string]> = {
   "components/graph/node-panel.tsx": [2, "components/graph/node-panel.tsx: useKeptDraft("],
   "components/keeperbook/page/text-editor.tsx": [
     1,
-    "lib/keeperbook/session/open-page.ts: writesWhenAsked(keepAll)",
+    "lib/keeperbook/session/open-page.ts: writesWhenAsked(keepAll,",
   ],
   "components/notes/note-editor.tsx": [1, "hooks/use-notes-body.ts: writesWhenAsked("],
   // On the form, for the fields in it.

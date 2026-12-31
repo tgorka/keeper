@@ -1,14 +1,27 @@
+import { open as openFolder } from "@tauri-apps/plugin-dialog";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
+}));
 
 vi.mock("@/lib/ipc/client", () => ({
   filesRemoveDeletedHere: vi.fn(),
   filesSyncOverview: vi.fn(),
   filesSyncNow: vi.fn(),
   filesSyncReveal: vi.fn(),
+  filesUnreadableDrafts: vi.fn(),
+  filesUnreadableDraftSave: vi.fn(),
+  filesUnreadableDraftDelete: vi.fn(),
   graphSyncLine: vi.fn(),
 }));
 
+import {
+  UNREADABLE_DELETE_CONFIRM_LABEL,
+  UNREADABLE_DELETE_LABEL,
+  UNREADABLE_SAVE_LABEL,
+} from "@/components/files/unreadable-drafts";
 import {
   DRIVES_SYNC_NOW_LABEL,
   DRIVES_SYNC_POLL_MS,
@@ -22,6 +35,8 @@ import {
   filesSyncNow,
   filesSyncOverview,
   filesSyncReveal,
+  filesUnreadableDraftDelete,
+  filesUnreadableDraftSave,
   graphSyncLine,
 } from "@/lib/ipc/client";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
@@ -29,10 +44,13 @@ import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 
+const pickFolder = vi.mocked(openFolder);
 const overview = vi.mocked(filesSyncOverview);
 const removeDeleted = vi.mocked(filesRemoveDeletedHere);
 const syncNow = vi.mocked(filesSyncNow);
 const reveal = vi.mocked(filesSyncReveal);
+const saveDraft = vi.mocked(filesUnreadableDraftSave);
+const deleteDraft = vi.mocked(filesUnreadableDraftDelete);
 const syncLine = vi.mocked(graphSyncLine);
 const LOCKED =
   "This domain's graph is locked on this device: its access was withdrawn or refused, so the edits kept here are not sent and none can be made.";
@@ -180,10 +198,13 @@ function setHidden(hidden: boolean) {
 }
 
 beforeEach(() => {
+  pickFolder.mockReset();
   overview.mockReset();
   removeDeleted.mockReset();
   syncNow.mockReset();
   reveal.mockReset();
+  saveDraft.mockReset();
+  deleteDraft.mockReset();
   syncLine.mockReset();
   syncLine.mockResolvedValue({ waiting: 0, caption: null, locked: null });
   capabilitiesStore.setState({
@@ -376,6 +397,127 @@ describe("DrivesSyncSection", () => {
       await vi.advanceTimersByTimeAsync(DRIVES_SYNC_POLL_MS * 3);
     });
     expect(overview).toHaveBeenCalledTimes(whileHidden + 1);
+  });
+
+  it("shows damaged drafts on the drive card, domain-only .copy files on the domain, and left domains with unreadable drafts until explicitly deleted", async () => {
+    const truncatedDraft = {
+      id: "aaaa-cut.json",
+      domain: "tgdrive",
+      kind: "draft" as const,
+      drive: "tgdrive",
+      entryId: "entry-1",
+      path: "notes/diary.md",
+      byteLen: 140,
+      size: "140 B",
+      sentence:
+        "keeper holds words for this file that it cannot read. You can save them as they are and delete them when you no longer need them.",
+    };
+    const zeroCopy = {
+      id: "01JZERO.copy",
+      domain: "tgdrive",
+      kind: "copy" as const,
+      drive: null,
+      entryId: null,
+      path: null,
+      byteLen: 256,
+      size: "256 B",
+      sentence:
+        "keeper holds a copy set aside in this domain that it cannot read. Its name does not say which file it came from; you can save it as it is and delete it when you no longer need it.",
+    };
+    const leftCopy = {
+      id: "01JLEFT.copy",
+      domain: "departed",
+      kind: "copy" as const,
+      drive: null,
+      entryId: null,
+      path: null,
+      byteLen: 64,
+      size: "64 B",
+      sentence:
+        "keeper holds a copy set aside in this domain that it cannot read. Its name does not say which file it came from; you can save it as it is and delete it when you no longer need it.",
+    };
+    const withDamaged: DomainSyncVm = {
+      ...CONNECTED,
+      unreadableDrafts: [zeroCopy],
+      drives: [
+        {
+          ...CONNECTED.drives[0],
+          card: {
+            ...CONNECTED.drives[0].card,
+            unreadableDrafts: [truncatedDraft],
+          },
+        },
+      ],
+    };
+    const leftDomain: DomainSyncVm = {
+      domain: "departed",
+      displayName: "Departed",
+      writable: false,
+      writesSentence: "",
+      link: "stopped",
+      linkSentence: "You left this domain. keeper still holds words from it that it cannot read.",
+      outbox: 0,
+      queue: EMPTY_QUEUE,
+      drives: [],
+      noDrive: null,
+      error: null,
+      unreadableDrafts: [leftCopy],
+      left: true,
+    };
+
+    overview.mockResolvedValue(view([withDamaged, leftDomain]));
+    pickFolder.mockResolvedValue("/Users/ana/Exports");
+    saveDraft.mockResolvedValue({
+      path: "/Users/ana/Exports/diary.md-unreadable-draft-12345678.txt",
+      fileName: "diary.md-unreadable-draft-12345678.txt",
+      byteLen: 140,
+      sentence:
+        "Saved as diary.md-unreadable-draft-12345678.txt (140 B). The copy in keeper stays until you delete it.",
+    });
+    deleteDraft.mockResolvedValue(true);
+
+    render(<DrivesSyncSection />);
+
+    const tg = await screen.findByRole("article", { name: "Tgdrive" });
+    const driveSection = within(tg).getByRole("region", { name: "tgdrive (Tgdrive)" });
+    expect(within(driveSection).getByText("notes/diary.md")).toBeInTheDocument();
+    expect(within(tg).getByText("Copy set aside in tgdrive")).toBeInTheDocument();
+
+    // Left domain appears without Sync now and without querying graphSyncLine.
+    const leftArticle = screen.getByRole("article", { name: "Departed" });
+    expect(
+      within(leftArticle).getByText(
+        "You left this domain. keeper still holds words from it that it cannot read.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(leftArticle).queryByRole("button", { name: /Sync now/ })).toBeNull();
+    expect(syncLine).not.toHaveBeenCalledWith("departed");
+
+    // Save the truncated draft verbatim from the drive card; never deletes it.
+    fireEvent.click(
+      within(driveSection).getByRole("button", {
+        name: `${UNREADABLE_SAVE_LABEL}: notes/diary.md`,
+      }),
+    );
+    await waitFor(() =>
+      expect(saveDraft).toHaveBeenCalledWith("tgdrive", truncatedDraft.id, "/Users/ana/Exports"),
+    );
+    expect(deleteDraft).not.toHaveBeenCalled();
+
+    // Delete the all-zeros .copy after confirmation and refresh overview.
+    const readsBeforeDelete = overview.mock.calls.length;
+    fireEvent.click(
+      within(tg).getByRole("button", {
+        name: `${UNREADABLE_DELETE_LABEL}: Copy set aside in tgdrive`,
+      }),
+    );
+    fireEvent.click(
+      within(tg).getByRole("button", {
+        name: `${UNREADABLE_DELETE_CONFIRM_LABEL}: Copy set aside in tgdrive`,
+      }),
+    );
+    await waitFor(() => expect(deleteDraft).toHaveBeenCalledWith("tgdrive", zeroCopy.id));
+    await waitFor(() => expect(overview.mock.calls.length).toBeGreaterThan(readsBeforeDelete));
   });
 
   it("shows Remove it here on openUnknown problem rows and refreshes after removal", async () => {

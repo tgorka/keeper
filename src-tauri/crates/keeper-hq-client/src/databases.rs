@@ -35,7 +35,7 @@ pub fn local_replica(data_dir: &Path) -> PathBuf {
 }
 
 /// The server this device last held replicas of with a pairing.
-fn last_server_file(data_dir: &Path) -> PathBuf {
+pub(crate) fn last_server_file(data_dir: &Path) -> PathBuf {
     root(data_dir).join("last-server.json")
 }
 
@@ -105,6 +105,13 @@ pub fn remembered_server(data_dir: &Path) -> Option<ServerUrl> {
     let bytes = std::fs::read(path).ok()?;
     let last: LastServer = serde_json::from_slice(&bytes).ok()?;
     ServerUrl::parse(&last.server).ok().flatten()
+}
+
+/// Whether this device remembers a server and nobody can read which.
+pub fn is_remembered_unread(data_dir: &Path) -> bool {
+    let kept = std::fs::symlink_metadata(last_server_file(data_dir));
+    let is_kept = !matches!(kept, Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    is_kept && remembered_server(data_dir).is_none()
 }
 
 /// Forget that this device synced with `server`, when it is the one kept.
@@ -691,6 +698,37 @@ const GRAPH_TERMINAL: [&str; 9] = [
 /// resolved (114.5), read-only; no queue there is none. keeper-core does not
 /// link the graph client, so this reads the file's one table itself.
 pub fn unresolved_graph_intents(path: &Path) -> Result<u32, String> {
+    count_unresolved(path, false)
+}
+
+/// [`unresolved_graph_intents`] for whoever may change nothing on the disk. SQLite makes a log
+/// and an index beside a file that nobody has open, and leaves them there; such a file has
+/// everything in itself, and is read as one that does not change. Where a stop left a log
+/// without its index, what waits is not known before the queue's owner has opened it.
+pub fn unresolved_graph_intents_untouched(path: &Path) -> Result<u32, String> {
+    count_unresolved(path, true)
+}
+
+/// What to open to read the database at `path` and make no file beside it.
+fn untouched(path: &Path) -> Result<PathBuf, String> {
+    let beside = |ending: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(ending);
+        PathBuf::from(name).try_exists().map_err(|e| e.to_string())
+    };
+    if beside("-wal")? {
+        return match beside("-shm")? {
+            true => Ok(path.to_owned()),
+            false => Err("the log of the graph queue has no index".to_owned()),
+        };
+    }
+    let mut address = url::Url::from_file_path(path)
+        .map_err(|()| "the path of the graph queue is not absolute".to_owned())?;
+    address.set_query(Some("immutable=1"));
+    Ok(PathBuf::from(String::from(address)))
+}
+
+fn count_unresolved(path: &Path, changes_nothing: bool) -> Result<u32, String> {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.to_string()),
@@ -699,9 +737,14 @@ pub fn unresolved_graph_intents(path: &Path) -> Result<u32, String> {
         }
         Ok(_) => {}
     }
+    let (place, flags) = if changes_nothing {
+        (untouched(path)?, rusqlite::OpenFlags::SQLITE_OPEN_URI)
+    } else {
+        (path.to_owned(), rusqlite::OpenFlags::empty())
+    };
+    let flags = flags | rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|error| error.to_string())?;
+        rusqlite::Connection::open_with_flags(place, flags).map_err(|error| error.to_string())?;
     let terminal = GRAPH_TERMINAL
         .iter()
         .map(|state| format!("'{state}'"))
@@ -1390,6 +1433,52 @@ mod tests {
         assert!(queue.starts_with(server_dir(data, &a)));
         // What a left domain's removal deletes beside the replica (114.5).
         assert_eq!(beside_replica(data, &a, "alpha", "ana")[1], queue);
+    }
+
+    /// A look at a queue that nobody has open leaves no file behind, one that is open is read
+    /// with its log, and one a stop left half open cannot be told.
+    #[test]
+    fn a_graph_queue_is_counted_and_nothing_is_made_beside_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let queue = dir.path().join("a name, with #1 & 100%?.graph-queue");
+        let files = || {
+            let list = std::fs::read_dir(dir.path()).expect("list");
+            let mut names: Vec<_> = list.map(|item| item.expect("item").file_name()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(unresolved_graph_intents_untouched(&queue), Ok(0), "none");
+        assert!(files().is_empty());
+        let add = |db: &rusqlite::Connection, state: &str| {
+            db.execute("INSERT INTO graph_intents VALUES (?1)", [state])
+                .expect("row");
+        };
+        let owner = || rusqlite::Connection::open(&queue).expect("opens");
+        {
+            let db = owner();
+            db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE graph_intents (state TEXT);")
+                .expect("queue");
+            add(&db, "suspended");
+            add(&db, "accepted");
+        }
+        let closed = files();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(unresolved_graph_intents_untouched(&queue), Ok(1));
+        assert_eq!(files(), closed);
+
+        let db = owner();
+        add(&db, "queued");
+        let open = files();
+        assert_eq!(open.len(), 3, "a log and its index");
+        assert_eq!(unresolved_graph_intents_untouched(&queue), Ok(2));
+        assert_eq!(files(), open);
+        drop(db);
+
+        let mut log = queue.clone().into_os_string();
+        log.push("-wal");
+        std::fs::write(&log, "a log").expect("log");
+        assert!(unresolved_graph_intents_untouched(&queue).is_err());
+        assert_eq!(files().len(), 2);
     }
 
     #[test]

@@ -31,6 +31,7 @@ const HOLDS_WORDS = [
   "components/graph-journey/rules-dialog.tsx",
   "components/graph-journey/topic-dialog.tsx",
   "components/graph/node-panel.tsx",
+  "components/keeperbook/page/keeperbook-page.tsx",
   "components/layout/recording-summary-card.tsx",
   "components/notes/note-editor.tsx",
   "components/recording/recording-note-stub.tsx",
@@ -39,6 +40,7 @@ const HOLDS_WORDS = [
   "components/transcription/transcript-viewer.tsx",
   "components/viewers/comments/comments-panel.tsx",
   "components/viewers/use-text-file.ts",
+  "components/voice/dictation-mic.tsx",
 ];
 const HOLDS =
   /\b(useUnkeptFile|useSessionDraft|useKeptDraft|useKeptField|useNotesBody|writesWhenAsked|holdFile)\(|<KeepsText\b/;

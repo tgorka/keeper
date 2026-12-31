@@ -343,6 +343,13 @@ pub struct DriveCardVm {
     // What the drive's folder has to check since the system stopped, and what came back.
     #[ts(optional = nullable)]
     pub held: Option<crate::after_stop::HeldVm>,
+    /// Damaged live drafts linked to files in this drive that keeper cannot read (story 0.9).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(
+        optional,
+        as = "Option<Vec<crate::unreadable_drafts::UnreadableDraftVm>>"
+    )]
+    pub unreadable_drafts: Vec<crate::unreadable_drafts::UnreadableDraftVm>,
 }
 
 fn local(refusal: LocalRefusal) -> FilesError {
@@ -3606,6 +3613,39 @@ impl Files {
 
     /// `drive`'s card: its folder, its mode, and what it holds here.
     pub fn drive_card(&self, drive: &str) -> Result<DriveCardVm, FilesError> {
+        let (unreadable, scan_incomplete) = match self.unreadable_drafts_scan() {
+            Ok(scan) => (
+                scan.items
+                    .into_iter()
+                    .filter(|item| item.drive.as_deref() == Some(drive))
+                    .collect(),
+                scan.incomplete,
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    domain = %self.at.domain,
+                    %drive,
+                    "files: unreadable drafts could not be scanned for drive card"
+                );
+                (Vec::new(), true)
+            }
+        };
+        let mut card = self.drive_card_with_unreadable(drive, unreadable)?;
+        if scan_incomplete {
+            card.warning = crate::unreadable_drafts::append_warning(
+                card.warning,
+                crate::unreadable_drafts::UNREADABLE_SCAN_WARNING,
+            );
+        }
+        Ok(card)
+    }
+
+    pub(crate) fn drive_card_with_unreadable(
+        &self,
+        drive: &str,
+        unreadable_drafts: Vec<crate::unreadable_drafts::UnreadableDraftVm>,
+    ) -> Result<DriveCardVm, FilesError> {
         let row = self.local.drive(drive)?.unwrap_or_default();
         let mode = match read_setting(row.release_setting.as_deref()) {
             ReleaseGate::Mode(mode) => Some(mode),
@@ -3636,6 +3676,7 @@ impl Files {
             error,
             write_back: None,
             held: self.held_files(drive)?,
+            unreadable_drafts,
         })
     }
 

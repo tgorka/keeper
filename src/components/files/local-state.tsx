@@ -5,6 +5,7 @@ import { ChevronRight, Cloud, CloudDownload, HardDrive, Pin, PinOff, Tag } from 
 import { useState } from "react";
 
 import { HeldFiles } from "@/components/files/held-files";
+import { UnreadableDrafts } from "@/components/files/unreadable-drafts";
 import {
   SYNC_CONFLICT_NOTE,
   SYNC_CONFLICT_SENTENCE,
@@ -314,6 +315,9 @@ export function DriveCard({
       showLooking={!folded}
     />
   );
+  const unreadable = (
+    <UnreadableDrafts domain={card.domain} drafts={card.unreadableDrafts} onChanged={onChanged} />
+  );
   const faults = (
     <>
       {card.warning !== null ? <p role="status">{card.warning}</p> : null}
@@ -344,7 +348,8 @@ export function DriveCard({
       (card.held?.coming ?? 0) +
       (card.held?.missing ?? 0) +
       (card.held?.unread ?? 0);
-    const wrong = needsAttention(card.writeBack) + heldWaiting;
+    const wrong =
+      needsAttention(card.writeBack) + heldWaiting + (card.unreadableDrafts?.length ?? 0);
     const waiting = waitsToGo(card.writeBack);
     return (
       <section aria-label={label} className="flex flex-col gap-1 px-3 text-sm">
@@ -378,6 +383,7 @@ export function DriveCard({
               <FolderFiles writeBack={card.writeBack} onChanged={onChanged} />
             ) : null}
             {held}
+            {unreadable}
             {release}
           </div>
         </details>
@@ -395,6 +401,7 @@ export function DriveCard({
         <WriteBackLines writeBack={card.writeBack} onChanged={onChanged} />
       ) : null}
       {held}
+      {unreadable}
       {release}
     </section>
   );

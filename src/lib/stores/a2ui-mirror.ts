@@ -231,6 +231,8 @@ export interface A2uiMirror {
    * none was lost meanwhile; what it did not take stays on the screen.
    */
   flushTyped(surfaceId?: string): Promise<boolean>;
+  /** The panels with typing that is not durably confirmed, as {@link flushTyped} would find them now. It writes nothing. */
+  typedNotKept(): readonly string[];
   recordError(surfaceId: string | null, code: A2uiMirrorErrorCode, message: string): void;
   reportPaint(painted: { surfaceId: string; revision: number; receivedAt: number }): void;
   dispose(): void;
@@ -1217,6 +1219,7 @@ export function createA2uiMirror(
     hasPendingTyped: typed.pending,
     invalidateAccount: () => typed.anew(),
     flushTyped: typed.flush,
+    typedNotKept: typed.notKept,
     recordError,
     reportPaint({ surfaceId, revision, receivedAt }) {
       onPaint({ surfaceId, revision, ms: now() - receivedAt, paintedAtMs: Date.now() });

@@ -1018,3 +1018,91 @@ async fn k1_req_27_actor_switch_rollback_resumes_rediscovery_when_only_doubted_u
 
     hq.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn k1_req_27_doubted_domain_keeps_unknown_slot_in_domain_queues_until_doubt_clears() {
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    let both = || described(&[entry("makidrive", General), entry("crew", Group)]);
+    let only_maki = || described(&[entry("makidrive", General)]);
+    *lock(&world.routes.discovery) = Some(Ok(both()));
+
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.set_wall_ms(10 * MINUTE);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+
+    // Pause background discovery so `apply_at` drives doubt deterministically.
+    *lock(&world.routes.discovery) = None;
+
+    let queue_slots = |hq: &Hq| {
+        hq.domain_queues()
+            .expect("domain_queues list is known")
+            .into_iter()
+            .map(|slot| slot.map(|queues| queues.name))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        queue_slots(&hq),
+        vec![
+            Some(Some("crew".to_owned())),
+            Some(Some("makidrive".to_owned())),
+        ],
+        "both domains report live queue handles before any omission"
+    );
+
+    // One omission puts `crew` under withdrawal doubt while retaining its live replica.
+    apply_at(&hq, 11 * MINUTE, Ok(only_maki())).await;
+    assert!(
+        hq.replica("crew").is_some(),
+        "crew replica stays retained while doubted"
+    );
+    assert_eq!(
+        persisted_doubt(&world, &server, "crew").map(|said| said.times),
+        Some(1)
+    );
+    assert_eq!(
+        queue_slots(&hq),
+        vec![None, Some(Some("makidrive".to_owned()))],
+        "doubted domain must keep an unknown (`None`) slot and never be overwritten with live replica counts"
+    );
+
+    // Once the server lists `crew` again, doubt clears and its live queue slot returns.
+    apply_at(&hq, 12 * MINUTE, Ok(both())).await;
+    assert_eq!(persisted_doubt(&world, &server, "crew"), None);
+    assert_eq!(
+        queue_slots(&hq),
+        vec![
+            Some(Some("crew".to_owned())),
+            Some(Some("makidrive".to_owned())),
+        ],
+        "cleared doubt restores the live queue handle"
+    );
+
+    // Doubt stays fail-closed across repeated omissions until confirmed departure clears it.
+    for minute in [20, 24, 28, 32] {
+        apply_at(&hq, minute * MINUTE, Ok(only_maki())).await;
+        assert!(hq.replica("crew").is_some(), "minute {minute}");
+        assert_eq!(
+            queue_slots(&hq),
+            vec![None, Some(Some("makidrive".to_owned()))],
+            "minute {minute}: still doubted, must stay unknown"
+        );
+    }
+    apply_at(&hq, 33 * MINUTE, Ok(only_maki())).await;
+    assert!(hq.replica("crew").is_none(), "crew departed after belief");
+    assert_eq!(persisted_doubt(&world, &server, "crew"), None);
+    assert_eq!(
+        queue_slots(&hq),
+        vec![Some(Some("makidrive".to_owned()))],
+        "departed domain leaves only the remaining active domain slot"
+    );
+
+    hq.shutdown().await;
+}

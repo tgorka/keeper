@@ -10,13 +10,27 @@
  * - Passage comments (1.4) and embedded conversation mode (1.5) continue working on live text.
  */
 import { EditorView } from "@codemirror/view";
+import { open as openFolder } from "@tauri-apps/plugin-dialog";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  UNREADABLE_DELETE_CONFIRM_LABEL,
+  UNREADABLE_DELETE_LABEL,
+  UNREADABLE_DRAFTS_HEADING,
+  UNREADABLE_SAVE_LABEL,
+} from "@/components/files/unreadable-drafts";
 import { CHANGED_ON_DISK, LeafViewer } from "@/components/graph-journey/leaf-viewer";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
-import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import {
+  filesReadonlyGet,
+  filesReadonlyText,
+  filesUnreadableDraftDelete,
+  filesUnreadableDraftSave,
+  filesUnreadableDrafts,
+} from "@/lib/ipc/client";
 import { holdFile, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import {
   leafEntryId,
@@ -27,6 +41,10 @@ import {
   riverViewNode,
 } from "../../../../dev/river-fixture";
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
+}));
+
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
   connectionKeep: vi.fn(async () => null),
@@ -34,6 +52,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   filesReadonlyGet: vi.fn(),
   filesReadonlyText: vi.fn(),
   filesRename: vi.fn(),
+  filesUnreadableDrafts: vi.fn(async () => []),
+  filesUnreadableDraftSave: vi.fn(),
+  filesUnreadableDraftDelete: vi.fn(async () => true),
   settingsPublication: vi.fn(async () => null),
   settingsPublish: vi.fn(async () => null),
   journeyHoldClose: vi.fn(async () => {}),
@@ -72,10 +93,15 @@ beforeEach(() => {
     text: riverLeafText(entryId) ?? "# Initial\n\nBody text.\n",
     truncated: false,
   }));
+  vi.mocked(filesUnreadableDrafts).mockReset().mockResolvedValue([]);
+  vi.mocked(filesUnreadableDraftSave).mockReset();
+  vi.mocked(filesUnreadableDraftDelete).mockReset().mockResolvedValue(true);
+  vi.mocked(openFolder).mockReset();
 });
 
 afterEach(() => {
   cleanup();
+  capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
   resetCoreClientForTest();
 });
 
@@ -1067,5 +1093,110 @@ describe("LeafViewer live co-editing integration", () => {
     );
     expect(untold()[0]?.texts).toContainEqual(expect.objectContaining({ text: expectedLocal }));
     expect(untold()[0]?.ended ?? []).toEqual([]);
+  });
+
+  it("shows a non-blocking banner when opening a live file with an unreadable draft, lets the person save it as is, and deletes it only on confirmation", async () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, revealInFileManager: true },
+      hydrated: true,
+    });
+    const entryId = leafEntryId("f-2026-0");
+    const damaged = {
+      id: `${"0123456789abcdef".repeat(4)}-cut.json`,
+      domain: RIVER_DOMAIN.domain,
+      kind: "draft" as const,
+      drive: "notes",
+      entryId,
+      path: "roadmap.md",
+      byteLen: 118,
+      size: "118 B",
+      sentence:
+        "keeper holds words for this file that it cannot read. You can save them as they are and delete them when you no longer need them.",
+    };
+    vi.mocked(filesUnreadableDrafts).mockResolvedValueOnce([damaged]).mockResolvedValueOnce([]);
+    vi.mocked(openFolder).mockResolvedValue("/Users/ana/Saved");
+    vi.mocked(filesUnreadableDraftSave).mockResolvedValue({
+      path: "/Users/ana/Saved/roadmap.md-unreadable-draft-1234abcd.txt",
+      fileName: "roadmap.md-unreadable-draft-1234abcd.txt",
+      byteLen: 118,
+      sentence:
+        "Saved as roadmap.md-unreadable-draft-1234abcd.txt (118 B). The copy in keeper stays until you delete it.",
+    });
+
+    const client = {
+      async call(op: string, input: unknown) {
+        if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (op === "files.live_join") {
+          return {
+            status: "live",
+            role: "editor",
+            live_key: `${RIVER_DOMAIN.domain}/${entryId}`,
+            text: "# Roadmap\n",
+            base_revision: "1",
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+            no_eligible_writer: false,
+            link_state: "connected",
+            peers: [],
+            doc_version: 1,
+            message: null,
+          };
+        }
+        if (op === "files.live_leave") {
+          return {
+            text: "# Roadmap\n",
+            saved_text: "# Roadmap\n",
+            dirty: false,
+            closed: true,
+            message: null,
+          };
+        }
+        if (op === "files.live_presence") return { ok: true };
+        return {};
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: async () => ({}),
+    } as unknown as CoreClient;
+    resetCoreClientForTest(client);
+
+    const node = rowNode("f-2026-0");
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={node}
+        path={[node]}
+        onClose={vi.fn()}
+        onJump={vi.fn()}
+      />,
+    );
+
+    const banner = await screen.findByRole("region", { name: UNREADABLE_DRAFTS_HEADING });
+    expect(banner).toHaveTextContent(damaged.sentence);
+    expect(filesUnreadableDraftDelete).not.toHaveBeenCalled();
+
+    // Save as is: exports verbatim and keeps the banner/draft intact.
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: roadmap.md` }));
+    await waitFor(() =>
+      expect(filesUnreadableDraftSave).toHaveBeenCalledWith(
+        RIVER_DOMAIN.domain,
+        damaged.id,
+        "/Users/ana/Saved",
+      ),
+    );
+    expect(banner).toHaveTextContent("The copy in keeper stays until you delete it.");
+    expect(filesUnreadableDraftDelete).not.toHaveBeenCalled();
+
+    // Explicit delete removes the damaged draft and clears the banner.
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_DELETE_LABEL}: roadmap.md` }));
+    fireEvent.click(
+      screen.getByRole("button", { name: `${UNREADABLE_DELETE_CONFIRM_LABEL}: roadmap.md` }),
+    );
+    await waitFor(() =>
+      expect(filesUnreadableDraftDelete).toHaveBeenCalledWith(RIVER_DOMAIN.domain, damaged.id),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: UNREADABLE_DRAFTS_HEADING })).toBeNull(),
+    );
   });
 });

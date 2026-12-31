@@ -58,6 +58,8 @@ pub mod bound;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod calendar;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod close;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod companion;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod daemon_hq;

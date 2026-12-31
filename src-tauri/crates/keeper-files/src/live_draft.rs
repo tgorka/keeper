@@ -471,7 +471,7 @@ pub(crate) struct DraftHold(#[allow(dead_code)] Option<std::fs::File>);
 pub(crate) struct HeldElsewhere;
 
 /// The ending of a draft whose words go beside the file ([`Files::place_copies`]).
-const ASIDE: &str = "copy";
+const ASIDE: &str = crate::LIVE_COPY_ENDING;
 /// The ending of those words as a file, while they wait to be sent.
 const WORDS: &str = "words";
 
@@ -1249,6 +1249,26 @@ impl LiveDrafts {
                 }
             }
         }
+    }
+
+    /// The drafts that no pass of `actor`'s brings home: those that do not read, and those of
+    /// another person. One of another domain is for that domain to judge.
+    fn never_sent(&self, actor: &str) -> Vec<PathBuf> {
+        let DraftMembership::Known(membership) = self.resolve_membership() else {
+            return Vec::new();
+        };
+        let mut left = self.with_ending("json");
+        left.retain(|path| match read_state(path) {
+            DraftRead::Absent => false,
+            DraftRead::Unreadable => true,
+            DraftRead::Open(draft) => {
+                let is_ours = draft.domain.as_deref() == Some(membership.domain());
+                draft.ambiguous_owner
+                    || (is_ours
+                        && (draft.actor != actor || !draft.belongs_to(membership.departures())))
+            }
+        });
+        left
     }
 
     pub(crate) fn all(&self) -> Vec<LiveDraft> {
@@ -2101,6 +2121,11 @@ fn words_match_draft(copy_path: &Path, draft: &LiveDraft) -> bool {
     }
 }
 
+fn names_of(paths: &[PathBuf]) -> HashSet<OsString> {
+    let names = paths.iter().filter_map(|path| path.file_name());
+    names.map(OsString::from).collect()
+}
+
 struct AsideSnapshot {
     path: PathBuf,
     original_entry_id: String,
@@ -2127,6 +2152,22 @@ impl Files {
         self.place_copies_with_hooks(|_| {}, || {})
     }
 
+    /// These copies stay where they are ([`crate::LayoutLocks::left_alone`]), and no others.
+    fn leaves_alone(&self, copies: &[PathBuf]) {
+        self.left_alone().copies = names_of(copies);
+    }
+
+    /// [`Self::leaves_alone`], of the drafts themselves.
+    pub(crate) fn leaves_drafts_alone(&self, drafts: &LiveDrafts) {
+        let left = drafts.never_sent(&self.source.actor);
+        self.left_alone().drafts = names_of(&left);
+    }
+
+    fn left_alone(&self) -> std::sync::MutexGuard<'_, crate::LeftAlone> {
+        let left = self.locks.left_alone.lock();
+        left.unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn place_copies_with_hooks(
         &self,
         mut before_phase1_remove: impl FnMut(&Path),
@@ -2137,19 +2178,27 @@ impl Files {
         let current = self.membership.departures();
         let raw_aside = drafts.with_ending(ASIDE);
         if raw_aside.is_empty() {
+            self.leaves_alone(&[]);
             return Ok(0);
         }
         // Pre-scan all `.copy` files before normalizing or publishing anything so EVERY colliding
         // source AND occupied deterministic destination is excluded regardless of directory order.
         let mut collided = collided_copy_paths(&drafts);
         let mut aside: Vec<AsideSnapshot> = Vec::with_capacity(raw_aside.len());
+        // Those that stay where they are whatever this pass does, and not those that it could not
+        // judge now, or that are for the pass of another domain.
+        let mut left = Vec::new();
         for path in raw_aside {
             if collided.contains(&path) {
+                left.push(path);
                 continue;
             }
             let Some(draft) = read(&path) else {
+                left.push(path);
                 continue;
             };
+            let is_ours = draft.ambiguous_owner || draft.domain.as_deref() == Some(domain);
+            let is_theirs = |draft: &LiveDraft| draft.actor != self.source.actor;
             let stem = path.file_stem().and_then(|stem| stem.to_str());
             let needs_rename = stem.is_none_or(|stem| ulid::Ulid::from_string(stem).is_err());
             if needs_rename {
@@ -2164,6 +2213,9 @@ impl Files {
                 };
                 let is_shared = fresh.domain.is_none() && drafts.is_shared();
                 if !drafts.draft_owned_by_us(&fresh, domain, is_shared) {
+                    if is_ours {
+                        left.push(path);
+                    }
                     continue;
                 }
                 if fresh.is_stale(current) {
@@ -2171,21 +2223,27 @@ impl Files {
                     continue;
                 }
                 if !fresh.belongs_to(current) {
+                    left.push(path);
                     continue;
                 }
                 if !words_match_draft(&path, &fresh) {
                     // Legacy source has mismatched or unreadable companion `.words`: preserve both
                     // files untouched and skip normalization & publication so reopen orphan
                     // cleanup cannot delete unrecovered `.words` bytes.
+                    left.push(path);
                     continue;
                 }
                 let dest = drafts.copy_path_for(&fresh);
                 if collided.contains(&dest) || !LiveDrafts::rename_no_replace(&path, &dest)? {
                     // Destination already exists (possibly quarantined, identical, or differing):
                     // preserve both files untouched and exclude BOTH from publication/cleanup.
+                    left.extend([path.clone(), dest.clone()]);
                     collided.insert(path);
                     collided.insert(dest);
                     continue;
+                }
+                if is_theirs(&fresh) {
+                    left.push(dest.clone());
                 }
                 aside.push(AsideSnapshot {
                     path: dest,
@@ -2197,8 +2255,14 @@ impl Files {
             }
             let Some(draft) = drafts.inspect_and_prune_stale(&path, domain, current, true, draft)
             else {
+                if is_ours {
+                    left.push(path);
+                }
                 continue;
             };
+            if is_theirs(&draft) {
+                left.push(path.clone());
+            }
             aside.push(AsideSnapshot {
                 path,
                 original_entry_id: draft.entry_id,
@@ -2208,6 +2272,7 @@ impl Files {
         }
         // Drop any destination that collided mid-loop after it was already scanned.
         aside.retain(|snapshot| !collided.contains(&snapshot.path));
+        self.leaves_alone(&left);
         if aside.is_empty() {
             return Ok(0);
         }
@@ -3041,6 +3106,77 @@ mod tests {
         claimed2.into_iter().next().expect("one").0.remove();
         LiveDrafts::remove(&place_path);
         assert!(!any_kept(&layout));
+    }
+
+    /// Whoever asks what waits hears of copies on their way to the drive, and not of those that
+    /// keeper leaves where they are: they are there after the next start too.
+    #[test]
+    fn a_copy_that_keeper_leaves_alone_waits_for_nothing() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let server = FilesServer::new("alpha");
+        let _ = server.create_drive("owner", "notes");
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units("alpha", "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+        let source = replica.source("alpha");
+        let files = Files::new("https://hq.example/", source, None, &layout).expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        let drafts = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts).expect("drafts dir");
+        let puts = |name: &str, text: &[u8]| std::fs::write(drafts.join(name), text);
+        let copy = |draft: &LiveDraft, name: &str| {
+            let text = serde_json::to_vec(draft).expect("json");
+            puts(&format!("{name}.{ASIDE}"), &text).expect("a copy");
+        };
+        let owed = || layout.live_draft_count().expect("counted");
+
+        // It waits for its file, which this device does not know yet.
+        let ours = draft("e-ours");
+        copy(&ours, &copy_id(&ours));
+        let theirs = LiveDraft {
+            actor: "ben".to_owned(),
+            ..draft("e-theirs")
+        };
+        copy(&theirs, &copy_id(&theirs));
+        let twice = draft("e-twice");
+        copy(&twice, &copy_id(&twice));
+        copy(&twice, "an-older-name");
+        puts("damaged.copy", b"{").expect("damaged");
+        assert_eq!(owed(), 5, "before anybody looked");
+        files.place_copies().expect("looked");
+        assert_eq!(owed(), 1);
+
+        std::fs::remove_file(drafts.join("an-older-name.copy")).expect("somebody chose");
+        assert_eq!(owed(), 1, "nobody looked since");
+        files.place_copies().expect("looked");
+        assert_eq!(owed(), 2, "the one that is left goes to the drive");
+        puts("two.json.kseal", b"sealed").expect("a sealed draft");
+        puts("three.copy.kseal", b"sealed").expect("a sealed copy");
+        puts("four.words", b"words").expect("no draft");
+        assert_eq!(owed(), 4);
+
+        // So it is with a draft that was not set aside.
+        puts("damaged.json", b"{").expect("damaged");
+        let text = serde_json::to_vec(&theirs).expect("json");
+        puts("theirs.json", &text).expect("another person's");
+        assert_eq!(owed(), 6, "before anybody looked");
+        files.settle_live_drafts().expect("looked");
+        assert_eq!(owed(), 4);
+        files.place_copies().expect("looked");
+        assert_eq!(owed(), 4, "of each the last look stands");
+        let text = serde_json::to_vec(&ours).expect("json");
+        puts("damaged.json", &text).expect("somebody mended it");
+        let mut left = LiveDrafts::of(&files).never_sent("ana");
+        assert_eq!(left.pop(), Some(drafts.join("theirs.json")));
+        assert!(left.is_empty());
     }
 
     #[test]

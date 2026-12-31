@@ -292,6 +292,8 @@ fn a_volume_keeper_cannot_mark_moves_and_deletes_nothing() {
     );
     assert!(world.live(&a) && world.live(&b));
     assert_eq!(world.server.entry(&b).expect("b").name, "b.txt");
+    // It was looked through all the same: what is held there keeper sends at no later start.
+    assert!(wb.card(DRIVE).expect("card").unsent(|_| true).is_some());
 }
 
 /// A hook that chooses `to` as the drive's folder, once.

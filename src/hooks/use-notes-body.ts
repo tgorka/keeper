@@ -305,14 +305,18 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
   // without writing unfinished notes into the vault/drive file (E01-REQ-23).
   useEffect(
     () =>
-      writesWhenAsked(() => {
-        clearTimeout(saveTimer.current);
-        saveTimer.current = undefined;
-        if (vaultId === null || noteId === null) return;
-        const snap = readNoteDocument(vaultId, noteId);
-        if (!snap.dirty) return;
-        snap.held?.rescue(snap.text, snap.edit, true, snap.base);
-      }),
+      writesWhenAsked(
+        () => {
+          clearTimeout(saveTimer.current);
+          saveTimer.current = undefined;
+          if (vaultId === null || noteId === null) return;
+          const snap = readNoteDocument(vaultId, noteId);
+          if (!snap.dirty) return;
+          snap.held?.rescue(snap.text, snap.edit, true, snap.base);
+          // Its words are told to the disk as they are typed, and count until it has them (`kept-texts.ts`).
+        },
+        () => [],
+      ),
     [vaultId, noteId],
   );
 

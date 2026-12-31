@@ -15,7 +15,7 @@
 //! writes `keeper.db`. `hq_account_changed` is no command of the window's: it
 //! says that the person signed in or out there (D-102).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ use keeper_files::organise::OrganiseError;
 use keeper_files::readonly::{Writes, DEFAULT_READ_ONLY_PAGE_LIMIT};
 use keeper_files::recordings::{self, RecordingsInDriveVm, RecordingsOf};
 use keeper_files::sync_view::{self, LinkFacts, SyncLink};
+use keeper_files::unreadable_drafts;
 use keeper_files::{Files, Layout, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_files_api::roles::{DeviceUse, DriveRoles};
@@ -126,6 +127,9 @@ pub const COMMANDS: &[&str] = &[
     "files_set_release_mode",
     "files_sync_overview",
     "files_sync_now",
+    "files_unreadable_drafts",
+    "files_unreadable_draft_save",
+    "files_unreadable_draft_delete",
     "files_path",
     "files_readonly_roots",
     "drive_readers",
@@ -466,6 +470,19 @@ args!(ReleaseModeArgs {
 args!(EntryAt {
     domain: String,
     entry_id: String,
+});
+args!(UnreadableDraftsArgs {
+    domain: String,
+    entry_id: Option<String>,
+});
+args!(SaveUnreadableDraftArgs {
+    domain: String,
+    id: String,
+    destination: Option<String>,
+});
+args!(DeleteUnreadableDraftArgs {
+    domain: String,
+    id: String,
 });
 args!(EntryGet {
     domain: String,
@@ -1271,6 +1288,100 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 host.drives.wake(&domain);
             }
             done
+        }
+        "files_unreadable_drafts" => {
+            let UnreadableDraftsArgs { domain, entry_id } = read_args(args)?;
+            blocking_with(host, move |hq| {
+                if !keeper_hq_client::routes::is_database_name(&domain) {
+                    return Err(retry("not a valid domain name".to_owned()));
+                }
+                if let Ok(files) = ports::open_files_here(&hq, &domain) {
+                    return match entry_id {
+                        Some(entry_id) => files.unreadable_drafts_for_entry(&entry_id),
+                        None => files.unreadable_drafts(),
+                    }
+                    .map_err(|error| retry(error.to_string()));
+                }
+                let Some((server, state)) = hq.safe_files_state(&domain) else {
+                    return Ok(Vec::new());
+                };
+                let layout = Layout::under(&state);
+                match entry_id {
+                    Some(entry_id) => unreadable_drafts::inventory_for_entry_in(
+                        &layout,
+                        &server,
+                        &domain,
+                        &entry_id,
+                        hq.paired_actor().as_deref(),
+                    ),
+                    None => unreadable_drafts::inventory_in(&layout, &server, &domain),
+                }
+                .map_err(|error| retry(error.to_string()))
+            })
+            .await
+        }
+        "files_unreadable_draft_save" => {
+            let SaveUnreadableDraftArgs {
+                domain,
+                id,
+                destination,
+            } = read_args(args)?;
+            let Some(destination) = destination.map(PathBuf::from) else {
+                return Ok(Err(refusal(
+                    "invalid_input",
+                    "Pick a full folder path so keeper knows where to save the copy.",
+                    false,
+                )));
+            };
+            let data_dir = host.data_dir.clone();
+            blocking_with(host, move |hq| {
+                if !keeper_hq_client::routes::is_database_name(&domain) {
+                    return Err(retry("not a valid domain name".to_owned()));
+                }
+                if let Ok(files) = ports::open_files_here(&hq, &domain) {
+                    return files
+                        .save_unreadable_draft(&id, &destination, Some(data_dir.as_path()))
+                        .map_err(|error| retry(error.to_string()));
+                }
+                let Some((server, state)) = hq.safe_files_state(&domain) else {
+                    return Err(retry(hq.no_copy(&domain)));
+                };
+                unreadable_drafts::save_unreadable_draft(
+                    &Layout::under(&state),
+                    &server,
+                    &domain,
+                    &id,
+                    &destination,
+                    None,
+                    Some(data_dir.as_path()),
+                )
+                .map_err(|error| retry(error.to_string()))
+            })
+            .await
+        }
+        "files_unreadable_draft_delete" => {
+            let DeleteUnreadableDraftArgs { domain, id } = read_args(args)?;
+            blocking_with(host, move |hq| {
+                if !keeper_hq_client::routes::is_database_name(&domain) {
+                    return Err(retry("not a valid domain name".to_owned()));
+                }
+                if let Ok(files) = ports::open_files_here(&hq, &domain) {
+                    return files
+                        .delete_unreadable_draft(&id)
+                        .map_err(|error| retry(error.to_string()));
+                }
+                let Some((server, state)) = hq.safe_files_state(&domain) else {
+                    return Ok(false);
+                };
+                unreadable_drafts::delete_unreadable_draft(
+                    &Layout::under(&state),
+                    &server,
+                    &domain,
+                    &id,
+                )
+                .map_err(|error| retry(error.to_string()))
+            })
+            .await
         }
         // A desktop action the window takes (open, reveal): the path here,
         // the act there. With a path, the file brought into its drive's
@@ -2185,21 +2296,31 @@ fn link_facts(database: Option<&HqDatabaseVm>) -> LinkFacts {
 /// The Sync pane's drives (`files_sync_ipc::files_sync_overview`).
 fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSyncVm {
     let status = hq.status().borrow().clone();
-    let held: Vec<(String, String, Option<Writes>)> = hq
-        .domains()
-        .borrow()
-        .domains
-        .iter()
-        .map(|entry| {
-            (
-                entry.name.clone(),
-                entry.display_name.clone(),
-                entry.files_writes.map(Writes::from),
-            )
-        })
-        .collect();
+    let (held, left_names) = {
+        let domains_rx = hq.domains();
+        let domains_vm = domains_rx.borrow();
+        let held: Vec<(String, String, Option<Writes>)> = domains_vm
+            .domains
+            .iter()
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    entry.display_name.clone(),
+                    entry.files_writes.map(Writes::from),
+                )
+            })
+            .collect();
+        let left_names: HashMap<String, String> = domains_vm
+            .left
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.display_name.clone()))
+            .collect();
+        (held, left_names)
+    };
+    let mut seen = HashSet::with_capacity(held.len());
     let mut domains = Vec::with_capacity(held.len());
     for (name, display_name, writes) in held {
+        seen.insert(name.clone());
         let link = link_facts(status.databases.iter().find(|db| db.name == name));
         let read = ports::open_files_with(hq, &name, false, false).and_then(|files| {
             files
@@ -2219,9 +2340,92 @@ fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSy
                 let is_said = hq.removed() || hq.unopened(&name).is_some();
                 let error = if is_said { link.sentence.clone() } else { error };
                 tracing::info!(target: "keeper::daemon", domain = %name, %error, "files: a domain's sync is not read");
-                sync_view::unreadable_domain(&name, &display_name, writes, link, error)
+                let mut vm =
+                    sync_view::unreadable_domain(&name, &display_name, writes, link, error);
+                if let Some((server, state)) = hq.safe_files_state(&name) {
+                    match unreadable_drafts::inventory_scan_in(
+                        &Layout::under(&state),
+                        &server,
+                        &name,
+                    ) {
+                        Ok(scan) => {
+                            vm.unreadable_drafts = scan.items;
+                            if scan.incomplete {
+                                vm.error = unreadable_drafts::append_warning(
+                                    vm.error,
+                                    unreadable_drafts::UNREADABLE_SCAN_WARNING,
+                                );
+                            }
+                        }
+                        Err(scan_error) => {
+                            tracing::warn!(
+                                target: "keeper::daemon",
+                                error = %scan_error,
+                                domain = %name,
+                                "files: unreadable drafts could not be scanned for unopened domain"
+                            );
+                            vm.error = unreadable_drafts::append_warning(
+                                vm.error,
+                                unreadable_drafts::UNREADABLE_SCAN_WARNING,
+                            );
+                        }
+                    }
+                }
+                vm
             }
         });
+    }
+    for (server, name, state) in hq.files_states() {
+        if seen.contains(&name) {
+            continue;
+        }
+        let layout = Layout::under(&state);
+        let (found, scan_incomplete) =
+            match unreadable_drafts::inventory_scan_in(&layout, &server, &name) {
+                Ok(scan) => (scan.items, scan.incomplete),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "keeper::daemon",
+                        %error,
+                        domain = %name,
+                        "files: unreadable drafts could not be scanned for domain"
+                    );
+                    (Vec::new(), true)
+                }
+            };
+        if found.is_empty() && !scan_incomplete {
+            continue;
+        }
+        let display_name = left_names
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| name.clone());
+        let unopened = hq.unopened(&name);
+        if unopened.is_some() || hq.replica(&name).is_some() || hq.is_doubted(&name) {
+            let mut link = link_facts(status.databases.iter().find(|db| db.name == name));
+            if let Some(why) = unopened {
+                link.sentence = sync_view::unopened_sentence(why, &layout);
+            }
+            let error = if scan_incomplete {
+                unreadable_drafts::append_warning(
+                    Some(link.sentence.clone()),
+                    unreadable_drafts::UNREADABLE_SCAN_WARNING,
+                )
+                .unwrap_or_else(|| unreadable_drafts::UNREADABLE_SCAN_WARNING.to_owned())
+            } else {
+                link.sentence.clone()
+            };
+            let mut vm = sync_view::unreadable_domain(&name, &display_name, None, link, error);
+            vm.unreadable_drafts = found;
+            domains.push(vm);
+        } else {
+            domains.push(sync_view::left_domain_with_unreadable_scan(
+                &name,
+                &display_name,
+                found,
+                scan_incomplete,
+            ));
+        }
     }
     sync_view::overview(status.server, status.sentence, domains)
 }
@@ -2639,7 +2843,10 @@ fn read_staged(
 mod tests {
     use serde_json::json;
 
-    use super::{arrivals, arrives_here, read_args, Agree, DriveAt, DriveListArgs, COMMANDS};
+    use super::{
+        arrivals, arrives_here, read_args, Agree, DriveAt, DriveListArgs, SaveUnreadableDraftArgs,
+        COMMANDS,
+    };
 
     /// A device the account does not know yet is told that it will be, and may ask
     /// again; the id of another device is refused for good.
@@ -2701,6 +2908,25 @@ mod tests {
             "extra": true,
         }))
         .is_err());
+    }
+
+    #[test]
+    fn save_unreadable_draft_args_accept_optional_destination() {
+        let with_dest: SaveUnreadableDraftArgs = read_args(json!({
+            "domain": "tgdrive",
+            "id": "cut.json",
+            "destination": "/tmp/out",
+        }))
+        .expect("with destination");
+        assert_eq!(with_dest.destination.as_deref(), Some("/tmp/out"));
+
+        let without_dest: SaveUnreadableDraftArgs = read_args(json!({
+            "domain": "tgdrive",
+            "id": "cut.json",
+            "destination": null,
+        }))
+        .expect("null destination");
+        assert_eq!(without_dest.destination, None);
     }
 
     #[test]

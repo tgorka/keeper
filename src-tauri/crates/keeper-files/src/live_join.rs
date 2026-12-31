@@ -276,6 +276,7 @@ impl Files {
     pub fn settle_live_drafts(&self) -> Result<usize, FilesError> {
         self.guard_left()?;
         let drafts = LiveDrafts::of(self);
+        self.leaves_drafts_alone(&drafts);
         let mut waiting = 0;
         let actor = &self.source.actor;
         let owed = |entry_id: &str| usize::from(drafts.has_actor_draft(entry_id, actor));

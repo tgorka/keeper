@@ -678,6 +678,10 @@ async fn a_copy_that_does_not_open_closes_no_other_drive() {
         assert!(hq.domain_link("alpha").is_none() && hq.domain_here("alpha").is_none());
         assert_eq!(hq.sources().len(), 1);
         assert_eq!(hq.no_copy("alpha"), alpha.sentence);
+        // Whoever asks what waits to be sent hears that nobody knows it of this one.
+        let queues = hq.domain_queues().expect("the list is known");
+        let names = queues.iter().map(|one| one.as_ref()?.name.as_deref());
+        assert_eq!(names.collect::<Vec<_>>(), [None, Some("beta")]);
         until_asked_again("it is tried again", || opener.tries("alpha") >= 3).await;
         assert_eq!(copy_of(&world, &server, "alpha"), before, "untouched");
         assert!(lock(&opener.files.0).is_empty(), "no copy was deleted");
@@ -968,6 +972,44 @@ async fn a_change_of_person_forgets_no_copy_that_did_not_open() {
     }
 }
 
+/// Which drives this device holds stands in files beside them. While these do not read no copy is
+/// open, and whoever asks what waits in them hears that nobody knows, and not that there is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_waits_is_unknown_while_the_lists_of_drives_do_not_read() {
+    for damaged in ["domains", "markers", "pairing", "last server"] {
+        let world = World::new();
+        let server = world.paired("https://hq.example.org", &["alpha"]);
+        let dir = world.data_dir();
+        let queues = || async {
+            let hq = world.hq();
+            hq.start().await.expect("starts all the same");
+            let queues = hq.domain_queues();
+            let count = queues.map(|queues| queues.iter().flatten().count());
+            hq.shutdown().await;
+            count
+        };
+        assert_eq!(queues().await, Some(1), "{damaged}: alpha is here");
+        match damaged {
+            "pairing" => {
+                let key = keychain_key(&server);
+                let kept = world.platform.keychain_set(&key, "not a pairing");
+                kept.expect("damaged");
+            }
+            "markers" => {
+                let file = databases::waiting_stale_file(&dir, &server);
+                std::fs::write(file, "{").expect("damaged");
+            }
+            "last server" => {
+                keeper_core::registry::set_agents_server_url(&dir, None).expect("no address");
+                assert_eq!(queues().await, Some(1), "its drives stay here");
+                std::fs::write(databases::last_server_file(&dir), "{").expect("damaged");
+            }
+            _ => std::fs::write(databases::domains_file(&dir, &server), "{").expect("damaged"),
+        }
+        assert_eq!(queues().await, None, "{damaged}");
+    }
+}
+
 /// What was written before the device was paired does not open: that closes no drive, and is said.
 /// A device that is not paired has nothing else, and says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -992,12 +1034,19 @@ async fn a_local_copy_that_does_not_open_closes_no_drive() {
         status.sentence.contains(LOCAL_UNOPENED_SENTENCE)
     };
     assert!(said() && hq.local().is_none());
+    // Nor does anybody know what waits in it to be sent.
+    let unknown = || {
+        let queues = hq.domain_queues().expect("the list is known");
+        queues.iter().filter(|one| one.is_none()).count()
+    };
+    assert_eq!(unknown(), 1);
     until_asked_again("tried again", || opener.tries("local") >= 2).await;
     assert_eq!(std::fs::read(&local).expect("there"), [0x5a; 9000]);
 
     std::fs::remove_file(&local).expect("somebody took it away");
     until_asked_again("no more said", || !said()).await;
     assert!(!local.exists(), "none is made in its place");
+    assert_eq!(unknown(), 0);
     hq.shutdown().await;
 }
 

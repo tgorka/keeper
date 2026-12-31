@@ -2,6 +2,7 @@
 import type { DriveSyncVm } from "./DriveSyncVm";
 import type { QueueVm } from "./QueueVm";
 import type { SyncLink } from "./SyncLink";
+import type { UnreadableDraftVm } from "./UnreadableDraftVm";
 
 /**
  * One held domain.
@@ -18,4 +19,14 @@ noDrive: string | null,
 /**
  * Why the domain could not be read now; its drives are then unknown.
  */
-error: string | null, };
+error: string | null, 
+/**
+ * Damaged live drafts not linked to an active drive card and damaged `.copy` files held on
+ * this device for this domain (story 0.9).
+ */
+unreadableDrafts?: Array<UnreadableDraftVm>, 
+/**
+ * `true` when this domain was left and is shown only because keeper still holds unreadable
+ * drafts or copies from it.
+ */
+left?: boolean, };

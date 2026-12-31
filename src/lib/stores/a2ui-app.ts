@@ -144,7 +144,10 @@ export function startA2uiSurfaces(): void {
   );
   // Flush pending debounced A2UI typing as keeper quits or locks (`close-report.ts`), and after a pause as every other
   // text: the mirror's own wait begins anew with each key, and there are ends that ask nobody (`hand-over.ts`).
-  const stopAsking = writesWhenAsked(() => app.flushTyped());
+  const stopAsking = writesWhenAsked(
+    () => app.flushTyped(),
+    () => app.typedNotKept().map((surfaceId) => ({ key: `panel ${surfaceId}` })),
+  );
   const stopGiving = handsOver(() => void app.flushTyped().catch(logFailure("a2ui.handOver")));
   unregisterFlush = () => {
     stopAsking();

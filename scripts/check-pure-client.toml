@@ -369,7 +369,6 @@ S4 = [
 "fn:files_drives::held_now_of:refuses" = "embedded side of `held_now`, which answers with keeperd's drives first in daemon mode"
 "fn:files_drives::opener:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_ipc::hq:refuses" = "embedded side: the relayed files commands and the drives' drivers; every command relays first and `spawn_round_driver`/`spawn_write_back_driver` return first in daemon mode (keeperd drives the drives)"
-"fn:files_ipc::write_back_domain:refuses" = "embedded only: `spawn_write_back_driver` returns first in daemon mode (keeperd runs write-back)"
 "fn:files_ipc::with_files:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
 "fn:files_organise_ipc::hq:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
 "fn:files_organise_ipc::with_domain:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"

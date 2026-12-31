@@ -77,8 +77,12 @@ describe("this device", () => {
     const session = await window.open();
     await pass(100);
     expect(await window.asked()).toBe(true);
+    const [none, one] = [0, 1].map((files) => ({ files, drafts: 0 }));
+    expect(window.counted()).toEqual(none);
     device.disk.slowMs = 30;
     write(session, "slow");
+    // Also while the disk writes it.
+    expect(window.counted()).toEqual(one);
     const answer = window.asked();
     let told = false;
     void answer.then(() => {
@@ -88,13 +92,17 @@ describe("this device", () => {
     expect(told).toBe(false);
     await pass(40);
     expect(await answer).toBe(true);
+    // It waits for the drive, and is safe here.
+    expect(window.counted()).toEqual(none);
     device.disk.slowMs = 0;
     device.disk.broken = true;
     write(session, "refused");
     await pass(1);
     expect(await window.asked()).toBe(false);
+    expect(window.counted()).toEqual(one);
     device.disk.broken = false;
     expect(await window.asked()).toBe(true);
+    expect(window.counted()).toEqual(none);
     device.kill();
     const again = await (await device.window()).open();
     expect(again.model.text).toContain(stroke("slow"));
@@ -116,7 +124,10 @@ describe("this device", () => {
     await pass(100);
     const { inHand } = await import("../in-hand");
     let put = (_kept: boolean) => {};
-    const gone = inHand(() => new Promise<boolean>((resolve) => (put = resolve)));
+    const gone = inHand(
+      () => new Promise<boolean>((resolve) => (put = resolve)),
+      () => [],
+    );
     const answer = window.asked();
     await pass(50);
     // The picture is there, and its page was written before it came.

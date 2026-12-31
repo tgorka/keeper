@@ -4317,19 +4317,37 @@ impl Files {
                 }
                 _ => (WriteBackProblem::Failed, FAILED_SENTENCE),
             };
-            let (parent_id, name) = pending.place();
-            let Some(parent) = self.entry(parent_id)? else {
-                continue;
-            };
-            let Ok((_, path)) = self.path_of(&parent) else {
-                continue;
-            };
-            let rel = if path.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{path}/{name}")
-            };
-            places.push((pending.drive.clone(), rel, problem, sentence));
+            if let Some(rel) = self.path_of_put(&pending)? {
+                places.push((pending.drive.clone(), rel, problem, sentence));
+            }
+        }
+        Ok(places)
+    }
+
+    /// Where `pending` writes in its drive, through its folder as the manifest last held it.
+    fn path_of_put(&self, pending: &Pending) -> Result<Option<String>, FilesError> {
+        let (parent_id, name) = pending.place();
+        let Some(parent) = self.entry(parent_id)? else {
+            return Ok(None);
+        };
+        let Ok((_, path)) = self.path_of(&parent) else {
+            return Ok(None);
+        };
+        Ok(Some(if path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{path}/{name}")
+        }))
+    }
+
+    /// Each save that waits in the queue and whose bytes the server has not: its drive, its
+    /// path there, and by which request it waits.
+    pub(crate) fn queued_places(&self) -> Result<Vec<(String, String, String)>, FilesError> {
+        let mut places = Vec::new();
+        for put in self.queue.load()?.into_iter().filter(|put| !put.landed) {
+            if let Some(rel) = self.path_of_put(&put)? {
+                places.push((put.drive, rel, put.request_id));
+            }
         }
         Ok(places)
     }

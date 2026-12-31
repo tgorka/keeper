@@ -44,6 +44,7 @@ command_domain! {
         close_work::window_claim_text,
         close_work::window_unclaim_text,
         close_work::window_edits_told,
+        close_work::window_edits_counted,
         messages_window::messages_open,
         messages_window::messages_ready,
         messages_window::messages_close_heard,

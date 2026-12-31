@@ -16,6 +16,7 @@ export function ipc(real: object) {
     settingsPublication: vi.fn(async () => null),
     journeyHoldClose: vi.fn(async () => {}),
     filesReadonlyGet: vi.fn(),
+    filesUnreadableDrafts: vi.fn(async () => []),
     filesReadonlyText: (domain: string, id: string) => reads().text(domain, id),
     filesReadonlyBytes: (domain: string, id: string) => reads().bytes(domain, id),
     filesReadonlyRoots: async () => [

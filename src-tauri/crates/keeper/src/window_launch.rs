@@ -205,7 +205,7 @@ fn format_unsaved_quit(names: &[String]) -> Option<String> {
             let preview: Vec<&str> = many.iter().take(3).map(String::as_str).collect();
             let suffix = if many.len() > 3 { ", …" } else { "" };
             Some(format!(
-                "You have unsaved changes in {} files ({}{suffix}). Quit without saving?",
+                "You have {} unsaved texts ({}{suffix}). Quit without saving?",
                 many.len(),
                 preview.join(", ")
             ))

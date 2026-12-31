@@ -432,6 +432,196 @@
         "positional": [],
         "words": [
           "app",
+          "safe-to-close"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "app.safe_to_close",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Every `app` operation takes no argument.",
+        "title": "NoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "CloseBlockers": {
+            "additionalProperties": false,
+            "description": "Work that closing keeper would cut or lose. A missing fact is unknown.",
+            "properties": {
+              "device_fetch": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "recording": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "transcription": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "unsaved_drafts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "unsaved_files": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "uploads": {
+                "description": "Files pane uploads under way, across all domains.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "CloseStatus": {
+            "oneOf": [
+              {
+                "enum": [
+                  "safe",
+                  "blocked",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "locked",
+                "description": "keeper's data is locked: a locked keeper has nothing open and serves no operation, so\n`keeper-cli` says this of it.",
+                "type": "string"
+              },
+              {
+                "const": "recovery",
+                "description": "As `locked`, of data that needs recovery first.",
+                "type": "string"
+              }
+            ]
+          },
+          "WaitingChanges": {
+            "additionalProperties": false,
+            "description": "What one anonymous domain has not sent yet. It is on this device's disk and is sent after\nthe next start. One change can be in two of these counts.",
+            "properties": {
+              "files": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "folders": {
+                "description": "Places in the drives' folders with a change that is not sent, a deletion or a move too.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "graph": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "jobs": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "live_drafts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outbox": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A snapshot, never a reservation. A missing fact is unknown, including\nthe entire domain list when the host cannot establish it.",
+        "properties": {
+          "blocks": {
+            "$ref": "#/$defs/CloseBlockers"
+          },
+          "status": {
+            "$ref": "#/$defs/CloseStatus"
+          },
+          "waits": {
+            "items": {
+              "$ref": "#/$defs/WaitingChanges"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "blocks"
+        ],
+        "title": "SafeToCloseVm",
+        "type": "object"
+      },
+      "page": null,
+      "private": "carries_none",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "whether keeper may be closed now, and what stands in the way, in counts; it reads only",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "app",
           "version"
         ]
       },

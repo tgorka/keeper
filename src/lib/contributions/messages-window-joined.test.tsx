@@ -3,6 +3,7 @@
  * a thread beside its chat, the chat's people, the sessions that list it and a program's draft. Each is
  * there, asks for nothing the window is not granted, and loses nothing the person wrote without asking.
  */
+
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Channel } from "@tauri-apps/api/core";
@@ -10,6 +11,7 @@ import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { IN_THE_MAIN_WINDOW } from "@/components/chat/drafted/drafted-line";
+import { editCounts } from "@/lib/close-edits";
 import { goTo, hearing, MessagesWindow } from "@/lib/contributions/messages-window";
 import { resetCoreClientForTest } from "@/lib/core";
 import type { TimelineBatch } from "@/lib/ipc/client";
@@ -234,6 +236,7 @@ it("gives a file to the thread it fell on, and to the chat elsewhere", async () 
   expect(await beside.findByText("plan.pdf")).toBeInTheDocument();
   expect(document.elementFromPoint).toHaveBeenCalledWith(411, 300);
   expect(attachmentsStore.getState().pending).toEqual([]);
+  expect(editCounts().kinds).toContain("thread");
   under = document.body;
   tells({ kind: "dropped", paths: ["/home/ana/map.pdf"], x: 9, y: 9 });
   expect(attachmentsStore.getState().pending.map((file) => file.filename)).toEqual(["map.pdf"]);
@@ -248,6 +251,7 @@ it.each([
   const beside = await thread();
   fireEvent.change(beside.getByRole("textbox"), { target: { value: "half an answer" } });
   if (leaves) fireEvent.click(beside.getByRole("button", { name: "Close the thread" }));
+  expect(editCounts()).toMatchObject({ drafts: 1, kinds: ["thread"] });
   tells({ kind: "closeAsked" });
   const ask = await screen.findByRole("alertdialog", { name: /what you wrote in a thread/ });
   fireEvent.click(within(ask).getByRole("button", { name: "Stay" }));
@@ -277,7 +281,9 @@ it("keeps nothing written in a thread of an account that signed out", async () =
   const beside = await thread();
   fireEvent.change(beside.getByRole("textbox"), { target: { value: "half an answer" } });
   expect(waitsHere()).toBe(true);
+  expect(editCounts().drafts).toBe(1);
   tells({ kind: "accountEnded", accountId: ACCOUNT });
   await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
   expect(waitsHere()).toBe(false);
+  expect(editCounts().drafts).toBe(0);
 });

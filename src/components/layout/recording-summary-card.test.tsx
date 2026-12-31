@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 
 vi.mock("@/lib/ipc/client", () => ({
   revealPath: vi.fn(() => Promise.resolve()),
@@ -294,6 +295,7 @@ describe("RecordingSummaryCard", () => {
     fireEvent.change(screen.getByTestId(SUMMARY_RETITLE_FIELD_TESTID), {
       target: { value: "Standup" },
     });
+    expect(editCounts().kinds).toContain("recording");
     fireEvent.click(screen.getByTestId(SUMMARY_RETITLE_SAVE_TESTID));
 
     await waitFor(() => expect(mockRetitle).toHaveBeenCalledWith(FOLDER, "Standup"));

@@ -71,7 +71,9 @@ import { useInlineSlash } from "@/hooks/use-inline-slash";
 import { useKeptField } from "@/hooks/use-kept-field";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSlashMenu } from "@/hooks/use-slash-menu";
+import { useUnkeptFile } from "@/lib/close-edits";
 import {
+  chatDraftKey,
   clearDraft,
   DraftsAtOnce,
   isKeptAs,
@@ -673,9 +675,30 @@ export function Composer({
     return pending;
   }, [clearOwnDraft]);
 
-  useEffect(() => writesWhenAsked(() => flushDraft()), [flushDraft]);
-  // Files that are not sent are in this page alone.
-  useEffect(() => writesWhenAsked(() => isTrayEmpty(tray.getState())), [tray]);
+  useEffect(
+    () =>
+      writesWhenAsked(
+        () => flushDraft(),
+        () =>
+          pendingDraft.current === null
+            ? []
+            : [{ key: chatDraftKey(accountIdRef.current, roomIdRef.current) }],
+      ),
+    [flushDraft],
+  );
+  // Files that are not sent are in this page alone; those of a thread are counted with its text.
+  const thread = useConversationTimeline((s) => s.thread);
+  const threadKey = threadText(accountId, roomId, thread);
+  const isOfAThread = transport === "matrix" && !keepsDraft;
+  const filesKey = isOfAThread ? threadKey : tray;
+  useEffect(
+    () =>
+      writesWhenAsked(
+        () => isTrayEmpty(tray.getState()),
+        () => (isTrayEmpty(tray.getState()) ? [] : [{ key: filesKey, kind: "attachments" }]),
+      ),
+    [tray, filesKey],
+  );
 
   /**
    * Delete the persisted draft + its marker after a successful send / composer clear
@@ -733,6 +756,11 @@ export function Composer({
   );
 
   const attachments = useConversationAttachments((s) => s.pending);
+  useUnkeptFile(
+    !isOfAThread && (attachments.length > 0 || reading.length > 0),
+    tray,
+    "attachments",
+  );
   // The attach/paste affordances are available only when the parent wires the
   // attachment dispatcher and the composer is enabled.
   const attachEnabled = onSendAttachments != null && !disabled;
@@ -766,29 +794,25 @@ export function Composer({
   /** The message that is edited, or was last: the words of another one are other words. */
   const edited = useRef(editTargetKey);
   if (editTargetKey !== null) edited.current = editTargetKey;
+  const editedKey = JSON.stringify(["edited message", accountId, roomId, edited.current]);
   /** What the message said as its edit began: it may be changed elsewhere meanwhile, and that is not typed here. */
   const [editSeed, setEditSeed] = useState("");
   const keptEdit = useKeptField({
-    of: JSON.stringify(["edited message", accountId, roomId, edited.current]),
+    of: editedKey,
     name: `Edited message, ${chat}`,
     account: accountId,
     text: editTargetKey === null ? null : draft,
     base: editSeed,
   });
-  const thread = useConversationTimeline((s) => s.thread);
   useKeptField({
-    of: threadText(accountId, roomId, thread),
+    of: threadKey,
     name: `Answer in a thread, ${chat}`,
     account: accountId,
-    text:
-      transport !== "matrix" || keepsDraft
-        ? null
-        : editTargetKey === null
-          ? draft
-          : preEditDraft.current,
+    text: !isOfAThread ? null : editTargetKey === null ? draft : preEditDraft.current,
     comesBack: true,
   });
   const prefilledFor = useRef<string | null>(null);
+  useUnkeptFile(editTargetKey !== null && draft !== editSeed, editedKey, "message");
   useEffect(() => {
     if (editTargetKey !== null && prefilledFor.current !== editTargetKey) {
       prefilledFor.current = editTargetKey;

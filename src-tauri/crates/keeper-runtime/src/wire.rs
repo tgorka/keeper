@@ -813,14 +813,24 @@ impl WireDispatcher {
         policy.writes.min(cap)
     }
 
-    /// Whether `door` reaches operation `id` at all: every door every
-    /// reachable operation, except the browser door, which reaches no
+    /// Only the CLI door reaches the device-wide close check, and no door lists it
+    /// ([`Self::door_lists`]).
+    /// The browser door additionally reaches no
     /// `a2ui.*` operation (KD/AD-6: agent surfaces live in keeper's window
     /// only) and no `messages.*` one (D-53: a web page leaves no draft).
     /// `describe` through a door lists only what it reaches.
     #[must_use]
     pub fn door_reaches(door: Door, id: &str) -> bool {
         Self::door_reach(door, id).is_ok()
+    }
+
+    /// Whether `describe` and `app.capabilities` name an operation to `door`: what it reaches,
+    /// but for the close check. An older `keeper-cli` makes its verbs from the list and ends with
+    /// `0` whatever is answered, which there would say that keeper may be closed. Whoever knows
+    /// the question asks it unlisted.
+    #[must_use]
+    pub fn door_lists(door: Door, id: &str) -> bool {
+        id != keeper_app_api::SAFE_TO_CLOSE && Self::door_reaches(door, id)
     }
 
     /// [`Self::door_reaches`] as the answer a transport gives for an
@@ -834,6 +844,9 @@ impl WireDispatcher {
     pub fn door_reach(door: Door, id: &str) -> Result<(), OpError> {
         let module = id.split_once('.').map_or(id, |(module, _)| module);
         match (door, module) {
+            (Door::Mcp | Door::Web, _) if id == keeper_app_api::SAFE_TO_CLOSE => {
+                Err(not_found(reason::UNKNOWN_OPERATION))
+            }
             (Door::Web, crate::PRESENT_MODULE) => Err(refused(reason::SURFACES_REFUSED)),
             (Door::Web, _) if id == crate::WINDOW_SHOW_OP => Err(refused(reason::SURFACES_REFUSED)),
             (Door::Web, crate::MESSAGES_MODULE) => Err(not_found(reason::UNKNOWN_OPERATION)),
@@ -1726,7 +1739,7 @@ impl WireDispatcher {
             .find(|(id, ..)| *id == spec.id)
             .map(|n| (n.1, n.2))
         {
-            return answer.map(|value| self.without_hidden_messages(made.door, value, list, whole));
+            return answer.map(|value| self.without_hidden_names(made.door, value, list, whole));
         }
         if spec.id == LINK_RESOLVE {
             return self.link_answer(policy, answer);
@@ -1776,11 +1789,10 @@ impl WireDispatcher {
         serde_json::to_value(DomainsVm { domains }).unwrap_or(Value::Null)
     }
 
-    /// `answer` without the `messages.*` names `door` does not reach (D-53): what
-    /// answers as an unknown id is named to nobody who asks what there is. `list`
-    /// is its list of `{id, …}`; `modules` when those are modules, of which only
-    /// the browser, which reaches nothing of this one, is not told.
-    fn without_hidden_messages(
+    /// Omit the close check ([`Self::door_lists`]), and messages (D-53)
+    /// wherever they answer as unknown. The browser cannot reach any messages
+    /// operation, so also omit that module from its list.
+    fn without_hidden_names(
         &self,
         door: Door,
         mut answer: Value,
@@ -1791,6 +1803,9 @@ impl WireDispatcher {
             entries.retain(|entry| {
                 let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
                 let module = id.split_once('.').map_or(id, |(module, _)| module);
+                if id == keeper_app_api::SAFE_TO_CLOSE {
+                    return Self::door_lists(door, id);
+                }
                 module != crate::MESSAGES_MODULE
                     || (Self::door_reaches(door, id) && (modules || self.reachable(id).is_some()))
             });

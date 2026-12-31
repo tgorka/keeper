@@ -326,6 +326,8 @@ export const standingOf = (
 
 /** What the edits are kept as, among the texts nobody saved. */
 const EDITS = "drafted";
+/** What the edit of draft `id` is counted as while it is not on the disk. */
+export const editKey = (id: string): string => `drafted ${id}`;
 /** The words of each edit as Rust keeps them: they outlive a quit, a lock and a stop of keeper. */
 const heldEdits = new Map<string, { words: HeldWords; version: number }>();
 
@@ -350,7 +352,13 @@ export function editDrafted(id: string, text: string | null): void {
   const found = rooms[draft.room] ?? [];
   const name = found[0]?.name;
   const edit = heldEdits.get(id) ?? {
-    words: new HeldWords(EDITS, id, () => `Message for ${name ?? "a room"}, from a program`),
+    words: new HeldWords(
+      EDITS,
+      id,
+      () => `Message for ${name ?? "a room"}, from a program`,
+      id,
+      editKey(id),
+    ),
     version: 0,
   };
   edit.version += 1;

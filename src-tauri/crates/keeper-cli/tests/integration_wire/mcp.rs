@@ -515,6 +515,7 @@ async fn b3_describe_every_operation() {
         }
     }
     assert!(ids.len() >= 20, "the whole catalogue: {ids:?}");
+    assert!(!ids.iter().any(|id| id == "app.safe_to_close"));
     for id in &ids {
         door.call("describe_operation", json!({"operation": id}))
             .await;

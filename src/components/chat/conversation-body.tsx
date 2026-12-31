@@ -108,6 +108,7 @@ import {
   giveBackRestored,
   keepUnsent,
   outboxStore,
+  reportThreads,
   undoHeldSend,
   useHeldRestores,
   useHeldSends,
@@ -116,6 +117,7 @@ import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import type { OpenThread } from "@/lib/stores/timeline";
 import { cn } from "@/lib/utils";
 import { onWindowDrop } from "@/lib/window-drops";
+import { saysWhatItHolds } from "@/lib/work-at-close";
 
 /** What the person reads when they left a room before all its files were sent (D-53). */
 export const FILES_NOT_SENT =
@@ -433,25 +435,36 @@ export function ConversationBody({
   const isTheirs = useCallback(() => keptTextsStore.getState().editors === began.current, []);
   const onDraftChange = useCallback((text: string) => {
     unsent.current = text;
+    reportThreads();
   }, []);
   // What stands in a thread and is not sent goes with the page: a window that closes asks first.
   useEffect(() => {
     if (!inThread) {
       return;
     }
-    return answersForThread(() => {
-      const { pending, submitting } = composer.getState();
-      const files = tray.getState();
-      return (
-        submitting !== null ||
-        underWay.current > 0 ||
-        files.pending.length > 0 ||
-        files.reading > 0 ||
-        // An edit's text is its message's: what it set aside is what is not sent.
-        (pending?.mode === "edit" ? beforeEdit : unsent).current.trim() !== ""
-      );
-    });
-  }, [inThread, composer, tray]);
+    const remove = answersForThread(
+      () => {
+        const { pending, submitting } = composer.getState();
+        const files = tray.getState();
+        return (
+          submitting !== null ||
+          underWay.current > 0 ||
+          files.pending.length > 0 ||
+          files.reading > 0 ||
+          // An edit's text is its message's: what it set aside is what is not sent.
+          (pending?.mode === "edit" ? beforeEdit : unsent).current.trim() !== ""
+        );
+      },
+      () => threadText(accountId ?? "", roomId ?? "", timeline.getState().thread),
+    );
+    const files = tray.subscribe(reportThreads);
+    const sending = composer.subscribe(reportThreads);
+    return () => {
+      files();
+      sending();
+      remove();
+    };
+  }, [inThread, composer, tray, timeline, accountId, roomId]);
 
   // The body to prefill the composer with when entering edit mode (the target
   // message's current body), or `null` outside edit.
@@ -950,6 +963,13 @@ export function ConversationBody({
   const keepingUnsent = useCallback(
     async (send: () => Promise<void>) => {
       underWay.current += 1;
+      reportThreads();
+      // In this page alone until it is through, also where its thread is closed meanwhile.
+      const isThrough = saysWhatItHolds(() => [
+        inThread
+          ? { key: threadText(accountId ?? "", roomId ?? "", threadName.current), kind: "thread" }
+          : { key: tray, kind: "attachments" },
+      ]);
       try {
         await send();
         // From a thread that was closed meanwhile: what it left behind is over.
@@ -970,10 +990,12 @@ export function ConversationBody({
         }
         throw raw;
       } finally {
+        isThrough();
         underWay.current -= 1;
+        reportThreads();
       }
     },
-    [accountId, roomId, timeline, isTheirs],
+    [accountId, roomId, timeline, isTheirs, inThread, tray],
   );
 
   const sendInContext = useCallback(

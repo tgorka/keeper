@@ -283,6 +283,16 @@ fn listen(
     stream: bool,
     digest: &str,
 ) -> Listening {
+    listen_with_app(state, operations, stream, digest, app_module())
+}
+
+fn listen_with_app(
+    state: &Path,
+    operations: &'static [OperationSpec],
+    stream: bool,
+    digest: &str,
+    app: Arc<dyn Module>,
+) -> Listening {
     let lock = Arc::new(DataLock::acquire(state, "test composition").expect("lock"));
     let info = AppInfo {
         version: "0.0.0-fixture".into(),
@@ -292,7 +302,7 @@ fn listen(
         domains: Vec::<DomainVm>::new(),
         reserved_actions: Vec::new(),
     };
-    let modules: Vec<Arc<dyn Module>> = vec![app_module(), Arc::new(FixtureModule { operations })];
+    let modules: Vec<Arc<dyn Module>> = vec![app, Arc::new(FixtureModule { operations })];
     let (runtime, _) = Runtime::build(info, modules).expect("the composition starts");
     let inner = runtime.wire_dispatcher(Arc::new(ClosedHost(Listener::App)));
     let dispatch = Arc::new(Composition { inner, stream });
@@ -1277,4 +1287,442 @@ async fn ac8_graph_decide_as_a_thin_client_is_not_found_with_the_class_sentence(
         (Some(2), json!("flag_refused"))
     );
     stop(serve);
+}
+
+/// The facts of a keeper at rest.
+fn at_rest() -> keeper_app_api::CloseBlockers {
+    keeper_app_api::CloseBlockers {
+        recording: Some(false),
+        device_fetch: Some(false),
+        unsaved_files: Some(0),
+        unsaved_drafts: Some(0),
+        transcription: Some(false),
+        uploads: Some(0),
+    }
+}
+
+fn nothing_waits() -> keeper_app_api::WaitingChanges {
+    keeper_app_api::WaitingChanges {
+        files: Some(0),
+        folders: Some(0),
+        graph: Some(0),
+        jobs: Some(0),
+        outbox: Some(0),
+        live_drafts: Some(0),
+    }
+}
+
+async fn safe_to_close(state: &Path, more: &[&str]) -> (Option<i32>, String, String) {
+    let state = state_arg(state);
+    let mut args = vec!["app", "safe-to-close", "--state", &state];
+    args.extend(more);
+    run(cli(&args)).await
+}
+
+/// Every kind of work has a code of its own, whatever else is there; what is not known is never
+/// taken for nothing; and only a keeper of which all is known, and nothing is there, ends with 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_to_close_ends_with_the_code_of_each_kind_of_work() {
+    use keeper_app_api::{CloseBlockers, SafeToCloseVm, WaitingChanges};
+    let dir = state_dir();
+    let answer = Arc::new(std::sync::Mutex::new(SafeToCloseVm::default()));
+    let now = Arc::clone(&answer);
+    let app = keeper_runtime::desktop_app_module(
+        None,
+        Arc::new(|| None),
+        Some(Arc::new(move || {
+            Box::pin(std::future::ready(now.lock().unwrap().clone()))
+        })),
+    );
+    let listening = listen_with_app(dir.path(), FIXTURE_OPS, false, "test", app);
+
+    let rest = at_rest;
+    let quiet = || Some(vec![nothing_waits()]);
+    let waits = |change: fn(&mut WaitingChanges)| {
+        let mut domain = nothing_waits();
+        change(&mut domain);
+        // The second domain's, so that no one looks at the first alone.
+        Some(vec![nothing_waits(), domain])
+    };
+    let blocks = |change: fn(&mut CloseBlockers)| {
+        let mut blocks = rest();
+        change(&mut blocks);
+        blocks
+    };
+    let cases = [
+        ("at rest", rest(), quiet(), 0, "safe"),
+        ("no domain here", rest(), Some(vec![]), 0, "safe"),
+        (
+            "recording",
+            blocks(|b| b.recording = Some(true)),
+            quiet(),
+            10,
+            "blocked",
+        ),
+        (
+            "device",
+            blocks(|b| b.device_fetch = Some(true)),
+            quiet(),
+            11,
+            "blocked",
+        ),
+        (
+            "file text",
+            blocks(|b| b.unsaved_files = Some(2)),
+            quiet(),
+            12,
+            "blocked",
+        ),
+        (
+            "draft text",
+            blocks(|b| b.unsaved_drafts = Some(1)),
+            quiet(),
+            12,
+            "blocked",
+        ),
+        (
+            "transcription",
+            blocks(|b| b.transcription = Some(true)),
+            quiet(),
+            13,
+            "blocked",
+        ),
+        (
+            "upload",
+            blocks(|b| b.uploads = Some(1)),
+            quiet(),
+            14,
+            "blocked",
+        ),
+        (
+            "file change",
+            rest(),
+            waits(|w| w.files = Some(1)),
+            15,
+            "blocked",
+        ),
+        (
+            "folder change",
+            rest(),
+            waits(|w| w.folders = Some(1)),
+            15,
+            "blocked",
+        ),
+        (
+            "graph change",
+            rest(),
+            waits(|w| w.graph = Some(1)),
+            15,
+            "blocked",
+        ),
+        ("job", rest(), waits(|w| w.jobs = Some(1)), 15, "blocked"),
+        (
+            "commit",
+            rest(),
+            waits(|w| w.outbox = Some(1)),
+            15,
+            "blocked",
+        ),
+        (
+            "live draft",
+            rest(),
+            waits(|w| w.live_drafts = Some(1)),
+            15,
+            "blocked",
+        ),
+        // The first kind is the answer, and one that is known decides.
+        (
+            "all of it",
+            CloseBlockers {
+                recording: Some(true),
+                device_fetch: Some(true),
+                unsaved_files: Some(1),
+                unsaved_drafts: Some(1),
+                transcription: Some(true),
+                uploads: Some(1),
+            },
+            waits(|w| w.files = Some(1)),
+            10,
+            "blocked",
+        ),
+        // 13 and 14 promise that nothing is lost for good, 15 that nothing is cut either: whoever
+        // may pass over one of them has to hear that the rest is unknown.
+        (
+            "transcription, words unknown",
+            blocks(|b| {
+                b.transcription = Some(true);
+                b.unsaved_drafts = None;
+            }),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "upload, device unknown",
+            blocks(|b| {
+                b.uploads = Some(1);
+                b.device_fetch = None;
+            }),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "transcription, uploads and domains unknown",
+            blocks(|b| {
+                b.transcription = Some(true);
+                b.uploads = None;
+            }),
+            None,
+            13,
+            "blocked",
+        ),
+        (
+            "text, and the rest unknown",
+            CloseBlockers {
+                unsaved_drafts: Some(1),
+                ..CloseBlockers::default()
+            },
+            None,
+            12,
+            "blocked",
+        ),
+        (
+            "recording unknown",
+            blocks(|b| b.recording = None),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "device unknown",
+            blocks(|b| b.device_fetch = None),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "files unknown",
+            blocks(|b| b.unsaved_files = None),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "drafts unknown",
+            blocks(|b| b.unsaved_drafts = None),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "transcription unknown",
+            blocks(|b| b.transcription = None),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "uploads unknown",
+            blocks(|b| b.uploads = None),
+            quiet(),
+            3,
+            "unknown",
+        ),
+        (
+            "a queue unread",
+            rest(),
+            waits(|w| w.files = None),
+            3,
+            "unknown",
+        ),
+        ("domains unknown", rest(), None, 3, "unknown"),
+        (
+            "a change waits, recording unknown",
+            blocks(|b| b.recording = None),
+            waits(|w| w.files = Some(1)),
+            3,
+            "unknown",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, blocks, waits, code, status) in cases {
+        *answer.lock().unwrap() = SafeToCloseVm::new(blocks, waits);
+        let (got, out, err) = safe_to_close(dir.path(), &["--json"]).await;
+        if got != Some(code) || doc(&out)["status"] != status {
+            wrong.push(format!("{case}: {got:?} {out}{err}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // The shape, and the words: kinds and counts.
+    *answer.lock().unwrap() = SafeToCloseVm::new(
+        blocks(|b| {
+            b.unsaved_files = Some(2);
+            b.uploads = None;
+        }),
+        waits(|w| w.files = Some(3)),
+    );
+    let (_, out, _) = safe_to_close(dir.path(), &["--json"]).await;
+    let nothing = json!({"files":0,"folders":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0});
+    assert_eq!(
+        doc(&out),
+        json!({"status":"blocked",
+            "blocks":{"recording":false,"device_fetch":false,"unsaved_files":2,"unsaved_drafts":0,
+                "transcription":false,"uploads":null},
+            "waits":[nothing, {"files":3,"folders":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]})
+    );
+    let (code, words, _) = safe_to_close(dir.path(), &[]).await;
+    assert_eq!(code, Some(12));
+    assert_eq!(
+        words.trim_end().lines().collect::<Vec<_>>(),
+        [
+            "Do not close keeper now.",
+            "Text that is not safe on this disk: files 2.",
+            "Changes not sent yet (one can be in two counts): file changes 3.",
+            "Unknown: uploads.",
+        ]
+    );
+    // Closing keeper costs nothing then, and nobody is told not to.
+    *answer.lock().unwrap() = SafeToCloseVm::new(rest(), waits(|w| w.files = Some(3)));
+    let (code, words, _) = safe_to_close(dir.path(), &[]).await;
+    assert_eq!(code, Some(15));
+    assert_eq!(
+        words.trim_end().lines().collect::<Vec<_>>(),
+        [
+            "Nothing is lost if keeper is closed now, but changes wait to be sent. They are on this \
+             disk, and go after its next start.",
+            "Changes not sent yet (one can be in two counts): file changes 3.",
+        ]
+    );
+    // An older keeper-cli makes its verbs from this list, and ends with 0 whatever they answer.
+    let client = keeper_wire_api::client::Client::connect(dir.path(), "older")
+        .await
+        .unwrap();
+    let listed = client
+        .describe(keeper_wire_api::Describe {
+            detail: Some(Detail::Full),
+            door: Some(keeper_wire_api::Door::Cli),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!listed.operations.is_empty());
+    assert!(!listed
+        .operations
+        .iter()
+        .any(|op| op.id == "app.safe_to_close"));
+    drop(client);
+
+    // A listener that says "safe" of facts that are not does not decide.
+    *answer.lock().unwrap() = SafeToCloseVm {
+        status: keeper_app_api::CloseStatus::Safe,
+        blocks: blocks(|b| b.recording = Some(true)),
+        waits: quiet(),
+    };
+    assert_eq!(safe_to_close(dir.path(), &[]).await.0, Some(3));
+    drop(listening);
+}
+
+/// No keeper, one whose socket is off, one that says nothing and one too old for the question:
+/// it cannot be told, and nothing is made or taken to find out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_to_close_cannot_tell_where_no_keeper_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let nothing = json!({"status":"unknown",
+        "blocks":{"recording":null,"device_fetch":null,"unsaved_files":null,"unsaved_drafts":null,
+            "transcription":null,"uploads":null},
+        "waits":null});
+    let mut nobody = cli(&["app", "safe-to-close", "--json"]);
+    nobody.env("XDG_DATA_HOME", dir.path());
+    let (code, out, _) = run(nobody).await;
+    assert_eq!((code, doc(&out)), (Some(3), nothing.clone()));
+    let (code, out, _) = safe_to_close(dir.path(), &["--json"]).await;
+    assert_eq!((code, doc(&out)), (Some(3), nothing.clone()));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // It runs, and its socket is off. Both locks stay as they were.
+    let service = DataLock::acquire(dir.path(), "service").unwrap();
+    let window = DataLock::acquire_shell(dir.path(), "window").unwrap();
+    let (code, words, _) = safe_to_close(dir.path(), &[]).await;
+    assert_eq!(code, Some(3));
+    assert!(words.starts_with("Cannot tell"), "{words}");
+    drop((service, window));
+    for (file, holder) in [("keeper.lock", "service\n"), ("shell.lock", "window\n")] {
+        assert_eq!(fs::read_to_string(dir.path().join(file)).unwrap(), holder);
+    }
+
+    // It listens and never answers.
+    let silent = state_dir();
+    let hangs = scripted(silent.path(), |stream| async move {
+        let _held = stream;
+        std::future::pending().await
+    })
+    .await;
+    let before = Instant::now();
+    let (code, out, _) = safe_to_close(silent.path(), &["--json", "--deadline", "1"]).await;
+    assert_eq!((code, doc(&out)), (Some(3), nothing));
+    assert!(before.elapsed() < Duration::from_secs(5));
+    hangs.abort();
+}
+
+/// A keeper that says it is shut has nothing open. It ends with the code every command ends with
+/// then, and is asked nothing more; one that answers no question now cannot be judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_to_close_knows_a_keeper_that_is_locked() {
+    for (state, code, status) in [
+        ("locked", 5, "locked"),
+        ("recovery", 6, "recovery"),
+        ("launcher", 3, "unknown"),
+        ("closing", 3, "unknown"),
+    ] {
+        let dir = state_dir();
+        let listener = scripted(dir.path(), move |stream| async move {
+            let (r, mut w) = stream.into_split();
+            let mut r = tokio::io::BufReader::new(r).lines();
+            let mut seen = Vec::new();
+            while let Some(line) = r.next_line().await.expect("read") {
+                seen.push(serde_json::from_str(&line).expect("frame"));
+                let mut hello = hello();
+                hello["state"] = json!(state);
+                send(&mut w, &hello).await;
+            }
+            seen
+        })
+        .await;
+        let (got, out, _) = safe_to_close(dir.path(), &["--json"]).await;
+        assert_eq!(got, Some(code), "{state}: {out}");
+        assert_eq!(doc(&out)["status"], status, "{state}");
+        assert!(doc(&out)["blocks"]["recording"].is_null(), "{state}");
+        assert_eq!(listener.await.unwrap().len(), 1, "{state}: only its hello");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_to_close_does_not_echo_an_older_listeners_error() {
+    for (error, code) in [("NOT_FOUND", 3), ("UNAVAILABLE", 5)] {
+        let dir = state_dir();
+        let listener = scripted(dir.path(), move |stream| async move {
+            let (r, mut w) = stream.into_split();
+            let mut r = tokio::io::BufReader::new(r).lines();
+            let mut seen = Vec::new();
+            let call = until(&mut r, &mut w, &mut seen, "call", "query")
+                .await
+                .expect("call");
+            assert_eq!(call["operation"], "app.safe_to_close");
+            assert_eq!(call["input"], json!({}));
+            // It was locked just now, or it knows no such question.
+            let reason = (error == "UNAVAILABLE").then_some("locked");
+            let reply = json!({"type":"reply","call_id":call["call_id"],"error":{
+                "code":error,"message":"private detail","reason":reason,"retryable":false}});
+            send(&mut w, &reply).await;
+            seen
+        })
+        .await;
+        let (got, out, err) = safe_to_close(dir.path(), &[]).await;
+        assert_eq!(got, Some(code), "{out}");
+        assert!(!out.contains("private") && !err.contains("private"));
+        assert_eq!(listener.await.unwrap().len(), 2, "only hello and one call");
+    }
 }

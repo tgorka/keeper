@@ -632,6 +632,12 @@ async fn assert_closed_daemon_full(
         "human output should report UNAVAILABLE: {stdout}"
     );
 
+    // Story 2.9: a closed keeper has nothing open that closing it would cut.
+    let (code, doc, raw) = home.cli_json(&["app", "safe-to-close"]);
+    assert_eq!(code, Some(expected_exit), "{raw}");
+    assert_eq!(doc["status"], json!(expected_state), "{raw}");
+    assert_eq!(doc["reason"], json!(expected_state), "{raw}");
+
     // `--help` still works cleanly even while locked/recovery.
     let (code, stdout, stderr) = home.cli_raw(&["--help"]);
     assert_eq!(code, Some(0), "stdout={stdout}\nstderr={stderr}");

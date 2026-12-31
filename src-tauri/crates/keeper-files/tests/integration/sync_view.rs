@@ -187,6 +187,9 @@ fn sync_now_rearms_windowed_and_explicit_only_revoked_drives_and_sync_view_repor
         settling: Vec::new(),
         uploading: None,
         conflicts: Vec::new(),
+        undeleted: 0,
+        queued: Vec::new(),
+        unlooked: false,
     };
     let view = files
         .sync_view("Alpha", Some(Writes::Open), connected(), &|d| {
@@ -333,6 +336,9 @@ fn sync_view_clears_stale_list_warnings_on_arriving_and_whole_transitions() {
         settling: Vec::new(),
         uploading: None,
         conflicts: Vec::new(),
+        undeleted: 0,
+        queued: Vec::new(),
+        unlooked: false,
     };
     let unit = keeper_ports::Unit::of(
         keeper_files::DRIVE_VARIABLE,

@@ -17,7 +17,7 @@
 //! data directory's lock is handed back. A failed pass is one `warn` line, and
 //! the ones after it that fail for the same reason are `debug` ones.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -139,6 +139,9 @@ impl Said {
 /// The drives' drivers, and what they share with the window's commands.
 pub struct Drives {
     cards: Mutex<HashMap<String, Cards>>,
+    /// The domains whose folders were looked through to the end, the last time too: their
+    /// cards are as things are.
+    looked: Mutex<HashSet<String>>,
     said: Mutex<Said>,
     signal: WriteBackSignal,
     stopping: Arc<AtomicBool>,
@@ -150,6 +153,9 @@ pub struct Drives {
     every: (Duration, Duration),
     /// Rounds run (tests).
     rounds: std::sync::atomic::AtomicU64,
+    /// [`Self::pretend_once_a_look_failed`].
+    #[cfg(test)]
+    pretends: AtomicBool,
 }
 
 impl Default for Drives {
@@ -164,6 +170,7 @@ impl Drives {
     pub fn with_intervals(round: Duration, sweep: Duration) -> Self {
         Self {
             cards: Mutex::new(HashMap::new()),
+            looked: Mutex::default(),
             said: Mutex::default(),
             signal: WriteBackSignal::default(),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -172,6 +179,8 @@ impl Drives {
             write_back: Mutex::new(None),
             every: (round, sweep),
             rounds: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            pretends: AtomicBool::new(false),
         }
     }
 
@@ -179,8 +188,20 @@ impl Drives {
         self.cards.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn looked(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.looked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// What came of `domain`'s `pass`, in the log.
     fn note(&self, pass: Pass, domain: &str, ran: Result<(), &str>) {
+        if pass == Pass::WriteBack {
+            let mut looked = self.looked();
+            if ran.is_ok() {
+                looked.insert(domain.to_owned());
+            } else {
+                looked.remove(domain);
+            }
+        }
         let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         let is_news = said.is_news(pass, domain, ran);
         let Err(error) = ran else {
@@ -209,6 +230,42 @@ impl Drives {
         }
     }
 
+    /// How many places in the folders of `domain`'s drives have a change that is not sent;
+    /// `None` until write-back has looked through them once to the end, which takes its time
+    /// in a large folder, and after a pass that failed: the cards are as the one before it
+    /// found things. Nor is it known where the folder of a drive is here and could not be
+    /// looked through; one that is not here owes nothing that closing keeper would take from it.
+    /// A save that waits in the queue by a request of `queued` is counted there, and not here.
+    pub(crate) fn unsent(&self, domain: &str, queued: &BTreeSet<String>) -> Option<u32> {
+        let is_known = self.looked().contains(domain);
+        #[cfg(test)]
+        let is_known = is_known || self.pretends.load(Ordering::SeqCst);
+        if !is_known {
+            return None;
+        }
+        let cards = self.cards().get(domain).cloned()?;
+        let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+        let owed = cards
+            .values()
+            .map(|card| card.unsent(|request| queued.contains(request)));
+        u32::try_from(owed.sum::<Option<usize>>()?).ok()
+    }
+
+    /// Whether a look at the folders of `domain` has ended by now, and failed.
+    #[cfg(test)]
+    pub(crate) fn has_failed(&self, domain: &str) -> bool {
+        let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        said.0.contains_key(&(Pass::WriteBack, domain.to_owned()))
+    }
+
+    /// [`Self::has_failed`], and if so every failed look is from here on as good as one that
+    /// ran: a test's domain that no server links has none.
+    #[cfg(test)]
+    pub(crate) fn pretend_once_a_look_failed(&self, domain: &str) -> bool {
+        let failed = self.has_failed(domain);
+        self.pretends.fetch_or(failed, Ordering::SeqCst);
+        failed
+    }
     /// The domains write-back follows now.
     #[must_use]
     pub fn followed(&self) -> Vec<String> {
@@ -324,7 +381,23 @@ impl Drives {
                 if self.stopping.load(Ordering::Acquire) {
                     return;
                 }
-                self.write_back_domain(hq, &domain, &mut domains);
+                let server_there = |wb: &WriteBack| {
+                    let link = hq.domain_link(&domain);
+                    let there = link.is_some_and(|link| {
+                        link.source.replica.state().link == LinkState::Connected
+                    });
+                    // The look after a stop needs more: an up-to-date list of the drive.
+                    there
+                        && (!wb.is_looking()
+                            || crate::ports::open_files(hq, &domain)
+                                .is_ok_and(|files| files.may_look_on().unwrap_or(false)))
+                };
+                let look = |wb: &mut WriteBack| {
+                    let files = crate::ports::open_files(hq, &domain)?;
+                    let looked = files.write_back(wb).map_err(|error| error.to_string());
+                    looked.map(|_| ())
+                };
+                self.write_back_domain(&domain, &mut domains, server_there, look);
             }
             let now_ms = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
             let wait = next_write_back_wait(&domains, now_ms, self.every.1);
@@ -334,27 +407,25 @@ impl Drives {
         }
     }
 
+    /// `look` goes through the domain's folders once; `server_there` says whether the server is
+    /// reachable (and ready for any post-stop look still under way).
     fn write_back_domain(
         &self,
-        hq: &Arc<Hq>,
         domain: &str,
         domains: &mut HashMap<String, (WriteBack, Option<Instant>)>,
+        server_there: impl Fn(&WriteBack) -> bool,
+        look: impl Fn(&mut WriteBack) -> Result<(), String>,
     ) {
         let sweep = self.every.1;
         let (wb, last) = domains.entry(domain.to_owned()).or_insert_with(|| {
             let wb = WriteBack::new();
+            // Empty cards of one that came, or came back: nobody has looked yet.
+            self.looked().remove(domain);
             self.cards().insert(domain.to_owned(), wb.cards());
             (wb, None)
         });
         let now_ms = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
-        let link = hq.domain_link(domain);
-        let there =
-            link.is_some_and(|link| link.source.replica.state().link == LinkState::Connected);
-        // The look after a stop needs more: an up-to-date list of the drive.
-        let there = there
-            && (!wb.is_looking()
-                || crate::ports::open_files(hq, domain)
-                    .is_ok_and(|files| files.may_look_on().unwrap_or(false)));
+        let there = server_there(wb);
         let due = wb.note_the_server(there)
             || self.take_wake(domain)
             || wb.wait(Duration::ZERO)
@@ -364,17 +435,14 @@ impl Drives {
             return;
         }
         *last = Some(Instant::now());
-        let ran = crate::ports::open_files(hq, domain)
-            .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()));
-        let ran = match ran {
-            Ok(_) if wb.wait(Duration::ZERO) && !self.stopping.load(Ordering::Acquire) => {
+        let ran = match look(wb) {
+            Ok(()) if wb.wait(Duration::ZERO) && !self.stopping.load(Ordering::Acquire) => {
                 *last = Some(Instant::now());
-                crate::ports::open_files(hq, domain)
-                    .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()))
+                look(wb)
             }
             ran => ran,
         };
-        let ran = ran.as_ref().map(|_| ()).map_err(String::as_str);
+        let ran = ran.as_ref().copied().map_err(String::as_str);
         self.note(Pass::WriteBack, domain, ran);
     }
 
@@ -485,13 +553,150 @@ fn next_write_back_wait(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::{
         next_write_back_wait, Drives, Pass, Said, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP,
     };
+
+    /// With an empty queue.
+    fn unsent(drives: &Drives, domain: &str) -> Option<u32> {
+        drives.unsent(domain, &BTreeSet::new())
+    }
+
+    /// The first look into a large folder takes its time, and until its end nobody knows what
+    /// is there. So it is again for a domain that went and comes back.
+    #[test]
+    fn safe_to_close_cannot_tell_while_the_first_look_goes_on() {
+        let drives = Drives::default();
+        for _ in 0..2 {
+            let mut domains = HashMap::new();
+            let during = std::cell::Cell::new(Some(0));
+            drives.write_back_domain(
+                "alpha",
+                &mut domains,
+                |_| false,
+                |_| {
+                    during.set(unsent(&drives, "alpha"));
+                    Ok(())
+                },
+            );
+            assert_eq!(during.get(), None);
+            assert_eq!(unsent(&drives, "alpha"), Some(0));
+        }
+    }
+
+    /// Asked whether keeper may be closed, a card says what it still owes the drive, and not
+    /// what waits for a person alone.
+    #[test]
+    fn safe_to_close_counts_what_the_cards_of_a_domain_owe() {
+        use keeper_files::writeback::{WriteBackProblem, WriteBackProblemVm, WriteBackVm};
+        let drives = Drives::default();
+        assert_eq!(unsent(&drives, "alpha"), None, "nobody looked");
+        let cards = WriteBack::new().cards();
+        drives.cards().insert("alpha".to_owned(), cards.clone());
+        assert_eq!(
+            unsent(&drives, "alpha"),
+            None,
+            "nobody has looked to the end"
+        );
+        drives.note(Pass::WriteBack, "alpha", Ok(()));
+        assert_eq!(unsent(&drives, "alpha"), Some(0));
+        let line = |problem: WriteBackProblem| WriteBackProblemVm {
+            path: format!("{problem:?}.txt"),
+            escaped: None,
+            problem,
+            sentence: problem.sentence().to_owned(),
+        };
+        let card = |problems: &[WriteBackProblem], settling: usize| WriteBackVm {
+            domain: "alpha".to_owned(),
+            drive: "own".to_owned(),
+            warning: None,
+            error: None,
+            problems: problems.iter().copied().map(line).collect(),
+            settling: vec!["b.txt".to_owned(); settling],
+            uploading: None,
+            conflicts: vec!["c.txt".to_owned()],
+            undeleted: 0,
+            queued: Vec::new(),
+            unlooked: false,
+        };
+        let theirs = card(
+            &[WriteBackProblem::NameRefused, WriteBackProblem::HeldDeleted],
+            0,
+        );
+        let put = |drive: &str, card: WriteBackVm| {
+            cards.lock().expect("cards").insert(drive.to_owned(), card);
+        };
+        put("theirs", theirs);
+        assert_eq!(unsent(&drives, "alpha"), Some(0));
+        let own = card(
+            &[
+                WriteBackProblem::WaitingForNetwork,
+                WriteBackProblem::Failed,
+            ],
+            1,
+        );
+        put("own", own.clone());
+        assert_eq!(unsent(&drives, "alpha"), Some(3));
+        // It waits behind another version of itself, which has a line of its own.
+        let mut behind = card(&[WriteBackProblem::AfterASave, WriteBackProblem::Failed], 0);
+        for line in &mut behind.problems {
+            line.path = "plan.md".to_owned();
+        }
+        // The other version waits in the queue, and is counted there for as long as it does.
+        behind.queued = vec![("plan.md".to_owned(), "r-1".to_owned())];
+        put("own", behind);
+        let queue = |request: &str| BTreeSet::from([request.to_owned()]);
+        assert_eq!(unsent(&drives, "alpha"), Some(1));
+        assert_eq!(
+            drives.unsent("alpha", &queue("r-1")),
+            Some(1),
+            "on the disk"
+        );
+        let mut queued = card(&[WriteBackProblem::WaitingForNetwork], 0);
+        queued.queued = vec![(queued.problems[0].path.clone(), "r-2".to_owned())];
+        put("own", queued);
+        assert_eq!(
+            drives.unsent("alpha", &queue("r-2")),
+            Some(0),
+            "in the queue"
+        );
+        assert_eq!(drives.unsent("alpha", &queue("r-3")), Some(1), "no more");
+        put("own", own.clone());
+        assert_eq!(unsent(&drives, "beta"), None);
+        put(
+            "own",
+            WriteBackVm {
+                undeleted: 2,
+                ..own
+            },
+        );
+        assert_eq!(unsent(&drives, "alpha"), Some(5));
+        let unlooked = WriteBackVm {
+            unlooked: true,
+            ..card(&[], 0)
+        };
+        put("theirs", unlooked);
+        assert_eq!(unsent(&drives, "alpha"), None, "one of its folders is shut");
+        put("theirs", card(&[], 0));
+        drives.note(Pass::Round, "alpha", Err("full"));
+        assert_eq!(
+            unsent(&drives, "alpha"),
+            Some(5),
+            "not a look at the folders"
+        );
+        drives.note(Pass::WriteBack, "alpha", Err("full"));
+        assert_eq!(
+            unsent(&drives, "alpha"),
+            None,
+            "the cards are of the look before"
+        );
+        drives.note(Pass::WriteBack, "alpha", Ok(()));
+        assert_eq!(unsent(&drives, "alpha"), Some(5));
+    }
 
     #[test]
     fn a_failed_pass_is_said_once_until_it_is_another_or_one_ran() {

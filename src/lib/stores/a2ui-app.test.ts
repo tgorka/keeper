@@ -940,7 +940,10 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
       const otherGate = new Promise<void>((resolve) => {
         releaseOther = resolve;
       });
-      const unregisterOther = writesWhenAsked(() => otherGate);
+      const unregisterOther = writesWhenAsked(
+        () => otherGate,
+        () => [],
+      );
       const page = await pageThatEnds();
       try {
         page.quits(12);
@@ -1097,7 +1100,10 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
         const otherGate = new Promise<void>((resolve) => {
           releaseOther = resolve;
         });
-        const unregisterOther = writesWhenAsked(() => otherGate);
+        const unregisterOther = writesWhenAsked(
+          () => otherGate,
+          () => [],
+        );
         const page = await pageThatEnds();
         try {
           page.quits(20);

@@ -49,6 +49,18 @@ pub type ServerUrlSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
 /// What runs when the attached shell detaches (its subscriptions end).
 pub type DetachSink = Arc<dyn Fn() + Send + Sync>;
 
+/// What closing this window would cut or lose, in counts: no name of a file or a session
+/// crosses the pair. A missing fact is unknown.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowFacts {
+    pub recording: Option<bool>,
+    pub unsaved_files: Option<u32>,
+    pub unsaved_drafts: Option<u32>,
+    pub transcription: Option<bool>,
+    pub uploads: Option<u32>,
+}
+
 /// One domain the shell holds, as its report says it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportedDomain {
@@ -606,6 +618,24 @@ impl ShellLink {
             }),
             Err(error) => stream_error(error),
         }
+    }
+
+    /// Ask the attached window now. Never start one, or reuse an earlier answer.
+    pub(crate) async fn close_facts(&self) -> WindowFacts {
+        let call_id = ulid::Ulid::new().to_string();
+        let (tx, rx) = oneshot::channel();
+        let frame = json!({"type": "close_facts", "call_id": call_id});
+        let Ok(mut sent) = self.send(None, &call_id, Waiter::Call(tx), &frame) else {
+            return WindowFacts::default();
+        };
+        let Ok(Ok(answer)) = tokio::time::timeout(Duration::from_secs(1), rx).await else {
+            return WindowFacts::default();
+        };
+        sent.armed = false;
+        answer
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
     }
 
     /// The launcher frame, for the attached shell to focus its window and

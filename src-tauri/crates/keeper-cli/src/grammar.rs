@@ -518,6 +518,17 @@ fn arg_id(name: &str) -> String {
 #[must_use]
 pub fn verb_command(verb: &Verb) -> Command {
     let mut cmd = Command::new(verb.word.clone()).about(verb.summary.clone());
+    if verb.id == keeper_app_api::SAFE_TO_CLOSE {
+        cmd = cmd.after_help(
+            "Ends with 0 when nothing is in the way, 3 when it cannot be told, 5 or 6 when keeper \
+             is locked or needs recovery, and with the code of the first kind of work it finds: 10 \
+             a recording, 11 a transfer from a sound device, 12 text that is not safe on this disk, \
+             13 a transcription, 14 an upload, 15 changes not sent yet: those are on this disk, and \
+             go after the next start. Only a running keeper can tell, over its local socket, which \
+             is off by default. Five seconds at most, unless --deadline says otherwise. In JSON a \
+             fact that is not known is null.",
+        );
+    }
     let props = properties(verb);
     let payload = verb.positional.iter().any(String::is_empty);
     let owned = owns_input(&props);
@@ -627,7 +638,11 @@ fn module_args(cmd: Command, module: &str) -> Command {
     cmd.arg(
         value(
             STATE,
-            "A keeper-cli state directory: its listener, else in-process on it",
+            if module == keeper_app_api::MODULE {
+                "A keeper-cli state directory (safe-to-close only contacts its listener)"
+            } else {
+                "A keeper-cli state directory: its listener, else in-process on it"
+            },
         )
         // 114.5's `accounts domains --data-dir` (story 123.7: same arguments).
         .alias("data-dir"),

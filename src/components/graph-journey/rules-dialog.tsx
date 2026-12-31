@@ -12,6 +12,7 @@
 import { FileText, Loader2, ScrollText, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import { GivenUp, KeepsText } from "@/hooks/use-kept-field";
+import { useUnkeptFile } from "@/lib/close-edits";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
 import { dialogEscape } from "@/lib/dialog-keys";
@@ -89,6 +90,8 @@ function Asked({
   const changed = read !== null && text !== before && (text.trim() !== "" || before !== "");
   const isUnsaved = (one: Written) => one.typed !== null && one.typed !== (baseOf(one) ?? "");
   const unsaved = all.some(isUnsaved);
+  const keyOf = ({ drive, id }: Place) => JSON.stringify(["rules", driveKey(drive), id]);
+  useUnkeptFile(unsaved, keyOf(places[Math.max(0, all.findIndex(isUnsaved))]), "rules");
   const put = useCallback(
     (index: number, more: Partial<Written>) =>
       setAll((now) => now.map((one, i) => (i === index ? { ...one, ...more } : one))),
@@ -203,11 +206,11 @@ function Asked({
         onKeyDown={(event) => event.stopPropagation()}
       >
         <GivenUp value={isGivenUp}>
-          {places.map(({ drive, id: node }, index) => (
+          {places.map((place, index) => (
             <KeepsText
-              key={driveKey(drive)}
-              of={JSON.stringify(["rules", driveKey(drive), node])}
-              name={`Rules of “${title}” in ${drive.domain}`}
+              key={driveKey(place.drive)}
+              of={keyOf(place)}
+              name={`Rules of “${title}” in ${place.drive.domain}`}
               text={all[index].typed}
               base={baseOf(all[index])}
               putBack={(typed) => put(index, { typed })}

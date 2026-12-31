@@ -277,7 +277,8 @@ function OwnDraftCard({ row, draft, waits, busy: isSending }: OwnDraftCardProps)
   }, [hasWords]);
 
   // Text that is not in the draft outlives a quit and a lock like any other.
-  useUnkeptFile(hasWords, wordsKey(draft), "message");
+  const words = wordsKey(draft);
+  useUnkeptFile(hasWords, words, "message");
   const bind = useKeptDraft(() => {
     const words = latest.current.unfinished();
     if (words === null) return null;
@@ -287,15 +288,19 @@ function OwnDraftCard({ row, draft, waits, busy: isSending }: OwnDraftCardProps)
   });
   useEffect(
     () =>
-      writesWhenAsked(async () => {
-        const words = latest.current.unfinished();
-        // Two texts that clash are kept apart, and Rust has these words already.
-        if (words === null || words.clashes) return true;
-        const found = await keepWords(words.draft, words.text, [words.base]);
-        if (found === "written") latest.current.written(words);
-        return found !== "failed";
-      }),
-    [],
+      writesWhenAsked(
+        async () => {
+          const words = latest.current.unfinished();
+          // Two texts that clash are kept apart, and Rust has these words already.
+          if (words === null || words.clashes) return true;
+          const found = await keepWords(words.draft, words.text, [words.base]);
+          if (found === "written") latest.current.written(words);
+          return found !== "failed";
+        },
+        // While they are not on their way the editor counts, as any that keeps its words.
+        () => (onItsWay.current ? [{ key: words, kind: "message" }] : []),
+      ),
+    [words],
   );
 
   const opening = useRef({});

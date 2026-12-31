@@ -24,6 +24,7 @@ import { useAccountsStore } from "@/lib/stores/accounts";
 import {
   discardDrafted,
   editDrafted,
+  editKey,
   goesFromApprovals,
   proposedDraftsStore,
   rowsJustMoved,
@@ -148,7 +149,7 @@ export function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
   const text = textOf(draft, edits);
   const changed = text !== draft.text;
   // A quit is asked about like that of any unsent text, and what an earlier run kept is there again.
-  useUnkeptFile(changed, `drafted ${draft.id}`, "message");
+  useUnkeptFile(changed, editKey(draft.id), "message");
   useKeptEdit(draft);
   const here = now ?? rooms?.[0];
   const looksAgain = read !== null && now !== undefined && !sameRoom(read, now);

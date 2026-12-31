@@ -7,6 +7,8 @@
  * same `commandId` and T3 applies it at most once.
  */
 
+import { justStored, type NotOnDisk, saysWhatItHolds } from "@/lib/work-at-close";
+
 const DRAFT_PREFIX = "keeper:companion-chat-draft:";
 const PENDING_PREFIX = "keeper:companion-chat-pending:";
 const HANDOVER_PREFIX = "keeper:companion-chat-handover:";
@@ -52,40 +54,80 @@ function storage(): SimpleStorage {
   return fallbackStore;
 }
 
+/** Companion drafts held in memory alone because the browser's store did not take them. */
+export function unkeptChatDrafts(): NotOnDisk[] {
+  const here: NotOnDisk[] = [];
+  for (const [key, value] of memoryFallback) {
+    if (key.startsWith(DRAFT_PREFIX) && value.length > 0) {
+      here.push({ key });
+    }
+  }
+  return here;
+}
+
+saysWhatItHolds(unkeptChatDrafts);
+
 export function readChatDraft(threadId: string): string {
+  const fullKey = `${DRAFT_PREFIX}${threadId}`;
+  if (memoryFallback.has(fullKey)) {
+    return memoryFallback.get(fullKey) ?? "";
+  }
   try {
-    return storage()?.getItem(`${DRAFT_PREFIX}${threadId}`) ?? "";
+    return storage().getItem(fullKey) ?? "";
   } catch {
-    return "";
+    return memoryFallback.get(fullKey) ?? "";
   }
 }
 
 /** Whether the draft is on this device as `text`, and not in this page alone. */
 export function isChatDraftKept(threadId: string, text: string): boolean {
   if (text === "") return true;
-  return storage() !== fallbackStore && readChatDraft(threadId) === text;
+  const fullKey = `${DRAFT_PREFIX}${threadId}`;
+  if (memoryFallback.has(fullKey)) return false;
+  const store = storage();
+  if (store === fallbackStore) return false;
+  try {
+    return store.getItem(fullKey) === text;
+  } catch {
+    return false;
+  }
 }
 
+/** The draft for as long as it is in this page alone. */
+export const chatDraftHere = (threadId: string, text: string): NotOnDisk[] =>
+  isChatDraftKept(threadId, text) ? [] : [{ key: `${DRAFT_PREFIX}${threadId}` }];
+
 export function writeChatDraft(threadId: string, text: string): void {
+  const fullKey = `${DRAFT_PREFIX}${threadId}`;
+  if (text.length === 0) {
+    memoryFallback.delete(fullKey);
+    try {
+      const store = storage();
+      if (store !== fallbackStore) {
+        store.removeItem(fullKey);
+      }
+    } catch {
+      // Best-effort cleanup.
+    }
+    return;
+  }
   try {
     const store = storage();
-    if (!store) return;
-    if (text.length === 0) {
-      store.removeItem(`${DRAFT_PREFIX}${threadId}`);
-    } else {
-      store.setItem(`${DRAFT_PREFIX}${threadId}`, text);
+    if (store === fallbackStore) {
+      memoryFallback.set(fullKey, text);
+      return;
     }
+    store.setItem(fullKey, text);
+    memoryFallback.delete(fullKey);
+    justStored(fullKey);
   } catch {
     // Storage unavailable or full; keep the draft in memory.
+    memoryFallback.set(fullKey, text);
   }
 }
 
 export function clearChatDraft(threadId: string): void {
-  try {
-    storage()?.removeItem(`${DRAFT_PREFIX}${threadId}`);
-  } catch {
-    // Ignore storage errors.
-  }
+  writeChatDraft(threadId, "");
 }
 
 export function readPendingSend(threadId: string): PendingSend | null {
@@ -190,4 +232,24 @@ export function mintCommandId(): string {
     return crypto.randomUUID();
   }
   return `keeper-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+/** Test-only helper to reset both memory fallback and localStorage companion drafts. */
+export function clearAllChatDraftsForTest(): void {
+  for (const key of [...memoryFallback.keys()]) {
+    if (key.startsWith(DRAFT_PREFIX)) memoryFallback.delete(key);
+  }
+  try {
+    const candidate = typeof window !== "undefined" ? window.localStorage : undefined;
+    if (candidate && typeof candidate.removeItem === "function") {
+      const toDelete: string[] = [];
+      for (let i = 0; i < candidate.length; i += 1) {
+        const k = candidate.key(i);
+        if (k?.startsWith(DRAFT_PREFIX)) toDelete.push(k);
+      }
+      for (const k of toDelete) candidate.removeItem(k);
+    }
+  } catch {
+    // Ignore storage errors in tests.
+  }
 }

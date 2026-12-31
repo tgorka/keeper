@@ -36,6 +36,7 @@ pub(crate) const CAPTURE_COMMANDS: &[&str] = &[
     "notes_tag_tree",
     "notes_vault_active",
     "notes_vaults",
+    "window_edits_counted",
     "window_edits_look",
     "window_edits_open",
     "window_edits_told",

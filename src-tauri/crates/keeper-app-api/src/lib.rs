@@ -1,4 +1,4 @@
-//! The `app` module's contract (story 123.2): six `read` operations of
+//! The `app` module's contract (story 123.2): seven `read` operations of
 //! scope `App`, answered by `keeper-runtime` itself.
 //!
 //! - `app.version`: version, build, and the digest of the one committed
@@ -14,6 +14,8 @@
 //! - `app.home`: the channel and the features resolved for this device, in
 //!   keeper's own words alone: [`AppHomeVm`] has no field that could name a
 //!   domain or quote a document.
+//! - `app.safe_to_close`: what closing keeper now would cut, lose or leave unsent, in counts. No
+//!   list names it: whoever does not know its answers may not take one for "yes".
 //!
 //! **Contributions (epic 124).** Under the `catalogue` feature, the
 //! `app` module declares today's interface — 13 views, 10 settings
@@ -187,6 +189,135 @@ pub struct AppHomeVm {
     pub unused_documents: u32,
 }
 
+/// Work that closing keeper would cut or lose. A missing fact is unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CloseBlockers {
+    pub recording: Option<bool>,
+    pub device_fetch: Option<bool>,
+    pub unsaved_files: Option<u32>,
+    pub unsaved_drafts: Option<u32>,
+    pub transcription: Option<bool>,
+    /// Files pane uploads under way, across all domains.
+    pub uploads: Option<u32>,
+}
+
+impl CloseBlockers {
+    /// Whether there is anything that nobody can bring back: a recording, a transfer from a
+    /// device or words. `None` while none is known to be and something is unknown.
+    #[must_use]
+    pub fn is_any_lost(&self) -> Option<bool> {
+        either([
+            self.recording,
+            self.device_fetch,
+            is_some(self.unsaved_files),
+            is_some(self.unsaved_drafts),
+        ])
+    }
+
+    /// As [`Self::is_any_lost`], of what is cut and can be begun again.
+    #[must_use]
+    pub fn is_any_cut(&self) -> Option<bool> {
+        either([self.transcription, is_some(self.uploads)])
+    }
+}
+
+fn is_some(count: Option<u32>) -> Option<bool> {
+    count.map(|count| count > 0)
+}
+
+/// What one anonymous domain has not sent yet. It is on this device's disk and is sent after
+/// the next start. One change can be in two of these counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WaitingChanges {
+    pub files: Option<u32>,
+    /// Places in the drives' folders with a change that is not sent, a deletion or a move too.
+    pub folders: Option<u32>,
+    pub graph: Option<u32>,
+    pub jobs: Option<u32>,
+    pub outbox: Option<u32>,
+    pub live_drafts: Option<u32>,
+}
+
+impl WaitingChanges {
+    /// As [`CloseBlockers::is_any_lost`].
+    #[must_use]
+    pub fn any(&self) -> Option<bool> {
+        let counts = [
+            self.files,
+            self.folders,
+            self.graph,
+            self.jobs,
+            self.outbox,
+            self.live_drafts,
+        ];
+        either(counts.map(is_some))
+    }
+}
+
+/// One that is so decides, whatever is unknown beside it.
+fn either(facts: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut all = Some(false);
+    for fact in facts {
+        match fact {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => all = None,
+        }
+    }
+    all
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseStatus {
+    Safe,
+    Blocked,
+    #[default]
+    Unknown,
+    /// keeper's data is locked: a locked keeper has nothing open and serves no operation, so
+    /// `keeper-cli` says this of it.
+    Locked,
+    /// As `locked`, of data that needs recovery first.
+    Recovery,
+}
+
+/// A snapshot, never a reservation. A missing fact is unknown, including
+/// the entire domain list when the host cannot establish it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SafeToCloseVm {
+    pub status: CloseStatus,
+    pub blocks: CloseBlockers,
+    pub waits: Option<Vec<WaitingChanges>>,
+}
+
+impl SafeToCloseVm {
+    /// Safe only where every fact is known and nothing is there. What is lost for good comes
+    /// before what is cut, and that before what waits: whoever may pass over the lesser one is
+    /// never left without the word that the greater is unknown.
+    #[must_use]
+    pub fn new(blocks: CloseBlockers, waits: Option<Vec<WaitingChanges>>) -> Self {
+        let waiting = waits
+            .as_ref()
+            .and_then(|domains| either(domains.iter().map(WaitingChanges::any)));
+        let by_weight = [blocks.is_any_lost(), blocks.is_any_cut(), waiting];
+        let status = match by_weight.into_iter().find(|fact| *fact != Some(false)) {
+            Some(Some(_)) => CloseStatus::Blocked,
+            Some(None) => CloseStatus::Unknown,
+            None => CloseStatus::Safe,
+        };
+        Self {
+            status,
+            blocks,
+            waits,
+        }
+    }
+}
+
+pub const SAFE_TO_CLOSE: &str = "app.safe_to_close";
+
 fn schema<T: JsonSchema>() -> schemars::Schema {
     schemars::schema_for!(T)
 }
@@ -243,6 +374,13 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "whether keeper is serving, degraded or stopped",
         &["app", "health"],
         schema::<HealthVm>,
+    )
+    .treats(Private::CarriesNone),
+    op(
+        SAFE_TO_CLOSE,
+        "whether keeper may be closed now, and what stands in the way, in counts; it reads only",
+        &["app", "safe-to-close"],
+        schema::<SafeToCloseVm>,
     )
     .treats(Private::CarriesNone),
     op(

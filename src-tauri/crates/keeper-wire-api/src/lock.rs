@@ -138,6 +138,24 @@ fn read_holder(file: &File) -> String {
     last
 }
 
+/// Under keeperd's start mutex only. Never create a file or rewrite the
+/// holder. A missing file in a checked directory has no holder.
+#[must_use]
+pub fn shell_is_free(data_dir: &Path) -> bool {
+    if check_data_dir(data_dir).is_err() {
+        return false;
+    }
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(data_dir.join(SHELL_LOCK_FILE))
+    {
+        Ok(file) => file.metadata().is_ok_and(|m| m.is_file()) && ask(&file).is_ok(),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 impl DataLock {
     /// Check the data directory, then take its lock without waiting. `holder`
     /// names this process for a person who finds the directory busy

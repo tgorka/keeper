@@ -1,5 +1,6 @@
 /** keeper quits or locks: what a person typed into an agent's panel is written, or the page says that it is not. */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { countNow } from "@/lib/close-edits";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { windowReportEdits } from "@/lib/ipc/client";
 import type { ReportEditsVm } from "@/lib/ipc/gen/ReportEditsVm";
@@ -30,7 +31,10 @@ it.each([
   "locks",
 ] as const)("does not say that all is written where a writer answers false: keeper %s", async (ends) => {
   const page = await pageThatEnds();
-  const forget = writesWhenAsked(() => Promise.resolve(false));
+  const forget = writesWhenAsked(
+    () => Promise.resolve(false),
+    () => [],
+  );
   page[ends](4);
   await settle();
   expect(page.said(4)).toBe(false);
@@ -39,6 +43,43 @@ it.each([
   await settle();
   expect(page.said(5)).toBe(true);
   page.stop();
+});
+
+it("counts what is typed into a panel from the key until it is kept, and no longer", async () => {
+  const components = [
+    { id: "root", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+  ];
+  const base = createMemoryA2uiTransport();
+  let lands = () => {};
+  let disk = Promise.resolve();
+  resetA2uiAppForTest({
+    subscribe: base.transport.subscribe,
+    call: async (op, input) => {
+      if (op === "a2ui.typed_keep") await disk;
+      return base.transport.call(op, input);
+    },
+  });
+  startA2uiSurfaces();
+  base.agent.upsert("test_form", { components });
+  await settle();
+  const [none, one] = [0, 1].map((drafts) => ({ files: 0, drafts }));
+  expect(countNow()).toEqual(none);
+  disk = new Promise((ok) => {
+    lands = ok;
+  });
+  a2uiApp().rememberDraft("test_form", { note: "half a thought" });
+  expect(countNow()).toEqual(one);
+  await vi.advanceTimersByTimeAsync(3_000);
+  // Its write is under way.
+  expect(countNow()).toEqual(one);
+  lands();
+  await settle();
+  expect(base.peekTyped("test_form")).toEqual({ "/draft/note": "half a thought" });
+  expect(countNow()).toEqual(none);
+  base.setLocked(true);
+  a2uiApp().rememberDraft("test_form", { note: "half a thought more" });
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(countNow()).toEqual(one);
 });
 
 it("does not say that all is written when A2UI typed_keep is locked, preserving /draft in memory (HIGH 2)", async () => {
@@ -352,7 +393,10 @@ it("drains late A2UI edits typed while another registered writer is pending befo
   const otherGate = new Promise<void>((resolve) => {
     releaseOther = resolve;
   });
-  const unregister = writesWhenAsked(() => otherGate);
+  const unregister = writesWhenAsked(
+    () => otherGate,
+    () => [],
+  );
   const page = await pageThatEnds();
   try {
     page.quits(25);
@@ -380,9 +424,12 @@ it("does not say that all is written when panel text is typed and lost after the
   await settle();
   const page = await pageThatEnds();
   const note = new HeldWords("note:vault", "note", () => "Note: Pier");
-  const forget = writesWhenAsked(() => {
-    note.rescue("# Pier", 1, true);
-  });
+  const forget = writesWhenAsked(
+    () => {
+      note.rescue("# Pier", 1, true);
+    },
+    () => [],
+  );
   let landed = () => {};
   vi.mocked(windowReportEdits).mockImplementationOnce(
     (report) =>

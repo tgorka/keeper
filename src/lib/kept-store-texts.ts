@@ -39,7 +39,9 @@ export function keepsTextsOf(forget: () => void): StoreTexts {
   const give = () => {
     for (const one of held.values()) rescue(one, true);
   };
-  writesWhenAsked(give);
+  writesWhenAsked(give, () =>
+    [...held].flatMap(([key, { words, version }]) => (words.isOnDisk(version) ? [] : [{ key }])),
+  );
   handsOver(give);
   keptTextsStore.subscribe((now, before) => {
     if (now.editors === before.editors || held.size === 0) return;
