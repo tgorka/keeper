@@ -1243,12 +1243,17 @@ function Stone({
 
   const focus = useKeptFocus(body, rows);
   const drilled = face.crumb !== undefined;
+  const asks = asksFor(face) && takeBack !== null && !drilled;
   const steers = face.acts.length > 0 || (!drilled && takeBack !== null);
   const [view, readView] = useScrolled(body);
   // While it asks, the acts stay in sight: whether something of the question is behind them now.
   const [covers, setCovers] = useState(false);
   const read = () => {
     readView();
+    if (!asks) {
+      setCovers(false);
+      return;
+    }
     const steer = body.current?.querySelector(".place-stone-asks > .place-stone-steer");
     const before = steer?.previousElementSibling?.getBoundingClientRect().bottom ?? 0;
     setCovers(steer != null && before > steer.getBoundingClientRect().top + 1);
@@ -1350,7 +1355,7 @@ function Stone({
           className={cn(
             "place-stone-body",
             drilled && "place-stone-body-drilled",
-            asksFor(face) && takeBack !== null && !drilled && "place-stone-asks",
+            asks && "place-stone-asks",
             fades(view),
           )}
           onScroll={read}

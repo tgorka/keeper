@@ -5,7 +5,8 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { listStore, readSidebarScroll } from "@/components/agents-inside/sidebar/list-state";
 import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { CommandDialog } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -638,5 +639,63 @@ describe("shared single-thread local observation in full-screen CompanionView (s
     await act(() => new Promise((done) => setTimeout(done, 40)));
     expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1);
     expect(lookupPendingPull("pr:tgorka/keeper#42")).toBeNull();
+  });
+
+  it("tracks sidebar scroll outside Zustand without waking store subscribers, preserves it across Alt+/ and Clear the search on an open panel, and resets on search input", async () => {
+    await draw();
+    await ready();
+    const scroller = list().querySelector<HTMLElement>(".overflow-y-auto") as HTMLElement;
+    expect(scroller).not.toBeNull();
+    expect(readSidebarScroll()).toBe(0);
+
+    // Rapid scroll events must not notify listStore subscribers on every pixel.
+    const notified = vi.fn();
+    const unsub = listStore.subscribe(notified);
+    try {
+      for (const top of [20, 60, 120, 180]) {
+        scroller.scrollTop = top;
+        fireEvent.scroll(scroller);
+      }
+      expect(notified).not.toHaveBeenCalled();
+      expect(readSidebarScroll()).toBe(180);
+
+      // Scrolling and immediately pressing Alt+/ while already on the tree (empty stack)
+      // must keep the scroll offset across folding and reopening the sidebar.
+      scroller.scrollTop = 260;
+      fireEvent.scroll(scroller);
+      fireEvent.keyDown(window, { key: "/", altKey: true });
+      expect(within(list()).getByRole("searchbox")).toHaveFocus();
+      fireEvent.keyDown(window, { key: "b", altKey: true });
+      expect(readSidebarScroll()).toBe(260);
+      fireEvent.keyDown(window, { key: "b", altKey: true });
+      const reopenedScroller = list().querySelector<HTMLElement>(".overflow-y-auto") as HTMLElement;
+      expect(reopenedScroller.scrollTop).toBe(260);
+
+      // Typing in search resets scroll to 0.
+      reopenedScroller.scrollTop = 320;
+      fireEvent.scroll(reopenedScroller);
+      const search = within(list()).getByRole("searchbox");
+      fireEvent.change(search, { target: { value: "tiles" } });
+      expect(readSidebarScroll()).toBe(0);
+
+      // Opening Working over an active search, scrolling, then clearing the search must keep
+      // the Working panel's scroll offset across folding and reopening via Conversations.
+      press(within(list()).getByRole("button", { name: /^Working\b/ }));
+      const panelScroller = list().querySelector<HTMLElement>(".overflow-y-auto") as HTMLElement;
+      panelScroller.scrollTop = 180;
+      fireEvent.scroll(panelScroller);
+      panelScroller.scrollTop = 260;
+      fireEvent.scroll(panelScroller);
+      press(within(list()).getByRole("button", { name: "Clear the search" }));
+      press(screen.getByRole("button", { name: "Conversations" }));
+      expect(screen.queryByRole("navigation", { name: "Conversations" })).toBeNull();
+      press(screen.getByRole("button", { name: "Conversations" }));
+      const restoredPanelScroller = list().querySelector<HTMLElement>(
+        ".overflow-y-auto",
+      ) as HTMLElement;
+      expect(restoredPanelScroller.scrollTop).toBe(260);
+    } finally {
+      unsub();
+    }
   });
 });

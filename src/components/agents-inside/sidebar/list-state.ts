@@ -46,7 +46,6 @@ export interface ListState {
   cursor: string | null;
   /** How many of an opened shelf the person asked for. */
   wanted: number;
-  scroll: number;
 }
 
 const START: ListState = {
@@ -57,17 +56,35 @@ const START: ListState = {
   open: {},
   cursor: null,
   wanted: 100,
-  scroll: 0,
+};
+
+/** Live sidebar scroll offset kept outside Zustand state so scrolling never wakes store subscribers. */
+let sidebarScroll = 0;
+export const readSidebarScroll = (): number => sidebarScroll;
+export const writeSidebarScroll = (top: number): void => {
+  sidebarScroll = top;
 };
 
 export const listStore = createStore<ListState>()(() => START);
 export const useList = <T>(select: (state: ListState) => T): T => useStore(listStore, select);
-export const resetListForTest = (): void => listStore.setState(START, true);
+export const resetListForTest = (): void => {
+  sidebarScroll = 0;
+  listStore.setState(START, true);
+};
 
-export const openPanel = (panel: Panel): void =>
-  listStore.setState(({ stack }) => ({ stack: [...stack, panel], scroll: 0 }));
+export const openPanel = (panel: Panel): void => {
+  sidebarScroll = 0;
+  listStore.setState(({ stack }) => ({ stack: [...stack, panel] }));
+};
 /** One list instead of whatever stood there. */
-export const showList = (panel: Panel): void => listStore.setState({ stack: [panel], scroll: 0 });
+export const showList = (panel: Panel): void => {
+  sidebarScroll = 0;
+  listStore.setState({ stack: [panel] });
+};
+export const setSearchQuery = (query: string): void => {
+  sidebarScroll = 0;
+  listStore.setState({ query, stack: [] });
+};
 export const closePanel = (): void =>
   listStore.setState(({ stack }) => ({ stack: stack.slice(0, -1) }));
 export const clearSearch = (): void => listStore.setState({ query: "", states: [], tags: [] });

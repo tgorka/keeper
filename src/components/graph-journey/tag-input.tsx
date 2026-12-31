@@ -128,22 +128,30 @@ export function TagInput({
       96,
       Math.min(POPOVER_MAX_H, (flip ? spaceAbove : spaceBelow) - POPOVER_GAP),
     );
-    setStyle(
-      flip
-        ? {
-            position: "fixed",
-            left: `${left}px`,
-            bottom: `${vh - rect.top + POPOVER_GAP}px`,
-            width: `${width}px`,
-            maxHeight: `${maxHeight}px`,
-          }
-        : {
-            position: "fixed",
-            left: `${left}px`,
-            top: `${rect.bottom + POPOVER_GAP}px`,
-            width: `${width}px`,
-            maxHeight: `${maxHeight}px`,
-          },
+    const next: CSSProperties = flip
+      ? {
+          position: "fixed",
+          left: `${left}px`,
+          bottom: `${vh - rect.top + POPOVER_GAP}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        }
+      : {
+          position: "fixed",
+          left: `${left}px`,
+          top: `${rect.bottom + POPOVER_GAP}px`,
+          width: `${width}px`,
+          maxHeight: `${maxHeight}px`,
+        };
+    setStyle((prev) =>
+      prev !== null &&
+      prev.left === next.left &&
+      prev.top === next.top &&
+      prev.bottom === next.bottom &&
+      prev.width === next.width &&
+      prev.maxHeight === next.maxHeight
+        ? prev
+        : next,
     );
   }, []);
 
@@ -158,8 +166,19 @@ export function TagInput({
     lastLayout.current = layoutSig;
     measure();
     const update = () => measure();
+    const onScroll = (event: Event) => {
+      // Scrolling inside the popover itself or an unrelated sibling pane cannot move the input.
+      if (
+        event.target instanceof Element &&
+        inputRef.current !== null &&
+        !event.target.contains(inputRef.current)
+      ) {
+        return;
+      }
+      measure();
+    };
     window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     const el = inputRef.current;
     const ro =
       typeof ResizeObserver === "undefined" || el === null
@@ -171,7 +190,7 @@ export function TagInput({
     }
     return () => {
       window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("scroll", onScroll, { capture: true });
       ro?.disconnect();
     };
   }, [open, measure, layoutSig]);

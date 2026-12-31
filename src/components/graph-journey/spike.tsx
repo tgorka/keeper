@@ -768,19 +768,32 @@ export function Spike({
     st.paint();
   }, [focus, scene]);
 
-  // Passive window mouse gaze tracking.
+  // Passive window mouse gaze tracking, coalesced to one layout read per animation frame.
   useEffect(() => {
-    const onMove = (ev: PointerEvent) => {
-      if (ambientRef.current !== "running" || ev.pointerType !== "mouse") return;
+    let moveFrame = 0;
+    let pending: { x: number; y: number } | null = null;
+    const flushMove = () => {
+      moveFrame = 0;
+      const pos = pending;
+      pending = null;
+      if (pos === null || ambientRef.current !== "running") return;
       const cat = catRef.current;
       if (cat === null) return;
       const r = cat.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) return;
-      engine.current.aimX = clamp((ev.clientX - r.left - r.width * 0.5) / (r.width * 4), -1, 1);
-      engine.current.aimY = clamp((ev.clientY - r.top - r.height * 0.25) / (r.height * 4), -1, 1);
+      engine.current.aimX = clamp((pos.x - r.left - r.width * 0.5) / (r.width * 4), -1, 1);
+      engine.current.aimY = clamp((pos.y - r.top - r.height * 0.25) / (r.height * 4), -1, 1);
       engine.current.wake();
     };
+    const onMove = (ev: PointerEvent) => {
+      if (ambientRef.current !== "running" || ev.pointerType !== "mouse") return;
+      pending = { x: ev.clientX, y: ev.clientY };
+      if (moveFrame === 0) moveFrame = requestAnimationFrame(flushMove);
+    };
     const onLeave = () => {
+      pending = null;
+      cancelAnimationFrame(moveFrame);
+      moveFrame = 0;
       engine.current.aimX = 0;
       engine.current.aimY = 0;
       engine.current.wake();
@@ -788,6 +801,7 @@ export function Spike({
     window.addEventListener("pointermove", onMove, { passive: true });
     window.addEventListener("pointerleave", onLeave);
     return () => {
+      cancelAnimationFrame(moveFrame);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerleave", onLeave);
     };

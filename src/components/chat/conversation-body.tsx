@@ -906,7 +906,7 @@ export function ConversationBody({
     const trackPin = () => {
       pinned = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
     };
-    el.addEventListener("scroll", trackPin);
+    el.addEventListener("scroll", trackPin, { passive: true });
     const observer = new ResizeObserver(() => {
       if (pinned) {
         el.scrollTop = el.scrollHeight;
