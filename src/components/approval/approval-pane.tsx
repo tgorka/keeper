@@ -19,6 +19,7 @@
  * What programs on this computer drafted stands above them, in {@link DraftedSection}
  * (D-53): kept apart, with everything a person should know of a text that is not theirs.
  */
+
 import {
   type MouseEvent as ReactMouseEvent,
   useCallback,
@@ -44,6 +45,7 @@ import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSwipeActions } from "@/hooks/use-swipe-actions";
 import { accountHueVar } from "@/lib/account-hue";
 import { readChord } from "@/lib/chord";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { formatDraftAge } from "@/lib/format-time";
 import type { ApprovalDraftVm } from "@/lib/ipc/client";
 import { useDraftedCount } from "@/lib/stores/proposed-drafts";
@@ -238,11 +240,13 @@ function ApprovalRow({
   onDiscard,
 }: ApprovalRowProps) {
   const [editValue, setEditValue] = useState(draft.body);
+  const of = JSON.stringify(["approval", draft.accountId, draft.roomId]);
+  useUnkeptFile(editing && editValue !== draft.body, of, "approval");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   /** The body the editor was opened on. */
   const [seed, setSeed] = useState(draft.body);
   const kept = useKeptField({
-    of: JSON.stringify(["approval", draft.accountId, draft.roomId]),
+    of,
     name: `Draft for ${draft.displayName} (${draft.accountUserId})`,
     account: draft.accountId,
     text: editing ? editValue : null,

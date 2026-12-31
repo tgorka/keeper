@@ -262,7 +262,10 @@ it("says that it is ready only once the notes and the texts are written", async 
   const { unmount } = renderHook(useCloseReport);
   await settle();
   let saved = () => {};
-  const forget = writesWhenAsked(() => new Promise<void>((done) => (saved = done)));
+  const forget = writesWhenAsked(
+    () => new Promise<void>((done) => (saved = done)),
+    () => [],
+  );
   await act(async () => write("w"));
   await settle();
   await act(async () => write("the last word"));
@@ -570,10 +573,13 @@ it("submits synchronously rescued dirty notes on Quitting within one shared dead
   await settle();
   const noteHeld = new HeldWords("note:v1", "n1", () => "Note: hung");
   // Simulate a dirty note writer whose save hangs forever, rescuing synchronously before its await.
-  const forget = writesWhenAsked(async () => {
-    noteHeld.rescue("hung note words", 1, true, "old");
-    await new Promise<void>(() => {});
-  });
+  const forget = writesWhenAsked(
+    async () => {
+      noteHeld.rescue("hung note words", 1, true, "old");
+      await new Promise<void>(() => {});
+    },
+    () => [],
+  );
 
   say({ kind: "quitting", page: 7, token: 15 });
   // Within 50 ms (nowhere near 3 s), the dirty note has ALREADY been submitted to Rust!
@@ -903,7 +909,7 @@ it("writes and tells whatever cannot be read, and says so until it can", async (
   await settle();
   expect(toast.error).toHaveBeenCalledWith(unread, expect.anything());
   const saved = vi.fn(async () => {});
-  const forget = writesWhenAsked(saved);
+  const forget = writesWhenAsked(saved, () => []);
   await act(async () => write("typed now"));
   say({ kind: "quitting", page: 7, token: 4 });
   await settle();
@@ -963,7 +969,10 @@ it("keeps the words of a note that takes none as keeper ends, until it has them"
   const { unmount } = renderHook(useCloseReport);
   await settle();
   const note = new HeldWords("note:vault", "note", () => "Note: Pier");
-  const forget = writesWhenAsked(async () => note.rescue("# Pier\nthe last word", 2, true));
+  const forget = writesWhenAsked(
+    async () => note.rescue("# Pier\nthe last word", 2, true),
+    () => [],
+  );
   say({ kind: "quitting", page: 7, token: 8 });
   await settle();
   const text = { name: "Note: Pier", text: "# Pier\nthe last word" };
@@ -985,10 +994,13 @@ it.each([
   const { unmount } = renderHook(useCloseReport);
   await settle();
   let answer: unknown = false;
-  const forget = writesWhenAsked(async () => {
-    if (answer instanceof Error) throw answer;
-    return answer;
-  });
+  const forget = writesWhenAsked(
+    async () => {
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+    () => [],
+  );
   say({ kind, page: 7, token: 31 });
   await settle();
   expect(windowEditsTold).toHaveBeenLastCalledWith(7, 31, false);
@@ -1009,10 +1021,13 @@ it("flushes with reason 'lock' on EditsWordVm::Locking and confirms or names fai
   await settle();
   const reasons: string[] = [];
   const note = new HeldWords("note:vault", "n-lock", () => "Note: Lock Draft");
-  const forget = writesWhenAsked((reason) => {
-    reasons.push(reason);
-    note.rescue("typed right before lock", 1, true, "old");
-  });
+  const forget = writesWhenAsked(
+    (reason) => {
+      reasons.push(reason);
+      note.rescue("typed right before lock", 1, true, "old");
+    },
+    () => [],
+  );
 
   // Case 1: Lock succeeds and confirms via windowEditsTold with confirmedIds.
   say({ kind: "locking", page: 7, token: 21 });
@@ -1320,12 +1335,15 @@ it("re-flushes debounced chat edits queued mid-IPC before confirming all = true 
   const { unmount } = renderHook(useCloseReport);
   await settle();
   let queuedChat: string | null = null;
-  const forget = writesWhenAsked(() => {
-    if (queuedChat === null) return;
-    const body = queuedChat;
-    queuedChat = null;
-    return saveDraft("a", "r-live", body, "Chat: Live");
-  });
+  const forget = writesWhenAsked(
+    () => {
+      if (queuedChat === null) return;
+      const body = queuedChat;
+      queuedChat = null;
+      return saveDraft("a", "r-live", body, "Chat: Live");
+    },
+    () => [],
+  );
 
   // Settle initial write first so the follow-up edit stays in the debounce window (untold)
   // and `locking` genuinely hits our paused `send` mock.
@@ -1365,7 +1383,7 @@ it.each([
   await settle();
   let answer = true;
   const writer = vi.fn(async () => answer);
-  const forget = writesWhenAsked(writer);
+  const forget = writesWhenAsked(writer, () => []);
   // Told by now, so that the next words are on their way when keeper asks.
   await act(async () => write("initial note"));
   await settle();
@@ -1407,7 +1425,10 @@ it("does not say that all is written where something came to nothing meanwhile, 
         resolveNote = () => done(okReport(report));
       }),
   );
-  const forget = writesWhenAsked(async () => true);
+  const forget = writesWhenAsked(
+    async () => true,
+    () => [],
+  );
   say({ kind: "locking", page: 7, token: 51 });
   await settle();
   // Begun and lost between two questions: whoever is asked again has nothing left to tell of it.
@@ -1428,12 +1449,15 @@ it("does not confirm all = true when a chat edit B is queued while lock flushes 
   await settle();
 
   let queuedChat: string | null = "chat A";
-  const forget = writesWhenAsked(() => {
-    if (queuedChat === null) return;
-    const body = queuedChat;
-    queuedChat = null;
-    return saveDraft("a", "r-race", body, "Chat: Race");
-  });
+  const forget = writesWhenAsked(
+    () => {
+      if (queuedChat === null) return;
+      const body = queuedChat;
+      queuedChat = null;
+      return saveDraft("a", "r-race", body, "Chat: Race");
+    },
+    () => [],
+  );
 
   let resolveA = () => {};
   let resolveB = () => {};

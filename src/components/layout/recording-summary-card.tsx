@@ -47,6 +47,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useKeptField } from "@/hooks/use-kept-field";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import type { RecordingSessionMetaVm, RecordingSummaryVm } from "@/lib/ipc/client";
 import {
@@ -424,12 +425,14 @@ export function RecordingSummaryCard({
   // compare to, and sending a write from an unread editor would save the empty
   // seed over whatever is really in the file.
   const detailsChanged = stored !== null && !sameDetails(details, detailsOf(stored));
+  const of = JSON.stringify(["recording", sessionFolder]);
+  useUnkeptFile(editing && (titleChanged || detailsChanged), of, "recording");
   // Nothing to send when neither half changed (an empty title field on an
   // untitled session is exactly that case), and nothing to send twice while a
   // save is in flight.
   const saveDisabled = saving || (!titleChanged && !detailsChanged);
   const kept = useKeptField({
-    of: JSON.stringify(["recording", sessionFolder]),
+    of,
     name: `Details of ${named ? `“${effectiveTitle}”` : "a recording"}`,
     text: editing ? metaText({ ...details, title: draft }) : null,
     base: metaText({

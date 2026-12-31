@@ -14,6 +14,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { workBegan } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
@@ -229,6 +230,10 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
   return <OpenPage key={key} {...props} />;
 }
 
+/** Who only looks around does nothing that could be lost. */
+const makesSomething = (gesture: SurfaceGesture | null): boolean =>
+  gesture !== null && gesture !== "pan" && gesture !== "zoom";
+
 function OpenPage(props: KeeperbookPageProps) {
   const { session, notebookName, account = "device", onClose, className, ref } = props;
   const { reading = false } = props;
@@ -315,16 +320,23 @@ function OpenPage(props: KeeperbookPageProps) {
   useEffect(() => steps.follow(), [steps]);
 
   const commitText = useRef<(() => void) | null>(null);
-  const { asked, stay, goAnyway, busyWith, putDown, leave, canLeave } = useLeaving(session, () =>
-    commitText.current?.(),
+  const { asked, stay, goAnyway, busyWith, isBusy, putDown, leave, canLeave } = useLeaving(
+    session,
+    () => commitText.current?.(),
   );
+  /** What the hand does now, if it does anything. */
+  const gestureNow = useRef<SurfaceGesture | null>(null);
   useEffect(
     () =>
-      inHand(() => {
-        surface.current?.finishGesture();
-        return putDown();
-      }),
-    [putDown],
+      inHand(
+        () => {
+          surface.current?.finishGesture();
+          return putDown();
+        },
+        () =>
+          makesSomething(gestureNow.current) || isBusy() ? [{ key: model, kind: "page" }] : [],
+      ),
+    [putDown, isBusy, model],
   );
   /** Counts what the person did by hand; what ends later may ask whether they have gone on. */
   const doings = useRef(0);
@@ -518,6 +530,7 @@ function OpenPage(props: KeeperbookPageProps) {
 
   /** What only this window has: ink its device refused to keep, a picture that is not stored yet. */
   const unkept = state.notice === "device_failed" || coming > 0;
+  useUnkeptFile(unkept, model, "page");
   const { onHolds } = props;
   useEffect(() => onHolds?.({ canLeave, unkept }), [onHolds, canLeave, unkept]);
   useEffect(() => () => onHolds?.(null), [onHolds]);
@@ -656,21 +669,18 @@ function OpenPage(props: KeeperbookPageProps) {
     },
     [root],
   );
-  const lastGesture = useRef<SurfaceGesture | null>(null);
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
       if (gesture !== null) {
-        // Who only looks around does nothing that could be lost.
-        if (gesture !== "pan" && gesture !== "zoom") workBegan();
+        if (makesSomething(gesture)) workBegan();
         doings.current += 1;
         closeMenu();
       }
       // The tools fold when something was done, not under it.
-      const last = lastGesture.current;
-      if (gesture === null && last !== null && last !== "pan" && last !== "zoom") {
+      if (gesture === null && makesSomething(gestureNow.current)) {
         setBoard((present) => (present === "open" ? "folded" : present));
       }
-      lastGesture.current = gesture;
+      gestureNow.current = gesture;
     },
     [closeMenu],
   );

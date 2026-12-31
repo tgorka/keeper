@@ -406,6 +406,44 @@ async fn a_session_that_is_being_put_away_keeps_its_slot() {
     crate::ipc::recording::refuse_a_second_session(None).expect("nothing recorded");
 }
 
+/// `keeper-cli app safe-to-close`: a recording is under way until its manifest, its note and
+/// its files are written, and a slot that a start holds is waited for by nobody.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn safe_to_close_sees_a_recording_until_all_of_it_is_written() {
+    use crate::ipc::recording_under_way;
+    assert_eq!(recording_under_way(&Mutex::new(None)), Some(false));
+    let slot = run_slot_in(RecordingUiState::Recording, None);
+    assert_eq!(recording_under_way(&slot), Some(true));
+
+    // It says that it is over; its driver writes the rest.
+    let slot = run_slot_in(RecordingUiState::Finalized, None);
+    assert_eq!(recording_under_way(&slot), Some(false));
+    let (writes, written) = tokio::sync::oneshot::channel::<()>();
+    let driver = crate::ipc::state::Driver::spawn(async move {
+        let _ = written.await;
+    });
+    slot_lock(&slot).as_mut().expect("a run").driver = driver.clone();
+    assert_eq!(recording_under_way(&slot), Some(true));
+    writes.send(()).expect("the manifest is written");
+    driver.ended().await;
+    assert_eq!(recording_under_way(&slot), Some(false));
+
+    // A thread of the recorder outlives the driver.
+    let writers = keeper_recorder::writers::Writers::default();
+    slot_lock(&slot).as_mut().expect("a run").writers = Some(writers.clone());
+    let writer = writers.begins();
+    assert_eq!(recording_under_way(&slot), Some(true));
+    drop(writer);
+    assert_eq!(recording_under_way(&slot), Some(false));
+
+    let starting = slot_lock(&slot);
+    let before = std::time::Instant::now();
+    assert_eq!(recording_under_way(&slot), None);
+    assert!(before.elapsed() < std::time::Duration::from_secs(1));
+    drop(starting);
+}
+
 /// A driver that hangs is ended, and that is an end like any other.
 #[tokio::test]
 async fn a_driver_that_is_aborted_has_ended() {

@@ -5,6 +5,7 @@
 import type { PlaceChoice, PlaceField } from "@/components/graph-journey/places/contract";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { KEPT } from "@/lib/field-marks";
+import { justStored } from "@/lib/work-at-close";
 
 /** Maximum inline input size in UTF-8 bytes (16 KiB, `keeper-hq/docs/jobs.md`). */
 export const WORKFLOW_INPUT_MAX_BYTES = 16_384;
@@ -246,7 +247,10 @@ export const EMPTY_START_DRAFT: WorkflowStartDraft = {
 
 /** The drafts the browser's store did not take: they are in this page alone. */
 const unwritten = new Set<string>();
-writesWhenAsked(() => unwritten.size === 0);
+writesWhenAsked(
+  () => unwritten.size === 0,
+  () => [...unwritten].map((key) => ({ key })),
+);
 
 function storageGet(key: string): string | null {
   try {
@@ -266,6 +270,7 @@ function storageSet(key: string, value: string): void {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.setItem(key, value);
       unwritten.delete(key);
+      justStored(key);
     }
   } catch {
     // Best-effort persistence.

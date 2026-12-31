@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 import type { GraphEditResultVm } from "@/lib/ipc/gen/GraphEditResultVm";
 import type { GraphEditVm } from "@/lib/ipc/gen/GraphEditVm";
 import type { GraphIntentVm } from "@/lib/ipc/gen/GraphIntentVm";
@@ -160,7 +161,10 @@ describe("the node panel", () => {
     it.each(
       FIELDS,
     )("has the %s again as it was, for this node alone", async (name, press, text) => {
-      leaveKeepingDrafts((await type(name, press, text)).unmount);
+      const editor = await type(name, press, text);
+      expect(editCounts().kinds).toContain("node");
+      leaveKeepingDrafts(editor.unmount);
+      expect(editCounts().files).toBe(1);
       (await open("N2")).unmount();
       const back = await open();
       expect(screen.getAllByRole("textbox", { name })[0]).toHaveValue(text);

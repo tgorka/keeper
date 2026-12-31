@@ -105,7 +105,8 @@ export function CommentsPanel({
   const noteRef = useRef(note);
   noteRef.current = note;
 
-  useUnkeptFile(composing && note.trim() !== "", `comment-draft:${fileLink}`, "comments");
+  const draftKey = `comment-draft:${fileLink}`;
+  useUnkeptFile(composing && note.trim() !== "", draftKey, "comments");
 
   // Loosen any unfinished composer draft when switching files or unmounting the comments panel.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset holder when the commented file changes.
@@ -153,6 +154,8 @@ export function CommentsPanel({
       "comments:draft",
       fileLink,
       () => `Comment draft on ${fileName}`,
+      fileLink,
+      draftKey,
     );
     const rescued =
       activeSelection !== null

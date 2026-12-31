@@ -7,6 +7,7 @@ import { FileText, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useKeptField } from "@/hooks/use-kept-field";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { type CoreOutput, coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
@@ -66,13 +67,18 @@ export function CreateRoomForm({
   const [title, setTitle] = useState(untitled);
   const [selectedInvites, setSelectedInvites] = useState<string[]>([]);
   const [openingMessage, setOpeningMessage] = useState("");
+  const [titleKey, messageKey] = ["title", "message"].map((part) =>
+    JSON.stringify(["new room", target?.server, target?.domain, entryId, part]),
+  );
+  // Blanks alone are nothing, as in `use-kept-field.ts`.
+  useUnkeptFile(title !== untitled && (title + untitled).trim() !== "", titleKey, "room");
+  useUnkeptFile(openingMessage.trim() !== "", messageKey, "room");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const where = `New room in ${target?.domain ?? "keeper"}`;
-  const kept = ["new room", target?.server, target?.domain, entryId];
   const keptTitle = useKeptField(
     {
-      of: JSON.stringify([...kept, "title"]),
+      of: titleKey,
       goesAlong: true,
       name: `${where}: title`,
       text: title,
@@ -82,7 +88,7 @@ export function CreateRoomForm({
   );
   const keptMessage = useKeptField(
     {
-      of: JSON.stringify([...kept, "message"]),
+      of: messageKey,
       goesAlong: true,
       name: `${where}: opening message`,
       text: openingMessage,

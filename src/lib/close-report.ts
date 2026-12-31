@@ -12,7 +12,7 @@
  * takes twice as it takes it once.
  */
 import { toast } from "sonner";
-import { editCounts, followEdits } from "@/lib/close-edits";
+import { countNow, editCounts, followEdits } from "@/lib/close-edits";
 import {
   chatDraftRevision,
   draftsWritten,
@@ -27,6 +27,7 @@ import { followTyping, handOver } from "@/lib/hand-over";
 import {
   journeyClose,
   windowClaimText,
+  windowEditsCounted,
   windowEditsLook,
   windowEditsOpen,
   windowEditsTold,
@@ -262,6 +263,11 @@ export function startCloseReport(): CloseReport {
     if (said.kind === "look") {
       turnTo(said.turn);
       return await look();
+    }
+    if (said.kind === "count") {
+      // Counted in this very task, and nothing is written or begun for it.
+      const { files, drafts } = countNow();
+      return await windowEditsCounted(said.page, said.token, turnNow(), files, drafts);
     }
     const reason = said.kind === "locking" ? "lock" : "quit";
     const lostBefore = lostWorkRevision();

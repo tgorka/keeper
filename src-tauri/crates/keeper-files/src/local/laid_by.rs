@@ -1076,6 +1076,98 @@ pub(crate) fn queues_under(state: &Path) -> Result<Vec<PathBuf>, FilesError> {
     Ok(queues)
 }
 
+/// Every laid-by domain folder under the files state folder `state`, refusing symlinks.
+/// Returns `Ok(Vec::new())` when `laid-by/` does not exist.
+fn laid_dirs_under(state: &Path) -> Result<Vec<PathBuf>, FilesError> {
+    let laid_root = state.join(LAID_BY);
+    match std::fs::symlink_metadata(&laid_root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(FilesError::Storage(
+                "laid by: laid-by root is not a real directory".to_owned(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(error)),
+    }
+    let entries = match std::fs::read_dir(&laid_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(error)),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let ft = entry.file_type().map_err(failed)?;
+        if ft.is_symlink() {
+            return Err(FilesError::Storage(
+                "laid by: domain entry is a symlink".to_owned(),
+            ));
+        }
+        if ft.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
+/// Waiting (unlanded) put request ids still sitting in `laid-by/` under `state`.
+/// Strictly read-only, never follows symlinks, fails closed on unreadable or symlinked entries.
+pub(crate) fn waiting_requests_under(state: &Path) -> Result<Vec<String>, FilesError> {
+    let mut ids = Vec::new();
+    for dir in laid_dirs_under(state)? {
+        let queue = Queue::new(Layout::under(&dir).queue_file);
+        for put in queue.load_raw_nofollow()? {
+            if !put.landed {
+                ids.push(put.request_id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Live draft and conflict-copy files still sitting in `laid-by/` under `state`.
+/// Strictly read-only, never follows symlinks, fails closed on unreadable or symlinked entries.
+pub(crate) fn waiting_draft_count_under(state: &Path) -> Result<usize, FilesError> {
+    let mut count = 0;
+    for dir in laid_dirs_under(state)? {
+        let drafts_dir = Layout::under(&dir).live_drafts_dir();
+        match std::fs::symlink_metadata(&drafts_dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(FilesError::Storage(
+                    "laid by: live-drafts is not a real directory".to_owned(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(failed(error)),
+        }
+        let entries = match std::fs::read_dir(&drafts_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(failed(error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(failed)?;
+            let ft = entry.file_type().map_err(failed)?;
+            if ft.is_symlink() {
+                return Err(FilesError::Storage(
+                    "laid by: draft entry is a symlink".to_owned(),
+                ));
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            let plain = name.strip_suffix(keeper_ports::sealed::SEALED_ENDING);
+            let (_, ending) = plain.unwrap_or(&name).rsplit_once('.').unwrap_or_default();
+            count += usize::from(ending == "json" || ending == crate::LIVE_COPY_ENDING);
+        }
+    }
+    Ok(count)
+}
+
 /// Where `path` lies below keeper's own places inside `base` (`cache/`, `live-drafts/`, or a
 /// queue `*.handoff` sidecar), if it does. Another file — such as one a person chose to upload,
 /// even if a test placed it beside the state folder — stays where it is.

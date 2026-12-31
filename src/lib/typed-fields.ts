@@ -100,7 +100,8 @@ export function followTypedFields(): () => void {
   document.addEventListener("focusin", onFocus, true);
   document.addEventListener("focusout", onFocus, true);
   document.addEventListener("input", onInput, true);
-  const forget = writesWhenAsked(isAllAnswered);
+  // `countNow` asks {@link unansweredFields} itself.
+  const forget = writesWhenAsked(isAllAnswered, () => []);
   return () => {
     document.removeEventListener("focusin", onFocus, true);
     document.removeEventListener("focusout", onFocus, true);

@@ -10,7 +10,12 @@ import { logFailure } from "@/lib/failure";
 import * as core from "@/lib/ipc/client";
 import type { FailedDraftVm } from "@/lib/ipc/gen/FailedDraftVm";
 import { type Turn, turnNow } from "@/lib/kept-texts";
-import { askEveryWriter, begunWorkRevision, type FlushReason } from "@/lib/work-at-close";
+import {
+  askEveryWriter,
+  begunWorkRevision,
+  type FlushReason,
+  saysWhatItHolds,
+} from "@/lib/work-at-close";
 
 /** Who else has something to write as keeper closes stands in `work-at-close`, which knows nothing of drafts. */
 export {
@@ -82,6 +87,10 @@ const failedFollowers = new Set<() => void>();
 let queuedChatRevision = 0;
 let startedChatRevision = 0;
 const keyOf = (accountId: string, roomId: string) => `${accountId}\u0000${roomId}`;
+/** What a chat's draft is counted as, before its write is asked for and until Rust has it. */
+export const chatDraftKey = (accountId: string, roomId: string) =>
+  `chat:${keyOf(accountId, roomId)}`;
+saysWhatItHolds(() => [...chats.keys(), ...failed.keys()].map((key) => ({ key: `chat:${key}` })));
 const defaultChatLabel = (roomId: string) => `Chat draft (${roomId})`;
 
 /** Record that a composer queued a new debounced draft awaiting flush. */

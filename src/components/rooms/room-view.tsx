@@ -61,7 +61,9 @@ import {
   isRoomDraftKept,
   placeHandoverInRoomDraft,
   readRoomDraft,
+  roomDraftHere,
   roomDraftKey,
+  unkeptRoomDrafts,
   writeRoomDraft,
 } from "./room-draft-storage";
 import { ambiguousDisplayNames, extractMentionIds } from "./room-mentions";
@@ -234,7 +236,13 @@ export const RoomView = forwardRef<RoomViewHandle, RoomViewProps>(function RoomV
   }, [draftHandover, view, handOverDraft, roomId]);
 
   useEffect(
-    () => writesWhenAsked(() => isRoomDraftKept(targetKeyRef.current, draftRef.current)),
+    () =>
+      writesWhenAsked(
+        () =>
+          isRoomDraftKept(targetKeyRef.current, draftRef.current) &&
+          unkeptRoomDrafts().length === 0,
+        () => roomDraftHere(targetKeyRef.current, draftRef.current),
+      ),
     [],
   );
   const updateDraft = useCallback(

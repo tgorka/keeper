@@ -15,11 +15,12 @@
 import { useEffect, useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { threadDraftsChanged } from "@/lib/close-edits";
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { sayFailure } from "@/lib/failure";
 import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
-import { accountLeft } from "@/lib/kept-between";
+import { accountLeft, threadText } from "@/lib/kept-between";
 import { keptTextsStore } from "@/lib/kept-texts";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
 import { replyPreviewOf } from "@/lib/stores/composer";
@@ -139,6 +140,7 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
     for (const key of [...waiting.keys()].filter(its)) {
       waiting.delete(key);
     }
+    reportThreads();
     accountLeft(accountId);
     set((state) => {
       const rooms = new Map([...state.rooms].filter(([key]) => !its(key)));
@@ -148,6 +150,7 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
   clear: () => {
     holders.clear();
     waiting.clear();
+    reportThreads();
     signedOut.clear();
     set({ rooms: new Map<string, readonly HeldSendVm[]>(), silent: new Set<string>() });
   },
@@ -178,8 +181,24 @@ interface GivenBack {
   files?: number;
 }
 
-// The files are in this page alone; what was written waits in `kept-between.ts` as well.
-writesWhenAsked(() => [...waiting.values()].flat().every(({ files = 0 }) => files === 0));
+/** What the text of a place is kept as. */
+function textOf(place: string): string {
+  // Neither an account's id nor a room's has a space.
+  const [accountId, roomId, ...thread] = place.split(" ");
+  return threadText(accountId, roomId, thread.length === 0 ? null : thread.join(" "));
+}
+
+// The files are in this page alone, and so is a line that an Undo or a refused send gave back; what was written waits in
+// `kept-between.ts` as well.
+writesWhenAsked(
+  () => [...waiting.values()].flat().every(({ files = 0 }) => files === 0),
+  () =>
+    [...waiting].flatMap(([place, given]) =>
+      given.some(({ files = 0, isTyped }) => files > 0 || isTyped !== true)
+        ? [{ key: textOf(place), kind: "thread" as const }]
+        : [],
+    ),
+);
 keptTextsStore.subscribe((now, before) => {
   if (now.editors === before.editors) return;
   // Somebody else works here: what was typed before them is kept for whoever typed it, and waits for nobody.
@@ -188,16 +207,19 @@ keptTextsStore.subscribe((now, before) => {
     if (others.length === 0) waiting.delete(key);
     else waiting.set(key, others);
   }
+  reportThreads();
 });
 
-/** Each open thread's word whether something stands there that is not sent. */
-const threads = new Set<() => boolean>();
+/** Each open thread's word whether something stands there that is not sent, and what its text is kept as. */
+const threads = new Map<() => boolean, () => string>();
 
-/** `unsent` answers for an open thread until the answer is called: its text is no draft of the room's. */
-export function answersForThread(unsent: () => boolean): () => void {
-  threads.add(unsent);
+/** `unsent` answers for an open thread until the answer is called: its text, kept as `of`, is no draft of the room's. */
+export function answersForThread(unsent: () => boolean, of: () => string): () => void {
+  threads.set(unsent, of);
+  reportThreads();
   return () => {
     threads.delete(unsent);
+    reportThreads();
   };
 }
 
@@ -206,7 +228,18 @@ export function answersForThread(unsent: () => boolean): () => void {
  * again: it goes with the page (D-53).
  */
 export function waitsHere(): boolean {
-  return waiting.size > 0 || [...threads].some((unsent) => unsent());
+  return waitingTexts().length > 0;
+}
+
+/** What waits for a place, and what stands in an open thread, by what its text is kept as. */
+function waitingTexts(): string[] {
+  const open = [...threads].flatMap(([unsent, of]) => (unsent() ? [of()] : []));
+  return [...new Set([...[...waiting.keys()].map(textOf), ...open])];
+}
+
+/** Open and put-aside thread composers share one source of truth with the quit question. */
+export function reportThreads() {
+  threadDraftsChanged(waitingTexts());
 }
 
 /** Each shown conversation's take of the restores waiting for its room. */
@@ -354,6 +387,7 @@ function giveBack(
     return;
   }
   waiting.set(key, [...(waiting.get(key) ?? []), given]);
+  reportThreads();
   for (const drain of [...drains]) {
     drain();
   }
@@ -400,6 +434,7 @@ export function keepUnsent(
   const rest = (shown: RestoreStores) => shown.attachments.getState().addMany(files);
   const given = { line: text, rest, isTyped: true, files: files.length };
   waiting.set(key, [...(waiting.get(key) ?? []), given]);
+  reportThreads();
 }
 
 /**
@@ -431,6 +466,7 @@ export function useHeldRestores(
       }
       waiting.delete(key);
       putBack(accountId, roomId, restores, stores);
+      reportThreads();
     };
     drain();
     drains.add(drain);

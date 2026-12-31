@@ -40,13 +40,16 @@ import {
   BO,
   begins,
   core,
+  countsUntilWritten,
   ends,
+  isOverAtOnce,
   keeper,
   kept,
   MOMENTS,
   Page,
   pauses,
   settled,
+  total,
   type,
 } from "./answer-rig";
 
@@ -57,6 +60,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   windowEditsOpen: vi.fn(),
   windowEditsLook: vi.fn(),
   windowEditsTold: vi.fn(async () => {}),
+  windowEditsCounted: vi.fn(async () => {}),
   windowReportEdits: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
   listPendingDrafts: vi.fn(async () => []),
@@ -241,7 +245,11 @@ const EDITORS: (Editor & { typed: string })[] = [
   {
     place: "a new room's opening message",
     draw: () => (
-      <CreateRoomForm domains={[{ server: "s", domain: "harbor" }]} onCreated={vi.fn()} />
+      <Closes>
+        {(close) => (
+          <CreateRoomForm domains={[{ server: "s", domain: "harbor" }]} onCreated={close} />
+        )}
+      </Closes>
     ),
     field: () => screen.getByRole("textbox", { name: "Opening message" }),
     typed: WORDS,
@@ -254,7 +262,11 @@ const EDITORS: (Editor & { typed: string })[] = [
   {
     place: "a new room's title",
     draw: () => (
-      <CreateRoomForm domains={[{ server: "s", domain: "harbor" }]} onCreated={vi.fn()} />
+      <Closes>
+        {(close) => (
+          <CreateRoomForm domains={[{ server: "s", domain: "harbor" }]} onCreated={close} />
+        )}
+      </Closes>
     ),
     field: () => screen.getByRole("textbox", { name: "Room title" }),
     typed: LINE,
@@ -473,6 +485,20 @@ describe.each(EDITORS)("$place", ({
     type(it, `${typed}!`);
     expect(await asked(kind)).toBe(true);
     expect(kept()).toEqual([[name, `${text}!`]]);
+  });
+
+  it("counts from the key until the disk has it, and no longer", async () => {
+    const it = await open();
+    await countsUntilWritten((more) => type(it, `${typed}${more}`));
+    end(it);
+    await settled();
+    expect(await total()).toBe(0);
+  });
+
+  it("counts no more once it was saved, sent or given up while its write is under way", async () => {
+    const it = await open();
+    type(it, typed);
+    await isOverAtOnce(() => end(it));
   });
 
   it("is not called kept where the disk takes nothing, and stays where it is", async () => {

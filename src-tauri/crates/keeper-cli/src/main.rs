@@ -34,12 +34,14 @@
 //! `6` keeper's data needs recovery before opening. `2`, `3` and `6` will
 //! never succeed on plain retry, `1` or `5` might (after unlocking for `5`),
 //! `4` has nothing to alert about. Each module says which of its answers earns
-//! which code.
+//! which code; `app safe-to-close` alone has `10` to `15` besides ([`close`]).
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod accounts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod app_start;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod close;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod compose;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -353,6 +355,13 @@ fn linked_verb(args: &[std::ffi::OsString]) -> Option<grammar::Verb> {
 /// verb on a named data directory reads it in-process, whatever listens.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
+    // The close check only asks a running keeper, also with `--state`: it claims no
+    // directory, starts nothing and dials once.
+    if scan.first.as_deref() == Some(keeper_app_api::MODULE) && !scan.help {
+        if let Some(code) = close::run(args, scan.state.as_deref(), printer).await {
+            return code;
+        }
+    }
     if let Some(state) = scan.state.as_deref().filter(|_| !scan.help) {
         if linked_verb(args).is_some_and(|v| KEPT_READS.contains(&v.id.as_str())) {
             // I2 / INV-2: if a daemon socket exists on `state`, query its

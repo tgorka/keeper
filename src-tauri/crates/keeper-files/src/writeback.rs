@@ -44,7 +44,7 @@
 //! directory would merge. What stays on this device by its place — a session's
 //! `workspace/`, the drive's `temp` — is left where it is and named nowhere.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -217,6 +217,27 @@ impl WriteBackProblem {
         }
     }
 
+    /// Whether keeper still has something to send of it by itself. The others stay as they
+    /// are until a person does something, whether keeper runs or not.
+    fn is_unsent(self) -> bool {
+        match self {
+            Self::ChangedWhileUploading
+            | Self::WaitingForNetwork
+            | Self::Failed
+            | Self::AfterASave => true,
+            Self::Unspellable
+            | Self::CaseCollision
+            | Self::NameRefused
+            | Self::MovedAsNew
+            | Self::KeptOnDisk
+            | Self::Unlistable
+            | Self::OpenUnknown
+            | Self::KeptLocally
+            | Self::HeldDeleted
+            | Self::MovedElsewhere => false,
+        }
+    }
+
     /// Whether it is a save that goes by itself later, and nothing is wrong with it.
     #[must_use]
     pub fn waits(self) -> bool {
@@ -282,6 +303,21 @@ pub struct WriteBackVm {
     /// Drive-relative paths of the conflict copies live in the drive, from
     /// the manifest: a copy deleted on any device leaves every device's list.
     pub conflicts: Vec<String>,
+    /// Deletions the last pass could not send, at least. The card has no line for them: only
+    /// whoever asks what this device still owes counts them ([`Self::unsent`]).
+    #[serde(skip)]
+    #[ts(skip)]
+    pub undeleted: usize,
+    /// The places whose save waited in the queue as the pass ended, each with the request it
+    /// waits by: whoever counts the queue has those already ([`Self::unsent`]).
+    #[serde(skip)]
+    #[ts(skip)]
+    pub queued: Vec<(String, String)>,
+    /// The folder is here, and the last pass could not look through all of it: what the rest
+    /// owes nobody knows ([`Self::unsent`]). It is not said of a folder that is not here.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub unlooked: bool,
 }
 
 impl WriteBackVm {
@@ -295,7 +331,35 @@ impl WriteBackVm {
             settling: Vec::new(),
             uploading: None,
             conflicts: Vec::new(),
+            undeleted: 0,
+            queued: Vec::new(),
+            unlooked: false,
         }
+    }
+
+    /// How many places of the folder have a change that is not sent and that is in no queue,
+    /// as the last pass found them; `None` where it could not look through all of it. `is_queued` says of a request whether it waits there still:
+    /// a save that has gone from the queue since, however it went, is counted here until the
+    /// next pass has looked. A file on the disk that waits behind a queued version of itself is
+    /// a change of its own.
+    #[must_use]
+    pub fn unsent(&self, is_queued: impl Fn(&str) -> bool) -> Option<usize> {
+        if self.unlooked {
+            return None;
+        }
+        let waits = |line: &WriteBackProblemVm| {
+            let mut queued = self.queued.iter();
+            queued.any(|(path, request)| *path == line.path && is_queued(request))
+        };
+        let unsent = self.problems.iter().filter(|line| {
+            line.problem == WriteBackProblem::AfterASave
+                || (line.problem.is_unsent() && !waits(line))
+        });
+        let places: BTreeSet<&String> = unsent
+            .map(|line| &line.path)
+            .chain(&self.settling)
+            .collect();
+        Some(places.len() + self.undeleted)
     }
 }
 
@@ -318,6 +382,15 @@ pub struct DriveWriteBack {
     pub problems: Vec<WriteBackProblemVm>,
     /// Conflict copies live in the drive, by path (119.3).
     pub conflicts: Vec<String>,
+    /// Deletions that were not sent ([`WriteBackVm::undeleted`]).
+    #[serde(skip)]
+    pub undeleted: usize,
+    /// [`WriteBackVm::queued`].
+    #[serde(skip)]
+    pub queued: Vec<(String, String)>,
+    /// [`WriteBackVm::unlooked`].
+    #[serde(skip)]
+    pub unlooked: bool,
 }
 
 /// What one pass did.
@@ -2418,6 +2491,7 @@ impl Files {
                 }
             }
             whole &= !scan.disk.incomplete;
+            scan.report.unlooked = scan.disk.incomplete;
             scans.push(scan);
         }
         // What is missing elsewhere may have been moved into one that is still looked at.
@@ -2565,6 +2639,11 @@ impl Files {
                 }
             }
         }
+        for (drive, rel, request) in self.queued_places()? {
+            if let Some(scan) = scans.iter_mut().find(|scan| scan.drive == drive) {
+                scan.report.queued.push((rel, request));
+            }
+        }
         // A file deleted elsewhere that stays because keeper cannot tell
         // whether it is open is named while it does (as a release names it).
         for (drive, rel) in held {
@@ -2611,9 +2690,11 @@ impl Files {
         for (drive, warning) in looked_at {
             let mut card = WriteBackVm::empty(&self.at.domain, &drive);
             card.warning = warning;
+            card.unlooked = true;
             cards.insert(drive.clone(), card);
             report.drives.push(DriveWriteBack {
                 drive,
+                unlooked: true,
                 ..DriveWriteBack::default()
             });
         }
@@ -2627,20 +2708,24 @@ impl Files {
                 }
                 .to_owned(),
             );
-            cards.insert(drive.clone(), card);
+            card.unlooked = matches!(why, Unbound::Shut | Unbound::Unopened);
             report.drives.push(DriveWriteBack {
-                drive,
+                drive: drive.clone(),
                 paused: true,
+                unlooked: card.unlooked,
                 ..DriveWriteBack::default()
             });
+            cards.insert(drive, card);
         }
         for (drive, list_state) in held_list {
             let mut card = WriteBackVm::empty(&self.at.domain, &drive);
             card.warning = Some(list_warning(list_state).to_owned());
+            card.unlooked = true;
             cards.insert(drive.clone(), card);
             report.drives.push(DriveWriteBack {
                 drive,
                 paused: true,
+                unlooked: true,
                 ..DriveWriteBack::default()
             });
         }
@@ -2649,8 +2734,10 @@ impl Files {
             if list_state != FileListState::Whole {
                 let mut card = WriteBackVm::empty(&self.at.domain, &scan.drive);
                 card.warning = Some(list_warning(list_state).to_owned());
+                card.unlooked = true;
                 cards.insert(scan.drive.clone(), card);
                 scan.report.paused = true;
+                scan.report.unlooked = true;
                 report.drives.push(scan.report);
                 continue;
             }
@@ -2660,6 +2747,9 @@ impl Files {
             card.problems.clone_from(&scan.report.problems);
             card.settling.clone_from(&scan.report.settling);
             card.conflicts.clone_from(&scan.report.conflicts);
+            card.undeleted = scan.report.undeleted;
+            card.queued.clone_from(&scan.report.queued);
+            card.unlooked = scan.report.unlooked;
             cards.insert(scan.drive.clone(), card);
             report.drives.push(scan.report);
         }
@@ -5394,6 +5484,9 @@ impl Files {
             .collect();
         let wanted: HashSet<Identity> = ids_of.iter().flatten().copied().collect();
         let Some(skipped) = held_where_skipped(scans, &wanted, &mut holding.found) else {
+            for scan in scans.iter_mut() {
+                scan.report.undeleted = scan.vanished.len();
+            }
             return Ok(());
         };
         #[cfg(test)]
@@ -5430,6 +5523,7 @@ impl Files {
             }
             maybe_inside.extend(inside);
             if let Some(scan) = scans.get_mut(*index) {
+                scan.report.unlooked = true;
                 if !scan.report.problems.iter().any(|line| {
                     line.path == blind.rel && line.problem == WriteBackProblem::Unlistable
                 }) {
@@ -5473,6 +5567,7 @@ impl Files {
                     continue;
                 }
                 if maybe_inside.contains(id) {
+                    scan.report.unlooked = true;
                     continue;
                 }
                 let Some(entry) = self
@@ -5543,6 +5638,7 @@ impl Files {
                     ops.push((delete_op(&dir), rel, None));
                 }
             }
+            let mut owed = ops.len();
             for batch in ops.chunks(CHANGE_LIMIT) {
                 #[cfg(test)]
                 if let Some(hook) = &self.seam.before_delete {
@@ -5565,6 +5661,7 @@ impl Files {
                 match self.send_change(batch.iter().map(|(op, _, _)| op.clone()).collect())? {
                     ChangeSent::Accepted => {
                         *stirred = true;
+                        owed -= batch.len();
                         for (op, path, id) in batch {
                             self.local.forget_seen(op.id())?;
                             self.local.delete_row(op.id())?;
@@ -5572,9 +5669,13 @@ impl Files {
                             gone.extend(*id);
                         }
                     }
-                    ChangeSent::Looking(_) | ChangeSent::Waiting => return Ok(()),
+                    ChangeSent::Looking(_) | ChangeSent::Waiting => {
+                        scan.report.undeleted = owed;
+                        return Ok(());
+                    }
                     ChangeSent::Failed(error) => {
                         tracing::warn!(%error, "files: a delete was refused");
+                        scan.report.undeleted = owed;
                         return Ok(());
                     }
                 }

@@ -19,6 +19,7 @@ import { announcedElsewhere, announcedRejection, Composer } from "@/components/c
 import { Button } from "@/components/ui/button";
 import { BAR_CLASS, useBarFold } from "@/hooks/use-bar-fold";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useSessionDraft } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import { formatMessageTime } from "@/lib/format-time";
 import {
@@ -52,6 +53,7 @@ import {
   createConversationStores,
 } from "@/lib/stores/conversation-stores";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { saysWhatItHolds } from "@/lib/work-at-close";
 
 /**
  * Whether a native file drop at `at` (the page's own points, as wry hands over on macOS and Linux)
@@ -120,13 +122,17 @@ export function SessionView({
   const { database, sessionId } = target;
   const draftKey = JSON.stringify(["session", database, sessionId]);
   const written = useRef("");
+  const reportDraft = useSessionDraft(draftKey);
   // While one is on its way it is not unsaved: had again, it could be sent twice.
   const sending = useRef(0);
   const whileSending = async <T,>(send: Promise<T>): Promise<T> => {
     sending.current += 1;
+    // In this page alone until it is through, also where this view is closed meanwhile.
+    const isThrough = saysWhatItHolds(() => [{ key: draftKey }]);
     try {
       return await send;
     } finally {
+      isThrough();
       sending.current -= 1;
     }
   };
@@ -168,6 +174,7 @@ export function SessionView({
       draftWords.current = kept.words;
       draftVersion.current = kept.version;
       written.current = kept.text;
+      reportDraft(kept.text !== "");
       stores.composer.getState().restore(database, sessionId, kept.text);
     }
     return () => {
@@ -848,6 +855,8 @@ export function SessionView({
                 onDraftChange={(body) => {
                   if (body === written.current) return;
                   written.current = body;
+                  // Blanks alone are nothing, as where they are kept.
+                  reportDraft(body.trim() !== "");
                   if (body.trim() !== "") {
                     const holder = ensureDraftWords();
                     draftVersion.current += 1;

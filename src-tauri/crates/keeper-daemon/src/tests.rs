@@ -847,6 +847,14 @@ pub(crate) mod desktop_tests {
     }
 
     impl Shell for Windowed {
+        fn close_facts(&self) -> crate::shell::WindowFacts {
+            crate::shell::WindowFacts {
+                unsaved_files: u32::try_from(self.0.lock().expect("asked").len()).ok(),
+                transcription: Some(true),
+                uploads: Some(3),
+                ..Default::default()
+            }
+        }
         fn hq(&self) -> Option<Arc<Hq>> {
             None
         }
@@ -903,7 +911,20 @@ pub(crate) mod desktop_tests {
                 .await
                 .expect("connects");
             let link = "keeper://view/journey".to_owned();
+            let check = || client.call("app.safe_to_close", json!({}), CallOptions::default());
+            if has_window {
+                assert_eq!(
+                    check().await.expect("embedded")["blocks"]["unsaved_files"],
+                    0
+                );
+            }
             let answer = client.open_window(Some(link.clone())).await;
+            if has_window {
+                let facts = check().await.expect("embedded");
+                assert_eq!(facts["blocks"]["unsaved_files"], 1);
+                assert_eq!(facts["status"], "blocked");
+                assert_eq!(facts["blocks"]["uploads"], 3);
+            }
             let was_asked = std::mem::take(&mut *asked.lock().expect("asked"));
             if has_window {
                 assert_eq!(answer.expect("opens"), json!({"window": "focused"}));

@@ -26,9 +26,13 @@ use crate::tests_replicas::{directory_synced, keeperd_holding_seeded};
 use crate::window::Bounds;
 
 /// keeper's window: it hosts nothing keeperd relays in these tests.
-struct Window;
+struct Window(Box<dyn Fn() -> crate::shell::WindowFacts + Send + Sync>);
 
 impl RelayHost for Window {
+    fn close_facts(&self) -> crate::shell::WindowFacts {
+        (self.0)()
+    }
+
     fn relayed_call(&self, _: Relayed, _: String, _: Value) -> BoxFuture<'static, Reply> {
         Box::pin(async { Err(crate::shell::window_closed()) })
     }
@@ -62,11 +66,15 @@ async fn attached(report: AttachReport) -> (tempfile::TempDir, Headless, String,
 
 /// The window attached to `headless` over a real pair.
 pub(crate) async fn attach(headless: &Headless, report: AttachReport) -> ShellChannel {
+    attach_window(headless, report, Window(Box::new(Default::default))).await
+}
+
+async fn attach_window(headless: &Headless, report: AttachReport, window: Window) -> ShellChannel {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let digest = crate::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
     let (keeperd, channel) = tokio::join!(
         headless.attach_shell(theirs),
-        ShellChannel::connect(ours, &digest, report, Arc::new(Window))
+        ShellChannel::connect(ours, &digest, report, Arc::new(window))
     );
     keeperd.expect("keeperd attached the window");
     channel.expect("the window attached")
@@ -1769,6 +1777,471 @@ async fn drive_settings_streams_through_keeperd_and_beats_chosen_daemon_settings
     );
 
     drop(channel);
+    drop(headless.stop().await);
+}
+
+/// Soon after its start keeper knows of the sound device, and has tried to look at the
+/// folders of a domain that no server links here: from then on as if it had.
+async fn has_looked(headless: &Headless) -> bool {
+    eventually(Duration::from_secs(5), || {
+        let drives = headless.drives();
+        crate::device_source::here().is_some() && drives.pretend_once_a_look_failed("tgdrive")
+    })
+    .await
+}
+
+/// The folders of a domain whose server answered are looked at, and nothing waits in them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_knows_the_folders_of_a_linked_domain() {
+    use crate::test_support::{seed_a_drive, Discovers};
+    let (dir, headless, _) =
+        crate::tests_replicas::keeperd_holding_routed(seed_a_drive, Discovers::open()).await;
+    let drives = Arc::clone(headless.drives());
+    let looked = || drives.unsent("tgdrive", &std::collections::BTreeSet::new()) == Some(0);
+    assert!(eventually(Duration::from_secs(10), looked).await);
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let answer = wire
+        .call("app.safe_to_close", json!({}), door(Door::Cli))
+        .await
+        .unwrap();
+    assert_eq!(answer["waits"][0]["folders"], 0, "{answer}");
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+/// Before the server has answered once since the start keeper opens no file of the domain,
+/// and does not know what waits in its folders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_cannot_tell_before_the_first_look_at_the_folders() {
+    let (dir, headless, _) = keeperd_holding_seeded(&[], with_an_agent).await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    let drives = Arc::clone(headless.drives());
+    // Not that there are cards: that somebody looked, and could not.
+    let tried = || drives.has_failed("tgdrive");
+    assert!(eventually(Duration::from_secs(5), tried).await);
+    let answer = check().await.unwrap();
+    assert_eq!(answer["status"], "unknown", "{answer}");
+    assert!(answer["waits"][0]["folders"].is_null(), "{answer}");
+    assert!(has_looked(&headless).await);
+    assert_eq!(check().await.unwrap()["status"], "safe");
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
+    use crate::shell::WindowFacts;
+    use std::fs;
+
+    let mut replica = std::path::PathBuf::new();
+    let (dir, headless, _) =
+        keeperd_holding_seeded(&[("wire.domains", "[]"), ("wire.web", "on")], |path| {
+            with_an_agent(path);
+            replica = path.to_owned();
+        })
+        .await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    assert!(has_looked(&headless).await);
+    let absent = check().await.unwrap();
+    assert_eq!(absent["status"], "safe", "{absent}");
+    assert!(!dir.path().join("shell.lock").exists());
+    assert_eq!(absent["blocks"]["recording"], false);
+    assert_eq!(absent["blocks"]["unsaved_files"], 0);
+    let lock = keeper_wire_api::DataLock::acquire_shell(dir.path(), "window").unwrap();
+    let held = check().await.unwrap();
+    assert_eq!(held["status"], "unknown");
+    assert!(held["blocks"]["recording"].is_null());
+    drop(lock);
+    let path = dir.path().join("shell.lock");
+    assert_eq!(check().await.unwrap()["status"], "safe");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "window\n");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(check().await.unwrap()["status"], "unknown");
+    fs::remove_dir(&path).unwrap();
+    for d in [Door::Cli, Door::Mcp, Door::Web] {
+        let capabilities = wire
+            .call("app.capabilities", json!({}), door(d))
+            .await
+            .unwrap();
+        // Not to the CLI's door either, which reaches it: an older client there ends with 0
+        // whatever it is answered.
+        assert!(!capabilities["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["id"] == "app.safe_to_close"));
+        let answer = wire.call("app.safe_to_close", json!({}), door(d)).await;
+        match answer {
+            Ok(_) => assert_eq!(d, Door::Cli),
+            Err(refused) => {
+                assert_ne!(d, Door::Cli);
+                assert_eq!(refused.code, Code::NotFound);
+            }
+        }
+        let catalogue = wire
+            .describe(Describe {
+                door: Some(d),
+                detail: Some(Detail::Concise),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!catalogue
+            .operations
+            .iter()
+            .any(|op| op.id == "app.safe_to_close"));
+    }
+    assert!(!headless.link().attached());
+
+    // A device run alone is conclusive even with the window detached.
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = dir.path().join("fetch");
+    fs::write(&program, "#!/bin/sh\nsleep 2\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        dir.path().join(crate::device_source::FILE),
+        json!({
+            "version":1, "name":"private", "source":"private", "every_minutes":30,
+            "program":program, "device":dir.path().join("test-device"), "drive":dir.path(),
+            "recordings":"recordings", "page":"private.md"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let source = crate::device_source::here().unwrap();
+    assert_eq!(source.sync_now().await, None);
+    let fetching = check().await.unwrap();
+    assert_eq!(fetching["blocks"]["device_fetch"], true);
+    assert_eq!(fetching["status"], "blocked");
+    assert!(eventually(Duration::from_secs(10), || !source.fetching()).await);
+
+    let facts = Arc::new(std::sync::Mutex::new(WindowFacts {
+        recording: Some(false),
+        transcription: Some(false),
+        unsaved_drafts: Some(0),
+        uploads: None,
+        unsaved_files: Some(0),
+    }));
+    let channel = attach_window(
+        &headless,
+        report(),
+        Window(Box::new({
+            let facts = Arc::clone(&facts);
+            move || *facts.lock().unwrap()
+        })),
+    )
+    .await;
+    let idle = check().await.unwrap();
+    assert_eq!(
+        idle,
+        json!({
+            "status":"safe",
+            "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,
+                "unsaved_drafts":0,"transcription":false,"uploads":0},
+            "waits":[{"files":0,"folders":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]
+        })
+    );
+    let ticket = headless
+        .window_host()
+        .uploads()
+        .register("private")
+        .unwrap();
+    let upload = check().await.unwrap();
+    assert_eq!(upload["blocks"]["uploads"], 1);
+    assert_eq!(upload["status"], "blocked");
+    drop(ticket);
+    facts.lock().unwrap().transcription = Some(true);
+    assert_eq!(check().await.unwrap()["status"], "blocked");
+    facts.lock().unwrap().transcription = Some(false);
+    facts.lock().unwrap().unsaved_drafts = Some(1);
+    assert_eq!(check().await.unwrap()["status"], "blocked");
+    facts.lock().unwrap().unsaved_drafts = Some(0);
+    facts.lock().unwrap().recording = Some(true);
+    let recording = check().await.unwrap();
+    assert_eq!(recording["status"], "blocked");
+    assert_eq!(recording["blocks"]["recording"], true);
+    *facts.lock().unwrap() = WindowFacts {
+        recording: Some(false),
+        transcription: Some(false),
+        unsaved_drafts: Some(0),
+        uploads: None,
+        unsaved_files: Some(2),
+    };
+    let edits = check().await.unwrap();
+    assert_eq!(edits["status"], "blocked");
+    assert_eq!(edits["blocks"]["unsaved_files"], 2);
+    facts.lock().unwrap().unsaved_files = Some(0);
+
+    // The real owner's outbox, with no server to take the new session.
+    call(
+        &channel,
+        "agent_session_new",
+        json!({"database":"tgdrive","agent_actor":"nixie",
+        "body":"private session","pick":null}),
+    )
+    .await
+    .unwrap();
+    let outbox: u32 = rusqlite::Connection::open(&replica)
+        .unwrap()
+        .query_row("SELECT count(*) FROM _syncular_outbox", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(outbox > 0);
+
+    let files = replica.with_extension("files");
+    let drafts = files.join("live-drafts");
+    fs::create_dir_all(&drafts).unwrap();
+    fs::write(drafts.join("private.json"), "private draft").unwrap();
+    fs::write(drafts.join("private.tmp"), "in progress").unwrap();
+    fs::write(drafts.join("private.lock"), "").unwrap();
+    fs::write(drafts.join("sealed.json.kseal"), "sealed draft").unwrap();
+    // Words that were set aside wait for their drive.
+    fs::write(drafts.join("sealed.copy.kseal"), "sealed words").unwrap();
+    fs::write(drafts.join("aside.words"), "private words").unwrap();
+    let puts = keeper_files::Layout::under(&files).queue_file;
+    fs::write(
+        &puts,
+        json!([{"request_id":"put","drive":"private",
+        "op":{"op":"create","entry_id":"entry","parent_id":"root","name":"private"},
+        "content_id":"id","size":1,"mtime_ms":null,"body":null}])
+        .to_string(),
+    )
+    .unwrap();
+    let jobs = replica.with_extension("jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    let commands: Vec<_> = ["queued", "sent", "accepted", "refused"]
+        .iter()
+        .map(|state| {
+            json!({"request_id":state,"descriptor":"jobs.submit","job_id":"private","params":{},
+            "state":state,"queued_at_ms":0})
+        })
+        .collect();
+    fs::write(
+        jobs.join(keeper_jobs::QUEUE_FILE),
+        json!({"commands":commands}).to_string(),
+    )
+    .unwrap();
+
+    let graph = keeper_graph::queue::beside(&replica, "ana");
+    drop(
+        keeper_graph::queue::GraphQueue::open(
+            &graph,
+            keeper_graph::queue::Binding {
+                server: crate::test_support::TEST_SERVER.into(),
+                domain: "tgdrive".into(),
+                actor: "ana".into(),
+                client: "dev1".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let db = rusqlite::Connection::open(&graph).unwrap();
+    for state in ["suspended", "accepted"] {
+        db.execute("INSERT INTO graph_intents
+            (request_id,server,domain,actor,client,descriptor,version,request_digest,state,enqueued_at,updated_at)
+            VALUES (?1,'private','tgdrive','ana','dev1','private',1,'private',?1,1,1)", [state]).unwrap();
+    }
+    drop(db);
+    // What the check reads, by name and content. The replica is its owner's.
+    let beside = || {
+        let mut files = std::collections::BTreeMap::new();
+        let mut folders = vec![replica.parent().unwrap().to_owned()];
+        while let Some(folder) = folders.pop() {
+            for item in fs::read_dir(folder).unwrap() {
+                let path = item.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if !path.to_string_lossy().contains(".sqlite") {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        files
+    };
+    let before = beside();
+    let waiting = check().await.unwrap();
+    assert_eq!(
+        waiting,
+        json!({
+            "status":"blocked",
+            "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,
+                "unsaved_drafts":0,"transcription":false,"uploads":0},
+            "waits":[{"files":1,"folders":0,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":3}]
+        })
+    );
+    let after = beside();
+    let names = |files: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>| {
+        files.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(names(&after), names(&before), "asking makes no file");
+    assert!(after == before, "asking changes no file");
+    fs::write(&puts, "unreadable").unwrap();
+    let partial = check().await.unwrap();
+    assert_eq!(partial["status"], "blocked");
+    assert!(partial["waits"][0]["files"].is_null());
+    assert_eq!(partial["waits"][0]["jobs"], 2);
+    facts.lock().unwrap().recording = Some(true);
+    assert_eq!(check().await.unwrap()["blocks"]["recording"], true);
+    drop(channel);
+    assert!(eventually(Duration::from_secs(2), || !headless.link().attached()).await);
+    assert_eq!(check().await.unwrap()["blocks"]["recording"], false);
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+/// A queue that waits, or one that cannot be read, with nothing else in the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_is_not_safe_over_a_queue_that_waits_or_cannot_be_read() {
+    use keeper_files::queue::{Again, Pending};
+    let mut replica = std::path::PathBuf::new();
+    let (dir, headless, _) = keeperd_holding_seeded(&[], |path| {
+        with_an_agent(path);
+        replica = path.to_owned();
+    })
+    .await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    assert!(has_looked(&headless).await);
+    assert_eq!(check().await.unwrap()["status"], "safe");
+
+    let files = replica.with_extension("files");
+    std::fs::create_dir_all(&files).unwrap();
+    let queue = keeper_files::Layout::under(&files).queue_file;
+    // Sent, and nobody said what became of it: there is no more of it on the disk.
+    let unanswered: Pending = serde_json::from_value(json!({
+        "request_id":"put","drive":"private",
+        "op":{"op":"create","entry_id":"entry","parent_id":"root","name":"private"},
+        "content_id":"id","size":1,"mtime_ms":null,"body":null}))
+    .unwrap();
+    let landed = Pending {
+        landed: true,
+        ..unanswered.clone()
+    };
+    let refused = Pending {
+        refused: Some("name taken".into()),
+        ..unanswered.clone()
+    };
+    // Refused without a decision: not asked again for the next hour.
+    let pauses = Pending {
+        again: Some(Again {
+            code: "sync.validator_error".into(),
+            times: 9,
+            since_ms: 0,
+            at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            unsent: true,
+        }),
+        ..unanswered.clone()
+    };
+    for (case, puts, status, files) in [
+        ("unanswered", vec![&unanswered], "blocked", 1),
+        ("refused", vec![&refused], "blocked", 1),
+        ("pauses", vec![&pauses], "blocked", 1),
+        ("the server has it", vec![&landed], "safe", 0),
+        (
+            "all of them",
+            vec![&landed, &pauses, &refused, &unanswered],
+            "blocked",
+            3,
+        ),
+    ] {
+        std::fs::write(&queue, serde_json::to_vec(&puts).unwrap()).unwrap();
+        let answer = check().await.unwrap();
+        assert_eq!(answer["status"], status, "{case}");
+        assert_eq!(answer["waits"][0]["files"], files, "{case}");
+    }
+    std::fs::write(&queue, "cut off in the mid").unwrap();
+    assert_eq!(check().await.unwrap()["status"], "unknown");
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_keeps_an_unmounted_domain_unknown() {
+    let dir = crate::tests_replicas::private_dir();
+    let server = keeper_ports::server::ServerUrl::parse(crate::test_support::TEST_SERVER)
+        .unwrap()
+        .unwrap();
+    keeper_hq_client::databases::Authorization::listed(
+        vec!["tgdrive".into(), "unmounted".into()],
+        &[],
+    )
+    .save(dir.path(), &server)
+    .unwrap();
+    let hq = crate::tests::desktop_tests::holding_tgdrive(dir.path()).await;
+    let headless = crate::test_support::keeperd_over(dir.path(), hq, &[]).await;
+    let facts = crate::shell::WindowFacts {
+        recording: Some(false),
+        transcription: Some(false),
+        unsaved_drafts: Some(0),
+        uploads: None,
+        unsaved_files: Some(0),
+    };
+    let channel = attach_window(&headless, report(), Window(Box::new(move || facts))).await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    assert!(has_looked(&headless).await);
+    let answer = wire
+        .call("app.safe_to_close", json!({}), door(Door::Cli))
+        .await
+        .unwrap();
+    assert_eq!(answer["status"], "unknown", "{answer}");
+    assert_eq!(
+        answer["waits"],
+        json!([
+            {"files":0,"folders":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0},
+            {"files":null,"folders":null,"graph":null,"jobs":null,"outbox":null,"live_drafts":null}
+        ])
+    );
+    drop(channel);
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_to_close_bounds_a_silent_window_without_stalling_its_reader() {
+    let (dir, headless, _) = keeperd_holding_seeded(&[], with_an_agent).await;
+    let (started, mut reading) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let window = Window(Box::new(move || {
+        started.send(()).unwrap();
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        crate::shell::WindowFacts {
+            recording: Some(true),
+            ..Default::default()
+        }
+    }));
+    let channel = attach_window(&headless, report(), window).await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let before = tokio::time::Instant::now();
+    let query = wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    let (answer, ()) = tokio::join!(query, async {
+        tokio::time::timeout(Duration::from_secs(2), reading.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(800),
+            headless.link().open_window(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    });
+    let elapsed = before.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(950) && elapsed < Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    let answer = answer.unwrap();
+    assert_eq!(answer["status"], "unknown");
+    assert!(answer["blocks"]["recording"].is_null());
+    release.send(()).unwrap();
+    drop(channel);
+    wire.close().await;
     drop(headless.stop().await);
 }
 

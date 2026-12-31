@@ -125,6 +125,14 @@ export async function asked(kind: "quitting" | "locking", page = PAGE) {
   await waitFor(() => expect(ipc.windowEditsTold).toHaveBeenCalled());
   return vi.mocked(ipc.windowEditsTold).mock.lastCall?.[2];
 }
+/** Ask the page as `keeper-cli app safe-to-close` does: what it has at this moment that is not safe on this disk. */
+export async function counted() {
+  vi.mocked(ipc.windowEditsCounted).mockClear();
+  await act(async () => keeper.say({ kind: "count", page: 7, token: 2 }));
+  const [page, token, turn, files, drafts] = vi.mocked(ipc.windowEditsCounted).mock.lastCall ?? [];
+  expect([page, token, turn]).toEqual([7, 2, keeper.turn]);
+  return { files, drafts };
+}
 export const kept = () => onDisk().map(({ text: { name, text } }) => [name, text]);
 
 /** Time goes on by `ms`: more than the pause after which what was typed is written. */
@@ -170,6 +178,54 @@ export async function at(
   await pauses(2_000);
   stop();
   return offered;
+}
+
+/** How many texts and files this page has that are not safe on this disk. */
+export async function total(): Promise<number> {
+  const { files = 0, drafts = 0 } = await counted();
+  return files + drafts;
+}
+/** The writes that wait for the disk land there. */
+export async function land() {
+  const late = keeper.waits ?? [];
+  keeper.waits = null;
+  for (const take of late) take();
+  await settled();
+}
+/** Words count from the key until the disk has them, and no longer: `write` types some, others each time. */
+export async function countsUntilWritten(write: (more: string) => void) {
+  expect(await total(), "nothing was typed").toBe(0);
+  // Before the first word: that of a file is handed over at once.
+  keeper.waits = [];
+  write("");
+  expect(await total(), "typed and not written yet").toBe(1);
+  await pauses();
+  expect(keeper.waits.length).toBeGreaterThan(0);
+  expect(await total(), "the write is under way").toBe(1);
+  await land();
+  expect(await total(), "written").toBe(0);
+  write("!");
+  expect(await total(), "typed on since it was written").toBe(1);
+  keeper.isFull = true;
+  await pauses(2_000);
+  expect(await total(), "the disk refused it").toBe(1);
+  keeper.isFull = false;
+  await pauses(6_000);
+  expect(await total(), "written after all").toBe(0);
+}
+/** What was typed is over by `leave`, while its write is under way: it counts no more, and does not come back with the write. */
+export async function isOverAtOnce(leave: () => unknown) {
+  keeper.waits = [];
+  await pauses();
+  expect(keeper.waits.length).toBeGreaterThan(0);
+  expect(await total()).toBe(1);
+  await leave();
+  await settled();
+  expect(await total(), "settled").toBe(0);
+  await land();
+  await pauses(2_000);
+  expect(await total()).toBe(0);
+  expect(kept()).toEqual([]);
 }
 
 /** `localStorage` as a browser has it; Node's own is not there without a file. It outlives a page. */

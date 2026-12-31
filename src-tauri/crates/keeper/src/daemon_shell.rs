@@ -10,6 +10,26 @@ use keeper_core_adapter::notes::NotesVaults;
 use keeper_files::Files;
 use keeper_hq_client::Hq;
 
+/// How long a window's page may take to say what it has. keeperd, and this process's own close check,
+/// give the whole answer one second.
+const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// What closing this window would cut or lose, for keeperd's close check and this process's own.
+/// Asked off the windows' thread, which has to carry the pages' answers meanwhile.
+pub(crate) fn window_facts(app: &tauri::AppHandle) -> keeper_daemon::shell::WindowFacts {
+    use tauri::Manager as _;
+    let state = app.try_state::<crate::ipc::AppState>();
+    let windows = app.webview_windows();
+    let unsaved = crate::close_work::totals(windows.keys().map(String::as_str), ANSWERS_WITHIN);
+    keeper_daemon::shell::WindowFacts {
+        recording: state.and_then(|state| crate::ipc::recording_under_way(&state.recording_run)),
+        unsaved_files: unsaved.map(|held| held.files),
+        unsaved_drafts: unsaved.map(|held| held.drafts),
+        transcription: Some(crate::transcribe_ipc::requested()),
+        uploads: Some(crate::files_organise_ipc::uploads_here()),
+    }
+}
+
 /// The shell's ports.
 pub(crate) struct ShellPorts;
 
@@ -53,6 +73,20 @@ impl keeper_daemon::Shell for ShellPorts {
 
     fn vaults(&self) -> Arc<dyn NotesVaults> {
         Arc::new(crate::module_ports::ShellVaults)
+    }
+
+    fn close_facts(&self) -> keeper_daemon::shell::WindowFacts {
+        crate::module_ports::app()
+            .map(window_facts)
+            .unwrap_or_default()
+    }
+
+    fn folder_changes(
+        &self,
+        domain: &str,
+        queued: &std::collections::BTreeSet<String>,
+    ) -> Option<u32> {
+        crate::files_ipc::unsent_in_folders(domain, queued)
     }
 
     fn window(&self) -> Option<Arc<dyn keeper_daemon::Launcher>> {

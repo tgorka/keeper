@@ -1211,10 +1211,17 @@ fn an_offline_delete_of_a_pinned_file_survives_the_reconnect_round() {
 
     a.replica.set_online(false);
     fs::remove_file(a.path("Docs/gone.txt")).expect("deleted offline");
-    let _ = settle(&a, &mut wb);
+    let reports = settle(&a, &mut wb);
+    // It is in no queue and on no line of the card, and whoever asks whether keeper may be
+    // closed has to hear of it.
+    assert!(problems(&reports, DRIVE).is_empty());
+    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
+    assert!(a.files.pending().expect("queue").is_empty());
+    assert_eq!(owes(&wb), Some(1));
     a.replica.set_online(true);
     let _ = a.files.on_round().expect("round");
     let _ = settle(&a, &mut wb);
+    assert_eq!(owes(&wb), Some(0));
     assert!(
         !a.path("Docs/gone.txt").exists(),
         "the deleted file came back"
@@ -1223,6 +1230,120 @@ fn an_offline_delete_of_a_pinned_file_survives_the_reconnect_round() {
         world.server.entry(&gone).expect("gone").lifecycle,
         Lifecycle::Deleted
     );
+}
+
+/// A file moved while the server is away is in no queue either: its card owes it.
+#[test]
+fn an_offline_move_is_owed_until_the_server_has_it() {
+    let world = World::new();
+    let docs = world.server.mkdir("owner", &world.root, "Docs");
+    let moved = world.file(&docs, "a.txt", b"moved");
+    let a = device(&world);
+    a.files.pin(&at("Docs"), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
+    assert_eq!(owes(&wb), Some(0));
+
+    a.replica.set_online(false);
+    fs::rename(a.path("Docs/a.txt"), a.path("Docs/b.txt")).expect("moved offline");
+    let _ = settle(&a, &mut wb);
+    assert!(a.files.pending().expect("queue").is_empty());
+    assert!(owes(&wb) > Some(0));
+
+    a.replica.set_online(true);
+    let _ = a.files.on_round().expect("round");
+    let _ = settle(&a, &mut wb);
+    assert_eq!(owes(&wb), Some(0));
+    assert_eq!(world.server.entry(&moved).expect("moved").name, "b.txt");
+}
+
+/// A file changed while the server is away waits in the queue, and the card names it too. Whoever
+/// counts both has it once, and has it still where it went from the queue before the next pass.
+#[test]
+fn a_queued_save_is_owed_once() {
+    let world = World::new();
+    let docs = world.server.mkdir("owner", &world.root, "Docs");
+    let _ = world.file(&docs, "a.txt", b"as it was");
+    let a = device(&world);
+    a.files.pin(&at("Docs"), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    a.replica.set_online(false);
+    fs::write(a.path("Docs/a.txt"), b"changed offline").expect("changed");
+    let _ = settle(&a, &mut wb);
+    let queued = a.files.pending().expect("queue");
+    assert_eq!(queued.len(), 1);
+    let card = wb.card(DRIVE).expect("card");
+    assert_eq!(card.problems.len(), 1, "{:?}", card.problems);
+    let is_queued = |request: &str| queued.iter().any(|put| put.request_id == request);
+    assert_eq!(card.unsent(is_queued), Some(0));
+    assert_eq!(card.unsent(|_| false), Some(1));
+
+    a.replica.set_online(true);
+    let _ = a.files.on_round().expect("round");
+    let _ = settle(&a, &mut wb);
+    assert!(a.files.pending().expect("queue").is_empty());
+    assert_eq!(wb.card(DRIVE).expect("card").unsent(|_| false), Some(0));
+}
+
+/// What a folder owes that does not list nobody knows, until it does. A folder that is not here
+/// owes nothing: closing keeper takes nothing from it.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_does_not_list_owes_what_nobody_knows() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let docs = world.server.mkdir("owner", &world.root, "Docs");
+    let _ = world.file(&docs, "a.txt", b"as it was");
+    let a = device(&world);
+    a.files.pin(&at("Docs"), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let owes = |wb: &WriteBack| wb.card(DRIVE).expect("card").unsent(|_| true);
+    assert_eq!(owes(&wb), Some(0));
+
+    let shut = |wb: &mut WriteBack, rel: &str| {
+        let mode = |mode| fs::set_permissions(a.path(rel), fs::Permissions::from_mode(mode));
+        mode(0o000).expect("shut");
+        let ran = a.files.write_back(wb);
+        mode(0o755).expect("open again");
+        ran.expect("the pass itself runs");
+        wb.card(DRIVE).expect("card")
+    };
+    let card = shut(&mut wb, "Docs");
+    assert_eq!(card.unsent(|_| true), None);
+    // The person reads which folder it is.
+    let line = card.problems.iter().find(|line| line.path == "Docs");
+    let line = line.expect("it is named");
+    assert_eq!(line.problem, WriteBackProblem::Unlistable);
+    let _ = settle(&a, &mut wb);
+    assert_eq!(owes(&wb), Some(0));
+    assert!(wb.card(DRIVE).expect("card").problems.is_empty());
+
+    // The drive's own folder: it is here, and nobody says that its disk is not.
+    let card = shut(&mut wb, "");
+    assert_eq!(card.unsent(|_| true), None);
+    assert_eq!(card.warning.as_deref(), Some(SHUT_SENTENCE));
+    let _ = settle(&a, &mut wb);
+    assert_eq!(owes(&wb), Some(0));
+
+    let (folder, elsewhere) = (a.folder.path(), TempDir::new().expect("elsewhere"));
+    let away = elsewhere.path().join("away");
+    fs::rename(folder, &away).expect("its disk is taken out");
+    let ran = a.files.write_back(&mut wb);
+    fs::rename(&away, folder).expect("and put back");
+    ran.expect("the pass itself runs");
+    let card = wb.card(DRIVE).expect("card");
+    assert_eq!(card.warning.as_deref(), Some(PAUSED_SENTENCE));
+    assert_eq!(owes(&wb), Some(0));
+
+    // The person keeps that drive here no more: what was not known of it goes with its card.
+    assert_eq!(shut(&mut wb, "Docs").unsent(|_| true), None);
+    a.files.local_store().unbind_folder(DRIVE).expect("unbound");
+    a.files.write_back(&mut wb).expect("the pass itself runs");
+    assert!(wb.card(DRIVE).is_none());
 }
 
 #[test]
@@ -2519,6 +2640,56 @@ fn a_file_moved_into_an_unlistable_excluded_folder_is_kept_and_named() {
     assert!(
         problems(&reports, DRIVE).contains(&("moved.txt".to_owned(), WriteBackProblem::KeptOnDisk))
     );
+}
+
+/// When deletion analysis discovers an inaccessible excluded folder whose change time moved,
+/// the drive's `WriteBackVm` must be marked `unlooked` so `unsent()` returns `None` (unknown)
+/// rather than reporting zero folder changes while a missing file is held back.
+#[test]
+fn a_late_unlistable_excluded_folder_marks_the_card_unlooked() {
+    let world = World::new();
+    let moved = world.file(&world.root, "moved.txt", b"moved");
+    let a = device(&world);
+    fs::create_dir(a.path(".Trashes")).expect("trashes");
+    chmod(&a.path(".Trashes"), 0o333);
+    fetch_all(&a, &["moved.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    let before = wb.card(DRIVE).expect("card before move");
+    assert!(!before.unlooked);
+    assert_eq!(before.unsent(|_| true), Some(0));
+
+    fs::rename(a.path("moved.txt"), a.path(".Trashes/moved.txt")).expect("move in");
+    for _ in 0..3 {
+        let _ = settle(&a, &mut wb);
+    }
+    let held = !deleted(&world, &moved);
+    let card = wb.card(DRIVE).expect("card while unlistable");
+    chmod(&a.path(".Trashes"), 0o755);
+
+    assert!(held, "a file that may be inside is not deleted");
+    assert!(
+        card.problems
+            .iter()
+            .any(|line| line.path == ".Trashes" && line.problem == WriteBackProblem::Unlistable),
+        "the unlistable excluded folder is named on the card: {:?}",
+        card.problems
+    );
+    assert!(
+        card.unlooked,
+        "late unlistable excluded folder must mark WriteBackVm::unlooked"
+    );
+    assert_eq!(
+        card.unsent(|_| true),
+        None,
+        "safe-to-close must see unknown (`None`), not zero, while an unlistable folder holds a missing file"
+    );
+
+    let _ = settle(&a, &mut wb);
+    let after = wb.card(DRIVE).expect("card after chmod");
+    assert!(!after.unlooked);
+    assert_eq!(after.unsent(|_| true), Some(0));
 }
 
 /// A freed inode taken at once by a new excluded file of the same size is

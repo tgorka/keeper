@@ -143,6 +143,14 @@ pub(crate) fn end_whole_for_quit() {
 static WRITE_BACK_CARDS: LazyLock<Mutex<HashMap<String, Cards>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The domains whose folders were looked through to the end, the last time too: their cards are
+/// as things are.
+static LOOKED: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Mutex::default);
+
+fn looked() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    LOOKED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn write_back_cards() -> std::sync::MutexGuard<'static, HashMap<String, Cards>> {
     WRITE_BACK_CARDS
         .lock()
@@ -164,6 +172,27 @@ pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> 
     let cards = write_back_cards().get(domain).cloned()?;
     let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
     cards.get(drive).cloned()
+}
+
+/// How many places in the folders of `domain`'s drives have a change that is not sent, as this
+/// process' own write-back found them; `None` until it has looked through them once to the end,
+/// and after a pass that failed: the cards are as the one before it found things. Nor is it known
+/// where the folder of a drive is here and could not be looked through.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// A save that waits in the queue by a request of `queued` is counted there, and not here.
+pub(crate) fn unsent_in_folders(
+    domain: &str,
+    queued: &std::collections::BTreeSet<String>,
+) -> Option<u32> {
+    if !looked().contains(domain) {
+        return None;
+    }
+    let cards = write_back_cards().get(domain).cloned()?;
+    let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+    let owed = cards
+        .values()
+        .map(|card| card.unsent(|request| queued.contains(request)));
+    u32::try_from(owed.sum::<Option<usize>>()?).ok()
 }
 
 fn refusal(message: String) -> IpcError {
@@ -645,7 +674,29 @@ pub fn spawn_write_back_driver() -> bool {
                     domains.retain(|name, _| names.contains(name));
                     keep_cards_of(&names);
                     for domain in names {
-                        write_back_domain(&signal, &hq, &domain, &mut domains);
+                        write_back_domain(
+                            &signal,
+                            &domain,
+                            &mut domains,
+                            |wb| {
+                                let link = hq.domain_link(&domain);
+                                let there = link.is_some_and(|link| {
+                                    link.source.replica.state().link == LinkState::Connected
+                                });
+                                // The look after a stop needs more: an up-to-date list of the drive.
+                                there
+                                    && (!wb.is_looking()
+                                        || crate::files_readonly_ipc::open(&hq, &domain, true)
+                                            .is_ok_and(|files| {
+                                                files.may_look_on().unwrap_or(false)
+                                            }))
+                            },
+                            |wb| {
+                                let files = crate::files_readonly_ipc::open(&hq, &domain, true)?;
+                                let ran = files.write_back(wb).map_err(|error| error.to_string());
+                                ran.map(|_| ())
+                            },
+                        );
                     }
                 } else {
                     domains.clear();
@@ -704,15 +755,20 @@ pub(crate) fn keep_cards_of(names: &[String]) {
 
 /// From now on what `wb` finds in `domain` is on its drives' cards.
 pub(crate) fn track_cards(domain: &str, wb: &WriteBack) {
+    // Empty cards of one that came, or came back: nobody has looked yet.
+    looked().remove(domain);
     write_back_cards().insert(domain.to_owned(), wb.cards());
 }
 
+/// `look` goes through the domain's folders once; `server_there` says whether the server is
+/// reachable (and ready for any post-stop look still under way).
 #[cfg_attr(not(desktop), allow(dead_code))]
 fn write_back_domain(
     signal: &WriteBackSignal,
-    hq: &Arc<Hq>,
     domain: &str,
     domains: &mut HashMap<String, (WriteBack, Option<Instant>)>,
+    server_there: impl Fn(&WriteBack) -> bool,
+    look: impl Fn(&mut WriteBack) -> Result<(), String>,
 ) {
     let (wb, last) = domains.entry(domain.to_owned()).or_insert_with(|| {
         let wb = WriteBack::new();
@@ -720,13 +776,7 @@ fn write_back_domain(
         (wb, None)
     });
     let now_ms = now_epoch_ms();
-    let link = hq.domain_link(domain);
-    let there = link.is_some_and(|link| link.source.replica.state().link == LinkState::Connected);
-    // The look after a stop needs more: an up-to-date list of the drive.
-    let there = there
-        && (!wb.is_looking()
-            || crate::files_readonly_ipc::open(hq, domain, true)
-                .is_ok_and(|files| files.may_look_on().unwrap_or(false)));
+    let there = server_there(wb);
     // *Sync now* asked for a pass (`files_sync_ipc` or `wake_write_back`); the ask is spent here.
     let due = wb.note_the_server(there)
         || signal.take_wake(domain)
@@ -738,20 +788,20 @@ fn write_back_domain(
         return;
     }
     *last = Some(Instant::now());
-    let ran = crate::files_readonly_ipc::open(hq, domain, true)
-        .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()));
-    match ran {
-        Ok(_) if wb.wait(Duration::ZERO) => {
+    let ran = match look(wb) {
+        Ok(()) if wb.wait(Duration::ZERO) => {
             *last = Some(Instant::now());
-            if let Err(error) = crate::files_readonly_ipc::open(hq, domain, true)
-                .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()))
-            {
-                tracing::debug!(%error, "files: a write-back pass did not run");
-            }
+            look(wb)
         }
-        Ok(_) => {}
+        ran => ran,
+    };
+    match ran {
+        Ok(()) => {
+            looked().insert(domain.to_owned());
+        }
         Err(error) => {
             tracing::debug!(%error, "files: a write-back pass did not run");
+            looked().remove(domain);
         }
     }
 }
@@ -762,6 +812,40 @@ mod write_back_signal_tests {
     use std::time::{Duration, Instant};
 
     use super::{next_write_back_wait, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP};
+
+    /// The first look into a large folder takes its time, and until its end nobody knows what
+    /// is there; nor does anybody after one that failed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn safe_to_close_cannot_tell_while_the_first_look_goes_on() {
+        use super::write_back_domain;
+        let unsent_in_folders =
+            |domain| super::unsent_in_folders(domain, &std::collections::BTreeSet::new());
+        let signal = WriteBackSignal::default();
+        for _ in 0..2 {
+            let mut domains = std::collections::HashMap::new();
+            write_back_domain(
+                &signal,
+                "alpha",
+                &mut domains,
+                |_| false,
+                |_| {
+                    assert_eq!(unsent_in_folders("alpha"), None);
+                    Ok(())
+                },
+            );
+            assert_eq!(unsent_in_folders("alpha"), Some(0));
+            signal.wake("alpha");
+            write_back_domain(
+                &signal,
+                "alpha",
+                &mut domains,
+                |_| false,
+                |_| Err("full".to_owned()),
+            );
+            assert_eq!(unsent_in_folders("alpha"), None);
+        }
+    }
 
     #[test]
     fn idle_worker_wakes_immediately_on_enqueue_and_stops_cleanly() {

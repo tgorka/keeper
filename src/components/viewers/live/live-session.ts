@@ -495,6 +495,7 @@ export class LiveFileSession {
         !this.state.closed,
       peers: this.state.peers,
       onEditChange: (change) => this.recordLocalChange(change),
+      onComposing: () => {},
       onCursor: (anchor, head) => this.scheduleCursor(anchor, head),
       onBlur: () => {
         void this.flushNow();

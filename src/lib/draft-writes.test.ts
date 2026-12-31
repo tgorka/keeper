@@ -141,8 +141,8 @@ it("knows a text by what Rust keeps of a long one", () => {
 
 it("has every composer write what it waits with, until that one goes", () => {
   const [one, other] = [vi.fn(), vi.fn()];
-  const gone = writesWhenAsked(one);
-  writesWhenAsked(other);
+  const gone = writesWhenAsked(one, () => []);
+  writesWhenAsked(other, () => []);
   writeAllNow();
   gone();
   writeAllNow("lock");
@@ -154,10 +154,13 @@ it("has every composer write what it waits with, until that one goes", () => {
 it("says whether every one of them has all of it kept, and calls them all in the same task", async () => {
   const asked: string[] = [];
   const writer = (name: string, answer: () => unknown) =>
-    writesWhenAsked(() => {
-      asked.push(name);
-      return answer();
-    });
+    writesWhenAsked(
+      () => {
+        asked.push(name);
+        return answer();
+      },
+      () => [],
+    );
   const quiet = [writer("nothing", () => undefined), writer("later", async () => 3)];
   await expect(writeAllNow()).resolves.toBe(true);
   asked.length = 0;

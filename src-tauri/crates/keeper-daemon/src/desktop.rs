@@ -79,6 +79,20 @@ pub trait Shell: Send + Sync + 'static {
     /// The notes vaults this process holds (AD-56: vault IO is the
     /// shell's).
     fn vaults(&self) -> Arc<dyn NotesVaults>;
+    /// What quitting this process's own window would interrupt.
+    fn close_facts(&self) -> crate::shell::WindowFacts {
+        crate::shell::WindowFacts::default()
+    }
+    /// How many places in the folders of `domain`'s drives have a change that is not sent;
+    /// `None` where this process does not know.
+    /// Those that wait in the queue by a request of `queued` are none of them.
+    fn folder_changes(
+        &self,
+        _domain: &str,
+        _queued: &std::collections::BTreeSet<String>,
+    ) -> Option<u32> {
+        None
+    }
     /// This process's own window, which its socket opens at an `open_window`
     /// frame ([`Core::follow_switch`]; companion E04 S4). A shell with none:
     /// `None`, and the socket does not know the frame.
@@ -877,11 +891,13 @@ impl Core {
             &self.messages,
             &self.show,
         );
-        let (runtime, local) = Runtime::build(
-            info,
-            modules(app_module(domains.hq()), Some(domains.modules()), extra),
-        )
-        .map_err(|error| error.to_string())?;
+        let close = crate::close::provider(
+            domains.hq(),
+            crate::close::Window::Embedded(Arc::clone(shell)),
+        );
+        let app = keeper_runtime::desktop_app_module(None, home(domains.hq()), Some(close));
+        let (runtime, local) = Runtime::build(info, modules(app, Some(domains.modules()), extra))
+            .map_err(|error| error.to_string())?;
         wired(&local);
         Ok(Composed {
             runtime,

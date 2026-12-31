@@ -286,7 +286,7 @@ let watching = false;
 function watchPrincipal(): void {
   if (watching) return;
   watching = true;
-  writesWhenAsked(keepAll);
+  writesWhenAsked(keepAll, () => onlyHere().map(({ model }) => ({ key: model, kind: "page" })));
   onOwnerChange(() => {
     const principal = principalNow();
     const epoch = principalEpoch();
@@ -508,10 +508,16 @@ export function unsentHere(principal: string | null = principalNow()): JournalHe
   return [...here, ...left.filter((head) => head.principal === principal)];
 }
 
+/** The pages with work that is neither on this device's disk nor with the others. */
+const onlyHere = (): Page[] => [
+  ...aside.values(),
+  ...[...open.values()].flatMap(({ page }) =>
+    page === null || !page.hasUnsent || page.journal.kept ? [] : [page],
+  ),
+];
+
 /** Whether this window may go: all that was written in it is on this device's disk or with the others. */
-export const mayGo = (): boolean =>
-  aside.size === 0 &&
-  [...open.values()].every(({ page }) => page === null || !page.hasUnsent || page.journal.kept);
+export const mayGo = (): boolean => onlyHere().length === 0;
 
 /**
  * keeper quits or locks: what is in hand goes on its page, and every page of this window on the device's disk, also what the disk

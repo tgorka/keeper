@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 import type { ApprovalDraftVm } from "@/lib/ipc/client";
 
 // Mock the typed IPC wrappers so the pane never touches Tauri. Each is a spy so
@@ -369,6 +370,7 @@ describe("ApprovalPane inline edit", () => {
 
     const editor = await screen.findByLabelText("Edit draft for Room One");
     fireEvent.change(editor, { target: { value: "new body" } });
+    expect(editCounts().kinds).toContain("approval");
     fireEvent.keyDown(editor, { key: "Enter" });
 
     await waitFor(() => expect(saveDraft).toHaveBeenCalledWith("a1", "!r1:x", "new body"));

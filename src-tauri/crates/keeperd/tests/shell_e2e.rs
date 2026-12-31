@@ -24,6 +24,8 @@ use keeper_wire_api::client::{CallOptions, Client};
 use keeper_wire_api::{Code, Door};
 use serde_json::json;
 
+#[path = "shell_e2e/close.rs"]
+mod close;
 #[path = "shell_e2e/stop.rs"]
 mod stop;
 

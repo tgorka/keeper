@@ -1310,6 +1310,7 @@ export function RawRenderedView({
           live.onEditChange(ctor.of(specs, change.length + offset));
         }
       },
+      onComposing: () => live.onComposing(),
       onCursor: (anchor, head) =>
         live.onCursor(
           anchor === null ? null : anchor + offset,

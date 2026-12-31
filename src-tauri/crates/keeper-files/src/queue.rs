@@ -721,6 +721,28 @@ impl Queue {
         Ok(all)
     }
 
+    /// Every entry stored in the queue file without taking locks, creating files, or following
+    /// symlinks at the queue file itself. Read-only, for close checks
+    /// ([`crate::Layout::waiting_file_requests`]).
+    pub(crate) fn load_readonly_contained(&self) -> Result<Vec<Pending>, FilesError> {
+        let Some(bytes) = read_file_contained_optional(&self.file)
+            .map_err(|error| FilesError::storage("queue", &error))?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut all: Vec<Pending> = serde_json::from_slice(&bytes)
+            .map_err(|error| FilesError::Storage(format!("queue: {error}")))?;
+        let state = self.file.parent().unwrap_or(Path::new(""));
+        for pending in &mut all {
+            if let Some(PendingBody::Source(file)) = &mut pending.body {
+                if let Some(now) = moved_with_the_app(file, state, &std::env::temp_dir()) {
+                    *file = now;
+                }
+            }
+        }
+        Ok(all)
+    }
+
     fn layout_for_check(&self) -> crate::Layout {
         let state_dir = self
             .file
@@ -1233,6 +1255,83 @@ impl Queue {
         }
         Ok(settled)
     }
+}
+
+/// Read `path` strictly read-only without following a symlink at its final component or creating
+/// any file or directory. Returns `Ok(None)` when the parent directory or file truly does not
+/// exist; symlinks above the parent directory (such as `/var` -> `/private/var` on macOS) are
+/// allowed, while a dangling symlink on the parent or a symlink/non-regular file at `path` fails
+/// closed.
+#[cfg(unix)]
+fn read_file_contained_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    use keeper_ports::sealed::{open_folder, LinkedFolder};
+    use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let Some(file_name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no file name",
+        ));
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Some(dir_fd) = open_folder(parent, LinkedFolder::Followed)? else {
+        return Ok(None);
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match openat(&dir_fd, file_name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            if fstat(&dir_fd)?.st_nlink == 0 {
+                return Err(std::io::Error::from(Errno::NOENT));
+            }
+            return Ok(None);
+        }
+        Err(errno) => return Err(std::io::Error::from(errno)),
+    };
+    let stat = fstat(&fd)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+#[cfg(not(unix))]
+fn read_file_contained_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut file = std::fs::OpenOptions::new().read(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]

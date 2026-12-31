@@ -71,6 +71,7 @@ import {
   UNKNOWN_CHAT_AUDIENCE,
 } from "./audience";
 import {
+  chatDraftHere,
   clearChatDraft,
   clearPendingSend,
   clearSentFromDraft,
@@ -82,6 +83,7 @@ import {
   type PendingSend,
   readChatDraft,
   readPendingSend,
+  unkeptChatDrafts,
   writeChatDraft,
   writePendingSend,
 } from "./draft-storage";
@@ -742,7 +744,13 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
     }, [onOpenInCompanion, threadId]);
 
     useEffect(
-      () => writesWhenAsked(() => isChatDraftKept(threadIdRef.current, draftRef.current)),
+      () =>
+        writesWhenAsked(
+          () =>
+            isChatDraftKept(threadIdRef.current, draftRef.current) &&
+            unkeptChatDrafts().length === 0,
+          () => chatDraftHere(threadIdRef.current, draftRef.current),
+        ),
       [],
     );
     const handleDraftChange = useCallback(

@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { countNow, editCounts } from "@/lib/close-edits";
 import { platformStore } from "@/lib/stores/platform";
 import { DictationMic } from "./dictation-mic";
 import {
@@ -133,8 +134,12 @@ describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
       },
     );
 
+    // What is said is not safe on this disk while keeper listens or makes text of it.
+    const drafts = () => countNow().drafts;
+    const counted: number[] = [];
     const onDictated = vi.fn();
     render(<DictationMic onDictated={onDictated} capture={capture} />);
+    counted.push(drafts());
 
     // Choose Polish
     fireEvent.change(screen.getByTestId("dictation-language"), { target: { value: "pl" } });
@@ -145,6 +150,7 @@ describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
     });
     expect(screen.getByTestId("dictation-status")).toHaveTextContent("Recording 0:00");
     expect(screen.getByTestId("dictation-mic")).toHaveAttribute("aria-pressed", "true");
+    counted.push(drafts());
 
     act(() => {
       captureOpts?.onElapsedSeconds?.(4);
@@ -157,6 +163,8 @@ describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
     });
     expect(micReleased).toBe(true);
     expect(mockCall).toHaveBeenCalledTimes(1);
+    counted.push(drafts());
+    expect(editCounts().kinds).toEqual(["dictation"]);
 
     await act(async () => {
       resolveTranscribe({ text: "Sprawdź budowanie." });
@@ -166,6 +174,8 @@ describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
       expect(onDictated).toHaveBeenCalledWith("Sprawdź budowanie.");
     });
     expect(screen.getByTestId("dictation-mic")).toHaveAttribute("data-state", "idle");
+    counted.push(drafts());
+    expect(counted).toEqual([0, 1, 1, 0]);
   });
 
   it("releases microphone on cancel, ignores late transcription, and blocks a second overlapping start", async () => {

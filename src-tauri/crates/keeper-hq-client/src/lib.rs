@@ -376,6 +376,18 @@ impl std::fmt::Debug for DomainLink {
     }
 }
 
+/// A mounted domain's durable queues, all from one configuration. The
+/// replica's own count is the one its owner publishes, even when offline.
+pub struct DomainQueues {
+    /// Which domain it is, for its host alone; `None` of what was written here for no server.
+    pub name: Option<String>,
+    pub files: PathBuf,
+    /// `None` of what was written here for no server: no graph is there.
+    pub graph: Option<PathBuf>,
+    pub jobs: PathBuf,
+    pub outbox: usize,
+}
+
 struct Db {
     name: String,
     replica: Arc<dyn Replica>,
@@ -492,6 +504,9 @@ impl WaitingStaleState {
 #[derive(Default)]
 struct Inner {
     server: Option<ServerUrl>,
+    /// The server whose replicas this configuration opened, even with
+    /// its address cleared. Never used to contact a server.
+    holding: Option<ServerUrl>,
     /// `agents.server_url` holds text the grammar refuses.
     address_refused: bool,
     /// Set when the desktop keyring is locked or did not answer before this
@@ -504,6 +519,10 @@ struct Inner {
     /// with ([`databases::remembered_server`]), whose replicas stay listed
     /// and written to and never link.
     pairing: Option<Pairing>,
+    /// There is a pairing in the keychain, or without an address the server this device last
+    /// synced with, and it does not read: this device goes on as one that is not paired, and
+    /// which domains it holds nobody knows ([`Hq::domain_queues`]).
+    is_pairing_unread: bool,
     /// Whose domains are held here; `None` until that was read ([`Hq::reopen`]).
     holder: Option<HqHolderVm>,
     authorization: Authorization,
@@ -1152,6 +1171,79 @@ impl Hq {
         out
     }
 
+    /// One anonymous slot for each domain this device works in, linked or not, and for what was
+    /// written here for no server; `None` in the slot of one that should be open and is not,
+    /// whose copy does not open, or whose omission is still doubted.
+    /// Even the list is unknown during a restart, and while what says which domains are here does
+    /// not read: then no copy of them is open. A domain the person left has no slot: nothing is
+    /// sent from its copy, whether keeper runs or not.
+    pub fn domain_queues(&self) -> Option<Vec<Option<DomainQueues>>> {
+        let data = self.platform.data_dir().ok()?;
+        let inner = lock(&self.inner);
+        if self.stopped.load(Ordering::SeqCst)
+            || !matches!(inner.local_open, LocalOpen::Open)
+            || inner.keyring_closed.is_some()
+            || (inner.is_pairing_unread && inner.pairing.is_none())
+            || matches!(inner.waiting_stale, WaitingStaleState::Unreadable { .. })
+            || inner.actor_switch_fenced
+        {
+            return None;
+        }
+        let queues = |of: Option<(&String, PathBuf)>, file: PathBuf, state: ReplicaState| {
+            let (name, graph) = of.unzip();
+            (state.link != LinkState::Closed).then(|| DomainQueues {
+                name: name.cloned(),
+                files: file.with_extension("files"),
+                graph,
+                jobs: file.with_extension("jobs"),
+                outbox: state.outbox,
+            })
+        };
+        let actor = inner
+            .pairing
+            .as_ref()
+            .map(|pairing| pairing.actor_id.as_str());
+        let doubted: std::collections::BTreeSet<&str> = inner
+            .withdrawal_doubt
+            .keys()
+            .filter(|key| actor == Some(key.actor_id.as_str()))
+            .map(|key| key.database.as_str())
+            .collect();
+        let expected = inner.authorization.open.iter().map(String::as_str);
+        let mut slots: BTreeMap<&str, Option<DomainQueues>> = expected
+            .chain(
+                inner
+                    .domains
+                    .domains
+                    .iter()
+                    .map(|domain| domain.name.as_str()),
+            )
+            // A held domain whose omission is still doubted has not departed yet,
+            // and its queue counts stay unknown (`None`) until doubt clears.
+            .chain(doubted.iter().copied())
+            // What waits in a copy that does not open nobody knows.
+            .chain(inner.unopened.keys().map(String::as_str))
+            .map(|name| (name, None))
+            .collect();
+        for db in &inner.dbs {
+            if doubted.contains(db.name.as_str()) {
+                continue;
+            }
+            let of = inner.holding.as_ref().zip(inner.pairing.as_ref());
+            let held = of.and_then(|(server, pairing)| {
+                let actor = &pairing.actor_id;
+                let file = databases::replica(&data, server, &db.name, actor);
+                let graph = databases::graph_queue(&data, server, &db.name, actor);
+                queues(Some((&db.name, graph)), file, db.replica.state())
+            });
+            slots.insert(db.name.as_str(), held);
+        }
+        let local = inner.local.as_ref();
+        let local = local.map(|local| queues(None, databases::local_replica(&data), local.state()));
+        let local = local.or(inner.local_unopened.map(|_| None));
+        Some(slots.into_values().chain(local).collect())
+    }
+
     /// The replica of `database`, when this device holds one.
     pub fn replica(&self, database: &str) -> Option<Arc<dyn Replica>> {
         lock(&self.inner)
@@ -1519,14 +1611,22 @@ impl Hq {
         platform: &dyn Platform,
         server: &ServerUrl,
     ) -> Result<Option<Pairing>, HqError> {
+        Ok(Self::stored_pairing_with(platform, server)?.flatten())
+    }
+
+    /// The pairing in the keychain, if there is one; `Some(None)` is one that does not read.
+    fn stored_pairing_with(
+        platform: &dyn Platform,
+        server: &ServerUrl,
+    ) -> Result<Option<Option<Pairing>>, HqError> {
         let Some(stored) = platform.keychain_get(&keychain_key(server))? else {
             return Ok(None);
         };
         match serde_json::from_str::<Pairing>(&stored) {
-            Ok(pairing) => Ok(Some(pairing)),
+            Ok(pairing) => Ok(Some(Some(pairing))),
             Err(error) => {
                 tracing::warn!(%error, "the agents server pairing in the keychain is unreadable; treating this device as not paired");
-                Ok(None)
+                Ok(Some(None))
             }
         }
     }
@@ -2003,21 +2103,27 @@ impl Hq {
                 _ => None,
             }
         };
-        let pairing = match &holding {
+        let stored = match &holding {
             Some(holding) => {
                 let platform = Arc::clone(&self.platform);
                 let holding_for_read = holding.clone();
                 let read = tokio::task::spawn_blocking(move || {
-                    Self::read_pairing_with(platform.as_ref(), &holding_for_read).map(|pairing| {
-                        pairing.map(|pairing| {
-                            Self::backfill_hosts_with(platform.as_ref(), &holding_for_read, pairing)
+                    Self::stored_pairing_with(platform.as_ref(), &holding_for_read).map(|stored| {
+                        stored.map(|pairing| {
+                            pairing.map(|pairing| {
+                                Self::backfill_hosts_with(
+                                    platform.as_ref(),
+                                    &holding_for_read,
+                                    pairing,
+                                )
+                            })
                         })
                     })
                 })
                 .await
                 .map_err(sentence)?;
                 match read {
-                    Ok(pairing) => pairing,
+                    Ok(stored) => stored,
                     Err(HqError::Core(CoreError::Platform(PlatformError::Keychain(why)))) => {
                         if let Some(existing) = in_memory_pairing {
                             tracing::warn!(
@@ -2025,7 +2131,7 @@ impl Hq {
                                 server = %holding.host(),
                                 "the desktop keyring is closed; keeping this device's in-memory pairing"
                             );
-                            Some(existing)
+                            Some(Some(existing))
                         } else {
                             {
                                 let mut inner = lock(&self.inner);
@@ -2046,6 +2152,11 @@ impl Hq {
             }
             None => None,
         };
+        let is_pairing_unread = match &holding {
+            Some(_) => matches!(stored, Some(None)),
+            None => databases::is_remembered_unread(&data_dir),
+        };
+        let pairing = stored.flatten();
         if let (Some(server), Some(_)) = (&server, &pairing) {
             if let Err(error) = databases::remember_server(&data_dir, server) {
                 tracing::warn!(%error, "which agents server this device syncs with could not be kept");
@@ -2146,9 +2257,11 @@ impl Hq {
                 inner.stores.clear();
             }
             inner.server = server.clone();
+            inner.holding = holding.clone();
             inner.address_refused = address_refused;
             inner.keyring_closed = None;
             inner.pairing = pairing.clone();
+            inner.is_pairing_unread = is_pairing_unread;
             self.set_pairing_ownership_state(pairing_ownership_of(
                 server.as_ref(),
                 pairing.as_ref(),

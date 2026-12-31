@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer, DRAFT_NOT_SAVED } from "@/components/chat/composer";
+import { editCounts } from "@/lib/close-edits";
 import { writeAllNow } from "@/lib/draft-writes";
 import { attachmentsStore } from "@/lib/stores/attachments";
 import { composerStore } from "@/lib/stores/composer";
@@ -203,6 +204,9 @@ describe("Composer", () => {
     expect(screen.getByText("Editing your message")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save edit" })).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("original body");
+    expect(editCounts().kinds).not.toContain("message");
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "a replacement" } });
+    expect(editCounts().kinds).toContain("message");
   });
 
   it("Esc cancels the pending reply and keeps the typed draft (cancel returns null)", () => {

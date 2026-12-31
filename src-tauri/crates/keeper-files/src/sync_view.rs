@@ -875,6 +875,9 @@ mod tests {
                 sentence: "Uploading.".to_owned(),
             }),
             conflicts: Vec::new(),
+            undeleted: 0,
+            queued: Vec::new(),
+            unlooked: false,
         });
         let up = drive_vm(c, false).upload.expect("upload");
         assert_eq!(up.percent, 25);

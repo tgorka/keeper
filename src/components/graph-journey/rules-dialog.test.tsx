@@ -1,6 +1,7 @@
 /** A place's rules, written on its stone (E06-REQ-15, E06-REQ-18; D-92), over the real map. */
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
   HOME_IDS,
@@ -167,7 +168,9 @@ describe("the rules of a place", () => {
   it("stay typed when the dialog is left once, and go when it is left again", async () => {
     const { written } = open();
     const { it, field } = await press("Notes");
+    expect(editCounts().kinds).toEqual([]);
     type(field, "Half a thought");
+    expect(editCounts()).toMatchObject({ files: 1, kinds: ["rules"] });
     fireEvent.keyDown(window, { key: "Escape" });
     expect(await it.findByText(/Ask once more to leave it/)).toBeInTheDocument();
     type(field, "Half a thought, and more");
@@ -176,6 +179,7 @@ describe("the rules of a place", () => {
     expect(field).toHaveValue("Half a thought, and more");
     fireEvent.click(it.getByRole("button", { name: "Close" }));
     await gone();
+    expect(editCounts().files).toBe(0);
     expect(written()).toEqual([]);
   });
 

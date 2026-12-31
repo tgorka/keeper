@@ -2693,6 +2693,29 @@ pub(crate) fn is_recording(state: &AppState) -> bool {
     live_snapshot(&state.recording_run).is_some_and(|(snapshot, ..)| snapshot.state.is_live())
 }
 
+/// Whether closing keeper would cut a recording: one that runs, or one of which something is
+/// still being written. The slot is asked and never waited for; `None` where it stays taken,
+/// as a start does that waits for its disk.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn recording_under_way(slot: &Mutex<Option<RecordingRun>>) -> Option<bool> {
+    use std::sync::TryLockError;
+    // The status is read under it once a second, for a moment.
+    for _ in 0..20 {
+        let run = match slot.try_lock() {
+            Ok(run) => run,
+            Err(TryLockError::Poisoned(run)) => run.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        let run = run.as_ref();
+        let writes = |run: &RecordingRun| run.writers.as_ref().is_some_and(Writers::any);
+        return Some(refuse_a_second_session(run).is_err() || run.is_some_and(writes));
+    }
+    None
+}
+
 /// Read (clone) the current recording-session status snapshot (Story 16.6 +
 /// 18.1) — the single authoritative figure the tray's ~1 Hz tick, the quit gate
 /// and the tray's Reveal item render from. No session yet this app lifetime ⇒

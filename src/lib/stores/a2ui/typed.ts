@@ -799,6 +799,8 @@ export function createTypedText(options: TypedTextOptions) {
       const panel = panels.get(surfaceId);
       return panel !== undefined && (panel.lost || unsaved(panel));
     },
+    /** The panels with typing that is not durably confirmed. It writes nothing. */
+    notKept: (): readonly string[] => [...panels.values()].filter(unsaved).map(({ id }) => id),
     /** Saves now, one panel or all; whether Rust has everything, and nothing was lost meanwhile. */
     async flush(surfaceId?: string): Promise<boolean> {
       const those = () =>

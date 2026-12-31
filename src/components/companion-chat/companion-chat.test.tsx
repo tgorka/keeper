@@ -1,9 +1,16 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { countNow } from "@/lib/close-edits";
+import { writeAllNow } from "@/lib/draft-writes";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
 import { CompanionChat, type CompanionChatHandle, UNKNOWN_CHAT_AUDIENCE } from "./companion-chat";
-import { clearAppliedHandovers, clearChatDraft, clearPendingSend } from "./draft-storage";
+import {
+  clearAllChatDraftsForTest,
+  clearAppliedHandovers,
+  clearChatDraft,
+  clearPendingSend,
+} from "./draft-storage";
 
 // Node 25+ defines a global `localStorage` without `--localstorage-file` that shadows jsdom's.
 const jsdomWindow = (globalThis as { jsdom?: { window: Window } }).jsdom?.window;
@@ -73,14 +80,14 @@ describe("CompanionChat (story 2.4)", () => {
   beforeEach(() => {
     mockCall.mockReset();
     mockCompanionOpen.mockClear();
-    clearChatDraft("t-chat");
+    clearAllChatDraftsForTest();
     clearPendingSend("t-chat");
     clearAppliedHandovers("t-chat");
   });
 
   afterEach(() => {
     cleanup();
-    clearChatDraft("t-chat");
+    clearAllChatDraftsForTest();
     clearPendingSend("t-chat");
     clearAppliedHandovers("t-chat");
   });
@@ -806,5 +813,91 @@ describe("CompanionChat (story 2.4)", () => {
     fireEvent.click(screen.getByTestId("companion-chat-send"));
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1].text).toBe("Thanks");
+  });
+
+  it("keeps a memory-only companion draft counted after switching threads or unmounting until cleared or saved", async () => {
+    const backing = new Map<string, string>();
+    let failWrites = true;
+    const flakyStorage: Storage = {
+      get length() {
+        return backing.size;
+      },
+      key: (index) => [...backing.keys()][index] ?? null,
+      getItem: (key) => backing.get(key) ?? null,
+      setItem: (key, value) => {
+        if (failWrites) throw new Error("full");
+        backing.set(key, value);
+      },
+      removeItem: (key) => {
+        backing.delete(key);
+      },
+      clear: () => {
+        backing.clear();
+      },
+    };
+    mockCall.mockImplementation((op: string, input: Record<string, unknown>) => {
+      if (op === "companion.transcript" && input.afterSequence === undefined) {
+        return Promise.resolve(snapshotVm({ threadId: String(input.threadId ?? "t-a") }));
+      }
+      return new Promise(() => {});
+    });
+
+    let now = performance.now() + 2_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.stubGlobal("localStorage", flakyStorage);
+    try {
+      expect(countNow()).toEqual({ files: 0, drafts: 0 });
+
+      const first = render(<CompanionChat threadId="t-a" />);
+      const input = await screen.findByTestId("companion-chat-input");
+      fireEvent.change(input, { target: { value: "Unsent in thread A" } });
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+
+      // Switching threads and advancing past the 1s grace window must keep thread A's draft counted.
+      first.rerender(<CompanionChat threadId="t-b" />);
+      await waitFor(() => expect(screen.getByTestId("companion-chat-input")).toHaveValue(""));
+      now += 1_500;
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+      expect(await writeAllNow("quit")).toBe(false);
+
+      // Unmounting CompanionChat must still keep thread A's memory-only draft counted.
+      first.unmount();
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+
+      // Clearing drops the count to zero.
+      clearChatDraft("t-a");
+      expect(countNow()).toEqual({ files: 0, drafts: 0 });
+
+      // Once localStorage recovers and thread A is written, the count drops after the grace window.
+      const second = render(<CompanionChat threadId="t-a" />);
+      const inputAgain = await screen.findByTestId("companion-chat-input");
+      fireEvent.change(inputAgain, { target: { value: "Retry later" } });
+      second.rerender(<CompanionChat threadId="t-b" />);
+      await waitFor(() => expect(screen.getByTestId("companion-chat-input")).toHaveValue(""));
+      now += 1_500;
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+
+      second.rerender(<CompanionChat threadId="t-a" />);
+      await waitFor(() =>
+        expect(screen.getByTestId("companion-chat-input")).toHaveValue("Retry later"),
+      );
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+
+      failWrites = false;
+      fireEvent.change(screen.getByTestId("companion-chat-input"), {
+        target: { value: "Retry later!" },
+      });
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+      now += 1_500;
+      expect(countNow()).toEqual({ files: 0, drafts: 0 });
+      expect(await writeAllNow("quit")).toBe(true);
+      second.unmount();
+    } finally {
+      clearAllChatDraftsForTest();
+      now += 2_000;
+      countNow();
+      nowSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });

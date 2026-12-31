@@ -51,6 +51,7 @@ struct AppModule {
     domains: Option<DomainsProvider>,
     /// What `app.home` answers; `None` where nothing resolves a home.
     home: Option<HomeProvider>,
+    close: Option<CloseProvider>,
 }
 
 /// The domains a runtime's host holds now, read at each local
@@ -61,6 +62,11 @@ pub type DomainsProvider = Arc<dyn Fn() -> Vec<keeper_app_api::DomainVm> + Send 
 /// blocking thread; `None` while its domains are being opened. Every caller,
 /// the wire's too, gets the same answer: [`AppHomeVm`] can name no domain.
 pub type HomeProvider = Arc<dyn Fn() -> Option<AppHomeVm> + Send + Sync>;
+
+/// Current window, device and replica facts, requested only for a close check.
+pub type CloseProvider = Arc<
+    dyn Fn() -> keeper_runtime_api::BoxFuture<'static, keeper_app_api::SafeToCloseVm> + Send + Sync,
+>;
 
 /// What `app.capabilities` says of `app.home` with no [`HomeProvider`].
 const NO_HOME: &str = "this keeper resolves no home";
@@ -78,17 +84,14 @@ pub fn app_module() -> Arc<dyn Module> {
         state,
         domains: None,
         home: None,
+        close: None,
     })
 }
 
 /// [`app_module`] whose `app.home` answers `home()`.
 #[must_use]
 pub fn app_module_with_home(home: HomeProvider) -> Arc<dyn Module> {
-    runtime_state_module(|state| AppModule {
-        state,
-        domains: None,
-        home: Some(home),
-    })
+    desktop_app_module(None, home, None)
 }
 
 /// [`app_module_with_home`] whose `app.domains` answers a local caller `domains()`,
@@ -97,10 +100,21 @@ pub fn app_module_with_home(home: HomeProvider) -> Arc<dyn Module> {
 /// answer is the dispatcher's own (its visible set), as before.
 #[must_use]
 pub fn app_module_with_domains(domains: DomainsProvider, home: HomeProvider) -> Arc<dyn Module> {
+    desktop_app_module(Some(domains), home, None)
+}
+
+/// The desktop's `app` module. An embedded host uses the runtime's own domains.
+#[must_use]
+pub fn desktop_app_module(
+    domains: Option<DomainsProvider>,
+    home: HomeProvider,
+    close: Option<CloseProvider>,
+) -> Arc<dyn Module> {
     runtime_state_module(|state| AppModule {
         state,
-        domains: Some(domains),
+        domains,
         home: Some(home),
+        close,
     })
 }
 
@@ -229,6 +243,17 @@ impl Module for AppModule {
                     Vec::new()
                 };
                 Ok(DomainsVm { domains })
+            }
+        });
+
+        let close = self.close.clone();
+        bindings.read(keeper_app_api::SAFE_TO_CLOSE, move |_ctx, _: NoInput| {
+            let close = close.clone();
+            async move {
+                Ok(match close {
+                    Some(snapshot) => snapshot().await,
+                    None => keeper_app_api::SafeToCloseVm::default(),
+                })
             }
         });
 

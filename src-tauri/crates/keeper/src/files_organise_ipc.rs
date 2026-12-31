@@ -12,6 +12,7 @@
 //! dropped for an upload (AD-65).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
@@ -32,6 +33,29 @@ const STOPS_KEPT: usize = 32;
 
 fn cancelled() -> std::sync::MutexGuard<'static, VecDeque<String>> {
     CANCELLED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The uploads this process runs itself: in daemon mode keeperd runs them, and counts them.
+static HERE: AtomicU32 = AtomicU32::new(0);
+
+struct RunsHere;
+
+impl RunsHere {
+    fn begin() -> Self {
+        HERE.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for RunsHere {
+    fn drop(&mut self) {
+        HERE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn uploads_here() -> u32 {
+    HERE.load(Ordering::SeqCst)
 }
 
 fn refusal(message: String) -> IpcError {
@@ -113,7 +137,9 @@ pub async fn files_upload_run(
         return upload_relayed(domain, drive, folder, sources, collide, run_id, on_progress).await;
     }
     let id = run_id.clone();
+    let runs = RunsHere::begin();
     let ran = with_domain(domain, move |files, writes| {
+        let _runs = runs;
         let plan = files.upload_plan(writes, &drive, &folder, &sources)?;
         let ran = files.upload_run(
             plan,
@@ -342,6 +368,22 @@ pub async fn files_reveal_here(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An upload counts until its own thread is done with it, however that ends.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn safe_to_close_counts_the_uploads_that_run_here() {
+        assert_eq!(uploads_here(), 0);
+        let (one, other) = (RunsHere::begin(), RunsHere::begin());
+        assert_eq!(uploads_here(), 2);
+        drop(one);
+        let broke_off = std::thread::spawn(move || {
+            let _other = other;
+            panic!("an upload that breaks off");
+        });
+        assert!(broke_off.join().is_err());
+        assert_eq!(uploads_here(), 0);
+    }
 
     #[test]
     fn stops_that_find_no_upload_do_not_pile_up() {

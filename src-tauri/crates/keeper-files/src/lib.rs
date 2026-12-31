@@ -112,7 +112,7 @@ pub mod writeback;
 #[cfg(test)]
 mod writeback_seam_tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -284,6 +284,9 @@ impl FilesError {
     }
 }
 
+/// The ending of words that were set aside from a live file, until its drive has them as a copy.
+pub(crate) const LIVE_COPY_ENDING: &str = "copy";
+
 /// Where a device keeps one domain's files state, beside (never inside) its
 /// replica file: the cache, the put queue, the upload plans and the local
 /// store (119.1: `materialized`, `pins`, `pending`).
@@ -310,6 +313,155 @@ impl Layout {
             plans_dir: state_dir.join("plans"),
             local_db: state_dir.join("files.sqlite"),
         }
+    }
+
+    /// How many live files still owe their server something, and copies of them their drive, by
+    /// the names of their drafts alone: no text is read and no lock on them taken. One that is
+    /// sealed counts too, and one that is damaged until a pass of this process has found that it
+    /// stays where it is, whatever keeper does ([`LayoutLocks::left_alone`]). Refuses symlinks at
+    /// `live-drafts` or among its entries without creating anything.
+    pub fn live_draft_count(&self) -> std::io::Result<usize> {
+        let dir = self.live_drafts_dir();
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            use keeper_ports::sealed::{open_folder, LinkedFolder};
+            use rustix::fs::{statat, AtFlags, Dir, FileType};
+            use rustix::io::Errno;
+
+            let Some(dir_fd) = open_folder(&dir, LinkedFolder::Refused)? else {
+                // There is no such folder before the first draft.
+                return Ok(0);
+            };
+            let locks = layout_locks(&self.local_db);
+            let left_alone = locks
+                .left_alone
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut count = 0;
+            for entry in Dir::read_from(&dir_fd)? {
+                let entry = entry?;
+                let raw_name = entry.file_name();
+                if raw_name == c"." || raw_name == c".." {
+                    continue;
+                }
+                let stat = match statat(&dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => stat,
+                    // A draft may finish and unlink concurrently during iteration.
+                    Err(Errno::NOENT) => continue,
+                    Err(errno) => return Err(std::io::Error::from(errno)),
+                };
+                let kind = FileType::from_raw_mode(stat.st_mode);
+                if kind == FileType::Symlink {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "live-drafts entry is a symlink",
+                    ));
+                }
+                if kind != FileType::RegularFile {
+                    continue;
+                }
+                let name = OsStr::from_bytes(raw_name.to_bytes());
+                if left_alone.has(name) {
+                    continue;
+                }
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                let plain = lower.strip_suffix(keeper_ports::sealed::SEALED_ENDING);
+                let (_, ending) = plain.unwrap_or(&lower).rsplit_once('.').unwrap_or_default();
+                count += usize::from(ending == "json" || ending == LIVE_COPY_ENDING);
+            }
+            Ok(count)
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "live-drafts is not a real directory",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(error) => return Err(error),
+            }
+            let items = match std::fs::read_dir(&dir) {
+                Ok(items) => items,
+                // There is no such folder before the first draft.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(error) => return Err(error),
+            };
+            let locks = layout_locks(&self.local_db);
+            let left_alone = locks
+                .left_alone
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut count = 0;
+            for item in items {
+                let item = item?;
+                let ft = item.file_type()?;
+                if ft.is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "live-drafts entry is a symlink",
+                    ));
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                let name = item.file_name();
+                if left_alone.has(&name) {
+                    continue;
+                }
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                let plain = lower.strip_suffix(keeper_ports::sealed::SEALED_ENDING);
+                let (_, ending) = plain.unwrap_or(&lower).rsplit_once('.').unwrap_or_default();
+                count += usize::from(ending == "json" || ending == LIVE_COPY_ENDING);
+            }
+            Ok(count)
+        }
+    }
+
+    /// Request ids of puts waiting to be sent in this domain's state directory, including any still
+    /// laid by from an interrupted rejoin. Reads `laid-by/` before the active queue so a put moving
+    /// back in `LaidBy::give_back` is never missed or double-counted, without collapsing entries in
+    /// the active queue. Read-only: creates no file, takes no lock, and refuses symlinks.
+    pub fn waiting_file_requests(&self) -> Result<Vec<String>, FilesError> {
+        let laid = match self.queue_file.parent() {
+            Some(state) => local::laid_by::waiting_requests_under(state)?,
+            None => Vec::new(),
+        };
+        let mut active: Vec<String> = queue::Queue::new(self.queue_file.clone())
+            .load_readonly_contained()?
+            .into_iter()
+            .filter(|put| !put.landed)
+            .map(|put| put.request_id)
+            .collect();
+        if !laid.is_empty() {
+            let active_ids: HashSet<String> = active.iter().cloned().collect();
+            for id in laid {
+                if !active_ids.contains(&id) {
+                    active.push(id);
+                }
+            }
+        }
+        Ok(active)
+    }
+
+    /// [`Self::live_draft_count`], plus any live drafts still laid by under this domain's state
+    /// directory from an interrupted rejoin. Reads `laid-by/` before `live-drafts/` so a draft
+    /// moving back is never missed. Read-only: creates no file and takes no lock.
+    pub fn waiting_live_draft_count(&self) -> Result<usize, FilesError> {
+        let laid = match self.queue_file.parent() {
+            Some(state) => local::laid_by::waiting_draft_count_under(state)?,
+            None => 0,
+        };
+        let active = self
+            .live_draft_count()
+            .map_err(|error| FilesError::storage("live drafts", &error))?;
+        Ok(laid.saturating_add(active))
     }
 
     /// Where the drafts of live files are kept. Known without the `module` feature too: whoever
@@ -347,9 +499,25 @@ pub(crate) struct LayoutLocks {
     pub(crate) queue_fails: std::sync::atomic::AtomicBool,
     /// The waiting puts that failed since this process began, by request.
     pub(crate) trouble: Mutex<HashMap<String, put::Trouble>>,
+    /// What the last passes left alone on purpose. It goes nowhere by itself.
+    pub(crate) left_alone: Mutex<LeftAlone>,
     /// The files that waiting puts are sent from and that were read whole since this process
     /// began, each with the content it had and as it was then ([`unsent`]).
     pub(crate) proven: Mutex<HashMap<(PathBuf, String), FileSample>>,
+}
+
+/// The files of live drafts that stay where they are: one that does not read, one of another
+/// person, and of copies two that want one place.
+#[derive(Default)]
+pub(crate) struct LeftAlone {
+    pub(crate) drafts: HashSet<std::ffi::OsString>,
+    pub(crate) copies: HashSet<std::ffi::OsString>,
+}
+
+impl LeftAlone {
+    fn has(&self, name: &std::ffi::OsStr) -> bool {
+        self.drafts.contains(name) || self.copies.contains(name)
+    }
 }
 
 /// Whether a persisted draft or queued put stamped with `(membership, unverified)` belongs to
@@ -447,6 +615,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 bringing: Mutex::new(HashMap::new()),
                 queue_fails: std::sync::atomic::AtomicBool::new(false),
                 trouble: Mutex::new(HashMap::new()),
+                left_alone: Mutex::default(),
                 proven: Mutex::new(HashMap::new()),
             })
         })
@@ -936,4 +1105,237 @@ fn read_regular_no_follow(path: &Path, limit: u64) -> Option<Vec<u8>> {
         return None;
     }
     crate::folder::read_bounded(file, limit).ok()
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod close_containment_tests {
+    use super::{queue, FilesError, Layout};
+
+    #[test]
+    fn absent_state_and_children_return_empty_without_creating_anything() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+
+        let missing_state = root.path().join("never-made");
+        let missing_layout = Layout::under(&missing_state);
+        assert_eq!(
+            missing_layout
+                .waiting_file_requests()
+                .expect("absent state"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            missing_layout
+                .waiting_live_draft_count()
+                .expect("absent state"),
+            0
+        );
+        assert!(
+            !missing_state.exists(),
+            "read-only check creates no state dir"
+        );
+
+        let empty_state = root.path().join("empty-state");
+        std::fs::create_dir(&empty_state).expect("mkdir");
+        let empty_layout = Layout::under(&empty_state);
+        assert_eq!(
+            empty_layout.waiting_file_requests().expect("absent queue"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            empty_layout
+                .waiting_live_draft_count()
+                .expect("absent live-drafts"),
+            0
+        );
+        assert!(!empty_layout.queue_file.exists());
+        assert!(!empty_layout.live_drafts_dir().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_file_requests_refuses_symlinked_and_dangling_queue() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::TempDir::new().expect("tempdir");
+
+        // Symlink pointing to a real empty JSON file must fail closed, not return empty.
+        let outside = root.path().join("outside-empty.json");
+        std::fs::write(&outside, b"[]").expect("outside queue");
+        let state_real_link = root.path().join("state-real-link");
+        std::fs::create_dir(&state_real_link).expect("mkdir");
+        let layout_real_link = Layout::under(&state_real_link);
+        symlink(&outside, &layout_real_link.queue_file).expect("symlink queue");
+        assert!(
+            matches!(
+                layout_real_link.waiting_file_requests(),
+                Err(FilesError::Storage(_))
+            ),
+            "symlink to real file at files-queue.json must fail closed"
+        );
+
+        // Dangling symlink at files-queue.json must fail closed, not be treated as absent.
+        let state_dangling = root.path().join("state-dangling");
+        std::fs::create_dir(&state_dangling).expect("mkdir");
+        let layout_dangling = Layout::under(&state_dangling);
+        symlink(
+            root.path().join("missing-target.json"),
+            &layout_dangling.queue_file,
+        )
+        .expect("dangling symlink queue");
+        assert!(
+            matches!(
+                layout_dangling.waiting_file_requests(),
+                Err(FilesError::Storage(_))
+            ),
+            "dangling symlink at files-queue.json must fail closed"
+        );
+
+        // Directory at files-queue.json must fail closed.
+        let state_dir_queue = root.path().join("state-dir-queue");
+        std::fs::create_dir_all(&Layout::under(&state_dir_queue).queue_file).expect("mkdir");
+        assert!(
+            matches!(
+                Layout::under(&state_dir_queue).waiting_file_requests(),
+                Err(FilesError::Storage(_))
+            ),
+            "directory at files-queue.json must fail closed"
+        );
+
+        // Symlinks ABOVE `state` (such as `/var` -> `/private/var` on macOS) must still work.
+        let real_base = root.path().join("real-base");
+        let real_state = real_base.join("state");
+        std::fs::create_dir_all(&real_state).expect("mkdir");
+        let alias_base = root.path().join("alias-base");
+        symlink(&real_base, &alias_base).expect("ancestor symlink");
+        let pending = queue::Pending {
+            request_id: "01J0000000000000000000REQ1".to_owned(),
+            drive: "notes".to_owned(),
+            op: queue::PendingOp::Create {
+                entry_id: "01J0000000000000000000ENT1".to_owned(),
+                parent_id: "root".to_owned(),
+                name: "a.md".to_owned(),
+            },
+            content_id: format!("sha256:{}", "a".repeat(64)),
+            size: 4,
+            mtime_ms: None,
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: false,
+            domain: Some("alpha".to_owned()),
+            membership: Some(0),
+            ambiguous_owner: false,
+            again: None,
+            typed: false,
+            unseen_holder: None,
+        };
+        queue::Queue::new(Layout::under(&real_state).queue_file)
+            .save(std::slice::from_ref(&pending))
+            .expect("seed queue");
+        assert_eq!(
+            Layout::under(&alias_base.join("state"))
+                .waiting_file_requests()
+                .expect("ancestor symlink allowed"),
+            vec!["01J0000000000000000000REQ1".to_owned()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_live_draft_count_refuses_symlinked_dir_and_entries() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::TempDir::new().expect("tempdir");
+
+        // Symlink pointing to a real empty dir at live-drafts must fail closed, not return 0.
+        let outside_dir = root.path().join("outside-drafts");
+        std::fs::create_dir(&outside_dir).expect("mkdir");
+        let state_dir_link = root.path().join("state-dir-link");
+        std::fs::create_dir(&state_dir_link).expect("mkdir");
+        let layout_dir_link = Layout::under(&state_dir_link);
+        symlink(&outside_dir, layout_dir_link.live_drafts_dir()).expect("symlink dir");
+        assert!(
+            matches!(
+                layout_dir_link.waiting_live_draft_count(),
+                Err(FilesError::Storage(_))
+            ),
+            "symlink to real dir at live-drafts must fail closed"
+        );
+
+        // Dangling symlink at live-drafts must fail closed, not return 0.
+        let state_dangling_dir = root.path().join("state-dangling-dir");
+        std::fs::create_dir(&state_dangling_dir).expect("mkdir");
+        let layout_dangling_dir = Layout::under(&state_dangling_dir);
+        symlink(
+            root.path().join("missing-drafts"),
+            layout_dangling_dir.live_drafts_dir(),
+        )
+        .expect("dangling dir symlink");
+        assert!(
+            matches!(
+                layout_dangling_dir.waiting_live_draft_count(),
+                Err(FilesError::Storage(_))
+            ),
+            "dangling symlink at live-drafts must fail closed"
+        );
+
+        // Symlink pointing to a real file inside live-drafts must fail closed.
+        let outside_file = root.path().join("outside.json");
+        std::fs::write(&outside_file, b"{}").expect("outside file");
+        let state_entry_link = root.path().join("state-entry-link");
+        let layout_entry_link = Layout::under(&state_entry_link);
+        std::fs::create_dir_all(layout_entry_link.live_drafts_dir()).expect("mkdir");
+        symlink(
+            &outside_file,
+            layout_entry_link.live_drafts_dir().join("one.json"),
+        )
+        .expect("symlink entry");
+        assert!(
+            matches!(
+                layout_entry_link.waiting_live_draft_count(),
+                Err(FilesError::Storage(_))
+            ),
+            "symlink entry inside live-drafts must fail closed"
+        );
+
+        // Dangling symlink entry inside live-drafts must fail closed.
+        let state_dangling_entry = root.path().join("state-dangling-entry");
+        let layout_dangling_entry = Layout::under(&state_dangling_entry);
+        std::fs::create_dir_all(layout_dangling_entry.live_drafts_dir()).expect("mkdir");
+        symlink(
+            root.path().join("no-such-draft.json"),
+            layout_dangling_entry
+                .live_drafts_dir()
+                .join("dangling.json"),
+        )
+        .expect("dangling symlink entry");
+        assert!(
+            matches!(
+                layout_dangling_entry.waiting_live_draft_count(),
+                Err(FilesError::Storage(_))
+            ),
+            "dangling symlink entry inside live-drafts must fail closed"
+        );
+
+        // Real regular draft entries under a symlinked ancestor above `state` count cleanly.
+        let real_base = root.path().join("real-drafts-base");
+        let real_state = real_base.join("state");
+        let real_drafts = Layout::under(&real_state).live_drafts_dir();
+        std::fs::create_dir_all(&real_drafts).expect("mkdir");
+        std::fs::write(real_drafts.join("a.json"), b"{}").expect("json");
+        std::fs::write(real_drafts.join("b.json.kseal"), b"{}").expect("sealed");
+        std::fs::write(real_drafts.join("c.copy"), b"{}").expect("copy");
+        std::fs::write(real_drafts.join("c.words"), b"words").expect("words");
+        let alias_base = root.path().join("alias-drafts-base");
+        symlink(&real_base, &alias_base).expect("ancestor symlink");
+        assert_eq!(
+            Layout::under(&alias_base.join("state"))
+                .waiting_live_draft_count()
+                .expect("regular drafts under ancestor symlink"),
+            3
+        );
+    }
 }

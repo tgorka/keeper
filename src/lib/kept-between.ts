@@ -63,7 +63,9 @@ export function accountLeft(accountId: string): void {
 const give = () => {
   for (const { words, text, version } of between.values()) words.rescue(text, version, true);
 };
-writesWhenAsked(give);
+writesWhenAsked(give, () =>
+  [...between].flatMap(([key, { words, version }]) => (words.isOnDisk(version) ? [] : [{ key }])),
+);
 handsOver(give);
 keptTextsStore.subscribe((now, before) => {
   // Somebody else works here: none of it comes back to them.

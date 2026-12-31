@@ -24,6 +24,7 @@ Only the `app` reads, `companion.status`, `messages.draft` and `describe`:
 - `app.version`
 - `app.modules`
 - `app.health` (no sentence over the socket)
+- `app.safe_to_close` ([Can keeper close now?](#can-keeper-close-now))
 - `app.capabilities`
 - `app.domains` (empty for a caller on the socket)
 - `app.home` (see [This device's home](#this-devices-home-apphome))
@@ -251,6 +252,11 @@ pair carries `keeper.wire.v1` both ways, told apart by `type`:
    *Shell channel*); anything else is `NOT_FOUND`.
 4. `{"type":"domains",…}` replaces the report; `{"type":"server_url","value":<string|null>}` updates keeperd's mirror
    of `agents.server_url` (`null` removes it).
+5. On a close check keeperd sends `{"type":"close_facts","call_id":"…"}` on the attached pair. The
+   window answers off its frame reader with recording and transcription flags and counts of unsaved
+   files, drafts and uploads, and with no name. keeperd counts its own uploads in daemon mode.
+   No window is launched or focused. A detach, a missing reply after one second or an unreadable reply
+   leaves those facts unknown. keeperd keeps no previous answer.
 
 ## The browser door, `keeper-web-host` (story E04 S1)
 
@@ -532,7 +538,113 @@ lists them.
   `KEEPER_GRAPH_TOKEN`, issued for that state outside `keeper-cli` (never on the command line).
 
 Exit codes: `0` success (a proposal made too), `1` operational, `2` configuration or usage, `3` a prerequisite is
-missing (the wire off, the lock held, no listener and no state of its own), `4` it did not run.
+missing (the wire off, the lock held, no listener and no state of its own), `4` it did not run, `5` keeper's data is
+locked, `6` it needs recovery. `app safe-to-close` has [codes of its own](#can-keeper-close-now) besides.
+
+### Can keeper close now?
+
+`keeper-cli app safe-to-close` says whether keeper may be closed now and what stands in the way, by kind and count and
+with no name of a file, a domain or a person; `--json` says it in one line. It asks a running keeper
+`app.safe_to_close` once and only reads: it starts nothing, opens no window, keeps no lock and writes no file, with
+`--state <dir>` too. While no window is attached keeperd asks the system whether somebody holds `shell.lock`; it does
+that only while it starts no window itself, and lets go at once. The whole takes five seconds at most
+(`--deadline <seconds>` changes that). MCP and the browser do not have this operation: it is about the whole device.
+
+No list names it, neither `describe` nor `app.capabilities`: a `keeper-cli` from before this command makes its verbs from
+the list and ends with `0` whatever they answer. Such a one ends with `2`, as for any verb that is not there. Whoever
+asks over the socket by themselves reads `status`, and takes nothing but `safe` for a yes.
+
+| Exit | `status` | What it means |
+| --- | --- | --- |
+| `0` | `safe` | Everything is known, and nothing is in the way. |
+| `3` | `unknown` | It cannot be told: no keeper answered in time, its socket is off, it is too old for the question, a window did not answer, or a queue could not be read. Never taken for safe. |
+| `5` | `locked` | keeper's data is locked. A locked keeper has nothing open: closing it cuts nothing. |
+| `6` | `recovery` | The same, of data that needs recovery. |
+| `10` | `blocked` | A recording runs, or its files are still being written. |
+| `11` | `blocked` | A sound device is being read. |
+| `12` | `blocked` | A window holds words that are not safe on this disk, or somebody dictates. |
+| `13` | `blocked` | A transcription a person asked for runs or waits its turn, and none of the first three is there. |
+| `14` | `blocked` | An upload from the Files pane runs, and none of the first three is there. |
+| `15` | `blocked` | Changes wait to be sent, and none of the others is there. |
+
+The code is that of the first kind in this order that is under way; the document has all of them, and says with `null`
+what is not known beside it. What `10`, `11` and `12` stand for nobody can bring back; what `13` and `14` do can be begun
+again. The changes of `15` are on this device's disk and are sent after the next start. Whoever passes over a lesser
+kind is never left without the greater: where a transcription runs and a window did not answer the code is `3`, and so
+it is where a change waits and one of the others is unknown.
+
+```json
+{"status":"blocked","blocks":{"recording":false,"device_fetch":false,"transcription":false,"unsaved_files":2,"unsaved_drafts":0,"uploads":0},"waits":[{"files":3,"folders":0,"graph":0,"jobs":0,"outbox":1,"live_drafts":0}]}
+```
+
+- A fact that is not known is `null`.
+- `unsaved_files` and `unsaved_drafts` are what the windows hold at that moment and this disk has not. Each window is
+  asked anew and counts itself; one that does not answer within 0.7 s makes both `null`. Asking writes nothing. Counted
+  are:
+  - words from the first letter until the disk has them: of files, passage comments, graph nodes, notes, details and
+    transcripts of recordings, rules for agents (`unsaved_files`), and of agent sessions, chats, threads, message edits,
+    changes to messages waiting for approval and whatever form keeps its text (`unsaved_drafts`). keeper writes them
+    down when the person pauses, after a second and a half at the latest, so in ordinary use this is a short moment;
+  - the same words for as long as the disk refuses them, also of a window that is closed by now, and a Keeperbook page
+    that it refuses. While the disk has not answered yet for such a window, both are `null`;
+  - what a page gives to the browser's store, for a second: WebKit has it on the disk half a second later and tells
+    nobody;
+  - a field that keeps nothing, as a setting or the name of a view, while somebody's words stand in it
+    (`unsaved_drafts`);
+  - files that are not sent with a message, and a message until it is on its way (`unsaved_drafts`);
+  - a dictation, while keeper listens and until the words are text (`unsaved_drafts`).
+- Not counted is what is on this disk already, though nobody saved or sent it: keeper offers it again after the next
+  start. A person who quits is asked about it all the same, since their answer may give it up; a stop by the system or
+  by an installation gives up nothing. Nor is counted what no window has any more: the words in a field that keeps
+  nothing, once its form was closed, and a setting that is saved as the person leaves its field and whose saving then
+  failed. Nor are a search and a Cypher query, wherever they stand.
+- The answer is about closing keeper, and about nothing else. Signing out of a messenger account deletes the drafts in
+  its chats and the messages that have not gone out, and says so: `0` does not call them safe over that.
+- A transcription that begins by itself after a recording, on a Mac, is not in `transcription`: it is made again from
+  the recording. Chat messages waiting to be sent are on the disk, and in none of these counts.
+- `waits` has one entry for each domain this device works in, without its name: file changes, changes in the drives'
+  folders, graph changes, jobs, commits, and live files that owe their server something. A file change counts until the
+  server has its bytes, also while it pauses after a refusal or nobody said what became of it. One change can be in two
+  of these counts. Domains that are not in the socket's reach are in it too. `waits` itself is `null` while keeper cannot
+  read which server or which domains this device holds. A domain that should be open and is not, or whose copy on this device does not
+  open, has six `null`s. A domain the person left has no entry: nothing is sent from its copy any more.
+- `folders` is what the last look at the drives' folders found and could not send, a deletion and a move too. A save that
+  waits in the queue is in `files` alone, though the drive's card names it. What only a person can settle, as a name the
+  drive cannot have, is not in it. It is `null` until keeper has looked through them
+  once to the end, which takes its time in a large folder and cannot begin before the server has answered once since
+  keeper's start, and while its last look failed. So it is while a drive's folder is here and keeper could not look
+  through all of it. The drive's card names the folder that does not list; of the drive's own, where keeper has no
+  right to it, it says so. Where one entry of a folder does not read the count is `null` too, and no card names that:
+  as a rule it went just then, and the next look has it right. A drive whose folder or disk is not here leaves the count known, and so does one that keeper has no top
+  folder of yet: closing keeper takes nothing from either.
+- Where a drive's folder lies on another disk that keeper cannot mark, since its top folder is the system's, keeper sends
+  no deletion: a disk that went looks the same. Such a deletion is not in `folders`, for no later start sends it by
+  itself.
+- `live_drafts` counts words that were set aside from a live file too, until its drive has them as a copy. Not counted
+  is what keeper leaves where it is, for no later start sends it either: words that it cannot read, two copies that want
+  one place, and another person's. It finds them once it is connected, and counts them until then. keeper does not say
+  anywhere yet that it keeps such words.
+- Behind the window's lock page nothing can be typed. A window that stands there still cannot answer, and is not known.
+- The page of T3 Code inside keeper is not asked: it says nothing of its drafts, and writes them down at a normal stop.
+
+#### What `3` and `15` mean in ordinary use
+
+Both are common, and neither says that something is wrong. A script that asks has to give a person a plain way on for
+each of them, and must not stop at a code that they cannot change.
+
+- `15`: this device has changes that the server has not. It is offline, or sends them just now. Nothing is lost by
+  closing keeper; other devices see the changes only after keeper has run here again. Say so, and let the person go on or
+  wait.
+- `3`: most often keeper is not running or its socket is off. For some time after its start it also has not looked
+  through every folder yet, and a window that the system put to sleep does not answer in time. Asked again it may say
+  more. Where it does not, let the person look for themselves, close keeper themselves, or go on at their own word.
+
+#### Before an installation
+
+The socket is off until it is switched on in Settings → Agents → Local socket, and without it the answer is always `3`.
+A stopped keeper gives `3` too: the command cannot tell it from one that hangs. Then ask the service manager, and make
+sure that nothing starts keeper meanwhile. Never read keeper's databases or lock files to decide. The answer is of one
+moment, and does not keep new work from beginning: stop keeper right after it.
 
 ## What a caller may do
 

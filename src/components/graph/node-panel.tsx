@@ -26,6 +26,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import { KEPT } from "@/lib/field-marks";
 import { graphEdit, graphIntentDismiss } from "@/lib/ipc/client";
@@ -603,6 +604,11 @@ function NodeHeader({
   };
   const bindTitleDraft = useKeptDraft(() => draftForField("title"));
   const bindDescriptionDraft = useKeptDraft(() => draftForField("description"));
+  const isUnsaved = (field: NodeField, text: string) =>
+    (editing === field || (draftWords.current[field]?.version ?? 0) > 0) &&
+    text !== baselineFor(field);
+  useUnkeptFile(isUnsaved("title", title), draftKey("title"), "node");
+  useUnkeptFile(isUnsaved("description", description), draftKey("description"), "node");
   useEffect(() => {
     mountedRef.current = true;
     return () => {

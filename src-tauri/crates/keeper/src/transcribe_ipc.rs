@@ -850,6 +850,8 @@ impl Progress {
 
 /// A job queued or running, as a cancel and a removal see it.
 struct Queued {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    requested: bool,
     cancel: Arc<AtomicBool>,
     target: PathBuf,
     /// Nobody asked for it.
@@ -973,12 +975,6 @@ fn enqueue_job(
         jobs.next_id.fetch_add(1, Ordering::Relaxed)
     );
     let cancel = Arc::new(AtomicBool::new(false));
-    let queued = Queued {
-        cancel: Arc::clone(&cancel),
-        target: target.clone(),
-        by_itself: arriving.is_some(),
-    };
-    lock(&jobs.cancels).insert(id.clone(), queued);
     let job = Job {
         id: id.clone(),
         target,
@@ -989,6 +985,7 @@ fn enqueue_job(
         platform,
         progress: Mutex::new(Progress::new()),
     };
+    lock(&jobs.cancels).insert(id.clone(), job.queued());
     job.report(TranscriptionPhase::Queued, 0, 0, None, None);
     if jobs.queue.send(job).is_err() {
         lock(&jobs.cancels).remove(&id);
@@ -1033,6 +1030,16 @@ impl From<EngineError> for Stop {
 }
 
 impl Job {
+    fn queued(&self) -> Queued {
+        Queued {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            requested: self.channel.is_some(),
+            cancel: Arc::clone(&self.cancel),
+            target: self.target.clone(),
+            by_itself: self.arriving.is_some(),
+        }
+    }
+
     /// A running step: `track` (0-based) of `part` (1-based) of `parts`.
     /// Every step starts its own clock, even in the phase before it.
     fn step(&self, phase: TranscriptionPhase, part: u32, parts: u32, track: usize) {
@@ -2128,6 +2135,13 @@ fn commit_assignment_locked(
     Ok(assigned)
 }
 
+/// Only a job with a progress channel was requested by a person. Reading
+/// this must not start the lazy worker.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn requested() -> bool {
+    LazyLock::get(&JOBS).is_some_and(|jobs| lock(&jobs.cancels).values().any(|job| job.requested))
+}
+
 /// Whether a transcription job is queued or running.
 pub(crate) fn busy() -> bool {
     !lock(&JOBS.cancels).is_empty()
@@ -2612,6 +2626,19 @@ mod tests {
         fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
             unreachable!()
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn safe_to_close_only_blocks_on_requested_transcription() {
+        let mut job = replace_job(Path::new("call.mov"), false);
+        lock(&JOBS.cancels).insert(job.id.clone(), job.queued());
+        assert!(!requested());
+        job.channel = Some(Channel::new(|_| Ok(())));
+        lock(&JOBS.cancels).insert(job.id.clone(), job.queued());
+        assert!(requested());
+        lock(&JOBS.cancels).remove(&job.id);
+        assert!(!requested());
     }
 
     fn replace_job(target: &Path, cancelled: bool) -> Job {
