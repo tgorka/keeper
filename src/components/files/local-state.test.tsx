@@ -383,6 +383,43 @@ describe("DriveCard", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("names an unlistable subfolder and an unmarkable disk on the drive card", () => {
+    const unmarkable =
+      "/Volumes/Stick: keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.";
+    const unlistable =
+      "keeper cannot look inside this folder, and a file missing from this disk may have been moved into it. Files missing from this disk are not deleted from the drive until this folder can be read, or until you delete them in keeper.";
+    render(
+      <DriveCard
+        card={makeDriveCard({
+          writeBack: {
+            domain: "acme",
+            drive: "Shared",
+            warning: unmarkable,
+            error: null,
+            problems: [
+              {
+                path: "Docs/Private",
+                escaped: null,
+                problem: "unlistable",
+                sentence: unlistable,
+              },
+            ],
+            settling: [],
+            uploading: null,
+            conflicts: [],
+          },
+        })}
+        busy={false}
+        onReleaseNow={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("status").textContent).toBe(unmarkable);
+    const list = screen.getByRole("list", { name: "Not sent from this folder" });
+    expect(within(list).getByText("Docs/Private")).toBeTruthy();
+    expect(within(list).getByText(unlistable)).toBeTruthy();
+  });
 });
 
 describe("the drive card on a phone", () => {
@@ -568,5 +605,33 @@ describe("the drive card on a phone", () => {
       expect(filesRemoveDeletedHere).toHaveBeenCalledWith("acme", "Shared", "notes/gone.md"),
     );
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it("keeps an unmarkable disk warning visible while folded and counts an unlistable folder as needing attention", () => {
+    const unmarkable =
+      "/Volumes/Stick: keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.";
+    const unlistable =
+      "keeper cannot look inside this folder, and a file missing from this disk may have been moved into it. Files missing from this disk are not deleted from the drive until this folder can be read, or until you delete them in keeper.";
+    show({
+      writeBack: {
+        ...writeBack,
+        warning: unmarkable,
+        problems: [
+          {
+            path: "Docs/Private",
+            escaped: null,
+            problem: "unlistable",
+            sentence: unlistable,
+          },
+        ],
+      },
+    });
+
+    expect(screen.getByText(unmarkable)).toBeVisible();
+    expect(screen.getByText("1 needs attention")).toBeVisible();
+    expect(screen.queryByText(/waiting/)).toBeNull();
+    fireEvent.click(screen.getByText(COUNT));
+    expect(screen.getByText("Docs/Private")).toBeVisible();
+    expect(screen.getByText(unlistable)).toBeVisible();
   });
 });
