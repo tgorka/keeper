@@ -419,6 +419,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run tauri:build -- --no-bundle
         env:
+          # Match the frontend typecheck heap limit: tauri:build runs `bun run build` (`tsc && vite build`).
+          NODE_OPTIONS: --max-old-space-size=6144
           # These are public client values, not PostHog management credentials.
           KEEPER_POSTHOG_HOST: ${{ vars.KEEPER_POSTHOG_HOST }}
           KEEPER_POSTHOG_PROJECT_TOKEN: ${{ vars.KEEPER_POSTHOG_PROJECT_TOKEN }}
