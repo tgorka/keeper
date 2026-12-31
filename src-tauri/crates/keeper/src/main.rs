@@ -2,16 +2,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    // Before anything spawns a thread or WebKitWebProcess: apply Linux WebKitGTK
-    // Skia MSAA defaults unless overridden by the environment.
-    #[cfg(target_os = "linux")]
-    keeper_lib::configure_linux_webkit_env();
     // The companion window's process (CO/AD-8) is this program and nothing
     // of keeper: before keeper adopts, opens, locks or logs anything.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(code) = keeper_lib::companion_process::run_if_asked() {
         std::process::exit(code);
     }
+    // Before anything spawns a thread or WebKitWebProcess: apply Linux WebKitGTK
+    // Skia MSAA defaults unless overridden by the environment. Any spawned
+    // companion window inherits non-KEEPER_* env vars from this parent process.
+    #[cfg(target_os = "linux")]
+    keeper_lib::configure_linux_webkit_env();
     // Before anything spawns a thread (story E02 S3, story 2.5): adopt the
     // descriptors keeperd handed down (`unlock_mode` or `Mode::Shell`), if any.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
