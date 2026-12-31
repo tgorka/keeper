@@ -1574,10 +1574,22 @@ fn lens_tests(
 // Vault commands
 // ---------------------------------------------------------------------------
 
-/// Every notes-flagged profile, with its index state and unread count.
+/// What Notes says instead of "no vault" while the drives are not read yet.
+const DRIVES_NOT_READ: &str = "keeper is still reading this device's drives.";
+
+/// Every notes-flagged profile, with its index state and unread count. Refused, to be asked again
+/// on [`notes_vault::NOTES_VAULTS_CHANGED_EVENT`], while none is known and more may come.
 #[tauri::command]
 pub async fn notes_vaults(state: State<'_, AppState>) -> Result<Vec<NoteVaultVm>, IpcError> {
     let platform = Arc::clone(&state.platform);
+    if notes_vault::vaults().is_empty() && !notes_vault::known().await {
+        return Err(IpcError {
+            code: IpcErrorCode::Internal,
+            message: DRIVES_NOT_READ.to_owned(),
+            account_id: None,
+            retriable: true,
+        });
+    }
     Ok(notes_vault::vaults()
         .iter()
         .map(|vault| {

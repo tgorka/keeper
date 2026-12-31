@@ -29,7 +29,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use keeper_core::config::{AccountLayers, AppLayers, LayerSource, LayerTier, SettingOverride};
 use keeper_core::error::{CoreError, PlatformError};
@@ -81,13 +81,21 @@ impl Platform for DaemonPlatform {
         Ok(self.data_dir.clone())
     }
     fn keychain_set(&self, key: &str, value: &str) -> Result<(), CoreError> {
-        self.secrets.set(key, value).map_err(keychain)
+        let written = self.secrets.set(key, value).map_err(keychain);
+        if keeper_core::org_account::session::is_item(key) {
+            keeper_core::org_account::session::note_changed();
+        }
+        written
     }
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
         self.secrets.get(key).map_err(keychain)
     }
     fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
-        self.secrets.delete(key).map_err(keychain)
+        let deleted = self.secrets.delete(key).map_err(keychain);
+        if keeper_core::org_account::session::is_item(key) {
+            keeper_core::org_account::session::note_changed();
+        }
+        deleted
     }
     fn open_url(&self, _: &str) -> Result<(), CoreError> {
         Err(unsupported("opening a browser"))
@@ -331,14 +339,22 @@ fn check(
 /// closed until a credential reads. The start's one check that may raise
 /// the desktop's unlock prompt ([`Secrets::get_prompting`]).
 pub fn preflight(data_dir: &Path, server: Option<&str>, secrets: &dyn Secrets) -> Preflight {
+    preflight_with_server(data_dir, server, secrets).0
+}
+
+fn preflight_with_server(
+    data_dir: &Path,
+    server: Option<&str>,
+    secrets: &dyn Secrets,
+) -> (Preflight, Option<ServerUrl>) {
     let (found, server) = check(server, secrets, true);
     let why = match &found {
-        Preflight::Ready => return found,
+        Preflight::Ready => return (found, server),
         Preflight::NoCredential => "it holds no credential for this server".to_owned(),
         Preflight::Silent(why) => why.clone(),
     };
     let Some(server) = server else {
-        return found;
+        return (found, None);
     };
     let kept: Vec<String> = keeper_hq_client::databases::load_domains(data_dir, &server)
         .domains
@@ -353,13 +369,16 @@ pub fn preflight(data_dir: &Path, server: Option<&str>, secrets: &dyn Secrets) -
         "the secret store did not answer; these domains stay closed: {}",
         if kept.is_empty() { "none kept".to_owned() } else { kept.join(", ") }
     );
-    found
+    (found, Some(server))
 }
 
 /// The first wait before the credential check is asked again.
 pub const RETRY_FIRST: Duration = Duration::from_secs(5);
 /// The longest wait between two checks.
 pub const RETRY_MAX: Duration = Duration::from_secs(60);
+/// Minimum interval between manual retry wakes (such as reopening Settings
+/// while the keyring is closed).
+const WAKE_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// keeper-core's approval cards open a drive's domain through keeperd's own
 /// files opener (`crate::ports::open_files`), with its transfer, so a
@@ -397,33 +416,168 @@ pub enum AccountPrincipalState {
 /// `Err(())` when the descriptor or secret store could not be read.
 pub type SubjectReader = Arc<dyn Fn() -> Result<AccountPrincipalState, ()> + Send + Sync>;
 
-/// Reads the current [`AccountPrincipalState`] strictly read-only from
-/// `account_toml` (bounded, symlink-refusing via `load_readonly_nofollow`) and
-/// `secrets` (verifying `Binding::session` so a stale session from another
-/// descriptor is never trusted).
-pub(crate) fn read_principal_state_readonly(
-    account_toml: &Path,
-    secrets: &dyn Secrets,
-) -> Result<AccountPrincipalState, ()> {
-    let d = match descriptor::load_readonly_nofollow(account_toml) {
-        Ok(Some(d)) => d,
-        Ok(None) => return Ok(AccountPrincipalState::NoAccountConfigured),
-        Err(_) => return Err(()),
-    };
-    let key = keeper_core::org_account::session::session_key(&d.id);
-    let Some(raw) = secrets.get(&key).map_err(|_| ())? else {
-        return Ok(AccountPrincipalState::SignedOut);
-    };
-    let session: keeper_core::org_account::session::StoredSession =
-        serde_json::from_str(&raw).map_err(|_| ())?;
-    if !session.matches_binding(&keeper_core::org_account::session::Binding::session(&d))
-        || session.check_roles(&d).is_err()
-    {
-        return Ok(AccountPrincipalState::SignedOut);
+/// Subset of [`AccountDescriptor`] governing [`AccountPrincipalState`].
+#[derive(Clone, PartialEq, Eq)]
+struct PrincipalDescriptorKey {
+    id: String,
+    name: String,
+    issuer: String,
+    client_id: String,
+    token_endpoint: Option<String>,
+    required_role: Option<String>,
+}
+
+impl PrincipalDescriptorKey {
+    fn of(d: &AccountDescriptor) -> Self {
+        Self {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            issuer: d.auth.issuer.clone(),
+            client_id: d.auth.client_id.clone(),
+            token_endpoint: d.auth.endpoints.token.clone(),
+            required_role: d.auth.required_role.clone(),
+        }
     }
-    Ok(AccountPrincipalState::SignedIn(
-        crate::state::preview_subject_hash(&session.iss, &session.sub),
-    ))
+}
+
+#[derive(Default)]
+struct PrincipalCacheState {
+    descriptor_key: Option<PrincipalDescriptorKey>,
+    session_gen: u64,
+    consent_gen: u64,
+    lock_mtime: Option<SystemTime>,
+    cached: Option<AccountPrincipalState>,
+    /// Last confirmed signed-in subject hash for its descriptor binding:
+    /// preserved if a subsequent secret-store read fails because the keyring
+    /// locked or crashed mid-run.
+    last_signed_in: Option<(PrincipalDescriptorKey, String)>,
+}
+
+/// In-memory cache around read-only OIDC principal lookups so steady-state
+/// replica/settings-preview ticks never poll the OS keyring, while invalidating
+/// immediately on descriptor changes, in-process session writes, cross-process
+/// `account/session.lock` updates, or `hq_account_changed` consent bumps, and
+/// keeping the last signed-in principal across mid-run keyring lock/crash.
+struct PrincipalCache {
+    data_dir: PathBuf,
+    account_toml: PathBuf,
+    secrets: Arc<dyn Secrets>,
+    state: std::sync::Mutex<PrincipalCacheState>,
+}
+
+impl PrincipalCache {
+    fn new(data_dir: PathBuf, account_toml: PathBuf, secrets: Arc<dyn Secrets>) -> Self {
+        Self {
+            data_dir,
+            account_toml,
+            secrets,
+            state: std::sync::Mutex::default(),
+        }
+    }
+
+    fn read(&self) -> Result<AccountPrincipalState, ()> {
+        let d = match descriptor::load_readonly_nofollow(&self.account_toml) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.descriptor_key = None;
+                state.cached = None;
+                state.last_signed_in = None;
+                return Ok(AccountPrincipalState::NoAccountConfigured);
+            }
+            Err(_) => return Err(()),
+        };
+        let key = PrincipalDescriptorKey::of(&d);
+        let item_key = keeper_core::org_account::session::session_key(&d.id);
+        let session_gen = keeper_core::org_account::session::change_generation();
+        let consent_gen = crate::state::preview_consent_generation();
+        let lock_mtime = keeper_core::org_account::session::lock_mtime(&self.data_dir, &item_key);
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.descriptor_key.as_ref() == Some(&key)
+                && state.session_gen == session_gen
+                && state.consent_gen == consent_gen
+                && state.lock_mtime == lock_mtime
+            {
+                if let Some(cached) = &state.cached {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let raw = self.secrets.get(&item_key);
+        let unchanged = keeper_core::org_account::session::change_generation() == session_gen
+            && crate::state::preview_consent_generation() == consent_gen;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(_) => {
+                if let Some((held_key, hash)) = &state.last_signed_in {
+                    if held_key == &key {
+                        let preserved = AccountPrincipalState::SignedIn(hash.clone());
+                        if unchanged {
+                            state.descriptor_key = Some(key);
+                            state.session_gen = session_gen;
+                            state.consent_gen = consent_gen;
+                            state.lock_mtime = lock_mtime;
+                            state.cached = Some(preserved.clone());
+                        }
+                        return Ok(preserved);
+                    }
+                }
+                state.cached = None;
+                return Err(());
+            }
+        };
+        let Some(raw) = raw else {
+            state.last_signed_in = None;
+            let out = AccountPrincipalState::SignedOut;
+            if unchanged {
+                state.descriptor_key = Some(key);
+                state.session_gen = session_gen;
+                state.consent_gen = consent_gen;
+                state.lock_mtime = lock_mtime;
+                state.cached = Some(out.clone());
+            } else {
+                state.cached = None;
+            }
+            return Ok(out);
+        };
+        let Ok(session) =
+            serde_json::from_str::<keeper_core::org_account::session::StoredSession>(&raw)
+        else {
+            state.cached = None;
+            return Err(());
+        };
+        if !session.matches_binding(&keeper_core::org_account::session::Binding::session(&d))
+            || session.check_roles(&d).is_err()
+        {
+            state.last_signed_in = None;
+            let out = AccountPrincipalState::SignedOut;
+            if unchanged {
+                state.descriptor_key = Some(key);
+                state.session_gen = session_gen;
+                state.consent_gen = consent_gen;
+                state.lock_mtime = lock_mtime;
+                state.cached = Some(out.clone());
+            } else {
+                state.cached = None;
+            }
+            return Ok(out);
+        }
+        let hash = crate::state::preview_subject_hash(&session.iss, &session.sub);
+        let out = AccountPrincipalState::SignedIn(hash.clone());
+        state.last_signed_in = Some((key.clone(), hash));
+        if unchanged {
+            state.descriptor_key = Some(key);
+            state.session_gen = session_gen;
+            state.consent_gen = consent_gen;
+            state.lock_mtime = lock_mtime;
+            state.cached = Some(out.clone());
+        } else {
+            state.cached = None;
+        }
+        Ok(out)
+    }
 }
 
 /// Resolves the required `ACCOUNT_SETTINGS_PREVIEW_SUBJECT` value for
@@ -580,6 +734,19 @@ pub struct DaemonHq {
     subject_reader: SubjectReader,
     /// Set by [`Self::shutdown`]: the credential check's retries end.
     stopping: Arc<watch::Sender<bool>>,
+    /// Immediate quiet re-check wake for [`Self::retried`] (e.g. when a window
+    /// opens Settings right after the person unlocks the keyring).
+    retry_wake: Arc<tokio::sync::Notify>,
+    /// Last time [`Self::wake_retry`] triggered a manual wake, bounded by
+    /// [`WAKE_COOLDOWN`].
+    last_wake: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// Stop flag for the Linux D-Bus Secret Service change watcher thread.
+    #[cfg(target_os = "linux")]
+    watcher_stop: Arc<AtomicBool>,
+    /// Handle for the Linux D-Bus Secret Service change watcher thread (only
+    /// spawned when `secrets.is_linux_secret_service()` is true).
+    #[cfg(target_os = "linux")]
+    watcher: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
     /// The credential check's backoff ([`RETRY_FIRST`], [`RETRY_MAX`]).
     retry: (Duration, Duration),
 }
@@ -604,11 +771,12 @@ impl DaemonHq {
             data_dir.to_path_buf(),
             Arc::clone(&secrets),
         ));
-        let opt_in_account_toml = account_toml.clone();
-        let opt_in_secrets = Arc::clone(&secrets);
-        let subject_reader: SubjectReader = Arc::new(move || {
-            read_principal_state_readonly(&opt_in_account_toml, opt_in_secrets.as_ref())
-        });
+        let principal_cache = Arc::new(PrincipalCache::new(
+            data_dir.to_path_buf(),
+            account_toml.clone(),
+            Arc::clone(&secrets),
+        ));
+        let subject_reader: SubjectReader = Arc::new(move || principal_cache.read());
         let descriptor = Descriptor::new(account_toml);
         let http = std::sync::OnceLock::new();
         let account = Arc::new(OrgAccount::new(
@@ -637,7 +805,8 @@ impl DaemonHq {
                 subject_reader: policy_subject_reader,
                 hq: policy_hq_for_policy,
                 arrivals: crate::arrivals_here::Watch::default(),
-            }));
+            }))
+            .before_link(Arc::new(crate::before_link::LastWords));
         let hq = Hq::new(
             platform,
             Arc::new(opener),
@@ -687,8 +856,51 @@ impl DaemonHq {
             secrets,
             subject_reader,
             stopping: Arc::new(watch::channel(false).0),
+            retry_wake: Arc::new(tokio::sync::Notify::new()),
+            last_wake: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            watcher_stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            watcher: Arc::new(std::sync::Mutex::new(None)),
             retry: (RETRY_FIRST, RETRY_MAX),
         }
+    }
+
+    /// Wake a background closed-keyring retry immediately (bounded by
+    /// [`WAKE_COOLDOWN`]) so reopening Settings after unlocking the desktop
+    /// keyring connects without waiting for the full backoff interval.
+    pub fn wake_retry(&self) {
+        let should_wake = {
+            let mut last = self
+                .last_wake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if last.is_none_or(|prev| now.duration_since(prev) >= WAKE_COOLDOWN) {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_wake {
+            self.retry_wake.notify_one();
+        }
+    }
+
+    /// Closure handle for [`Self::wake_retry`], handed to `WindowHost`.
+    #[must_use]
+    pub fn retry_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let this = self.clone();
+        Arc::new(move || this.wake_retry())
+    }
+
+    /// Wake [`Self::retried`] immediately on a genuine D-Bus keyring unlock or
+    /// daemon-restart signal without being throttled by the manual Settings
+    /// cooldown (`tokio::sync::Notify::notify_one` coalesces bursts).
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn wake_retry_on_signal(&self) {
+        self.retry_wake.notify_one();
     }
 
     /// Read-only OIDC subject hash reader bound to this daemon's descriptor
@@ -748,43 +960,92 @@ impl DaemonHq {
             ended();
             return;
         }
+        #[cfg(target_os = "linux")]
+        if self.secrets.is_linux_secret_service() {
+            let mut slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none()
+                && !*self.stopping.borrow()
+                && !self.watcher_stop.load(Ordering::Acquire)
+            {
+                let wake = self.clone();
+                *slot = crate::linux_secrets::spawn_change_watcher(
+                    Arc::clone(&self.watcher_stop),
+                    Arc::new(move || wake.wake_retry_on_signal()),
+                );
+            }
+        }
         let this = self.clone();
         let task = tokio::spawn(async move {
             let first = this.checked(true).await;
-            if let Some(Preflight::Silent(_)) = first {
-                this.hq.mark_holder_failed();
-                this.ready.store(true, Ordering::Release);
-                ended();
-                if !this.retried().await {
+            let mut announced_ready = false;
+            let mut need_retry = match first {
+                Some((Preflight::Silent(why), server)) => {
+                    this.hq.mark_keyring_closed(server, why);
+                    this.ready.store(true, Ordering::Release);
+                    ended();
+                    announced_ready = true;
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    // Stopped, or the check did not finish.
+                    if !*this.stopping.borrow() {
+                        this.hq.mark_holder_failed();
+                    }
+                    this.ready.store(true, Ordering::Release);
+                    ended();
                     return;
                 }
-                tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
-            } else if first.is_none() {
-                // Stopped, or the check did not finish.
-                if !*this.stopping.borrow() {
-                    this.hq.mark_holder_failed();
+            };
+            loop {
+                if need_retry {
+                    if !this.retried().await {
+                        return;
+                    }
+                    tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
                 }
-                this.ready.store(true, Ordering::Release);
-                ended();
-                return;
-            }
-            // Under the gate: a shutdown that came first is honoured, and one
-            // that comes now waits for this start, then closes what it opened.
-            let gate = this.gate.lock().await;
-            if *gate {
-                return;
-            }
-            match this.hq.start().await {
-                Ok(()) => {
-                    tracing::info!(target: "keeper::daemon", "keeper's background service opened this device's domains");
+                // Under the gate: a shutdown that came first is honoured, and one
+                // that comes now waits for this start, then closes what it opened.
+                let gate = this.gate.lock().await;
+                if *gate {
+                    return;
                 }
-                Err(error) => {
-                    tracing::warn!(target: "keeper::daemon", %error, "keeper's background service could not start its agents server");
+                let started = this.hq.start().await;
+                drop(gate);
+                match started {
+                    Ok(()) => {
+                        tracing::info!(target: "keeper::daemon", "keeper's background service opened this device's domains");
+                        this.ready.store(true, Ordering::Release);
+                        ended();
+                        return;
+                    }
+                    Err(keeper_hq_client::HqError::Core(CoreError::Platform(
+                        PlatformError::Keychain(why),
+                    ))) => {
+                        // The keyring re-locked or restarted between preflight
+                        // and `Hq::start()`: keep `KeyringClosed`, make sure
+                        // startup does not block, and loop back into quiet
+                        // retries until the keyring answers again.
+                        let server = keeper_core::registry::get_agents_server_url(&this.data_dir)
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| ServerUrl::parse(&raw).ok().flatten());
+                        this.hq.mark_keyring_closed(server, why);
+                        if !announced_ready {
+                            this.ready.store(true, Ordering::Release);
+                            ended();
+                            announced_ready = true;
+                        }
+                        need_retry = true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "keeper::daemon", %error, "keeper's background service could not start its agents server");
+                        this.ready.store(true, Ordering::Release);
+                        ended();
+                        return;
+                    }
                 }
             }
-            drop(gate);
-            this.ready.store(true, Ordering::Release);
-            ended();
         });
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }
@@ -795,7 +1056,7 @@ impl DaemonHq {
     /// to its bound) blocks only that thread, never the runtime: a stop
     /// returns at once, and the runtime's drop never waits on the prompt
     /// (security review, finding 1). The thread touches no store.
-    async fn checked(&self, first: bool) -> Option<Preflight> {
+    async fn checked(&self, first: bool) -> Option<(Preflight, Option<ServerUrl>)> {
         let mut stopping = self.stopping.subscribe();
         if *stopping.borrow() {
             return None;
@@ -812,9 +1073,9 @@ impl DaemonHq {
                     .ok()
                     .flatten();
                 let found = if first {
-                    preflight(&dir, server.as_deref(), secrets.as_ref())
+                    preflight_with_server(&dir, server.as_deref(), secrets.as_ref())
                 } else {
-                    check(server.as_deref(), secrets.as_ref(), false).0
+                    check(server.as_deref(), secrets.as_ref(), false)
                 };
                 let _ = sent.send(found);
             });
@@ -835,8 +1096,9 @@ impl DaemonHq {
         }
     }
 
-    /// Ask the check again, quietly (never a prompt), with the backoff,
-    /// until the store answers (`true`) or the stop (`false`).
+    /// Ask the check again, quietly (never a prompt), with the backoff (or
+    /// immediately on [`Self::wake_retry`]), until the store answers (`true`)
+    /// or the stop (`false`).
     async fn retried(&self) -> bool {
         let (mut wait, max) = self.retry;
         let mut stopping = self.stopping.subscribe();
@@ -846,10 +1108,14 @@ impl DaemonHq {
             }
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
+                () = self.retry_wake.notified() => {}
                 _ = stopping.changed() => return false,
             }
             match self.checked(false).await {
-                Some(Preflight::Silent(_)) => wait = (wait * 2).min(max),
+                Some((Preflight::Silent(why), server)) => {
+                    self.hq.mark_keyring_closed(server, why);
+                    wait = (wait * 2).min(max);
+                }
                 Some(_) => return true,
                 None => return false,
             }
@@ -863,6 +1129,17 @@ impl DaemonHq {
     /// after.
     pub async fn shutdown(&self) {
         self.stopping.send_replace(true);
+        #[cfg(target_os = "linux")]
+        {
+            let handle = {
+                let mut slot = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+                self.watcher_stop.store(true, Ordering::Release);
+                slot.take()
+            };
+            if let Some(handle) = handle {
+                let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+            }
+        }
         *self.gate.lock().await = true;
         let task = self
             .task

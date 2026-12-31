@@ -102,6 +102,8 @@ interface Acts
    * screen reader that a drive's heading is that of the rows under it.
    */
   driveOf(at: string): string | undefined;
+  /** Reconcile the roving Tab stop whenever a cell expands or folds its extra links. */
+  onToggleThings(): void;
 }
 const ActsContext = createContext<Acts | null>(null);
 
@@ -193,6 +195,7 @@ function Where({ hit }: { hit: SearchHit | null }) {
 
 /** Some things, and how many more: a press shows those that came with them. */
 function Things({ things, more, at }: { things: readonly Thing[]; more: number; at: string }) {
+  const acts = useContext(ActsContext);
   const [all, setAll] = useState(false);
   const shown = all ? things : things.slice(0, FEW);
   const rest = things.length + more - shown.length;
@@ -212,7 +215,20 @@ function Things({ things, more, at }: { things: readonly Thing[]; more: number; 
           aria-label={all ? "Show fewer" : `Show ${count(rest)} more`}
           onClick={(event) => {
             event.stopPropagation();
-            setAll(!all);
+            const next = !all;
+            if (!next) {
+              // WebKit pointer activation may not move focus onto the toggle button before
+              // removing the folded links; keep focus inside the cell if an expanded link had it.
+              const active = document.activeElement;
+              const btn = event.currentTarget;
+              const cell = btn.parentElement;
+              if (active instanceof HTMLElement && active !== btn && cell?.contains(active)) {
+                const idx = Number(active.dataset.at?.split(".").pop());
+                if (idx >= FEW) btn.focus({ preventScroll: true });
+              }
+            }
+            setAll(next);
+            acts?.onToggleThings();
           }}
         >
           {all ? "fewer" : `+${count(rest)}`}
@@ -402,6 +418,8 @@ export default function AnswerTable(props: AnswerTableProps) {
   /** Where the cursor was last, and where a key sends it once that is drawn. */
   const [last, setLast] = useState<string | null>(null);
   const [wanted, setWanted] = useState<{ line: number; column: number } | null>(null);
+  const [thingsToggle, setThingsToggle] = useState(0);
+  const onToggleThings = useCallback(() => setThingsToggle((n) => n + 1), []);
 
   // The first thing there is has the table's place in the Tab order, until another was gone to. The
   // rows themselves have it where that is not drawn, and where there is nothing to go to at all.
@@ -411,6 +429,7 @@ export default function AnswerTable(props: AnswerTableProps) {
   }, [lines]);
   const tab = last ?? first;
   const [bare, setBare] = useState(first === null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: lines, drawn, and thingsToggle change which [data-row] elements exist in the DOM.
   useLayoutEffect(() => {
     const el = region.current;
     if (el === null) return;
@@ -422,7 +441,7 @@ export default function AnswerTable(props: AnswerTableProps) {
     if (at !== null && there(at)) setLast(at);
     else if (last !== null && !there(last)) setLast(null);
     setBare(!there(at) && !there(tab));
-  });
+  }, [lines, last, tab, drawn, thingsToggle]);
 
   // ── What is in view ──
   const look = useCallback(() => {
@@ -473,6 +492,15 @@ export default function AnswerTable(props: AnswerTableProps) {
   useLayoutEffect(look, [look, drawn, air]);
   const looks = useRef(look);
   looks.current = look;
+  const scrollFrame = useRef(0);
+  const onScroll = useCallback(() => {
+    if (scrollFrame.current !== 0) return;
+    scrollFrame.current = requestAnimationFrame(() => {
+      scrollFrame.current = 0;
+      looks.current();
+    });
+  }, []);
+  useEffect(() => () => cancelAnimationFrame(scrollFrame.current), []);
   useEffect(() => {
     if (region.current === null || typeof ResizeObserver === "undefined") return;
     // The inspector rises under it: what has the cursor stays in view. One observer for as long as
@@ -636,8 +664,19 @@ export default function AnswerTable(props: AnswerTableProps) {
     [parts, id],
   );
   const acts = useMemo<Acts>(
-    () => ({ tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab, driveOf }),
-    [tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab, driveOf],
+    () => ({
+      tools,
+      picked,
+      fresh,
+      canOpen,
+      onPick,
+      onOpen,
+      onMenu,
+      tab,
+      driveOf,
+      onToggleThings,
+    }),
+    [tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab, driveOf, onToggleThings],
   );
   /** A right click beside a row's things is on the row: on its first. */
   const rowMenu = (first: SearchHit | undefined) => (event: MouseEvent<HTMLElement>) => {
@@ -664,7 +703,7 @@ export default function AnswerTable(props: AnswerTableProps) {
         data-down={seen.down ? "" : undefined}
         aria-label="Rows"
         tabIndex={bare ? 0 : -1}
-        onScroll={look}
+        onScroll={onScroll}
         onKeyDown={onKeyDown}
         onFocus={(event) => {
           const at = placeAt(event.target);

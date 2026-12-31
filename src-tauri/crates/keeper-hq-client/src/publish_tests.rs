@@ -136,6 +136,7 @@ async fn device(world: &World, server: &Arc<Server>, listed: Option<Vec<DomainEn
         "keeper on test".to_owned(),
         || DeviceHosts::same("test"),
     );
+    hq.believe_omissions_at_once();
     hq.start().await.expect("starts");
     if online {
         until("the domains link", || linked(&hq, "own")).await;

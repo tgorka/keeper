@@ -45,6 +45,7 @@ import { hostReaders, readersStore } from "@/lib/people/readers";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { useDiskEncryptionNotice } from "@/lib/stores/disk-encryption-notice";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
 import { useHomeStore } from "@/lib/stores/home";
 import { useHqPairOfferStore } from "@/lib/stores/hq-pair-offer";
@@ -178,6 +179,9 @@ function UnlockedApp() {
   // Background failures Rust tells (R381): a toast, and the line under the
   // surface's own switch.
   useFailureNotices();
+  // One-shot notice when keeper's data directory lies on an unencrypted disk
+  // (Story 8.2, E08-REQ-02): runs off the boot path in Rust, quiet on phones.
+  useDiskEncryptionNotice();
   // Attempt a one-shot boot session-restore before deciding what to render.
   useSessionRestore();
   // Mirror the Rust-served per-platform capability handshake once at startup

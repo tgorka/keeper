@@ -1,6 +1,13 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AccountVm, HomeVm, HqStatusVm, ShellRegistryVm, StartView } from "@/lib/ipc/client";
+import type {
+  AccountVm,
+  DiskEncryptionNoticeVm,
+  HomeVm,
+  HqStatusVm,
+  ShellRegistryVm,
+  StartView,
+} from "@/lib/ipc/client";
 
 // Mount `App` runs `useSessionRestore`; override just `sessionRestore` with a
 // never-resolving stub so the boot hook never mutates the store (each test drives
@@ -50,6 +57,12 @@ const mockLockWindowUnlock = vi.hoisted(() =>
   })),
 );
 const mockListenWindowLockChanged = vi.hoisted(() => vi.fn(async () => () => {}));
+const mockDiskEncryptionSubscribe = vi.hoisted(() =>
+  vi.fn<(onNotice: (notice: DiskEncryptionNoticeVm | null) => void) => Promise<string>>(
+    () => new Promise(() => {}),
+  ),
+);
+const mockDiskEncryptionUnsubscribe = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
@@ -84,6 +97,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     lockStateGet: mockLockStateGet,
     lockWindowUnlock: mockLockWindowUnlock,
     listenWindowLockChanged: mockListenWindowLockChanged,
+    diskEncryptionSubscribe: mockDiskEncryptionSubscribe,
+    diskEncryptionUnsubscribe: mockDiskEncryptionUnsubscribe,
   };
 });
 
@@ -97,6 +112,7 @@ import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { resetDiskEncryptionNoticeForTest } from "@/lib/stores/disk-encryption-notice";
 import { homeStore } from "@/lib/stores/home";
 import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
@@ -151,6 +167,9 @@ describe("App", () => {
     });
     mockListenWindowLockChanged.mockReset();
     mockListenWindowLockChanged.mockResolvedValue(() => {});
+    mockDiskEncryptionSubscribe.mockReset().mockImplementation(() => new Promise(() => {}));
+    mockDiskEncryptionUnsubscribe.mockReset().mockResolvedValue(undefined);
+    resetDiskEncryptionNoticeForTest();
     accountsStore.getState().clear();
     accountsStore.setState({ hydrated: false });
     hqPairOfferStore.getState().close();
@@ -175,6 +194,7 @@ describe("App", () => {
 
   afterEach(() => {
     delete window.__KEEPER_WINDOW_LOCKED__;
+    resetDiskEncryptionNoticeForTest();
     accountsStore.getState().clear();
     accountsStore.setState({ hydrated: false });
     hqPairOfferStore.getState().close();
@@ -625,6 +645,17 @@ describe("App", () => {
     await waitFor(() => expect(mockListenNotesOpenNote).toHaveBeenCalledTimes(1));
   });
 
+  it("subscribes to the startup disk-encryption notice without blocking the shell (E08-REQ-02)", async () => {
+    accountsStore.getState().addAccount(account);
+    accountsStore.getState().markHydrated();
+    render(<App />);
+
+    // Even while `mockDiskEncryptionSubscribe` never resolves, the shell renders immediately.
+    expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
+    expect(await screen.findByRole("main", {}, { timeout: 3_000 })).toBeInTheDocument();
+    await waitFor(() => expect(mockDiskEncryptionSubscribe).toHaveBeenCalledTimes(1));
+  });
+
   /**
    * E03.1b: agent surfaces are mirrored from the app root, wherever the person is, as soon as the
    * registry lists the `a2ui` kind (the setup's committed desktop registry does). Asserted here for
@@ -912,6 +943,7 @@ describe("App", () => {
     expect(mockHomeSubscribe).not.toHaveBeenCalled();
     expect(mockCoreWatch).not.toHaveBeenCalled();
     expect(mockListenNotesOpenNote).not.toHaveBeenCalled();
+    expect(mockDiskEncryptionSubscribe).not.toHaveBeenCalled();
 
     // Clicking Unlock window hits the honest Story 2.5 refusal and keeps UnlockedApp unmounted.
     fireEvent.click(screen.getByRole("button", { name: "Unlock window" }));
@@ -924,5 +956,6 @@ describe("App", () => {
     mockLockWindowUnlock.mockResolvedValueOnce({ unlocked: true, message: null });
     fireEvent.click(screen.getByRole("button", { name: "Unlock window" }));
     expect(await screen.findByRole("navigation", { name: "Views" })).toBeInTheDocument();
+    await waitFor(() => expect(mockDiskEncryptionSubscribe).toHaveBeenCalledTimes(1));
   });
 });

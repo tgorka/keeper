@@ -3,7 +3,7 @@
 //! queries at a time as ask.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ast::Dir;
@@ -103,6 +103,81 @@ impl Lookups {
             index,
             value: Key(vec![value]),
         })
+    }
+
+    /// Deduplicated nodes whose property `key` matches any non-null value in
+    /// `items`, in ascending [`NodeId`] order, with all temporary memory and
+    /// work metered against `meter`.
+    pub fn nodes_in(
+        &mut self,
+        graph: &Graph,
+        key: u32,
+        items: &[Value],
+        meter: &mut Meter<'_>,
+        span: Span,
+    ) -> Fallible<(Vec<NodeId>, Weight)> {
+        let mut seen_keys: HashSet<Key> = HashSet::new();
+        let mut seen_weight = Weight::default();
+        let mut matched: Vec<NodeId> = Vec::new();
+        let mut matched_weight = Weight::default();
+        let mut index: Option<Arc<Index>> = None;
+        let key_entry_bytes = heap(size_of::<Value>()) + size_of::<Key>() + 1;
+        for item in items {
+            meter.step(1, span)?;
+            if item.is_null() {
+                continue;
+            }
+            meter.walk(item.reading(), span)?;
+            let lookup_key = match item {
+                Value::Text(text) if Some(key) == graph.kind_key => {
+                    Key(vec![Value::Text(graph.kinds.full(text))])
+                }
+                value => Key(vec![value.clone()]),
+            };
+            if seen_keys.contains(&lookup_key) {
+                continue;
+            }
+            let idx = match &index {
+                Some(idx) => Arc::clone(idx),
+                None => {
+                    let built = Arc::clone(self.index(graph, key, meter, span)?);
+                    index = Some(Arc::clone(&built));
+                    built
+                }
+            };
+            let Some(bucket) = idx.nodes.get(&lookup_key) else {
+                continue;
+            };
+            if bucket.is_empty() {
+                continue;
+            }
+            if seen_keys.len() == seen_keys.capacity() {
+                let next_cap = (seen_keys.capacity() * 2).max(4);
+                let next_weight = meter.take(next_cap * 8 / 7 * key_entry_bytes, span)?;
+                seen_keys.reserve(next_cap - seen_keys.len());
+                seen_weight = next_weight;
+            }
+            meter.step(bucket.len(), span)?;
+            let needed = matched.len().saturating_add(bucket.len());
+            if needed > matched.capacity() {
+                let next_cap = needed.max(matched.capacity().saturating_mul(2)).max(4);
+                let next_weight = meter.take(heap(next_cap * size_of::<NodeId>()), span)?;
+                matched.reserve_exact(next_cap - matched.len());
+                matched_weight = next_weight;
+            }
+            matched.extend_from_slice(bucket);
+            seen_keys.insert(lookup_key);
+        }
+        let multi_bucket = seen_keys.len() > 1;
+        drop(seen_keys);
+        drop(seen_weight);
+        if multi_bucket && matched.len() > 1 {
+            let log_n = (usize::BITS - matched.len().leading_zeros()) as usize;
+            meter.step(matched.len().saturating_mul(log_n.max(1)), span)?;
+            matched.sort_unstable();
+            matched.dedup();
+        }
+        Ok((matched, matched_weight))
     }
 }
 

@@ -18,6 +18,7 @@
 //! themselves are still read and written here, in the drive's folder,
 //! through `keeper-paths`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -234,9 +235,36 @@ pub(crate) fn drive_folder(
 
 // ── the shell's held domains ───────────────────────────────────────────
 
+/// What this device holds, and how far that can be believed, from one read.
+pub(crate) struct HeldNow {
+    /// Every held domain's drives with a folder on this device.
+    pub drives: Vec<HeldDrive>,
+    /// Whether these are all there is. On a phone or a tablet they are not until the agents server
+    /// has opened what the device holds, which comes after the window, nor where a domain could not
+    /// be read. A computer's answer is taken as it always was.
+    pub whole: bool,
+    /// Whose they are: the server, and who the person is there. `None` for nobody, and as long as
+    /// it is not known.
+    pub who: Option<(String, String)>,
+    /// The domains this device opens, whether or not they could be read.
+    pub domains: BTreeSet<String>,
+}
+
 /// Every held domain's drives with a folder on this device; nothing when the
 /// agents server is not started.
 pub(crate) fn held() -> Vec<HeldDrive> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return daemon::keeperds::drives();
+    }
+    held_now().drives
+}
+
+/// Every linked domain's drives with a folder on this device, matching keeperd's
+/// `keeper_daemon::window::drives::held_drives` and [`are_listed`]: a domain that
+/// has not been linked in this run is not open yet.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn held_linked() -> Vec<HeldDrive> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         return daemon::keeperds::drives();
@@ -253,17 +281,88 @@ pub(crate) fn held() -> Vec<HeldDrive> {
         .collect();
     let mut out = Vec::new();
     for domain in names {
-        let listed = crate::files_readonly_ipc::open_cached(&hq, &domain)
+        let listed = crate::files_readonly_ipc::open_linked_cached(&hq, &domain)
             .and_then(|files| held_in(&files, &domain).map_err(|error| error.to_string()));
         match listed {
             Ok(drives) => out.extend(drives),
-            Err(error) => tracing::debug!(%domain, %error, "files: drives not listed"),
+            Err(error) => {
+                tracing::debug!(%domain, %error, "files: linked drives not listed");
+            }
         }
     }
     out
 }
 
-/// Whether [`held`] names every drive there is here, or some may only not be open yet
+/// [`HeldNow`] of the process's agents server, or of keeperd's drives.
+pub(crate) fn held_now() -> HeldNow {
+    let all = |drives| HeldNow {
+        drives,
+        whole: true,
+        who: None,
+        domains: BTreeSet::new(),
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return all(daemon::keeperds::drives());
+    }
+    let mut now = match crate::hq_ipc::service() {
+        Some(hq) => held_now_of(&hq),
+        None => HeldNow {
+            whole: false,
+            ..all(Vec::new())
+        },
+    };
+    now.whole |= cfg!(desktop);
+    now
+}
+
+/// [`HeldNow`] of `hq`. What the server said last stands while it is away: a removed device holds
+/// nothing to read, and a domain that was left is not among the domains.
+pub(crate) fn held_now_of(hq: &keeper_hq_client::Hq) -> HeldNow {
+    use keeper_accounts::DomainsState;
+    use keeper_hq_client::vm::{HqHolderVm, HqPhase};
+
+    let (nobody, who, phase) = {
+        let status = hq.status();
+        let status = status.borrow();
+        let (nobody, who) = match &status.holder {
+            None | Some(HqHolderVm::Failed) => (false, None),
+            Some(HqHolderVm::Nobody) => (true, None),
+            Some(HqHolderVm::Person {
+                server, actor_id, ..
+            }) => (false, Some((server.clone(), actor_id.clone()))),
+        };
+        (nobody, who, status.phase)
+    };
+    let view = hq.domains().borrow().clone();
+    // A removed device opens nothing, and neither does one with no server: that is known.
+    // The status is said a moment before the domains: a paired device (or one waiting on a
+    // closed desktop keyring) still has a server to ask even while domains says NotConnected.
+    let opens = !matches!(view.state, DomainsState::Removed)
+        && (view.state != DomainsState::NotConnected
+            || matches!(phase, HqPhase::Paired | HqPhase::KeyringClosed));
+    let mut now = HeldNow {
+        drives: Vec::new(),
+        // Of one paired this moment the server has not said yet which domains there are.
+        whole: nobody || (who.is_some() && (!opens || view.read_at_ms.is_some())),
+        who,
+        domains: view.domains.into_iter().map(|entry| entry.name).collect(),
+    };
+    for domain in &now.domains {
+        let listed = crate::files_readonly_ipc::open_cached(hq, domain)
+            .and_then(|files| held_in(&files, domain).map_err(|error| error.to_string()));
+        match listed {
+            Ok(drives) => now.drives.extend(drives),
+            Err(error) => {
+                tracing::debug!(%domain, %error, "files: drives not listed");
+                now.whole &= nobody || !opens;
+            }
+        }
+    }
+    now
+}
+
+/// Whether [`held_linked`] names every drive there is here, or some may only not be open yet
 /// (`keeper_daemon::window::drives::are_all`): keeper has just started, or the agents server
 /// is out of reach. Ask this before the drives.
 #[cfg(desktop)]
@@ -293,6 +392,12 @@ pub(crate) fn opener(domain: &str) -> Arc<dyn Fn() -> Result<Files, String> + Se
 /// The held drive whose id is `id` (`files-<hex>`).
 pub(crate) fn by_id(id: &str) -> Option<HeldDrive> {
     held().into_iter().find(|held| held.id() == id)
+}
+
+/// The linked held drive whose id is `id` (`files-<hex>`).
+#[cfg(desktop)]
+pub(crate) fn linked_by_id(id: &str) -> Option<HeldDrive> {
+    held_linked().into_iter().find(|held| held.id() == id)
 }
 
 /// Resolve `root_id` to a [`DriveFolder`] for the sessions runtime.

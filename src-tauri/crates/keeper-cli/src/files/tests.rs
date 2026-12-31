@@ -3191,6 +3191,39 @@ fn seed_replica(state: &Path, database: &str, client: &str) {
     replica.join();
 }
 
+/// Seed a replica SQLite file whose base files/graph units and named drives are
+/// registered through `SyncularReplica` (with real SSP2 registration ids) and
+/// marked whole as if already pulled from the server before going offline.
+fn seed_pulled_replica(state: &Path, database: &str, actor: &str, client: &str, drives: &[&str]) {
+    let mut units = keeper_files::units(database, actor, client);
+    for drive in drives {
+        units.push(keeper_ports::Unit::of(
+            keeper_files::DRIVE_VARIABLE,
+            &format!("{database}/{drive}"),
+        ));
+    }
+    let replica = SyncularReplica::open(ReplicaSpec {
+        database: database.to_owned(),
+        path: state.join(format!("{database}.sqlite")),
+        client_id: Some(client.to_owned()),
+        link: None,
+        units,
+        watch_presence: None,
+    })
+    .expect("seed pulled replica");
+    replica.close();
+    replica.join();
+    let conn = rusqlite::Connection::open(state.join(format!("{database}.sqlite")))
+        .expect("open replica sqlite");
+    conn.execute(
+        "UPDATE _syncular_units SET status = 'active', cursor = NULL, bootstrap_state = NULL",
+        [],
+    )
+    .expect("mark seeded units pulled");
+    conn.execute("DELETE FROM _syncular_meta WHERE key = 'keeperArrears'", [])
+        .expect("clear arrears");
+}
+
 fn seed_replica_with_outbox(state: &Path, database: &str, client: &str) {
     use keeper_ports::RowOp;
     let replica = SyncularReplica::open(ReplicaSpec {
@@ -3790,7 +3823,7 @@ fn cli_check_and_release_mode_gate_private_holds_and_filter_summaries() {
 
     // Seed real SyncularReplica schema (`files_head`, `files_entries`) and populate 205 private
     // files (exceeding the 200-line card page), 1 unread file, and 3 visible files.
-    seed_replica(state.path(), DOMAIN, "a.c");
+    seed_pulled_replica(state.path(), DOMAIN, "a", "a.c", &["main"]);
     let drive_root = "01J0000000000000000000R00T";
     let drive_key = format!("{DOMAIN}/main");
     let priv_count = 205usize;
@@ -4116,7 +4149,7 @@ fn cli_check_and_release_mode_filter_card_stats_flushed_and_round() {
     };
     let layout = Layout::under(&args.state);
 
-    seed_replica(state.path(), DOMAIN, "a.c");
+    seed_pulled_replica(state.path(), DOMAIN, "a", "a.c", &["main"]);
     let drive_root = "01J0000000000000000000R00T";
     let drive_key = format!("{DOMAIN}/main");
     let cid = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
@@ -4476,7 +4509,7 @@ fn cli_check_and_release_mode_sanitize_restricted_flush_and_round_errors() {
     };
     let layout = Layout::under(&args.state);
 
-    seed_replica(state.path(), DOMAIN, client_id);
+    seed_pulled_replica(state.path(), DOMAIN, "a", client_id, &["main"]);
     let drive_root = "01J0000000000000000000R00T";
     let drive_key = format!("{DOMAIN}/main");
     let secret_id = "01J00000000000000000SECRET";

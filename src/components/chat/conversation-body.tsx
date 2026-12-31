@@ -906,7 +906,7 @@ export function ConversationBody({
     const trackPin = () => {
       pinned = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
     };
-    el.addEventListener("scroll", trackPin);
+    el.addEventListener("scroll", trackPin, { passive: true });
     const observer = new ResizeObserver(() => {
       if (pinned) {
         el.scrollTop = el.scrollHeight;
@@ -1694,7 +1694,7 @@ export function ConversationBody({
         </div>
       ) : thread?.first != null && rows.length === 0 ? (
         // A thread that has nothing of its own yet: what it is about, as the room has it.
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4">
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-4 [contain:layout_paint]">
           <MessageBubble item={thread.first} grouped={false} />
           <HistoryBoundary
             state={loaded ? boundaryState : "paginating"}
@@ -1737,7 +1737,7 @@ export function ConversationBody({
           // over-scroll flick leaves no stranded body offset behind the fixed
           // phone shell. Gated on the phone tier so desktop stays byte-for-byte.
           className={cn(
-            "flex min-h-0 flex-1 flex-col overflow-y-auto",
+            "flex min-h-0 flex-1 flex-col overflow-y-auto [contain:layout_paint]",
             phone && "overscroll-contain",
           )}
           onKeyDown={onKeyDown}

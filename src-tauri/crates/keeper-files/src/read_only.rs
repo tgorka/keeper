@@ -627,6 +627,87 @@ pub(crate) fn invalidate_bindings_on_error(path: &Path) {
     }
 }
 
+/// Fast close path for a [`LocalStore`] handle that performed no writes: when
+/// the bindings cache already matches the file's current [`DbStat`] at
+/// `owner_epoch`, drops `conn` without running `PRAGMA wal_checkpoint(TRUNCATE)`
+/// or `BEGIN IMMEDIATE`, then verifies on-disk metadata did not move during
+/// close (failing closed if an external writer changed the file). When the WAL
+/// is already absent/empty, clears `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` before
+/// dropping so SQLite unlinks empty `-wal`/`-shm` sidecars on last-connection
+/// close with zero checkpoint I/O. Falls back to [`sync_bindings_on_close`]
+/// whenever the cache is absent or out of date.
+pub(crate) fn close_clean_conn(path: &Path, owner_epoch: u64, conn: rusqlite::Connection) {
+    let key = cache_path_key(path);
+    let lock = path_lock(&key);
+    let guard = before_deadline(&lock, &key);
+    if guard.is_none() || keeper_private::deadline_over() {
+        drop(conn);
+        return;
+    }
+    if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+        drop(conn);
+        let mut cache = bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache
+            .get(&key)
+            .is_some_and(|entry| entry.epoch == owner_epoch)
+        {
+            cache.remove(&key);
+            drop(cache);
+            bump_bindings_revision();
+        }
+        return;
+    }
+    let stat_before = read_db_stat(&key).ok().flatten();
+    let cache_matches = stat_before.as_ref().is_some_and(|stat| {
+        bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|entry| entry.epoch == owner_epoch && entry.stat == *stat)
+    });
+    if !cache_matches {
+        drop(guard);
+        let _ = conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            false,
+        );
+        sync_bindings_on_close(path, owner_epoch, conn);
+        return;
+    }
+    let wal_was_empty = stat_before.as_ref().is_some_and(|stat| stat.wal.is_none());
+    if wal_was_empty {
+        let _ = conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            false,
+        );
+    }
+    drop(conn);
+
+    #[cfg(test)]
+    tests::invoke_after_close_hook(&key);
+
+    let stat_after = read_db_stat(&key).ok().flatten();
+    let epoch_ok = CACHE_EPOCH.load(Ordering::SeqCst) == owner_epoch;
+    let unchanged = match (&stat_before, &stat_after) {
+        (Some(before), Some(after)) => {
+            after == before || (wal_was_empty && after.db == before.db && after.wal.is_none())
+        }
+        _ => false,
+    };
+    if !epoch_ok || !unchanged {
+        let removed = bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key)
+            .is_some();
+        if removed {
+            bump_bindings_revision();
+        }
+    }
+}
+
 /// Checkpoint (non-blocking) and snapshot bindings from `conn` before closing
 /// it, drop `conn`, and publish the post-close [`DbStat`] only when on-disk
 /// metadata matches the pre-close snapshot (or an expected clean unlink of an
@@ -882,7 +963,7 @@ pub fn verified_drives_cancellable(
                     generation,
                 });
             }
-            Marker::Here { .. } | Marker::Missing | Marker::Unreadable => {
+            Marker::Here { .. } | Marker::Missing | Marker::Denied | Marker::Unreadable => {
                 incomplete = true;
             }
         }

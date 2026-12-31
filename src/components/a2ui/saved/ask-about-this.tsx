@@ -14,14 +14,17 @@ import {
 import { Button } from "@/components/ui/button";
 import { desktopConversation } from "@/lib/contributions/journey-companion-desktop";
 import type { PanelSubject } from "@/lib/stores/a2ui-stone";
+import { cn } from "@/lib/utils";
 
 export function AskAboutThis({
   subject,
   onRefused,
+  className,
 }: {
   subject: PanelSubject;
   /** Why no conversation opened, to be said where this stands; `null` as it is asked anew. */
   onRefused: (sentence: string | null) => void;
+  className?: string;
 }) {
   const can = useCanAskAbout(desktopConversation);
   const stands = useRef(false);
@@ -38,7 +41,7 @@ export function AskAboutThis({
       type="button"
       variant="outline"
       size="sm"
-      className="shrink-0"
+      className={cn("shrink-0", className)}
       title={askAboutHint()}
       onClick={() => {
         onRefused(null);

@@ -253,6 +253,7 @@ async fn a_joined_domain_is_listed_and_a_left_one_is_not() {
     world.paired(SERVER, &["makidrive"]);
     *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
     let hq = world.hq();
+    hq.believe_omissions_at_once();
     hq.start().await.expect("starts");
     until("makidrive links", || linked(&hq, "makidrive")).await;
     let mut subscriber = Subscriber::of(&hq);

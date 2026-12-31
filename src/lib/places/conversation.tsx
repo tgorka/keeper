@@ -12,6 +12,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import type { PlaceLink, PlaceNodeRef, PlaceVm } from "@/components/graph-journey/places/contract";
+import { useWindowInFront } from "@/hooks/use-in-front";
 import { asOf, titleOf } from "@/lib/companion-rows";
 import { logFailure } from "@/lib/failure";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
@@ -46,7 +47,7 @@ export { matchConversationRow };
 import { publishPlace } from "./published";
 import { CONVERSATION_PLACE_ID } from "./requested-place";
 import { sessionLink } from "./session-link";
-import { useSeen } from "./views-here";
+import { useOnMap } from "./views-here";
 
 const drawFace = () =>
   import("@/components/agents-inside/stone-face").then((module) => module.StoneFace);
@@ -666,7 +667,10 @@ export function ConversationPlace() {
   // Signed out nothing of it stands on the map. T3 Code that only stopped says so itself, on its stone.
   const access =
     on !== false && reason !== "off" && reason !== "not_connected" && reason !== "revoked";
-  const seen = useSeen(CONVERSATION_PLACE_ID);
+  // Map presence stays intact across window blur so displayed links and any open PR confirmation
+  // are never dismissed while background polling is paused inside the neighbour coordinator.
+  const seen = useOnMap(CONVERSATION_PLACE_ID);
+  const inFront = useWindowInFront();
 
   const { threadId, environmentId } = vm;
   const row = useMemo(
@@ -674,11 +678,11 @@ export function ConversationPlace() {
     [threadId, environmentId, active, other],
   );
 
-  const saved = useSaved(row, seen);
+  const saved = useSaved(row, seen && inFront);
   const project = row?.project.key ?? null;
   const read = useMemo(
-    () => (seen && project !== null ? () => projectLinks([project]) : null),
-    [seen, project],
+    () => (seen && inFront && project !== null ? () => projectLinks([project]) : null),
+    [seen, inFront, project],
   );
   const { found } = useSessionsRead(read, access);
   const session = project === null ? undefined : found?.of[project];

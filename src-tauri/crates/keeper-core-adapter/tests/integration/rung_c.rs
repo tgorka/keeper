@@ -1020,7 +1020,8 @@ async fn embedded_create_refuses_initially_empty_private_role_folder_and_default
             _: &str,
             subfolder: Option<&str>,
             notes: &[&str],
-        ) -> Result<std::collections::HashSet<String>, String> {
+        ) -> Result<std::collections::HashSet<String>, keeper_core_adapter::notes::ShutError>
+        {
             let sub = subfolder.unwrap_or("").trim().trim_matches('/');
             let mut out = std::collections::HashSet::new();
             for rel in notes {

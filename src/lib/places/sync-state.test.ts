@@ -10,6 +10,8 @@ import {
 import {
   conflictsOf,
   copiedAtMs,
+  deletedStillHereLabel,
+  deletedStillHereOf,
   driveState,
   longOffline,
   NOT_READ,
@@ -26,7 +28,10 @@ const reading = (...domains: DomainSyncVm[]) =>
   syncReading({ ...NOT_READ, vm: overviewFixture(...domains) });
 
 const COPY = "10-projects/brief.sync-conflict-20261221-101500-mac2.md";
-const problem = (path: string, kind: "failed" | "waitingForNetwork" | "unlistable") => ({
+const problem = (
+  path: string,
+  kind: "failed" | "waitingForNetwork" | "unlistable" | "openUnknown",
+) => ({
   path,
   escaped: null,
   problem: kind,
@@ -76,6 +81,18 @@ describe("the state of a drive", () => {
       "a folder keeper cannot look into",
       { drives: [driveFixture("main", { problems: [problem("Private", "unlistable")] })] },
       "Not checked. why Private",
+    ],
+    [
+      "a disk keeper could not mark",
+      {
+        drives: [
+          driveFixture("main", {
+            warning:
+              "/Volumes/Stick: keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.",
+          }),
+        ],
+      },
+      "Not checked. /Volumes/Stick: keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.",
     ],
   ])("says %s", (_, over, words) => {
     expect(said(domainFixture("tgdrive", over))).toBe(words);
@@ -127,6 +144,26 @@ describe("the state of a drive", () => {
     const queue = queueFixture(putFixture("main", "plan.pdf", true));
     expect(said(domainFixture("tgdrive", { drives: [drive], queue }))).toBe("2 files not sent");
   });
+
+  it("does not say up to date when files deleted elsewhere remain on disk (openUnknown)", () => {
+    const drive = driveFixture("main", {
+      problems: [problem("notes/gone.md", "openUnknown"), problem("notes/other.md", "failed")],
+    });
+    const domain = domainFixture("tgdrive", { drives: [drive] });
+    expect(said(domain)).toBe("2 files not sent");
+    expect(reading(domain)).toMatchObject({ tone: "warn", text: "2 files not sent" });
+    expect(deletedStillHereOf("tgdrive", drive)).toEqual([
+      {
+        domain: "tgdrive",
+        drive: "main",
+        path: "notes/gone.md",
+        escaped: null,
+        sentence: "why notes/gone.md",
+      },
+    ]);
+    expect(deletedStillHereLabel(1)).toBe("1 file deleted elsewhere is still on this computer");
+    expect(deletedStillHereLabel(3)).toBe("3 files deleted elsewhere are still on this computer");
+  });
 });
 
 describe("the reading of every drive", () => {
@@ -140,6 +177,26 @@ describe("the reading of every drive", () => {
     });
     const known = { ...NOT_READ, vm: overviewFixture(domainFixture("tgdrive")), failed };
     expect(syncReading(known)).toMatchObject({ tone: "warn", text: "Not checked" });
+    const unmarkable = domainFixture("tgdrive", {
+      drives: [
+        driveFixture("main", {
+          warning: "/Volumes/Stick: keeper could not mark this disk (it may be read-only).",
+        }),
+      ],
+    });
+    expect(reading(unmarkable)).toMatchObject({
+      tone: "warn",
+      icon: "warning",
+      text: "Not checked",
+    });
+    const unlistable = domainFixture("tgdrive", {
+      drives: [driveFixture("main", { problems: [problem("Private", "unlistable")] })],
+    });
+    expect(reading(unlistable)).toMatchObject({
+      tone: "warn",
+      icon: "warning",
+      text: "Not checked",
+    });
   });
 
   it("names the drive that is off while the others are not", () => {

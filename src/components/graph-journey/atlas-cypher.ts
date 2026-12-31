@@ -26,6 +26,7 @@ import {
   notHere,
   type SoFar,
 } from "./atlas";
+import { scope as findScope, topFor, unsaid, whole } from "./atlas-search";
 import { type CypherTitle, type CypherVocabulary, NOT_ASKED_HERE } from "./cypher/contract";
 import type { SearchQuestion } from "./search-question";
 import type { AnswerCell, AnswerPage, AnswerPart, Asked, Question } from "./use-search";
@@ -104,10 +105,10 @@ export async function cypherAll(
   ask: CypherAsk,
   soFar?: SoFar<CypherAnswer>,
 ): Promise<CypherAnswer> {
-  const tops = await atlas.topFor(ask, soFar);
-  const under = await atlas.scope(ask, true);
-  const scope = under ?? atlas.whole(ask);
-  const failed = new Set(atlas.unsaid(scope));
+  const tops = await topFor(atlas, ask, soFar);
+  const under = await findScope(atlas, ask, true);
+  const scope = under ?? whole(atlas, ask);
+  const failed = new Set(unsaid(scope));
   const away = new Set(scope.away);
   const narrowed = scope.places.some(({ collection }) => collection !== null);
   const drives = atlas.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
@@ -224,7 +225,7 @@ async function asked(
   atlas: Atlas,
   where: AskedWhere,
 ): Promise<{ here: DomainVm[]; failed: Set<string>; all: boolean }> {
-  const scope = (await atlas.scope(where, false)) ?? atlas.whole(where);
+  const scope = (await findScope(atlas, where, false)) ?? whole(atlas, where);
   const drives = atlas.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
   const here = drives.filter((drive) => !atlas.absent.has(driveKey(drive)));
   return {

@@ -50,7 +50,7 @@ export function useKeyboardInset({ enabled }: { enabled: boolean }): void {
 
     update();
     viewport.addEventListener("resize", update);
-    viewport.addEventListener("scroll", update);
+    viewport.addEventListener("scroll", update, { passive: true });
     // Orientation/rotation can update `window.innerHeight` (the layout viewport)
     // without emitting a visualViewport event; a window `resize` listener keeps
     // the inset from going stale after a rotate.

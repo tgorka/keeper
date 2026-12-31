@@ -1,4 +1,13 @@
-import { fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { BUSY } from "@/lib/ask-graph";
 import { coreClient, resetCoreClientForTest } from "@/lib/core";
@@ -352,4 +361,120 @@ it("keeps the conversation beside the file and makes every member a name on the 
   expect(visit).toHaveBeenCalledWith(
     expect.objectContaining({ collection: expect.objectContaining({ id: RIVER_IDS.y2026 }) }),
   );
+});
+
+it("preserves scroll history immediately on Back/Forward without re-rendering RiverView while scrolling", async () => {
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
+  const commits = vi.fn();
+  render(
+    <Profiler id="river" onRender={commits}>
+      <RiverView shell={shellWith(undefined)} />
+    </Profiler>,
+  );
+  for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+    await waitFor(() => expect(row(id)).toBeInTheDocument());
+    fireEvent.click(row(id) as HTMLElement);
+  }
+  await waitFor(() => expect(count(RIVER_IDS.winterLight)).toBeInTheDocument());
+
+  fireEvent.click(count(RIVER_IDS.winterLight) as HTMLElement);
+  await button(/^Incoming Links to\. 60/);
+  await waitFor(() => expect(names()[0]).toHaveFocus());
+
+  const pane = document.querySelector(".connections-members") as HTMLElement;
+  const groupsList = document.querySelector(".connections-list") as HTMLElement;
+  commits.mockClear();
+
+  // Rapid scrolling updates RiverView's live ref synchronously with zero RiverView re-renders.
+  for (const top of [40, 80, 120, 160, 240]) {
+    pane.scrollTop = top;
+    fireEvent.scroll(pane);
+  }
+  groupsList.scrollTop = 60;
+  fireEvent.scroll(groupsList);
+  expect(commits).not.toHaveBeenCalled();
+
+  // Pressing Back immediately (no timer, no scrollend) and Forward restores both scroll offsets.
+  fireEvent.click(back());
+  await waitFor(() => expect(row(RIVER_IDS.winterLight)).toHaveFocus());
+  fireEvent.click(forward());
+  await button(/^Incoming Links to\. 60/);
+  expect(document.querySelector(".connections-members")?.scrollTop).toBe(240);
+  expect(document.querySelector(".connections-list")?.scrollTop).toBe(60);
+
+  // Scrolling back to 0 and immediately clicking the Connections "Files" button also saves 0.
+  const restoredPane = document.querySelector(".connections-members") as HTMLElement;
+  restoredPane.scrollTop = 0;
+  fireEvent.scroll(restoredPane);
+  fireEvent.click(screen.getByRole("button", { name: "Files" }));
+  await waitFor(() => expect(document.querySelector(".connections-members")).toBeNull());
+  fireEvent.click(forward());
+  await button(/^Incoming Links to\. 60/);
+  expect(document.querySelector(".connections-members")?.scrollTop).toBe(0);
+  expect(document.querySelector(".connections-list")?.scrollTop).toBe(60);
+});
+
+it("keeps Connections scroll offsets across viewport remounts and batched group-switch + scroll + Back", async () => {
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
+  const observers: ResizeObserverCallback[] = [];
+  const OriginalResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(cb: ResizeObserverCallback) {
+      observers.push(cb);
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  let planeWidth = 1260;
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+    return this.classList.contains("journey-plane") ? planeWidth : 0;
+  });
+
+  try {
+    await open();
+    fireEvent.click(count(RIVER_IDS.winterLight) as HTMLElement);
+    await button(/^Incoming Links to\. 60/);
+    await waitFor(() => expect(names()[0]).toHaveFocus());
+
+    const pane = document.querySelector(".connections-members") as HTMLElement;
+    const groupsList = document.querySelector(".connections-list") as HTMLElement;
+    pane.scrollTop = 240;
+    fireEvent.scroll(pane);
+    groupsList.scrollTop = 55;
+    fireEvent.scroll(groupsList);
+
+    // Shrink the map below 940px (unmounting Connections inside JourneyMap), then enlarge it again.
+    planeWidth = 800;
+    act(() => {
+      for (const cb of observers) cb([], {} as ResizeObserver);
+    });
+    expect(document.querySelector(".connections-members")).toBeNull();
+
+    planeWidth = 1260;
+    act(() => {
+      for (const cb of observers) cb([], {} as ResizeObserver);
+    });
+    await button(/^Incoming Links to\. 60/);
+    expect(document.querySelector(".connections-members")?.scrollTop).toBe(240);
+    expect(document.querySelector(".connections-list")?.scrollTop).toBe(55);
+
+    // Switch away from the long group and back via its header, then dispatch the first scroll and
+    // Back in a single React batch — Forward must still restore the scrolled offset.
+    fireEvent.click(await button(/^Incoming Replaced by\. 1/));
+    fireEvent.click(await button(/^Incoming Links to\. 60/));
+    const backBtn = back();
+    const membersAfterSwitch = document.querySelector(".connections-members") as HTMLElement;
+    act(() => {
+      membersAfterSwitch.scrollTop = 210;
+      membersAfterSwitch.dispatchEvent(new Event("scroll", { bubbles: false }));
+      backBtn.click();
+    });
+    await waitFor(() => expect(document.querySelector(".connections-members")).toBeNull());
+    fireEvent.click(forward());
+    await button(/^Incoming Links to\. 60/);
+    expect(document.querySelector(".connections-members")?.scrollTop).toBe(210);
+  } finally {
+    globalThis.ResizeObserver = OriginalResizeObserver;
+  }
 });

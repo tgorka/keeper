@@ -31,6 +31,7 @@ import { IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
 import type { ReadOnlyRootVm } from "@/lib/ipc/client";
 import { filesPhoneRound } from "@/lib/ipc/client";
+import { listenFilesCardsChanged } from "@/lib/ipc/files-cards-events";
 import { useShellOffline } from "@/lib/stores/account-status";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { filesTargetStore } from "@/lib/stores/files-target";
@@ -73,7 +74,7 @@ function Row({
         type="button"
         data-testid={testId}
         onClick={onPress}
-        className="flex min-h-11 w-full min-w-0 items-center gap-3 px-4 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex min-h-11 w-full min-w-0 items-center gap-3 px-4 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
       >
         <Icon className="size-5 shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -116,6 +117,20 @@ export function FilesPhonePane() {
       setReadOnly(null);
     }
   };
+
+  // A round that nobody pressed for sent what waited, or found something: the drive's card is read again.
+  useEffect(() => {
+    let gone = false;
+    let unlisten: (() => void) | undefined;
+    listenFilesCardsChanged(() => setRootsReload((n) => n + 1)).then((off) => {
+      if (gone) off();
+      else unlisten = off;
+    }, logFailure("phoneFiles.listenCards"));
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     if (readOnly === null || refreshing) {
@@ -212,7 +227,10 @@ export function FilesPhonePane() {
         </div>
       </div>
     ) : (
-      <div data-slot={FILES_PHONE_PROFILES_SLOT} className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        data-slot={FILES_PHONE_PROFILES_SLOT}
+        className="min-h-0 flex-1 overflow-y-auto [contain:layout_paint]"
+      >
         {readOnlyRoots === null ? (
           <p className="px-4 py-3 text-muted-foreground text-sm">{FILES_READING_SENTENCE}</p>
         ) : readOnlyRoots.length === 0 ? (

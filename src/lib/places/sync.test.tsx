@@ -5,6 +5,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   filesSyncOverview: vi.fn(),
   filesSyncNow: vi.fn(),
+  filesRemoveDeletedHere: vi.fn(),
   filesReadonlyList: vi.fn(),
   filesReadonlyRoots: vi.fn(),
   graphNodeOfEntry: vi.fn(),
@@ -19,6 +20,7 @@ import { SYNC_CONFLICT_LEAD, SYNC_CONFLICT_LEAD_LEFT } from "@/components/sync/c
 import {
   filesReadonlyList,
   filesReadonlyRoots,
+  filesRemoveDeletedHere,
   filesSyncNow,
   filesSyncOverview,
   frontendErrorReport,
@@ -213,6 +215,66 @@ describe("syncVm", () => {
     );
     expect(vmOf({ vm: conflicted() })?.face.acts[0].off).toBeNull();
   });
+
+  it("publishes a folder node tie for files deleted elsewhere still on disk (1 and many)", async () => {
+    const sentence =
+      "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.";
+    const openUnknown = (path: string) => ({
+      path,
+      escaped: null,
+      problem: "openUnknown" as const,
+      sentence,
+    });
+    const removeDeleted = vi.fn(async () => null);
+    const rootLink = "keeper://d/tgdrive/node/n-root";
+    const one = overviewFixture(
+      domainFixture("tgdrive", {
+        drives: [driveFixture("main", { problems: [openUnknown("notes/gone.md")] })],
+      }),
+    );
+    const vmOne = syncVm(
+      { ...NOT_READ, vm: one, driveFolders: { "tgdrive/main": rootLink } },
+      [],
+      () => null,
+      { versions: versionsWith([]), removeDeleted },
+    );
+    expect(vmOne?.reading).toMatchObject({ tone: "warn", text: "1 file not sent" });
+    expect(vmOne?.ties).toHaveLength(1);
+    expect(vmOne?.ties[0]).toMatchObject({
+      link: rootLink,
+      verb: "Deleted elsewhere",
+      says: "1 file deleted elsewhere is still on this computer",
+    });
+    expect(vmOne?.ties[0].items).toHaveLength(1);
+    expect(vmOne?.ties[0].items?.[0]).toMatchObject({
+      title: "notes/gone.md",
+      detail: sentence,
+      actLabel: "Remove it here",
+    });
+    await vmOne?.ties[0].items?.[0].run();
+    expect(removeDeleted).toHaveBeenCalledWith("tgdrive", "main", "notes/gone.md");
+
+    const two = overviewFixture(
+      domainFixture("tgdrive", {
+        drives: [
+          driveFixture("main", {
+            problems: [openUnknown("notes/a.md"), openUnknown("notes/b.md")],
+          }),
+        ],
+      }),
+    );
+    const vmTwo = syncVm(
+      { ...NOT_READ, vm: two, driveFolders: { "tgdrive/main": rootLink } },
+      [],
+      () => null,
+      { versions: versionsWith([]), removeDeleted },
+    );
+    expect(vmTwo?.ties[0]).toMatchObject({
+      link: rootLink,
+      says: "2 files deleted elsewhere are still on this computer",
+    });
+    expect(vmTwo?.ties[0].items?.map(({ title }) => title)).toEqual(["notes/a.md", "notes/b.md"]);
+  });
 });
 
 describe("Sync on one drive's node (E05-REQ-07)", () => {
@@ -371,6 +433,7 @@ describe("SyncPlace", () => {
     vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
     vi.mocked(filesSyncOverview).mockReset().mockResolvedValue(conflicted());
     vi.mocked(filesSyncNow).mockReset();
+    vi.mocked(filesRemoveDeletedHere).mockReset();
     vi.mocked(filesReadonlyList).mockReset();
     vi.mocked(filesReadonlyRoots).mockReset();
     vi.mocked(graphNodeOfEntry).mockReset();
@@ -654,5 +717,52 @@ describe("SyncPlace", () => {
     expect(note("beta")).toBe("Sent 1 waiting file.");
     await later(SAID_MS);
     expect([note("alpha"), note("beta")]).toEqual([null, null]);
+  });
+
+  it("resolves a drive's folder node for openUnknown files and removes on Remove it here", async () => {
+    const sentence =
+      "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.";
+    const withStuck = overviewFixture(
+      domainFixture("tgdrive", {
+        drives: [
+          driveFixture("main", {
+            problems: [{ path: "notes/gone.md", escaped: null, problem: "openUnknown", sentence }],
+          }),
+        ],
+      }),
+    );
+    const cleaned = overviewFixture(domainFixture("tgdrive"));
+    vi.mocked(filesSyncOverview).mockResolvedValueOnce(withStuck).mockResolvedValueOnce(cleaned);
+    vi.mocked(filesReadonlyRoots).mockResolvedValue([
+      { domain: "tgdrive", drive: "main", rootId: "e-root" } as never,
+    ]);
+    vi.mocked(graphNodeOfEntry).mockResolvedValue({
+      node: { id: "n-root", title: "Tgdrive", lifecycle: "active" },
+    } as never);
+    vi.mocked(filesRemoveDeletedHere).mockResolvedValue(true);
+
+    render(<SyncPlace />);
+    await later(0);
+
+    const tie = place()?.ties.find(
+      ({ says }) => says === "1 file deleted elsewhere is still on this computer",
+    );
+    expect(tie).toMatchObject({
+      link: "keeper://d/tgdrive/node/n-root",
+      verb: "Deleted elsewhere",
+      says: "1 file deleted elsewhere is still on this computer",
+    });
+    expect(tie?.items?.[0]).toMatchObject({
+      title: "notes/gone.md",
+      detail: sentence,
+      actLabel: "Remove it here",
+    });
+
+    const refusal = await act(async () => await tie?.items?.[0].run());
+    expect(refusal).toBeNull();
+    expect(filesRemoveDeletedHere).toHaveBeenCalledWith("tgdrive", "main", "notes/gone.md");
+    await later(0);
+    expect(place()?.ties).toEqual([]);
+    expect(place()?.reading.text).toBe("Up to date");
   });
 });

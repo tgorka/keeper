@@ -275,3 +275,13 @@ it("offers no Start fresh on an archived session, where `/clean` is refused", as
   await screen.findByRole("menuitem", { name: "Unarchive" });
   expect(screen.queryByRole("menuitem", { name: "Start fresh (trusted)" })).toBeNull();
 });
+
+it("shows the refusal sentence and only read-only actions for a refused new conversation", async () => {
+  const sentence =
+    "Not sent. The agents server could not tell at that moment whether you may write here. Copy the text to send it again.";
+  openMenu({ notSent: sentence });
+  const menu = await screen.findByRole("menu");
+  expect(within(menu).getByText(sentence)).toBeVisible();
+  const items = within(menu).getAllByRole("menuitem");
+  expect(items.map((item) => item.textContent)).toEqual(["Copy id", "Copy name", "Details"]);
+});

@@ -1977,3 +1977,712 @@ fn a_pending_t3_run_in_an_untrusted_session_is_marked_in_the_list_and_bannered()
         Some(timeline::UNTRUSTED)
     );
 }
+
+/// Record a refused commit directly in the replica's outcome journal.
+fn journal_refused_commit(
+    path: &std::path::Path,
+    commit: &str,
+    code: &str,
+    message: &str,
+    resolution: &str,
+    ops: &[(&str, Value)],
+) {
+    use syncular_client::api::{CommitOperation, CommitOperationOutcome, RejectionRecord};
+    let operations: Vec<CommitOperation> = ops
+        .iter()
+        .map(|(table, values)| CommitOperation {
+            table: (*table).to_owned(),
+            row_id: values["id"].as_str().expect("id").to_owned(),
+            op: "upsert".to_owned(),
+            base_version: None,
+            values: values.as_object().cloned(),
+            insert: false,
+        })
+        .collect();
+    let results = vec![CommitOperationOutcome::Error {
+        rejection: RejectionRecord {
+            client_commit_id: commit.to_owned(),
+            op_index: 0,
+            code: code.to_owned(),
+            message: message.to_owned(),
+            retryable: false,
+            details: None,
+            operation: None,
+        },
+    }];
+    let conn = rusqlite::Connection::open(path).expect("opens");
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("timeout");
+    conn.execute(
+        "INSERT INTO _syncular_commit_outcomes(client_commit_id, status, resolution, \
+         recorded_at_ms, results_json, operations_json) \
+         VALUES (?1, 'rejected', ?2, 1, ?3, ?4)",
+        rusqlite::params![
+            commit,
+            resolution,
+            serde_json::to_string(&results).expect("results"),
+            serde_json::to_string(&operations).expect("operations")
+        ],
+    )
+    .expect("records");
+}
+
+#[test]
+fn a_refused_new_conversation_stays_in_the_list_and_opens_to_its_message() {
+    let w = world();
+    let t = now() - 60_000;
+    w.alpha
+        .replica
+        .mutate(session("dev1.1", NIXIE, t - 10_000, false, None))
+        .expect("earlier");
+    w.alpha
+        .replica
+        .mutate(session("dev1.3", NIXIE, t + 10_000, false, None))
+        .expect("later");
+    let path = w._dir.path().join("alpha.sqlite");
+
+    let refused_at = t;
+    let scope_sentence = "Not sent. The agents server could not tell at that moment whether \
+        you may write here. Copy the text to send it again.";
+    // A refused new conversation with its title and first message in one commit.
+    journal_refused_commit(
+        &path,
+        "c-new-1",
+        "sync.forbidden",
+        "scope resolution failed (§3.4 step 4)",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.2", "title": "plan the weekly review", "status": "open",
+                       "agent_actor": NIXIE, "created_by_actor": ANA, "created_by_client": "dev1",
+                       "parent_session": null, "invite": "[]", "archived": false,
+                       "created_at_ms": refused_at, "last_activity_ms": refused_at,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-new-1", "session_id": "dev1.2",
+                       "page_key": sessions::page_key("dev1.2", &sessions::month(refused_at)),
+                       "role": "person", "body": "plan the weekly review\nwith details",
+                       "created_at_ms": refused_at, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+    // One with an empty title: takes the first words of its message.
+    journal_refused_commit(
+        &path,
+        "c-new-2",
+        "hq.v3.not_allowed",
+        "denied",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.4", "title": "", "status": "open",
+                       "agent_actor": STEWARD, "created_by_actor": ANA, "created_by_client": "dev1",
+                       "parent_session": null, "invite": "[]", "archived": false,
+                       "created_at_ms": t + 5_000, "last_activity_ms": t + 5_000,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-new-2", "session_id": "dev1.4",
+                       "page_key": sessions::page_key("dev1.4", &sessions::month(t + 5_000)),
+                       "role": "person", "body": "first words become the title\nmore lines",
+                       "created_at_ms": t + 5_000, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+
+    let listed = sessions::list(std::slice::from_ref(&w.alpha), now());
+    let ids: Vec<&str> = listed.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["dev1.3", "dev1.4", "dev1.2", "dev1.1"],
+        "refused new conversations sit at the time they were begun"
+    );
+    let first = &listed[2];
+    assert_eq!(first.title, "plan the weekly review");
+    assert_eq!(first.created_at_ms, refused_at);
+    assert_eq!(first.last_activity_ms, refused_at);
+    assert!(!first.archived);
+    assert_eq!(first.not_sent.as_deref(), Some(scope_sentence));
+    let second = &listed[1];
+    assert_eq!(second.title, "first words become the title");
+    assert_eq!(second.agent_actor, STEWARD);
+    assert_eq!(
+        second.not_sent.as_deref(),
+        Some("Not sent. The agents server refused it: hq.v3.not_allowed: denied.")
+    );
+    assert_eq!(listed[0].not_sent, None);
+    assert_eq!(listed[3].not_sent, None);
+
+    // Neither default_session nor note_session picks a refused conversation when it is newest.
+    let newest_refused_at = t + 20_000;
+    journal_refused_commit(
+        &path,
+        "c-new-newest",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "sessions",
+            json!({"id": "dev1.5", "title": "newest refused", "status": "open",
+                   "agent_actor": NIXIE, "created_by_actor": ANA, "created_by_client": "dev1",
+                   "parent_session": null, "invite": "[]", "archived": false,
+                   "created_at_ms": newest_refused_at, "last_activity_ms": newest_refused_at,
+                   "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    let default = sessions::default_session(
+        std::slice::from_ref(&w.alpha),
+        Some(NIXIE),
+        &HashMap::new(),
+        now(),
+    )
+    .expect("default");
+    assert_eq!(
+        default.session_id.as_deref(),
+        Some("dev1.3"),
+        "default_session skips refused conversations"
+    );
+    let (note_target, note_reason) = sessions::note_session(
+        std::slice::from_ref(&w.alpha),
+        Some(NIXIE),
+        &HashMap::new(),
+        "alpha",
+        now(),
+    )
+    .expect("note_session");
+    assert_eq!(note_reason, None);
+    assert_eq!(
+        note_target.session_id.as_deref(),
+        Some("dev1.3"),
+        "note_session skips refused conversations"
+    );
+    #[cfg(feature = "spoken")]
+    assert_eq!(
+        crate::spoken::main_session(
+            std::slice::from_ref(&w.alpha),
+            NIXIE,
+            &HashMap::new(),
+            now(),
+        ),
+        Some(crate::spoken::MainSession::Existing(
+            sessions::AgentSessionRef {
+                database: "alpha".to_owned(),
+                session_id: "dev1.3".to_owned(),
+            }
+        )),
+        "spoken::main_session skips refused conversations"
+    );
+
+    // Opening dev1.2 shows its message with its text and refusal sentence, read-only.
+    let (view, newest) = timeline::view(
+        &w.alpha,
+        "dev1.2",
+        &Opened::default(),
+        &HashMap::new(),
+        now(),
+    )
+    .expect("refused conversation opens");
+    assert!(view.read_only && !view.archived && view.complete);
+    assert_eq!(view.not_sent.as_deref(), Some(scope_sentence));
+    assert_eq!(view.note, None);
+    assert_eq!(
+        newest, None,
+        "opening a refused conversation marks no read point"
+    );
+    assert_eq!(view.messages.len(), 1);
+    assert_eq!(
+        view.messages[0].body,
+        "plan the weekly review\nwith details"
+    );
+    assert_eq!(view.messages[0].state, Some(AgentMessageStateVm::Refused));
+    assert_eq!(view.messages[0].note.as_deref(), Some(scope_sentence));
+    assert_eq!(
+        view.items,
+        vec![timeline::AgentTimelineItemVm::Message {
+            message_id: "m-new-1".to_owned()
+        }]
+    );
+
+    // Opening dev1.5 (no first message, like /new) still shows the refusal sentence in view.note.
+    let (empty_view, _) = timeline::view(
+        &w.alpha,
+        "dev1.5",
+        &Opened::default(),
+        &HashMap::new(),
+        now(),
+    )
+    .expect("message-less refused conversation opens");
+    assert!(empty_view.messages.is_empty());
+    assert_eq!(empty_view.not_sent.as_deref(), Some(scope_sentence));
+    assert_eq!(empty_view.note.as_deref(), Some(scope_sentence));
+
+    // A refused conversation whose creation and first message were separate commits (model pick).
+    journal_refused_commit(
+        &path,
+        "c-split-session",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "sessions",
+            json!({"id": "dev1.6", "title": "", "status": "open",
+                   "agent_actor": NIXIE, "created_by_actor": ANA, "created_by_client": "dev1",
+                   "parent_session": null, "invite": "[]", "archived": false,
+                   "created_at_ms": t + 2_000, "last_activity_ms": t + 2_000,
+                   "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    journal_refused_commit(
+        &path,
+        "c-split-message",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "messages",
+            json!({"id": "m-split", "session_id": "dev1.6",
+                   "page_key": sessions::page_key("dev1.6", &sessions::month(t + 2_000)),
+                   "role": "person", "body": "separate commit message",
+                   "created_at_ms": t + 2_000, "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    let split_row = sessions::rows(&w.alpha, now())
+        .into_iter()
+        .find(|r| r.session_id == "dev1.6")
+        .expect("split refused row");
+    assert_eq!(split_row.title, "separate commit message");
+    let (split_view, _) = timeline::view(
+        &w.alpha,
+        "dev1.6",
+        &Opened::default(),
+        &HashMap::new(),
+        now(),
+    )
+    .expect("split refused view");
+    assert_eq!(split_view.messages.len(), 1);
+    assert_eq!(split_view.messages[0].body, "separate commit message");
+    assert_eq!(split_view.messages[0].note.as_deref(), Some(scope_sentence));
+
+    // A database with zero accepted sessions still shows its refused first conversation.
+    let beta_path = w._dir.path().join("beta.sqlite");
+    journal_refused_commit(
+        &beta_path,
+        "c-beta-first",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.1", "title": "first in empty db", "status": "open",
+                       "agent_actor": NIXIE, "created_by_actor": ANA, "created_by_client": "dev1",
+                       "parent_session": null, "invite": "[]", "archived": false,
+                       "created_at_ms": t, "last_activity_ms": t,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-beta-1", "session_id": "dev1.1",
+                       "page_key": sessions::page_key("dev1.1", &sessions::month(t)),
+                       "role": "person", "body": "first in empty db",
+                       "created_at_ms": t, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+    let beta_rows = sessions::rows(&w.beta, now());
+    assert_eq!(beta_rows.len(), 1);
+    assert_eq!(beta_rows[0].session_id, "dev1.1");
+    assert_eq!(beta_rows[0].not_sent.as_deref(), Some(scope_sentence));
+}
+
+#[test]
+fn a_refused_rename_is_no_new_conversation_and_an_old_refused_conversation_is_not_shown() {
+    let w = world();
+    let day = 86_400_000_i64;
+    let current = now();
+    let old = current - 31 * day;
+    let recent = current - day;
+    let path = w._dir.path().join("alpha.sqlite");
+
+    // Held session that also has a refused creation commit under the same id: not shown twice.
+    w.alpha
+        .replica
+        .mutate(session("dev1.1", NIXIE, recent, false, None))
+        .expect("held");
+    journal_refused_commit(
+        &path,
+        "c-held-same-id",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "sessions",
+            json!({"id": "dev1.1", "title": "duplicate", "status": "open",
+                   "agent_actor": NIXIE, "created_at_ms": recent, "last_activity_ms": recent,
+                   "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    // A refused rename of an absent session (no agent_actor): must NOT appear as a new conversation.
+    journal_refused_commit(
+        &path,
+        "c-rename",
+        "hq.v3.not_member",
+        "not member",
+        "active",
+        &[(
+            "sessions",
+            json!({"id": "dev1.9", "title": "renamed gone",
+                   "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    // An old refused new conversation (1 ms past 30 days): must NOT appear.
+    let just_past = current - 30 * day - 1;
+    journal_refused_commit(
+        &path,
+        "c-old-new",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "sessions",
+            json!({"id": "dev1.10", "title": "too old", "status": "open",
+                   "agent_actor": NIXIE, "created_at_ms": old, "last_activity_ms": old,
+                   "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    journal_refused_commit(
+        &path,
+        "c-just-past-new",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "sessions",
+            json!({"id": "dev1.13", "title": "1 ms past 30d", "status": "open",
+                   "agent_actor": NIXIE, "created_at_ms": just_past, "last_activity_ms": just_past,
+                   "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    // Another actor's refused new conversation: must NOT appear.
+    journal_refused_commit(
+        &path,
+        "c-other-actor-new",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "sessions",
+            json!({"id": "dev1.14", "title": "other actor", "status": "open",
+                   "agent_actor": NIXIE, "created_at_ms": recent, "last_activity_ms": recent,
+                   "author_actor": BEN, "author_client": "dev2"}),
+        )],
+    );
+    // A superseded refused new conversation: must NOT appear.
+    journal_refused_commit(
+        &path,
+        "c-superseded-new",
+        "sync.scope_revoked",
+        "revoked",
+        "superseded",
+        &[(
+            "sessions",
+            json!({"id": "dev1.11", "title": "superseded", "status": "open",
+                   "agent_actor": NIXIE, "created_at_ms": recent, "last_activity_ms": recent,
+                   "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    // One valid recent active refused new conversation: MUST appear.
+    journal_refused_commit(
+        &path,
+        "c-recent-new",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "sessions",
+            json!({"id": "dev1.12", "title": "recent refused", "status": "open",
+                   "agent_actor": NIXIE, "created_at_ms": recent, "last_activity_ms": recent,
+                   "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+
+    let rows = sessions::rows(&w.alpha, current);
+    let mut ids: Vec<&str> = rows.iter().map(|r| r.session_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["dev1.1", "dev1.12"]);
+    assert!(
+        timeline::view(
+            &w.alpha,
+            "dev1.10",
+            &Opened::default(),
+            &HashMap::new(),
+            current
+        )
+        .is_err(),
+        "an old refused conversation does not open"
+    );
+    assert!(
+        timeline::view(
+            &w.alpha,
+            "dev1.9",
+            &Opened::default(),
+            &HashMap::new(),
+            current
+        )
+        .is_err(),
+        "a refused rename does not open as a conversation"
+    );
+}
+
+#[test]
+fn refused_mention_and_reused_session_id_stay_isolated() {
+    let w = world();
+    let current = now();
+    let parent_at = current - 120_000;
+    let refused_at = current - 60_000;
+    let reused_at = current - 10_000;
+    w.alpha
+        .replica
+        .mutate(session("dev1.1", NIXIE, parent_at, false, None))
+        .expect("parent");
+    let path = w._dir.path().join("alpha.sqlite");
+
+    // A refused @mention child session belongs to `mention::refused`, never
+    // to the top-level conversation list.
+    journal_refused_commit(
+        &path,
+        "c-refused-mention",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.2", "title": "", "status": "open",
+                       "agent_actor": STEWARD, "parent_session": "dev1.1",
+                       "created_at_ms": refused_at, "last_activity_ms": refused_at,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-refused-mention", "session_id": "dev1.2",
+                       "page_key": sessions::page_key("dev1.2", &sessions::month(refused_at)),
+                       "role": "person", "body": "@steward check this",
+                       "created_at_ms": refused_at, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+    let listed = sessions::rows(&w.alpha, current);
+    assert_eq!(
+        listed
+            .iter()
+            .map(|r| r.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["dev1.1"],
+        "a refused @mention must not appear as a top-level refused conversation"
+    );
+    assert!(
+        timeline::view(
+            &w.alpha,
+            "dev1.2",
+            &Opened::default(),
+            &HashMap::new(),
+            current
+        )
+        .is_err(),
+        "a refused @mention does not open as a standalone refused conversation"
+    );
+
+    // An earlier refused top-level creation (1-commit) and a separate earlier
+    // refused message (as in a 3-commit pick creation) for `dev1.3`.
+    journal_refused_commit(
+        &path,
+        "c-old-new-1",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.3", "title": "old draft", "status": "open",
+                       "agent_actor": NIXIE, "parent_session": null,
+                       "created_at_ms": refused_at, "last_activity_ms": refused_at,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-old-new-1", "session_id": "dev1.3",
+                       "page_key": sessions::page_key("dev1.3", &sessions::month(refused_at)),
+                       "role": "person", "body": "old draft body",
+                       "created_at_ms": refused_at, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+    journal_refused_commit(
+        &path,
+        "c-old-new-pick-msg",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "messages",
+            json!({"id": "m-old-pick", "session_id": "dev1.3",
+                   "page_key": sessions::page_key("dev1.3", &sessions::month(refused_at + 1)),
+                   "role": "person", "body": "old pick body",
+                   "created_at_ms": refused_at + 1, "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+
+    // Later, the person starts a new conversation that reuses `dev1.3` and
+    // succeeds, then sends one plain message into it that is refused.
+    w.alpha
+        .replica
+        .mutate(session("dev1.3", STEWARD, reused_at, false, None))
+        .expect("reused session");
+    journal_refused_commit(
+        &path,
+        "c-reused-follow-up",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "messages",
+            json!({"id": "m-reused-follow-up", "session_id": "dev1.3",
+                   "page_key": sessions::page_key("dev1.3", &sessions::month(reused_at + 5)),
+                   "role": "person", "body": "follow up in reused session",
+                   "created_at_ms": reused_at + 5, "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+
+    let (view, _) = timeline::view(
+        &w.alpha,
+        "dev1.3",
+        &Opened::default(),
+        &HashMap::new(),
+        current,
+    )
+    .expect("reused session opens");
+    let bodies: Vec<&str> = view.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(
+        bodies,
+        ["follow up in reused session"],
+        "earlier refused creations under a reused id must not leak into the new session"
+    );
+    assert!(view.not_sent.is_none());
+}
+
+#[test]
+fn sequential_refused_creations_and_split_pick_creation_stay_accurate() {
+    let w = world();
+    let current = now();
+    let at = current - 30_000;
+    let path = w._dir.path().join("alpha.sqlite");
+
+    // Two sequential refused top-level creations sharing the same session id at
+    // the exact same millisecond (first is older by journal seq, second is newer).
+    journal_refused_commit(
+        &path,
+        "c-seq-older",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.5", "title": "first attempt", "status": "open",
+                       "agent_actor": NIXIE, "parent_session": null,
+                       "created_at_ms": at, "last_activity_ms": at,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-seq-older", "session_id": "dev1.5",
+                       "page_key": sessions::page_key("dev1.5", &sessions::month(at)),
+                       "role": "person", "body": "first attempt body",
+                       "created_at_ms": at, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+    journal_refused_commit(
+        &path,
+        "c-seq-newer",
+        "hq.v3.not_allowed",
+        "denied",
+        "active",
+        &[
+            (
+                "sessions",
+                json!({"id": "dev1.5", "title": "", "status": "open",
+                       "agent_actor": STEWARD, "parent_session": null,
+                       "created_at_ms": at, "last_activity_ms": at,
+                       "author_actor": ANA, "author_client": "dev1"}),
+            ),
+            (
+                "messages",
+                json!({"id": "m-seq-newer", "session_id": "dev1.5",
+                       "page_key": sessions::page_key("dev1.5", &sessions::month(at)),
+                       "role": "person", "body": "second attempt body",
+                       "created_at_ms": at, "author_actor": ANA, "author_client": "dev1"}),
+            ),
+        ],
+    );
+
+    let (view, _) = timeline::view(
+        &w.alpha,
+        "dev1.5",
+        &Opened::default(),
+        &HashMap::new(),
+        current,
+    )
+    .expect("newer refused creation opens");
+    let bodies: Vec<&str> = view.messages.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(
+        bodies,
+        ["second attempt body"],
+        "an older refused creation at the same ms must not leak into the newer refused view"
+    );
+    assert_eq!(view.agent_actor, STEWARD);
+
+    // A 3-commit pick creation where the `sessions` commit succeeded (held in
+    // replica) and the separate `messages` commit was refused at the same ms.
+    w.alpha
+        .replica
+        .mutate(session("dev1.6", NIXIE, at, false, None))
+        .expect("pick creation session succeeded");
+    journal_refused_commit(
+        &path,
+        "c-pick-msg-refused",
+        "sync.scope_revoked",
+        "revoked",
+        "active",
+        &[(
+            "messages",
+            json!({"id": "m-pick-refused", "session_id": "dev1.6",
+                   "page_key": sessions::page_key("dev1.6", &sessions::month(at)),
+                   "role": "person", "body": "first message of split pick",
+                   "created_at_ms": at, "author_actor": ANA, "author_client": "dev1"}),
+        )],
+    );
+    let (pick_view, newest) = timeline::view(
+        &w.alpha,
+        "dev1.6",
+        &Opened::default(),
+        &HashMap::new(),
+        current,
+    )
+    .expect("held split-pick session opens");
+    assert_eq!(newest, None);
+    assert_eq!(
+        pick_view
+            .messages
+            .iter()
+            .map(|m| m.body.as_str())
+            .collect::<Vec<_>>(),
+        ["first message of split pick"]
+    );
+}

@@ -1,6 +1,8 @@
 /** What the map asks by itself, and when it holds its question back. */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { keepQuiet } from "@/lib/quiet";
+import { publishedStore, publishPlace } from "./published";
 import { polled } from "./signals";
 
 const EVERY = 5_000;
@@ -21,6 +23,7 @@ afterEach(() => {
   letGo();
   for (const stop of stops) stop();
   stops = [];
+  window.dispatchEvent(new Event("focus"));
   vi.useRealTimers();
 });
 
@@ -83,4 +86,47 @@ it("asks nothing after it was left, though a turn of it was still to come", asyn
   for (const stop of stops) stop();
   await pass(10_000);
   expect(ask).toHaveBeenCalledTimes(1);
+});
+
+it("throttles background polls while the window is blurred and catches up on focus", async () => {
+  const ask = asks();
+  await pass(EVERY);
+  expect(ask).toHaveBeenCalledTimes(2);
+  window.dispatchEvent(new Event("blur"));
+  await pass(EVERY * 4);
+  expect(ask).toHaveBeenCalledTimes(2);
+  window.dispatchEvent(new Event("focus"));
+  await pass(2_000);
+  expect(ask).toHaveBeenCalledTimes(3);
+});
+
+it("starts throttled when mounted while the window is already blurred", async () => {
+  window.dispatchEvent(new Event("blur"));
+  const ask = asks();
+  expect(ask).toHaveBeenCalledTimes(1);
+  await pass(EVERY * 4);
+  expect(ask).toHaveBeenCalledTimes(1);
+  window.dispatchEvent(new Event("focus"));
+  await pass(2_000);
+  expect(ask).toHaveBeenCalledTimes(2);
+});
+
+it("publishPlace skips store updates when publishing the same vm reference or removing an absent id", () => {
+  const vm = {
+    id: "companion",
+    title: "Companion",
+  } as unknown as PlaceVm;
+  const listener = vi.fn();
+  const unsub = publishedStore.subscribe(listener);
+  publishPlace("companion", null);
+  expect(listener).not.toHaveBeenCalled();
+  publishPlace("companion", vm);
+  expect(listener).toHaveBeenCalledTimes(1);
+  publishPlace("companion", vm);
+  expect(listener).toHaveBeenCalledTimes(1);
+  publishPlace("companion", null);
+  expect(listener).toHaveBeenCalledTimes(2);
+  publishPlace("companion", null);
+  expect(listener).toHaveBeenCalledTimes(2);
+  unsub();
 });

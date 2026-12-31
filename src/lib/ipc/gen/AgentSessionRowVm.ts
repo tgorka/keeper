@@ -40,4 +40,9 @@ choosesDrives: boolean,
  * more than one ([`crate::settings::agents_choosing_model`]): the
  * row's menu offers Model… (A109-05), which opens the composer's picker.
  */
-choosesModel: boolean, };
+choosesModel: boolean, 
+/**
+ * The server refused this new conversation; absent for every session the
+ * replica holds. Carries the refusal sentence as the person reads it.
+ */
+notSent?: string, };

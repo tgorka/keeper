@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/ipc/client", () => ({
+  filesRemoveDeletedHere: vi.fn(),
   filesSyncOverview: vi.fn(),
   filesSyncNow: vi.fn(),
   filesSyncReveal: vi.fn(),
@@ -11,17 +12,25 @@ vi.mock("@/lib/ipc/client", () => ({
 import {
   DRIVES_SYNC_NOW_LABEL,
   DRIVES_SYNC_POLL_MS,
+  DRIVES_SYNC_REMOVE_DELETED_LABEL,
   DRIVES_SYNC_REVEAL_LABEL,
   DrivesSyncPane,
   DrivesSyncSection,
 } from "@/components/sync/drives-sync-panel";
-import { filesSyncNow, filesSyncOverview, filesSyncReveal, graphSyncLine } from "@/lib/ipc/client";
+import {
+  filesRemoveDeletedHere,
+  filesSyncNow,
+  filesSyncOverview,
+  filesSyncReveal,
+  graphSyncLine,
+} from "@/lib/ipc/client";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 
 const overview = vi.mocked(filesSyncOverview);
+const removeDeleted = vi.mocked(filesRemoveDeletedHere);
 const syncNow = vi.mocked(filesSyncNow);
 const reveal = vi.mocked(filesSyncReveal);
 const syncLine = vi.mocked(graphSyncLine);
@@ -172,6 +181,7 @@ function setHidden(hidden: boolean) {
 
 beforeEach(() => {
   overview.mockReset();
+  removeDeleted.mockReset();
   syncNow.mockReset();
   reveal.mockReset();
   syncLine.mockReset();
@@ -366,5 +376,111 @@ describe("DrivesSyncSection", () => {
       await vi.advanceTimersByTimeAsync(DRIVES_SYNC_POLL_MS * 3);
     });
     expect(overview).toHaveBeenCalledTimes(whileHidden + 1);
+  });
+
+  it("shows Remove it here on openUnknown problem rows and refreshes after removal", async () => {
+    const withOpenUnknown: DomainSyncVm = {
+      ...CONNECTED,
+      drives: [
+        {
+          ...CONNECTED.drives[0],
+          upload: null,
+          card: {
+            ...card("tgdrive", "tgdrive", "/Users/ana/Drives/tgdrive"),
+            writeBack: {
+              domain: "tgdrive",
+              drive: "tgdrive",
+              warning: null,
+              error: null,
+              problems: [
+                {
+                  path: "notes/gone.md",
+                  escaped: null,
+                  problem: "openUnknown",
+                  sentence:
+                    "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.",
+                },
+                {
+                  path: "notes/failed.md",
+                  escaped: null,
+                  problem: "failed",
+                  sentence: "This file could not be sent. keeper tries again.",
+                },
+              ],
+              settling: [],
+              uploading: null,
+              conflicts: [],
+            },
+          },
+        },
+      ],
+    };
+    overview.mockResolvedValue(view([withOpenUnknown]));
+    removeDeleted.mockResolvedValue(true);
+
+    render(<DrivesSyncSection />);
+    const tg = await screen.findByRole("article", { name: "Tgdrive" });
+    const removeButton = within(tg).getByRole("button", {
+      name: `${DRIVES_SYNC_REMOVE_DELETED_LABEL}: notes/gone.md`,
+    });
+    expect(
+      within(tg).queryByRole("button", {
+        name: `${DRIVES_SYNC_REMOVE_DELETED_LABEL}: notes/failed.md`,
+      }),
+    ).toBeNull();
+
+    const reads = overview.mock.calls.length;
+    fireEvent.click(removeButton);
+    await waitFor(() =>
+      expect(removeDeleted).toHaveBeenCalledWith("tgdrive", "tgdrive", "notes/gone.md"),
+    );
+    await waitFor(() => expect(overview.mock.calls.length).toBeGreaterThan(reads));
+  });
+
+  it("names an unlistable subfolder and an unmarkable disk on the drive card", async () => {
+    const unmarkable =
+      "/Volumes/Stick: keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.";
+    const unlistable =
+      "keeper cannot look inside this folder, and a file missing from this disk may have been moved into it. Files missing from this disk are not deleted from the drive until this folder can be read, or until you delete them in keeper.";
+    const unlooked: DomainSyncVm = {
+      ...CONNECTED,
+      drives: [
+        {
+          ...CONNECTED.drives[0],
+          drive: "notes",
+          upload: null,
+          card: {
+            ...card("tgdrive", "notes", "/Volumes/Stick/Drive"),
+            writeBack: {
+              domain: "tgdrive",
+              drive: "notes",
+              warning: unmarkable,
+              error: null,
+              problems: [
+                {
+                  path: "Docs/Private",
+                  escaped: null,
+                  problem: "unlistable",
+                  sentence: unlistable,
+                },
+              ],
+              settling: [],
+              uploading: null,
+              conflicts: [],
+            },
+          },
+        },
+      ],
+    };
+    overview.mockResolvedValue(view([unlooked]));
+    render(<DrivesSyncSection />);
+
+    const drive = await screen.findByRole("region", { name: "notes (Tgdrive)" });
+    expect(within(drive).getByRole("status")).toHaveTextContent(unmarkable);
+    const list = within(drive).getByRole("list", {
+      name: "Not sent from this folder: notes (Tgdrive)",
+    });
+    expect(within(list).getByText("Docs/Private")).toBeInTheDocument();
+    expect(within(list).getByText(unlistable)).toBeInTheDocument();
   });
 });

@@ -30,11 +30,14 @@ pub const CENTROID_SAME: f32 = 0.65;
 const WINDOW: usize = 10 * RATE;
 const STEP: usize = 5 * RATE / 4;
 const LOCAL: usize = 3;
-/// The segmentation's frames: 270 samples apart.
+/// The segmentation's frames: 270 samples apart, 589 frames per 10 s window.
 const FRAME: usize = 270;
-/// A frame tells of what lies around its middle, half its reach in: this much
-/// later than where the frame's own samples begin.
+const FRAMES_PER_WINDOW: usize = 589;
+/// A frame's 270-sample interval begins this many samples after the window start;
+/// its center lies half a frame further in (`LATER + FRAME / 2 = 495`, matching the
+/// 991-sample SincNet receptive field).
 const LATER: usize = 360;
+const FRAME_CENTER_OFFSET: usize = LATER + FRAME / 2;
 const BATCH: usize = 8;
 const MELS: usize = 80;
 /// How much of a voice alone a window must hold for its vector to found a
@@ -435,6 +438,214 @@ fn turns(windows: &[Window], people: &[Vec<f32>], frames: usize) -> Vec<(usize, 
     found
 }
 
+/// Minimum consecutive active segmentation frames (~51 ms) required before
+/// `Speakers::speech()` treats a hit as speech, suppressing isolated 1–2 frame
+/// noise/rustle blips that would otherwise expand into >= 800 ms padded regions.
+const MIN_SPEECH_FRAMES: usize = 3;
+
+/// Turns per-window segmentation speech flags into padded, merged sample regions
+/// restricted strictly to the selected (non-empty) windows.
+fn speech_regions(
+    total_samples: usize,
+    spoken: &[Vec<bool>],
+) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+    let in_bounds = mask_padded_frames(total_samples, spoken);
+    let filtered = drop_brief_speech_blips(&in_bounds, MIN_SPEECH_FRAMES);
+    let regions = crate::vad::regions_where(total_samples, |sample| {
+        filtered
+            .get(sample / WINDOW)
+            .and_then(|frames| {
+                let last = frames.len().checked_sub(1)?;
+                let within = ((sample % WINDOW).saturating_sub(LATER) / FRAME).min(last);
+                Some(frames[within])
+            })
+            .unwrap_or(false)
+    })?;
+    Ok(clip_to_selected_windows(&regions, spoken, total_samples))
+}
+
+/// Clears predictions whose frame center falls past `total_samples` (inside the
+/// zero-padded tail of a partial final window) before the minimum-run blip filter runs.
+fn mask_padded_frames(total_samples: usize, spoken: &[Vec<bool>]) -> Vec<Vec<bool>> {
+    spoken
+        .iter()
+        .enumerate()
+        .map(|(window_idx, frames)| {
+            let window_start = window_idx.saturating_mul(WINDOW);
+            frames
+                .iter()
+                .enumerate()
+                .map(|(frame_idx, &active)| {
+                    let center = window_start
+                        .saturating_add(FRAME_CENTER_OFFSET)
+                        .saturating_add(frame_idx.saturating_mul(FRAME));
+                    active && center < total_samples
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Intersects sorted fallback regions with the merged union of selected (non-empty)
+/// windows so downstream padding or EOF silence hysteresis never re-admits skipped loud audio.
+fn clip_to_selected_windows(
+    regions: &[std::ops::Range<usize>],
+    spoken: &[Vec<bool>],
+    total_samples: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut allowed: Vec<std::ops::Range<usize>> = Vec::new();
+    for (idx, frames) in spoken.iter().enumerate() {
+        if frames.is_empty() {
+            continue;
+        }
+        let start = idx.saturating_mul(WINDOW).min(total_samples);
+        let end = start.saturating_add(WINDOW).min(total_samples);
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = allowed.last_mut() {
+            if start <= last.end {
+                last.end = last.end.max(end);
+                continue;
+            }
+        }
+        allowed.push(start..end);
+    }
+    let mut clipped = Vec::with_capacity(regions.len());
+    let mut ai = 0;
+    for region in regions {
+        while ai < allowed.len() && allowed[ai].end <= region.start {
+            ai += 1;
+        }
+        let mut aj = ai;
+        while aj < allowed.len() && allowed[aj].start < region.end {
+            let lo = region.start.max(allowed[aj].start);
+            let hi = region.end.min(allowed[aj].end);
+            if lo < hi {
+                clipped.push(lo..hi);
+            }
+            aj += 1;
+        }
+    }
+    clipped
+}
+
+/// Clears runs of fewer than `min_run` consecutive `true` frames across adjacent
+/// non-empty windows while preserving each window's frame count. An empty window
+/// marks a skipped (loud) gap and breaks runs so blips on either side never merge.
+fn drop_brief_speech_blips(spoken: &[Vec<bool>], min_run: usize) -> Vec<Vec<bool>> {
+    let total: usize = spoken.iter().map(|window| window.len().max(1)).sum();
+    let mut flat = Vec::with_capacity(total);
+    let mut spans = Vec::with_capacity(spoken.len());
+    for window in spoken {
+        if window.is_empty() {
+            flat.push(false);
+            spans.push((0, 0));
+        } else {
+            let offset = flat.len();
+            flat.extend_from_slice(window);
+            spans.push((offset, window.len()));
+        }
+    }
+    let mut i = 0;
+    while i < flat.len() {
+        if !flat[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < flat.len() && flat[i] {
+            i += 1;
+        }
+        if i - start < min_run {
+            flat[start..i].fill(false);
+        }
+    }
+    spans
+        .into_iter()
+        .map(|(offset, len)| {
+            if len == 0 {
+                Vec::new()
+            } else {
+                flat[offset..offset + len].to_vec()
+            }
+        })
+        .collect()
+}
+
+/// Selects `(window_index, sample_start)` pairs for `WINDOW`-sized slices whose
+/// actual-sample RMS is strictly below `max_window_rms` (or all windows when `None`).
+/// Fails closed (returns empty) on a non-finite or non-positive limit.
+fn quiet_window_starts(samples: &[f32], max_window_rms: Option<f64>) -> Vec<(usize, usize)> {
+    let window_count = samples.len().div_ceil(WINDOW);
+    let limit = match max_window_rms {
+        Some(limit) if limit.is_finite() && limit > 0.0 => Some(limit),
+        Some(_) => return Vec::new(),
+        None => None,
+    };
+    (0..window_count)
+        .map(|idx| (idx, idx * WINDOW))
+        .filter(|&(_, start)| match limit {
+            None => true,
+            Some(max_rms) => {
+                let end = (start + WINDOW).min(samples.len());
+                crate::engine::mean_square(&samples[start..end])
+                    .is_some_and(|ms| ms.sqrt() < max_rms)
+            }
+        })
+        .collect()
+}
+
+/// Validates a segmentation output tensor (`[batch, FRAMES_PER_WINDOW, 7]`, finite logits)
+/// and picks each frame's top speaker combination.
+fn decode_answers(
+    dims: &[i64],
+    scores: &[f32],
+    batch: usize,
+) -> Result<Vec<Vec<[bool; LOCAL]>>, EngineError> {
+    let expected_batch = i64::try_from(batch)
+        .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
+    let expected_frames = i64::try_from(FRAMES_PER_WINDOW)
+        .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
+    let expected_answers = i64::try_from(ANSWERS.len())
+        .map_err(|_| EngineError("the speaker model returned an unexpected shape".to_owned()))?;
+    if dims.len() != 3
+        || dims[0] != expected_batch
+        || dims[1] != expected_frames
+        || dims[2] != expected_answers
+    {
+        return Err(EngineError(
+            "the speaker model returned an unexpected shape".to_owned(),
+        ));
+    }
+    let frames = FRAMES_PER_WINDOW;
+    let expected_len = batch
+        .checked_mul(frames)
+        .and_then(|n| n.checked_mul(ANSWERS.len()));
+    if expected_len != Some(scores.len()) {
+        return Err(EngineError(
+            "the speaker model returned an unexpected shape".to_owned(),
+        ));
+    }
+    if !scores.iter().all(|s| s.is_finite()) {
+        return Err(EngineError(
+            "the speaker model returned a non-finite score".to_owned(),
+        ));
+    }
+    Ok(scores
+        .chunks(frames * ANSWERS.len())
+        .map(|window| {
+            window
+                .chunks(ANSWERS.len())
+                .map(|frame| {
+                    let best = (0..ANSWERS.len()).max_by(|a, b| frame[*a].total_cmp(&frame[*b]));
+                    ANSWERS[best.unwrap_or(0)]
+                })
+                .collect()
+        })
+        .collect())
+}
+
 fn overlaps(range: std::ops::Range<usize>, regions: &[std::ops::Range<usize>]) -> bool {
     if range.is_empty() {
         return false;
@@ -511,34 +722,8 @@ impl Speakers {
         }
         let mut found = Vec::with_capacity(starts.len());
         for batch in starts.chunks(BATCH) {
-            let mut input = vec![0.0; batch.len() * WINDOW];
-            for (row, &start) in input.chunks_mut(WINDOW).zip(batch) {
-                let heard = &samples[start.min(samples.len())..(start + WINDOW).min(samples.len())];
-                row[..heard.len()].copy_from_slice(heard);
-            }
-            let scores: Vec<f32> = {
-                let outputs = self
-                    .segmentation
-                    .run(ort::inputs![
-                        "x" => TensorRef::from_array_view(([batch.len(), 1, WINDOW], input.as_slice())).map_err(voices)?,
-                    ])
-                    .map_err(voices)?;
-                outputs["y"]
-                    .try_extract_tensor::<f32>()
-                    .map_err(voices)?
-                    .1
-                    .to_vec()
-            };
-            let frames = scores.len() / batch.len() / ANSWERS.len();
-            for (scores, &start) in scores.chunks(frames * ANSWERS.len()).zip(batch) {
-                let mut answers: Vec<[bool; LOCAL]> = scores
-                    .chunks(ANSWERS.len())
-                    .map(|frame| {
-                        let best =
-                            (0..ANSWERS.len()).max_by(|a, b| frame[*a].total_cmp(&frame[*b]));
-                        ANSWERS[best.unwrap_or(0)]
-                    })
-                    .collect();
+            for (mut answers, &start) in self.answers(samples, batch)?.into_iter().zip(batch) {
+                let frames = answers.len();
                 if let Some(regions) = regions {
                     for (at, answer) in answers.iter_mut().enumerate() {
                         let from = (start + at * FRAME + LATER).min(samples.len());
@@ -587,6 +772,60 @@ impl Speakers {
             }
         }
         Ok(found)
+    }
+
+    /// Where in `samples` anybody speaks, whoever it is: a second word beside the speech
+    /// detector's. The track is asked once from end to end, and no voice is told apart.
+    /// When `max_window_rms` is given, 10-second windows at or above that RMS are skipped
+    /// without running the model, preserving timestamps for the remaining quiet windows.
+    ///
+    /// # Errors
+    /// The model's own.
+    pub fn speech(
+        &mut self,
+        samples: &[f32],
+        max_window_rms: Option<f64>,
+    ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+        let window_count = samples.len().div_ceil(WINDOW);
+        let selected = quiet_window_starts(samples, max_window_rms);
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut spoken: Vec<Vec<bool>> = vec![Vec::new(); window_count];
+        for batch in selected.chunks(BATCH) {
+            let starts: Vec<usize> = batch.iter().map(|&(_, start)| start).collect();
+            for (&(idx, _), scores) in batch.iter().zip(self.answers(samples, &starts)?) {
+                spoken[idx] = scores.iter().map(|on| on.contains(&true)).collect();
+            }
+        }
+        speech_regions(samples.len(), &spoken)
+    }
+
+    /// Who of three speaks in each frame of the windows that begin at `starts`.
+    fn answers(
+        &mut self,
+        samples: &[f32],
+        starts: &[usize],
+    ) -> Result<Vec<Vec<[bool; LOCAL]>>, EngineError> {
+        if starts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = vec![0.0; starts.len() * WINDOW];
+        for (row, &start) in input.chunks_mut(WINDOW).zip(starts) {
+            let heard = &samples[start.min(samples.len())..(start + WINDOW).min(samples.len())];
+            row[..heard.len()].copy_from_slice(heard);
+        }
+        let outputs = self
+            .segmentation
+            .run(ort::inputs![
+                "x" => TensorRef::from_array_view(([starts.len(), 1, WINDOW], input.as_slice())).map_err(voices)?,
+            ])
+            .map_err(voices)?;
+        let y = outputs
+            .get("y")
+            .ok_or_else(|| EngineError("the speaker model has no output y".to_owned()))?;
+        let (shape, scores) = y.try_extract_tensor::<f32>().map_err(voices)?;
+        decode_answers(shape, scores, starts.len())
     }
 
     /// Who spoke when in `samples`.
@@ -1105,5 +1344,185 @@ mod tests {
         assert!(overlaps(450..451, &regions));
         assert!(!overlaps(500..600, &regions));
         assert!(!overlaps(150..150, &regions));
+    }
+
+    #[test]
+    fn speech_regions_bridge_the_window_seam_and_stay_empty_when_silent() {
+        // Pyannote segmentation emits 589 frames per 10 s window; continuous speech across
+        // the 10 s seam must join into one region rather than splitting at `WINDOW`.
+        let frames_per_window = 589;
+        let mut first = vec![false; frames_per_window];
+        let mut second = vec![false; frames_per_window];
+        first[400..].fill(true);
+        second[..200].fill(true);
+        let regions = speech_regions(2 * WINDOW, &[first, second]).expect("ok");
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert!(regions[0].start < WINDOW && regions[0].end > WINDOW);
+
+        let silent = vec![vec![false; frames_per_window]; 2];
+        assert!(speech_regions(2 * WINDOW, &silent).expect("ok").is_empty());
+
+        let exact_window = vec![vec![true; frames_per_window]];
+        assert_eq!(
+            speech_regions(WINDOW, &exact_window).expect("ok"),
+            vec![0..WINDOW]
+        );
+    }
+
+    #[test]
+    fn speech_regions_drop_brief_blips_and_ignore_zero_padded_tail_frames() {
+        let frames_per_window = 589;
+        // Isolated 1-frame and 2-frame noise blips are suppressed.
+        let mut blips = vec![false; frames_per_window];
+        blips[100] = true;
+        blips[300..302].fill(true);
+        assert!(speech_regions(WINDOW, &[blips]).expect("ok").is_empty());
+
+        // A 3-frame burst across the 10 s seam (2 + 1) is preserved.
+        let mut first = vec![false; frames_per_window];
+        let mut second = vec![false; frames_per_window];
+        first[frames_per_window - 2..].fill(true);
+        second[0] = true;
+        let seam = speech_regions(2 * WINDOW, &[first, second]).expect("ok");
+        assert_eq!(seam.len(), 1, "{seam:?}");
+
+        // Activity solely in the zero-padded tail past `total_samples` never leaks in.
+        let total = WINDOW + 2 * RATE; // 12 s total: window 1 ends at ~118 frames
+        let silent = vec![false; frames_per_window];
+        let mut tail_only = vec![false; frames_per_window];
+        tail_only[300..].fill(true);
+        assert!(speech_regions(total, &[silent, tail_only])
+            .expect("ok")
+            .is_empty());
+
+        // A 1-frame or 2-frame real blip at EOF followed by active frames whose centers
+        // fall in zero padding must NOT combine to survive the 3-frame minimum-run filter.
+        // Frame centers sit at `FRAME_CENTER_OFFSET + i * FRAME = 495 + i * 270`:
+        // frames 1, 2, 3 have centers 765, 1035, 1305.
+        let mut straddling = vec![false; frames_per_window];
+        straddling[1..4].fill(true);
+        assert!(speech_regions(
+            WINDOW + 800,
+            &[vec![false; frames_per_window], straddling.clone()]
+        )
+        .expect("ok")
+        .is_empty());
+        // At `WINDOW + 1_200`, frame 3's interval start (1170) is < 1200, but its center
+        // (1305) lies in padding, leaving only 2 real frames -> still suppressed.
+        assert!(speech_regions(
+            WINDOW + 1_200,
+            &[vec![false; frames_per_window], straddling]
+        )
+        .expect("ok")
+        .is_empty());
+    }
+
+    #[test]
+    fn decode_answers_validates_3d_shape_and_rejects_non_finite_scores() {
+        // Valid `[1, FRAMES_PER_WINDOW, 7]`: frame 0 silent (index 0), frame 1 speaker 0 (index 1).
+        let mut valid = vec![0.0_f32; FRAMES_PER_WINDOW * ANSWERS.len()];
+        valid[0] = 1.0;
+        valid[ANSWERS.len() + 1] = 1.0;
+        let decoded = decode_answers(&[1, FRAMES_PER_WINDOW as i64, 7], &valid, 1).expect("valid");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].len(), FRAMES_PER_WINDOW);
+        assert_eq!(decoded[0][0], ANSWERS[0]);
+        assert_eq!(decoded[0][1], ANSWERS[1]);
+
+        // Zero frames, incompatible frame count (`[1, 3, 7]`), transposed, wrong rank, and
+        // mismatched length all fail.
+        assert!(decode_answers(&[1, 0, 7], &[], 1).is_err());
+        assert!(decode_answers(&[1, 3, 7], &vec![0.0_f32; 3 * ANSWERS.len()], 1).is_err());
+        assert!(decode_answers(&[1, 7, FRAMES_PER_WINDOW as i64], &valid, 1).is_err());
+        assert!(decode_answers(&[FRAMES_PER_WINDOW as i64, 7], &valid, 1).is_err());
+        assert!(decode_answers(&[1, FRAMES_PER_WINDOW as i64, 7], &valid[..7], 1).is_err());
+
+        // Non-finite logits (+NaN, -NaN, +inf, -inf) must error rather than fabricate speech.
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut corrupted = valid.clone();
+            corrupted[6] = bad;
+            assert!(
+                decode_answers(&[1, FRAMES_PER_WINDOW as i64, 7], &corrupted, 1).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_window_starts_skips_loud_and_corrupt_windows_including_partial_tails() {
+        let limit = 0.039_810_717_055_349_73_f64; // -28 dBFS
+                                                  // Window 0: quiet (-40 dBFS), Window 1: loud (-20 dBFS), Window 2: quiet (-40 dBFS),
+                                                  // Window 3: partial 1 s loud tail (-20 dBFS) — must not be diluted by zero-padding.
+        let mut samples = vec![0.01_f32; 3 * WINDOW + RATE];
+        samples[WINDOW..2 * WINDOW].fill(0.1_f32);
+        samples[3 * WINDOW..].fill(0.1_f32);
+        assert_eq!(
+            quiet_window_starts(&samples, Some(limit)),
+            vec![(0, 0), (2, 2 * WINDOW)]
+        );
+        // Without a limit, all four windows are selected.
+        assert_eq!(quiet_window_starts(&samples, None).len(), 4);
+
+        // Exact limit is skipped; non-finite sample in a quiet window skips that window.
+        let mut at_limit = vec![limit as f32; WINDOW];
+        assert!(quiet_window_starts(&at_limit, Some(limit)).is_empty());
+        at_limit.fill(0.01_f32);
+        at_limit[42] = f32::NAN;
+        assert!(quiet_window_starts(&at_limit, Some(limit)).is_empty());
+
+        // Non-positive or non-finite limits fail closed.
+        let quiet = vec![0.01_f32; WINDOW];
+        for bad in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+            assert!(quiet_window_starts(&quiet, Some(bad)).is_empty());
+        }
+    }
+
+    #[test]
+    fn speech_regions_preserve_timestamps_and_break_blip_runs_across_skipped_windows() {
+        let frames_per_window = 589;
+        // 2-frame blip at the end of window 0 + skipped window 1 + 1-frame blip at start of
+        // window 2 must NOT merge across the 10 s skipped gap.
+        let mut w0 = vec![false; frames_per_window];
+        let mut w2 = vec![false; frames_per_window];
+        w0[frames_per_window - 2..].fill(true);
+        w2[0] = true;
+        assert!(speech_regions(3 * WINDOW, &[w0, Vec::new(), w2])
+            .expect("ok")
+            .is_empty());
+
+        // Real speech in window 2 after skipped window 1 stays aligned to `2 * WINDOW..3 * WINDOW`.
+        let w0_silent = vec![false; frames_per_window];
+        let mut w2_speech = vec![false; frames_per_window];
+        w2_speech[200..250].fill(true);
+        let regions = speech_regions(3 * WINDOW, &[w0_silent, Vec::new(), w2_speech]).expect("ok");
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert!(
+            regions[0].start >= 2 * WINDOW && regions[0].end <= 3 * WINDOW,
+            "expected region inside window 2, got {regions:?}"
+        );
+
+        // Padding from speech right against an interior skipped loud window never spills into it.
+        let mut w0_edge = vec![false; frames_per_window];
+        w0_edge[frames_per_window - 5..].fill(true);
+        let mut w2_edge = vec![false; frames_per_window];
+        w2_edge[..5].fill(true);
+        let interior = speech_regions(3 * WINDOW, &[w0_edge, Vec::new(), w2_edge]).expect("ok");
+        assert_eq!(interior.len(), 2, "{interior:?}");
+        assert!(
+            interior[0].end <= WINDOW,
+            "spilled into window 1: {interior:?}"
+        );
+        assert!(
+            interior[1].start >= 2 * WINDOW,
+            "spilled into window 1: {interior:?}"
+        );
+
+        // EOF silence hysteresis (< MIN_SILENCE trailing skipped loud window) never swallows
+        // the skipped trailing window.
+        let mut w0_tail_edge = vec![false; frames_per_window];
+        w0_tail_edge[frames_per_window - 3..].fill(true);
+        let eof = speech_regions(WINDOW + RATE, &[w0_tail_edge, Vec::new()]).expect("ok");
+        assert_eq!(eof.len(), 1, "{eof:?}");
+        assert!(eof[0].end <= WINDOW, "swallowed skipped tail: {eof:?}");
     }
 }

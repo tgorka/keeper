@@ -50,6 +50,8 @@ export interface WalkView {
    */
   placeKept: RefObject<KeptPlace | null>;
   row: KeptRow | null;
+  /** Synchronous read of the current row including live scroll offsets kept outside React state. */
+  liveRow?(): KeptRow | null;
   setRow(row: KeptRow | null): void;
   /** The answer that stands on the search stone, and the result picked on it. */
   answer: {
@@ -281,6 +283,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
             : { at: "map" };
       const current = frame.path[frame.path.length - 1];
       const file = view.file(under);
+      const row = view.liveRow ? view.liveRow() : view.row;
       return {
         stand,
         file,
@@ -292,8 +295,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
               ? answer.title
               : standing !== null
                 ? view.placeTitle(standing.id)
-                : view.row?.connections && view.row.node
-                  ? `Connections of ${view.row.node.title}`
+                : row?.connections && row.node
+                  ? `Connections of ${row.node.title}`
                   : (current?.title ?? "the map"),
         filter:
           view.filterOpen || finder.searching
@@ -309,7 +312,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
             ? answer.picked === null
               ? null
               : { id: answer.picked, holder: null }
-            : view.row,
+            : row,
         through,
         tops: view.tops.current,
         bankOffset: river.bankOffset,

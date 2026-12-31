@@ -35,21 +35,22 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 use syncular_client::api::{
     CommitDelivery, CommitOperationOutcome, CommitOutcome, CommitOutcomeResolution,
-    CommitOutcomeStatus, ResolveCommitOutcomeInput, WindowCoverage,
+    CommitOutcomeStatus, ResolveCommitOutcomeInput, UnitStatus, WindowCoverage,
 };
 use syncular_client::native_transport::{HostTransport, Inbound};
 use syncular_client::{
     BlobDownload, BlobUploadGrant, ClientLimits, FileQuerySnapshotReader, Mutation, RealtimeState,
     RemoteClientError, SegmentRequest, SyncClient, SyncIntent, SyncOutcome, SyncRemoteClient,
-    Transport, TransportError,
+    Transport, TransportError, UnitScopes,
 };
 use tokio::sync::watch;
 
+use crate::behind::{Behind, Owes};
 use crate::blob_cache::{evictions, AccessLog, CachedBlob, StagedBlob, BLOB_CACHE_MAX_BYTES};
 use keeper_ports::{
-    BlobBody, Covered, Delivery, LinkState, Opener, Peer, Refusal, RefusedCommit, Rejection,
-    Replica, ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites, ServedRow, Unit,
-    UploadRefusal, WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
+    Arrears, BeforeLink, BlobBody, Covered, Delivery, LinkState, Opener, Peer, Refusal,
+    RefusedCommit, Rejection, Replica, ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites,
+    ServedRow, Unit, UploadRefusal, WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
 };
 
 /// A round at least this often while linked without a live WebSocket.
@@ -62,6 +63,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUND_DEADLINE: Duration = Duration::from_secs(30);
 /// The longest wait between two attempts on a server that cannot be reached.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How soon a unit the server withdrew is asked about again, and how late at the latest.
+const ASK_AGAIN_FIRST: Duration = Duration::from_secs(60);
+const ASK_AGAIN_LATEST: Duration = Duration::from_secs(60 * 60);
 
 /// The contract's schema IR, compiled into keeper (`syncular/`).
 const SCHEMA_IR: &str = include_str!("../../../../syncular/syncular.ir.json");
@@ -77,9 +81,13 @@ pub fn schema() -> Result<&'static Value, ReplicaError> {
         .map_err(|error| ReplicaError::Client(format!("the contract's schema: {error}")))
 }
 
+mod before_link;
+mod behind;
 pub mod blob_cache;
 pub mod limits;
 pub mod transfer;
+#[cfg(test)]
+mod withdrawn_tests;
 
 #[cfg(any(test, feature = "outcome-journal"))]
 pub mod journal;
@@ -492,6 +500,42 @@ pub(crate) fn verdict(outcome: &SyncOutcome) -> RoundVerdict {
     }
 }
 
+/// From here on the log says how long a copy was behind.
+const LONG_BEHIND: Duration = Duration::from_secs(1);
+
+/// Whether `text` says that the server has more, or may: not what somebody's presence is, nor that
+/// the socket lives.
+fn is_of_rows(text: &str) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
+        return true;
+    };
+    !matches!(
+        map.get("event")
+            .or_else(|| map.get("type"))
+            .and_then(Value::as_str),
+        Some("presence" | "heartbeat")
+    )
+}
+
+/// Whether `error` ended the socket because the inbound buffer filled and dropped frames.
+fn is_inbound_overflow(error: &TransportError) -> bool {
+    error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("causeKind"))
+        .and_then(Value::as_str)
+        == Some("inbound_overflow")
+}
+
+/// Whether `frame` brings rows or says that there are some.
+fn tells_of_rows(frame: &Inbound) -> bool {
+    match frame {
+        Inbound::Text(text) => is_of_rows(text),
+        Inbound::Binary(_) => true,
+        Inbound::Disconnected(error) => is_inbound_overflow(error),
+    }
+}
+
 /// Whether a round brought all the server had for this replica's units: it ended with nothing more
 /// to come. A client too old for the server's rows, or shut off meanwhile (`is_open`), ends its
 /// round early, and another consent (`is_consent_new`) asks for other rows.
@@ -825,6 +869,107 @@ const AWAITED_UNITS: &str = "SELECT scopes FROM _syncular_units \
 const REVOKED_WINDOW_UNITS: &str = "SELECT w.unit AS unit, u.scopes AS scopes \
      FROM _syncular_windows w JOIN _syncular_units u ON u.id = w.sub_id \
      WHERE u.status = 'revoked' ORDER BY w.unit";
+
+/// Persisted window state read directly through the non-blocking WAL reader
+/// pool, mirroring `syncular_client::SyncClient::window_state` so foreground
+/// calls never block behind an in-flight sync round on the owner thread.
+const WINDOW_STATE_UNITS: &str = "SELECT windows.unit AS unit, units.status AS status, \
+     units.cursor AS cursor, units.bootstrap_state AS bootstrap_state \
+     FROM _syncular_windows AS windows \
+     LEFT JOIN _syncular_units AS units ON units.id = windows.sub_id \
+     WHERE windows.base = ?1 \
+     ORDER BY windows.unit ASC";
+
+/// Explicitly held active units; used to fast-path idempotent `subscribe()`
+/// calls on cold start without blocking behind an in-flight sync round.
+const ACTIVE_EXPLICIT_UNITS: &str =
+    "SELECT scopes FROM _syncular_units WHERE status = 'active' AND explicit != 0";
+
+/// Local read-only SQLite covering indexes created on replica open for the
+/// hottest knowledge-graph and files read paths (`graph.river`, `graph.cypher`,
+/// `recordings_in_drives`, `graph.notes`). Every index leads with a
+/// high-selectivity column (never `graph`/`domain`, which has selectivity 1.0
+/// in a per-domain replica and can mislead SQLite's planner without ANALYZE),
+/// is guarded by table existence, and never changes syncular's synced schema.
+const LOCAL_READ_INDEXES: &[(&str, &str)] = &[
+    (
+        "kg_edges",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_edges_from_cover \
+         ON kg_edges (from_id, type, lifecycle, graph, to_id)",
+    ),
+    (
+        "kg_edges",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_edges_to_cover \
+         ON kg_edges (to_id, type, lifecycle, graph, from_id)",
+    ),
+    (
+        "kg_edges",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_edges_special \
+         ON kg_edges (type, graph, from_id, to_id) \
+         WHERE lifecycle = 'active' AND type IN ('keeper:variant_of', 'keeper:configures')",
+    ),
+    (
+        "files_entries",
+        "CREATE INDEX IF NOT EXISTS _keeper_files_entries_drive_domain \
+         ON files_entries (drive_key, domain, lifecycle)",
+    ),
+    (
+        "files_entries",
+        "CREATE INDEX IF NOT EXISTS _keeper_files_entries_parent_live \
+         ON files_entries (parent_id, lifecycle, name_fold, id)",
+    ),
+];
+
+/// Ensure [`LOCAL_READ_INDEXES`] exist on the replica SQLite file. Any table
+/// absent from a minimal test schema is skipped; failures are logged at debug
+/// level and never block replica startup.
+fn ensure_local_read_indexes(path: &Path) {
+    let Ok(conn) = rusqlite::Connection::open(path) else {
+        return;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    for (table, ddl) in LOCAL_READ_INDEXES {
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                [table],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if !exists {
+            continue;
+        }
+        if let Err(error) = conn.execute_batch(ddl) {
+            tracing::debug!(%error, table, "replica: local read index was not created");
+        }
+    }
+}
+
+/// Canonical `_syncular_windows.base` key matching `syncular-client`'s
+/// `window_base_key` (`<variable>\0<canonical_unit_json>`).
+fn window_base_key_str(base: &WindowBase) -> String {
+    let mut pairs: Vec<(&str, &str)> = base
+        .fixed_scopes
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    let mut json = String::from("{");
+    for (idx, (k, v)) in pairs.into_iter().enumerate() {
+        if idx > 0 {
+            json.push(',');
+        }
+        if let Ok(key) = serde_json::to_string(k) {
+            json.push_str(&key);
+        }
+        json.push(':');
+        if let Ok(val) = serde_json::to_string(v) {
+            json.push_str(&val);
+        }
+    }
+    json.push('}');
+    format!("{}\0{json}", base.variable)
+}
 
 /// The scope variables the contract declares on `table`.
 fn declared_variables(table: &str) -> Result<Vec<String>, ReplicaError> {
@@ -1185,7 +1330,6 @@ enum Command {
     Subscribe(Unit, Reply<()>),
     Unsubscribe(Unit, Reply<()>),
     SetWindow(WindowBase, Vec<String>, Reply<()>),
-    WindowState(WindowBase, Reply<WindowState>),
     SetPresence {
         scope_key: String,
         doc: Option<Value>,
@@ -1273,6 +1417,12 @@ struct Owner {
     /// Rounds run over the current socket.
     rounds_on_socket: u32,
     state: watch::Sender<ReplicaState>,
+    /// Whether more is known to come than is here.
+    arrears: Arc<Behind>,
+    /// How many of the frames that tell of rows the owner has taken.
+    taken: u64,
+    /// A unit with marks ([`keeper_ports::MARKED_BY`]) has rows still to come.
+    is_filling: bool,
     /// Lock-free atomic source-change generation shared with readers
     /// (`even` = idle, `odd` = SQLite write/apply commit in progress).
     source_write_gen: Arc<AtomicU64>,
@@ -1295,9 +1445,15 @@ struct Owner {
     /// that no message names. While it is `Some`, no round runs; each wake
     /// tries again, on this backoff ([`Owner::settled`], R1071K-10).
     settle: Option<Backoff>,
+    /// The units the server withdrew, by id: when each is asked about again, and how long it waited for that
+    /// ([`Owner::ask_again`]).
+    withdrawn: HashMap<String, (Instant, Duration)>,
     /// Opened to pull only ([`SyncularReplica::open_pull_only`]): every
     /// local write is refused, and no round runs with a commit waiting.
     pull_only: bool,
+    /// Whether `close()` has been called; once true, neither `let_go` nor
+    /// `publish` may treat the replica as open or connecting again.
+    closing: Arc<AtomicBool>,
     /// Optional live consent/exclusion policy checked on open, before every
     /// sync round/socket open, and on subscribe/set_window commands.
     exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
@@ -1337,6 +1493,7 @@ impl Owner {
         let source_write_gen = Arc::new(AtomicU64::new(0));
         client.set_write_generation(Arc::clone(&source_write_gen));
         let cache = BlobCache::open(&spec.path)?;
+        ensure_local_read_indexes(&spec.path);
         cache.recover().map_err(|error| {
             ReplicaError::Client(format!("the replica's unfinished commit: {error}"))
         })?;
@@ -1354,12 +1511,25 @@ impl Owner {
             // No `baseUrl`: the transport that refuses every network call.
             None => (json!({}), None, keeper_ports::StoreSlot::default()),
         };
+        let linked = spec.link.is_some();
+        // Until the first round has ended, one way or the other, nobody knows.
+        let arrears = Arc::new(Behind::new(Owes {
+            more: client.has_arrears(),
+            asking: linked,
+        }));
+        let begins = Arc::clone(&arrears);
+        client.set_before_rows(Arc::new(move || begins.begins()));
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = wake.send(Command::Wake);
         });
-        let inner = HostTransport::from_config_with_notify(&config, Some(notify))
+        let mut inner = HostTransport::from_config_with_notify(&config, Some(notify))
             .map_err(ReplicaError::Client)?;
-        let linked = spec.link.is_some();
+        let came = Arc::clone(&arrears);
+        inner.set_on_frame(Arc::new(move |frame| {
+            if tells_of_rows(frame) {
+                came.came();
+            }
+        }));
         if !linked {
             gate.store(false, Ordering::SeqCst);
         }
@@ -1459,6 +1629,9 @@ impl Owner {
             gate: PresenceGate::watching(spec.watch_presence.clone()),
             rounds_on_socket: 0,
             state,
+            arrears,
+            taken: 0,
+            is_filling: false,
             source_write_gen,
             cache_max: BLOB_CACHE_MAX_BYTES,
             cache,
@@ -1466,7 +1639,9 @@ impl Owner {
             superseded_waiting: Arc::new(Mutex::new(superseded_waiting)),
             behind: Arc::new(AtomicBool::new(true)),
             settle: None,
+            withdrawn: HashMap::new(),
             pull_only: false,
+            closing: Arc::new(AtomicBool::new(false)),
             exclusion_policy,
             #[cfg(test)]
             inbound_binary_admitted: 0,
@@ -1485,6 +1660,7 @@ impl Owner {
         }
         // An outcome may have arrived before the last process ended.
         owner.settle_superseded();
+        owner.see_what_fills();
         Ok(owner)
     }
 
@@ -1523,10 +1699,13 @@ impl Owner {
                     "this device's protected store is locked".to_owned(),
                 ));
             }
-            let _ = self
+            let removed = self
                 .client
                 .release_units_matching_scope_keys(&excluded)
                 .map_err(ReplicaError::Client)?;
+            if removed {
+                self.prune_withdrawn();
+            }
             if !policy.may_work_now() {
                 return Err(ReplicaError::Client(
                     "this device's protected store is locked".to_owned(),
@@ -1628,10 +1807,102 @@ impl Owner {
             self.absorb_changes();
             self.drive();
             self.publish();
+            let took = self.arrears.worked_off(self.taken, self.owes());
+            if let Some(took) = took.filter(|took| *took >= LONG_BEHIND) {
+                // Callers other than the person were told nothing of it meanwhile.
+                tracing::info!(
+                    database = %self.database,
+                    took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                    "a copy was behind the server"
+                );
+            }
         }
         self.stop();
     }
 
+    /// What the server has that is not here, as far as this owner knows. Where the
+    /// server cannot be reached what was whole before still counts as whole; to a
+    /// client that is too old for its rows it brings none any more.
+    fn owes(&self) -> Owes {
+        Owes {
+            more: self.client.has_arrears()
+                || self.is_filling
+                || self.missed
+                || self.client.schema_floor().is_some(),
+            asking: self.linked && !self.schedule.refused && self.schedule.last_round.is_none(),
+        }
+    }
+
+    /// Look whether the graph, which says what is private, has all its rows. One that was just asked
+    /// for has none, while the files of the domain are here; and the marks of one the server withdrew
+    /// are gone, but not the files they were on. A drive unit whose bootstrap has already started
+    /// (`cursor >= 0`) or failed, a graph unit with a revoked fenced table, or live files without an
+    /// active graph unit also lack rows. It is noted for a restart, too.
+    fn see_what_fills(&mut self) {
+        let units = self.client.units();
+        self.is_filling = units.as_ref().map_or(true, |units| {
+            // One that never heard from a server is never filled, and lacks nothing for it.
+            let has_server = self.client.has_log_epoch()
+                || units
+                    .iter()
+                    .any(|unit| unit.cursor.is_none() || unit.cursor.is_some_and(|at| at >= 0));
+            let has_active_graph = units.iter().any(|unit| {
+                unit.scopes.contains_key(keeper_ports::MARKED_BY)
+                    && unit.status == UnitStatus::Active
+            });
+            let has_synced_files = units.iter().any(|unit| {
+                (unit.scopes.contains_key("files_domain")
+                    || unit.scopes.contains_key("files_drive"))
+                    && unit.status == UnitStatus::Active
+                    && (unit.cursor.is_none() || unit.cursor.is_some_and(|at| at >= 0))
+            });
+            if has_server && has_synced_files && !has_active_graph {
+                return true;
+            }
+            units.iter().any(|unit| {
+                let is_graph = unit.scopes.contains_key(keeper_ports::MARKED_BY);
+                let is_files = unit.scopes.contains_key("files_domain")
+                    || unit.scopes.contains_key("files_drive");
+                if !is_graph && !is_files {
+                    return false;
+                }
+                match unit.status {
+                    UnitStatus::Active => {
+                        let is_begun = unit.cursor.is_some_and(|at| at >= 0);
+                        let has_revoked_table = unit.echo.as_deref().is_some_and(|echo| {
+                            echo.iter().any(|record| record.status == "revoked")
+                        });
+                        if is_graph {
+                            has_revoked_table || (unit.cursor.is_some() && (has_server || is_begun))
+                        } else {
+                            is_begun
+                        }
+                    }
+                    UnitStatus::Revoked => is_graph,
+                    UnitStatus::Failed => true,
+                }
+            })
+        });
+        if self.is_filling {
+            self.note_arrears();
+        }
+    }
+
+    /// Take the frames that wait: from here on they are worked off, or noted as lost.
+    fn take_inbound(&mut self) -> Vec<Inbound> {
+        let frames = self.transport.inner.take_inbound();
+        let tell = frames.iter().filter(|frame| tells_of_rows(frame)).count();
+        self.taken += u64::try_from(tell).unwrap_or(u64::MAX);
+        frames
+    }
+
+    /// The server told of something that did not come with it.
+    fn note_arrears(&mut self) {
+        self.arrears.begins();
+        if let Err(error) = self.client.note_arrears() {
+            tracing::warn!(database = %self.database, %error, "that more is to come could not be kept for a restart");
+        }
+    }
     /// One command; `false` to stop.
     fn handle(&mut self, command: Command) -> bool {
         let command = if self.pull_only {
@@ -1686,6 +1957,7 @@ impl Owner {
                     }
                     Ok(())
                 })();
+                self.see_what_fills();
                 let _ = reply.send(outcome);
             }
             Command::Unsubscribe(unit, reply) => {
@@ -1696,9 +1968,11 @@ impl Owner {
                         .map_err(ReplicaError::Client)?;
                     if removed {
                         self.dirty = true;
+                        self.prune_withdrawn();
                     }
                     Ok(())
                 })();
+                self.see_what_fills();
                 let _ = reply.send(outcome);
             }
             Command::SetWindow(base, units, reply) => {
@@ -1726,18 +2000,8 @@ impl Owner {
                     self.dirty |= !matches!(effects.sync, SyncIntent::None);
                     Ok(())
                 })();
+                self.see_what_fills();
                 let _ = reply.send(outcome);
-            }
-            Command::WindowState(base, reply) => {
-                let state = self
-                    .client
-                    .window_state(&window_base(&base))
-                    .map(|state| WindowState {
-                        units: state.units,
-                        pending: state.pending,
-                    })
-                    .map_err(ReplicaError::Client);
-                let _ = reply.send(state);
             }
             Command::SetPresence {
                 scope_key,
@@ -1976,6 +2240,9 @@ impl Owner {
     /// none of them until no commit's staged blobs wait to be put back.
     fn drive(&mut self) {
         if !self.settled() || !self.online() {
+            if self.arrears.waits(self.taken) {
+                self.note_arrears();
+            }
             return;
         }
         // Fail closed on protected-store lock BEFORE draining WebSocket binary
@@ -1986,6 +2253,9 @@ impl Owner {
             .as_ref()
             .is_some_and(|policy| !policy.may_work_now())
         {
+            if self.arrears.waits(self.taken) {
+                self.note_arrears();
+            }
             self.release_socket();
             let now = Instant::now();
             if self.schedule.http.ready(now) {
@@ -2069,8 +2339,12 @@ impl Owner {
 
     /// The frames the socket's reader queued since the last call.
     fn take_frames(&mut self) {
-        for frame in self.transport.inner.take_inbound() {
+        let mut frames = self.take_inbound().into_iter();
+        while let Some(frame) = frames.next() {
             if !self.handle_inbound_frame(frame) {
+                if frames.any(|frame| tells_of_rows(&frame)) {
+                    self.note_arrears();
+                }
                 break;
             }
         }
@@ -2087,11 +2361,25 @@ impl Owner {
             // presence fanout changes a peer, and telling them apart
             // here would parse each frame twice.
             Inbound::Text(text) => {
+                let tells = is_of_rows(&text);
                 if let Err(err) = self.transport.check() {
+                    if tells {
+                        self.note_arrears();
+                    }
                     self.abort_inbound_admission(&err);
                     return false;
                 }
+                let ignores = self.client.is_stopped()
+                    || !self.client.transport_enabled()
+                    || self.client.security_preflight();
                 self.client.on_realtime_text(&text);
+                if tells
+                    && (ignores
+                        || self.client.sync_needed()
+                        || self.client.schema_floor().is_some())
+                {
+                    self.note_arrears();
+                }
                 if let Some(scope) = refused_presence(&text) {
                     self.gate.refused(&scope, self.rounds_on_socket);
                 }
@@ -2104,6 +2392,7 @@ impl Owner {
                     {
                         self.inbound_binary_dropped += 1;
                     }
+                    self.note_arrears();
                     self.abort_inbound_admission(&err);
                     return false;
                 }
@@ -2111,6 +2400,7 @@ impl Owner {
                 // this one too ([`Owner::missed`]).
                 if self.missed || self.client.sync_needed() {
                     self.missed = true;
+                    self.note_arrears();
                     self.dirty = true;
                     return true;
                 }
@@ -2118,15 +2408,24 @@ impl Owner {
                 {
                     self.inbound_binary_admitted += 1;
                 }
+                let ignores = self.client.is_stopped()
+                    || !self.client.transport_enabled()
+                    || self.client.security_preflight();
                 self.client.on_realtime_binary(&mut self.transport, &bytes);
                 // Kept here: the client forgets it as the next round begins.
                 self.missed = self.client.sync_needed();
+                if ignores || self.client.sync_needed() || self.client.schema_floor().is_some() {
+                    self.note_arrears();
+                }
                 true
             }
             // The socket ended under the reader (a peer close, an I/O
             // error, a failed send): the client releases it and asks for
             // a reconnect and a catch-up.
             Inbound::Disconnected(error) => {
+                if is_inbound_overflow(&error) {
+                    self.note_arrears();
+                }
                 self.client.realtime_lost(&mut self.transport, &error);
                 true
             }
@@ -2176,9 +2475,12 @@ impl Owner {
         // A lost socket is released too; one already let go is left alone.
         self.client.disconnect_realtime(&mut self.transport);
         self.transport.inner.shutdown();
-        let stale = self.transport.inner.take_inbound().len();
-        if stale > 0 {
-            tracing::debug!(database = %self.database, stale, "frames of a released socket dropped");
+        let stale = self.take_inbound();
+        if !stale.is_empty() {
+            tracing::debug!(database = %self.database, stale = stale.len(), "frames of a released socket dropped");
+        }
+        if stale.iter().any(tells_of_rows) {
+            self.note_arrears();
         }
     }
 
@@ -2268,8 +2570,9 @@ impl Owner {
             return false;
         }
         // Reconcile persisted (explicit + window-held) units against the live
-        // consent policy BEFORE any network pull runs; fail closed on error
-        // and schedule backoff so locked replicas never spin in a tight loop.
+        // consent policy BEFORE any re-subscription or network pull runs; fail
+        // closed on error and schedule backoff so locked replicas never spin in
+        // a tight loop or re-arm excluded units.
         if let Err(error) = self.reconcile_excluded_units() {
             let now = Instant::now();
             if self
@@ -2295,6 +2598,7 @@ impl Owner {
             self.dirty = true;
             return false;
         }
+        self.ask_again(Instant::now());
         self.dirty = false;
         self.transport.refused_uploads.clear();
         let mark = self
@@ -2331,14 +2635,33 @@ impl Owner {
                 &outcome,
                 SyncOutcome::Failed { error_code, .. } if error_code == CONSENT_CHANGED
             ) {
+                self.see_what_fills();
+                if self.client.schema_floor().is_some() || self.arrears.waits(self.taken) {
+                    self.note_arrears();
+                }
                 return false;
             }
         }
         if self.connected() {
             self.rounds_on_socket = self.rounds_on_socket.saturating_add(1);
         }
+        self.see_what_fills();
+        if self.client.schema_floor().is_some() || self.arrears.waits(self.taken) {
+            // To a client that is too old the server brings nothing more; and what came during the
+            // round is known to nobody after a restart.
+            self.note_arrears();
+        } else if is_whole && !self.is_filling {
+            if let Err(error) = self.client.clear_arrears() {
+                tracing::warn!(database = %self.database, %error, "that nothing more is to come could not be kept");
+            }
+            if self.arrears.waits(self.taken) {
+                self.note_arrears();
+            }
+        }
+        let now = Instant::now();
+        self.note_withdrawn(now);
         let verdict = verdict(&outcome);
-        self.schedule.round_done(&verdict, Instant::now());
+        self.schedule.round_done(&verdict, now);
         for (blob, refusal) in std::mem::take(&mut self.transport.refused_uploads) {
             tracing::warn!(database = %self.database, code = %refusal.code, %blob, "the agents server refused an upload; the commits that reference it go without it");
             self.resolve_refused_upload(&blob, &refusal, mark);
@@ -2378,6 +2701,104 @@ impl Owner {
         // A commit the server took no longer pins its blobs.
         self.enforce_cache();
         is_whole
+    }
+
+    /// Drops entries in `self.withdrawn` for units that are no longer registered.
+    fn prune_withdrawn(&mut self) {
+        if self.withdrawn.is_empty() {
+            return;
+        }
+        if let Ok(units) = self.client.units() {
+            self.withdrawn
+                .retain(|id, _| units.iter().any(|unit| unit.id == *id));
+        }
+    }
+
+    /// Records newly withdrawn explicit units (so their first retry waits
+    /// [`ASK_AGAIN_FIRST`] from this round rather than a second heartbeat
+    /// later), refreshes any stale deadline after an outage so an immediate
+    /// follow-up round does not ask twice, and clears units that are now
+    /// served, failed, or no longer explicit.
+    fn note_withdrawn(&mut self, now: Instant) {
+        let units = match self.client.units() {
+            Ok(units) => units,
+            Err(error) => {
+                tracing::warn!(database = %self.database, %error, "the replica's units could not be read");
+                return;
+            }
+        };
+        self.withdrawn
+            .retain(|id, _| units.iter().any(|unit| unit.id == *id));
+        for unit in units {
+            if !unit.explicit
+                || unit.status == UnitStatus::Failed
+                || (unit.status == UnitStatus::Active && unit.echo.is_some())
+            {
+                self.withdrawn.remove(&unit.id);
+            } else if unit.status == UnitStatus::Revoked {
+                match self.withdrawn.get_mut(&unit.id) {
+                    None => {
+                        self.withdrawn
+                            .insert(unit.id, (now + ASK_AGAIN_FIRST, ASK_AGAIN_FIRST));
+                    }
+                    Some((at, waited)) if *at <= now => {
+                        *at = now + *waited;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Asks the server again about the units keeper registered itself and the server withdrew: the client never
+    /// asks about one again, and a server that was wrong for a moment would be believed until a restart. A
+    /// window's are not among them: they come back when its owner lets go of them and sets them anew, as the
+    /// conversations' does once the memberships it is planned from are here again. (The workflow runner's sets
+    /// the same value for as long as it runs, and waits for a restart with an empty window.) Each waits for
+    /// itself, longer every time: most were withdrawn rightly, and those must not keep the others waiting.
+    fn ask_again(&mut self, now: Instant) {
+        let units = match self.client.units() {
+            Ok(units) => units,
+            Err(error) => {
+                tracing::warn!(database = %self.database, %error, "the replica's units could not be read");
+                return;
+            }
+        };
+        self.withdrawn
+            .retain(|id, _| units.iter().any(|unit| unit.id == *id));
+        let mut due: Vec<(String, UnitScopes)> = Vec::new();
+        for unit in units {
+            if !unit.explicit
+                || unit.status == UnitStatus::Failed
+                || (unit.status == UnitStatus::Active && unit.echo.is_some())
+            {
+                // Served, failed, or no longer keeper's own: the next withdrawal counts from the beginning.
+                self.withdrawn.remove(&unit.id);
+            } else if unit.status == UnitStatus::Revoked {
+                let (at, _) = self
+                    .withdrawn
+                    .entry(unit.id.clone())
+                    .or_insert((now + ASK_AGAIN_FIRST, ASK_AGAIN_FIRST));
+                if now >= *at {
+                    due.push((unit.id, unit.scopes));
+                }
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        let scopes: Vec<UnitScopes> = due.iter().map(|(_, scopes)| scopes.clone()).collect();
+        if let Err(error) = self.client.subscribe_many(scopes) {
+            tracing::warn!(database = %self.database, %error, "withdrawn units could not be asked for again");
+            return;
+        }
+        tracing::info!(database = %self.database, units = due.len(), "the server is asked again for what it withdrew");
+        for (id, _) in due {
+            if let Some((at, waited)) = self.withdrawn.get_mut(&id) {
+                *waited = (*waited * 4).min(ASK_AGAIN_LATEST);
+                *at = now + *waited;
+            }
+        }
     }
 
     /// Set the refusals of `commits` aside by `replacement`: those standing
@@ -2544,8 +2965,10 @@ impl Owner {
     fn publish(&self) {
         let link = if !self.linked {
             LinkState::Local
-        } else if !self.transport.open.load(Ordering::SeqCst) && !self.schedule.refused {
+        } else if self.closing.load(Ordering::SeqCst) {
             LinkState::Closed
+        } else if !self.transport.open.load(Ordering::SeqCst) && !self.schedule.refused {
+            LinkState::Connecting
         } else {
             self.schedule.link(self.connected())
         };
@@ -2566,6 +2989,8 @@ impl Owner {
     }
 
     fn stop(&mut self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.arrears.closes();
         self.transport.open.store(false, Ordering::SeqCst);
         self.client
             .set_transport_enabled(&mut self.transport, false);
@@ -2726,11 +3151,13 @@ impl ReaderPool {
 pub struct SyncularReplica {
     commands: Sender<Command>,
     gate: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
     /// Set once the owner has returned from [`Owner::stop`].
     stopped: Arc<AtomicBool>,
     reader: ReaderPool,
     state: watch::Receiver<ReplicaState>,
+    arrears: Arc<Behind>,
     source_write_gen: Arc<AtomicU64>,
     remote: Option<Remote>,
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
@@ -2738,6 +3165,9 @@ pub struct SyncularReplica {
     superseded_waiting: Arc<Mutex<HashMap<String, String>>>,
     /// The sync owner never pushes commits or blobs while this lock is held.
     pull_only: Option<PullOnly>,
+    /// Live consent/exclusion policy (when opened with one) so non-blocking
+    /// fast paths still enforce exclusion rules identically to the owner thread.
+    exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
 }
 
 struct PullOnly {
@@ -2825,20 +3255,23 @@ impl SyncularReplica {
         spec: ReplicaSpec,
         policy: Arc<dyn UnitExclusionPolicy>,
     ) -> Result<SyncularReplica, ReplicaError> {
-        Self::open_with_policy(spec, None, Some(policy))
+        Self::open_with_policy(spec, None, Some(policy), true)
     }
 
     fn open_with(
         spec: ReplicaSpec,
         pull_only: Option<PullOnly>,
     ) -> Result<SyncularReplica, ReplicaError> {
-        Self::open_with_policy(spec, pull_only, None)
+        Self::open_with_policy(spec, pull_only, None, true)
     }
 
+    /// `goes`: the network may be used at once. Else nothing leaves before
+    /// [`SyncularReplica::let_go`].
     fn open_with_policy(
         spec: ReplicaSpec,
         pull_only: Option<PullOnly>,
         exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
+        goes: bool,
     ) -> Result<SyncularReplica, ReplicaError> {
         let only_pull = pull_only.is_some();
         let path = spec
@@ -2849,7 +3282,7 @@ impl SyncularReplica {
         let (commands, inbox) = mpsc::channel::<Command>();
         let (ready, opened) = mpsc::sync_channel(1);
         let wake = commands.clone();
-        let gate = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(AtomicBool::new(goes));
         let owner_gate = Arc::clone(&gate);
         let stopped = Arc::new(AtomicBool::new(false));
         let owner_stopped = Arc::clone(&stopped);
@@ -2865,10 +3298,11 @@ impl SyncularReplica {
             }
             _ => None,
         };
+        let owner_policy = exclusion_policy.clone();
         let thread = std::thread::Builder::new()
             .name(format!("hq-{}", spec.database))
             .spawn(move || {
-                let opened = Owner::open_with_policy(&spec, owner_gate, wake, exclusion_policy)
+                let opened = Owner::open_with_policy(&spec, owner_gate, wake, owner_policy)
                     .and_then(|mut owner| {
                         if only_pull {
                             owner.admit_pull_only()?;
@@ -2877,12 +3311,21 @@ impl SyncularReplica {
                     });
                 match opened {
                     Ok(owner) => {
+                        struct CloseOnDrop(Arc<Behind>);
+                        impl Drop for CloseOnDrop {
+                            fn drop(&mut self) {
+                                self.0.closes();
+                            }
+                        }
+                        let _close = CloseOnDrop(Arc::clone(&owner.arrears));
                         let _ = ready.send(Ok((
                             owner.state.subscribe(),
+                            Arc::clone(&owner.arrears),
                             Arc::clone(&owner.source_write_gen),
                             Arc::clone(&owner.upload_refusals),
                             Arc::clone(&owner.superseded_waiting),
                             Arc::clone(&owner.behind),
+                            Arc::clone(&owner.closing),
                         )));
                         owner.run(inbox);
                         // `run` ends in `stop`; a fault unwinds past this.
@@ -2894,21 +3337,31 @@ impl SyncularReplica {
                 }
             })
             .map_err(|error| ReplicaError::Client(format!("owner thread: {error}")))?;
-        let (state, source_write_gen, upload_refusals, superseded_waiting, behind) =
-            opened.recv().map_err(|_| ReplicaError::Closed)??;
+        let (
+            state,
+            arrears,
+            source_write_gen,
+            upload_refusals,
+            superseded_waiting,
+            behind,
+            closing,
+        ) = opened.recv().map_err(|_| ReplicaError::Closed)??;
         Ok(SyncularReplica {
             commands,
             gate,
+            closing,
             thread: Mutex::new(Some(thread)),
             stopped,
             reader: ReaderPool::new(path),
             state,
+            arrears,
             source_write_gen,
             remote,
             upload_refusals,
             superseded_waiting,
             behind,
             pull_only,
+            exclusion_policy,
         })
     }
 
@@ -3072,6 +3525,44 @@ impl Replica for SyncularReplica {
     }
 
     fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Closed);
+        }
+        let mut touches_managed = false;
+        if let Some(policy) = &self.exclusion_policy {
+            let excluded = policy.excluded_scope_keys();
+            if unit
+                .scopes
+                .keys()
+                .any(|key| excluded.iter().any(|ex| ex == key))
+            {
+                return Err(ReplicaError::Client(
+                    "unit is excluded by the current consent policy".to_owned(),
+                ));
+            }
+            let managed = policy.managed_scope_keys();
+            touches_managed = unit
+                .scopes
+                .keys()
+                .any(|key| managed.contains(&key.as_str()));
+        }
+        // Fast-path already-active explicit units via the non-blocking WAL reader
+        // pool so cold-start foreground callers never block behind an in-flight
+        // HTTP sync round on the owner thread.
+        if !touches_managed
+            && !unit.scopes.is_empty()
+            && !unit.scopes.values().any(|value| value == "*")
+        {
+            if let Ok(rows) = self.query(ACTIVE_EXPLICIT_UNITS, &[]) {
+                let already_active = rows.iter().any(|row| {
+                    json_column::<std::collections::BTreeMap<String, String>>(row, "scopes")
+                        .is_ok_and(|scopes| scopes == unit.scopes)
+                });
+                if already_active {
+                    return Ok(());
+                }
+            }
+        }
         self.ask(|reply| Command::Subscribe(unit, reply))
     }
 
@@ -3080,13 +3571,69 @@ impl Replica for SyncularReplica {
     }
 
     fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Closed);
+        }
+        let mut touches_managed = false;
+        if let Some(policy) = &self.exclusion_policy {
+            let excluded = policy.excluded_scope_keys();
+            if !units.is_empty()
+                && (excluded.iter().any(|ex| ex == &base.variable)
+                    || base
+                        .fixed_scopes
+                        .keys()
+                        .any(|key| excluded.iter().any(|ex| ex == key)))
+            {
+                return Err(ReplicaError::Client(
+                    "window is excluded by the current consent policy".to_owned(),
+                ));
+            }
+            let managed = policy.managed_scope_keys();
+            touches_managed = managed.contains(&base.variable.as_str())
+                || base
+                    .fixed_scopes
+                    .keys()
+                    .any(|key| managed.contains(&key.as_str()));
+        }
+        if !touches_managed {
+            let mut desired: Vec<String> = units.to_vec();
+            desired.sort();
+            desired.dedup();
+            if !desired.is_empty() {
+                if let Ok(current) = self.window_state(base) {
+                    if current.units == desired {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let (base, units) = (base.clone(), units.to_vec());
         self.ask(|reply| Command::SetWindow(base, units, reply))
     }
 
     fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
-        let base = base.clone();
-        self.ask(|reply| Command::WindowState(base, reply))
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Closed);
+        }
+        let base_key = window_base_key_str(base);
+        let rows = self.query(WINDOW_STATE_UNITS, &[Value::from(base_key)])?;
+        let mut units = Vec::with_capacity(rows.len());
+        let mut pending = Vec::new();
+        for row in rows {
+            let Some(unit) = row.get("unit").and_then(Value::as_str) else {
+                continue;
+            };
+            let status = row.get("status").and_then(Value::as_str);
+            let cursor = row.get("cursor").and_then(Value::as_i64);
+            let bootstrap_state = row.get("bootstrap_state").and_then(Value::as_str);
+            if status != Some("active")
+                || cursor.is_some_and(|c| c < 0 || bootstrap_state.is_some())
+            {
+                pending.push(unit.to_owned());
+            }
+            units.push(unit.to_owned());
+        }
+        Ok(WindowState { units, pending })
     }
 
     fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
@@ -3231,6 +3778,19 @@ impl Replica for SyncularReplica {
             version,
             waiting,
         }))
+    }
+
+    fn served_version(&self, table: &str, row_id: &str) -> Result<Option<i64>, ReplicaError> {
+        declared_variables(table)?;
+        let rows = self.query(
+            &format!(
+                "SELECT _syncular_version AS served_version \
+                 FROM \"_syncular_base_{table}\" WHERE id = ?1"
+            ),
+            &[Value::from(row_id)],
+        )?;
+        let version = rows.first().and_then(|row| row.get("served_version"));
+        Ok(version.and_then(Value::as_i64))
     }
 
     fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
@@ -3492,6 +4052,10 @@ impl Replica for SyncularReplica {
         self.source_write_gen.load(Ordering::SeqCst)
     }
 
+    fn arrears(&self) -> Arrears {
+        self.arrears.now()
+    }
+
     fn state(&self) -> ReplicaState {
         *self.state.borrow()
     }
@@ -3501,6 +4065,8 @@ impl Replica for SyncularReplica {
     }
 
     fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.arrears.closes();
         self.gate.store(false, Ordering::SeqCst);
         self.reader.clear();
         let _ = self.commands.send(Command::Stop);
@@ -3534,7 +4100,10 @@ impl SyncularOpener {
     /// `_syncular_units` BEFORE the owner thread starts any network pull and
     /// aborts any pull round if consent changes concurrently.
     pub fn with_exclusion_policy(policy: Arc<dyn UnitExclusionPolicy>) -> FilteringSyncularOpener {
-        FilteringSyncularOpener { policy }
+        FilteringSyncularOpener {
+            policy,
+            before_link: None,
+        }
     }
 }
 
@@ -3542,10 +4111,24 @@ impl SyncularOpener {
 /// [`UnitExclusionPolicy`] across open and every network round.
 pub struct FilteringSyncularOpener {
     policy: Arc<dyn UnitExclusionPolicy>,
+    before_link: Option<Arc<dyn BeforeLink>>,
+}
+
+impl FilteringSyncularOpener {
+    /// Let `host` look at what waits in each linked replica before any request
+    /// of it leaves this device ([`BeforeLink`]).
+    #[must_use]
+    pub fn before_link(mut self, host: Arc<dyn BeforeLink>) -> Self {
+        self.before_link = Some(host);
+        self
+    }
 }
 
 impl Opener for FilteringSyncularOpener {
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
+        if let Some(host) = &self.before_link {
+            return before_link::open(spec, Arc::clone(&self.policy), host);
+        }
         Ok(Arc::new(SyncularReplica::open_with_exclusion_policy(
             spec,
             Arc::clone(&self.policy),
@@ -4793,16 +5376,19 @@ pub(crate) mod tests {
         let replica = Arc::new(SyncularReplica {
             commands,
             gate: Arc::new(AtomicBool::new(true)),
+            closing: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(false)),
             reader: ReaderPool::new(spec.path.to_str().expect("UTF-8 path")),
             state: owner.state.subscribe(),
+            arrears: Arc::clone(&owner.arrears),
             source_write_gen: Arc::clone(&owner.source_write_gen),
             remote: None,
             upload_refusals: Arc::clone(&owner.upload_refusals),
             superseded_waiting: Arc::clone(&owner.superseded_waiting),
             behind: Arc::clone(&owner.behind),
             pull_only: None,
+            exclusion_policy: None,
         });
         let writer = {
             let (replica, older) = (Arc::clone(&replica), older.clone());
@@ -5083,6 +5669,19 @@ pub(crate) mod tests {
             }
         });
         port
+    }
+
+    /// A sign of life or of somebody's presence is no word of rows, however long a round takes.
+    #[test]
+    fn only_a_frame_that_tells_of_rows_makes_a_copy_wait() {
+        let text = |text: &str| tells_of_rows(&Inbound::Text(text.to_owned()));
+        assert!(text(r#"{"event":"wake","data":{}}"#));
+        assert!(text(r#"{"event":"hello","data":{"requiresSync":true}}"#));
+        assert!(!text(r#"{"event":"heartbeat"}"#));
+        assert!(!text(
+            r#"{"event":"presence","data":{"scopeKey":"dir:alpha"}}"#
+        ));
+        assert!(tells_of_rows(&Inbound::Binary(vec![1])));
     }
 
     #[test]
@@ -6183,6 +6782,110 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn window_state_and_idempotent_subscribe_do_not_wait_behind_a_slow_sync_round() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("slow-round.sqlite");
+        let unit = Unit::of("dir", "alpha");
+        let base = WindowBase::along("page");
+        let units = vec!["s.1/2026-10".to_owned()];
+
+        // Seed persisted unit + window first so both are already active on disk.
+        {
+            let mut seed_spec = local(path.clone());
+            seed_spec.client_id = Some("ana.1".to_owned());
+            let seed = SyncularReplica::open(seed_spec).expect("seed open");
+            seed.subscribe(unit.clone()).expect("seed subscribe");
+            seed.set_window(&base, &units).expect("seed set_window");
+            seed.close();
+            seed.join();
+        }
+
+        // Start a mock HTTP server whose sync round stalls for 1.5s once entered.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release = Arc::new(AtomicBool::new(false));
+        let release_srv = Arc::clone(&release);
+        let port = answering(move |_| {
+            if let Some(tx) = entered_tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(());
+            }
+            let until = Instant::now() + Duration::from_millis(1500);
+            while !release_srv.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        });
+
+        let mut spec = linked(dir.path(), port);
+        spec.path = path;
+        let replica = SyncularReplica::open(spec).expect("linked open");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("owner entered slow sync round");
+
+        // While Owner is blocked inside the HTTP sync round, window_state and
+        // idempotent subscribe / set_window must read WAL directly without waiting.
+        let started = Instant::now();
+        let ws = replica
+            .window_state(&base)
+            .expect("non-blocking window_state");
+        assert_eq!(ws.units, units);
+        replica
+            .subscribe(unit)
+            .expect("non-blocking idempotent subscribe");
+        replica
+            .set_window(&base, &units)
+            .expect("non-blocking idempotent set_window");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "WAL fast-path calls must not wait behind a 1.5s sync round (took {elapsed:?})"
+        );
+
+        release.store(true, Ordering::Release);
+        replica.close();
+        replica.join();
+    }
+
+    #[test]
+    fn set_window_allows_clearing_excluded_window_via_empty_units() {
+        struct StaticExclude(Vec<String>);
+        impl UnitExclusionPolicy for StaticExclude {
+            fn generation(&self) -> u64 {
+                1
+            }
+            fn excluded_scope_keys(&self) -> Vec<String> {
+                self.0.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = local(dir.path().join("excluded-clear.sqlite"));
+        let policy: Arc<dyn UnitExclusionPolicy> =
+            Arc::new(StaticExclude(vec!["settings_owner".to_owned()]));
+        let replica =
+            SyncularReplica::open_with_policy(spec, None, Some(policy), true).expect("open");
+        let excluded_window = WindowBase::along("settings_owner");
+
+        let denied = replica
+            .set_window(&excluded_window, &["ana".to_owned()])
+            .expect_err("non-empty excluded window must be rejected");
+        assert!(
+            denied
+                .to_string()
+                .contains("window is excluded by the current consent policy"),
+            "unexpected error: {denied}"
+        );
+
+        replica
+            .set_window(&excluded_window, &[])
+            .expect("clearing an excluded window with empty units must succeed");
+
+        replica.close();
+        replica.join();
+    }
+
+    #[test]
     fn claims_only_commits_bump_claims_without_bumping_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = local(dir.path().join("local.sqlite"));
@@ -6835,6 +7538,10 @@ pub(crate) mod tests {
             owner.inbound_binary_dropped, 1,
             "live WS binary delta must be received and dropped by admission guard on consent change"
         );
+        assert!(
+            owner.client.has_arrears() && owner.arrears.now().behind,
+            "what it brought is known to be missing"
+        );
         assert_eq!(
             owner.inbound_binary_admitted, 0,
             "binary delta after consent change must never reach on_realtime_binary"
@@ -7334,5 +8041,169 @@ pub(crate) mod tests {
 
         replica.close();
         assert!(replica.join());
+    }
+
+    /// A realtime binary delta carrying commits without a closing `Frame::LiveEnd`
+    /// must NOT clear `keeperArrears`, must persist arrears across restart, must
+    /// send no ack, and must raise `sync_needed`.
+    #[test]
+    fn a_truncated_live_delta_without_live_end_persists_arrears_and_requests_sync() {
+        use std::collections::BTreeMap;
+        use syncular_client::ssp2::decode::WIRE_VERSION;
+        use syncular_client::ssp2::encode_message;
+        use syncular_client::ssp2::model::{Change, Frame, LiveStatus, Message, MsgKind, Op};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("truncated.db");
+        let path_str = path.to_str().expect("utf8 path");
+        let mut client = SyncClient::open_path_with_identity(
+            Some("client-1".to_owned()),
+            schema().expect("schema"),
+            ClientLimits::default(),
+            path_str,
+        )
+        .expect("open");
+        let unit_id = client
+            .subscribe(BTreeMap::from([("dir".to_owned(), "alpha".to_owned())]))
+            .expect("subscribe");
+        let bootstrap =
+            test_wire::encode_bootstrap_live_response("epoch-1", &[unit_id], 1).expect("bootstrap");
+        struct OneShot(Vec<u8>);
+        impl syncular_client::Transport for OneShot {
+            fn sync(&mut self, _: &[u8]) -> Result<Vec<u8>, syncular_client::TransportError> {
+                Ok(self.0.clone())
+            }
+            fn realtime_sync(
+                &mut self,
+                _: &[u8],
+            ) -> Result<Vec<u8>, syncular_client::TransportError> {
+                Ok(self.0.clone())
+            }
+            fn download_segment(
+                &mut self,
+                _: &syncular_client::SegmentRequest,
+                _: &mut dyn FnMut(u64),
+            ) -> Result<Vec<u8>, syncular_client::TransportError> {
+                Err(syncular_client::TransportError::new("unused", "unused"))
+            }
+            fn realtime_connect(&mut self, _: &str) -> Result<(), syncular_client::TransportError> {
+                Ok(())
+            }
+            fn realtime_send(&mut self, _: &str) -> Result<(), syncular_client::TransportError> {
+                Ok(())
+            }
+            fn realtime_close(&mut self) -> Result<(), syncular_client::TransportError> {
+                Ok(())
+            }
+        }
+        let outcome = client.sync(&mut OneShot(bootstrap));
+        assert!(
+            matches!(outcome, syncular_client::SyncOutcome::Ok(_)),
+            "bootstrap sync must succeed: {outcome:?}"
+        );
+        client.clear_arrears().expect("settled after bootstrap");
+        assert!(!client.has_arrears());
+
+        let truncated = encode_message(&Message {
+            wire_version: WIRE_VERSION,
+            msg_kind: MsgKind::Response,
+            frames: vec![
+                Frame::RespHeader {
+                    required_schema_version: None,
+                    latest_schema_version: None,
+                    log_epoch: "epoch-1".to_owned(),
+                    reset_required: false,
+                },
+                Frame::LiveStart {
+                    status: LiveStatus::Active,
+                    reason_code: String::new(),
+                },
+                Frame::Commit {
+                    commit_seq: 2,
+                    created_at_ms: 1,
+                    actor_id: "remote".to_owned(),
+                    tables: vec!["actors".to_owned()],
+                    changes: vec![Change {
+                        table_index: 0,
+                        row_id: "row-2".to_owned(),
+                        op: Op::Delete,
+                        row_version: 2,
+                        scopes: vec![("dir".to_owned(), "alpha".to_owned())],
+                        row: None,
+                    }],
+                },
+            ],
+        });
+        let acks = client.on_realtime_binary_queued(&truncated);
+        assert!(
+            acks.is_empty(),
+            "truncated delta must send no ack: {acks:?}"
+        );
+        assert!(
+            client.has_arrears(),
+            "truncated delta without LiveEnd must keep keeperArrears set"
+        );
+        assert!(
+            client.sync_needed(),
+            "truncated delta without LiveEnd must raise sync_needed"
+        );
+        drop(client);
+
+        let reopened = SyncClient::open_path_with_identity(
+            Some("client-1".to_owned()),
+            schema().expect("schema"),
+            ClientLimits::default(),
+            path_str,
+        )
+        .expect("reopen");
+        assert!(
+            reopened.has_arrears(),
+            "keeperArrears from truncated live delta must persist across restart"
+        );
+        drop(reopened);
+
+        // Also test a valid SSP2 delta ending with `Frame::Error` (no `LiveEnd`)
+        // so `decode_message` succeeds and commits the partial row atomically WITH `keeperArrears`.
+        let mut client2 = SyncClient::open_path_with_identity(
+            Some("client-1".to_owned()),
+            schema().expect("schema"),
+            ClientLimits::default(),
+            path_str,
+        )
+        .expect("reopen2");
+        client2.clear_arrears().expect("clear");
+        let with_error = test_wire::encode_delete_row_delta_requiring_sync(
+            "epoch-1",
+            2,
+            "actors",
+            "row-2",
+            2,
+            vec![("dir".to_owned(), "alpha".to_owned())],
+        )
+        .expect("error delta");
+        assert!(
+            syncular_client::ssp2::decode_message(&with_error).is_ok(),
+            "error-terminated delta must decode cleanly"
+        );
+        let acks = client2.on_realtime_binary_queued(&with_error);
+        assert!(acks.is_empty(), "error-terminated delta must send no ack");
+        assert!(
+            client2.has_arrears(),
+            "error-terminated delta without LiveEnd must keep keeperArrears set"
+        );
+        assert!(client2.sync_needed());
+        drop(client2);
+
+        let reopened2 = SyncClient::open_path_with_identity(
+            Some("client-1".to_owned()),
+            schema().expect("schema"),
+            ClientLimits::default(),
+            path_str,
+        )
+        .expect("reopen3");
+        assert!(
+            reopened2.has_arrears(),
+            "keeperArrears from error-terminated live delta must persist across restart"
+        );
     }
 }

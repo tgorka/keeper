@@ -51,6 +51,8 @@ pub mod a2ui_sync;
 pub mod arrivals_here;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod attach;
+/// What waits in a replica before it is linked.
+pub mod before_link;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod bound;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -82,6 +84,8 @@ mod okf_files;
 // launchctl. Only the switch's caller (keeper's Settings) is macOS-only.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod launchd;
+#[cfg(target_os = "linux")]
+mod linux_open_probe;
 #[cfg(target_os = "linux")]
 pub mod linux_secrets;
 #[cfg(target_os = "macos")]
@@ -321,14 +325,22 @@ impl WireHost for LiveHost {
         place: &keeper_runtime_api::Addressed,
         input: &serde_json::Value,
         changes: bool,
-    ) -> bool {
+    ) -> Result<bool, keeper_runtime_api::Unsettled> {
         self.now().names_private(place, input, changes)
+    }
+    fn settled(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        was: Option<&keeper_runtime_api::Settled>,
+        patience: std::time::Duration,
+    ) -> Result<keeper_runtime_api::Settled, keeper_runtime_api::Unsettled> {
+        self.now().settled(place, was, patience)
     }
     fn without_private(
         &self,
         place: &keeper_runtime_api::Addressed,
         answer: serde_json::Value,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<Option<serde_json::Value>, keeper_runtime_api::Unsettled> {
         self.now().without_private(place, answer)
     }
     fn actor(&self, domain: &DomainRef) -> Option<String> {

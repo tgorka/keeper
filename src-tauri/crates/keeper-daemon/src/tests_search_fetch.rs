@@ -759,6 +759,7 @@ async fn nothing_of_a_domain_that_was_left_comes_after_it() {
     assert!(eventually(|| !w.bodies().is_empty()).await, "on its way");
     let state = w.state();
     w.discovers.leave();
+    w.hq.note_self_leave("tgdrive").expect("self-leave");
     // A refused link has the server asked at once whose the domains are.
     w.opener.last().set_link(LinkState::Refused);
     let began = Instant::now();
@@ -896,9 +897,16 @@ async fn what_the_context_engine_lends_is_not_fetched() {
         .unwrap()
         .unwrap();
     let server = server.as_str().to_owned();
-    let engine =
-        keeper_hq_client::kce::Context::configured(move || Some((server.clone(), source.clone())))
-            .expect("installed");
+    let engine = keeper_hq_client::kce::Context::configured(
+        move || Some((server.clone(), source.clone())),
+        |_, _| {
+            Some(keeper_hq_client::kce::Mark {
+                what: Arc::new(()),
+                digest: String::new(),
+            })
+        },
+    )
+    .expect("installed");
     let snapshot = || {
         let states = std::fs::read_dir(context.path()).expect("the engine's");
         let mut states = states.flatten().map(|state| state.path());

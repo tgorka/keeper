@@ -27,9 +27,57 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 const UNAVAILABLE: &str = "Context unavailable";
 type Bind = dyn Fn() -> Option<(String, Source)> + Send + Sync;
+/// What is marked private in the domain at one moment, in the form of whoever tells it.
+#[derive(Clone)]
+pub struct Mark {
+    pub what: Arc<dyn std::any::Any + Send + Sync>,
+    /// The same one for the same marks, also in another process.
+    pub digest: String,
+}
+
+/// What is marked private in the domain, once this device holds all that the server has told it of
+/// and for at most that long. `None` while it does not, and where something is marked by now that
+/// was not at the given one.
+pub type Marks = dyn Fn(Option<&Mark>, Duration) -> Option<Mark> + Send + Sync;
+
+/// Filters a KCE answer against what is marked private on this device (covering
+/// server projection lag after a mark was pushed or synced locally).
+pub type Without = dyn Fn(Value) -> Result<Option<Value>, NoAnswer> + Send + Sync;
+
+/// Why a question of the context engine has no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// More is known to come, or the snapshot is from before the last mark.
+    StillFetching,
+    Unavailable,
+}
+
+/// [`NoAnswer::StillFetching`], on its way out.
+#[derive(Debug)]
+struct StillFetching;
+
+impl std::fmt::Display for StillFetching {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("more of this drive is still to come")
+    }
+}
+
+impl std::error::Error for StillFetching {}
+
+/// Beside the snapshot: the digest of what was marked before it was read.
+const MARKED: &str = "marked";
+/// How long a finished answer waits for the last look whether it may go out.
+const LAST_LOOK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2_000 });
+
 pub struct Context {
     home: PathBuf,
     source: Box<Bind>,
+    marks: Box<Marks>,
+    without: Box<Without>,
+    /// What was marked before the snapshot that is here was read, and of which replica.
+    read_at: Mutex<Option<(Weak<dyn Replica>, Mark)>>,
+    /// Somebody waits for a snapshot that is newer.
+    hurry: Arc<tokio::sync::Notify>,
     model: Arc<Model>,
     proposals: bool,
     unruled: Unruled,
@@ -70,12 +118,39 @@ impl Unruled {
 
 /// What the device's own rows of the domain say of its places: they came by the
 /// same link as the snapshot, and only choose among the rules that are in it.
-struct Rows<'a>(&'a Source);
+struct Rows<'a> {
+    source: &'a Source,
+    saw_behind: std::sync::atomic::AtomicBool,
+}
 
-impl Rows<'_> {
+impl<'a> Rows<'a> {
+    fn new(source: &'a Source) -> Self {
+        Self {
+            source,
+            saw_behind: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     fn read(&self, sql: &str, param: Value) -> Vec<serde_json::Map<String, Value>> {
-        let params = [json!(self.0.database), param];
-        self.0.replica.query(sql, &params).unwrap_or_default()
+        if self.source.replica.arrears().behind {
+            self.saw_behind.store(true, Ordering::SeqCst);
+            return Vec::new();
+        }
+        let params = [json!(self.source.database), param];
+        match self.source.replica.query(sql, &params) {
+            Ok(rows) => {
+                if self.source.replica.arrears().behind {
+                    self.saw_behind.store(true, Ordering::SeqCst);
+                    return Vec::new();
+                }
+                rows
+            }
+            Err(ReplicaError::Remote { code, .. }) if code == "still_fetching" => {
+                self.saw_behind.store(true, Ordering::SeqCst);
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
     }
 }
 
@@ -695,12 +770,27 @@ impl Context {
     /// directory contains public model artifacts and an owner-only replica.
     pub fn configured(
         source: impl Fn() -> Option<(String, Source)> + Send + Sync + 'static,
+        marks: impl Fn(Option<&Mark>, Duration) -> Option<Mark> + Send + Sync + 'static,
+    ) -> Option<Arc<Self>> {
+        Self::configured_with_filter(source, marks, |value| Ok(Some(value)))
+    }
+
+    /// [`Self::configured`] with a local privacy filter applied to every query
+    /// and review answer before it leaves this device.
+    pub fn configured_with_filter(
+        source: impl Fn() -> Option<(String, Source)> + Send + Sync + 'static,
+        marks: impl Fn(Option<&Mark>, Duration) -> Option<Mark> + Send + Sync + 'static,
+        without: impl Fn(Value) -> Result<Option<Value>, NoAnswer> + Send + Sync + 'static,
     ) -> Option<Arc<Self>> {
         let home = home()?;
         let context = Arc::new(Self {
             model: Model::shared(&home),
             home,
             source: Box::new(source),
+            marks: Box::new(marks),
+            without: Box::new(without),
+            read_at: Mutex::default(),
+            hurry: Arc::default(),
             proposals: std::env::var_os("KEEPER_CONTEXT_PROPOSALS").is_some_and(|s| s == "review"),
             unruled: Unruled::default(),
         });
@@ -730,6 +820,48 @@ impl Context {
         Ok(binding)
     }
 
+    fn read_at(&self) -> MutexGuard<'_, Option<(Weak<dyn Replica>, Mark)>> {
+        self.read_at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The snapshot of `binding` was read when `mark` stood.
+    fn stands_at(&self, binding: &Binding, mark: Mark) {
+        *self.read_at() = Some((Arc::downgrade(&binding.source.replica), mark));
+    }
+
+    /// Wait until the snapshot of `binding` is one from after the last mark that came here, for at
+    /// most `patience`: until then it may tell of what is private by now. One that an earlier
+    /// process read counts where the same is marked now as was then.
+    fn covers(&self, binding: &Binding, patience: Duration) -> Result<()> {
+        let began = Instant::now();
+        loop {
+            let left = patience.saturating_sub(began.elapsed());
+            let replica = Arc::downgrade(&binding.source.replica);
+            let read_at = self.read_at().clone();
+            match read_at.filter(|(of, _)| of.ptr_eq(&replica)) {
+                Some((_, at)) if (self.marks)(Some(&at), left).is_some() => return Ok(()),
+                Some(_) => {}
+                None => {
+                    let known = fs::read_to_string(binding.root.join(MARKED)).ok();
+                    let now = known.and_then(|known| {
+                        (self.marks)(None, left).filter(|now| now.digest == known.trim())
+                    });
+                    if let Some(now) = now {
+                        self.stands_at(binding, now);
+                        return Ok(());
+                    }
+                }
+            }
+            // The server refused this device: there will be no newer one.
+            ensure!(!binding.root.join("denied").exists(), UNAVAILABLE);
+            if began.elapsed() >= patience {
+                return Err(StillFetching.into());
+            }
+            self.hurry.notify_one();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn check(&self, binding: &Binding) -> Result<()> {
         let current = self.bind()?;
         ensure!(
@@ -745,6 +877,8 @@ impl Context {
 
     fn refresh(&self, binding: &Binding) -> Result<()> {
         let source = &binding.source;
+        // Before the server is asked: what is marked meanwhile is waited for again.
+        let mark = (self.marks)(None, SOON).ok_or(StillFetching)?;
         let mut batches = 0_usize;
         let mut query = |params: Value| -> Result<Value> {
             self.check(binding)?;
@@ -830,6 +964,8 @@ impl Context {
             tell(&binding.root);
         }
         refreshed?;
+        keep_mark(&binding.root, &mark.digest);
+        self.stands_at(binding, mark);
         if batches > 0 {
             tracing::info!(batches, "context projection ready");
         }
@@ -849,6 +985,7 @@ async fn follow(context: Weak<Context>) {
         let mut changes = binding.source.replica.watch();
         let before = *changes.borrow_and_update();
         owner.unruled.sees(before.link);
+        let hurry = Arc::clone(&owner.hurry);
         let following = Arc::downgrade(&owner);
         let sees = |link| {
             if let Some(owner) = following.upgrade() {
@@ -873,6 +1010,10 @@ async fn follow(context: Weak<Context>) {
             tracing::warn!("context refresh deferred");
         }
         let wait = if ok { 90 } else { 15 };
+        if !ok {
+            // However many wait for it.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         let next = changes.wait_for(|current| {
             sees(current.link);
             current.rows != before.rows
@@ -880,9 +1021,29 @@ async fn follow(context: Weak<Context>) {
                 || current.link != before.link
         });
         let next = tokio::time::timeout(Duration::from_secs(wait), next);
-        if anew || next.await.is_ok() {
-            tokio::time::sleep(Duration::from_secs(3)).await;
+        let moved = tokio::select! {
+            // Somebody waits for it now.
+            () = hurry.notified() => false,
+            moved = next, if !anew => moved.is_ok(),
+            () = tokio::time::sleep(Duration::from_secs(3)), if anew => false,
+        };
+        if moved {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(3)) => {}
+                () = hurry.notified() => {}
+            }
         }
+    }
+}
+
+/// Keep `digest` beside the snapshot under `root`. Where that fails, the next process waits for
+/// a snapshot of its own.
+fn keep_mark(root: &Path, digest: &str) {
+    let staged = root.join("marked.new");
+    let kept = fs::write(&staged, digest).and_then(|()| fs::rename(&staged, root.join(MARKED)));
+    if let Err(error) = kept {
+        let _ = fs::remove_file(root.join(MARKED));
+        tracing::warn!(%error, "what was marked with the snapshot could not be kept");
     }
 }
 
@@ -895,8 +1056,18 @@ fn identity(db: &rusqlite::Connection, domain: &str) -> Result<String> {
 
 impl Session {
     /// No transport diagnostics or application data in an error.
-    pub fn call(&mut self, operation: &str, input: Value) -> Option<Value> {
-        self.execute(operation, input).ok()
+    ///
+    /// # Errors
+    ///
+    /// Why there is no answer, and no more of it.
+    pub fn call(&mut self, operation: &str, input: Value) -> Result<Value, NoAnswer> {
+        self.execute(operation, input).map_err(|error| {
+            if error.is::<StillFetching>() {
+                NoAnswer::StillFetching
+            } else {
+                NoAnswer::Unavailable
+            }
+        })
     }
     fn execute(&mut self, operation: &str, input: Value) -> Result<Value> {
         let context = &self.context;
@@ -924,19 +1095,35 @@ impl Session {
         let binding = context.bind()?;
         let source = &binding.source;
         let open = || sync::open(&binding.root, &source.client);
+        context.covers(&binding, SOON)?;
         let db = open_soon(&binding.root, &source.client)?;
         let generation = identity(&db, &source.database)?;
-        let places = Rows(source);
+        let places = Rows::new(source);
         let mut encode = |text: &str| context.model.lend(LONG).context(UNAVAILABLE)?.query(text);
-        let answer = self
+        let result = self
             .engine
-            .call_in(&db, &places, name, &input["arguments"], &mut encode)?;
+            .call_in(&db, &places, name, &input["arguments"], &mut encode);
         drop(db);
+        if places.saw_behind.load(Ordering::SeqCst) {
+            return Err(anyhow::Error::new(StillFetching));
+        }
+        let answer = result?;
         context.check(&binding)?;
         ensure!(
             identity(&open()?, &source.database)? == generation,
             UNAVAILABLE
         );
+        context.covers(&binding, LAST_LOOK)?;
+        let original = answer.clone();
+        let answer = match (context.without)(answer) {
+            Ok(Some(filtered)) if filtered == original => filtered,
+            Ok(Some(_)) | Ok(None) => {
+                context.hurry.notify_one();
+                return Err(anyhow::Error::new(StillFetching));
+            }
+            Err(NoAnswer::StillFetching) => return Err(anyhow::Error::new(StillFetching)),
+            Err(NoAnswer::Unavailable) => anyhow::bail!(UNAVAILABLE),
+        };
         if !propose {
             return Ok(answer);
         }
@@ -1005,6 +1192,9 @@ impl Session {
                 &source.database,
             )
         };
+        if op != "kce.decide" {
+            self.context.covers(&binding, SOON)?;
+        }
         let generation = current()?;
         if op == "kce.decide" {
             let request = params["decision"]["request_id"]
@@ -1030,7 +1220,22 @@ impl Session {
         let db = sync::open(&binding.root, &source.client)?;
         let mut file = db.prepare("SELECT 1 FROM files WHERE entry_id=?")?;
         let mut held = |entry: &str| file.exists([entry]).unwrap_or(false);
-        cited(Value::Object(rows.pop().context(UNAVAILABLE)?), &mut held).context(UNAVAILABLE)
+        let answer = cited(Value::Object(rows.pop().context(UNAVAILABLE)?), &mut held)
+            .context(UNAVAILABLE)?;
+        drop(file);
+        drop(db);
+        ensure!(current()? == generation, UNAVAILABLE);
+        self.context.covers(&binding, LAST_LOOK)?;
+        let original = answer.clone();
+        match (self.context.without)(answer) {
+            Ok(Some(filtered)) if filtered == original => Ok(filtered),
+            Ok(Some(_)) | Ok(None) => {
+                self.context.hurry.notify_one();
+                Err(anyhow::Error::new(StillFetching))
+            }
+            Err(NoAnswer::StillFetching) => Err(anyhow::Error::new(StillFetching)),
+            Err(NoAnswer::Unavailable) => anyhow::bail!(UNAVAILABLE),
+        }
     }
 }
 
@@ -1228,6 +1433,14 @@ mod tests {
         })
     }
 
+    /// What is marked at `moment`.
+    fn mark(moment: u64) -> Mark {
+        Mark {
+            what: Arc::new(moment),
+            digest: moment.to_string(),
+        }
+    }
+
     /// A context over a real replica whose server is `server`, and what that was
     /// asked, in order.
     fn followed(
@@ -1259,6 +1472,10 @@ mod tests {
             model: Model::shared(dir.path()),
             home: dir.path().to_owned(),
             source: Box::new(move || Some((SERVER.to_owned(), lent.clone()))),
+            marks: Box::new(|_, _| Some(mark(0))),
+            without: Box::new(|value| Ok(Some(value))),
+            read_at: Mutex::default(),
+            hurry: Arc::default(),
             proposals: false,
             unruled: Unruled::default(),
         });
@@ -1506,6 +1723,46 @@ mod tests {
         // One without a node lies in a folder two below the garden's.
         let read = ask("context_read", json!({"entry_id": "loose"}));
         assert_eq!(read, ["Everywhere.", "In the garden."]);
+    }
+
+    /// A snapshot from before the last mark may tell of what is private by now: it is read no more
+    /// until the next one is here. While it cannot be told what is marked, none is read either.
+    #[test]
+    fn a_snapshot_from_before_a_mark_is_not_read() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let (context, _source, _) = followed(&dir, |asked| answered(asked, 'a', &json!({})));
+        let marked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let unknown = u64::MAX;
+        let mut context = Arc::into_inner(context).expect("nobody else has it");
+        context.marks = {
+            let marked = Arc::clone(&marked);
+            Box::new(move |was, _| {
+                let now = marked.load(Ordering::SeqCst);
+                let was = was.map(|was| *was.what.downcast_ref::<u64>().expect("a number"));
+                let stands = now != unknown && was.is_none_or(|was| was >= now);
+                stands.then(|| mark(now))
+            })
+        };
+        let binding = context.bind().expect("bound");
+        let reads = || context.covers(&binding, Duration::ZERO).is_ok();
+        assert!(!reads(), "none was read yet");
+        context.refresh(&binding).expect("pulled");
+        assert!(reads());
+        marked.store(1, Ordering::SeqCst);
+        assert!(!reads(), "something is marked since");
+        context.refresh(&binding).expect("pulled");
+        assert!(reads());
+        marked.store(unknown, Ordering::SeqCst);
+        assert!(!reads(), "more is to come");
+        assert!(context.refresh(&binding).is_err());
+
+        // Another process finds the snapshot, and no server.
+        marked.store(1, Ordering::SeqCst);
+        *context.read_at() = None;
+        assert!(reads(), "the same is marked as when it was read");
+        marked.store(2, Ordering::SeqCst);
+        *context.read_at() = None;
+        assert!(!reads(), "something is marked since");
     }
 
     /// Every change of the drive takes the snapshot away for as long as the next one

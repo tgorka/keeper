@@ -666,7 +666,8 @@ async fn recordings_wait_for_the_servers_word(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         // Asked first, as whoever reads the drives asks it: it is never said too early.
-        let (are_listed, is_empty) = blocking(|| (super::are_listed(), held().is_empty())).await;
+        let (are_listed, is_empty) =
+            blocking(|| (super::are_listed(), super::held_linked().is_empty())).await;
         assert!(
             !(are_listed && is_empty),
             "listed, and the drive is not open"
@@ -713,7 +714,25 @@ async fn a_keeper_that_has_not_reached_its_server_knows_no_drives_yet() {
     // The start came back, as it does before the server has answered.
     crate::hq_ipc::init_shell();
     assert!(!crate::hq_ipc::in_daemon_mode());
+    let id_for_check = id.clone();
+    let (linked_before, offline_before) = blocking(move || {
+        (
+            super::held_linked().is_empty() && super::linked_by_id(&id_for_check).is_none(),
+            super::by_id(&id_for_check).is_some(),
+        )
+    })
+    .await;
+    assert!(linked_before, "recordings wait until the domain is linked");
+    assert!(
+        offline_before,
+        "offline lookups (Notes) still see the drive before the server answers"
+    );
     recordings_wait_for_the_servers_word(own.path(), &id, &discovers).await;
+    let id_after = id.clone();
+    assert!(
+        blocking(move || super::linked_by_id(&id_after).is_some()).await,
+        "linked lookup sees the drive once the server answers"
+    );
     hq.shutdown().await;
 }
 

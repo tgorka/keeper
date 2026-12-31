@@ -812,3 +812,51 @@ fn every_change_arrives_once_and_in_order_whatever_happens() {
 fn so_it_does_where_one_unit_is_served() {
     (1..=12).for_each(|seed| a_life(seed, 1));
 }
+
+#[test]
+fn a_doubted_withdrawal_marks_arrears_across_restart_until_a_whole_round() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("replica.sqlite");
+    let reopen = || {
+        SyncClient::open_path(
+            "ana.1".to_owned(),
+            &schema(),
+            ClientLimits::default(),
+            path.to_str().expect("a path"),
+        )
+        .expect("opens")
+    };
+    let mut device = Device::new(reopen());
+    device.at(MINUTE).believes();
+    device
+        .client
+        .clear_arrears()
+        .expect("clears initial arrears");
+    assert!(!device.client.has_arrears());
+
+    // A doubted total withdrawal leaves rows intact for the owner but marks arrears so
+    // non-owner callers stay quiet until a whole round confirms server state.
+    device.server.is_stuck = true;
+    device.at(2 * MINUTE).doubts();
+    assert!(
+        device.client.has_arrears(),
+        "doubted withdrawal must set arrears immediately"
+    );
+
+    // Arrears survives closing and reopening the replica file.
+    drop(device.client);
+    device.client = reopen();
+    assert!(
+        device.client.has_arrears(),
+        "arrears from a doubted withdrawal must survive restart"
+    );
+
+    // A normal whole round clears the doubt and lets the host clear arrears.
+    device.server.is_stuck = false;
+    device.at(3 * MINUTE).believes();
+    device
+        .client
+        .clear_arrears()
+        .expect("clears after whole round");
+    assert!(!device.client.has_arrears());
+}

@@ -541,14 +541,22 @@ fn sealed_trees_orphaned_sidecars_unknown_sdk_files_and_unreadable_roots_handled
     std::fs::create_dir_all(&data).expect("data");
 
     // 1. Managed Close::Sealed trees (`*.settings/` and `*.files/plans/`) MUST appear
-    //    in inventory.sealed_files and in space.sealed_bytes.
+    //    in inventory.sealed_files and in space.sealed_bytes, and `*.files/laid-by/`
+    //    MUST appear in inventory.folder_entries and in space.other_folder_bytes.
     let settings_file = data.join("hq/servers/s1/tgdrive/ana.settings/theme.json");
     let plan_file = data.join("hq/servers/s1/tgdrive/ana.files/plans/p1.plan.json");
+    let laid_queue =
+        data.join("hq/servers/s1/tgdrive/ana.files/laid-by/0123456789abcdef/files-queue.json");
+    let laid_body =
+        data.join("hq/servers/s1/tgdrive/ana.files/laid-by/0123456789abcdef/cache/sha256/deadbeef");
     std::fs::create_dir_all(settings_file.parent().expect("settings parent"))
         .expect("settings dir");
     std::fs::create_dir_all(plan_file.parent().expect("plan parent")).expect("plans dir");
+    std::fs::create_dir_all(laid_body.parent().expect("laid body parent")).expect("laid dir");
     std::fs::write(&settings_file, b"{\"theme\":\"dark\"}").expect("settings file");
     std::fs::write(&plan_file, b"{\"plan\":1}").expect("plan file");
+    std::fs::write(&laid_queue, b"[]").expect("laid queue");
+    std::fs::write(&laid_body, b"unsent-body").expect("laid body");
 
     let env = StubEnvProbe {
         holders: HolderScan::default(),
@@ -565,6 +573,11 @@ fn sealed_trees_orphaned_sidecars_unknown_sdk_files_and_unreadable_roots_handled
         .inventory
         .sealed_files
         .contains(&"hq/servers/s1/tgdrive/ana.files/plans/p1.plan.json".to_owned()));
+    assert!(clean
+        .inventory
+        .folder_entries
+        .contains(&"hq/servers/s1/tgdrive/ana.files/laid-by".to_owned()));
+    assert_eq!(clean.space.other_folder_bytes, 2 + 11);
     assert_eq!(
         clean.space.sealed_bytes,
         (16 + SEALED_OVERHEAD_BYTES) + (10 + SEALED_OVERHEAD_BYTES)

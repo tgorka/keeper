@@ -39,7 +39,9 @@ use serde_json::{Map, Value};
 use ts_rs::TS;
 
 use crate::send::activity;
-use crate::sessions::{authored, int, now_ms, object, person_message, read, text, AgentSessionRef};
+use crate::sessions::{
+    authored, int, now_ms, object, opt_text, person_message, read, text, AgentSessionRef,
+};
 use crate::timeline::session_row;
 use keeper_core::asset_url::{self, UrlForm};
 use keeper_ports::Source;
@@ -687,50 +689,191 @@ pub fn chips(source: &Source, session_id: &str) -> HashMap<String, Vec<AgentAtta
     by_message
 }
 
+/// How long a standing refusal stays shown in a conversation or in the list,
+/// so an update does not fill old conversations with old journal entries.
+pub const REFUSAL_MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Whether a refusal whose row was written at `created_at_ms` is within the
+/// 30-day window at `now_ms`.
+pub(crate) fn refusal_is_recent(created_at_ms: i64, now_ms: i64) -> bool {
+    now_ms.saturating_sub(created_at_ms) <= REFUSAL_MAX_AGE_MS
+}
+
+/// Why the server refused a plain message or a new conversation, as the person
+/// reads it under the message or in the conversation list.
+pub fn message_refusal_sentence(rejection: &Rejection) -> String {
+    if rejection.code == "sync.scope_revoked"
+        || (rejection.code == "sync.forbidden"
+            && rejection.message.starts_with("scope resolution failed"))
+    {
+        "Not sent. The agents server could not tell at that moment whether you may write here. \
+         Copy the text to send it again."
+            .to_owned()
+    } else {
+        format!("Not sent. The agents server refused it: {rejection}.")
+    }
+}
+
 /// A message of this device's whose commit the server refused, with its
-/// attachments: gone from the replica, kept by its outcome journal.
+/// attachments (if any) and the server's rejection: gone from the replica,
+/// kept by its outcome journal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RefusedMessage {
     /// The `messages` row as it was written.
     pub values: Map<String, Value>,
     pub attachments: Vec<AgentAttachmentVm>,
+    pub rejection: Rejection,
 }
 
-/// The messages of `session_id` this device attached files to whose commit
-/// the server refused, its refusal standing, each chip with the reason: a
-/// file whose upload the server refused with that refusal, the message's
-/// other files *blocked* by it.
-pub fn refused_messages(source: &Source, session_id: &str) -> Vec<RefusedMessage> {
-    let commits = match source.replica.refused_commits("attachments") {
+/// Which refused commits belong to the view asking for `session_id`'s
+/// refused messages.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RefusalScope<'a> {
+    /// An existing session held by the replica. Skips every commit that
+    /// carries a `sessions` creation row (`agent_actor`) — those belonged to
+    /// an earlier refused creation or `@mention` whose id was reused — and
+    /// applies the `session_created_ms` floor only when this replica holds a
+    /// refused creation commit for `session_id` (so cross-device clock skew
+    /// on ordinary sessions never hides a refused message).
+    ExistingSession { session_created_ms: i64 },
+    /// A refused top-level new conversation identified by its creation
+    /// commit. Includes that exact creation commit's message (never an older
+    /// refused creation sharing the same id) plus any separate refused
+    /// message commits written at or after `created_at_ms` (e.g. 3-commit
+    /// creation with a model/effort pick).
+    RefusedCreation {
+        commit_id: &'a str,
+        created_at_ms: i64,
+    },
+    /// Only separate refused message commits (no `sessions` creation row) at
+    /// or after `min_created_at_ms`.
+    SeparateMessages { min_created_at_ms: i64 },
+}
+
+/// The person's messages of `session_id` written on this device whose commit
+/// the server refused, its refusal standing and no older than 30 days: both
+/// plain messages and messages with files (each chip with its reason; a file
+/// whose upload the server refused with that refusal, the message's other
+/// files *blocked* by it). Control rows and refused `@mention` child threads
+/// are never returned.
+pub fn refused_messages(source: &Source, session_id: &str, now_ms: i64) -> Vec<RefusedMessage> {
+    refused_messages_in(source, session_id, now_ms, None)
+}
+
+/// Like [`refused_messages`], narrowed by [`RefusalScope`] so reused session
+/// ids and sequential refused creations never leak messages across sessions.
+pub(crate) fn refused_messages_for(
+    source: &Source,
+    session_id: &str,
+    now_ms: i64,
+    scope: RefusalScope<'_>,
+) -> Vec<RefusedMessage> {
+    refused_messages_in(source, session_id, now_ms, Some(scope))
+}
+
+fn has_refused_creation_for(source: &Source, session_id: &str) -> bool {
+    let Ok(commits) = source.replica.refused_commits("sessions") else {
+        return false;
+    };
+    commits.iter().any(|commit| {
+        commit.rows.iter().any(|(table, values)| {
+            table == "sessions"
+                && text(values, "id") == session_id
+                && opt_text(values, "agent_actor").is_some()
+                && text(values, "author_actor") == source.actor
+        })
+    })
+}
+
+fn refused_messages_in(
+    source: &Source,
+    session_id: &str,
+    now_ms: i64,
+    scope: Option<RefusalScope<'_>>,
+) -> Vec<RefusedMessage> {
+    let commits = match source.replica.refused_commits("messages") {
         Ok(commits) => commits,
         Err(error) => {
-            tracing::debug!(database = %source.database, %error, "refused attachments could not be read");
+            tracing::debug!(database = %source.database, %error, "refused messages could not be read");
             return Vec::new();
         }
+    };
+    let min_created_at_ms = match scope {
+        Some(RefusalScope::ExistingSession { session_created_ms }) => {
+            has_refused_creation_for(source, session_id).then_some(session_created_ms)
+        }
+        Some(RefusalScope::RefusedCreation { created_at_ms, .. }) => Some(created_at_ms),
+        Some(RefusalScope::SeparateMessages { min_created_at_ms }) => Some(min_created_at_ms),
+        None => None,
     };
     let held = source.replica.upload_refusals();
     let refusals = UploadRefusals::new(&held);
     let in_session = |values: &Map<String, Value>| text(values, "session_id") == session_id;
-    commits
-        .into_iter()
-        .filter_map(|commit| {
-            let values = commit
-                .rows
+    let mut out = Vec::new();
+    for commit in commits {
+        // A refused `@mention` child session belongs strictly to
+        // `mention::refused` inside its parent conversation.
+        let is_mention = commit.rows.iter().any(|(table, values)| {
+            table == "sessions" && opt_text(values, "parent_session").is_some()
+        });
+        if is_mention {
+            continue;
+        }
+        let is_creation = commit.rows.iter().any(|(table, values)| {
+            table == "sessions" && opt_text(values, "agent_actor").is_some()
+        });
+        match scope {
+            Some(RefusalScope::ExistingSession { .. } | RefusalScope::SeparateMessages { .. })
+                if is_creation =>
+            {
+                continue;
+            }
+            Some(RefusalScope::RefusedCreation { commit_id, .. })
+                if is_creation && commit.commit_id != commit_id =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        let files: Vec<&Map<String, Value>> = commit
+            .rows
+            .iter()
+            .filter(|(table, values)| table == "attachments" && in_session(values))
+            .map(|(_, values)| values)
+            .collect();
+        let names: HashMap<&str, &str> = files
+            .iter()
+            .map(|row| (text(row, "id"), text(row, "name")))
+            .collect();
+        for (table, values) in &commit.rows {
+            if table != "messages" || !in_session(values) {
+                continue;
+            }
+            if text(values, "role") != "person" || text(values, "author_actor") != source.actor {
+                continue;
+            }
+            if crate::sessions::is_control(&crate::sessions::json(values, "metadata")) {
+                continue;
+            }
+            let Some(body) = values.get("body").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(created_at_ms) = int(values, "created_at_ms") else {
+                continue;
+            };
+            if !refusal_is_recent(created_at_ms, now_ms) {
+                continue;
+            }
+            if min_created_at_ms.is_some_and(|min| created_at_ms < min) {
+                continue;
+            }
+            let message_id = text(values, "id");
+            let attachments: Vec<AgentAttachmentVm> = files
                 .iter()
-                .find(|(table, values)| table == "messages" && in_session(values))
-                .map(|(_, values)| values.clone())?;
-            let files: Vec<&Map<String, Value>> = commit
-                .rows
-                .iter()
-                .filter(|(table, values)| table == "attachments" && in_session(values))
-                .map(|(_, values)| values)
-                .collect();
-            let names: HashMap<&str, &str> = files
-                .iter()
-                .map(|row| (text(row, "id"), text(row, "name")))
-                .collect();
-            let attachments = files
-                .iter()
+                .filter(|row| {
+                    let attached_to = text(row, "message_id");
+                    attached_to.is_empty() || attached_to == message_id
+                })
                 .filter_map(|row| {
                     let (state, sentence) = refusals
                         .chip(text(row, "id"), text(row, "name"), &names)
@@ -742,13 +885,18 @@ pub fn refused_messages(source: &Source, session_id: &str) -> Vec<RefusedMessage
                         });
                     chip(source, row, state, Some(sentence))
                 })
-                .collect::<Vec<_>>();
-            (!attachments.is_empty()).then_some(RefusedMessage {
-                values,
+                .collect();
+            if attachments.is_empty() && body.trim().is_empty() {
+                continue;
+            }
+            out.push(RefusedMessage {
+                values: values.clone(),
                 attachments,
-            })
-        })
-        .collect()
+                rejection: commit.rejection.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// The scheme a chip opens through.

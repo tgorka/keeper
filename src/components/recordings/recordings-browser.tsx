@@ -621,7 +621,10 @@ export function RecordingsBrowser({ heading, opens }: RecordingsBrowserProps) {
         )}
       </div>
 
-      <div {...list.viewportProps} className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        {...list.viewportProps}
+        className="min-h-0 flex-1 overflow-y-auto [contain:layout_paint]"
+      >
         <div className="flex min-h-0 flex-col gap-2 p-6">
           {error !== null ? (
             <div role="alert" className="rounded-md bg-destructive/10 p-3 text-destructive text-sm">

@@ -576,4 +576,89 @@ describe("a row that one press opens", () => {
     fireEvent.click(screen.getByRole("button", { name: "Approve" }), { detail: 1 });
     expect(approve).toHaveBeenCalledOnce();
   });
+
+  it("keeps the scroll anchor without jumping twice when pitch decreases near the bottom", () => {
+    cleanup();
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(1_000);
+    const observers: ResizeObserverCallback[] = [];
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        observers.push(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+
+    let currentHeight = 200;
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+      return this.classList.contains("journey-vlist") ? currentHeight : 0;
+    });
+
+    const rows = Array.from(
+      { length: 20 },
+      (_, i): PlaceRow => ({
+        id: `r${i}`,
+        title: `Row ${i}`,
+      }),
+    );
+    const onTop = vi.fn();
+    function Harness() {
+      return (
+        <PlaceRows
+          label="Rows"
+          rows={rows}
+          width={600}
+          returnedTo={null}
+          selected={null}
+          openAt={0}
+          onTop={onTop}
+          acts={useActs()}
+          driveOf={() => undefined}
+          onSelect={() => {}}
+          onTarget={() => {}}
+        />
+      );
+    }
+
+    try {
+      render(<Harness />);
+      const listEl = screen.getByRole("list", { name: "Rows" });
+      const scroller = listEl.parentElement as HTMLElement;
+      const pitchBefore = Number.parseFloat(screen.getAllByRole("listitem")[0].style.height);
+
+      // Emulate browser scrollTop clamping whenever the inner list shrinks during a resize.
+      let rawScrollTop = 0;
+      const maxScroll = () =>
+        Math.max(0, (Number.parseFloat(listEl.style.height) || 0) - currentHeight);
+      Object.defineProperty(scroller, "scrollTop", {
+        configurable: true,
+        get: () => Math.min(rawScrollTop, maxScroll()),
+        set: (v: number) => {
+          rawScrollTop = Math.max(0, Math.min(v, maxScroll()));
+        },
+      });
+
+      // Settle past LAYING_OUT_MS, then scroll near the bottom (first row = 14).
+      vi.advanceTimersByTime(1_000);
+      scroller.scrollTop = 14 * pitchBefore;
+      fireEvent.scroll(scroller);
+      expect(scroller.scrollTop).toBe(14 * pitchBefore);
+
+      // Grow viewport slightly (200 -> 216) so more whole rows fit and pitch decreases,
+      // causing the browser to clamp scrollTop before PlaceRows's layout effect runs.
+      currentHeight = 216;
+      act(() => {
+        for (const cb of observers) cb([], {} as ResizeObserver);
+      });
+
+      const pitchAfter = Number.parseFloat(screen.getAllByRole("listitem")[0].style.height);
+      expect(pitchAfter).toBeLessThan(pitchBefore);
+      expect(scroller.scrollTop).toBe(Math.min(14 * pitchAfter, maxScroll()));
+    } finally {
+      globalThis.ResizeObserver = OriginalResizeObserver;
+    }
+  });
 });

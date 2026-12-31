@@ -182,6 +182,28 @@ pub enum LinkState {
     Closed,
 }
 
+/// Whether the rows of a replica are all that its server has told it of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Arrears {
+    /// The server is known to have more, or rows of one change of it are here
+    /// and others of the next not yet: a mark that hides a note may be among
+    /// what is missing. A server that cannot be reached is no sign of it.
+    pub behind: bool,
+    /// The server was not heard yet since this replica was opened, so nobody
+    /// knows whether it has more. That is worth a moment's wait, and no more: a
+    /// server that does not answer is one that cannot be reached.
+    pub asking: bool,
+    /// Another number once rows of one change may have been readable before those
+    /// of the next, or something was lost: what was read across it is not of one
+    /// moment. A live change with commits also advances it while its rows are
+    /// being applied.
+    pub turn: u64,
+}
+
+/// The scope variable of a domain's graph, by whose unit the marks come that say what
+/// is private in it. What a drive lacks hides itself: a node whose file is not here is
+/// told to nobody.
+pub const MARKED_BY: &str = "kg_graph";
 /// A replica's state, as its owner last published it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicaState {
@@ -528,8 +550,8 @@ pub trait Replica: Send + Sync {
     /// Whether `change`, which is in no row yet, may be told to whoever reads
     /// through this replica: always, but from one that leaves something out of
     /// the domain.
-    fn lets_out(&self, _change: &Value) -> bool {
-        true
+    fn lets_out(&self, _change: &Value) -> Result<bool, ReplicaError> {
+        Ok(true)
     }
     /// [`Replica::query`], and which of `units` of the window `base` are
     /// not complete yet (not held, or their first pull not done), read in
@@ -625,6 +647,13 @@ pub trait Replica: Send + Sync {
             ..ServedRow::default()
         }))
     }
+    /// The version of the row that [`Replica::served_row`] answers, without the
+    /// row: as long as it is the one from before, the server sent nothing new
+    /// of it. `None`: there is no such row, or the replica knows no versions.
+    /// Answers from the file.
+    fn served_version(&self, table: &str, row_id: &str) -> Result<Option<i64>, ReplicaError> {
+        Ok(self.served_row(table, row_id)?.and_then(|row| row.version))
+    }
     /// The standing refusals of commits written here that wrote a row of
     /// `table`, newest first, with what each wrote. Answers from the file.
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError>;
@@ -711,6 +740,13 @@ pub trait Replica: Send + Sync {
     fn source_write_gen(&self) -> u64 {
         0
     }
+    /// Whether more is known to come than is here. It is said before the first
+    /// row of a change can be read, and taken back once all of it can be and
+    /// [`Replica::state`] tells of it. It holds across a restart. A closed replica
+    /// says it for good: another one writes the file by now, and tells of it.
+    fn arrears(&self) -> Arrears {
+        Arrears::default()
+    }
     /// The state its owner last published.
     fn state(&self) -> ReplicaState;
     /// Every state its owner publishes from now on.
@@ -725,6 +761,26 @@ pub trait Replica: Send + Sync {
     /// other way (a fault), and [`Replica::state`] may then miss a write it
     /// accepted. A later call answers the same.
     fn join(&self) -> bool;
+}
+
+/// What a host does with a linked replica that has commits waiting, or that it
+/// has something of its own to compare with, once its file is open and before
+/// any request of it leaves this device. Afterwards a round may take such a
+/// commit, or the row it was made over, for good.
+pub trait BeforeLink: Send + Sync {
+    /// Whether the host wants to look also where nothing waits. The opener
+    /// itself asks, so it is one look at the disk at most.
+    fn has_more(&self, spec: &ReplicaSpec) -> bool {
+        let _ = spec;
+        false
+    }
+
+    /// Look at what waits in `replica`, which only answers reads yet. `still`
+    /// is asked before each step: it says that the host is at work, and
+    /// whether the replica waits for it. After a `false` nothing more is done.
+    /// The replica goes on when this returns, when it fails, and when `still`
+    /// was not asked for a while: a host holds up nobody for good.
+    fn look(&self, spec: &ReplicaSpec, replica: &Arc<dyn Replica>, still: &dyn Fn() -> bool);
 }
 
 /// Opens a replica, and removes a retired one's files. Never touches the

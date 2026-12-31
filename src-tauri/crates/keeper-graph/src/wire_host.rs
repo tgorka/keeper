@@ -8,13 +8,14 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use keeper_files_api::hand_in::HandIn;
 use keeper_ports::Source;
-use keeper_private::Door;
+use keeper_private::{Door, LeftOut};
 use keeper_runtime_api::{
     Addressed, DomainRef, Door as WireDoor, EdgeFacts, ErrorCode, Facts, FileAt, OpError,
-    OpenProposals, ProposalMade, WireHost, WirePolicy,
+    OpenProposals, ProposalMade, Settled, Unsettled, WireHost, WirePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -593,7 +594,12 @@ impl WireHost for GraphWireHost {
         }
     }
 
-    fn names_private(&self, place: &Addressed, input: &Value, changes: bool) -> bool {
+    fn names_private(
+        &self,
+        place: &Addressed,
+        input: &Value,
+        changes: bool,
+    ) -> Result<bool, Unsettled> {
         let named = match place {
             Addressed::Domain(domain) => self
                 .source(domain)
@@ -613,22 +619,78 @@ impl WireHost for GraphWireHost {
             }) {
                 Some(result) => Some(result),
                 None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
-                    return false;
+                    return Ok(false);
                 }
-                None => None,
+                None => return Err(Unsettled::Behind),
             },
         };
         match named {
-            Some(Ok(named)) => named,
+            Some(Ok(named)) => Ok(named),
+            Some(Err(keeper_ports::ReplicaError::Remote { code, .. }))
+                if code == keeper_private::BEHIND =>
+            {
+                Err(Unsettled::Behind)
+            }
             Some(Err(error)) => {
                 tracing::warn!(%error, "whether something private was asked for is not known");
-                true
+                Ok(true)
             }
-            None => true,
+            None => Ok(true),
         }
     }
 
-    fn without_private(&self, place: &Addressed, answer: Value) -> Option<Value> {
+    fn settled(
+        &self,
+        place: &Addressed,
+        was: Option<&Settled>,
+        patience: Duration,
+    ) -> Result<Settled, Unsettled> {
+        let of = |server: &str, source: &Source| self.door.left_out(server, source, patience);
+        let left_out = match place {
+            Addressed::Domain(domain) => {
+                self.source(domain).map(|source| of(&domain.server, source))
+            }
+            Addressed::Vault(vault) => {
+                match self.of_vault(vault, |server, source, _| of(server, source)) {
+                    // A folder on this disk, which no server tells of.
+                    None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
+                        return Ok(Settled::nothing());
+                    }
+                    // A synced drive vault whose drive is not resolved yet is not known whole.
+                    None => return Err(Unsettled::Behind),
+                    left_out => left_out,
+                }
+            }
+        };
+        let now = match left_out {
+            Some(Ok(Some(now))) => now,
+            // A domain that is not held is answered as such by what comes next.
+            None => return Ok(Settled::nothing()),
+            Some(Ok(None)) => return Err(Unsettled::Behind),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "what is marked private cannot be told");
+                return Err(Unsettled::Behind);
+            }
+        };
+        let Some(was) = was else {
+            return Ok(Settled::of(now));
+        };
+        // It was not held then: whatever was said of it was said without looking.
+        let was = was.what.downcast_ref::<LeftOut>();
+        let Some(was) = was.filter(|was| was.covers(&now)) else {
+            return Err(Unsettled::Moved);
+        };
+        Ok(Settled {
+            is_broken: !was.is_unbroken(&now),
+            ..Settled::of(now)
+        })
+    }
+
+    fn without_private(
+        &self,
+        place: &Addressed,
+        answer: Value,
+    ) -> Result<Option<Value>, Unsettled> {
         let told = match place {
             Addressed::Domain(domain) => self
                 .source(domain)
@@ -644,15 +706,24 @@ impl WireHost for GraphWireHost {
             }) {
                 Some(result) => Some(result),
                 None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
-                    return Some(answer);
+                    return Ok(Some(answer));
                 }
-                None => None,
+                None => return Err(Unsettled::Behind),
             },
         };
-        told?.unwrap_or_else(|error| {
-            tracing::warn!(%error, "whether an answer says something private is not known");
-            None
-        })
+        match told {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(keeper_ports::ReplicaError::Remote { code, .. }))
+                if code == keeper_private::BEHIND =>
+            {
+                Err(Unsettled::Behind)
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "whether an answer says something private is not known");
+                Ok(None)
+            }
+            None => Ok(None),
+        }
     }
 
     fn actor(&self, domain: &DomainRef) -> Option<String> {
