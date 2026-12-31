@@ -97,6 +97,16 @@ impl Cached {
             slot.1 = None;
         }
     }
+
+    #[cfg(test)]
+    async fn snapshot(&self) -> (u64, Option<String>) {
+        let slot = self.0.lock().await;
+        let name = slot
+            .1
+            .as_ref()
+            .and_then(|conn| conn.unique_name().map(|name| name.as_str().to_owned()));
+        (slot.0, name)
+    }
 }
 
 /// The two buses. A test names its own.
@@ -119,6 +129,36 @@ impl System {
             user_conn: Cached::default(),
             system_conn: Cached::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn cached_connections(&self) -> [(u64, Option<String>); 2] {
+        [
+            self.user_conn.snapshot().await,
+            self.system_conn.snapshot().await,
+        ]
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn ping_cached(&self) -> [(u64, String); 2] {
+        async fn ping(cached: &Cached) -> (u64, String) {
+            let (generation, conn) = {
+                let slot = cached.0.lock().await;
+                (slot.0, slot.1.clone().expect("cached bus connection"))
+            };
+            let name = conn.unique_name().expect("unique name").as_str().to_owned();
+            in_time(conn.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus.Peer"),
+                "Ping",
+                &(),
+            ))
+            .await
+            .expect("cached bus connection must complete a D-Bus round trip after flag 0x80");
+            (generation, name)
+        }
+        [ping(&self.user_conn).await, ping(&self.system_conn).await]
     }
 }
 

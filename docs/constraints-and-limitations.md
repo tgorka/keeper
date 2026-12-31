@@ -164,10 +164,9 @@ after changing the dependency graph. New advisory IDs still fail.
   `openidconnect -> ed25519-dalek 2`. The fault is in the AVX-512 backend, which 4.x builds on nightly Rust alone.
   Matrix's own is on the mended 5.1. Follow-up: an openidconnect on 5.1.
 
-- **zbus / RUSTSEC-2026-0724** (waived 2026-12-27): zbus 5 on Linux alone, in keeper's own crates and under
-  `tauri-plugin-opener`, `tauri-plugin-single-instance` and `notify-rust`. A local program can cut keeper off
-  from D-Bus until it connects again or is restarted; nothing leaks. Mended in 6.9, while both Tauri plugins
-  require zbus 5. Follow-up: zbus 6.9 throughout, once both are on zbus 6.
+- **zbus / RUSTSEC-2026-0724** (waived 2026-12-27, **waiver removed** 2026-12-30):
+  upstream backported the fix to the zbus 5 line; the lockfile now pins `zbus 5.19.2` and `zvariant 5.15.2`,
+  resolving `RUSTSEC-2026-0724`, `RUSTSEC-2026-0740`, and `RUSTSEC-2026-0741` without a waiver.
 
 `bun run check:advisories` holds the lock file against the advisories of the day
 (`.github/workflows/advisories.yml`: every day, and when `src-tauri/Cargo.lock` or the

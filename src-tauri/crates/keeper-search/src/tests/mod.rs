@@ -218,6 +218,22 @@ impl World {
         self.write(vec![self.entry(n, parent, name, "dir", None)]);
     }
 
+    pub fn deleted_entry(&self, n: u32, parent: u32, name: &str, kind: &str, bytes: Option<&[u8]>) {
+        let revision = self.next();
+        self.write(vec![row(
+            "files_entries",
+            json!({
+                "id": id(n), "domain": DB, "drive_key": format!("{DB}/notes"),
+                "parent_id": id(parent), "name": name, "name_fold": name.to_lowercase(),
+                "kind": kind, "content_id": bytes.map(blob_id), "size": bytes.map(<[u8]>::len),
+                "media_type": null, "mtime_ms": u64::from(n), "mode": "normal",
+                "revision": revision, "lifecycle": "deleted", "created_event_id": "e",
+                "updated_event_id": "e", "updated_seq": revision, "author_actor": "ana",
+                "author_client": "dev1",
+            }),
+        )]);
+    }
+
     /// A file whose bytes are on this device.
     pub fn file(&self, n: u32, parent: u32, name: &str, text: impl AsRef<[u8]>) {
         self.hold(text.as_ref());
