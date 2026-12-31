@@ -150,7 +150,7 @@ pub fn forget_person_in_drive(
                     if meta.file_type().is_symlink() {
                         continue;
                     }
-                    if meta.is_dir() || lossy.ends_with(".transcript.json") {
+                    if meta.is_dir() || lossy.ends_with(super::plan::FILE_TRANSCRIPT_JSON_SUFFIX) {
                         return Err(ForgetError::Path(format!(
                             "non-UTF-8 path encountered during forget walk: {}",
                             entry_path.display()
@@ -198,7 +198,7 @@ pub fn forget_person_in_drive(
                 stack.push((path, rel_path));
                 continue;
             }
-            if !meta.is_file() || !is_transcript_json_name(&name) {
+            if !meta.is_file() || !super::plan::is_transcript_json_name(&name) {
                 continue;
             }
 
@@ -336,10 +336,6 @@ fn is_plain_file_without_symlinks(root: &Path, rel_path: &str) -> bool {
         }
     }
     true
-}
-
-fn is_transcript_json_name(name: &str) -> bool {
-    name == "transcript.json" || name.ends_with(".transcript.json")
 }
 
 fn markdown_twin(json_path: &Path) -> PathBuf {

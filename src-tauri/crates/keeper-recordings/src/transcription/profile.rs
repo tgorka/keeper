@@ -240,8 +240,7 @@ fn scan_appearances(
                 stack.push((path, rel_path));
                 continue;
             }
-            if !meta.is_file() || !(name == "transcript.json" || name.ends_with(".transcript.json"))
-            {
+            if !meta.is_file() || !super::plan::is_transcript_json_name(&name) {
                 continue;
             }
             let Some(raw) = read_regular_string_bounded(&path, MAX_TRANSCRIPT_BYTES) else {

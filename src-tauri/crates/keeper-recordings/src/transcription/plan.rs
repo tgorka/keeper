@@ -24,8 +24,15 @@ pub const SESSION_TRANSCRIPT_MD: &str = keeper_files_api::recording::TRANSCRIPT_
 
 /// The suffixes a non-session transcript takes after the media's full name:
 /// `meeting.mp4` and `meeting.m4a` in one folder keep two transcripts.
-const FILE_TRANSCRIPT_JSON_SUFFIX: &str = ".transcript.json";
+pub(crate) const FILE_TRANSCRIPT_JSON_SUFFIX: &str = ".transcript.json";
 const FILE_TRANSCRIPT_MD_SUFFIX: &str = ".transcript.md";
+
+/// Whether `name` is a transcript JSON file name (`transcript.json` or
+/// `<media>.transcript.json`).
+#[must_use]
+pub(crate) fn is_transcript_json_name(name: &str) -> bool {
+    name == SESSION_TRANSCRIPT_JSON || name.ends_with(FILE_TRANSCRIPT_JSON_SUFFIX)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionPlan {
