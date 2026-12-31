@@ -1087,4 +1087,53 @@ describe("the panel's questions, end to end (E05-REQ-14)", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Change the query/ }));
     expect((await editor()).view.state.doc.toString()).toBe(query);
   });
+
+  it("reconciles focus and the roving Tab stop when folding a Things cell via pointer click", async () => {
+    const items = [
+      placed("Boat"),
+      placed("Winter costs"),
+      placed("Harbor review"),
+      placed("Session records"),
+      placed("Notes"),
+    ];
+    await opened(() => ({
+      [TG]: {
+        columns: ["files"],
+        rows: [[listOf(items)]],
+      },
+    }));
+    await asked();
+    const region = stone().querySelector<HTMLElement>("[data-answer-table]") as HTMLElement;
+
+    // Expand the cell, focus an expanded link, then fold via pointer click without focusing "fewer"
+    // (as WebKit does on mouse click). Focus and the roving Tab stop must remain valid.
+    fireEvent.click(within(region).getByRole("button", { name: "Show 2 more" }));
+    const expandedLink = link("Session records");
+    act(() => {
+      expandedLink.focus();
+    });
+    expect(expandedLink).toHaveFocus();
+    expect(expandedLink).toHaveAttribute("tabindex", "0");
+
+    fireEvent.click(within(region).getByRole("button", { name: "Show fewer" }));
+    expect(document.activeElement).not.toBe(document.body);
+    expect(region.contains(document.activeElement)).toBe(true);
+    expect(link("Boat")).toHaveAttribute("tabindex", "0");
+
+    // Even if focus had already left the table while `last` pointed to an expanded link,
+    // folding must still restore a valid tabIndex="0" stop inside the table.
+    fireEvent.click(within(region).getByRole("button", { name: "Show 2 more" }));
+    const expandedAgain = link("Notes");
+    act(() => {
+      expandedAgain.focus();
+    });
+    expect(expandedAgain).toHaveAttribute("tabindex", "0");
+    act(() => {
+      expandedAgain.blur();
+    });
+    expect(document.activeElement).toBe(document.body);
+
+    fireEvent.click(within(region).getByRole("button", { name: "Show fewer" }));
+    expect(link("Boat")).toHaveAttribute("tabindex", "0");
+  });
 });

@@ -1836,3 +1836,49 @@ pub fn run_with(mode: Mode) {
         _ => {}
     });
 }
+
+/// Environment variable controlling WebKitGTK 2.54+ Skia GPU MSAA sample count.
+#[cfg(target_os = "linux")]
+const WEBKIT_SKIA_MSAA_SAMPLE_COUNT: &str = "WEBKIT_SKIA_MSAA_SAMPLE_COUNT";
+
+#[cfg(target_os = "linux")]
+fn linux_webkit_msaa_default(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    if current.is_none() {
+        Some("0")
+    } else {
+        None
+    }
+}
+
+/// Apply Linux WebKitGTK Skia defaults before any thread or webview spawns.
+///
+/// WebKitGTK 2.54+'s Skia Ganesh GPU backend defaults to 4× MSAA render targets,
+/// which causes severe main-thread CPU and GPU/Mesa stalls (100–200 ms spikes on
+/// HiDPI displays) while Skia's analytical coverage AA remains active at sample
+/// count 0. Respects any explicit user override of `WEBKIT_SKIA_MSAA_SAMPLE_COUNT`.
+#[cfg(target_os = "linux")]
+pub fn configure_linux_webkit_env() {
+    if let Some(value) =
+        linux_webkit_msaa_default(std::env::var_os(WEBKIT_SKIA_MSAA_SAMPLE_COUNT).as_deref())
+    {
+        std::env::set_var(WEBKIT_SKIA_MSAA_SAMPLE_COUNT, value);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_webkit_env_tests {
+    use super::linux_webkit_msaa_default;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn defaults_skia_msaa_sample_count_to_zero_when_unset() {
+        assert_eq!(linux_webkit_msaa_default(None), Some("0"));
+    }
+
+    #[test]
+    fn respects_explicit_skia_msaa_sample_count_override() {
+        assert_eq!(linux_webkit_msaa_default(Some(OsStr::new("4"))), None);
+        assert_eq!(linux_webkit_msaa_default(Some(OsStr::new("0"))), None);
+        assert_eq!(linux_webkit_msaa_default(Some(OsStr::new(""))), None);
+    }
+}

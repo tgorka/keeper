@@ -29,7 +29,7 @@ import { VIEWER_ICON } from "@/lib/viewers/icons";
 import { extensionOf, FILE_FORMATS, UNKNOWN_ENTRY } from "@/lib/viewers/registry";
 import { artSources } from "./art";
 import { variantsLine } from "./layout";
-import { rowsOf, VirtualList } from "./virtual-list";
+import { type Rows, rowsOf, VirtualList } from "./virtual-list";
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "heic", "heif"]);
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "mkv", "ogv"]);
@@ -123,74 +123,155 @@ export interface FaceListProps<T> {
   renderRow(item: T): ReactNode;
 }
 
-/** Fit whole rows inside the two 10px insets. Fades and thumb track only the loaded range. */
-export function FaceList<T>(props: FaceListProps<T>) {
-  const { items, total, more, label, idOf, pitch: wanted, onTop, measure } = props;
-  const { reveal = null, onRevealed, onMore } = props;
-  const scroller = useRef<HTMLDivElement>(null);
-  const [position, setPosition] = useState({ top: 0, height: 0, width: 0, extent: 0 });
-  const [sizes, setSizes] = useState<ReadonlyMap<string, number>>(new Map());
-  const { top, height, width, extent } = position;
+function fixedLayout(
+  wanted: Pitch,
+  reading: boolean | undefined,
+  width: number,
+  height: number,
+): { usable: number; visible: number; pitch: number } {
   const usable = Math.max(0, height - 20);
-  const own = typeof wanted === "function";
-  const snug = props.reading || (!own && wanted.touch === true);
-  const ideal = own ? 0 : Math.max(wanted.least, Math.min(wanted.most, width * wanted.share));
-  // At its reading size the stone never squeezes a row: it lists as many as fit whole and shares what
-  // is left among them, since a row's height left over would be a row the person does not see.
-  const visible = own
-    ? 0
-    : Math.max(1, snug ? Math.floor(usable / ideal) : Math.round(usable / ideal));
+  const snug = reading || wanted.touch === true;
+  const ideal = Math.max(wanted.least, Math.min(wanted.most, width * wanted.share));
+  // At its reading size the stone never squeezes a row: it lists as many as fit whole and shares
+  // what is left among them, since a row's height left over would be a row the person does not see.
+  const visible = Math.max(1, snug ? Math.floor(usable / ideal) : Math.round(usable / ideal));
   const pitch =
     height === 0
       ? ideal
       : Math.max(
           32,
-          Math.min(
-            props.reading ? Math.max(40, ideal) : Number.POSITIVE_INFINITY,
-            usable / visible,
-          ),
+          Math.min(reading ? Math.max(40, ideal) : Number.POSITIVE_INFINITY, usable / visible),
         );
+  return { usable, visible, pitch };
+}
+
+function seenRange(
+  top: number,
+  own: boolean,
+  pitch: number,
+  visible: number,
+  usable: number,
+  rows: Rows,
+  count: number,
+): { from: number; to: number } {
+  if (!own) {
+    const from = Math.min(count, 1 + Math.round(top / Math.max(1, pitch)));
+    return { from, to: Math.min(count, from + visible - 1) };
+  }
+  const cut = rows.at(top);
+  const first = rows.top(cut) < top - 1 ? cut + 1 : cut;
+  const end = rows.at(top + usable);
+  const last = rows.top(end + 1) > top + usable + 1 ? end - 1 : end;
+  return { from: Math.min(count, first + 1), to: Math.max(first + 1, last + 1) };
+}
+
+/** Fit whole rows inside the two 10px insets. Fades and thumb track only the loaded range. */
+export function FaceList<T>(props: FaceListProps<T>) {
+  const { items, total, more, label, idOf, pitch: wanted, reading, onTop, measure } = props;
+  const { reveal = null, onRevealed, onMore } = props;
+  const scroller = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLDivElement>(null);
+  const topRef = useRef(props.startAt);
+  const widthRef = useRef(0);
+  const [metrics, setMetrics] = useState({
+    height: 0,
+    width: 0,
+    extent: 0,
+    above: false,
+    below: false,
+    from: 1,
+    to: 1,
+  });
+  const [sizes, setSizes] = useState<ReadonlyMap<string, number>>(new Map());
+  const { height, width, extent, above, below } = metrics;
+  const own = typeof wanted === "function";
+  const { usable, visible, pitch } = own
+    ? { usable: Math.max(0, height - 20), visible: 0, pitch: 0 }
+    : fixedLayout(wanted, reading, width, height);
   const heights = useMemo(
     () => (own ? items.map((item) => sizes.get(idOf(item)) ?? wanted(item)) : pitch),
     [own, items, sizes, idOf, wanted, pitch],
   );
   const rows = useMemo(() => rowsOf(heights, items.length), [heights, items.length]);
+  const layoutRef = useRef({ wanted, reading, rows, count: items.length });
+  layoutRef.current = { wanted, reading, rows, count: items.length };
 
-  const onPosition = useCallback(() => {
-    const el = scroller.current;
-    if (el === null) return;
-    if (own) {
-      const drawn = [...el.querySelectorAll<HTMLElement>("[data-index]")].flatMap((row) => {
-        const item = items[Number(row.dataset.index)];
-        // Without a layout a row has no height: the guess stands.
-        return item === undefined || row.offsetHeight === 0
-          ? []
-          : [[idOf(item), row.offsetHeight] as const];
-      });
-      setSizes((held) =>
-        drawn.every(([id, size]) => held.get(id) === size) ? held : new Map([...held, ...drawn]),
+  const onPosition = useCallback(
+    (layoutChanged = true) => {
+      const el = scroller.current;
+      if (el === null) return;
+      if (own && layoutChanged) {
+        const drawn = [...el.querySelectorAll<HTMLElement>("[data-index]")].flatMap((row) => {
+          const item = items[Number(row.dataset.index)];
+          // Without a layout a row has no height: the guess stands.
+          return item === undefined || row.offsetHeight === 0
+            ? []
+            : [[idOf(item), row.offsetHeight] as const];
+        });
+        setSizes((held) =>
+          drawn.every(([id, size]) => held.get(id) === size) ? held : new Map([...held, ...drawn]),
+        );
+      }
+      const nextTop = el.scrollTop;
+      topRef.current = nextTop;
+      const nextHeight = el.clientHeight;
+      const nextExtent = el.scrollHeight;
+      if (layoutChanged || widthRef.current === 0) {
+        widthRef.current = el.closest<HTMLElement>(".journey-stone")?.clientWidth ?? 0;
+      }
+      const nextWidth = widthRef.current;
+      const nextMax = Math.max(0, nextExtent - nextHeight);
+      const nextUsable = Math.max(0, nextHeight - 20);
+      const nextThumb = Math.min(
+        nextUsable,
+        Math.max(25, (nextUsable * nextHeight) / Math.max(1, nextExtent)),
       );
-    }
-    const next = {
-      top: el.scrollTop,
-      height: el.clientHeight,
-      width: el.closest<HTMLElement>(".journey-stone")?.clientWidth ?? 0,
-      extent: el.scrollHeight,
-    };
-    setPosition((prev) =>
-      next.top === prev.top &&
-      next.height === prev.height &&
-      next.width === prev.width &&
-      next.extent === prev.extent
-        ? prev
-        : next,
-    );
-    onTop(el.scrollTop);
-    measure();
-  }, [own, items, idOf, onTop, measure]);
+      if (thumbRef.current !== null && nextMax > 1) {
+        thumbRef.current.style.transform = `translateY(${((nextUsable - nextThumb) * nextTop) / nextMax}px)`;
+      }
+      const cur = layoutRef.current;
+      const curOwn = typeof cur.wanted === "function";
+      const nextFixed =
+        typeof cur.wanted === "function"
+          ? null
+          : fixedLayout(cur.wanted, cur.reading, nextWidth, nextHeight);
+      const nextSeen = seenRange(
+        nextTop,
+        curOwn,
+        nextFixed?.pitch ?? 0,
+        nextFixed?.visible ?? 0,
+        nextUsable,
+        cur.rows,
+        cur.count,
+      );
+      const next = {
+        height: nextHeight,
+        width: nextWidth,
+        extent: nextExtent,
+        above: nextTop > 1,
+        below: nextTop < nextMax - 1,
+        from: nextSeen.from,
+        to: nextSeen.to,
+      };
+      setMetrics((prev) =>
+        next.height === prev.height &&
+        next.width === prev.width &&
+        next.extent === prev.extent &&
+        next.above === prev.above &&
+        next.below === prev.below &&
+        next.from === prev.from &&
+        next.to === prev.to
+          ? prev
+          : next,
+      );
+      onTop(nextTop);
+      measure();
+    },
+    [own, items, idOf, onTop, measure],
+  );
   useLayoutEffect(() => {
     if (!scroller.current || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(onPosition);
+    const observer = new ResizeObserver(() => onPosition(true));
     observer.observe(scroller.current);
     return () => observer.disconnect();
   }, [onPosition]);
@@ -205,21 +286,16 @@ export function FaceList<T>(props: FaceListProps<T>) {
   }, [reveal, wantedAt, items.length, more]);
 
   const max = Math.max(0, extent - height);
-  const below = top < max - 1;
   const onward = below || more;
   const thumb = Math.min(usable, Math.max(25, (usable * height) / Math.max(1, extent)));
-  // The first and the last row seen whole.
-  const seen = (() => {
-    if (!own) {
-      const from = Math.min(items.length, 1 + Math.round(top / pitch));
-      return { from, to: Math.min(items.length, from + visible - 1) };
-    }
-    const cut = rows.at(top);
-    const first = rows.top(cut) < top - 1 ? cut + 1 : cut;
-    const end = rows.at(top + usable);
-    const last = rows.top(end + 1) > top + usable + 1 ? end - 1 : end;
-    return { from: Math.min(items.length, first + 1), to: Math.max(first + 1, last + 1) };
-  })();
+  const seen = {
+    from: Math.min(items.length, metrics.from),
+    to: Math.min(items.length, metrics.to),
+  };
+  const face = useMemo(
+    () => ({ scroller, initialScrollTop: props.startAt, onPosition }),
+    [props.startAt, onPosition],
+  );
   const grab = useRef(0);
   const drag = (clientY: number, track: HTMLElement) => {
     const el = scroller.current;
@@ -234,7 +310,7 @@ export function FaceList<T>(props: FaceListProps<T>) {
         className={cn(
           "journey-face-list",
           props.reading && "writing-list",
-          top > 1 && "journey-fade-above",
+          above && "journey-fade-above",
           below && "journey-fade-below",
         )}
       >
@@ -250,7 +326,7 @@ export function FaceList<T>(props: FaceListProps<T>) {
           reveal={wantedAt}
           onRevealed={onRevealed}
           hasMore={more}
-          face={{ scroller, initialScrollTop: props.startAt, onPosition }}
+          face={face}
           renderRow={props.renderRow}
         />
         {max > 1 && (
@@ -274,10 +350,11 @@ export function FaceList<T>(props: FaceListProps<T>) {
             }}
           >
             <div
+              ref={thumbRef}
               className="journey-face-thumb"
               style={{
                 height: thumb,
-                transform: `translateY(${((usable - thumb) * top) / max}px)`,
+                transform: `translateY(${((usable - thumb) * topRef.current) / max}px)`,
               }}
             />
           </div>
@@ -294,7 +371,11 @@ export function FaceList<T>(props: FaceListProps<T>) {
               if (props.failed) props.onRetry();
               else onMore();
             } else if (el) {
-              el.scrollTop = !below ? 0 : own ? rows.top(seen.to) : top + visible * pitch;
+              el.scrollTop = !below
+                ? 0
+                : own
+                  ? rows.top(seen.to)
+                  : topRef.current + visible * pitch;
             }
           }}
         >

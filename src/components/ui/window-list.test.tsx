@@ -243,4 +243,44 @@ describe("useWindowedRows", () => {
     expect(mounted()).toEqual([0, 1, 2, 3, 4]);
     expect(document.activeElement).toBe(go);
   });
+
+  it("skips re-renders while scrolling within the same visible row span", () => {
+    geometry = withListGeometry({ viewport: VIEWPORT_PX, row: ROW_PX });
+    let renders = 0;
+    function Counted() {
+      renders += 1;
+      const getKey = useCallback((index: number) => `note-${index}`, []);
+      const list = useWindowedRows({
+        count: 500,
+        getKey,
+        rowHeight: ROW_PX,
+        overscan: OVERSCAN,
+      });
+      return (
+        <div {...list.viewportProps} data-testid="viewport">
+          <div style={{ position: "relative", height: list.totalSize }}>
+            {list.rows.map((row) => (
+              <div key={row.key} {...list.rowProps(row)}>
+                Row {row.index}
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    render(<Counted />);
+    // Move to a strictly interior sub-row offset so `first` and `lastVisible` are mid-row.
+    act(() => geometry?.scrollTo(viewport(), 205));
+    const settledRenders = renders;
+
+    // Sub-row scroll deltas keep the exact same `(from, to, lastVisible)` span: zero re-renders.
+    act(() => geometry?.scrollTo(viewport(), 210));
+    act(() => geometry?.scrollTo(viewport(), 215));
+    act(() => geometry?.scrollTo(viewport(), 219));
+    expect(renders).toBe(settledRenders);
+
+    // Crossing to the next row re-renders immediately and mounts the next row.
+    act(() => geometry?.scrollTo(viewport(), 225));
+    expect(renders).toBeGreaterThan(settledRenders);
+  });
 });

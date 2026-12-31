@@ -141,8 +141,23 @@ export interface VirtualListProps<T> {
   face?: {
     scroller: RefObject<HTMLDivElement | null>;
     initialScrollTop: number;
-    onPosition(): void;
+    /** Called after mounted rows or geometry change (`true`), or on intra-window scroll (`false`). */
+    onPosition(layoutChanged?: boolean): void;
   };
+}
+
+function windowBounds(
+  rows: Rows,
+  shown: number,
+  viewport: number,
+  count: number,
+): { first: number; last: number } {
+  const inView = rows.at(shown + viewport) - rows.at(shown) + 1;
+  const span = Math.min(inView + OVERSCAN * 2, MAX_MOUNTED);
+  // A scroll left over from a longer list never leaves a shorter one blank.
+  const first = Math.min(Math.max(0, rows.at(shown) - OVERSCAN), Math.max(0, count - span));
+  const last = Math.min(count, first + span);
+  return { first, last };
 }
 
 const markTop = (el: HTMLElement, at: { current: number }) => {
@@ -158,7 +173,13 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   const scroller = props.face?.scroller ?? local;
   const onPosition = props.face?.onPosition;
   const initial = useRef(props.face?.initialScrollTop ?? 0);
-  const [scrollTop, setScrollTop] = useState(initial.current);
+  // Monotonic revision bumped whenever the mounted window or scroll position needs a render;
+  // render reads `liveTop.current` directly so returning to an older offset (e.g. 0) after
+  // a rowHeight change can never bail out against stale React state.
+  const [scrollRev, setScrollRev] = useState(0);
+  const liveTop = useRef(initial.current);
+  const scrollOnly = useRef(false);
+  const committed = useRef({ first: -1, last: -1 });
   const [height, setHeight] = useState(0);
   const [focusAt, setFocusAt] = useState<number | null>(null);
 
@@ -167,9 +188,16 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     const el = scroller.current;
     if (el === null) return;
     el.scrollTop = initial.current;
-    setScrollTop(el.scrollTop);
+    const syncTop = () => {
+      if (liveTop.current !== el.scrollTop) {
+        liveTop.current = el.scrollTop;
+        setScrollRev((n) => n + 1);
+      }
+    };
+    syncTop();
     const measure = () => {
       setHeight(el.clientHeight);
+      syncTop();
       markTop(el, topAt);
     };
     measure();
@@ -217,12 +245,19 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   })();
 
   // Asked while this is drawn too: a row in view stays the very element it was, under a press.
-  const shown = moved ? heldTop(laid.current, { items, rows }, scrollTop, keyOf) : scrollTop;
+  // Use `liveTop.current` so a prop/rowHeight update after an intra-window scroll never snaps
+  // the rendered window back to the older `scrollTop` state.
+  const currentTop = liveTop.current;
+  const shown = moved ? heldTop(laid.current, { items, rows }, currentTop, keyOf) : currentTop;
+  const { first, last } = windowBounds(rows, shown, viewport, items.length);
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el === null) return;
-    // A short flex-grow:0 list pushed down by a growing banner/strip above changes top without resizing.
-    markTop(el, topAt);
+    // A short flex-grow:0 list pushed down by a growing banner/strip above changes top without
+    // resizing; skip the forced layout read on a pure intra-list scroll render.
+    const pureScroll = scrollOnly.current;
+    scrollOnly.current = false;
+    if (moved || !pureScroll) markTop(el, topAt);
     const was = laid.current;
     let top = el.scrollTop;
     if (moved) {
@@ -238,7 +273,12 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
         el.scrollTop = to;
         top = el.scrollTop;
       }
-      setScrollTop(top);
+      const topChanged = liveTop.current !== top;
+      liveTop.current = top;
+      const next = windowBounds(rows, top, viewport, items.length);
+      if (topChanged || next.first !== first || next.last !== last) {
+        setScrollRev((n) => n + 1);
+      }
       // A visible row shifted, arrived into an empty list, or newly appeared in visible space.
       let shifted = was.items.length === 0 && items.length > 0;
       for (let i = was.rows.at(was.top); !shifted && i < was.items.length; i += 1) {
@@ -261,13 +301,9 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     }
     laid.current = { items, rows, top };
     held.current = focused;
+    committed.current = { first, last };
   });
 
-  const inView = rows.at(shown + viewport) - rows.at(shown) + 1;
-  const span = Math.min(inView + OVERSCAN * 2, MAX_MOUNTED);
-  // A scroll left over from a longer list never leaves a shorter one blank.
-  const first = Math.min(Math.max(0, rows.at(shown) - OVERSCAN), Math.max(0, items.length - span));
-  const last = Math.min(items.length, first + span);
   const drawn = Array.from({ length: last - first }, (_, offset) => first + offset);
   const also = kept >= 0 ? kept : follow;
   if (also >= 0 && also < first) drawn.unshift(also);
@@ -275,7 +311,7 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
 
   // Measure only after the rows at the new offset have mounted.
   // biome-ignore lint/correctness/useExhaustiveDependencies: position and contents both change the visible anchors.
-  useLayoutEffect(() => onPosition?.(), [onPosition, items, scrollTop, height, rowHeight]);
+  useLayoutEffect(() => onPosition?.(true), [onPosition, items, scrollRev, height, rowHeight]);
 
   // Asked again for new rows too (a first page read afresh while the list sits at its end).
   useEffect(() => {
@@ -294,7 +330,15 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     if (el === null) return;
     const top = nearest(rows, index, el.scrollTop, viewport);
     if (top !== el.scrollTop) el.scrollTop = top;
-    setScrollTop(el.scrollTop);
+    const actual = el.scrollTop;
+    const changed = liveTop.current !== actual;
+    liveTop.current = actual;
+    laid.current.top = actual;
+    stood.current.top = actual;
+    const next = windowBounds(rows, actual, viewport, items.length);
+    if (changed || next.first !== committed.current.first || next.last !== committed.current.last) {
+      setScrollRev((n) => n + 1);
+    }
   };
   useEffect(() => {
     if (follow >= 0) bring(rowWithFocus(scroller.current) ?? follow);
@@ -310,7 +354,15 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     el.scrollTop = props.restore
       ? nearest(rows, reveal, initial.current, viewport)
       : Math.max(0, middle - viewport / 2);
-    setScrollTop(el.scrollTop);
+    const actual = el.scrollTop;
+    const changed = liveTop.current !== actual;
+    liveTop.current = actual;
+    laid.current.top = actual;
+    stood.current.top = actual;
+    const next = windowBounds(rows, actual, viewport, items.length);
+    if (changed || next.first !== committed.current.first || next.last !== committed.current.last) {
+      setScrollRev((n) => n + 1);
+    }
     setFocusAt(reveal);
   }, [reveal, height, props.restore]);
 
@@ -376,12 +428,21 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
       data-testid={props.face ? "journey-map-leaf-list" : undefined}
       onScroll={(event) => {
         const top = event.currentTarget.scrollTop;
+        liveTop.current = top;
         // Not one of the list's own.
         if (Math.abs(top - laid.current.top) > 1) {
           scrolledAt.current = performance.now();
           held.current = null;
         }
-        setScrollTop(top);
+        laid.current.top = top;
+        stood.current.top = top;
+        const next = windowBounds(rows, top, viewport, items.length);
+        if (next.first !== committed.current.first || next.last !== committed.current.last) {
+          scrollOnly.current = true;
+          setScrollRev((n) => n + 1);
+        } else {
+          onPosition?.(false);
+        }
       }}
       onScrollEnd={(event) => {
         if (!props.face || typeof rowHeight !== "number") return;

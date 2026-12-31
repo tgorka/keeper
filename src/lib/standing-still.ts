@@ -232,14 +232,25 @@ export function useStandsStill(
     const onMove = (event: Event) => {
       if (downCovered.current && (event as PointerEvent).buttons === 0) onUp();
     };
+    const onScroll = (event: Event) => {
+      // Unrelated sibling scrollers cannot move `card`; only window/document or an ancestor can.
+      if (
+        event.target instanceof Element &&
+        card.current !== null &&
+        !event.target.contains(card.current)
+      ) {
+        return;
+      }
+      watch();
+    };
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("mousedown", onDown, true);
     window.addEventListener("pointerup", onUp, true);
     window.addEventListener("mouseup", onUp, true);
     window.addEventListener("pointercancel", onUp, true);
-    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointermove", onMove, { capture: true, passive: true });
     window.addEventListener("blur", onUp);
-    window.addEventListener("scroll", watch, true);
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     window.addEventListener("resize", resize);
     const leaveFront = onWindowInFront(watch);
     return () => {
@@ -252,9 +263,9 @@ export function useStandsStill(
       window.removeEventListener("pointerup", onUp, true);
       window.removeEventListener("mouseup", onUp, true);
       window.removeEventListener("pointercancel", onUp, true);
-      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointermove", onMove, { capture: true });
       window.removeEventListener("blur", onUp);
-      window.removeEventListener("scroll", watch, true);
+      window.removeEventListener("scroll", onScroll, { capture: true });
       window.removeEventListener("resize", resize);
       leaveFront();
     };

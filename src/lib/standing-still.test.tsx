@@ -592,3 +592,31 @@ it("watches the size of a card that is drawn around whoever asks", async () => {
   await pass(50);
   expect(observed.map(({ tagName }) => tagName)).toEqual(["ARTICLE"]);
 });
+
+it("ignores scroll events from unrelated sibling scrollers without reading layout", async () => {
+  render(
+    <>
+      <Card says="a" />
+      <div data-sibling-scroller="" />
+    </>,
+  );
+  await pass(2_000);
+  expect(still.ready).toBe(true);
+  const sibling = document.querySelector("[data-sibling-scroller]") as HTMLElement;
+  const rectSpy = vi.mocked(Element.prototype.getBoundingClientRect);
+  rectSpy.mockClear();
+
+  act(() => {
+    sibling.dispatchEvent(new Event("scroll"));
+  });
+  expect(rectSpy).not.toHaveBeenCalled();
+  expect(still.ready).toBe(true);
+
+  // Scrolling the card's own ancestor scroller still checks immediately.
+  place = { ...place, top: -30 };
+  act(() => {
+    scroller().dispatchEvent(new Event("scroll"));
+  });
+  expect(rectSpy).toHaveBeenCalled();
+  expect(still.ready).toBe(false);
+});

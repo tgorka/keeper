@@ -413,4 +413,94 @@ describe("click guard on list changes", () => {
     rerender(<List items={items} />);
     expect(isUnseen(screen.getByRole("button", { name: "Row 1" }), performance.now())).toBe(true);
   });
+
+  it("skips re-renders and forced layout reads on intra-window scroll pixels", () => {
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+    let renders = 0;
+    const onPosition = vi.fn();
+    function Tracked() {
+      const scroller = { current: null as HTMLDivElement | null };
+      return (
+        <VirtualList
+          items={ROWS}
+          total={ROWS.length}
+          rowHeight={40}
+          label="Rows"
+          keyOf={(row) => row.id}
+          face={{ scroller, initialScrollTop: 0, onPosition }}
+          renderRow={(row, index) => {
+            if (index === 0) renders += 1;
+            return (
+              <button type="button" data-vrow>
+                {row.title}
+              </button>
+            );
+          }}
+        />
+      );
+    }
+    render(<Tracked />);
+    const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
+    const baseRenders = renders;
+    rectSpy.mockClear();
+    onPosition.mockClear();
+
+    // Small scrolls inside the same row window must not re-render rows or read layout rects.
+    for (const px of [5, 12, 24, 35]) {
+      scroller.scrollTop = px;
+      fireEvent.scroll(scroller);
+    }
+    expect(renders).toBe(baseRenders);
+    expect(rectSpy).not.toHaveBeenCalled();
+    expect(onPosition).toHaveBeenCalledTimes(4);
+    expect(onPosition).toHaveBeenLastCalledWith(false);
+
+    // Crossing well past the overscan window mounts new rows synchronously without calling markTop.
+    scroller.scrollTop = 40 * 30;
+    fireEvent.scroll(scroller);
+    expect(screen.getByText("Row 31")).toBeInTheDocument();
+    expect(rectSpy).not.toHaveBeenCalled();
+  });
+
+  it("remounts row 0 when returning to scrollTop 0 after an intra-window scroll and rowHeight change", () => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(500);
+    const items = ROWS.slice(0, 40);
+    const face = {
+      scroller: { current: null as HTMLDivElement | null },
+      initialScrollTop: 0,
+      onPosition: () => {},
+    };
+    const draw = (rowHeight: number) => (
+      <VirtualList
+        items={items}
+        total={items.length}
+        rowHeight={rowHeight}
+        label="Rows"
+        keyOf={(row) => row.id}
+        face={face}
+        renderRow={(row) => (
+          <button type="button" data-vrow>
+            {row.title}
+          </button>
+        )}
+      />
+    );
+    const { rerender } = render(draw(40));
+    const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
+    expect(screen.getByText("Row 1")).toBeInTheDocument();
+
+    // Scroll 0 -> 160 inside the same [0, 21) window (viewport 480, rowHeight 40).
+    scroller.scrollTop = 160;
+    fireEvent.scroll(scroller);
+    expect(screen.getByText("Row 1")).toBeInTheDocument();
+
+    // Shrinking rowHeight to 32 without resizing viewport advances first to index 1.
+    rerender(draw(32));
+    expect(screen.queryByText("Row 1")).not.toBeInTheDocument();
+
+    // Returning to scrollTop 0 must invalidate and remount Row 1 even though scroll started at 0.
+    scroller.scrollTop = 0;
+    fireEvent.scroll(scroller);
+    expect(screen.getByText("Row 1")).toBeInTheDocument();
+  });
 });
