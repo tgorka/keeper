@@ -2343,9 +2343,33 @@ fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSy
                 let mut vm =
                     sync_view::unreadable_domain(&name, &display_name, writes, link, error);
                 if let Some((server, state)) = hq.safe_files_state(&name) {
-                    vm.unreadable_drafts =
-                        unreadable_drafts::inventory_in(&Layout::under(&state), &server, &name)
-                            .unwrap_or_default();
+                    match unreadable_drafts::inventory_scan_in(
+                        &Layout::under(&state),
+                        &server,
+                        &name,
+                    ) {
+                        Ok(scan) => {
+                            vm.unreadable_drafts = scan.items;
+                            if scan.incomplete {
+                                vm.error = unreadable_drafts::append_warning(
+                                    vm.error,
+                                    unreadable_drafts::UNREADABLE_SCAN_WARNING,
+                                );
+                            }
+                        }
+                        Err(scan_error) => {
+                            tracing::warn!(
+                                target: "keeper::daemon",
+                                error = %scan_error,
+                                domain = %name,
+                                "files: unreadable drafts could not be scanned for unopened domain"
+                            );
+                            vm.error = unreadable_drafts::append_warning(
+                                vm.error,
+                                unreadable_drafts::UNREADABLE_SCAN_WARNING,
+                            );
+                        }
+                    }
                 }
                 vm
             }
@@ -2355,30 +2379,52 @@ fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSy
         if seen.contains(&name) {
             continue;
         }
-        let found = unreadable_drafts::inventory_in(&Layout::under(&state), &server, &name)
-            .unwrap_or_default();
-        if !found.is_empty() {
-            let display_name = left_names
-                .get(&name)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
-            let unopened = hq.unopened(&name);
-            if unopened.is_some() || hq.replica(&name).is_some() || hq.is_doubted(&name) {
-                let mut link = link_facts(status.databases.iter().find(|db| db.name == name));
-                if let Some(why) = unopened {
-                    link.sentence = sync_view::unopened_sentence(why, &Layout::under(&state));
+        let layout = Layout::under(&state);
+        let (found, scan_incomplete) =
+            match unreadable_drafts::inventory_scan_in(&layout, &server, &name) {
+                Ok(scan) => (scan.items, scan.incomplete),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "keeper::daemon",
+                        %error,
+                        domain = %name,
+                        "files: unreadable drafts could not be scanned for domain"
+                    );
+                    (Vec::new(), true)
                 }
-                let error = link.sentence.clone();
-                let mut vm = sync_view::unreadable_domain(&name, &display_name, None, link, error);
-                vm.unreadable_drafts = found;
-                domains.push(vm);
-            } else {
-                domains.push(sync_view::left_domain_with_unreadable_drafts(
-                    &name,
-                    &display_name,
-                    found,
-                ));
+            };
+        if found.is_empty() && !scan_incomplete {
+            continue;
+        }
+        let display_name = left_names
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| name.clone());
+        let unopened = hq.unopened(&name);
+        if unopened.is_some() || hq.replica(&name).is_some() || hq.is_doubted(&name) {
+            let mut link = link_facts(status.databases.iter().find(|db| db.name == name));
+            if let Some(why) = unopened {
+                link.sentence = sync_view::unopened_sentence(why, &layout);
             }
+            let error = if scan_incomplete {
+                unreadable_drafts::append_warning(
+                    Some(link.sentence.clone()),
+                    unreadable_drafts::UNREADABLE_SCAN_WARNING,
+                )
+                .unwrap_or_else(|| unreadable_drafts::UNREADABLE_SCAN_WARNING.to_owned())
+            } else {
+                link.sentence.clone()
+            };
+            let mut vm = sync_view::unreadable_domain(&name, &display_name, None, link, error);
+            vm.unreadable_drafts = found;
+            domains.push(vm);
+        } else {
+            domains.push(sync_view::left_domain_with_unreadable_scan(
+                &name,
+                &display_name,
+                found,
+                scan_incomplete,
+            ));
         }
     }
     sync_view::overview(status.server, status.sentence, domains)

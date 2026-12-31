@@ -1886,3 +1886,148 @@ async fn keeperd_knows_whether_its_list_names_every_drive() {
         hq.shutdown().await;
     }
 }
+
+/// Story 0.9: left-domain scan failures (an unreadable `laid-by/<hash>/live-drafts/` folder or an
+/// individual inaccessible draft file) must keep the left domain visible on `files_sync_overview`
+/// with `UNREADABLE_SCAN_WARNING` and preserve any readable damaged drafts, while a clean left
+/// domain stays omitted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn left_domain_scan_failures_stay_visible_on_files_sync_overview() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    use keeper_files::unreadable_drafts::UNREADABLE_SCAN_WARNING;
+    use keeper_hq_client::databases;
+    use keeper_ports::server::ServerUrl;
+    use sha2::{Digest as _, Sha256};
+
+    struct RestoreMode {
+        path: PathBuf,
+        mode: u32,
+    }
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+
+    let (dir, headless, server, channel) = attached(report()).await;
+    let server_url = ServerUrl::parse(&server)
+        .expect("parse server url")
+        .expect("server url present");
+    let laid_by_hash = |domain: &str| -> String {
+        let digest = Sha256::digest(format!("{}\n{domain}", server_url.as_str()).as_bytes());
+        digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    };
+
+    // 1. Left domain with an unreadable `laid-by/<hash>/live-drafts/` directory (`chmod 000`).
+    let dir_domain = "departeddir";
+    let dir_state = databases::files_state(dir.path(), &server_url, dir_domain, "ana");
+    let blocked_laid_drafts = dir_state
+        .join("laid-by")
+        .join(laid_by_hash(dir_domain))
+        .join("live-drafts");
+    std::fs::create_dir_all(&blocked_laid_drafts).expect("mkdir blocked laid-by drafts");
+    std::fs::set_permissions(&blocked_laid_drafts, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 laid-by drafts");
+    let restore_blocked_dir = RestoreMode {
+        path: blocked_laid_drafts,
+        mode: 0o700,
+    };
+
+    // 2. Left domain with BOTH a readable damaged draft AND an individual `chmod 000` draft
+    //    inside `laid-by/<hash>/live-drafts/`.
+    let mixed_domain = "departedfile";
+    let mixed_state = databases::files_state(dir.path(), &server_url, mixed_domain, "ana");
+    let mixed_laid_drafts = mixed_state
+        .join("laid-by")
+        .join(laid_by_hash(mixed_domain))
+        .join("live-drafts");
+    std::fs::create_dir_all(&mixed_laid_drafts).expect("mkdir mixed laid-by drafts");
+    std::fs::write(
+        mixed_laid_drafts.join("cut.json"),
+        format!("{{\"domain\":\"{mixed_domain}\",\"text\":\"kept words"),
+    )
+    .expect("write readable damaged draft");
+    let mixed_locked = mixed_laid_drafts.join("locked.json");
+    std::fs::write(&mixed_locked, b"{\"text\":\"cannot read").expect("write locked draft");
+    std::fs::set_permissions(&mixed_locked, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 mixed locked draft");
+    let restore_mixed_file = RestoreMode {
+        path: mixed_locked,
+        mode: 0o600,
+    };
+
+    // 3. Left domain with ONLY an individual `chmod 000` `.copy` file inside `live-drafts/`.
+    let only_locked_domain = "departedlocked";
+    let only_locked_state =
+        databases::files_state(dir.path(), &server_url, only_locked_domain, "ana");
+    let only_locked_drafts = only_locked_state.join("live-drafts");
+    std::fs::create_dir_all(&only_locked_drafts).expect("mkdir only-locked drafts");
+    let only_locked_copy = only_locked_drafts.join("secret.copy");
+    std::fs::write(&only_locked_copy, b"unreadable copy").expect("write locked copy");
+    std::fs::set_permissions(&only_locked_copy, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 locked copy");
+    let restore_only_locked = RestoreMode {
+        path: only_locked_copy,
+        mode: 0o600,
+    };
+
+    // 4. Clean left domain with no unreadable drafts stays omitted.
+    let clean_domain = "departedclean";
+    let clean_state = databases::files_state(dir.path(), &server_url, clean_domain, "ana");
+    std::fs::create_dir_all(clean_state.join("live-drafts")).expect("mkdir clean drafts");
+
+    let overview = call(&channel, "files_sync_overview", json!({}))
+        .await
+        .expect("files_sync_overview succeeds");
+    let domains = overview["domains"].as_array().expect("domains array");
+
+    let blocked_vm = domains
+        .iter()
+        .find(|d| d["domain"] == dir_domain)
+        .unwrap_or_else(|| panic!("blocked left domain must be retained: {overview}"));
+    assert_eq!(blocked_vm["left"], json!(true));
+    assert_eq!(blocked_vm["drives"], json!([]));
+    assert!(blocked_vm.get("unreadableDrafts").is_none());
+    assert_eq!(blocked_vm["error"], json!(UNREADABLE_SCAN_WARNING));
+
+    let mixed_vm = domains
+        .iter()
+        .find(|d| d["domain"] == mixed_domain)
+        .unwrap_or_else(|| panic!("mixed left domain must be retained: {overview}"));
+    assert_eq!(mixed_vm["left"], json!(true));
+    assert_eq!(mixed_vm["drives"], json!([]));
+    assert_eq!(mixed_vm["error"], json!(UNREADABLE_SCAN_WARNING));
+    let mixed_drafts = mixed_vm["unreadableDrafts"]
+        .as_array()
+        .expect("readable damaged draft preserved");
+    assert_eq!(mixed_drafts.len(), 1);
+    assert_eq!(mixed_drafts[0]["id"], json!("laid-by/cut.json"));
+
+    let locked_vm = domains
+        .iter()
+        .find(|d| d["domain"] == only_locked_domain)
+        .unwrap_or_else(|| panic!("only-locked left domain must be retained: {overview}"));
+    assert_eq!(locked_vm["left"], json!(true));
+    assert_eq!(locked_vm["drives"], json!([]));
+    assert!(locked_vm.get("unreadableDrafts").is_none());
+    assert_eq!(locked_vm["error"], json!(UNREADABLE_SCAN_WARNING));
+
+    assert!(
+        !domains.iter().any(|d| d["domain"] == clean_domain),
+        "clean left domain with no unreadable drafts stays omitted: {overview}"
+    );
+
+    drop(restore_only_locked);
+    drop(restore_mixed_file);
+    drop(restore_blocked_dir);
+    drop(channel);
+    drop(headless.stop().await);
+}

@@ -22,6 +22,9 @@ pub const DOMAIN_NO_DRIVE_SENTENCE: &str = "This domain holds no drive.";
 /// A domain the person left that still holds damaged drafts or copies on this device (story 0.9).
 pub const LEFT_DOMAIN_UNREADABLE_SENTENCE: &str =
     "You left this domain. keeper still holds words from it that it cannot read.";
+/// A domain the person left whose unsent live drafts could not be checked on this device
+/// (story 0.9).
+pub const LEFT_DOMAIN_SENTENCE: &str = "You left this domain.";
 /// A drive the domain's head names whose rows have not arrived.
 pub const ARRIVING_SENTENCE: &str = "Still arriving from the server.";
 /// A drive without a folder on this device.
@@ -351,8 +354,8 @@ impl Files {
         let window = self.source.replica.window_state(&base)?;
         let revoked = self.source.replica.revoked_units(&base)?;
         let queue = queue_vm(&self.pending()?);
-        let (mut all_unreadable, scan_failed) = match self.unreadable_drafts() {
-            Ok(items) => (items, false),
+        let (mut all_unreadable, scan_incomplete) = match self.unreadable_drafts_scan() {
+            Ok(scan) => (scan.items, scan.incomplete),
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -441,7 +444,7 @@ impl Files {
                     }
                 }
             };
-            if scan_failed {
+            if scan_incomplete {
                 card.warning = crate::unreadable_drafts::append_warning(
                     card.warning,
                     crate::unreadable_drafts::UNREADABLE_SCAN_WARNING,
@@ -451,7 +454,7 @@ impl Files {
         }
         let mut vm = domain_vm(&self.at.domain, display_name, writes, link, None);
         vm.no_drive = out.is_empty().then(|| DOMAIN_NO_DRIVE_SENTENCE.to_owned());
-        if scan_failed && out.is_empty() && vm.error.is_none() {
+        if scan_incomplete && out.is_empty() && vm.error.is_none() {
             vm.error = Some(crate::unreadable_drafts::UNREADABLE_SCAN_WARNING.to_owned());
         }
         vm.queue = queue;
@@ -496,18 +499,39 @@ pub fn left_domain_with_unreadable_drafts(
     display_name: &str,
     unreadable_drafts: Vec<UnreadableDraftVm>,
 ) -> DomainSyncVm {
+    left_domain_with_unreadable_scan(domain, display_name, unreadable_drafts, false)
+}
+
+/// A domain the person left that still holds unreadable drafts/copies or whose live-drafts scan
+/// failed/was incomplete (story 0.9): kept visible on the Sync view with
+/// [`crate::unreadable_drafts::UNREADABLE_SCAN_WARNING`] when `scan_incomplete` is `true` so
+/// Sync never silently drops a failed left-domain scan.
+#[must_use]
+pub fn left_domain_with_unreadable_scan(
+    domain: &str,
+    display_name: &str,
+    unreadable_drafts: Vec<UnreadableDraftVm>,
+    scan_incomplete: bool,
+) -> DomainSyncVm {
+    let link_sentence = if unreadable_drafts.is_empty() && scan_incomplete {
+        LEFT_DOMAIN_SENTENCE
+    } else {
+        LEFT_DOMAIN_UNREADABLE_SENTENCE
+    };
+    let error =
+        scan_incomplete.then(|| crate::unreadable_drafts::UNREADABLE_SCAN_WARNING.to_owned());
     DomainSyncVm {
         domain: domain.to_owned(),
         display_name: display_name.to_owned(),
         writable: false,
         writes_sentence: String::new(),
         link: SyncLink::Stopped,
-        link_sentence: LEFT_DOMAIN_UNREADABLE_SENTENCE.to_owned(),
+        link_sentence: link_sentence.to_owned(),
         outbox: 0,
         queue: queue_vm(&[]),
         drives: Vec::new(),
         no_drive: None,
-        error: None,
+        error,
         unreadable_drafts,
         left: true,
     }
@@ -892,13 +916,34 @@ mod tests {
             size: "128 B".to_owned(),
             sentence: crate::unreadable_drafts::UNREADABLE_COPY_DOMAIN_SENTENCE.to_owned(),
         };
-        let left = left_domain_with_unreadable_drafts("old", "Old", vec![draft]);
+        let left = left_domain_with_unreadable_drafts("old", "Old", vec![draft.clone()]);
         assert!(left.left);
         assert_eq!(left.link, SyncLink::Stopped);
         assert_eq!(left.link_sentence, LEFT_DOMAIN_UNREADABLE_SENTENCE);
+        assert_eq!(left.error, None);
         assert_eq!(left.unreadable_drafts.len(), 1);
         let view = overview(None, String::new(), vec![left]);
         assert_eq!(view.empty, None);
+
+        let failed_only = left_domain_with_unreadable_scan("old", "Old", Vec::new(), true);
+        assert!(failed_only.left);
+        assert_eq!(failed_only.link, SyncLink::Stopped);
+        assert_eq!(failed_only.link_sentence, LEFT_DOMAIN_SENTENCE);
+        assert!(failed_only.unreadable_drafts.is_empty());
+        assert_eq!(
+            failed_only.error.as_deref(),
+            Some(crate::unreadable_drafts::UNREADABLE_SCAN_WARNING)
+        );
+        assert_eq!(overview(None, String::new(), vec![failed_only]).empty, None);
+
+        let partial = left_domain_with_unreadable_scan("old", "Old", vec![draft], true);
+        assert!(partial.left);
+        assert_eq!(partial.link_sentence, LEFT_DOMAIN_UNREADABLE_SENTENCE);
+        assert_eq!(partial.unreadable_drafts.len(), 1);
+        assert_eq!(
+            partial.error.as_deref(),
+            Some(crate::unreadable_drafts::UNREADABLE_SCAN_WARNING)
+        );
     }
 
     #[test]

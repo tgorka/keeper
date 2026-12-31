@@ -3613,13 +3613,13 @@ impl Files {
 
     /// `drive`'s card: its folder, its mode, and what it holds here.
     pub fn drive_card(&self, drive: &str) -> Result<DriveCardVm, FilesError> {
-        let (unreadable, scan_failed) = match self.unreadable_drafts() {
-            Ok(items) => (
-                items
+        let (unreadable, scan_incomplete) = match self.unreadable_drafts_scan() {
+            Ok(scan) => (
+                scan.items
                     .into_iter()
                     .filter(|item| item.drive.as_deref() == Some(drive))
                     .collect(),
-                false,
+                scan.incomplete,
             ),
             Err(error) => {
                 tracing::warn!(
@@ -3632,7 +3632,7 @@ impl Files {
             }
         };
         let mut card = self.drive_card_with_unreadable(drive, unreadable)?;
-        if scan_failed {
+        if scan_incomplete {
             card.warning = crate::unreadable_drafts::append_warning(
                 card.warning,
                 crate::unreadable_drafts::UNREADABLE_SCAN_WARNING,

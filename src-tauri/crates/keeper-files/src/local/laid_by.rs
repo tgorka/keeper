@@ -592,10 +592,29 @@ impl<'l> LaidBy<'l> {
         self.to.live_drafts_dir()
     }
 
-    /// Whether this domain's laid-by `live-drafts/` folder exists as a chain of real
-    /// (non-symlink) directories.
-    pub(crate) fn is_real_live_drafts_dir(&self) -> bool {
-        self.is_there() && is_real_dir(&self.to.live_drafts_dir())
+    /// Inspect `laid-by/`, `laid-by/<hash>/`, and `laid-by/<hash>/live-drafts/` without following
+    /// symlinks: returns `Ok(true)` when the laid-by live-drafts folder exists as a chain of real
+    /// directories, `Ok(false)` only when one of those components is genuinely absent
+    /// (`NotFound`), and `Err(FilesError::Storage)` if any component is a symlink, a
+    /// non-directory, or cannot be inspected (for example `EACCES`).
+    pub(crate) fn check_live_drafts_dir(&self) -> Result<bool, FilesError> {
+        for (label, path) in [
+            ("laid-by root", self.from_state.join(LAID_BY)),
+            ("domain folder", self.dir.clone()),
+            ("live-drafts folder", self.to.live_drafts_dir()),
+        ] {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(FilesError::Storage(format!(
+                        "laid by: {label} is not a real directory"
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        Ok(true)
     }
 
     /// Remove empty directories left behind under `laid-by/` after an explicit cleanup.

@@ -7,8 +7,10 @@
 //! file in plain text.
 //!
 //! This module provides:
-//! - Read-only inventory ([`inventory_in`], [`inventory_for_entry_in`], [`Files::unreadable_drafts`],
-//!   [`Files::unreadable_drafts_for_entry`]) covering both `live-drafts/` and `laid-by/<hash>/live-drafts/`.
+//! - Read-only inventory ([`inventory_scan_in`], [`inventory_in`], [`inventory_for_entry_in`],
+//!   [`Files::unreadable_drafts_scan`], [`Files::unreadable_drafts`],
+//!   [`Files::unreadable_drafts_for_entry`]) covering both `live-drafts/` and
+//!   `laid-by/<hash>/live-drafts/`.
 //! - Verbatim export ([`save_unreadable_draft`], [`Files::save_unreadable_draft`]) writing exact
 //!   raw bytes to a user-chosen folder without overwriting existing files and without deleting the
 //!   damaged file from keeper's own data.
@@ -55,21 +57,36 @@ pub const UNREADABLE_TOO_LARGE_SENTENCE: &str =
     "keeper kept a file here that is too large to check safely. Save a copy as is to inspect it; \
      keeper will not delete it automatically.";
 
-/// Plain-English warning attached to a drive card (or empty domain sync view) when `live-drafts/`
-/// cannot be scanned so Sync never reports "Up to date" while unreadable drafts could not be
-/// checked.
-pub(crate) const UNREADABLE_SCAN_WARNING: &str =
-    "keeper could not check its unsent live drafts here.";
+/// Plain-English warning attached to a drive card (or empty/left domain sync view) when
+/// `live-drafts/` or any draft inside it cannot be checked so Sync never reports "Up to date"
+/// while unreadable drafts could not be checked.
+pub const UNREADABLE_SCAN_WARNING: &str = "keeper could not check its unsent live drafts here.";
 
-/// Append `extra` onto an optional card warning, separated by a single space when an earlier
-/// warning is already present, without duplicating `extra` if it is already included.
-pub(crate) fn append_warning(existing: Option<String>, extra: &str) -> Option<String> {
+/// Append `extra` onto an optional card or domain warning, separated by a single space when an
+/// earlier warning is already present, without duplicating `extra` if it is already included.
+#[must_use]
+pub fn append_warning(existing: Option<String>, extra: &str) -> Option<String> {
     match existing {
         None => Some(extra.to_owned()),
         Some(current) if current.trim().is_empty() => Some(extra.to_owned()),
         Some(current) if current.contains(extra) => Some(current),
         Some(current) => Some(format!("{current} {extra}")),
     }
+}
+
+/// Result of scanning a domain's live-drafts folders for unreadable drafts and copies.
+///
+/// When `incomplete` is `true`, at least one candidate draft/copy file or folder could not be
+/// opened or read (excluding harmless concurrent `NotFound` races), so callers must attach
+/// [`UNREADABLE_SCAN_WARNING`] alongside `items` rather than reporting the domain or drive as
+/// up to date.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnreadableScan {
+    /// Verified unreadable (or oversized) drafts and copies that could be inspected.
+    pub items: Vec<UnreadableDraftVm>,
+    /// `true` when any candidate draft/copy file or folder failed to open or read (other than
+    /// `NotFound`).
+    pub incomplete: bool,
 }
 
 /// Maximum number of bytes read into memory to parse a draft/copy (32 MiB; real drafts are
@@ -596,12 +613,16 @@ fn make_id(place: DraftPlace, file_name: &str) -> String {
     }
 }
 
+/// Scan one live-drafts folder (`dir`) into `out`, returning `Ok(incomplete)` where `incomplete`
+/// is `true` if any individual candidate file failed to open, stat, or read (other than
+/// `NotFound`). Returns `Err(FilesError::Storage)` if `dir` itself is a symlink/non-directory or
+/// cannot be opened/enumerated.
 fn scan_folder(
     dir: &Path,
     domain: &str,
     place: DraftPlace,
     out: &mut Vec<UnreadableDraftVm>,
-) -> Result<(), FilesError> {
+) -> Result<bool, FilesError> {
     let fail = |error: std::io::Error| FilesError::storage("live drafts", &error);
 
     #[cfg(unix)]
@@ -611,7 +632,7 @@ fn scan_folder(
 
         let fail_errno = |errno: rustix::io::Errno| fail(std::io::Error::from(errno));
         let Some(dir_fd) = open_folder(dir, LinkedFolder::Refused).map_err(fail)? else {
-            return Ok(());
+            return Ok(false);
         };
         let mut names = Vec::new();
         for entry in Dir::read_from(&dir_fd).map_err(fail_errno)? {
@@ -634,12 +655,12 @@ fn scan_folder(
                 ));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(fail(error)),
         }
         let read = match std::fs::read_dir(dir) {
             Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(fail(error)),
         };
         let mut names = Vec::new();
@@ -658,6 +679,7 @@ fn scan_folder(
         .filter(|name| strip_sealed_ending(name).is_some())
         .collect();
 
+    let mut incomplete = false;
     for name in &entry_names {
         let Some(kind) = validate_file_name(name) else {
             continue;
@@ -676,10 +698,16 @@ fn scan_folder(
         let (byte_len, prefix, too_large) = match check {
             FileCheck::Damaged { byte_len, prefix } => (byte_len, prefix, false),
             FileCheck::TooLarge { byte_len, prefix } => (byte_len, prefix, true),
-            FileCheck::Missing
-            | FileCheck::NotRegularOrSealed
-            | FileCheck::Valid
-            | FileCheck::UnreadableIo(_) => continue,
+            FileCheck::UnreadableIo(error) => {
+                tracing::warn!(
+                    %error,
+                    domain,
+                    "files: live draft candidate could not be read during scan"
+                );
+                incomplete = true;
+                continue;
+            }
+            FileCheck::Missing | FileCheck::NotRegularOrSealed | FileCheck::Valid => continue,
         };
         if let Some(stamped_domain) = extract_prefix_string_field(&prefix, "domain") {
             if stamped_domain != domain {
@@ -720,7 +748,97 @@ fn scan_folder(
             sentence,
         });
     }
-    Ok(())
+    Ok(incomplete)
+}
+
+/// Scan every damaged `.json` live draft and `.copy` file under `layout` for `(server, domain)`,
+/// checking both `live-drafts/` and `laid-by/<hash>/live-drafts/`. Works even when the domain is
+/// offline, unopened, or left.
+///
+/// Preserves every successfully inspected damaged draft alongside `incomplete == true` when any
+/// individual draft file (or one of the two folders while the other yielded items) could not be
+/// opened or read, so callers can surface both the readable drafts and
+/// [`UNREADABLE_SCAN_WARNING`].
+///
+/// # Errors
+///
+/// Returns [`FilesError::Storage`] if a live-drafts folder is a symbolic link, non-directory, or
+/// cannot be opened/enumerated and no readable damaged drafts were found in the other folder.
+pub fn inventory_scan_in(
+    layout: &Layout,
+    server: &str,
+    domain: &str,
+) -> Result<UnreadableScan, FilesError> {
+    let mut found = Vec::new();
+    let mut incomplete = false;
+    let mut folder_error: Option<FilesError> = None;
+
+    match scan_folder(
+        &layout.live_drafts_dir(),
+        domain,
+        DraftPlace::Active,
+        &mut found,
+    ) {
+        Ok(partial) => incomplete |= partial,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                domain,
+                "files: active live-drafts folder could not be scanned"
+            );
+            incomplete = true;
+            folder_error = Some(error);
+        }
+    }
+
+    let laid = LaidBy::of(layout, server, domain);
+    match laid.check_live_drafts_dir() {
+        Ok(true) => match scan_folder(
+            &laid.live_drafts_dir(),
+            domain,
+            DraftPlace::LaidBy,
+            &mut found,
+        ) {
+            Ok(partial) => incomplete |= partial,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    domain,
+                    "files: laid-by live-drafts folder could not be scanned"
+                );
+                incomplete = true;
+                if folder_error.is_none() {
+                    folder_error = Some(error);
+                }
+            }
+        },
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                domain,
+                "files: laid-by live-drafts path could not be checked"
+            );
+            incomplete = true;
+            if folder_error.is_none() {
+                folder_error = Some(error);
+            }
+        }
+    }
+
+    if let (true, Some(error)) = (found.is_empty(), folder_error) {
+        return Err(error);
+    }
+
+    found.sort_by(|a, b| {
+        let a_copy = matches!(a.kind, UnreadableDraftKind::Copy);
+        let b_copy = matches!(b.kind, UnreadableDraftKind::Copy);
+        (a_copy, &a.path, &a.id).cmp(&(b_copy, &b.path, &b.id))
+    });
+    Ok(UnreadableScan {
+        items: found,
+        incomplete,
+    })
 }
 
 /// Inventory every damaged `.json` live draft and `.copy` file under `layout` for `(server, domain)`,
@@ -735,28 +853,7 @@ pub fn inventory_in(
     server: &str,
     domain: &str,
 ) -> Result<Vec<UnreadableDraftVm>, FilesError> {
-    let mut found = Vec::new();
-    scan_folder(
-        &layout.live_drafts_dir(),
-        domain,
-        DraftPlace::Active,
-        &mut found,
-    )?;
-    let laid = LaidBy::of(layout, server, domain);
-    if laid.is_real_live_drafts_dir() {
-        scan_folder(
-            &laid.live_drafts_dir(),
-            domain,
-            DraftPlace::LaidBy,
-            &mut found,
-        )?;
-    }
-    found.sort_by(|a, b| {
-        let a_copy = matches!(a.kind, UnreadableDraftKind::Copy);
-        let b_copy = matches!(b.kind, UnreadableDraftKind::Copy);
-        (a_copy, &a.path, &a.id).cmp(&(b_copy, &b.path, &b.id))
-    });
-    Ok(found)
+    inventory_scan_in(layout, server, domain).map(|scan| scan.items)
 }
 
 /// Inventory every damaged `.json` live draft matching `entry_id` under `layout` for
@@ -865,8 +962,7 @@ pub fn save_unreadable_draft(
     let source_dir = dir_for_place(layout, server, domain, place);
     let fail = |error: std::io::Error| FilesError::storage("save unreadable draft", &error);
 
-    if place == DraftPlace::LaidBy && !LaidBy::of(layout, server, domain).is_real_live_drafts_dir()
-    {
+    if place == DraftPlace::LaidBy && !LaidBy::of(layout, server, domain).check_live_drafts_dir()? {
         return Err(FilesError::NotFound(
             "That unreadable draft is no longer on this device.".to_owned(),
         ));
@@ -1276,8 +1372,7 @@ pub fn delete_unreadable_draft(
     let target_dir = dir_for_place(layout, server, domain, place);
     let fail = |error: std::io::Error| FilesError::storage("delete unreadable draft", &error);
 
-    if place == DraftPlace::LaidBy && !LaidBy::of(layout, server, domain).is_real_live_drafts_dir()
-    {
+    if place == DraftPlace::LaidBy && !LaidBy::of(layout, server, domain).check_live_drafts_dir()? {
         return Ok(false);
     }
 
@@ -1435,22 +1530,24 @@ pub fn delete_unreadable_draft(
 }
 
 impl Files {
-    /// Every damaged live draft (`.json`) and set-aside copy (`.copy`) keeper holds for this
+    /// Scan every damaged live draft (`.json`) and set-aside copy (`.copy`) keeper holds for this
     /// domain, enriched with `drive` and `path` whenever a draft can be matched to an entry in
-    /// the domain's replica or local store. `.copy` files never resolve to a single file and
-    /// name only the domain.
+    /// the domain's replica or local store, and reporting `incomplete == true` when any candidate
+    /// draft or folder could not be opened or read.
     ///
-    /// Restricted (`self.lesser`) handles always fail closed (`Ok(Vec::new())`) because unreadable
-    /// draft bytes may hold `#private` words added before truncation.
+    /// Restricted (`self.lesser`) handles always fail closed (`Ok(UnreadableScan::default())`)
+    /// because unreadable draft bytes or inaccessible files may hold `#private` words.
     ///
     /// # Errors
     ///
-    /// Returns [`FilesError::Storage`] if the live-drafts folder cannot be inspected safely.
-    pub fn unreadable_drafts(&self) -> Result<Vec<UnreadableDraftVm>, FilesError> {
+    /// Returns [`FilesError::Storage`] if the live-drafts folder cannot be inspected safely and
+    /// no readable damaged drafts were collected.
+    pub fn unreadable_drafts_scan(&self) -> Result<UnreadableScan, FilesError> {
         if self.lesser {
-            return Ok(Vec::new());
+            return Ok(UnreadableScan::default());
         }
-        let mut items = inventory_in(&self.layout, &self.at.server, &self.at.domain)?;
+        let scan = inventory_scan_in(&self.layout, &self.at.server, &self.at.domain)?;
+        let mut items = scan.items;
         let needs_hash_lookup = items.iter().any(|item| {
             item.kind == UnreadableDraftKind::Draft
                 && item.entry_id.is_none()
@@ -1486,7 +1583,25 @@ impl Files {
             let b_copy = matches!(b.kind, UnreadableDraftKind::Copy);
             (a_copy, &a.drive, &a.path, &a.id).cmp(&(b_copy, &b.drive, &b.path, &b.id))
         });
-        Ok(items)
+        Ok(UnreadableScan {
+            items,
+            incomplete: scan.incomplete,
+        })
+    }
+
+    /// Every damaged live draft (`.json`) and set-aside copy (`.copy`) keeper holds for this
+    /// domain, enriched with `drive` and `path` whenever a draft can be matched to an entry in
+    /// the domain's replica or local store. `.copy` files never resolve to a single file and
+    /// name only the domain.
+    ///
+    /// Restricted (`self.lesser`) handles always fail closed (`Ok(Vec::new())`) because unreadable
+    /// draft bytes may hold `#private` words added before truncation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if the live-drafts folder cannot be inspected safely.
+    pub fn unreadable_drafts(&self) -> Result<Vec<UnreadableDraftVm>, FilesError> {
+        self.unreadable_drafts_scan().map(|scan| scan.items)
     }
 
     /// Damaged `.json` live drafts matching `entry_id` on this device, enriched with `(drive, path)`.
@@ -2344,5 +2459,211 @@ mod tests {
             .expect("empty sync_view succeeds");
         assert!(empty_view.drives.is_empty());
         assert_eq!(empty_view.error.as_deref(), Some(UNREADABLE_SCAN_WARNING));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn individual_inaccessible_draft_preserves_other_drafts_and_warns_on_sync_view() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+
+        struct OpenTexts;
+        impl keeper_private::Texts for OpenTexts {
+            fn here(&self, _at: keeper_private::At<'_>, _c: &str, _m: u64) -> Option<Vec<u8>> {
+                Some(b"public note\n".to_vec())
+            }
+            fn fetch(
+                &self,
+                _at: keeper_private::At<'_>,
+                _c: &str,
+                _s: u64,
+                _m: u64,
+            ) -> Option<Vec<u8>> {
+                Some(b"public note\n".to_vec())
+            }
+        }
+
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+
+        let (_dir, layout, _server, _replica, files, entry_id) = setup_files();
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("mkdir live-drafts");
+
+        // 1. A readable truncated draft beside an inaccessible (chmod 000) draft.
+        let damaged_name = format!(
+            "{}-{}.json",
+            sha256_hex(entry_id.as_bytes()),
+            ulid::Ulid::new()
+        );
+        let damaged_path = drafts_dir.join(&damaged_name);
+        let full = valid_draft_json(&entry_id, "unsent words beside locked draft");
+        std::fs::write(&damaged_path, &full[..full.len() / 2]).expect("write truncated draft");
+
+        let locked_name = format!("locked-{}.json", ulid::Ulid::new());
+        let locked_path = drafts_dir.join(&locked_name);
+        std::fs::write(&locked_path, b"{\"text\":\"cannot read").expect("write locked draft");
+        std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 locked draft");
+        let _restore_locked = RestoreMode {
+            path: locked_path,
+            mode: 0o600,
+        };
+
+        // Both the readable damaged draft AND `incomplete == true` are preserved.
+        let scan = files
+            .unreadable_drafts_scan()
+            .expect("scan preserves readable drafts");
+        assert!(
+            scan.incomplete,
+            "EACCES on an individual draft must mark the scan incomplete"
+        );
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0].id, damaged_name);
+        assert_eq!(scan.items[0].drive.as_deref(), Some("notes"));
+        assert_eq!(scan.items[0].path.as_deref(), Some("diary.md"));
+
+        let card = files.drive_card("notes").expect("drive_card");
+        assert_eq!(card.unreadable_drafts.len(), 1);
+        assert_eq!(card.unreadable_drafts[0].id, damaged_name);
+        assert!(
+            card.warning
+                .as_deref()
+                .is_some_and(|w| w.contains(UNREADABLE_SCAN_WARNING)),
+            "drive_card must attach scan warning on individual draft EACCES: {:?}",
+            card.warning
+        );
+
+        let view = files
+            .sync_view("Alpha", None, LinkFacts::not_held(), &|_| None)
+            .expect("sync_view");
+        assert_eq!(view.drives.len(), 1);
+        assert_eq!(view.drives[0].card.unreadable_drafts.len(), 1);
+        assert_eq!(view.drives[0].card.unreadable_drafts[0].id, damaged_name);
+        assert!(
+            view.drives[0]
+                .card
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains(UNREADABLE_SCAN_WARNING)),
+            "sync_view drive card must attach scan warning: {:?}",
+            view.drives[0].card.warning
+        );
+
+        // Restricted (`lesser`) handles still fail closed and never leak the inaccessible file.
+        let door = keeper_private::Door::new(None, Arc::new(OpenTexts));
+        let limited = files.view_behind(&door);
+        let limited_scan = limited.unreadable_drafts_scan().expect("lesser scan");
+        assert!(limited_scan.items.is_empty());
+        assert!(!limited_scan.incomplete);
+        let limited_card = limited.drive_card("notes").expect("lesser drive_card");
+        assert!(limited_card.unreadable_drafts.is_empty());
+        assert!(
+            limited_card
+                .warning
+                .as_deref()
+                .is_none_or(|w| !w.contains(UNREADABLE_SCAN_WARNING)),
+            "lesser drive_card must not leak inaccessible draft warning: {:?}",
+            limited_card.warning
+        );
+
+        // 2. When ONLY the chmod 000 draft remains, unreadable_drafts is empty while card.warning
+        //    still carries UNREADABLE_SCAN_WARNING so Sync never reports "Up to date".
+        std::fs::remove_file(&damaged_path).expect("remove readable damaged draft");
+        let only_locked = files
+            .unreadable_drafts_scan()
+            .expect("scan with only locked draft");
+        assert!(only_locked.items.is_empty());
+        assert!(only_locked.incomplete);
+
+        let only_locked_view = files
+            .sync_view("Alpha", None, LinkFacts::not_held(), &|_| None)
+            .expect("sync_view with only locked draft");
+        assert_eq!(only_locked_view.drives.len(), 1);
+        assert!(only_locked_view.drives[0].card.unreadable_drafts.is_empty());
+        assert!(
+            only_locked_view.drives[0]
+                .card
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains(UNREADABLE_SCAN_WARNING)),
+            "only-locked draft must still warn on sync_view: {:?}",
+            only_locked_view.drives[0].card.warning
+        );
+
+        // 3. Domain with NO drives and ONLY a chmod 000 `.copy` file surfaces
+        //    UNREADABLE_SCAN_WARNING in `domain.error`.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let empty_layout = Layout::under(&empty_dir.path().join("state"));
+        let empty_server = FilesServer::new(DOMAIN);
+        let empty_replica =
+            FilesReplica::new(Arc::clone(&empty_server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(DOMAIN, "ana", "ana.1") {
+            empty_replica.subscribe(unit).expect("subscribe");
+        }
+        empty_replica.pull();
+        let empty_files = Files::new(SERVER, empty_replica.source(DOMAIN), None, &empty_layout)
+            .expect("open empty files");
+        empty_files.subscribe_drives().expect("drives");
+        empty_replica.pull();
+        let empty_drafts = empty_layout.live_drafts_dir();
+        std::fs::create_dir_all(&empty_drafts).expect("mkdir empty drafts");
+        let locked_copy = empty_drafts.join(format!("{}.copy", ulid::Ulid::new()));
+        std::fs::write(&locked_copy, b"locked copy bytes").expect("write locked copy");
+        std::fs::set_permissions(&locked_copy, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 locked copy");
+        let _restore_empty_copy = RestoreMode {
+            path: locked_copy,
+            mode: 0o600,
+        };
+
+        let empty_view = empty_files
+            .sync_view("Alpha", None, LinkFacts::not_held(), &|_| None)
+            .expect("empty sync_view succeeds");
+        assert!(empty_view.drives.is_empty());
+        assert!(empty_view.unreadable_drafts.is_empty());
+        assert_eq!(empty_view.error.as_deref(), Some(UNREADABLE_SCAN_WARNING));
+
+        // 4. An unreadable `laid-by/<hash>/live-drafts/` folder returns `Err` when no active
+        //    drafts exist, and preserves readable active drafts with `incomplete == true` when
+        //    active drafts are present.
+        let laid_dir = tempfile::tempdir().expect("tempdir");
+        let laid_layout = Layout::under(&laid_dir.path().join("state"));
+        let laid = LaidBy::of(&laid_layout, SERVER, DOMAIN);
+        let laid_drafts = laid.live_drafts_dir();
+        std::fs::create_dir_all(&laid_drafts).expect("mkdir laid drafts");
+        std::fs::set_permissions(&laid_drafts, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 laid drafts");
+        let _restore_laid = RestoreMode {
+            path: laid_drafts,
+            mode: 0o700,
+        };
+        assert!(matches!(
+            inventory_scan_in(&laid_layout, SERVER, DOMAIN),
+            Err(FilesError::Storage(_))
+        ));
+
+        let active_drafts = laid_layout.live_drafts_dir();
+        std::fs::create_dir_all(&active_drafts).expect("mkdir active drafts");
+        std::fs::write(active_drafts.join("active-cut.json"), b"{\"text\":\"kept")
+            .expect("write active damaged draft");
+        let mixed = inventory_scan_in(&laid_layout, SERVER, DOMAIN)
+            .expect("active damaged draft preserved when laid-by fails");
+        assert!(mixed.incomplete);
+        assert_eq!(mixed.items.len(), 1);
+        assert_eq!(mixed.items[0].id, "active-cut.json");
     }
 }
