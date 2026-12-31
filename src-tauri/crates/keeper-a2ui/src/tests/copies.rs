@@ -168,6 +168,100 @@ fn the_step_from_schema_8_leaves_its_own_copy_without_typed_text() {
     );
 }
 
+/// Story 3.3 walk (step 7): stepping schema 8 -> 9 leaves `a2ui.db.v8` without typed
+/// text or v9 columns, and putting `a2ui.db.v8` back while no keeper runs restores
+/// schema 8 cleanly without post-upgrade panels, ready to step cleanly again.
+#[test]
+fn the_step_from_schema_8_to_9_can_be_rolled_back_with_its_copy() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock");
+    let clock = ManualClock::at(u64::try_from(now.as_millis()).expect("ms"));
+    let dir = of_schema(8, &clock);
+    let (db, copy) = (file(dir.path(), "a2ui.db"), file(dir.path(), "a2ui.db.v8"));
+    let conn = Connection::open(&db).expect("conn");
+    conn.execute(
+        "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, updated_at_ms) \
+         SELECT surface_id, 'https://hq.example', 'reader_a', '{\"/draft/a\":\"typed by hand\"}', 28, 1 \
+         FROM surface WHERE surface_id = 'orders'",
+        [],
+    )
+    .expect("typed");
+    drop(conn);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).expect("0o600");
+    }
+
+    let has_column = |path: &Path, table: &str, col: &str| -> bool {
+        let conn = Connection::open(path).expect("conn");
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("pragma");
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(1))
+            .expect("rows")
+            .map(|r| r.expect("name"))
+            .collect();
+        names.iter().any(|name| name == col)
+    };
+    let typed_count = |path: &Path| -> i64 {
+        Connection::open(path)
+            .and_then(|conn| conn.query_row("SELECT COUNT(*) FROM typed", [], |r| r.get(0)))
+            .expect("typed count")
+    };
+
+    // Upgrade 8 -> 9.
+    let store = open(dir.path(), &clock);
+    assert_eq!(schema(&copy), 8);
+    assert!(schema(&db) >= 9);
+    assert!(!file(dir.path(), "a2ui.db.v8.part").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&copy).expect("copy").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert!(!has_column(&copy, "surface", "origin"));
+    assert!(!has_column(&copy, "surface", "saved_origin"));
+    assert!(has_column(&db, "surface", "origin"));
+    assert!(has_column(&db, "surface", "saved_origin"));
+    assert_eq!(typed_count(&copy), 0);
+    assert_eq!(typed_count(&db), 1);
+
+    // Draw something after the upgrade, then stop.
+    draw(&store, "after_step", "Drawn at schema 9");
+    assert_eq!(title(&store, "after_step"), json!("Drawn at schema 9"));
+    drop(store);
+
+    // Way back while no keeper runs: remove v9 db + WAL/SHM and put `a2ui.db.v8` back.
+    for name in ["a2ui.db", "a2ui.db-wal", "a2ui.db-shm"] {
+        let _ = std::fs::remove_file(file(dir.path(), name));
+    }
+    std::fs::rename(&copy, &db).expect("put v8 back");
+    assert_eq!(schema(&db), 8);
+    assert!(!has_column(&db, "surface", "origin"));
+    assert!(!has_column(&db, "surface", "saved_origin"));
+    assert_eq!(typed_count(&db), 0);
+
+    // Reopen on the newer keeper: steps cleanly again, keeps pre-step panels, drops post-step.
+    let store = open(dir.path(), &clock);
+    assert_eq!(schema(&copy), 8);
+    assert!(schema(&db) >= 9);
+    assert_eq!(title(&store, "orders"), json!("Three orders"));
+    assert_eq!(kept(&store).len(), 1);
+    let gone = store.state_get(
+        Caller::Person,
+        StateGetInput {
+            surface_id: "after_step".to_owned(),
+            owner_token: None,
+            path: None,
+        },
+    );
+    assert!(gone.is_err(), "panel drawn after v8->v9 must be absent");
+}
+
 /// A keeper that was killed leaves its last changes in the log alone.
 #[test]
 fn what_lies_in_the_log_yet_is_in_the_copy() {

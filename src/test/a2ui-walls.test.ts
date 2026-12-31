@@ -671,3 +671,92 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     ]);
   });
 });
+
+describe("D-118 / D-125: every cookie and browser storage key of saved panels is listed", () => {
+  const LISTED_A2UI_COOKIES = ["keeper_a2ui_nodes_owed", "keeper_a2ui_save_place"];
+
+  function scanStorage(files: ReadonlyMap<string, string>) {
+    const cookies = new Set<string>();
+    const directStorage: string[] = [];
+    const collectCookie = (value: string) => {
+      for (const found of value.matchAll(/\b(keeper_a2ui_[a-z0-9_]+)/g)) {
+        if (found[1] !== undefined) cookies.add(found[1]);
+      }
+    };
+    for (const [file, text] of files) {
+      if (!walled(file)) continue;
+      const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+      let touchesDirect = false;
+      const visit = (node: ts.Node) => {
+        if (
+          ts.isStringLiteralLike(node) ||
+          ts.isTemplateHead(node) ||
+          ts.isTemplateMiddle(node) ||
+          ts.isTemplateTail(node)
+        ) {
+          collectCookie(node.text);
+        }
+        if (
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "writeCookie" &&
+          node.arguments[0] !== undefined
+        ) {
+          const arg = node.arguments[0];
+          const head = ts.isStringLiteralLike(arg)
+            ? arg.text
+            : ts.isTemplateExpression(arg)
+              ? arg.head.text
+              : null;
+          const match = head?.match(/^([a-z][a-z0-9_]*)=/);
+          if (match?.[1] !== undefined) cookies.add(match[1]);
+        }
+        if (
+          ts.isPropertyAccessExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "document" &&
+          node.name.text === "cookie"
+        ) {
+          touchesDirect = true;
+        }
+        if (
+          ts.isIdentifier(node) &&
+          (node.text === "localStorage" || node.text === "sessionStorage") &&
+          !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+        ) {
+          touchesDirect = true;
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      if (touchesDirect) directStorage.push(file);
+    }
+    return { cookies: [...cookies].sort(), directStorage };
+  }
+
+  it("declares only the listed keeper_a2ui_* cookies and never touches document.cookie or Web Storage directly", () => {
+    const { cookies, directStorage } = scanStorage(tree());
+    expect(cookies).toEqual(LISTED_A2UI_COOKIES);
+    expect(directStorage).toEqual([]);
+  });
+
+  it("catches an unlisted cookie (quoted, template literal, or arbitrary writeCookie) and direct Web Storage", () => {
+    const extraTemplate = withFile(
+      "src/lib/stores/a2ui/extra.ts",
+      `export const k = \`keeper_a2ui_extra=\${1}\`;\n`,
+    );
+    expect(scanStorage(extraTemplate).cookies).toContain("keeper_a2ui_extra");
+
+    const otherCookie = withFile(
+      "src/lib/stores/a2ui/other.ts",
+      'writeCookie("other_key=1; path=/");\n',
+    );
+    expect(scanStorage(otherCookie).cookies).toContain("other_key");
+
+    const direct = withFile(
+      "src/lib/stores/a2ui/direct.ts",
+      'export const x = localStorage.getItem("k");\n',
+    );
+    expect(scanStorage(direct).directStorage).toEqual(["src/lib/stores/a2ui/direct.ts"]);
+  });
+});

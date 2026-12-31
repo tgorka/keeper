@@ -277,6 +277,24 @@ before a stone or a row could be seen, presses nothing that came under the point
   Inspector moved its row. Closed, the Inspector stays closed until you press a file again; the arrow keys and Enter open
   none, and a folder is entered. While you have changes in the Inspector, a press on another file leaves them there and says
   to save or cancel first. On a phone with no room for both it stays closed: the row's menu has `Inspect`.
+- **Agent surfaces and saved states.** While an agent on this computer has a panel open, `Agent surfaces` stands in `Places`
+  and on its own wide stone without stealing focus or moving you; panels also stand in the panel strip and map slots. Above
+  every panel sit keeper's own origin line (`T3 says it is …`, `The agent says it is …`, `The saved state says it is …`, or
+  `Not known who drew it`) and bar (`Save state`, `Saved states`, `Dismiss`). Unsent text you type into a panel's fields stays
+  on this device under your signed-in account and comes back after redraws and restarts. `Save state` writes an immutable
+  `*.panel.json` file and a `*.panel.md` panel page under `files/panels/<folder>/` (and graph nodes marked as outside content
+  where the drive has a graph): your own drive is proposed first, a drive others read is never proposed and is asked again if
+  its readers change, and `This device only` keeps the state locally for up to 30 days. You choose whether to `Include what I
+  typed` and whether to `Keep from agents` (tags the file `private`). `Saved states` lists every saved file and local copy with
+  what changed since the one before it; opening one previews it read-only beside its value differences and offers `Restore
+  beside` (a new copy no agent hears), `Restore here` (replaces the live panel, keeps its previous state for `Undo`, and alerts
+  the agent), `Rename…`, `Delete` / `Delete…` (with `Undo` on a drive), and `Ask about this…` once its node stands on the map.
+  Dismissing or an agent deleting a panel keeps its last state on this device for up to 30 days: press `Undo` right away or run
+  **Show Saved States of Agent Surfaces** from the command palette (`>` in search) to inspect and restore any panel later. When
+  an agent asks you to save a panel (`a2ui.save_ask`), one quiet line appears with `Save…` and `Not now` (which silences asks
+  for that panel id while keeper runs); any name the agent suggests stands beside `State name` with `Use this name` and never
+  fills the field by itself ([D-125](decisions/D-125-a-panels-state-is-saved-as-a-file-and-restored-beside.md),
+  [local-api.md](local-api.md#who-can-reach-the-socket)).
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
 - **The map says more as you come closer.** A stone says in a sentence what it is. An opened stone says what is in it, a
@@ -637,8 +655,10 @@ properties, and so is every module on the web page and in a node's own window, w
 ### A place that draws its own face
 
 What data cannot say, a place draws: `PlaceFace.draw` loads a component, and the stone asks for it when somebody stands there
-([D-122](decisions/D-122-a-place-may-draw-its-own-face-and-a-conversation-is-one.md)). The conversation of the companion is the one that does
-(`src/lib/places/conversation.tsx`, drawn by `src/components/agents-inside/stone-face.tsx`).
+([D-122](decisions/D-122-a-place-may-draw-its-own-face-and-a-conversation-is-one.md)). The conversation of the companion
+(`src/lib/places/conversation.tsx`, drawn by `src/components/agents-inside/stone-face.tsx`) and `Agent surfaces`
+(`src/lib/places/agent-surfaces.tsx`, drawn by `src/components/a2ui/stone-body.tsx`;
+[D-125](decisions/D-125-a-panels-state-is-saved-as-a-file-and-restored-beside.md)) are the two that do.
 
 - It is given its title, its links, an optional quiet `note`, `onTarget`, and which conversation stood there when a step back brings somebody (`kept`, `onKept`). The conversation stone joins its local snapshot to held drives in memory alone while you stand there — showing `Saved in`, `Changed`, `Pull request`, `Names`, `Person` and `Works in` without writing to any drive or graph, asking for inline confirmation before opening a GitHub pull request in your browser, and showing `Some links could not be checked.` quietly when a bound, omitted history or unread drive leaves links unchecked.
 - It puts `data-focus-home` on what has the keyboard when somebody comes, and leaves Escape to the map: that leads off the stone.

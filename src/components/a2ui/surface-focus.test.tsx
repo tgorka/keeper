@@ -4,6 +4,7 @@
  */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { keepScroll } from "@/components/a2ui/field-focus";
 import { A2uiSurfaceHost } from "@/components/a2ui/surface-host";
 import { resetA2uiAppForTest } from "@/lib/stores/a2ui-app";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
@@ -180,6 +181,202 @@ describe("a redraw while a person types", () => {
     await draw(drawing(NOTE, TICK), { catalogId: A2UI_GRAPH_CATALOG_ID });
     expect(field()).toHaveFocus();
     expect(field().selectionStart).toBe(1);
+  });
+
+  /** Simulates WebKit zeroing `[data-a2ui-drawing]`'s scroll whenever a redraw empties its child box. */
+  function clampScrollOnEmpty(box: HTMLElement) {
+    const watch = new MutationObserver(() => {
+      if (box.firstElementChild?.firstElementChild === null) {
+        box.scrollTop = 0;
+        box.scrollLeft = 0;
+      }
+    });
+    watch.observe(box, { childList: true, subtree: true });
+    // Also intercept synchronous removal inside React's commit, as WebKit clamps before observers run.
+    const place = box.firstElementChild as HTMLElement;
+    const origRemove = place.removeChild.bind(place);
+    place.removeChild = (<T extends Node>(child: T): T => {
+      const removed = origRemove(child);
+      if (place.firstElementChild === null) {
+        box.scrollTop = 0;
+        box.scrollLeft = 0;
+      }
+      return removed;
+    }) as typeof place.removeChild;
+    return () => {
+      watch.disconnect();
+      place.removeChild = origRemove;
+    };
+  }
+
+  it("keeps the drawing's scroll across redraws when WebKit zeroes an emptied box (typing and reading)", async () => {
+    await open(drawing(NOTE, SEND));
+    const box = document.querySelector<HTMLElement>("[data-a2ui-drawing]");
+    expect(box).not.toBeNull();
+    if (box === null) return;
+    const stopClamp = clampScrollOnEmpty(box);
+    try {
+      // Typing while scrolled.
+      box.scrollTop = 90;
+      box.scrollLeft = 18;
+      typeIn("mid-edit", 4);
+      for (let i = 0; i < 4; i += 1) {
+        await draw(drawing(NOTE, SEND, { id: `t${i}`, component: "Text", text: `Line ${i}` }));
+      }
+      expect(box.scrollTop).toBe(90);
+      expect(box.scrollLeft).toBe(18);
+      expect(field()).toHaveFocus();
+      expect(field().selectionStart).toBe(4);
+
+      // Reading while scrolled (nothing focused inside the drawing).
+      (document.activeElement as HTMLElement | null)?.blur();
+      box.scrollTop = 140;
+      box.scrollLeft = 12;
+      await draw(drawing(NOTE, TICK));
+      expect(box.scrollTop).toBe(140);
+      expect(box.scrollLeft).toBe(12);
+      expect(document.body).toHaveFocus();
+    } finally {
+      stopClamp();
+    }
+  });
+
+  it("carries a waiting scroll offset across rapid redraws and drops it on user wheel", async () => {
+    await open(drawing(NOTE));
+    const box = document.querySelector<HTMLElement>("[data-a2ui-drawing]");
+    expect(box).not.toBeNull();
+    if (box === null) return;
+
+    // Stub animation frames so slow CI workers never race a 16 ms wall-clock rAF.
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 1;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const id = nextFrame++;
+      frames.set(id, cb);
+      return id;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      frames.delete(id);
+    });
+    const flushFrames = () => {
+      const due = [...frames.entries()];
+      frames.clear();
+      for (const [, cb] of due) cb(16);
+    };
+
+    try {
+      // Clamp scrollTop to 0 until `unlocked` becomes true, simulating a delayed layout height.
+      let unlocked = true;
+      let storedTop = 0;
+      Object.defineProperty(box, "scrollTop", {
+        configurable: true,
+        get: () => storedTop,
+        set: (v: number) => {
+          storedTop = unlocked ? v : 0;
+        },
+      });
+      box.scrollTop = 110;
+      unlocked = false;
+      await draw(drawing(NOTE, TICK));
+      // First redraw could not apply 110 yet; its frame must still be waiting before redraw #2.
+      expect(box.scrollTop).toBe(0);
+      expect(frames.size).toBeGreaterThan(0);
+      await draw(drawing(NOTE, SEND));
+      expect(frames.size).toBeGreaterThan(0);
+      unlocked = true;
+      await act(async () => {
+        flushFrames();
+      });
+      expect(box.scrollTop).toBe(110);
+
+      // User wheel cancels a waiting restore so keeper never fights the person's scroll.
+      box.scrollTop = 130;
+      unlocked = false;
+      await draw(drawing(NOTE, PICK));
+      expect(box.scrollTop).toBe(0);
+      expect(frames.size).toBeGreaterThan(0);
+      fireEvent.wheel(box);
+      unlocked = true;
+      box.scrollTop = 25;
+      await act(async () => {
+        flushFrames();
+      });
+      expect(box.scrollTop).toBe(25);
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it("restores scroll after async repopulation and respects control vs box scroll keys", async () => {
+    await open(drawing(NOTE, SEND));
+    const drawingBox = document.createElement("div");
+    drawingBox.setAttribute("data-a2ui-drawing", "async_scroll");
+    const host = document.createElement("div");
+    const controls = document.createElement("div");
+    const input = document.createElement("input");
+    const btn = document.createElement("button");
+    controls.append(input, btn);
+    drawingBox.append(host, controls);
+    document.body.append(drawingBox);
+
+    const keeper = keepScroll();
+    try {
+      // 1. Empty host repopulated asynchronously via MutationObserver; control keys inside box do NOT cancel it.
+      drawingBox.scrollTop = 85;
+      drawingBox.scrollLeft = 24;
+      const restore = keeper.hold(host);
+      expect(restore).not.toBeNull();
+      host.replaceChildren();
+      drawingBox.scrollTop = 0;
+      drawingBox.scrollLeft = 0;
+      restore?.();
+      expect(drawingBox.scrollTop).toBe(0);
+
+      // Keys on an input or Space on a button bubble to `drawingBox` but must not cancel waiting scroll restore.
+      fireEvent.keyDown(input, { key: " " });
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(btn, { key: " " });
+
+      host.append(document.createElement("p"));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(drawingBox.scrollTop).toBe(85);
+      expect(drawingBox.scrollLeft).toBe(24);
+
+      // 2. Non-control ArrowRight on the box cancels a waiting scroll restore.
+      drawingBox.scrollTop = 95;
+      drawingBox.scrollLeft = 30;
+      const restore2 = keeper.hold(host);
+      host.replaceChildren();
+      drawingBox.scrollTop = 0;
+      drawingBox.scrollLeft = 0;
+      restore2?.();
+      fireEvent.keyDown(drawingBox, { key: "ArrowRight" });
+      host.append(document.createElement("p"));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(drawingBox.scrollTop).toBe(0);
+      expect(drawingBox.scrollLeft).toBe(0);
+
+      // 3. stop() cancels a waiting restore cleanly.
+      drawingBox.scrollTop = 60;
+      const restore3 = keeper.hold(host);
+      host.replaceChildren();
+      drawingBox.scrollTop = 0;
+      restore3?.();
+      keeper.stop();
+      host.append(document.createElement("p"));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(drawingBox.scrollTop).toBe(0);
+    } finally {
+      keeper.stop();
+      drawingBox.remove();
+    }
   });
 });
 

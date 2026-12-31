@@ -142,6 +142,7 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
   const keys = useMemo(() => rows.map(rowKey), [rows]);
   const [moved, setMoved] = useState<string | null>(null);
   const [opened, setOpen] = useState<{ readonly key: string; readonly part: RowPart } | null>(null);
+  const closeLeft = useRef<(() => boolean) | null>(null);
   // Its row may be gone by now.
   const open = opened !== null && keys.includes(opened.key) ? opened : null;
   const wanted = moved ?? at;
@@ -219,15 +220,22 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
   });
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key === "Escape" && open !== null) {
-      // The innermost first: what is open under a row, before the list.
-      event.preventDefault();
-      event.stopPropagation();
-      if (acts.busy) return;
-      setOpen(null);
-      const more = [...(box?.querySelectorAll<HTMLElement>("[data-saved-more]") ?? [])];
-      more.find((one) => one.dataset.savedMore === open.key)?.focus();
-      return;
+    if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+      if (open !== null) {
+        // The innermost first: what is open under a row, before the list.
+        event.preventDefault();
+        event.stopPropagation();
+        if (acts.busy) return;
+        setOpen(null);
+        const more = [...(box?.querySelectorAll<HTMLElement>("[data-saved-more]") ?? [])];
+        more.find((one) => one.dataset.savedMore === open.key)?.focus();
+        return;
+      }
+      if (closeLeft.current?.()) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
     }
     const on = (event.target as HTMLElement).closest<HTMLElement>(
       "[data-saved-row], [data-saved-more]",
@@ -356,7 +364,14 @@ export function SavedList({ states, at, shown, surfaceId, onOpen, say, gate }: S
         </p>
       )}
       {everyPanel && device !== null && device !== "failed" && device.left.length > 0 && (
-        <LeftPanels left={device.left} reload={reload} say={say} gate={gate} box={box} />
+        <LeftPanels
+          left={device.left}
+          reload={reload}
+          say={say}
+          gate={gate}
+          box={box}
+          closeRef={closeLeft}
+        />
       )}
       <p
         role="status"

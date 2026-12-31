@@ -10,9 +10,11 @@ import { ChevronDown, ChevronUp } from "lucide-react";
 import {
   lazy,
   type MouseEvent as ReactMouseEvent,
+  type RefObject,
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -123,10 +125,44 @@ function subjectOf(drives: readonly DriveGroup[]): PanelSubject | null {
  */
 export default function PanelBar(props: PanelBarProps) {
   const who = useSyncExternalStore(onPrincipal, principalNow);
-  return <PanelBarForPerson key={who ?? ""} {...props} />;
+  const barInstance = useId();
+  const previous = useRef(who);
+  const refocusBar = useRef(false);
+  if (previous.current !== who) {
+    previous.current = who;
+    // If focus stood inside this bar instance (buttons, save ask, notice) or its open pane,
+    // keep it on the new bar rather than dropping it to `document.body` on remount.
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    const inBar =
+      active instanceof Element &&
+      active.closest("[data-panel-bar-instance]")?.getAttribute("data-panel-bar-instance") ===
+        barInstance;
+    const inPane = active !== null && (props.stage?.contains(active) ?? false);
+    refocusBar.current = inBar || inPane;
+  }
+  return (
+    <PanelBarForPerson
+      key={who ?? ""}
+      {...props}
+      barInstance={barInstance}
+      refocusBar={refocusBar}
+    />
+  );
 }
 
-function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }: PanelBarProps) {
+function PanelBarForPerson({
+  surfaceId,
+  name,
+  layout,
+  stage,
+  onCover,
+  dismiss,
+  barInstance,
+  refocusBar,
+}: PanelBarProps & {
+  readonly barInstance: string;
+  readonly refocusBar: RefObject<boolean>;
+}) {
   const app = a2uiApp();
   const entry = useA2uiSurfaceEntry(app, surfaceId);
   const [view, setView] = useState<SavedView | null>(null);
@@ -146,10 +182,16 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
   const alive = useRef(false);
   useLayoutEffect(() => {
     alive.current = true;
+    if (refocusBar.current) {
+      refocusBar.current = false;
+      if (document.activeElement === null || document.activeElement === document.body) {
+        bar.current?.focus({ preventScroll: true });
+      }
+    }
     return () => {
       alive.current = false;
     };
-  }, []);
+  }, [refocusBar]);
   useEffect(followPresses, []);
 
   const hasAsk = entry !== null && !entry.unheard && entry.saveAsk !== null;
@@ -249,7 +291,9 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
     const byKeyboard = event.detail === 0;
     const hadAskFocus = askBox.current?.contains(document.activeElement) === true || byKeyboard;
     if (hadAskFocus) {
-      // Move focus off `Save…`/`Not now` before both disable on commit so Chromium/WebKit never blur to body.
+      // Cancel any pending focus return from closing a pane, and move focus off `Save…`/`Not now`
+      // before both disable on commit so Chromium/WebKit never blur to body.
+      cancelAnimationFrame(returning.current);
       bar.current?.focus({ preventScroll: true });
     }
     setClearingAsk(true);
@@ -293,6 +337,8 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
       <fieldset
         ref={bar}
         tabIndex={-1}
+        data-panel-bar={surfaceId}
+        data-panel-bar-instance={barInstance}
         className={cn(
           BAR_CLASS,
           "min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
@@ -351,6 +397,8 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
         <div
           ref={askBox}
           data-save-ask=""
+          data-panel-bar={surfaceId}
+          data-panel-bar-instance={barInstance}
           onFocusCapture={() => {
             askHadFocus.current = true;
           }}
@@ -389,6 +437,7 @@ function PanelBarForPerson({ surfaceId, name, layout, stage, onCover, dismiss }:
       <NoticeLine
         notice={notice}
         gate={gate}
+        barInstance={barInstance}
         onUndone={() =>
           // What was pressed is gone. An open list takes the focus as it is read again; without one its button does.
           requestAnimationFrame(() => {

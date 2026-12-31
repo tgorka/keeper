@@ -65,7 +65,7 @@ export default function SavedPane(props: StatesProps) {
     else onClose();
   }, [view.kind, onView, onClose]);
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
     // Not also the map's or the strip's.
     event.preventDefault();
     event.stopPropagation();

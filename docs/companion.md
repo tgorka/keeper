@@ -405,6 +405,17 @@ is over, and it does not change when your notes do.
 If you gave Claude Code a rule that denies or asks about `mcp__` tools, T3 Code applies it
 to the card's *Open* as well.
 
+**Agent panels from a conversation.** When an agent running in T3 Code draws a panel in keeper
+through `keeper-cli mcp` (with "Let agents on this computer draw panels and show things in keeper"
+switched on in Settings › Agents › Local socket), `T3CODE_THREAD_ID` lets keeper show
+`"T3 says it is …"` above the panel (naming the conversation's title where this window has already
+read it, and never treating it as confirmed). Saving that panel on your own drive records
+`origin.t3_thread` in `*.panel.json` (never on a drive others read), and when that personal drive
+has a graph containing the conversation's file node, links it in the panel page's `sources`;
+`Ask about this…` on a saved state or saved panel starts a new T3 draft with its `keeper://` link
+([local-api.md](local-api.md#who-can-reach-the-socket),
+[D-125](decisions/D-125-a-panels-state-is-saved-as-a-file-and-restored-beside.md)).
+
 ## For maintainers: the card, end to end
 
 ```sh
