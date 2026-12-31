@@ -5533,12 +5533,13 @@ export async function filesUnreadableDrafts(
 
 /**
  * Save the exact raw bytes of one unreadable draft or `.copy` file (`id`) into the person's
- * chosen `destination` folder without deleting the damaged file inside keeper's data.
+ * chosen `destination` folder (desktop) or the app's Documents folder (`null` on mobile, where
+ * iOS also opens the share sheet) without deleting the damaged file inside keeper's data.
  */
 export async function filesUnreadableDraftSave(
   domain: string,
   id: string,
-  destination: string,
+  destination: string | null,
 ): Promise<SavedUnreadableDraftVm> {
   return await invoke<SavedUnreadableDraftVm>("files_unreadable_draft_save", {
     domain,

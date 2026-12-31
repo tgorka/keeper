@@ -351,15 +351,15 @@ impl Files {
         let window = self.source.replica.window_state(&base)?;
         let revoked = self.source.replica.revoked_units(&base)?;
         let queue = queue_vm(&self.pending()?);
-        let mut all_unreadable = match self.unreadable_drafts() {
-            Ok(items) => items,
+        let (mut all_unreadable, scan_failed) = match self.unreadable_drafts() {
+            Ok(items) => (items, false),
             Err(error) => {
                 tracing::warn!(
                     %error,
                     domain = %self.at.domain,
                     "files: unreadable drafts could not be scanned for sync view"
                 );
-                Vec::new()
+                (Vec::new(), true)
             }
         };
         let mut out = Vec::with_capacity(drives.len());
@@ -441,10 +441,19 @@ impl Files {
                     }
                 }
             };
+            if scan_failed {
+                card.warning = crate::unreadable_drafts::append_warning(
+                    card.warning,
+                    crate::unreadable_drafts::UNREADABLE_SCAN_WARNING,
+                );
+            }
             out.push(drive_vm(card, is_arriving));
         }
         let mut vm = domain_vm(&self.at.domain, display_name, writes, link, None);
         vm.no_drive = out.is_empty().then(|| DOMAIN_NO_DRIVE_SENTENCE.to_owned());
+        if scan_failed && out.is_empty() && vm.error.is_none() {
+            vm.error = Some(crate::unreadable_drafts::UNREADABLE_SCAN_WARNING.to_owned());
+        }
         vm.queue = queue;
         vm.drives = out;
         vm.unreadable_drafts = all_unreadable;

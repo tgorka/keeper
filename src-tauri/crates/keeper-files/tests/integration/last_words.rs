@@ -731,9 +731,18 @@ fn words_that_cannot_be_kept_are_told_on_the_drives_card() {
     let (source, token) = typed_in_a_drive(&drive);
     let folder = drive.state.path().join("live-drafts");
     let _ = std::fs::remove_dir_all(&folder);
-    std::fs::write(&folder, b"in the way").expect("blocked");
     let warning = || drive.files.drive_card(DRIVE).expect("a card").warning;
     assert_eq!(warning(), None);
+    std::fs::write(&folder, b"in the way").expect("blocked");
+    let before_look = warning().expect("blocked live-drafts is reported on the card");
+    assert!(
+        before_look.contains("keeper could not check its unsent live drafts here."),
+        "{before_look}"
+    );
+    assert!(
+        !before_look.contains("notes/day.page.html"),
+        "{before_look}"
+    );
     assert_eq!(look_at(&drive, &source), 0);
     let said = warning().expect("it is said");
     assert!(said.contains("notes/day.page.html"), "{said}");

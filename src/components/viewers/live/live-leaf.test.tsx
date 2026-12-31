@@ -30,6 +30,7 @@ import {
   filesUnreadableDrafts,
 } from "@/lib/ipc/client";
 import { holdFile, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import {
   leafEntryId,
@@ -100,6 +101,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
   resetCoreClientForTest();
 });
 
@@ -1094,6 +1096,10 @@ describe("LeafViewer live co-editing integration", () => {
   });
 
   it("shows a non-blocking banner when opening a live file with an unreadable draft, lets the person save it as is, and deletes it only on confirmation", async () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, revealInFileManager: true },
+      hydrated: true,
+    });
     const entryId = leafEntryId("f-2026-0");
     const damaged = {
       id: `${"0123456789abcdef".repeat(4)}-cut.json`,

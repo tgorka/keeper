@@ -13639,10 +13639,11 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_sync_reveal: (): null => null,
   files_unreadable_drafts: (): UnreadableDraftVm[] => [],
   files_unreadable_draft_save: (payload): SavedUnreadableDraftVm => {
-    const dest = String(payload.destination ?? "");
+    const rawDest = payload.destination;
+    const dest = typeof rawDest === "string" && rawDest.length > 0 ? rawDest : null;
     const fileName = "saved-unreadable-draft.txt";
     return {
-      path: dest ? `${dest}/${fileName}` : fileName,
+      path: dest !== null ? `${dest}/${fileName}` : `Documents/Unreadable drafts/${fileName}`,
       fileName,
       byteLen: 0,
       sentence: `Saved as ${fileName} (0 B). The copy in keeper stays until you delete it.`,

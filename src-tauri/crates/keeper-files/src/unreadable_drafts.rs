@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -48,8 +48,34 @@ pub const UNREADABLE_COPY_DOMAIN_SENTENCE: &str =
     "keeper holds a copy set aside in this domain that it cannot read. Its name does not say \
      which file it came from; you can save it as it is and delete it when you no longer need it.";
 
-/// Maximum number of bytes read or exported from one damaged draft/copy (32 MiB; real drafts are
-/// bounded well under this by the 512 KiB text and 4 MiB CRDT limits).
+/// Plain-English sentence when a file in `live-drafts/` exceeds the size keeper will read into
+/// memory to parse as a live draft; keeper surfaces it so the person can save a copy verbatim
+/// and refuses to delete it automatically because it could not be verified as damaged.
+pub const UNREADABLE_TOO_LARGE_SENTENCE: &str =
+    "keeper kept a file here that is too large to check safely. Save a copy as is to inspect it; \
+     keeper will not delete it automatically.";
+
+/// Plain-English warning attached to a drive card (or empty domain sync view) when `live-drafts/`
+/// cannot be scanned so Sync never reports "Up to date" while unreadable drafts could not be
+/// checked.
+pub(crate) const UNREADABLE_SCAN_WARNING: &str =
+    "keeper could not check its unsent live drafts here.";
+
+/// Append `extra` onto an optional card warning, separated by a single space when an earlier
+/// warning is already present, without duplicating `extra` if it is already included.
+pub(crate) fn append_warning(existing: Option<String>, extra: &str) -> Option<String> {
+    match existing {
+        None => Some(extra.to_owned()),
+        Some(current) if current.trim().is_empty() => Some(extra.to_owned()),
+        Some(current) if current.contains(extra) => Some(current),
+        Some(current) => Some(format!("{current} {extra}")),
+    }
+}
+
+/// Maximum number of bytes read into memory to parse a draft/copy (32 MiB; real drafts are
+/// bounded well under this by the 512 KiB text and 4 MiB CRDT limits). Files larger than this are
+/// classified as [`FileCheck::TooLarge`]: refused by delete (never unlinked unverified) and
+/// exported verbatim by streaming.
 const MAX_UNREADABLE_DRAFT_BYTES: u64 = 32 * 1024 * 1024;
 /// Prefix scanned for best-effort JSON metadata (`entry_id`, `domain`) inside a truncated draft.
 const PREFIX_SCAN_BYTES: usize = 4096;
@@ -308,19 +334,91 @@ fn matches_entry_hash(file_name: &str, entry_hex: &str, actor_hex: Option<&str>)
     prefix == entry_hex || actor_hex.is_some_and(|actor_hex| prefix == actor_hex)
 }
 
-struct DamagedFile {
-    byte_len: u64,
-    bytes: Vec<u8>,
-}
-
 enum FileCheck {
     Missing,
     NotRegularOrSealed,
     Valid,
-    Damaged(DamagedFile),
+    Damaged {
+        byte_len: u64,
+        prefix: Vec<u8>,
+    },
+    /// Exceeded the maximum byte size keeper will read into memory to parse as a `LiveDraft`.
+    /// Never treated as verified-damaged (refused by delete) and still exportable verbatim by
+    /// streaming.
+    TooLarge {
+        byte_len: u64,
+        prefix: Vec<u8>,
+    },
     /// Could not open or read (for example `chmod 000` / `EACCES`): never assume damaged and never
     /// delete.
     UnreadableIo(std::io::Error),
+}
+
+struct CheckedFile {
+    check: FileCheck,
+    file: Option<std::fs::File>,
+    #[cfg(unix)]
+    stat: Option<rustix::fs::Stat>,
+}
+
+fn inspect_open_file(
+    file: &mut std::fs::File,
+    stat_byte_len: u64,
+    max_verify_bytes: u64,
+) -> FileCheck {
+    if stat_byte_len > max_verify_bytes {
+        let mut prefix = Vec::new();
+        if let Err(error) = file
+            .by_ref()
+            .take(u64::try_from(PREFIX_SCAN_BYTES).unwrap_or(4096))
+            .read_to_end(&mut prefix)
+        {
+            return FileCheck::UnreadableIo(error);
+        }
+        return FileCheck::TooLarge {
+            byte_len: stat_byte_len,
+            prefix,
+        };
+    }
+    let mut bytes = Vec::new();
+    let read_limit = max_verify_bytes.saturating_add(1);
+    if let Err(error) = file.by_ref().take(read_limit).read_to_end(&mut bytes) {
+        return FileCheck::UnreadableIo(error);
+    }
+    let read_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read_len > max_verify_bytes {
+        let prefix = bytes[..bytes.len().min(PREFIX_SCAN_BYTES)].to_vec();
+        return FileCheck::TooLarge {
+            byte_len: stat_byte_len.max(read_len),
+            prefix,
+        };
+    }
+    if is_valid_live_draft(&bytes) {
+        return FileCheck::Valid;
+    }
+    let prefix = bytes[..bytes.len().min(PREFIX_SCAN_BYTES)].to_vec();
+    FileCheck::Damaged {
+        byte_len: read_len,
+        prefix,
+    }
+}
+
+fn copy_from_start(source: &mut std::fs::File, dest: &mut std::fs::File) -> std::io::Result<u64> {
+    source.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = match source.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        dest.write_all(&buf[..read])?;
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+    }
+    dest.sync_all()?;
+    Ok(total)
 }
 
 #[cfg(unix)]
@@ -386,24 +484,29 @@ fn check_file_in_dir(
     dir_fd: &std::os::fd::OwnedFd,
     file_name: &str,
     check_sealed: bool,
-    keep_all_bytes: bool,
-) -> (FileCheck, Option<rustix::fs::Stat>) {
+) -> CheckedFile {
     use rustix::fs::{fstat, openat, statat, AtFlags, FileType, Mode, OFlags};
     use rustix::io::Errno;
 
+    let none = |check| CheckedFile {
+        check,
+        file: None,
+        stat: None,
+    };
+
     if check_sealed {
         match has_sealed_companion_in(dir_fd, OsStr::new(file_name)) {
-            Ok(true) | Err(_) => return (FileCheck::NotRegularOrSealed, None),
+            Ok(true) | Err(_) => return none(FileCheck::NotRegularOrSealed),
             Ok(false) => {}
         }
     }
     let lstat = match statat(dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
-        Err(Errno::NOENT) => return (FileCheck::Missing, None),
-        Err(errno) => return (FileCheck::UnreadableIo(std::io::Error::from(errno)), None),
+        Err(Errno::NOENT) => return none(FileCheck::Missing),
+        Err(errno) => return none(FileCheck::UnreadableIo(std::io::Error::from(errno))),
     };
     if FileType::from_raw_mode(lstat.st_mode) != FileType::RegularFile {
-        return (FileCheck::NotRegularOrSealed, None);
+        return none(FileCheck::NotRegularOrSealed);
     }
     let fd = match openat(
         dir_fd,
@@ -412,103 +515,69 @@ fn check_file_in_dir(
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(Errno::NOENT) => return (FileCheck::Missing, None),
-        Err(errno) => return (FileCheck::UnreadableIo(std::io::Error::from(errno)), None),
+        Err(Errno::NOENT) => return none(FileCheck::Missing),
+        Err(errno) => return none(FileCheck::UnreadableIo(std::io::Error::from(errno))),
     };
     let fst = match fstat(&fd) {
         Ok(st) => st,
-        Err(errno) => return (FileCheck::UnreadableIo(std::io::Error::from(errno)), None),
+        Err(errno) => return none(FileCheck::UnreadableIo(std::io::Error::from(errno))),
     };
     if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile
         || fst.st_dev != lstat.st_dev
         || fst.st_ino != lstat.st_ino
     {
-        return (FileCheck::NotRegularOrSealed, None);
+        return none(FileCheck::NotRegularOrSealed);
     }
     let byte_len = u64::try_from(fst.st_size).unwrap_or_default();
     let mut file = std::fs::File::from(fd);
-    let mut bytes = Vec::new();
-    let read_limit = MAX_UNREADABLE_DRAFT_BYTES.saturating_add(1);
-    if let Err(error) = (&mut file).take(read_limit).read_to_end(&mut bytes) {
-        return (FileCheck::UnreadableIo(error), Some(fst));
+    let check = inspect_open_file(&mut file, byte_len, MAX_UNREADABLE_DRAFT_BYTES);
+    CheckedFile {
+        check,
+        file: Some(file),
+        stat: Some(fst),
     }
-    let over_limit = u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_UNREADABLE_DRAFT_BYTES;
-    if !over_limit && is_valid_live_draft(&bytes) {
-        return (FileCheck::Valid, Some(fst));
-    }
-    let actual_len = if over_limit {
-        byte_len.max(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-    } else {
-        u64::try_from(bytes.len()).unwrap_or(byte_len)
-    };
-    if !keep_all_bytes {
-        bytes.truncate(PREFIX_SCAN_BYTES);
-    }
-    (
-        FileCheck::Damaged(DamagedFile {
-            byte_len: actual_len,
-            bytes,
-        }),
-        Some(fst),
-    )
 }
 
 #[cfg(not(unix))]
-fn check_file_in_dir(
-    dir: &Path,
-    file_name: &str,
-    check_sealed: bool,
-    keep_all_bytes: bool,
-) -> FileCheck {
+fn check_file_in_dir(dir: &Path, file_name: &str, check_sealed: bool) -> CheckedFile {
+    let none = |check| CheckedFile { check, file: None };
+
     if check_sealed {
         match has_sealed_companion_at(dir, file_name) {
-            Ok(true) | Err(_) => return FileCheck::NotRegularOrSealed,
+            Ok(true) | Err(_) => return none(FileCheck::NotRegularOrSealed),
             Ok(false) => {}
         }
     }
     let path = dir.join(file_name);
     let lmeta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return FileCheck::Missing,
-        Err(error) => return FileCheck::UnreadableIo(error),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return none(FileCheck::Missing);
+        }
+        Err(error) => return none(FileCheck::UnreadableIo(error)),
     };
     if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-        return FileCheck::NotRegularOrSealed;
+        return none(FileCheck::NotRegularOrSealed);
     }
     let mut file = match std::fs::OpenOptions::new().read(true).open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return FileCheck::Missing,
-        Err(error) => return FileCheck::UnreadableIo(error),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return none(FileCheck::Missing);
+        }
+        Err(error) => return none(FileCheck::UnreadableIo(error)),
     };
     let fmeta = match file.metadata() {
         Ok(meta) => meta,
-        Err(error) => return FileCheck::UnreadableIo(error),
+        Err(error) => return none(FileCheck::UnreadableIo(error)),
     };
     if !fmeta.file_type().is_file() {
-        return FileCheck::NotRegularOrSealed;
+        return none(FileCheck::NotRegularOrSealed);
     }
-    let byte_len = fmeta.len();
-    let mut bytes = Vec::new();
-    let read_limit = MAX_UNREADABLE_DRAFT_BYTES.saturating_add(1);
-    if let Err(error) = (&mut file).take(read_limit).read_to_end(&mut bytes) {
-        return FileCheck::UnreadableIo(error);
+    let check = inspect_open_file(&mut file, fmeta.len(), MAX_UNREADABLE_DRAFT_BYTES);
+    CheckedFile {
+        check,
+        file: Some(file),
     }
-    let over_limit = u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_UNREADABLE_DRAFT_BYTES;
-    if !over_limit && is_valid_live_draft(&bytes) {
-        return FileCheck::Valid;
-    }
-    let actual_len = if over_limit {
-        byte_len.max(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-    } else {
-        u64::try_from(bytes.len()).unwrap_or(byte_len)
-    };
-    if !keep_all_bytes {
-        bytes.truncate(PREFIX_SCAN_BYTES);
-    }
-    FileCheck::Damaged(DamagedFile {
-        byte_len: actual_len,
-        bytes,
-    })
 }
 
 fn dir_for_place(layout: &Layout, server: &str, domain: &str, place: DraftPlace) -> PathBuf {
@@ -598,30 +667,44 @@ fn scan_folder(
             continue;
         }
         #[cfg(unix)]
-        let check = check_file_in_dir(&dir_fd, name, false, false).0;
+        let CheckedFile { check, .. } = check_file_in_dir(&dir_fd, name, false);
         #[cfg(not(unix))]
-        let check = check_file_in_dir(dir, name, false, false);
+        let CheckedFile { check, .. } = check_file_in_dir(dir, name, false);
 
-        let FileCheck::Damaged(damaged) = check else {
-            continue;
+        let (byte_len, prefix, too_large) = match check {
+            FileCheck::Damaged { byte_len, prefix } => (byte_len, prefix, false),
+            FileCheck::TooLarge { byte_len, prefix } => (byte_len, prefix, true),
+            FileCheck::Missing
+            | FileCheck::NotRegularOrSealed
+            | FileCheck::Valid
+            | FileCheck::UnreadableIo(_) => continue,
         };
-        if let Some(stamped_domain) = extract_prefix_string_field(&damaged.bytes, "domain") {
+        if let Some(stamped_domain) = extract_prefix_string_field(&prefix, "domain") {
             if stamped_domain != domain {
                 continue;
             }
         }
         let (entry_id, sentence) = match kind {
             UnreadableDraftKind::Draft => {
-                let entry_id = extract_prefix_string_field(&damaged.bytes, "entry_id")
-                    .filter(|id| !id.is_empty());
-                let sentence = if entry_id.is_some() {
+                let entry_id =
+                    extract_prefix_string_field(&prefix, "entry_id").filter(|id| !id.is_empty());
+                let sentence = if too_large {
+                    UNREADABLE_TOO_LARGE_SENTENCE
+                } else if entry_id.is_some() {
                     UNREADABLE_DRAFT_FILE_SENTENCE
                 } else {
                     UNREADABLE_DRAFT_DOMAIN_SENTENCE
                 };
                 (entry_id, sentence.to_owned())
             }
-            UnreadableDraftKind::Copy => (None, UNREADABLE_COPY_DOMAIN_SENTENCE.to_owned()),
+            UnreadableDraftKind::Copy => {
+                let sentence = if too_large {
+                    UNREADABLE_TOO_LARGE_SENTENCE
+                } else {
+                    UNREADABLE_COPY_DOMAIN_SENTENCE
+                };
+                (None, sentence.to_owned())
+            }
         };
         out.push(UnreadableDraftVm {
             id: make_id(place, name),
@@ -630,8 +713,8 @@ fn scan_folder(
             drive: None,
             entry_id,
             path: None,
-            byte_len: damaged.byte_len,
-            size: bytes_text(damaged.byte_len),
+            byte_len,
+            size: bytes_text(byte_len),
             sentence,
         });
     }
@@ -703,7 +786,9 @@ pub fn inventory_for_entry_in(
     });
     for item in &mut found {
         item.entry_id = Some(entry_id.to_owned());
-        item.sentence = UNREADABLE_DRAFT_FILE_SENTENCE.to_owned();
+        if item.sentence == UNREADABLE_DRAFT_DOMAIN_SENTENCE {
+            item.sentence = UNREADABLE_DRAFT_FILE_SENTENCE.to_owned();
+        }
     }
     Ok(found)
 }
@@ -748,9 +833,10 @@ fn export_file_name(
     format!("{prefix}-unreadable-{kind_word}-{tag}.txt")
 }
 
-/// Save the exact raw bytes of one verified unreadable draft or copy (`id`) to a new file inside
-/// `destination`, without overwriting existing files and without modifying or deleting the source
-/// file inside keeper's data.
+/// Save the exact raw bytes of one verified unreadable (or oversized) draft or copy (`id`) to a
+/// new file inside `destination` by streaming from the verified open source file, without
+/// overwriting existing files and without modifying or deleting the source file inside keeper's
+/// data.
 ///
 /// `destination` must be an absolute path outside keeper's state directory and (when supplied)
 /// outside `refused_root` (keeper's data directory).
@@ -758,8 +844,7 @@ fn export_file_name(
 /// # Errors
 ///
 /// Refuses invalid/traversal ids, symlinks, `.kseal`-companioned files, readable valid drafts,
-/// files over [`MAX_UNREADABLE_DRAFT_BYTES`], relative/missing/non-folder/inside-keeper
-/// destinations, or destination filename collisions.
+/// relative/missing/non-folder/inside-keeper destinations, or destination filename collisions.
 pub fn save_unreadable_draft(
     layout: &Layout,
     server: &str,
@@ -785,26 +870,22 @@ pub fn save_unreadable_draft(
         ));
     }
 
-    let check = {
-        #[cfg(unix)]
-        {
-            use keeper_ports::sealed::{open_folder, LinkedFolder};
+    #[cfg(unix)]
+    let (checked, source_dir_fd) = {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
 
-            let Some(dir_fd) = open_folder(&source_dir, LinkedFolder::Refused).map_err(fail)?
-            else {
-                return Err(FilesError::NotFound(
-                    "That unreadable draft is no longer on this device.".to_owned(),
-                ));
-            };
-            check_file_in_dir(&dir_fd, file_name, true, true).0
-        }
-        #[cfg(not(unix))]
-        {
-            check_file_in_dir(&source_dir, file_name, true, true)
-        }
+        let Some(dir_fd) = open_folder(&source_dir, LinkedFolder::Refused).map_err(fail)? else {
+            return Err(FilesError::NotFound(
+                "That unreadable draft is no longer on this device.".to_owned(),
+            ));
+        };
+        let checked = check_file_in_dir(&dir_fd, file_name, true);
+        (checked, dir_fd)
     };
+    #[cfg(not(unix))]
+    let checked = check_file_in_dir(&source_dir, file_name, true);
 
-    let damaged = match check {
+    let prefix = match checked.check {
         FileCheck::Missing => {
             return Err(FilesError::NotFound(
                 "That unreadable draft is no longer on this device.".to_owned(),
@@ -823,10 +904,10 @@ pub fn save_unreadable_draft(
             ));
         }
         FileCheck::UnreadableIo(error) => return Err(fail(error)),
-        FileCheck::Damaged(damaged) => damaged,
+        FileCheck::Damaged { prefix, .. } | FileCheck::TooLarge { prefix, .. } => prefix,
     };
 
-    if let Some(stamped_domain) = extract_prefix_string_field(&damaged.bytes, "domain") {
+    if let Some(stamped_domain) = extract_prefix_string_field(&prefix, "domain") {
         if stamped_domain != domain {
             return Err(FilesError::NotFound(
                 "That unreadable draft does not belong to this domain.".to_owned(),
@@ -834,10 +915,33 @@ pub fn save_unreadable_draft(
         }
     }
 
-    if u64::try_from(damaged.bytes.len()).unwrap_or(u64::MAX) > MAX_UNREADABLE_DRAFT_BYTES {
-        return Err(FilesError::Storage(
-            "That file is larger than 32 MB, so keeper did not copy it automatically.".to_owned(),
-        ));
+    let mut source_file = checked.file.ok_or_else(|| {
+        FilesError::NotFound("That unreadable draft is no longer on this device.".to_owned())
+    })?;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{statat, AtFlags};
+        use rustix::io::Errno;
+
+        let now_st = match statat(&source_dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => {
+                return Err(FilesError::NotFound(
+                    "That unreadable draft is no longer on this device.".to_owned(),
+                ));
+            }
+            Err(errno) => return Err(fail(std::io::Error::from(errno))),
+        };
+        if !checked
+            .stat
+            .is_some_and(|prev| now_st.st_dev == prev.st_dev && now_st.st_ino == prev.st_ino)
+        {
+            return Err(FilesError::Storage(
+                "That file changed while keeper checked it, so keeper did not export it."
+                    .to_owned(),
+            ));
+        }
     }
 
     let canonical_dest = destination.canonicalize().map_err(|_| {
@@ -879,7 +983,7 @@ pub fn save_unreadable_draft(
     let target = canonical_dest.join(&out_name);
 
     #[cfg(unix)]
-    {
+    let byte_len = {
         use rustix::fs::{fsync, open, openat, unlinkat, AtFlags, Dir, Mode, OFlags};
         use rustix::io::Errno;
 
@@ -916,17 +1020,21 @@ pub fn save_unreadable_draft(
             }
         })?;
         let mut out = std::fs::File::from(out_fd);
-        if let Err(error) = out.write_all(&damaged.bytes).and_then(|()| out.sync_all()) {
-            drop(out);
-            let _ = unlinkat(&dest_dir_fd, &out_name, AtFlags::empty());
-            return Err(fail(error));
-        }
+        let written = match copy_from_start(&mut source_file, &mut out) {
+            Ok(written) => written,
+            Err(error) => {
+                drop(out);
+                let _ = unlinkat(&dest_dir_fd, &out_name, AtFlags::empty());
+                return Err(fail(error));
+            }
+        };
         drop(out);
         fsync(&dest_dir_fd).map_err(fail_errno)?;
-    }
+        written
+    };
 
     #[cfg(not(unix))]
-    {
+    let byte_len = {
         match keeper_folder::files_write::collides(&canonical_dest, &out_name) {
             Ok(true) => {
                 return Err(FilesError::Exists(out_name));
@@ -938,16 +1046,19 @@ pub fn save_unreadable_draft(
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         let mut out = opts.open(&target).map_err(fail)?;
-        if let Err(error) = out.write_all(&damaged.bytes).and_then(|()| out.sync_all()) {
-            drop(out);
-            let _ = std::fs::remove_file(&target);
-            return Err(fail(error));
-        }
+        let written = match copy_from_start(&mut source_file, &mut out) {
+            Ok(written) => written,
+            Err(error) => {
+                drop(out);
+                let _ = std::fs::remove_file(&target);
+                return Err(fail(error));
+            }
+        };
         drop(out);
         crate::local::sync_dir(&canonical_dest)?;
-    }
+        written
+    };
 
-    let byte_len = u64::try_from(damaged.bytes.len()).unwrap_or(damaged.byte_len);
     let size = bytes_text(byte_len);
     Ok(SavedUnreadableDraftVm {
         path: target.display().to_string(),
@@ -1186,8 +1297,8 @@ pub fn delete_unreadable_draft(
             None
         };
 
-        let (check, prev_stat) = check_file_in_dir(&dir_fd, file_name, true, false);
-        let damaged = match check {
+        let checked = check_file_in_dir(&dir_fd, file_name, true);
+        let prefix = match checked.check {
             FileCheck::Missing => return Ok(false),
             FileCheck::NotRegularOrSealed => {
                 return Err(FilesError::PathRefused(
@@ -1200,10 +1311,18 @@ pub fn delete_unreadable_draft(
                         .to_owned(),
                 ));
             }
+            FileCheck::TooLarge { .. } => {
+                return Err(FilesError::Storage(
+                    "That file is too large for keeper to check safely, so keeper did not delete \
+                     it."
+                    .to_owned(),
+                ));
+            }
             FileCheck::UnreadableIo(error) => return Err(fail(error)),
-            FileCheck::Damaged(damaged) => damaged,
+            FileCheck::Damaged { prefix, .. } => prefix,
         };
-        if let Some(stamped_domain) = extract_prefix_string_field(&damaged.bytes, "domain") {
+        drop(checked.file);
+        if let Some(stamped_domain) = extract_prefix_string_field(&prefix, "domain") {
             if stamped_domain != domain {
                 return Ok(false);
             }
@@ -1215,7 +1334,8 @@ pub fn delete_unreadable_draft(
             Err(Errno::NOENT) => return Ok(false),
             Err(errno) => return Err(fail(std::io::Error::from(errno))),
         };
-        if !prev_stat
+        if !checked
+            .stat
             .is_some_and(|prev| now_st.st_dev == prev.st_dev && now_st.st_ino == prev.st_ino)
         {
             return Err(FilesError::Storage(
@@ -1260,7 +1380,8 @@ pub fn delete_unreadable_draft(
         } else {
             None
         };
-        let damaged = match check_file_in_dir(&target_dir, file_name, true, false) {
+        let checked = check_file_in_dir(&target_dir, file_name, true);
+        let prefix = match checked.check {
             FileCheck::Missing => return Ok(false),
             FileCheck::NotRegularOrSealed => {
                 return Err(FilesError::PathRefused(
@@ -1273,10 +1394,18 @@ pub fn delete_unreadable_draft(
                         .to_owned(),
                 ));
             }
+            FileCheck::TooLarge { .. } => {
+                return Err(FilesError::Storage(
+                    "That file is too large for keeper to check safely, so keeper did not delete \
+                     it."
+                    .to_owned(),
+                ));
+            }
             FileCheck::UnreadableIo(error) => return Err(fail(error)),
-            FileCheck::Damaged(damaged) => damaged,
+            FileCheck::Damaged { prefix, .. } => prefix,
         };
-        if let Some(stamped_domain) = extract_prefix_string_field(&damaged.bytes, "domain") {
+        drop(checked.file);
+        if let Some(stamped_domain) = extract_prefix_string_field(&prefix, "domain") {
             if stamped_domain != domain {
                 return Ok(false);
             }
@@ -1343,7 +1472,9 @@ impl Files {
                     if let Some((drive, path)) = self.resolve_entry_place(&eid) {
                         item.drive = Some(drive);
                         item.path = Some(path);
-                        item.sentence = UNREADABLE_DRAFT_FILE_SENTENCE.to_owned();
+                        if item.sentence == UNREADABLE_DRAFT_DOMAIN_SENTENCE {
+                            item.sentence = UNREADABLE_DRAFT_FILE_SENTENCE.to_owned();
+                        }
                     }
                 }
             }
@@ -2033,5 +2164,183 @@ mod tests {
             std::fs::read(&saved.path).expect("read saved"),
             b"{\"text\":\"words"
         );
+    }
+
+    #[test]
+    fn oversized_file_is_classified_too_large_refused_by_delete_and_streamed_by_save() {
+        let (dir, layout, _server, _replica, files, entry_id) = setup_files();
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("mkdir drafts");
+
+        // Even a syntactically valid `LiveDraft` exceeding MAX_UNREADABLE_DRAFT_BYTES (32 MiB)
+        // must be classified `TooLarge` (never `Damaged`), refused by delete, and streamed verbatim
+        // by save.
+        let big_text = "x".repeat(usize::try_from(MAX_UNREADABLE_DRAFT_BYTES).expect("usize") + 1);
+        let big_bytes = valid_draft_json(&entry_id, &big_text);
+        let expected_len = u64::try_from(big_bytes.len()).expect("len");
+        assert!(expected_len > MAX_UNREADABLE_DRAFT_BYTES);
+        let expected_hash = sha256_hex(&big_bytes);
+
+        let big_name = format!(
+            "{}-{}.json",
+            sha256_hex(entry_id.as_bytes()),
+            ulid::Ulid::new()
+        );
+        let big_path = drafts_dir.join(&big_name);
+        std::fs::write(&big_path, &big_bytes).expect("write oversized valid draft");
+        drop(big_bytes);
+        drop(big_text);
+
+        // Unit-check `inspect_open_file` directly for both stat-size overflow and read-growth
+        // overflow with a tiny verification limit.
+        let probe_path = dir.path().join("probe.json");
+        std::fs::write(
+            &probe_path,
+            valid_draft_json(&entry_id, "small valid draft"),
+        )
+        .expect("write probe");
+        let mut probe_file = std::fs::File::open(&probe_path).expect("open probe");
+        assert!(matches!(
+            inspect_open_file(&mut probe_file, 100, 16),
+            FileCheck::TooLarge { byte_len: 100, .. }
+        ));
+        let mut probe_file = std::fs::File::open(&probe_path).expect("open probe again");
+        assert!(matches!(
+            inspect_open_file(&mut probe_file, 8, 16),
+            FileCheck::TooLarge { .. }
+        ));
+
+        // Inventory surfaces the oversized file with the too-large sentence and resolved path.
+        let listed = files.unreadable_drafts().expect("inventory");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, big_name);
+        assert_eq!(listed[0].drive.as_deref(), Some("notes"));
+        assert_eq!(listed[0].path.as_deref(), Some("diary.md"));
+        assert_eq!(listed[0].byte_len, expected_len);
+        assert_eq!(listed[0].sentence, UNREADABLE_TOO_LARGE_SENTENCE);
+
+        let for_entry = files
+            .unreadable_drafts_for_entry(&entry_id)
+            .expect("for entry");
+        assert_eq!(for_entry.len(), 1);
+        assert_eq!(for_entry[0].sentence, UNREADABLE_TOO_LARGE_SENTENCE);
+
+        // Delete MUST fail closed and leave the oversized file intact on disk.
+        let delete_err = files
+            .delete_unreadable_draft(&big_name)
+            .expect_err("oversized file must never be unlinked unverified");
+        assert!(
+            delete_err.to_string().contains("too large"),
+            "unexpected delete refusal: {delete_err}"
+        );
+        assert_eq!(
+            std::fs::metadata(&big_path).expect("still intact").len(),
+            expected_len
+        );
+
+        // Save MUST succeed by streaming verbatim while leaving the original untouched.
+        let export_dir = dir.path().join("export-big");
+        std::fs::create_dir_all(&export_dir).expect("mkdir export-big");
+        let saved = files
+            .save_unreadable_draft(&big_name, &export_dir, None)
+            .expect("streaming save of oversized file succeeds");
+        assert_eq!(saved.byte_len, expected_len);
+        assert!(saved.file_name.starts_with("diary.md-unreadable-draft-"));
+        let mut saved_file = std::fs::File::open(&saved.path).expect("open saved");
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut copied: u64 = 0;
+        loop {
+            let n = saved_file.read(&mut buf).expect("read saved");
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            copied = copied.saturating_add(u64::try_from(n).expect("u64"));
+        }
+        assert_eq!(copied, expected_len);
+        assert_eq!(format!("{:x}", hasher.finalize()), expected_hash);
+        assert!(
+            big_path.is_file(),
+            "saving oversized file must leave original untouched"
+        );
+    }
+
+    #[test]
+    fn blocked_live_drafts_attaches_scan_warning_to_drive_card_and_sync_view() {
+        assert_eq!(
+            append_warning(None, UNREADABLE_SCAN_WARNING).as_deref(),
+            Some(UNREADABLE_SCAN_WARNING)
+        );
+        assert_eq!(
+            append_warning(Some("Earlier warning.".to_owned()), UNREADABLE_SCAN_WARNING).as_deref(),
+            Some("Earlier warning. keeper could not check its unsent live drafts here.")
+        );
+        assert_eq!(
+            append_warning(
+                Some(UNREADABLE_SCAN_WARNING.to_owned()),
+                UNREADABLE_SCAN_WARNING
+            )
+            .as_deref(),
+            Some(UNREADABLE_SCAN_WARNING)
+        );
+
+        let (_dir, layout, _server, _replica, files, _entry_id) = setup_files();
+        let drafts_path = layout.live_drafts_dir();
+        if drafts_path.exists() {
+            std::fs::remove_dir_all(&drafts_path).expect("remove dir");
+        }
+        std::fs::write(&drafts_path, b"in the way").expect("block live-drafts");
+
+        let card = files
+            .drive_card("notes")
+            .expect("drive_card still succeeds when live-drafts is blocked");
+        assert!(
+            card.warning
+                .as_deref()
+                .is_some_and(|w| w.contains(UNREADABLE_SCAN_WARNING)),
+            "drive_card must attach scan warning: {:?}",
+            card.warning
+        );
+
+        let view = files
+            .sync_view("Alpha", None, LinkFacts::not_held(), &|_| None)
+            .expect("sync_view still succeeds when live-drafts is blocked");
+        assert_eq!(view.drives.len(), 1);
+        assert!(
+            view.drives[0]
+                .card
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains(UNREADABLE_SCAN_WARNING)),
+            "sync_view drive card must attach scan warning: {:?}",
+            view.drives[0].card.warning
+        );
+
+        // When a domain has no drives and live-drafts cannot be scanned, `domain.error` carries
+        // the scan warning so Sync never reports an empty/up-to-date state.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let empty_layout = Layout::under(&empty_dir.path().join("state"));
+        let empty_server = FilesServer::new(DOMAIN);
+        let empty_replica =
+            FilesReplica::new(Arc::clone(&empty_server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(DOMAIN, "ana", "ana.1") {
+            empty_replica.subscribe(unit).expect("subscribe");
+        }
+        empty_replica.pull();
+        let empty_files = Files::new(SERVER, empty_replica.source(DOMAIN), None, &empty_layout)
+            .expect("open empty files");
+        empty_files.subscribe_drives().expect("drives");
+        empty_replica.pull();
+        let empty_drafts = empty_layout.live_drafts_dir();
+        if empty_drafts.exists() {
+            std::fs::remove_dir_all(&empty_drafts).expect("remove dir");
+        }
+        std::fs::write(&empty_drafts, b"in the way").expect("block empty domain live-drafts");
+        let empty_view = empty_files
+            .sync_view("Alpha", None, LinkFacts::not_held(), &|_| None)
+            .expect("empty sync_view succeeds");
+        assert!(empty_view.drives.is_empty());
+        assert_eq!(empty_view.error.as_deref(), Some(UNREADABLE_SCAN_WARNING));
     }
 }

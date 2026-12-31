@@ -371,6 +371,16 @@ describe("unreadable drafts and copies on Sync state", () => {
     expect(reading(domain).tone).toBe("warn");
   });
 
+  it("never calls a drive up to date when unsent live drafts could not be scanned", () => {
+    const warning = "keeper could not check its unsent live drafts here.";
+    const drive = driveFixture("main");
+    drive.card.warning = warning;
+    const domain = domainFixture("tgdrive", { drives: [drive] });
+    expect(driveState(domain, drive)).toEqual({ kind: "unread", sentence: warning });
+    expect(said(domain)).toBe(`Not checked. ${warning}`);
+    expect(reading(domain)).toMatchObject({ tone: "warn", icon: "warning", text: "Not checked" });
+  });
+
   it("lists a left domain that still holds an unreadable copy even when it has no drives", () => {
     const left = domainFixture("old", {
       link: "stopped",

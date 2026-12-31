@@ -29,6 +29,7 @@ import {
   filesUnreadableDrafts,
 } from "@/lib/ipc/client";
 import type { UnreadableDraftVm } from "@/lib/ipc/gen/UnreadableDraftVm";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 
 const pickFolder = vi.mocked(openFolder);
 const listDrafts = vi.mocked(filesUnreadableDrafts);
@@ -63,10 +64,15 @@ const ZERO_COPY: UnreadableDraftVm = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  capabilitiesStore.setState({
+    capabilities: { ...DEFAULT_CAPABILITIES, revealInFileManager: true },
+    hydrated: true,
+  });
 });
 
 afterEach(() => {
   cleanup();
+  capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
 });
 
 describe("UnreadableDrafts", () => {
@@ -170,6 +176,34 @@ describe("UnreadableDrafts", () => {
       expect(screen.getByRole("alert")).toHaveTextContent(
         "That file can now be read as a live draft, so keeper did not delete it.",
       ),
+    );
+  });
+
+  it.each<[string, { revealInFileManager: boolean; shareOut: boolean }]>([
+    ["iOS (shareOut enabled)", { revealInFileManager: false, shareOut: true }],
+    ["Android (shareOut disabled)", { revealInFileManager: false, shareOut: false }],
+  ])("skips the desktop folder picker on %s and saves with destination null", async (_label, caps) => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, ...caps },
+      hydrated: true,
+    });
+    saveDraft.mockResolvedValue({
+      path: "/Documents/Unreadable drafts/diary.md-unreadable-draft-abcd1234.txt",
+      fileName: "diary.md-unreadable-draft-abcd1234.txt",
+      byteLen: 142,
+      sentence:
+        "Saved as diary.md-unreadable-draft-abcd1234.txt (142 B). The copy in keeper stays until you delete it.",
+    });
+
+    render(<UnreadableDrafts domain="tgdrive" drafts={[TRUNCATED_DRAFT]} onChanged={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: `${UNREADABLE_SAVE_LABEL}: diary.md` }));
+    await waitFor(() =>
+      expect(saveDraft).toHaveBeenCalledWith("tgdrive", TRUNCATED_DRAFT.id, null),
+    );
+    expect(pickFolder).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Saved as diary.md-unreadable-draft-abcd1234.txt (142 B). The copy in keeper stays until you delete it.",
     );
   });
 });

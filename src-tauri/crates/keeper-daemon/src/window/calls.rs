@@ -478,7 +478,7 @@ args!(UnreadableDraftsArgs {
 args!(SaveUnreadableDraftArgs {
     domain: String,
     id: String,
-    destination: PathBuf,
+    destination: Option<String>,
 });
 args!(DeleteUnreadableDraftArgs {
     domain: String,
@@ -1326,6 +1326,13 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 id,
                 destination,
             } = read_args(args)?;
+            let Some(destination) = destination.map(PathBuf::from) else {
+                return Ok(Err(refusal(
+                    "invalid_input",
+                    "Pick a full folder path so keeper knows where to save the copy.",
+                    false,
+                )));
+            };
             let data_dir = host.data_dir.clone();
             blocking_with(host, move |hq| {
                 if !keeper_hq_client::routes::is_database_name(&domain) {
@@ -2790,7 +2797,10 @@ fn read_staged(
 mod tests {
     use serde_json::json;
 
-    use super::{arrivals, arrives_here, read_args, Agree, DriveAt, DriveListArgs, COMMANDS};
+    use super::{
+        arrivals, arrives_here, read_args, Agree, DriveAt, DriveListArgs, SaveUnreadableDraftArgs,
+        COMMANDS,
+    };
 
     /// A device the account does not know yet is told that it will be, and may ask
     /// again; the id of another device is refused for good.
@@ -2852,6 +2862,25 @@ mod tests {
             "extra": true,
         }))
         .is_err());
+    }
+
+    #[test]
+    fn save_unreadable_draft_args_accept_optional_destination() {
+        let with_dest: SaveUnreadableDraftArgs = read_args(json!({
+            "domain": "tgdrive",
+            "id": "cut.json",
+            "destination": "/tmp/out",
+        }))
+        .expect("with destination");
+        assert_eq!(with_dest.destination.as_deref(), Some("/tmp/out"));
+
+        let without_dest: SaveUnreadableDraftArgs = read_args(json!({
+            "domain": "tgdrive",
+            "id": "cut.json",
+            "destination": null,
+        }))
+        .expect("null destination");
+        assert_eq!(without_dest.destination, None);
     }
 
     #[test]

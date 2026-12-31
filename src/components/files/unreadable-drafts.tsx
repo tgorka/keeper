@@ -20,6 +20,7 @@ import {
   filesUnreadableDrafts,
 } from "@/lib/ipc/client";
 import type { UnreadableDraftVm } from "@/lib/ipc/gen/UnreadableDraftVm";
+import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export const UNREADABLE_DRAFTS_HEADING = "Words keeper cannot read";
@@ -62,6 +63,7 @@ export function UnreadableDrafts({
 }) {
   const items = drafts ?? [];
   const fold = useFold(items, { unfoldToAll: true, foldedTo: 5 });
+  const canPickFolder = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [savedById, setSavedById] = useState<Readonly<Record<string, string>>>({});
@@ -95,13 +97,16 @@ export function UnreadableDrafts({
     setBusyId(draft.id);
     setItemError(draft.id, null);
     try {
-      const picked = await openFolder({
-        directory: true,
-        multiple: false,
-        title: UNREADABLE_PICK_TITLE,
-      });
-      const destination = Array.isArray(picked) ? (picked[0] ?? null) : picked;
-      if (destination === null) return;
+      let destination: string | null = null;
+      if (canPickFolder) {
+        const picked = await openFolder({
+          directory: true,
+          multiple: false,
+          title: UNREADABLE_PICK_TITLE,
+        });
+        destination = Array.isArray(picked) ? (picked[0] ?? null) : picked;
+        if (destination === null) return;
+      }
       const saved = await filesUnreadableDraftSave(domain, draft.id, destination);
       setItemSaved(draft.id, saved.sentence);
     } catch (raw) {

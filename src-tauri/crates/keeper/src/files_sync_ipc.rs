@@ -251,47 +251,106 @@ pub async fn files_unreadable_drafts(
 }
 
 /// Export the exact raw bytes of one verified unreadable draft or `.copy` file (`id`) into the
-/// person's chosen `destination` folder without deleting the damaged file inside keeper's data
-/// (story 0.9).
+/// person's chosen `destination` folder (desktop) or the app's Documents folder (mobile, where
+/// `destination` is `None` because folder picking is unavailable; iOS also presents the OS share
+/// sheet), without deleting the damaged file inside keeper's data (story 0.9).
 #[tauri::command]
 pub async fn files_unreadable_draft_save(
+    window: tauri::WebviewWindow,
     domain: String,
     id: String,
-    destination: String,
+    destination: Option<String>,
 ) -> Result<Relayed<SavedUnreadableDraftVm>, IpcError> {
     relayed!(
         "files_unreadable_draft_save",
         serde_json::json!({"domain": domain, "id": id, "destination": destination})
     );
+    #[cfg(desktop)]
+    let (dest, mobile_default) = {
+        let _ = &window;
+        let Some(destination) = destination else {
+            return Err(IpcError {
+                code: IpcErrorCode::Internal,
+                message: "Pick a full folder path so keeper knows where to save the copy."
+                    .to_owned(),
+                account_id: None,
+                retriable: false,
+            });
+        };
+        (PathBuf::from(destination), false)
+    };
+    #[cfg(not(desktop))]
+    let (dest, mobile_default) = match destination {
+        Some(destination) => (PathBuf::from(destination), false),
+        None => {
+            use tauri::Manager as _;
+            let docs = window.app_handle().path().document_dir().map_err(|error| {
+                refusal(format!(
+                    "keeper could not find the Documents folder on this device: {error}"
+                ))
+            })?;
+            (docs.join("Unreadable drafts"), true)
+        }
+    };
     let hq = hq()?;
     let saved = tauri::async_runtime::spawn_blocking(move || {
+        fn save_with_mobile_retry(
+            dest: &std::path::Path,
+            mobile_default: bool,
+            save_one: impl Fn(
+                &std::path::Path,
+            ) -> Result<SavedUnreadableDraftVm, keeper_files::FilesError>,
+        ) -> Result<SavedUnreadableDraftVm, String> {
+            match save_one(dest) {
+                Ok(saved) => Ok(saved),
+                Err(keeper_files::FilesError::Exists(_)) if mobile_default => {
+                    let fresh = dest.join(ulid::Ulid::new().to_string());
+                    std::fs::create_dir_all(&fresh).map_err(|error| {
+                        format!("keeper could not create a folder for the copy: {error}")
+                    })?;
+                    save_one(&fresh).map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        }
+
         if !keeper_hq_client::routes::is_database_name(&domain) {
             return Err("not a valid domain name".to_owned());
         }
-        let dest = PathBuf::from(destination);
+        if mobile_default {
+            std::fs::create_dir_all(&dest).map_err(|error| {
+                format!("keeper could not create a folder for the copy: {error}")
+            })?;
+        }
         let refused_root = hq.data_dir_path();
         if let Ok(files) = crate::files_readonly_ipc::open_here(&hq, &domain) {
-            return files
-                .save_unreadable_draft(&id, &dest, refused_root.as_deref())
-                .map_err(|error| error.to_string());
+            return save_with_mobile_retry(&dest, mobile_default, |target_dir| {
+                files.save_unreadable_draft(&id, target_dir, refused_root.as_deref())
+            });
         }
         let Some((server, state)) = hq.safe_files_state(&domain) else {
             return Err(hq.no_copy(&domain));
         };
-        unreadable_drafts::save_unreadable_draft(
-            &Layout::under(&state),
-            &server,
-            &domain,
-            &id,
-            &dest,
-            None,
-            refused_root.as_deref(),
-        )
-        .map_err(|error| error.to_string())
+        let layout = Layout::under(&state);
+        save_with_mobile_retry(&dest, mobile_default, |target_dir| {
+            unreadable_drafts::save_unreadable_draft(
+                &layout,
+                &server,
+                &domain,
+                &id,
+                target_dir,
+                None,
+                refused_root.as_deref(),
+            )
+        })
     })
     .await
     .map_err(|error| refusal(error.to_string()))?
     .map_err(refusal)?;
+    #[cfg(target_os = "ios")]
+    if mobile_default {
+        crate::share_ios::present(&window, std::path::Path::new(&saved.path)).map_err(refusal)?;
+    }
     Ok(Relayed::Here(saved))
 }
 

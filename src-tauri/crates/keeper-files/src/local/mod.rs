@@ -3613,11 +3613,14 @@ impl Files {
 
     /// `drive`'s card: its folder, its mode, and what it holds here.
     pub fn drive_card(&self, drive: &str) -> Result<DriveCardVm, FilesError> {
-        let unreadable = match self.unreadable_drafts() {
-            Ok(items) => items
-                .into_iter()
-                .filter(|item| item.drive.as_deref() == Some(drive))
-                .collect(),
+        let (unreadable, scan_failed) = match self.unreadable_drafts() {
+            Ok(items) => (
+                items
+                    .into_iter()
+                    .filter(|item| item.drive.as_deref() == Some(drive))
+                    .collect(),
+                false,
+            ),
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -3625,10 +3628,17 @@ impl Files {
                     %drive,
                     "files: unreadable drafts could not be scanned for drive card"
                 );
-                Vec::new()
+                (Vec::new(), true)
             }
         };
-        self.drive_card_with_unreadable(drive, unreadable)
+        let mut card = self.drive_card_with_unreadable(drive, unreadable)?;
+        if scan_failed {
+            card.warning = crate::unreadable_drafts::append_warning(
+                card.warning,
+                crate::unreadable_drafts::UNREADABLE_SCAN_WARNING,
+            );
+        }
+        Ok(card)
     }
 
     pub(crate) fn drive_card_with_unreadable(
