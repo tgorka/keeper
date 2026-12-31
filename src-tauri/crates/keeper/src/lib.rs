@@ -1584,6 +1584,26 @@ pub fn run_with(mode: Mode) {
             #[cfg(not(desktop))]
             files_phone::begin(app.handle());
 
+            // Seed initial top-level focus state once so a desktop launch onto an
+            // inactive workspace slows idle background `graph.notes` polling
+            // without waiting for a first focus transition.
+            #[cfg(desktop)]
+            {
+                let windows = app.webview_windows();
+                let mut any_error = false;
+                let mut focused = Vec::new();
+                for (label, window) in &windows {
+                    match window.is_focused() {
+                        Ok(true) => focused.push(label.clone()),
+                        Ok(false) => {}
+                        Err(_) => any_error = true,
+                    }
+                }
+                if windows.is_empty() || !any_error || !focused.is_empty() {
+                    keeper_windows::seed_focus(&focused);
+                }
+            }
+
             // Build the vault registry over the drives that hold a `notes`
             // role (119.4), and tap their folders' watcher.
             notes_vault::start(app.handle());
@@ -1621,6 +1641,17 @@ pub fn run_with(mode: Mode) {
         attach_files::heard(window.label(), event);
         // Any window: dictation ends with it, or when it is closed out of sight.
         dictation_ipc::window_event(window.label(), event);
+        // Any window: track top-level focus in the window shell so idle
+        // background subsystems slow down while unfocused and refresh on return.
+        match event {
+            WindowEvent::Focused(focused) => {
+                keeper_windows::note_focus(window.label(), *focused);
+            }
+            WindowEvent::Destroyed => {
+                keeper_windows::note_focus(window.label(), false);
+            }
+            _ => {}
+        }
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
@@ -1646,6 +1677,8 @@ pub fn run_with(mode: Mode) {
                     }
                     if let Err(error) = window.hide() {
                         tracing::warn!(%error, "could not hide main window on close");
+                    } else {
+                        keeper_windows::note_focus(window.label(), false);
                     }
                 }
                 // Keeper back in front is one of the things that clear a
@@ -1802,4 +1835,50 @@ pub fn run_with(mode: Mode) {
         }
         _ => {}
     });
+}
+
+/// Environment variable controlling WebKitGTK 2.54+ Skia GPU MSAA sample count.
+#[cfg(target_os = "linux")]
+const WEBKIT_SKIA_MSAA_SAMPLE_COUNT: &str = "WEBKIT_SKIA_MSAA_SAMPLE_COUNT";
+
+#[cfg(target_os = "linux")]
+fn linux_webkit_msaa_default(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    if current.is_none() {
+        Some("0")
+    } else {
+        None
+    }
+}
+
+/// Apply Linux WebKitGTK Skia defaults before any thread or webview spawns.
+///
+/// WebKitGTK 2.54+'s Skia Ganesh GPU backend defaults to 4× MSAA render targets,
+/// which causes severe main-thread CPU and GPU/Mesa stalls (100–200 ms spikes on
+/// HiDPI displays) while Skia's analytical coverage AA remains active at sample
+/// count 0. Respects any explicit user override of `WEBKIT_SKIA_MSAA_SAMPLE_COUNT`.
+#[cfg(target_os = "linux")]
+pub fn configure_linux_webkit_env() {
+    if let Some(value) =
+        linux_webkit_msaa_default(std::env::var_os(WEBKIT_SKIA_MSAA_SAMPLE_COUNT).as_deref())
+    {
+        std::env::set_var(WEBKIT_SKIA_MSAA_SAMPLE_COUNT, value);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_webkit_env_tests {
+    use super::linux_webkit_msaa_default;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn defaults_skia_msaa_sample_count_to_zero_when_unset() {
+        assert_eq!(linux_webkit_msaa_default(None), Some("0"));
+    }
+
+    #[test]
+    fn respects_explicit_skia_msaa_sample_count_override() {
+        assert_eq!(linux_webkit_msaa_default(Some(OsStr::new("4"))), None);
+        assert_eq!(linux_webkit_msaa_default(Some(OsStr::new("0"))), None);
+        assert_eq!(linux_webkit_msaa_default(Some(OsStr::new(""))), None);
+    }
 }

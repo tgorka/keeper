@@ -60,7 +60,9 @@ import {
   openPanel,
   type Panel,
   pathTo,
+  readSidebarScroll,
   setOpen,
+  setSearchQuery,
   shortAge,
   showList,
   threadItemId,
@@ -68,6 +70,7 @@ import {
   treeOf,
   useList,
   workingRows,
+  writeSidebarScroll,
 } from "./list-state";
 import { NoticeLine } from "./notice-line";
 import { Filters, Machines, openSaved, PanelHead, Say, ThreadDetails, Workflows } from "./panels";
@@ -596,7 +599,7 @@ export function AgentsSidebar({
         (was?.isConnected ? was : head)?.focus();
       },
       search() {
-        listStore.setState({ stack: [] });
+        if (listStore.getState().stack.length > 0) listStore.setState({ stack: [] });
         field.current?.focus();
         field.current?.select();
       },
@@ -613,7 +616,7 @@ export function AgentsSidebar({
 
   // It comes back as it was left: the list, and how far down it.
   useLayoutEffect(() => {
-    if (scroller.current !== null) scroller.current.scrollTop = listStore.getState().scroll;
+    if (scroller.current !== null) scroller.current.scrollTop = readSidebarScroll();
   }, []);
 
   /** One step back in the list, and never out of it: Escape changes nothing around the client. */
@@ -724,9 +727,7 @@ export function AgentsSidebar({
             placeholder="Search conversations"
             value={query}
             className="appearance-none min-w-0 flex-1 bg-transparent text-foreground text-sm outline-none placeholder:text-muted-foreground [&::-webkit-search-cancel-button]:hidden"
-            onChange={(event) =>
-              listStore.setState({ query: event.target.value, stack: [], scroll: 0 })
-            }
+            onChange={(event) => setSearchQuery(event.target.value)}
           />
           {query !== "" ? (
             <button
@@ -773,7 +774,7 @@ export function AgentsSidebar({
       <div
         ref={scroller}
         className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 pb-1.5 [scrollbar-color:var(--input)_transparent] [scrollbar-width:thin]"
-        onScroll={(event) => listStore.setState({ scroll: event.currentTarget.scrollTop })}
+        onScroll={(event) => writeSidebarScroll(event.currentTarget.scrollTop)}
       >
         {/* Without the client in sight, what stands in its place says this. */}
         {status !== null && !connected && !private_ && inClient && <Say>{status.sentence}</Say>}

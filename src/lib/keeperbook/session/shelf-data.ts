@@ -5,6 +5,7 @@
  * page left is sent by `send-waiting.ts`, whether the shelf is looked at or not. The journals read here are
  * those of the account at work: signed out there are none, and no drive.
  */
+import { isWindowInFront, onWindowInFront } from "@/hooks/use-in-front";
 import type { CoreClient } from "@/lib/core";
 import type { GraphNoteVm } from "@/lib/core/gen/modules/graph";
 import { onDomainsMoved } from "@/lib/domains-moved";
@@ -826,9 +827,16 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         }
       : {}),
     subscribe(listener) {
+      let wasInFront = isWindowInFront();
       const look = () => {
-        if (document.visibilityState === "hidden") return;
+        if (!isWindowInFront()) return;
         listener();
+      };
+      const onFront = () => {
+        const nowInFront = isWindowInFront();
+        if (nowInFront === wasInFront) return;
+        wasInFront = nowInFront;
+        if (nowInFront) listener();
       };
       const timer = setInterval(look, SHELF_LOOK_MS);
       const stop = onPagesChanged(listener);
@@ -838,14 +846,14 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const stopPrincipal = onPrincipal(listener);
       const stopMirror =
         options.principal === undefined ? onPrincipalMirrorStatus(() => listener()) : () => {};
-      document.addEventListener("visibilitychange", look);
+      const stopFront = onWindowInFront(onFront);
       return () => {
         clearInterval(timer);
         stop();
         stopPrincipal();
         stopMirror();
         stopDomains();
-        document.removeEventListener("visibilitychange", look);
+        stopFront();
       };
     },
   };

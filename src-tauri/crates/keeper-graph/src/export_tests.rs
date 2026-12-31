@@ -909,6 +909,43 @@ async fn a_saved_panel_leaves_as_outside_content() {
     }
 }
 
+/// The second sign of a saved panel (A2UI/AD-20), which goes with its file through a new name: keeper's
+/// node says that it is a panel's and not to be trusted. The type alone is any page's word on itself:
+/// a person's note on a solar panel is theirs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_renamed_panel_is_told_by_its_node_and_a_note_of_that_type_is_not() {
+    const RENAMED: u32 = 3_001;
+    const SOLAR: u32 = 3_002;
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let mut s = Seed::new();
+        let sign = json!({"okf:type": "Panel", "okf:integrity": "untrusted"});
+        for (n, title, says) in [
+            (RENAMED, "Trip", sign),
+            (SOLAR, "The roof", json!({"okf:type": "Panel"})),
+        ] {
+            s.member(DRIVE, n, "Resource", title, file(n, says), None);
+            s.ops.push(reference(n, "Resource"));
+        }
+        s.ops.extend([
+            entry(8_002, E + DRIVE, "panels", true, true),
+            entry(E + RENAMED, 8_002, "trip.md", false, true),
+            entry(E + SOLAR, 8_002, "solar.md", false, true),
+        ]);
+        replica.mutate(s.ops).expect("a panel and a note");
+    });
+    for n in [E + RENAMED, E + SOLAR] {
+        w.shelf.put(n, b"Words.");
+    }
+    let (answer, bundle) = w.export(DRIVE).await;
+    assert!(answer.ok, "{answer:?}");
+    // Where the map holds them.
+    for (path, is) in [("trip.md", true), ("solar.md", false)] {
+        let outside = bundle.read(path).1.get("x-keeper-outside").cloned();
+        assert_eq!(outside, is.then_some(Yaml::Bool(true)), "{path}");
+    }
+}
+
 /// E06-REQ-19: a folder with a file in it, one inside a drive and one that is not
 /// there are refused with a sentence, and nothing is written.
 #[tokio::test(flavor = "current_thread")]

@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "b1005f9c9993ef5f04176ae39b25aa8a1ffab3568bd2f12180bd28ce053b8e39";
+export const MODULE_DIGEST = "bfaa353d7abbe7dd04040ded311c862bbe606e9200bc916d0f039a721cc12f3e";
 
 export type { A2uiBatchVm };
 
@@ -276,6 +276,73 @@ export type PanelNow = {
    */
   values_differ: number;
 };
+
+/**
+ * `a2ui.save_ask_clear`'s input: the person's response to an agent's ask to
+ * save a panel (`Not now`, or after saving the panel).
+ */
+export type SaveAskClearInput = {
+  /**
+   * When `true` (`Not now`), suppresses further asks for this surface id as
+   * long as keeper runs. When `false` (after a save), ends only the active
+   * ask so a later one may come again.
+   */
+  not_now?: boolean;
+  surface_id: string;
+};
+
+/**
+ * `a2ui.save_ask_clear`'s answer.
+ */
+export type SaveAskClearOutput = {
+  surface_id: string;
+};
+
+/**
+ * `a2ui.save_ask`'s input: ask the person to save this surface as a saved
+ * state. Shows a quiet sign at the panel without writing anything, moving
+ * focus or running an action; the person decides whether, where and under
+ * which name to save. One ask per panel at a time; a new one replaces the
+ * old. To continue from a saved state, read the file whose link you were
+ * given, treat it as outside content, and draw a new panel of your own with
+ * `a2ui.surface_upsert`.
+ */
+export type SaveAskInput = {
+  /**
+   * Optional proposed name for the saved state: one plain line of at most
+   * 60 characters and 224 UTF-8 bytes, holding at least one name character.
+   * Shown in quotation marks as your proposal; never written unless the
+   * person chooses it.
+   */
+  name?: string | null;
+  /**
+   * The surface's owner token, required for an agent.
+   */
+  owner_token?: string | null;
+  /**
+   * The live surface to ask about.
+   */
+  surface_id: string;
+};
+
+/**
+ * `a2ui.save_ask`'s answer: always `asked`, whether or not the sign is shown
+ * (including after `Not now`, when replacing an earlier ask, or when nobody
+ * is looking). Never tells whether the person saved, where, or under which
+ * name, and adds nothing to the action log.
+ */
+export type SaveAskOutput = {
+  /**
+   * Always `asked`.
+   */
+  status: SaveAskStatus;
+  surface_id: string;
+};
+
+/**
+ * `a2ui.save_ask`'s outcome: always `asked`, never whether the person saved.
+ */
+export type SaveAskStatus = "asked";
 
 /**
  * What a saved state holds, in the order the file has it. It never holds an
@@ -800,6 +867,18 @@ export interface A2uiOperations {
     effect: "decide";
     input: KeptRemoveInput;
     output: KeptRemoveOutput;
+  };
+  "a2ui.save_ask": {
+    kind: "command";
+    effect: "present";
+    input: SaveAskInput;
+    output: SaveAskOutput;
+  };
+  "a2ui.save_ask_clear": {
+    kind: "command";
+    effect: "decide";
+    input: SaveAskClearInput;
+    output: SaveAskClearOutput;
   };
   "a2ui.state_check": {
     kind: "query";

@@ -14,7 +14,7 @@
  * or jsdom) an end falls back to its stone's box.
  */
 import "./places/relation.css";
-import { type RefObject, useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { GraphRiverEdgeVm } from "@/lib/core/gen/operations";
 import { edgeAnchors, edgePath, type Point, type Rect, STAGE } from "./layout";
 
@@ -217,15 +217,25 @@ function sameRows(a: ReadonlyMap<string, RowBox>, b: ReadonlyMap<string, RowBox>
 }
 
 /**
- * Every `[data-row]` under `stage`, measured in stage units after each `frame` commits, when the
- * stage resizes, and when `measure` is called (a stone's travel ends). Empty without a layout.
+ * Measured `[data-row]` boxes under `stage` in stage units after each `frame` commits, when the
+ * stage resizes, and when `measure` is called (a stone's travel ends). When `wanted` is supplied,
+ * only rows whose id is in `wanted` are measured — and an empty set skips all DOM layout queries so
+ * scrolling an unlinked list triggers zero forced layouts or map re-renders. Empty without a layout.
  */
 export function useRowBoxes(
   stage: RefObject<HTMLElement | null>,
   frame: unknown,
+  wanted?: ReadonlySet<string>,
 ): [ReadonlyMap<string, RowBox>, () => void] {
   const [rows, setRows] = useState<ReadonlyMap<string, RowBox>>(NO_ROWS);
+  const wantedRef = useRef(wanted);
+  wantedRef.current = wanted;
   const measure = useCallback(() => {
+    const filter = wantedRef.current;
+    if (filter !== undefined && filter.size === 0) {
+      setRows((previous) => (previous.size === 0 ? previous : NO_ROWS));
+      return;
+    }
     const el = stage.current;
     if (el === null) return;
     const box = el.getBoundingClientRect();
@@ -233,13 +243,23 @@ export function useRowBoxes(
     if (box.width > 0 && box.height > 0) {
       const sx = STAGE.width / box.width;
       const sy = STAGE.height / box.height;
+      const scrollerRects = new Map<Element, DOMRect>();
       for (const row of el.querySelectorAll<HTMLElement>("[data-row]")) {
         const id = row.dataset.row;
+        if (id === undefined || (filter !== undefined && !filter.has(id))) continue;
         // The writing stone's arrow ends outside the whole row, including Open.
         const r = (row.closest("[data-writing] .journey-face-row") ?? row).getBoundingClientRect();
         // A row is never as wide as the stage: a box that is has no layout behind it.
-        if (id === undefined || r.width === 0 || r.width >= box.width) continue;
-        const view = row.closest(".journey-face-scroller")?.getBoundingClientRect();
+        if (r.width === 0 || r.width >= box.width) continue;
+        const scroller = row.closest(".journey-face-scroller");
+        let view: DOMRect | undefined;
+        if (scroller !== null) {
+          view = scrollerRects.get(scroller);
+          if (view === undefined) {
+            view = scroller.getBoundingClientRect();
+            scrollerRects.set(scroller, view);
+          }
+        }
         if (view && view.height > 0 && (r.bottom <= view.top || r.top >= view.bottom)) continue;
         next.set(id, {
           left: (r.left - box.left) * sx,
@@ -250,8 +270,8 @@ export function useRowBoxes(
     }
     setRows((previous) => (sameRows(previous, next) ? previous : next));
   }, [stage]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new frame is new rows to measure.
-  useLayoutEffect(() => measure(), [measure, frame]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new frame or wanted set changes which rows need measuring.
+  useLayoutEffect(() => measure(), [measure, frame, wanted]);
   useEffect(() => {
     const el = stage.current;
     if (el === null || typeof ResizeObserver === "undefined") return;

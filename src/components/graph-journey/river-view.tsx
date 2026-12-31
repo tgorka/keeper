@@ -227,6 +227,7 @@ import {
   containsEdge,
   type DrawnEdge,
   drawnEdges,
+  LINKS_TO,
   type NameRoom,
   RiverEdges,
   type StoneBox,
@@ -484,6 +485,8 @@ function JourneyMap(
       atlas: Atlas | null;
       connections: ReturnType<typeof CONNECTIONS.get>;
       subject: Selection | null;
+      /** Resolves the owner-matched live Connections position on remount without re-rendering on scroll. */
+      livePosition?(base: LinkPosition): LinkPosition;
       onLinks(hit: FinderHit): void;
       onVisit(hit: FinderHit): void;
       onPosition(position: LinkPosition): void;
@@ -970,7 +973,24 @@ function JourneyMap(
     () => [frame, finder.results.hits, currentScrollOffset, hits],
     [frame, finder.results.hits, currentScrollOffset, hits],
   );
-  const [rows, measure] = useRowBoxes(stage, rowLayout);
+  // Only rows referenced by a `links_to` edge or a pinned-place tie ever anchor an edge; skip DOM
+  // row measurement entirely when no edge points at a row.
+  const wantedRows = useMemo(() => {
+    const ids = new Set<string>();
+    for (const edge of effectiveEdges) {
+      if (edge.relation === LINKS_TO) {
+        ids.add(edge.from);
+        ids.add(edge.to);
+      }
+    }
+    if (place === null) {
+      for (const tie of props.ties) {
+        if (tie.row !== null) ids.add(tie.row);
+      }
+    }
+    return ids;
+  }, [effectiveEdges, place, props.ties]);
+  const [rows, measure] = useRowBoxes(stage, rowLayout, wantedRows);
   const rightPlaced = placed.filter((p) => p.place === "right");
   const hasChildren = rightPlaced.length > 0;
   const currentRiverStone = placed.find((p) => p.place === "river")?.stone;
@@ -1120,8 +1140,9 @@ function JourneyMap(
     [maxScrollOffset, filteredCollections, onSetBankOffset],
   );
 
-  // Attach a non-passive wheel listener on the stage so smooth right-bank scrolling prevents page
-  // scrolling cleanly without browser passive-listener warnings.
+  // Attach the non-passive wheel listener only while the right bank can actually scroll, so
+  // WebKitGTK's async scrolling thread stays off the main thread everywhere else.
+  const canWheelBank = maxScrollOffset > 0 && size.width > 630 && !writing;
   const wheelRef = useRef({ maxScrollOffset, width: size.width, scrollBankBy });
   wheelRef.current = { maxScrollOffset, width: size.width, scrollBankBy };
   useEffect(() => {
@@ -1129,6 +1150,7 @@ function JourneyMap(
     wheelAccum.current = 0;
   }, [frame.focus]);
   useEffect(() => {
+    if (!canWheelBank) return;
     const el = stage.current;
     if (el === null) return;
     const onWheel = (event: globalThis.WheelEvent) => {
@@ -1138,9 +1160,10 @@ function JourneyMap(
       const overRight =
         target?.closest('[data-place="right"], .journey-bank-track, .journey-bank-pager') !== null;
       if (!overRight) {
+        // Check expanded stone / inspector first so scrolling inside them skips forced layout.
+        if (target?.closest(".journey-stone-expanded, .journey-water-inspector") !== null) return;
         const stageRect = el.getBoundingClientRect();
         if (event.clientX < stageRect.left + stageRect.width * 0.68) return;
-        if (target?.closest(".journey-stone-expanded, .journey-water-inspector") !== null) return;
       }
       event.preventDefault();
       wheelAccum.current += event.deltaY;
@@ -1153,7 +1176,7 @@ function JourneyMap(
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [canWheelBank]);
 
   const driveOf = (at: { domain: string; server?: string | null }) => driveNamed(atlas, at);
   const trackGrab = useRef(0);
@@ -1373,7 +1396,7 @@ function JourneyMap(
                     cutout={landscape.recordsCutout}
                     layout={writing}
                     talking={talking}
-                    position={connected}
+                    position={props.livePosition ? props.livePosition(connected) : connected}
                     onPosition={props.onPosition}
                     onBack={props.onCameFrom}
                     onVisit={props.onVisit}
@@ -1616,6 +1639,7 @@ function JourneyMap(
             bottomReserve={bottomReserve}
             ambient={ambience.ambient}
             motion={ambience.motion}
+            dusk={ambience.light === "dusk"}
           />
         )}
       </div>
@@ -1814,6 +1838,38 @@ export default function RiverView({
   const { frame, shown, status, atlas, error } = river;
   const client = coreClient();
   const [selection, setSelection] = useState<Selection | null>(null);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  // Live Connections position held outside React state so scrolling a long connections list does
+  // not re-render RiverView on every scroll pixel while staying synchronous for walk history
+  // capture, Back/Forward, Files, remounts, unmount, and agentShow snapshots.
+  const connectionsScroll = useRef<{
+    owner: LinkPosition;
+    position: LinkPosition;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (
+      connectionsScroll.current !== null &&
+      connectionsScroll.current.owner !== selection?.connections
+    ) {
+      connectionsScroll.current = null;
+    }
+  }, [selection?.connections]);
+  const liveConnections = useCallback((base: LinkPosition): LinkPosition => {
+    const saved = connectionsScroll.current;
+    return saved !== null && saved.owner === base ? saved.position : base;
+  }, []);
+  const liveSelection = useCallback((): Selection | null => {
+    const cur = selectionRef.current;
+    const saved = connectionsScroll.current;
+    if (cur?.connections !== undefined && saved !== null && saved.owner === cur.connections) {
+      return {
+        ...cur,
+        connections: saved.position,
+      };
+    }
+    return cur;
+  }, []);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorFull, setInspectorFull] = useState(false);
   /** Which drive's part of a merged stone the inspector shows, by `driveKey`. */
@@ -2351,7 +2407,11 @@ export default function RiverView({
       tops,
       placeKept,
       row: selection,
-      setRow: (row) => setSelection(row === null ? null : { node: null, ...row }),
+      liveRow: liveSelection,
+      setRow: (row) => {
+        connectionsScroll.current = null;
+        setSelection(row === null ? null : { node: null, ...row });
+      },
       answer:
         found === null
           ? null
@@ -3613,7 +3673,7 @@ export default function RiverView({
   const agentShow = {
     shown,
     bankOffset: river.bankOffset,
-    selection,
+    liveSelection,
     searching,
     searchQuestion: search.question,
     unfolded: search.unfolded,
@@ -3655,6 +3715,7 @@ export default function RiverView({
       if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
       else cur.endSearch();
       if (!stays(snap)) putFile(snap.openLeaf);
+      connectionsScroll.current = null;
       setSelection(snap.selection);
       void cur.revisit(snap.request, snap.bankOffset);
     };
@@ -3664,7 +3725,7 @@ export default function RiverView({
         return {
           request: cur.shown,
           bankOffset: cur.bankOffset,
-          selection: cur.selection,
+          selection: cur.liveSelection(),
           searchQuestion: cur.searching ? cur.searchQuestion : null,
           openLeaf: cur.openLeaf,
         };
@@ -5336,6 +5397,7 @@ export default function RiverView({
                 <JourneyMap
                   connections={Connections}
                   subject={selection}
+                  livePosition={liveConnections}
                   onLinks={(hit) => {
                     walk.leave(hit.node.id);
                     keepIncomingOf(null);
@@ -5348,9 +5410,24 @@ export default function RiverView({
                     });
                   }}
                   onVisit={(hit) => goNode({ hit })}
-                  onPosition={(connections) =>
-                    selection && setSelection({ ...selection, connections })
-                  }
+                  onPosition={(connections) => {
+                    const cur = selectionRef.current;
+                    if (!cur) return;
+                    const prev = cur.connections;
+                    if (prev !== undefined) {
+                      // Publish the complete position synchronously before scheduling any semantic
+                      // state update so a batched Back/Forward/leave in the same turn captures it.
+                      connectionsScroll.current = { owner: prev, position: connections };
+                      if (
+                        prev.group === connections.group &&
+                        prev.offset === connections.offset &&
+                        prev.edge === connections.edge
+                      ) {
+                        return;
+                      }
+                    }
+                    setSelection({ ...cur, connections });
+                  }}
                   onSelectionRows={pairing ? updateJourneyRows : undefined}
                   frame={frame}
                   atlas={atlas}

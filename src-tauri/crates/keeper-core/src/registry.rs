@@ -136,7 +136,7 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
             "could not create data dir: {e}"
         )))
     })?;
-    let conn = Connection::open(db_path(data_dir))
+    let mut conn = Connection::open(db_path(data_dir))
         .map_err(|e| CoreError::Internal(format!("could not open keeper.db: {e}")))?;
     // Wait on a briefly-held write lock rather than erroring immediately: WAL
     // serializes writers, and every caller here opens its own short-lived
@@ -145,118 +145,160 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
         .map_err(|e| CoreError::Internal(format!("could not set busy timeout: {e}")))?;
     overwrites_what_it_deletes(&conn)
         .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
-    let version: i64 = conn
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|e| CoreError::Internal(format!("could not read keeper.db user_version: {e}")))?;
-    if version < REGISTRY_SCHEMA_VERSION {
-        // WAL for crash resilience (NFR-8). `pragma_update` runs the PRAGMA.
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS accounts(\
-                account_id TEXT PRIMARY KEY, \
-                user_id TEXT NOT NULL, \
-                homeserver_url TEXT NOT NULL, \
-                device_id TEXT NOT NULL, \
-                created_ts INTEGER NOT NULL\
-            )",
-            [],
-        )
-        .map_err(|e| CoreError::Internal(format!("could not ensure accounts schema: {e}")))?;
-        // App-wide key/value settings (Story 2.6). Holds the non-secret `sdk_encryption`
-        // posture; never any secret material (passphrases live only in the Keychain).
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS settings(\
-                key TEXT PRIMARY KEY, \
-                value TEXT NOT NULL\
-            )",
-            [],
-        )
-        .map_err(|e| CoreError::Internal(format!("could not ensure settings schema: {e}")))?;
-        // Local pin membership + user-controlled order (Story 4.3). Pins have no
-        // Matrix representation (no standard *notable* tag), so they persist locally,
-        // keyed by (account, room), ordered by `sort_order` ascending across accounts.
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS pins(\
-                account_id TEXT NOT NULL, \
-                room_id TEXT NOT NULL, \
-                sort_order INTEGER NOT NULL, \
-                PRIMARY KEY(account_id, room_id)\
-            )",
-            [],
-        )
-        .map_err(|e| CoreError::Internal(format!("could not ensure pins schema: {e}")))?;
-        // Persistent per-chat composer drafts (Story 7.1, AD-15). Unsent text is durable,
-        // keyed by (account, room), so switching chats / force-quitting / crashing never
-        // loses a half-written message. Never any secret material; draft bodies are never
-        // logged. Mirrors the `pins` precedent for per-(account, room) keeper-local state.
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS drafts(\
-                account_id TEXT NOT NULL, \
-                room_id TEXT NOT NULL, \
-                body TEXT NOT NULL, \
-                updated_ts INTEGER NOT NULL, \
-                PRIMARY KEY(account_id, room_id)\
-            )",
-            [],
-        )
-        .map_err(|e| CoreError::Internal(format!("could not ensure drafts schema: {e}")))?;
-        // Per-chat Incognito override (Story 8.1). Tri-state: a present row's `enabled`
-        // (0/1) overrides the account/global scopes for `(account, room)`; an absent row
-        // means "inherit the next-broader scope". Mirrors the `drafts`/`pins` precedent
-        // for per-(account, room) keeper-local state. Never any secret material.
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS chat_incognito(\
-                account_id TEXT NOT NULL, \
-                room_id TEXT NOT NULL, \
-                enabled INTEGER NOT NULL, \
-                PRIMARY KEY(account_id, room_id)\
-            )",
-            [],
-        )
-        .map_err(|e| CoreError::Internal(format!("could not ensure chat_incognito schema: {e}")))?;
-        // Persistent held-send outbox (Story 8.3, Undo-Send Window). An approved send with
-        // a positive Undo-Send window is written here instead of the SDK send queue, then
-        // dispatched by the per-account scheduler once `dispatch_at_ts` elapses. Durable in
-        // WAL so a crash/restart never silently loses a held message (NFR-8). Unlike drafts
-        // there can be MANY rows per (account, room), so the primary key is a unique `id`
-        // (a fresh `TransactionId`), not `(account, room)`. Bodies are never logged.
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS outbox(\
-                id TEXT PRIMARY KEY, \
-                account_id TEXT NOT NULL, \
-                room_id TEXT NOT NULL, \
-                body TEXT NOT NULL, \
-                held_at_ts INTEGER NOT NULL, \
-                dispatch_at_ts INTEGER NOT NULL\
-            )",
-            [],
-        )
-        .map_err(|e| CoreError::Internal(format!("could not ensure outbox schema: {e}")))?;
-        ensure_outbox_columns(&conn)?;
-        // Per-Network mute set (Story 10.2, FR-52). A present row mutes every Chat bridged
-        // to that Network's label across all accounts; an absent row means "not muted".
-        // Matrix has no "network" concept, so this is keeper-local (evaluated in the notify
-        // decision and at inbox emit). Keyed by the Network's display label — the same
-        // cross-account identifier the Networks sidebar selects on. Never any secret material.
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS muted_networks(\
-                network_id TEXT PRIMARY KEY\
-            )",
-            [],
-        )
-        .map_err(|e| CoreError::Internal(format!("could not ensure muted_networks schema: {e}")))?;
-        ensure_hue_index_column(&conn)?;
-        ensure_provider_column(&conn)?;
-        ensure_incognito_column(&conn)?;
-        retire_bots(&conn)?;
-        retire_view_flags(&conn)?;
-        conn.pragma_update(None, "user_version", REGISTRY_SCHEMA_VERSION)
-            .map_err(|e| {
-                CoreError::Internal(format!("could not stamp keeper.db user_version: {e}"))
-            })?;
+    if schema_version(&conn)? < REGISTRY_SCHEMA_VERSION {
+        keep_a_wal(&conn)?;
+        // Two openings may find the base new, or older, at once: of keeper's window and of
+        // its background service, or of two tasks of one. One of them sets it up, whole or
+        // not at all. The other waits here, looks again and finds it done.
+        let failed = |e| CoreError::Internal(format!("could not set keeper.db up: {e}"));
+        let setup = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        if schema_version(&setup)? < REGISTRY_SCHEMA_VERSION {
+            set_up(&setup)?;
+        }
+        setup.commit().map_err(failed)?;
     }
     Ok(conn)
+}
+
+/// WAL for crash resilience (NFR-8). SQLite does not wait for another opening as it changes
+/// the journal, whatever `busy_timeout` says, so this waits for it.
+fn keep_a_wal(conn: &Connection) -> Result<(), CoreError> {
+    let until = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        // `query_one` steps the PRAGMA to `SQLITE_DONE`, surfacing commit errors rather
+        // than swallowing them in `Statement::drop`.
+        match conn.query_one("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)) {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(CoreError::Internal(format!(
+                    "could not set WAL mode: journal_mode stayed {mode}"
+                )));
+            }
+            Err(e) => {
+                return Err(CoreError::Internal(format!("could not set WAL mode: {e}")));
+            }
+        }
+    }
+}
+
+/// Which [`REGISTRY_SCHEMA_VERSION`] the base has; 0 for a new one.
+fn schema_version(conn: &Connection) -> Result<i64, CoreError> {
+    conn.pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| CoreError::Internal(format!("could not read keeper.db user_version: {e}")))
+}
+
+/// Every table and column of `keeper.db`, and what earlier versions kept that goes. Inside
+/// the one transaction of [`open`].
+fn set_up(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS accounts(\
+            account_id TEXT PRIMARY KEY, \
+            user_id TEXT NOT NULL, \
+            homeserver_url TEXT NOT NULL, \
+            device_id TEXT NOT NULL, \
+            created_ts INTEGER NOT NULL\
+        )",
+        [],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not ensure accounts schema: {e}")))?;
+    // App-wide key/value settings (Story 2.6). Holds the non-secret `sdk_encryption`
+    // posture; never any secret material (passphrases live only in the Keychain).
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS settings(\
+            key TEXT PRIMARY KEY, \
+            value TEXT NOT NULL\
+        )",
+        [],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not ensure settings schema: {e}")))?;
+    // Local pin membership + user-controlled order (Story 4.3). Pins have no
+    // Matrix representation (no standard *notable* tag), so they persist locally,
+    // keyed by (account, room), ordered by `sort_order` ascending across accounts.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS pins(\
+            account_id TEXT NOT NULL, \
+            room_id TEXT NOT NULL, \
+            sort_order INTEGER NOT NULL, \
+            PRIMARY KEY(account_id, room_id)\
+        )",
+        [],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not ensure pins schema: {e}")))?;
+    // Persistent per-chat composer drafts (Story 7.1, AD-15). Unsent text is durable,
+    // keyed by (account, room), so switching chats / force-quitting / crashing never
+    // loses a half-written message. Never any secret material; draft bodies are never
+    // logged. Mirrors the `pins` precedent for per-(account, room) keeper-local state.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS drafts(\
+            account_id TEXT NOT NULL, \
+            room_id TEXT NOT NULL, \
+            body TEXT NOT NULL, \
+            updated_ts INTEGER NOT NULL, \
+            PRIMARY KEY(account_id, room_id)\
+        )",
+        [],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not ensure drafts schema: {e}")))?;
+    // Per-chat Incognito override (Story 8.1). Tri-state: a present row's `enabled`
+    // (0/1) overrides the account/global scopes for `(account, room)`; an absent row
+    // means "inherit the next-broader scope". Mirrors the `drafts`/`pins` precedent
+    // for per-(account, room) keeper-local state. Never any secret material.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS chat_incognito(\
+            account_id TEXT NOT NULL, \
+            room_id TEXT NOT NULL, \
+            enabled INTEGER NOT NULL, \
+            PRIMARY KEY(account_id, room_id)\
+        )",
+        [],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not ensure chat_incognito schema: {e}")))?;
+    // Persistent held-send outbox (Story 8.3, Undo-Send Window). An approved send with
+    // a positive Undo-Send window is written here instead of the SDK send queue, then
+    // dispatched by the per-account scheduler once `dispatch_at_ts` elapses. Durable in
+    // WAL so a crash/restart never silently loses a held message (NFR-8). Unlike drafts
+    // there can be MANY rows per (account, room), so the primary key is a unique `id`
+    // (a fresh `TransactionId`), not `(account, room)`. Bodies are never logged.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS outbox(\
+            id TEXT PRIMARY KEY, \
+            account_id TEXT NOT NULL, \
+            room_id TEXT NOT NULL, \
+            body TEXT NOT NULL, \
+            held_at_ts INTEGER NOT NULL, \
+            dispatch_at_ts INTEGER NOT NULL\
+        )",
+        [],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not ensure outbox schema: {e}")))?;
+    ensure_outbox_columns(conn)?;
+    // Per-Network mute set (Story 10.2, FR-52). A present row mutes every Chat bridged
+    // to that Network's label across all accounts; an absent row means "not muted".
+    // Matrix has no "network" concept, so this is keeper-local (evaluated in the notify
+    // decision and at inbox emit). Keyed by the Network's display label — the same
+    // cross-account identifier the Networks sidebar selects on. Never any secret material.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS muted_networks(\
+            network_id TEXT PRIMARY KEY\
+        )",
+        [],
+    )
+    .map_err(|e| CoreError::Internal(format!("could not ensure muted_networks schema: {e}")))?;
+    ensure_hue_index_column(conn)?;
+    ensure_provider_column(conn)?;
+    ensure_incognito_column(conn)?;
+    retire_bots(conn)?;
+    retire_view_flags(conn)?;
+    conn.pragma_update(None, "user_version", REGISTRY_SCHEMA_VERSION)
+        .map_err(|e| CoreError::Internal(format!("could not stamp keeper.db user_version: {e}")))
 }
 
 /// Every acknowledged note revision (`notes.read.<note_id>`) stored on this
@@ -465,11 +507,8 @@ fn retire_bots(conn: &Connection) -> Result<(), CoreError> {
     if done {
         return Ok(());
     }
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| err("transaction", e))?;
     for table in RETIRED_BOT_TABLES {
-        tx.execute_batch(&format!("DROP TABLE IF EXISTS {table}"))
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {table}"))
             .map_err(|e| err("tables", e))?;
     }
     for (old, new) in RETIRED_VOICE_KEYS {
@@ -478,7 +517,7 @@ fn retire_bots(conn: &Connection) -> Result<(), CoreError> {
         } else {
             ""
         };
-        tx.execute(
+        conn.execute(
             &format!(
                 "INSERT INTO settings(key, value) SELECT ?2, value FROM settings \
                  WHERE key = ?1{agent_only} ON CONFLICT(key) DO NOTHING"
@@ -486,23 +525,23 @@ fn retire_bots(conn: &Connection) -> Result<(), CoreError> {
             rusqlite::params![old, new],
         )
         .map_err(|e| err("voice settings", e))?;
-        tx.execute(
+        conn.execute(
             "DELETE FROM settings WHERE key = ?1",
             rusqlite::params![old],
         )
         .map_err(|e| err("voice settings", e))?;
     }
-    tx.execute(
+    conn.execute(
         "DELETE FROM settings WHERE key = ?1",
         rusqlite::params![RETIRED_BOT_SETTING],
     )
     .map_err(|e| err("settings", e))?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO settings(key, value) VALUES (?1, '1')",
         rusqlite::params![BOTS_RETIRED_KEY],
     )
     .map_err(|e| err("marker", e))?;
-    tx.commit().map_err(|e| err("transaction", e))
+    Ok(())
 }
 
 /// Fold the two answer switches an older build kept in `keeper.db` into
@@ -535,8 +574,7 @@ fn retire_view_flags(conn: &Connection) -> Result<(), CoreError> {
         return Ok(());
     }
     let [reasoning, details] = held.map(|value| value.as_ref().and_then(RetiredValue::flag));
-    let tx = conn.unchecked_transaction().map_err(err)?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
         rusqlite::params![
             AGENTS_VIEW_MODE_KEY,
@@ -544,12 +582,12 @@ fn retire_view_flags(conn: &Connection) -> Result<(), CoreError> {
         ],
     )
     .map_err(err)?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM settings WHERE key IN (?1, ?2)",
         rusqlite::params![RETIRED_VIEW_FLAGS[0], RETIRED_VIEW_FLAGS[1]],
     )
     .map_err(err)?;
-    tx.commit().map_err(err)
+    Ok(())
 }
 
 /// Read a single settings value by key, or `None` when unset.
@@ -1216,13 +1254,11 @@ fn ensure_thread_outbox(conn: &Connection, mixed: bool) -> Result<(), CoreError>
         return Ok(());
     }
     conn.execute_batch(
-        "BEGIN IMMEDIATE; \
-         INSERT OR IGNORE INTO thread_outbox(id, account_id, room_id, body, held_at_ts, \
+        "INSERT OR IGNORE INTO thread_outbox(id, account_id, room_id, body, held_at_ts, \
             dispatch_at_ts, kind, line, reply_to, attachment, thread_root) \
             SELECT id, account_id, room_id, body, held_at_ts, dispatch_at_ts, kind, line, \
             reply_to, attachment, thread_root FROM outbox WHERE thread_root IS NOT NULL; \
-         DELETE FROM outbox WHERE thread_root IS NOT NULL; \
-         COMMIT",
+         DELETE FROM outbox WHERE thread_root IS NOT NULL;",
     )
     .map_err(failed)
 }
@@ -1276,8 +1312,17 @@ fn move_sealed_outbox_rows(conn: &Connection) -> Result<(), CoreError> {
              DELETE FROM {table} WHERE {marked};"
         )
     });
-    conn.execute_batch(&format!("BEGIN IMMEDIATE; {} COMMIT", moved.concat()))
-        .map_err(failed)
+    let moved = moved.concat();
+    if conn.is_autocommit() {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(failed)?;
+        tx.execute_batch(&moved).map_err(failed)?;
+        tx.commit().map_err(failed)
+    } else {
+        // Already inside `open()`'s IMMEDIATE set-up transaction.
+        conn.execute_batch(&moved).map_err(failed)
+    }
 }
 
 /// The `settings` key holding the global Incognito default (Story 8.1). Stored as
@@ -7392,6 +7437,209 @@ mod tests {
         assert_eq!(all.len(), 1, "only acctB's held row survives");
         assert_eq!(all[0].id, "o3");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// keeper's window and its background service start together, on a machine that has no
+    /// base yet. One found a column missing that the other was just adding, and the whole
+    /// opening failed with "duplicate column name".
+    #[test]
+    fn openings_that_all_find_the_base_new_set_it_up_once() {
+        for _ in 0..25 {
+            let dir = temp_dir();
+            let together = std::sync::Barrier::new(8);
+            std::thread::scope(|threads| {
+                let openings: Vec<_> = (0..8)
+                    .map(|_| {
+                        threads.spawn(|| {
+                            together.wait();
+                            open(&dir).map(drop)
+                        })
+                    })
+                    .collect();
+                for opening in openings {
+                    opening.join().expect("ran").expect("opened");
+                }
+            });
+            let conn = open(&dir).expect("open");
+            assert_eq!(
+                schema_version(&conn).expect("read"),
+                REGISTRY_SCHEMA_VERSION
+            );
+            let columns: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('accounts') \
+                     WHERE name IN ('hue_index', 'provider', 'incognito')",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("columns");
+            assert_eq!(columns, 3);
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .expect("journal_mode");
+            assert_eq!(mode.to_lowercase(), "wal");
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn concurrent_openings_upgrade_and_seal_a_legacy_base_once() {
+        for _ in 0..10 {
+            let dir = temp_dir();
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            {
+                let seed = Connection::open(db_path(&dir)).expect("seed open");
+                seed.execute_batch(
+                    "CREATE TABLE accounts(\
+                        account_id TEXT PRIMARY KEY, \
+                        user_id TEXT NOT NULL, \
+                        homeserver_url TEXT NOT NULL, \
+                        device_id TEXT NOT NULL, \
+                        created_ts INTEGER NOT NULL\
+                     ); \
+                     CREATE TABLE settings(\
+                        key TEXT PRIMARY KEY, \
+                        value TEXT NOT NULL\
+                     ); \
+                     CREATE TABLE bots(id TEXT PRIMARY KEY); \
+                     CREATE TABLE outbox(\
+                        id TEXT PRIMARY KEY, \
+                        account_id TEXT NOT NULL, \
+                        room_id TEXT NOT NULL, \
+                        body TEXT NOT NULL, \
+                        held_at_ts INTEGER NOT NULL, \
+                        dispatch_at_ts INTEGER NOT NULL, \
+                        thread_root TEXT, \
+                        stuck TEXT\
+                     ); \
+                     INSERT INTO settings(key, value) VALUES \
+                        ('bots.wake_phrase', 'hey keeper'), \
+                        ('agents.show_reasoning', '1'); \
+                     INSERT INTO outbox(id, account_id, room_id, body, held_at_ts, dispatch_at_ts, thread_root, stuck) \
+                     VALUES \
+                        ('legacy-sealed', 'acct1', '!r:x', 'sealed body', 1, 2, NULL, 'not encrypted'), \
+                        ('legacy-thread', 'acct1', '!r:x', 'thread body', 3, 4, '$root', NULL);",
+                )
+                .expect("seed legacy schema");
+            }
+            let together = std::sync::Barrier::new(8);
+            std::thread::scope(|threads| {
+                let openings: Vec<_> = (0..8)
+                    .map(|_| {
+                        threads.spawn(|| {
+                            together.wait();
+                            open(&dir).map(drop)
+                        })
+                    })
+                    .collect();
+                for opening in openings {
+                    opening.join().expect("ran").expect("opened");
+                }
+            });
+            let conn = open(&dir).expect("open");
+            assert_eq!(
+                schema_version(&conn).expect("schema_version"),
+                REGISTRY_SCHEMA_VERSION
+            );
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .expect("journal_mode");
+            assert_eq!(mode.to_lowercase(), "wal");
+            let in_outbox: i64 = conn
+                .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+                .expect("outbox count");
+            let (sealed_id, sealed_body): (String, String) = conn
+                .query_row("SELECT id, body FROM sealed_outbox", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .expect("sealed_outbox row");
+            let (thread_id, thread_root): (String, String) = conn
+                .query_row("SELECT id, thread_root FROM thread_outbox", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .expect("thread_outbox row");
+            let bots_table: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'bots'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("bots table gone");
+            let wake_phrase: String = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![VOICE_WAKE_PHRASE_KEY],
+                    |r| r.get(0),
+                )
+                .expect("migrated wake phrase");
+            let view_mode: String = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![AGENTS_VIEW_MODE_KEY],
+                    |r| r.get(0),
+                )
+                .expect("migrated view mode");
+            assert_eq!(in_outbox, 0);
+            assert_eq!(
+                (sealed_id.as_str(), sealed_body.as_str()),
+                ("legacy-sealed", "sealed body")
+            );
+            assert_eq!(
+                (thread_id.as_str(), thread_root.as_str()),
+                ("legacy-thread", "$root")
+            );
+            assert_eq!(bots_table, 0);
+            assert_eq!(wake_phrase, "hey keeper");
+            assert_eq!(view_mode, "thinking");
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn concurrent_outbox_lists_move_legacy_sealed_rows_once() {
+        for _ in 0..10 {
+            let dir = temp_dir();
+            let conn = open(&dir).expect("init");
+            conn.execute(
+                "INSERT INTO outbox(id, account_id, room_id, body, held_at_ts, dispatch_at_ts, stuck) \
+                 VALUES ('legacy-2', 'acct1', '!r:x', 'hi', 1, 2, 'not encrypted')",
+                [],
+            )
+            .expect("seed unsealed row");
+            drop(conn);
+
+            let together = std::sync::Barrier::new(8);
+            std::thread::scope(|threads| {
+                let reads: Vec<_> = (0..8)
+                    .map(|_| {
+                        threads.spawn(|| {
+                            together.wait();
+                            list_outbox_rows(&dir)
+                        })
+                    })
+                    .collect();
+                for read in reads {
+                    let rows = read.join().expect("ran").expect("listed");
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].id, "legacy-2");
+                    assert_eq!(rows[0].stuck, Some(HeldStuck::NotEncrypted));
+                }
+            });
+
+            let conn = open(&dir).expect("reopen");
+            let in_outbox: i64 = conn
+                .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+                .expect("outbox count");
+            let in_sealed: i64 = conn
+                .query_row("SELECT count(*) FROM sealed_outbox", [], |r| r.get(0))
+                .expect("sealed_outbox count");
+            assert_eq!(in_outbox, 0);
+            assert_eq!(in_sealed, 1);
+            drop(conn);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { coreClient } from "@/lib/core";
 import type { SavedPart, StateCheckOutput } from "@/lib/core/gen/modules/a2ui";
 import { FileRefusal } from "@/lib/keeperbook/session/page-files";
+import { type Owner, ownerNow, principalNow } from "@/lib/keeperbook/session/principal";
 import { isTooLarge, textOf, whyNotRead } from "@/lib/stores/a2ui/saved-files";
 import { apart } from "@/lib/stores/a2ui/saved-names";
 import {
@@ -43,6 +44,7 @@ import {
 import { differencesOf, valuesOf } from "@/lib/stores/a2ui/saved-values";
 import { a2uiApp, holdBeside, slotOfSurface } from "@/lib/stores/a2ui-app";
 import { useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
+import { AskAboutThis } from "./ask-about-this";
 import type { Gate } from "./gate";
 import type { Notice } from "./panel-bar";
 import { sayBeside, sayOver } from "./say";
@@ -233,6 +235,7 @@ const Side = ({ value }: { value: string | null }) =>
 export function SavedRead({
   gate,
   row,
+  link,
   surfaceId,
   onBack,
   onDone,
@@ -240,6 +243,8 @@ export function SavedRead({
   /** A restore is an act as a deletion is: one at a time. */
   gate: Gate;
   row: SavedRow;
+  /** Live node link from the latest listing so an open read gains Ask about this… once the node settles. */
+  link?: string | null;
   /** The panel it is read at; `null` in the list of every panel. */
   surfaceId: string | null;
   onBack: () => void;
@@ -251,6 +256,7 @@ export function SavedRead({
   const [doing, setDoing] = useState<"beside" | "here" | null>(null);
   const [refused, setRefused] = useState<string | null>(null);
   const back = useRef<HTMLButtonElement>(null);
+  const [notAsked, setNotAsked] = useState<string | null>(null);
   const [about, keeps, why] = [useId(), useId(), useId()];
   useEffect(() => back.current?.focus(), []);
 
@@ -276,13 +282,15 @@ export function SavedRead({
       alive.current = false;
     };
   }, []);
-  const act = async (what: "beside" | "here", run: () => Promise<void>) => {
+  const act = async (what: "beside" | "here", run: (owner: Owner) => Promise<void>) => {
     if (doing !== null) return;
+    const owner = ownerNow();
     setDoing(what);
     setRefused(null);
     try {
-      await gate.alone(run);
+      await gate.alone(() => run(owner));
     } catch (error: unknown) {
+      if (!owner.still()) return;
       logSaved("a2ui.surface_restore", error);
       const why = (what === "here" ? whyNotReplaced : whyNot)(
         error,
@@ -301,17 +309,18 @@ export function SavedRead({
     }
   };
   const beside = () =>
-    act("beside", async () => {
+    act("beside", async (owner) => {
       if (read.kind !== "read") return;
       // Asked before: the panel may go while its copy is drawn.
       const slot = surfaceId === null ? null : slotOfSurface(surfaceId);
       const { surface_id: copy } = await restoredBeside(read.source);
+      if (!owner.still()) return;
       if (slot !== null) holdBeside(copy, slot);
       void sayBeside(row.name, copy);
       onDone(null);
     });
   const inPlace = useCallback(
-    async (source: StateSource, target: string): Promise<Notice> => {
+    async (source: StateSource, target: string, owner: Owner): Promise<Notice | null> => {
       // What is not known to be gone is not said to be.
       const saved = async (otherwise: readonly string[]) => {
         try {
@@ -322,20 +331,26 @@ export function SavedRead({
         }
       };
       const before = await saved([]);
+      if (!owner.still()) return null;
       const { undo } = await restoredHere(source, target);
       const after = await saved(before);
+      if (!owner.still()) return null;
       const room = noLongerKept(before.filter((one) => !after.includes(one)).length);
       const done = `“${apart(row.name)}” is restored.`;
       if (!undo) return { text: done, surfaceId: target };
       const kept = "Your previous state is under Kept on this device.";
+      const by = owner.principal;
       return {
         text: [done, kept, room].filter((part) => part !== null).join(" "),
         surfaceId: target,
         undo: async () => {
+          if (principalNow() !== by) return;
           try {
             await restoredHere({ kept_id: undo }, target);
+            if (principalNow() !== by) return;
             onDone({ text: "Your previous state is back.", surfaceId: target });
           } catch (error: unknown) {
+            if (principalNow() !== by) return;
             logSaved("a2ui.surface_restore", error);
             onDone({ text: whyNotReplaced(error, "keeper could not bring it back.") });
           }
@@ -384,6 +399,24 @@ export function SavedRead({
             )}
           </span>
         </p>
+        {/* Neither a state on this device alone nor a file the map does not know yet has a link. */}
+        {(() => {
+          const activeLink = link !== undefined ? link : row.from === "drive" ? row.link : null;
+          return (
+            row.from === "drive" &&
+            activeLink !== null && (
+              <AskAboutThis
+                subject={{ title: row.name, link: activeLink }}
+                onRefused={setNotAsked}
+              />
+            )
+          );
+        })()}
+        {notAsked !== null && (
+          <p role="alert" className="w-full text-sm font-medium text-destructive">
+            {notAsked}
+          </p>
+        )}
       </header>
       {read.kind === "reading" && (
         <p role="status" className="p-3 text-sm text-muted-foreground">
@@ -472,7 +505,10 @@ export function SavedRead({
                         aria-busy={doing === "here"}
                         aria-describedby={keeps}
                         onClick={() =>
-                          void act("here", async () => onDone(await inPlace(read.source, here)))
+                          void act("here", async (owner) => {
+                            const notice = await inPlace(read.source, here, owner);
+                            if (owner.still() && notice !== null) onDone(notice);
+                          })
                         }
                       >
                         Restore here

@@ -37,8 +37,16 @@ use sha2::{Digest as _, Sha256};
 use crate::core_ipc::CoreError;
 use crate::notes_vault::{self, Vault};
 
-/// How often a vault's map is asked whether it says something else.
+/// How often a vault's map is asked whether it says something else while a
+/// keeper window is focused or a recent local edit is reconciling.
 const EVERY: Duration = Duration::from_secs(3);
+/// How often an unfocused, idle vault asks the map.
+const IDLE_EVERY: Duration = Duration::from_secs(60);
+/// Bounded wall-clock window during which an unfocused vault keeps the fast
+/// [`EVERY`] cadence after a local edit, file mutation, or graph write before
+/// always returning to [`IDLE_EVERY`] (regardless of stalled uploads, untouched
+/// drafts, offline deletions, or retryable graph failures).
+const FAST_WINDOW: Duration = Duration::from_secs(30);
 /// The same where the operation is not there.
 const SELDOM: Duration = Duration::from_secs(30);
 /// How long a title or a block holds still before it is told: every edit of a
@@ -147,6 +155,9 @@ struct Known {
     again: HashMap<String, Again>,
     /// The made ids an editor held at the last look.
     open: HashSet<String>,
+    /// Wall-clock deadline until which an unfocused vault keeps the fast
+    /// [`EVERY`] cadence to reconcile recent local changes.
+    fast_until: Option<Instant>,
     /// Something here is not in the index yet.
     stirred: bool,
     /// A move is not in [`KEPT_FILE`] yet.
@@ -178,6 +189,16 @@ struct KeptDue {
 static KNOWN: LazyLock<Mutex<HashMap<String, Known>>> = LazyLock::new(Mutex::default);
 /// One question at a time, so an older answer never lands on a newer one.
 static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(desktop)]
+fn focus_snapshot() -> (bool, Option<Instant>) {
+    crate::keeper_windows::focus_snapshot()
+}
+
+#[cfg(not(desktop))]
+fn focus_snapshot() -> (bool, Option<Instant>) {
+    (true, None)
+}
 
 fn known() -> MutexGuard<'static, HashMap<String, Known>> {
     KNOWN
@@ -413,6 +434,13 @@ pub(crate) fn load(vault: &Vault) {
         known.moved = kept.moved;
         known.following = since(due.following);
         known.owed = since(due.owed);
+        if !known.following.is_empty()
+            || !known.owed.is_empty()
+            || !known.moved.is_empty()
+            || made.iter().any(|item| item.entry.is_none())
+        {
+            known.bump_fast();
+        }
         known.made = made;
     });
 }
@@ -476,6 +504,7 @@ pub(crate) fn made(vault: &Vault, made: MadeNote) {
             !drop
         });
         known.made.push(made);
+        known.bump_fast();
         known.stirred = true;
     });
     keep_made(vault);
@@ -492,6 +521,7 @@ pub(crate) fn made_is(vault: &Vault, id: &str, written: bool) {
             true => made.id == id || made.entry.is_some() || Some(&made.path) != path.as_ref(),
             false => made.id != id,
         });
+        known.bump_fast();
         known.stirred = true;
         known.made.len() != before
     });
@@ -511,6 +541,7 @@ pub(crate) fn gone(vault: &Vault, rel: &str) {
         }
         known.left.extend(known.moved.remove(rel));
         known.mark = None;
+        known.bump_fast();
         let before = known.made.len();
         known
             .made
@@ -548,6 +579,7 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
         if let Some(since) = known.owed.remove(from) {
             known.owed.insert(to.to_owned(), since);
         }
+        known.bump_fast();
         known.stirred = true;
         let made = known.unplaced_mut(from);
         made.map(|made| to.clone_into(&mut made.path)).is_some()
@@ -560,7 +592,19 @@ pub(crate) fn renamed(vault: &Vault, from: &str, to: &str) {
 /// The file at `rel` was read anew: with `before`, it had another block when it
 /// was read last. Its node is told once the drive has this version ([`settle`]).
 pub(crate) fn read_anew(vault: &Vault, rel: &str, before: &Filed, now: &Filed) {
-    if before.block == now.block || !crate::notes_files::is_files_vault(vault) {
+    if !crate::notes_files::is_files_vault(vault) {
+        return;
+    }
+    if before.block == now.block {
+        // Even body-only edits on an unplaced draft (same frontmatter block)
+        // wake fast reconciliation so a previously idle draft gets placed promptly.
+        if before.content != now.content {
+            with(&vault.id, |known| {
+                if known.unplaced(rel).is_some() {
+                    known.bump_fast();
+                }
+            });
+        }
         return;
     }
     with(&vault.id, |known| {
@@ -583,6 +627,7 @@ pub(crate) fn read_anew(vault: &Vault, rel: &str, before: &Filed, now: &Filed) {
         if told.iter().any(|told| *told != now.block) {
             let (what, at) = (Owed { told, ours }, Instant::now());
             known.owed.insert(rel.to_owned(), Since { what, at });
+            known.bump_fast();
         }
     });
 }
@@ -596,11 +641,15 @@ pub(crate) fn saved(vault: &Vault, rel: &str, was: &str, now: &str) {
     let (made, follows) = with(&vault.id, |known| {
         let at = Instant::now();
         if let Some(made) = known.unplaced_mut(rel) {
-            let Some(title) = title_after(&made.title, was, now) else {
+            let id = made.id.clone();
+            let title = title_after(&made.title, was, now);
+            known.bump_fast();
+            let Some(title) = title else {
                 return (false, false);
             };
-            made.title = title;
-            let id = made.id.clone();
+            if let Some(made) = known.unplaced_mut(rel) {
+                made.title = title;
+            }
             known.titled.insert(id, at);
             known.stirred = true;
             return (true, false);
@@ -622,6 +671,7 @@ pub(crate) fn saved(vault: &Vault, rel: &str, was: &str, now: &str) {
                 known.following.insert(rel.to_owned(), Since { what, at });
             }
         }
+        known.bump_fast();
         known.stirred = true;
         (false, true)
     });
@@ -641,18 +691,60 @@ fn look_who_is_open(vault: &Vault) -> bool {
         let made = known.made.iter().map(|made| &made.id);
         let open: HashSet<String> = made.filter(|id| open.contains(*id)).cloned().collect();
         let moved = open != known.open;
+        if moved {
+            known.bump_fast();
+        }
         known.open = open;
         moved
     })
 }
 
+impl Known {
+    fn bump_fast(&mut self) {
+        self.fast_until = Some(Instant::now() + FAST_WINDOW);
+    }
+
+    /// Whether an unfocused vault should keep the fast [`EVERY`] cadence:
+    /// true only during a bounded [`FAST_WINDOW`] after a local mutation or
+    /// graph write, or until an open-editor set change is observed by `round()`.
+    /// Guaranteed to expire independently of graph responses, stalled uploads,
+    /// untouched drafts, offline deletions, or retryable errors.
+    fn fast_active(&self, now: Instant, open: &HashSet<String>) -> bool {
+        if self.fast_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        let open_made_count = self
+            .made
+            .iter()
+            .filter(|made| open.contains(&made.id))
+            .count();
+        open_made_count != self.open.len() || self.open.iter().any(|id| !open.contains(id))
+    }
+}
+
 /// Whether it is time to ask `vault`'s map again.
 pub(crate) fn due(vault: &Vault) -> bool {
-    crate::notes_files::is_files_vault(vault)
-        && with(&vault.id, |known| {
-            let every = if known.rare { SELDOM } else { EVERY };
-            known.asked.is_none_or(|asked| asked.elapsed() >= every)
-        })
+    if !crate::notes_files::is_files_vault(vault) {
+        return false;
+    }
+    let (focused, woke_at) = focus_snapshot();
+    let open = (!focused).then(|| crate::notes_ipc::open_ids(&vault.id));
+    let now = Instant::now();
+    with(&vault.id, |known| {
+        let Some(asked) = known.asked else {
+            return true;
+        };
+        let fast = !focused && open.as_ref().is_some_and(|ids| known.fast_active(now, ids));
+        if known.rare {
+            let every = if focused || fast { SELDOM } else { IDLE_EVERY };
+            return asked.elapsed() >= every;
+        }
+        if woke_at.is_some_and(|woke| asked < woke) {
+            return true;
+        }
+        let every = if focused || fast { EVERY } else { IDLE_EVERY };
+        asked.elapsed() >= every
+    })
 }
 
 /// One round: what the map says, what is due to be told, and what it says then.
@@ -660,6 +752,7 @@ pub(crate) fn due(vault: &Vault) -> bool {
 pub(crate) async fn round(map: &dyn Map, vault: &Vault) -> bool {
     ask(map, vault).await;
     if settle(map, vault).await {
+        with(&vault.id, Known::bump_fast);
         ask(map, vault).await;
     }
     take_stirred(vault)
@@ -983,6 +1076,7 @@ pub(crate) async fn set(
         made.tags.extend(add.iter().cloned());
         made.tags.sort();
         made.tags.dedup();
+        known.bump_fast();
         known.stirred = true;
         Some(String::new())
     });
@@ -1013,6 +1107,7 @@ pub(crate) async fn set(
             }
         }
     }
+    with(&vault.id, Known::bump_fast);
     ask(map, vault).await;
     Ok(())
 }
@@ -1311,4 +1406,342 @@ pub(crate) fn hold_still(vault: &Vault) {
             again.at = past;
         }
     });
+}
+
+#[cfg(all(test, desktop))]
+mod focus_due_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn reset_focus() {
+        crate::keeper_windows::reset_focus();
+    }
+
+    fn seed_window_focus(focused_labels: &[String]) {
+        crate::keeper_windows::seed_focus(focused_labels);
+    }
+
+    fn note_window_focus(label: &str, focused: bool) {
+        crate::keeper_windows::note_focus(label, focused);
+    }
+
+    fn test_vault(id: &str) -> Vault {
+        Vault {
+            id: id.to_owned(),
+            name: "Notes".to_owned(),
+            root: PathBuf::from("/tmp/keeper-notes-due-test"),
+            local_path: PathBuf::from("/tmp/keeper-notes-due-test"),
+            config: notes_vault::VaultConfig::default(),
+            excludes: Arc::new(
+                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
+            ),
+        }
+    }
+
+    /// Unfocused idle vaults slow `graph.notes` polling from 3 s (`EVERY`) to 60 s
+    /// (`IDLE_EVERY`), wake immediately when focus returns, keep 3 s during the
+    /// bounded [`FAST_WINDOW`] after local mutations, and always return to 60 s once
+    /// that window expires (even with untouched drafts, offline-deleted edits,
+    /// round-trip renames, or `rare` unavailability).
+    #[test]
+    fn due_slows_unfocused_idle_vaults_and_bounds_fast_reconciliation() {
+        reset_focus();
+        let vault = test_vault("files-focus-due-test");
+        assert!(crate::notes_files::is_files_vault(&vault));
+        forget(&vault);
+
+        // Initial mount (`asked == None`) is always due immediately even when unfocused.
+        // Seeding initially unfocused startup (e.g. launched on an inactive workspace
+        // with no preceding `WindowEvent::Focused`) must allow the vault to enter
+        // 60 s idle cadence without waiting for a focus transition.
+        seed_window_focus(&[]);
+        assert!(
+            due(&vault),
+            "initial unobserved poll must be immediately due"
+        );
+
+        // After first ask, initially unfocused idle vault slows to 60 s (`IDLE_EVERY`),
+        // even with an expired startup FAST_WINDOW and zero focus events.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+            known.fast_until = Some(Instant::now() - Duration::from_secs(1));
+        });
+        assert!(
+            !due(&vault),
+            "initially unfocused idle vault must wait until IDLE_EVERY (60 s) with no focus events"
+        );
+
+        // A late `seed_window_focus` must never overwrite an already-observed live event.
+        note_window_focus("main", true);
+        seed_window_focus(&[]);
+        assert!(
+            due(&vault),
+            "seed_window_focus must preserve already-observed live focus state"
+        );
+        note_window_focus("main", false);
+        assert!(
+            !due(&vault),
+            "blurring main returns idle vault to 60 s cadence"
+        );
+
+        // At >= 60 s while still unfocused, it becomes due again.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(61));
+        });
+        assert!(due(&vault), "unfocused idle vault becomes due after 60 s");
+
+        // Multi-window focus: focusing capture then blurring main stays foregrounded.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+        });
+        note_window_focus("main", true);
+        note_window_focus("capture", true);
+        note_window_focus("main", false);
+        assert!(
+            due(&vault),
+            "remaining focused capture window keeps 3 s cadence"
+        );
+        note_window_focus("capture", false);
+        assert!(
+            !due(&vault),
+            "blurring last focused window returns idle vault to 60 s cadence"
+        );
+
+        // Returning focus after being idle wakes immediately even if < 3 s since last ask.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(1));
+        });
+        note_window_focus("main", true);
+        assert!(
+            due(&vault),
+            "focus return must trigger immediate catch-up refresh"
+        );
+
+        // Once asked after wake, focused vault settles to 3 s cadence.
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now());
+        });
+        assert!(
+            !due(&vault),
+            "freshly asked focused vault must wait EVERY (3 s)"
+        );
+
+        // Blur again and test bounded FAST_WINDOW for local edits while unfocused.
+        note_window_focus("main", false);
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+            known.fast_until = None;
+        });
+        assert!(!due(&vault));
+
+        // Body-only external edit (`before.block == now.block`, `before.content != now.content`)
+        // on an unplaced draft wakes fast polling; on an ordinary placed note it does not.
+        let before = Filed {
+            block: String::new(),
+            content: "sha256:aaa".to_owned(),
+            ..Filed::default()
+        };
+        let after = Filed {
+            block: String::new(),
+            content: "sha256:bbb".to_owned(),
+            ..Filed::default()
+        };
+        read_anew(&vault, "placed.md", &before, &after);
+        assert!(
+            !due(&vault),
+            "body-only edit on placed note must not wake fast polling"
+        );
+        with(&vault.id, |known| {
+            known.made.push(MadeNote {
+                id: "01JF0000000000000000000090".to_owned(),
+                path: "draft.md".to_owned(),
+                title: "Draft".to_owned(),
+                description: None,
+                tags: Vec::new(),
+                captured: true,
+                from_template: None,
+                from_template_id: None,
+                held: None,
+                blank: Some("sha256:aaa".to_owned()),
+                of: None,
+                entry: None,
+                told: None,
+            });
+        });
+        read_anew(&vault, "draft.md", &before, &after);
+        assert!(
+            due(&vault),
+            "body-only edit on unplaced draft must wake 3 s cadence"
+        );
+
+        // Once FAST_WINDOW expires, even unresolved drafts/following/owed/moved/left
+        // cannot pin an unfocused vault to 3 s polling.
+        with(&vault.id, |known| {
+            known.following.insert(
+                "deleted-offline.md".to_owned(),
+                Since {
+                    what: Following {
+                        title: "New".to_owned(),
+                        over: "Old".to_owned(),
+                    },
+                    at: Instant::now() - Duration::from_secs(60),
+                },
+            );
+            known.owed.insert(
+                "deleted-offline.md".to_owned(),
+                Since {
+                    what: Owed {
+                        told: vec!["---\ntitle: Old\n---\n".to_owned()],
+                        ours: None,
+                    },
+                    at: Instant::now() - Duration::from_secs(60),
+                },
+            );
+            known.moved.insert("b.md".to_owned(), "a.md".to_owned());
+            known.left.insert("a.md".to_owned());
+            known.fast_until = Some(Instant::now() - Duration::from_secs(1));
+        });
+        assert!(
+            !due(&vault),
+            "expired FAST_WINDOW must always return unfocused vault to 60 s idle cadence"
+        );
+
+        // `rare` (unavailable graph) keeps SELDOM (30 s) when focused or fast_active,
+        // and slows to IDLE_EVERY (60 s) when unfocused and idle (and does not burst on focus).
+        with(&vault.id, |known| {
+            known.rare = true;
+            known.asked = Some(Instant::now() - Duration::from_secs(35));
+            known.fast_until = None;
+        });
+        assert!(
+            !due(&vault),
+            "unfocused idle rare vault must wait IDLE_EVERY (60 s)"
+        );
+        with(&vault.id, |known| {
+            known.bump_fast();
+        });
+        assert!(
+            due(&vault),
+            "unfocused rare vault with active FAST_WINDOW keeps SELDOM (30 s) bound"
+        );
+        with(&vault.id, |known| {
+            known.fast_until = None;
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+        });
+        note_window_focus("main", true);
+        assert!(
+            !due(&vault),
+            "focus return must not bypass SELDOM backoff while graph is rare"
+        );
+
+        forget(&vault);
+        reset_focus();
+    }
+
+    /// Repeated retryable graph failures (e.g. `storage_unavailable`, which keeps
+    /// `rare == false`) must NOT extend `fast_until` or pin an unfocused vault with
+    /// an unbound draft to 3 s polling past [`FAST_WINDOW`].
+    #[tokio::test]
+    async fn retryable_graph_failures_do_not_bypass_fast_window_bound() {
+        struct RetryableFailMap;
+        impl Map for RetryableFailMap {
+            fn call(
+                &self,
+                operation: &'static str,
+                _input: Value,
+            ) -> BoxFuture<'_, Result<Value, CoreError>> {
+                assert_eq!(operation, "graph.notes");
+                Box::pin(async {
+                    Err(CoreError {
+                        code: "UNAVAILABLE".to_owned(),
+                        reason: "storage_unavailable".to_owned(),
+                        message: "temporary storage error".to_owned(),
+                        retryable: true,
+                    })
+                })
+            }
+        }
+
+        reset_focus();
+        let vault_dir = std::env::temp_dir().join(format!(
+            "keeper-notes-retryable-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&vault_dir);
+        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+        let vault = Vault {
+            id: "files-retryable-fail-test".to_owned(),
+            name: "Notes".to_owned(),
+            root: vault_dir.clone(),
+            local_path: vault_dir.clone(),
+            config: notes_vault::VaultConfig::default(),
+            excludes: Arc::new(
+                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
+            ),
+        };
+        forget(&vault);
+        placed_at(
+            &vault,
+            Place {
+                server: "s".to_owned(),
+                domain: "d".to_owned(),
+                drive: "main".to_owned(),
+            },
+        );
+        note_window_focus("main", true);
+        note_window_focus("main", false);
+
+        std::fs::write(vault_dir.join("draft.md"), "# Stalled draft\n").expect("write draft");
+        made(
+            &vault,
+            MadeNote {
+                id: "01JF0000000000000000000097".to_owned(),
+                path: "draft.md".to_owned(),
+                title: "Stalled draft".to_owned(),
+                description: None,
+                tags: Vec::new(),
+                captured: true,
+                from_template: None,
+                from_template_id: None,
+                held: None,
+                blank: Some("sha256:blank".to_owned()),
+                of: None,
+                entry: None,
+                told: None,
+            },
+        );
+        made_is(&vault, "01JF0000000000000000000097", true);
+
+        // Simulate repeated retryable `storage_unavailable` failures.
+        for _ in 0..5 {
+            ask(&RetryableFailMap, &vault).await;
+        }
+        with(&vault.id, |known| {
+            assert!(
+                !known.rare,
+                "retryable storage_unavailable must leave rare == false"
+            );
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+            // Simulate FAST_WINDOW elapsing while retryable errors continue.
+            known.fast_until = Some(Instant::now() - Duration::from_secs(1));
+        });
+        assert!(
+            !due(&vault),
+            "unfocused vault with unbound draft must return to 60 s cadence after FAST_WINDOW even under retryable failures"
+        );
+        // Another retryable failure after FAST_WINDOW must not re-arm fast polling.
+        ask(&RetryableFailMap, &vault).await;
+        with(&vault.id, |known| {
+            known.asked = Some(Instant::now() - Duration::from_secs(10));
+        });
+        assert!(
+            !due(&vault),
+            "retryable graph failure must not re-arm fast_until"
+        );
+
+        forget(&vault);
+        reset_focus();
+        let _ = std::fs::remove_dir_all(&vault_dir);
+    }
 }

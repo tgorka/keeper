@@ -68,7 +68,7 @@ export const isLocked = refusal("UNAVAILABLE", A2UI_LOCKED_REASON);
 const isOwnerUnknown = refusal("UNAVAILABLE", A2UI_TYPED_OWNER_UNKNOWN_REASON);
 /** The turn is another person's or another document's by now. */
 export const isTurnOver = refusal("CONFLICT", A2UI_TYPED_OWNER_CHANGED_REASON);
-export const isNoSurface = refusal("NOT_FOUND", A2UI_UNKNOWN_SURFACE_REASON);
+const isNoSurface = refusal("NOT_FOUND", A2UI_UNKNOWN_SURFACE_REASON);
 
 export interface TypedTextOptions {
   call: A2uiTransport["call"];
@@ -368,6 +368,7 @@ export function createTypedText(options: TypedTextOptions) {
     panel.loose = new Set();
     panel.past.add(panel.turn);
     panel.turn = turn;
+    // Another person or document: nobody there pressed on what stands there now.
     dropClick(panel);
   };
 
@@ -524,7 +525,7 @@ export function createTypedText(options: TypedTextOptions) {
         clearTimeout(click.timer);
         click.send(turn, (error) => clicked(panel, click, error));
       } else {
-        dropClick(panel);
+        dropClick(panel, new Error("a2ui: the panel was drawn anew"));
       }
     }
   };

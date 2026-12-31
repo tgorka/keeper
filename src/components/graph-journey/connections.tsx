@@ -191,13 +191,19 @@ export function Connections({
   const row = kept >= 0 ? kept : Math.min(position.offset, members.length - 1);
   const around = hover !== undefined && hover < members.length ? hover : row;
   const start = Math.max(0, Math.floor(around / size) * size);
+  const lastPosition = useRef(position);
+  const lastSaved = useRef(position);
+  if (lastPosition.current !== position) {
+    lastPosition.current = position;
+    lastSaved.current = position;
+  }
   // Restore once when the answer arrives. Moving between members must not reset either scroll.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: position is the saved visit at the time this group opens.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: lastSaved holds the live scroll across replica refreshes without re-rendering RiverView.
   useLayoutEffect(() => {
     const pane = names.current;
     if (!pane || !list.current) return;
-    list.current.scrollTop = position.groupsTop ?? 0;
-    pane.scrollTop = position.top ?? 0;
+    list.current.scrollTop = lastSaved.current.groupsTop ?? 0;
+    pane.scrollTop = lastSaved.current.top ?? 0;
     if (document.activeElement === back.current) {
       activeRow.current?.focus({ preventScroll: true });
     }
@@ -214,11 +220,23 @@ export function Connections({
   }, [river.height, river.width]);
 
   const remember = (index: number) => {
+    if (!active) return;
     const edge = members[index]?.id;
     const top = names.current?.scrollTop ?? 0;
     const groupsTop = list.current?.scrollTop ?? 0;
-    if (edge === position.edge && top === position.top && groupsTop === position.groupsTop) return;
-    onPosition({ group: active.key, offset: index, edge, top, groupsTop });
+    const prev = lastSaved.current;
+    if (
+      active.key === prev.group &&
+      index === prev.offset &&
+      edge === prev.edge &&
+      top === prev.top &&
+      groupsTop === prev.groupsTop
+    ) {
+      return;
+    }
+    const next: LinkPosition = { group: active.key, offset: index, edge, top, groupsTop };
+    lastSaved.current = next;
+    onPosition(next);
   };
   const follow = (index: number) => {
     // A bank stone, or a press in WebKit without focus, may skip the row's focus event.
@@ -360,13 +378,17 @@ export function Connections({
                             aria-label={`${direction} ${group.title}. ${count}`}
                             onClick={() => {
                               point(undefined);
-                              if (!chosen)
-                                onPosition({
+                              if (!chosen) {
+                                const next: LinkPosition = {
                                   group: group.key,
                                   offset: 0,
-                                  groupsTop: list.current?.scrollTop,
-                                });
-                              else move(row);
+                                  edge: group.members[0]?.id,
+                                  top: 0,
+                                  groupsTop: list.current?.scrollTop ?? 0,
+                                };
+                                lastSaved.current = next;
+                                onPosition(next);
+                              } else move(row);
                             }}
                             onKeyDown={(event) => {
                               if (chosen && event.key === "ArrowDown") {
@@ -452,7 +474,11 @@ export function Connections({
       onFollow={() => follow(start + i)}
     />
   ));
-  const edges = stones.length > 0 && (
+  const edgePaths = stones.map(({ id, bounds }) => {
+    const there = { x: bounds.left + bounds.width * 0.1, y: bounds.top + bounds.height / 2 };
+    return { id, path: active?.incoming ? edgePath(there, here) : edgePath(here, there) };
+  });
+  const edges = edgePaths.length > 0 && (
     <svg className="connections-lines" aria-hidden="true">
       <defs>
         <marker
@@ -467,17 +493,12 @@ export function Connections({
           <path d="M0 0L10 5L0 10Z" fill="currentColor" />
         </marker>
       </defs>
-      {stones.map(({ id, bounds }) => {
-        const there = { x: bounds.left + bounds.width * 0.1, y: bounds.top + bounds.height / 2 };
-        return (
-          <path
-            key={id}
-            className="connections-line"
-            markerEnd={`url(#${marker})`}
-            d={active?.incoming ? edgePath(there, here) : edgePath(here, there)}
-          />
-        );
-      })}
+      {edgePaths.map(({ id, path }) => (
+        <path key={`${id}-shade`} className="connections-line-shade" d={path} />
+      ))}
+      {edgePaths.map(({ id, path }) => (
+        <path key={id} className="connections-line" markerEnd={`url(#${marker})`} d={path} />
+      ))}
     </svg>
   );
   return children({ face, side: bank, edges });

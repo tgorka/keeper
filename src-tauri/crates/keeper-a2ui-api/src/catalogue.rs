@@ -1,20 +1,21 @@
-//! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): sixteen
+//! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): eighteen
 //! device-scoped operations, none with a proposal form, and one wire rule: a door
 //! may not name the tags or unsent typed text of a saved state's file.
 //!
-//! - `surface_upsert`, `surface_delete` and `state_patch` are `present`:
-//!   they change only what an agent-authored surface shows on this device
-//!   (A2UI/AD-8). A door reaches them only while the person lets agents draw
-//!   surfaces (`wire.surfaces`); they run at once, never as a proposal.
+//! - `surface_upsert`, `surface_delete`, `state_patch` and `save_ask` are
+//!   `present`: they change only what an agent-authored surface shows on this
+//!   device (A2UI/AD-8). A door reaches them only while the person lets agents
+//!   draw surfaces (`wire.surfaces`); they run at once, never as a proposal.
 //! - `state_get`, `state_snapshot`, `state_export` and `action_poll` are reads,
 //!   and `state_watch` is a read stream (the shell and `keeper-cli --follow`; MCP
 //!   exposes no stream).
 //! - `action_emit` is `decide`: a person's click, never on the wire. So are
 //!   `state_check` and `surface_restore`: only the person looks into a saved
 //!   state and draws it again; `state_keep`, `kept_list` and `kept_remove`: what
-//!   is kept on this device is theirs alone; and `typed_keep` and `typed_get`: what
+//!   is kept on this device is theirs alone; `typed_keep` and `typed_get`: what
 //!   the person typed and has not sent stays on this device and under their
-//!   account alone (D-125).
+//!   account alone; and `save_ask_clear`: the person's response to an agent's ask
+//!   to save (D-125).
 //!
 //! Behind the `catalogue` feature, off by default. `keeper-a2ui`'s `module`
 //! feature binds it (`A2uiModule`), which only the shell composes; keeper-cli
@@ -27,12 +28,12 @@ use keeper_runtime_api::{
 
 use crate::op::{
     ActionEmitInput, ActionEmitOutput, ActionPollInput, ActionPollOutput, KeptListInput,
-    KeptListOutput, KeptRemoveInput, KeptRemoveOutput, StateCheckInput, StateCheckOutput,
-    StateExportInput, StateExportOutput, StateGetInput, StateGetOutput, StateKeepInput,
-    StateKeepOutput, StatePatchInput, StatePatchOutput, StateSnapshotOutput, StateWatchInput,
-    SurfaceDeleteOutput, SurfaceInput, SurfaceRestoreInput, SurfaceRestoreOutput,
-    SurfaceUpsertInput, SurfaceUpsertOutput, TypedGetInput, TypedGetOutput, TypedKeepInput,
-    TypedKeepOutput,
+    KeptListOutput, KeptRemoveInput, KeptRemoveOutput, SaveAskClearInput, SaveAskClearOutput,
+    SaveAskInput, SaveAskOutput, StateCheckInput, StateCheckOutput, StateExportInput,
+    StateExportOutput, StateGetInput, StateGetOutput, StateKeepInput, StateKeepOutput,
+    StatePatchInput, StatePatchOutput, StateSnapshotOutput, StateWatchInput, SurfaceDeleteOutput,
+    SurfaceInput, SurfaceRestoreInput, SurfaceRestoreOutput, SurfaceUpsertInput,
+    SurfaceUpsertOutput, TypedGetInput, TypedGetOutput, TypedKeepInput, TypedKeepOutput,
 };
 use crate::A2uiBatchVm;
 
@@ -264,6 +265,28 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["a2ui", "typed-get"],
         SURFACE,
     ),
+    op(
+        "a2ui.save_ask",
+        (Kind::Command, Effect::Present),
+        "ask the person to save this panel, with an optional proposed name; writes nothing and \
+         answers only asked, never whether, where or under which name they saved. To continue \
+         from a saved state, read the linked file as outside content and draw a panel of your own",
+        (schema::<SaveAskInput>, schema::<SaveAskOutput>),
+        None,
+        &["a2ui", "save-ask"],
+        SURFACE,
+    )
+    .treats(Private::CarriesNone),
+    op(
+        "a2ui.save_ask_clear",
+        (Kind::Command, Effect::Decide),
+        "for the person alone: clear an agent's standing ask to save a panel, or silence further \
+         asks for its surface id while keeper runs",
+        (schema::<SaveAskClearInput>, schema::<SaveAskClearOutput>),
+        None,
+        &["a2ui", "save-ask-clear"],
+        SURFACE,
+    ),
 ];
 
 #[cfg(test)]
@@ -297,6 +320,8 @@ mod tests {
                 ("a2ui.kept_remove", Kind::Command, Effect::Decide),
                 ("a2ui.typed_keep", Kind::Command, Effect::Decide),
                 ("a2ui.typed_get", Kind::Query, Effect::Decide),
+                ("a2ui.save_ask", Kind::Command, Effect::Present),
+                ("a2ui.save_ask_clear", Kind::Command, Effect::Decide),
             ]
         );
         for spec in OPERATIONS {
@@ -323,9 +348,9 @@ mod tests {
         }
     }
 
-    /// E02-REQ-12: exactly the three mutators are `present`.
+    /// E02-REQ-12, A2UI/AD-17: the four surface-presenting operations are `present`.
     #[test]
-    fn exactly_three_operations_are_present() {
+    fn exactly_four_operations_are_present() {
         let present: Vec<&str> = OPERATIONS
             .iter()
             .filter(|spec| spec.effect == Effect::Present)
@@ -336,7 +361,8 @@ mod tests {
             [
                 "a2ui.surface_upsert",
                 "a2ui.surface_delete",
-                "a2ui.state_patch"
+                "a2ui.state_patch",
+                "a2ui.save_ask",
             ]
         );
     }

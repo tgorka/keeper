@@ -20,6 +20,7 @@ const PLACE: DrivePlace = {
   own: true,
   readers: [],
   writable: true,
+  hasGraph: true,
 };
 const PANEL = "a".repeat(32);
 const OTHER = "b".repeat(32);
@@ -184,8 +185,23 @@ describe("a put of which it is not known what became (D-125)", () => {
     expect(await askAgain(files, open, false)).toEqual({ kind: "unknown", open, taken: false });
     expect(drive.calls.slice(before).map(({ operation }) => operation)).toEqual(["files.ls"]);
     drive.flush();
-    expect(await askAgain(files, open, false)).toMatchObject({ kind: "saved" });
+    const recovered = await askAgain(files, open, false);
+    expect(recovered).toMatchObject({ kind: "saved", state: { nodeFollows: true } });
     expect(paths()).toHaveLength(1);
+  });
+
+  it("reports nodeFollows on a recovered save according to whether the drive has a graph", async () => {
+    for (const hasGraph of [true, false]) {
+      const { drive, files } = begin();
+      const place = { ...PLACE, hasGraph };
+      drive.nextPut("silent");
+      const open = unknown(await saveState(files, ask({ place })));
+      drive.setSilent(false);
+      drive.flush();
+      const end = await askAgain(files, open, false);
+      expect(end.kind).toBe("saved");
+      if (end.kind === "saved") expect(end.state.nodeFollows).toBe(hasGraph);
+    }
   });
 
   it("is found beside its name where another's file came first", async () => {
@@ -289,5 +305,125 @@ describe("the saved states of a panel on a drive", () => {
     for (const hour of ["07", "08", "09"])
       drive.write("harbor", `${at}-${hour}00-a.panel.json`, huge);
     expect((await folderOf(files, PLACE, PANEL, "Birds"))?.states).toHaveLength(4);
+  });
+
+  it("sets nodeFollows to false on a read-only drive even when an owed cookie remains", async () => {
+    const { setPrincipalForTest } = await import("@/lib/stores/a2ui/memory-graph");
+    const { oweNode } = await import("@/lib/stores/a2ui/nodes-owed");
+    const { writeCookie } = await import("@/components/ui/cookie-writer");
+    setPrincipalForTest("ann");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+    try {
+      const { drive, files } = begin();
+      const entry = write(drive, "Dawn-bird-count", "2026-06-18-0712-First.panel.json", PANEL);
+      oweNode(entry, []);
+      const rw = await folderOf(files, { ...PLACE, writable: true }, PANEL, "Dawn bird count");
+      const ro = await folderOf(files, { ...PLACE, writable: false }, PANEL, "Dawn bird count");
+      expect(rw?.states[0]?.nodeFollows).toBe(true);
+      expect(ro?.states[0]?.nodeFollows).toBe(false);
+    } finally {
+      writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+      setPrincipalForTest(null);
+    }
+  });
+
+  it("hides nodeFollows for put-away folders and states except when Undo revives an archived state node", async () => {
+    const { setPrincipalForTest } = await import("@/lib/stores/a2ui/memory-graph");
+    const { oweNode } = await import("@/lib/stores/a2ui/nodes-owed");
+    const { writeCookie } = await import("@/components/ui/cookie-writer");
+    setPrincipalForTest("ann");
+    writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+    try {
+      const { drive, files } = begin();
+      const entry = write(drive, "Dawn-bird-count", "2026-06-18-0712-First.panel.json", PANEL);
+      const folderId = drive.idAt("harbor", "files/panels/Dawn-bird-count");
+      let folderLifecycle: "active" | "archived" = "archived";
+      let stateNode: {
+        id: string;
+        title: string;
+        lifecycle: "active" | "archived" | "merged";
+      } | null = null;
+      drive.showNodes((id) => {
+        if (id === folderId)
+          return { id: "node-folder", title: "Dawn bird count", lifecycle: folderLifecycle };
+        if (id === entry) return stateNode ?? undefined;
+        return undefined;
+      });
+
+      // 1) Archived folder + save-owed (revive: false): neither folderOf nor everyFolder reports nodeFollows.
+      oweNode(entry, []);
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        false,
+      );
+      expect((await everyFolder(files, PLACE))[0]?.states[0]?.nodeFollows).toBe(false);
+
+      // 2) Active folder + archived state node + save-owed (revive: false): nodeFollows is false.
+      folderLifecycle = "active";
+      stateNode = { id: "node-state", title: "First", lifecycle: "archived" };
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        false,
+      );
+
+      // 3) Undo-owed (revive: true) on a nodeless state in an archived folder hides nodeFollows (no new node).
+      folderLifecycle = "archived";
+      stateNode = null;
+      oweNode(entry, [], { revive: true });
+      const archivedNodeless = await folderOf(files, PLACE, PANEL, "Dawn bird count");
+      expect(archivedNodeless?.states[0]?.folderArchived).toBe(true);
+      expect(archivedNodeless?.states[0]?.nodeFollows).toBe(false);
+      expect((await everyFolder(files, PLACE))[0]?.states[0]?.nodeFollows).toBe(false);
+
+      // 4) Undo-owed (revive: true) on a nodeless state in an active folder still shows nodeFollows.
+      folderLifecycle = "active";
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        true,
+      );
+
+      // 5) Undo-owed (revive: true) on an archived state node keeps nodeFollows true even in an archived folder.
+      folderLifecycle = "archived";
+      stateNode = { id: "node-state", title: "First", lifecycle: "archived" };
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        true,
+      );
+      expect((await everyFolder(files, PLACE))[0]?.states[0]?.nodeFollows).toBe(true);
+
+      // 6) Merged state node never reports nodeFollows, even with revive: true (active or archived folder).
+      stateNode = { id: "node-state", title: "First", lifecycle: "merged" };
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        false,
+      );
+      folderLifecycle = "active";
+      expect((await folderOf(files, PLACE, PANEL, "Dawn bird count"))?.states[0]?.nodeFollows).toBe(
+        false,
+      );
+    } finally {
+      writeCookie("keeper_a2ui_nodes_owed=; path=/; max-age=0");
+      setPrincipalForTest(null);
+    }
+  });
+
+  it("omits folder and state links when the drive has no graph", async () => {
+    const { drive, files } = begin();
+    const entry = write(drive, "Dawn-bird-count", "2026-06-18-0712-First.panel.json", PANEL);
+    const folderId = drive.idAt("harbor", "files/panels/Dawn-bird-count");
+    drive.showNodes((id) => {
+      if (id === folderId) {
+        return { id: "node-folder", title: "Dawn bird count", lifecycle: "active" };
+      }
+      if (id === entry) return { id: "node-state", title: "First", lifecycle: "active" };
+      return undefined;
+    });
+
+    const withGraph = await folderOf(files, { ...PLACE, hasGraph: true }, PANEL, "Dawn bird count");
+    expect(withGraph?.link).toBe("keeper://d/harbor/node/node-folder");
+    expect(withGraph?.states[0]?.link).toBe("keeper://d/harbor/node/node-state");
+
+    const noGraph = await folderOf(files, { ...PLACE, hasGraph: false }, PANEL, "Dawn bird count");
+    expect(noGraph?.link).toBeNull();
+    expect(noGraph?.states[0]?.link).toBeNull();
+
+    const allNoGraph = await everyFolder(files, { ...PLACE, hasGraph: false });
+    expect(allNoGraph[0]?.link).toBeNull();
+    expect(allNoGraph[0]?.states[0]?.link).toBeNull();
   });
 });

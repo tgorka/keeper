@@ -34,6 +34,8 @@ const OPERATIONS: &[&str] = &[
     "a2ui.kept_remove",
     "a2ui.typed_keep",
     "a2ui.typed_get",
+    "a2ui.save_ask",
+    "a2ui.save_ask_clear",
 ];
 
 /// The groups every implementation reproduces.

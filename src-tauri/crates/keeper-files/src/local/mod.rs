@@ -2031,7 +2031,9 @@ impl Files {
                 self.local
                     .relocate_folder(&drive, &from, folder, &generation, &identity)
             }
-            Marker::Here { .. } | Marker::Missing | Marker::Unreadable => Ok(false),
+            Marker::Here { .. } | Marker::Missing | Marker::Denied | Marker::Unreadable => {
+                Ok(false)
+            }
         }
     }
 
@@ -2078,7 +2080,7 @@ impl Files {
                     std::io::ErrorKind::NotFound => Unbound::Gone,
                     std::io::ErrorKind::PermissionDenied => Unbound::Shut,
                     _ => Unbound::Unopened,
-                }))
+                }));
             }
         };
         if let Some(id) = self.local.volume(drive)? {
@@ -2107,6 +2109,7 @@ impl Files {
                 generation: found,
                 identity: file,
             } if found == generation && file == identity => Ok(Bound { generation, dir }),
+            Marker::Denied => Err(Unbound::Shut),
             Marker::Here { .. } | Marker::Missing | Marker::Unreadable => Err(Unbound::Foreign),
         })
     }
