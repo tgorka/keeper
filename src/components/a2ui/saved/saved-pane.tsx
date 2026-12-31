@@ -5,15 +5,16 @@
  * Escape and the way back unwind the innermost first: the open state, then the list. The list keeps its row
  * and its scroll while a state is open.
  */
-import { type KeyboardEvent, useCallback, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useRef, useState, useSyncExternalStore } from "react";
 import type { HostLayout } from "@/components/a2ui/surface-host";
+import { onOwnerChange, principalEpoch } from "@/lib/keeperbook/session/principal";
 import { cn } from "@/lib/utils";
 import type { Gate } from "./gate";
 import type { Notice } from "./panel-bar";
 import { SaveForm } from "./save-form";
 import { SavedList } from "./saved-list";
 import { SavedRead } from "./saved-read";
-import { type PanelStates, rowKey, type SavedRow } from "./use-panel-states";
+import { type PanelStates, rowKey, rowLink, type SavedRow } from "./use-panel-states";
 
 export type SavedView =
   | { readonly kind: "list" }
@@ -47,7 +48,8 @@ function paneClass({ layout, beside, view }: Pick<StatesProps, "layout" | "besid
     // A pixel off the edges: the strip marks the panel in use with a line inside them.
     beside
       ? "mr-px mb-px w-[45%] max-w-[520px] shrink-0"
-      : "absolute top-0 right-px bottom-px w-[calc(100%-2px)] max-w-[414px]",
+      : // In a narrow panel all of it: what would be left of the drawing beside it is cut-off words.
+        "absolute top-0 right-px bottom-px w-[calc(100%-2px)] max-w-[414px] @max-[520px]/panel:max-w-none",
   );
 }
 
@@ -55,6 +57,8 @@ export default function SavedPane(props: StatesProps) {
   const { surfaceId, title, view, states, onView, onClose, onNotice, gate } = props;
   /** The row the list goes back to. */
   const [at, setAt] = useState<string | null>(null);
+  /** Bumps on credential rotation (`clientId` change) for the same person so SaveForm starts anew. */
+  const ownerEpoch = useSyncExternalStore(onOwnerChange, principalEpoch);
   const listed = useRef<HTMLDivElement>(null);
   const back = useCallback(() => {
     if (view.kind === "read") onView({ kind: "list" });
@@ -76,6 +80,7 @@ export default function SavedPane(props: StatesProps) {
     >
       {view.kind === "save" ? (
         <SaveForm
+          key={ownerEpoch}
           surfaceId={surfaceId}
           title={title}
           states={states}
@@ -111,6 +116,7 @@ export default function SavedPane(props: StatesProps) {
               gate={gate}
               key={rowKey(view.row)}
               row={view.row}
+              link={rowLink(states, view.row)}
               surfaceId={surfaceId}
               onBack={back}
               onDone={(notice) => {

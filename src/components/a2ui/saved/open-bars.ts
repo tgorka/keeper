@@ -7,6 +7,8 @@ export interface OpenBar {
   /** Asks what `Save state` asks. */
   readonly save: () => void;
   readonly focus: () => void;
+  /** The focus to the bar itself and to none of its buttons: the next key does nothing there. */
+  readonly stand: () => void;
 }
 
 /** How long a bar that is asked for may take to come up. */
@@ -42,6 +44,13 @@ export function focusBar(surfaceId: string): void {
   const bar = bars.find((one) => one.surfaceId === surfaceId);
   wanted = bar === undefined ? { surfaceId, until: Date.now() + COMES_UP_MS } : null;
   bar?.focus();
+}
+
+/** The focus to the bar of `surfaceId`, as what had it in the drawing is gone; `false` where none stands there. */
+export function standAtBar(surfaceId: string): boolean {
+  const bar = bars.find((one) => one.surfaceId === surfaceId);
+  bar?.stand();
+  return bar !== undefined;
 }
 
 /** What the person had saved of a panel on this device, by its surface, as its bar read it last. */

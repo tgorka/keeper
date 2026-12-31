@@ -28,6 +28,7 @@ function on(core: RealCore) {
     own: true,
     readers: [],
     writable: true,
+    hasGraph: true,
   };
   const files = pageFiles(core.client, core.target, core.reads);
   const drive = stateDrive(core.client, place);

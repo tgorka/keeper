@@ -21,6 +21,7 @@ export const PLACE_ORDER = [
   "changes",
   "companion",
   "conversation",
+  "agent-surfaces",
   "pinned-companion",
   "people",
   "settings",

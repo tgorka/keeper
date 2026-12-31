@@ -4811,6 +4811,7 @@ dependencies = [
  "keeper-app-api",
  "keeper-files-api",
  "keeper-folder",
+ "keeper-graph",
  "keeper-graph-api",
  "keeper-graph-protocol",
  "keeper-link-api",

@@ -17,6 +17,7 @@ import {
   type StateChange,
   type StateMarks,
 } from "@/lib/stores/a2ui/state-marks";
+import { heardState } from "@/lib/stores/a2ui/state-said";
 
 export type Listed = DeviceState | FileState;
 
@@ -48,7 +49,9 @@ const read = (
     if (isTooLarge(row)) return null;
     const text = await textOf(filesOf(row), row.id);
     await pieces.turn();
-    return marksOf(jsonOf(text), pieces);
+    const file = jsonOf(text);
+    heardState(contentOf(row), file);
+    return marksOf(file, pieces);
   });
 
 /** What was compared: a list that comes up again says it at once. */

@@ -21,6 +21,7 @@ use keeper_a2ui_api::{
 use loro::LoroDoc;
 use serde_json::Value;
 
+use super::save_ask::save_ask_batch;
 use super::saved::{
     keys_in_order, new_panel_id, parse_kept_definition, parse_kept_json_state, parse_kept_typed,
     Reading,
@@ -552,8 +553,9 @@ impl Store {
         traced(id, 0, || {
             validate::surface_id(id)?;
             // The write lock: what is kept is the state no other call is changing.
-            let inner = self.write()?;
+            let mut inner = self.write()?;
             let live = Self::reach(&inner, Key::Person, id, false)?;
+            let revision = live.row.revision;
             let state = last_state(live, KeptWhy::Saved, self.clock.now_ms())?
                 .ok_or_else(A2uiError::unknown_surface)?;
             let typed = self.backend.surface_typed_raw(id)?;
@@ -568,12 +570,21 @@ impl Store {
             };
             let before = self.saved_by_the_person(state.kept_at_ms)?;
             self.backend.commit(&[Change::KeepState(state)])?;
+            // Saving ends any standing ask to save this panel, letting a later
+            // ask come again (Story 3.1).
+            if inner
+                .surfaces
+                .get_mut(id)
+                .is_some_and(|live| live.save_ask.take().is_some())
+            {
+                self.emit_person(&save_ask_batch(id, revision, None));
+            }
             // It is kept: that what went cannot be counted now makes no failure of it.
             let gone = self
                 .saved_by_the_person(out.kept_at_ms)
                 .map_or(0, |after| before.difference(&after).count());
             out.gave_way = u64::try_from(gone).unwrap_or(u64::MAX);
-            Ok((out, live.row.revision))
+            Ok((out, revision))
         })
     }
 

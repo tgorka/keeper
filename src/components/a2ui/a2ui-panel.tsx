@@ -50,19 +50,15 @@ function surfaceOf(target: PanelTargetVm | null): string | null {
 }
 
 /** The panel's name: the surface's title, else (none, or empty) its id. */
-function nameOf(title: string | null | undefined, surfaceId: string): string {
+export function a2uiPanelName(title: string | null | undefined, surfaceId: string): string {
   return title === null || title === undefined || title === "" ? surfaceId : title;
 }
 
-function A2uiPanelBody({
-  surfaceId,
-  name,
-  frame,
-}: {
-  surfaceId: string;
-  name: string;
-  frame: ReactNode;
-}) {
+/**
+ * What stands under the line that names a panel, in the strip and on the River's stone alike (D-125): who
+ * drew it, keeper's bar and the drawing.
+ */
+export function A2uiPanelContent({ surfaceId, name }: { surfaceId: string; name: string }) {
   const mirror = a2uiApp();
   // A restored panel before the mirror's opening has arrived: the surface may still be there, so
   // say "Reading…" rather than that it is gone; if the subscription failed, no opening will come,
@@ -87,22 +83,7 @@ function A2uiPanelBody({
     [reachGeneration],
   );
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <PaneHeader
-        className="px-3"
-        identity={
-          <span className="flex min-w-0 items-center gap-2">
-            <h2 className={cn(FOLD_STRIP.titleClass, "min-w-0 flex-initial")} title={name}>
-              {name}
-            </h2>
-            <Badge variant="outline" className="shrink-0">
-              {A2UI_SOURCE_BADGE}
-            </Badge>
-          </span>
-        }
-        actions={null}
-        frame={frame}
-      />
+    <>
       <A2uiOriginLine surfaceId={surfaceId} />
       {/* Around the bar as well: a saved state opened there names its nodes as the panel does. */}
       <NodeRefContext.Provider value={resolver}>
@@ -119,6 +100,37 @@ function A2uiPanelBody({
           )}
         </A2uiSurfaceHost>
       </NodeRefContext.Provider>
+    </>
+  );
+}
+
+function A2uiPanelBody({
+  surfaceId,
+  name,
+  frame,
+}: {
+  surfaceId: string;
+  name: string;
+  frame: ReactNode;
+}) {
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <PaneHeader
+        className="px-3"
+        identity={
+          <span className="flex min-w-0 items-center gap-2">
+            <h2 className={cn(FOLD_STRIP.titleClass, "min-w-0 flex-initial")} title={name}>
+              {name}
+            </h2>
+            <Badge variant="outline" className="shrink-0">
+              {A2UI_SOURCE_BADGE}
+            </Badge>
+          </span>
+        }
+        actions={null}
+        frame={frame}
+      />
+      <A2uiPanelContent surfaceId={surfaceId} name={name} />
     </div>
   );
 }
@@ -135,7 +147,7 @@ export const A2UI_PANEL: PanelKindBinding<A2uiResolution> = {
   // The surface's title, else its id; never the kind's fallback, which names no surface.
   name: (target, resolution) => {
     const surfaceId = surfaceOf(target);
-    return surfaceId === null ? null : nameOf(resolution?.title, surfaceId);
+    return surfaceId === null ? null : a2uiPanelName(resolution?.title, surfaceId);
   },
   // The row is always the panel's own: the surface below draws no chrome of keeper's.
   ownsRow: () => true,
@@ -147,7 +159,7 @@ export const A2UI_PANEL: PanelKindBinding<A2uiResolution> = {
         // A retarget to another surface is a new body: no Dismiss state carries over.
         key={surfaceId}
         surfaceId={surfaceId}
-        name={nameOf(resolution?.title, surfaceId)}
+        name={a2uiPanelName(resolution?.title, surfaceId)}
         frame={frame}
       />
     );

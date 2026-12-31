@@ -82,6 +82,15 @@ describe("the drives a panel may be saved to (D-125)", () => {
     expect((await savePlaces(client)).places[0]?.own).toBe(false);
   });
 
+  it("reads hasGraph from graphRoot", async () => {
+    const { client } = over(OWN, { ...GROUP, hasGraph: false });
+    const { places } = await savePlaces(client);
+    expect(places.map(({ domain, hasGraph }) => [domain, hasGraph])).toEqual([
+      ["harbor", true],
+      ["marshwatch", false],
+    ]);
+  });
+
   it("says who reads it", async () => {
     const [own, group] = (await savePlaces(over(OWN, GROUP).client)).places;
     if (!own || !group) throw new Error("two drives");
@@ -226,6 +235,20 @@ describe("the drive as the save is pressed", () => {
     expect(anew).toEqual({
       places: expect.any(Array),
       question: { why: "gone", place: null, ...(none && { none }) },
+    });
+  });
+
+  it.each([
+    ["gained a graph", false, true],
+    ["lost its graph", true, false],
+  ] as const)("is asked for anew where the drive %s meanwhile", async (_, before, after) => {
+    const drive = over({ ...GROUP, hasGraph: before });
+    const shown = await shownGroup(drive);
+    drive.setDomains([{ ...GROUP, hasGraph: after }]);
+    const anew = await askedAtTheSave(drive.client, shown);
+    expect(anew).toEqual({
+      places: expect.any(Array),
+      question: { why: "graph_changed", place: null },
     });
   });
 });
