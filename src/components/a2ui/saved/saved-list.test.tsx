@@ -31,6 +31,7 @@ import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { Toaster } from "@/components/ui/sonner";
 import { resetCoreClientForTest } from "@/lib/core";
 import { createMemoryDrive, MEMORY_SERVER, type MemoryDrive } from "@/lib/stores/a2ui/memory-drive";
+import { setPrincipalForTest } from "@/lib/stores/a2ui/memory-graph";
 import { forgetFoldersForTest } from "@/lib/stores/a2ui/saved-files";
 import { type DrivePlace, rememberPlace } from "@/lib/stores/a2ui/saved-places";
 import { forgetSavesForTest } from "@/lib/stores/a2ui/saves-on-their-way";
@@ -47,10 +48,13 @@ import {
   BIRDS_ID,
   BIRDS_TITLE,
   birds,
-  HARBOR,
-  MARSH,
+  HARBOR as FIXTURE_HARBOR,
+  MARSH as FIXTURE_MARSH,
 } from "../../../../dev/a2ui-saved-fixture";
 import { savedStatesCommand } from "./commands";
+
+const HARBOR = { ...FIXTURE_HARBOR, hasGraph: false };
+const MARSH = { ...FIXTURE_MARSH, hasGraph: false };
 
 const NOTE = "Two egrets flew back over the reeds.";
 const FOLDER = "files/panels/Dawn-bird-count";
@@ -146,6 +150,7 @@ const words = (text: string) => (content: string) =>
 const count = () => screen.getByRole("button", { name: /^Saved states/ }).textContent;
 
 beforeEach(() => {
+  setPrincipalForTest("ann");
   resetPanelsStoreForTest();
   forgetFoldersForTest();
   forgetMarksForTest();
@@ -164,6 +169,7 @@ afterEach(async () => {
   // Taken down before the stores are emptied: a panel that still stands is drawn once more by
   // that, outside of `act`, and React's last task may come when the window is gone already.
   cleanup();
+  setPrincipalForTest(null);
   resetA2uiAppForTest();
   resetCoreClientForTest();
   await new Promise((done) => setTimeout(done));
@@ -320,14 +326,14 @@ describe("another name", () => {
 
   it("is the file's alone: its content, its place in the list and the focus stay", async () => {
     await begin();
-    const before = drive.files("harbor");
+    const before = drive.states("harbor");
     const order = told();
     await rename("First sweep", "Second [sweep]");
     expect(await said(words("“First sweep” is now called “Second sweep”."))).toBeVisible();
     await waitFor(() => expect(row("Second sweep")).toHaveFocus());
     const old = `${FOLDER}/2026-06-18-0712-First-sweep.panel.json`;
     const { [old]: text, ...others } = before;
-    expect(drive.files("harbor")).toEqual({
+    expect(drive.states("harbor")).toEqual({
       ...others,
       [`${FOLDER}/2026-06-18-0712-Second-sweep.panel.json`]: text,
     });
@@ -339,7 +345,7 @@ describe("another name", () => {
   it("is told as the file has it, where it was too long for a drive", async () => {
     await begin();
     await rename("First sweep", "🐦".repeat(60));
-    const [path = ""] = Object.keys(drive.files("harbor")).filter((one) => one.includes("0712"));
+    const [path = ""] = Object.keys(drive.states("harbor")).filter((one) => one.includes("0712"));
     const birds = [...path].filter((one) => one === "🐦").length;
     expect(birds).toBeLessThan(60);
     expect(await said(words(`“First sweep” is now called “${"🐦".repeat(birds)}”.`))).toBeVisible();
@@ -355,16 +361,16 @@ describe("another name", () => {
     const field = within(item("First sweep")).getByLabelText("New name");
     expect(field).toHaveValue("taken");
     expect(field).toHaveAccessibleDescription(/This name is taken/);
-    expect(Object.keys(drive.files("harbor"))).toHaveLength(4);
+    expect(Object.keys(drive.states("harbor"))).toHaveLength(4);
   });
 
   it("without the server is not given, and says so", async () => {
     await begin();
-    const before = drive.files("harbor");
+    const before = drive.states("harbor");
     drive.setOffline(true);
     await rename("First sweep", "Second sweep");
     expect(await said("The drive cannot be reached right now. Nothing was renamed.")).toBeVisible();
-    expect(drive.files("harbor")).toEqual(before);
+    expect(drive.states("harbor")).toEqual(before);
   });
 
   it("rests its row until the list has it, and is no change by somebody else", async () => {
@@ -425,20 +431,20 @@ describe("another name", () => {
 describe("removal", () => {
   it("on the own drive is done at once, the next row has the focus, and Undo brings the same back", async () => {
     await begin();
-    const before = drive.files("harbor");
+    const before = drive.states("harbor");
     await more("First sweep");
     await press("Delete", item("First sweep"));
     expect(await said(words("“First sweep” is deleted from Harbor."))).toBeVisible();
     await listed(4);
     expect(row("At sunrise")).toHaveFocus();
     expect(count()).toBe("Saved states 4");
-    expect(Object.keys(drive.files("harbor"))).toHaveLength(2);
+    expect(Object.keys(drive.states("harbor"))).toHaveLength(2);
     // As a press in a browser does.
     act(() => button("Undo").focus());
     await press("Undo");
     expect(await said(words("“First sweep” is back on Harbor."))).toBeVisible();
     await listed(5);
-    expect(drive.files("harbor")).toEqual(before);
+    expect(drive.states("harbor")).toEqual(before);
     expect(row("First sweep")).toHaveFocus();
   });
 
@@ -473,14 +479,14 @@ describe("removal", () => {
     expect(cancel).toHaveAccessibleDescription(
       /The file 2026-06-18-0700-At-sunrise\.panel\.json goes for everybody who reads Marsh watch\./,
     );
-    expect(Object.keys(drive.files("marshwatch"))).toHaveLength(1);
+    expect(Object.keys(drive.states("marshwatch"))).toHaveLength(1);
     await act(async () => fireEvent.click(cancel));
     expect(within(item("At sunrise")).getByRole("button", { name: /^More for/ })).toHaveFocus();
     await more("At sunrise");
     await press("Delete…", item("At sunrise"));
     await press("Delete", item("At sunrise"));
     expect(await said(words("“At sunrise” is deleted from Marsh watch."))).toBeVisible();
-    expect(drive.files("marshwatch")).toEqual({});
+    expect(drive.states("marshwatch")).toEqual({});
     // Nothing is left to have the focus.
     await waitFor(() =>
       expect(screen.getByRole("heading", { level: 3, name: "Saved states" })).toHaveFocus(),
@@ -565,10 +571,10 @@ describe("an act that ends after what it was done in is gone", () => {
   const PATH = `${FOLDER}/2026-06-18-0712-First-sweep.panel.json`;
   /** Its `Undo` is over the window as well, brings the file back and says so. */
   const undoOver = async () => {
-    expect(drive.files("harbor")).not.toHaveProperty(PATH);
+    expect(drive.states("harbor")).not.toHaveProperty(PATH);
     await press("Undo", await over(DELETED));
     await over("“First sweep” is back on Harbor.");
-    expect(drive.files("harbor")).toHaveProperty(PATH);
+    expect(drive.states("harbor")).toHaveProperty(PATH);
   };
 
   it("is said over the window with its Undo, where the list of every panel was closed", async () => {
@@ -629,7 +635,7 @@ describe("an act that ends after what it was done in is gone", () => {
     expect(document.querySelector("[data-saved-list]")?.closest(".hidden")).not.toBeNull();
     await press("Undo", dialog);
     await within(dialog).findByText(words("“First sweep” is back on Harbor."));
-    expect(drive.files("harbor")).toHaveProperty(PATH);
+    expect(drive.states("harbor")).toHaveProperty(PATH);
     // It is read on meanwhile.
     expect(beside).toBeInTheDocument();
     await press(leave, dialog);
@@ -709,7 +715,7 @@ describe("an act that ends after what it was done in is gone", () => {
         words("“First sweep” was not deleted: keeper asks first now, for others may read Harbor."),
       ),
     ).toBeVisible();
-    expect(Object.keys(drive.files("harbor"))).toHaveLength(3);
+    expect(Object.keys(drive.states("harbor"))).toHaveLength(3);
   });
 });
 
@@ -929,7 +935,7 @@ describe("who may delete, and what is asked before", () => {
     expect(within(item("First sweep")).getByRole("group")).toHaveAccessibleName(
       "Delete “First sweep” from Harbor?",
     );
-    expect(Object.keys(drive.files("harbor"))).toHaveLength(3);
+    expect(Object.keys(drive.states("harbor"))).toHaveLength(3);
     await press("Cancel", item("First sweep"));
     drive.setDomains([HARBOR]);
     drive.setState("reading");
@@ -938,7 +944,7 @@ describe("who may delete, and what is asked before", () => {
     expect(within(item("First sweep")).getByRole("group")).toBeVisible();
     await press("Delete", item("First sweep"));
     expect(await said(words("“First sweep” is deleted from Harbor."))).toBeVisible();
-    expect(Object.keys(drive.files("harbor"))).toHaveLength(2);
+    expect(Object.keys(drive.states("harbor"))).toHaveLength(2);
   });
 
   it("asks nothing where the drive cannot be reached", async () => {
@@ -954,7 +960,7 @@ describe("who may delete, and what is asked before", () => {
   it("keeps Undo while another file has the name, and brings it back once that is gone", async () => {
     await begin();
     const path = `${FOLDER}/2026-06-18-0712-First-sweep.panel.json`;
-    const text = drive.files("harbor")[path];
+    const text = drive.states("harbor")[path];
     await more("First sweep");
     await press("Delete", item("First sweep"));
     await listed(4);
@@ -966,7 +972,7 @@ describe("who may delete, and what is asked before", () => {
     act(() => drive.change("harbor", theirs, null));
     await press("Undo");
     expect(await said(words("“First sweep” is back on Harbor."))).toBeVisible();
-    expect(drive.files("harbor")[path]).toBe(text);
+    expect(drive.states("harbor")[path]).toBe(text);
   });
 });
 

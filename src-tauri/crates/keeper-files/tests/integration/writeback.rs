@@ -16,7 +16,8 @@ use keeper_files::readonly::Writes;
 use keeper_files::sync_view::{LinkFacts, SyncLink, ARRIVING_SENTENCE};
 use keeper_files::writeback::{
     WriteBack, WriteBackProblem, WriteBackReport, CASE_SENTENCE, FOREIGN_SENTENCE,
-    LIST_ARRIVING_SENTENCE, LIST_UNAVAILABLE_SENTENCE, PAUSED_SENTENCE, UNSPELLABLE_SENTENCE,
+    LIST_ARRIVING_SENTENCE, LIST_UNAVAILABLE_SENTENCE, PAUSED_SENTENCE, SHUT_SENTENCE,
+    UNLISTABLE_SENTENCE, UNSPELLABLE_SENTENCE,
 };
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_files_api::local::ReleaseMode;
@@ -6376,4 +6377,309 @@ fn tidy_preserves_cached_bodies_while_any_drive_awaits_its_list() {
     dev.knobs.advance(2 * 60 * 60 * 1_000);
     assert_eq!(dev.files.tidy(&|| true).expect("tidy sweep whole"), 1);
     assert!(!body_path.exists(), "obsolete body deleted once whole");
+}
+
+#[cfg(unix)]
+struct IntegrationWarnCapture(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+#[cfg(unix)]
+struct IntegrationFieldVisitor(String);
+
+#[cfg(unix)]
+impl tracing::field::Visit for IntegrationFieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value}", field.name());
+    }
+}
+
+#[cfg(unix)]
+impl tracing::Subscriber for IntegrationWarnCapture {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = IntegrationFieldVisitor(String::new());
+        event.record(&mut visitor);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((*event.metadata().level(), visitor.0));
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[cfg(unix)]
+struct RestoreMode(PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Story 0.8 (E00-REQ-16): an unlistable subfolder (`000`) is named on the
+/// drive card and in `sync_view`, logged once (no spam on steady passes, re-warns
+/// after recovery), holds a sibling deletion while changed files still upload,
+/// and once permissions return clears the line and sends the held deletion.
+#[cfg(unix)]
+#[test]
+fn an_unlistable_subfolder_is_named_logged_holds_deletions_sends_edits_and_recovers() {
+    let world = World::new();
+    let docs = world.server.mkdir("owner", &world.root, "Docs");
+    let inner = world.server.mkdir("owner", &docs, "Inner");
+    let _kept = world.file(&inner, "kept.txt", b"kept");
+    let sibling = world.file(&world.root, "sibling.txt", b"sibling");
+    let edited = world.file(&world.root, "edited.txt", b"before");
+    let a = device(&world);
+    a.files.pin(&at(""), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(IntegrationWarnCapture(Arc::clone(&captured)));
+
+    let locked = a.path("Docs/Inner");
+    let _restore_locked = RestoreMode(locked.clone());
+    chmod(&locked, 0o000);
+    fs::remove_file(a.path("sibling.txt")).expect("delete sibling");
+    fs::write(a.path("edited.txt"), b"after").expect("edit sibling");
+
+    let reports = settle(&a, &mut wb);
+    let _ = pass(&a, &mut wb);
+    let card_while_locked = wb.card(DRIVE).expect("card while locked");
+    let view = a
+        .files
+        .sync_view(
+            "Alpha",
+            Some(Writes::Open),
+            LinkFacts {
+                link: SyncLink::Connected,
+                sentence: "Connected.".to_owned(),
+                outbox: 0,
+            },
+            &|drive| wb.card(drive),
+        )
+        .expect("sync view");
+    let warns_while_locked: Vec<String> = captured
+        .lock()
+        .expect("logs")
+        .iter()
+        .filter(|(level, line)| {
+            *level == tracing::Level::WARN && line.contains("folder could not be listed")
+        })
+        .map(|(_, line)| line.clone())
+        .collect();
+    let sibling_live_while_locked =
+        world.server.entry(&sibling).expect("sibling").lifecycle == Lifecycle::Live;
+
+    chmod(&locked, 0o755);
+
+    let line = card_while_locked
+        .problems
+        .iter()
+        .find(|line| line.path == "Docs/Inner")
+        .expect("Docs/Inner must be named on the card");
+    assert_eq!(line.problem, WriteBackProblem::Unlistable);
+    assert_eq!(line.sentence, UNLISTABLE_SENTENCE);
+    assert!(problems(&reports, DRIVE)
+        .contains(&("Docs/Inner".to_owned(), WriteBackProblem::Unlistable)));
+    let view_problems = &view.drives[0]
+        .card
+        .write_back
+        .as_ref()
+        .expect("sync_view card")
+        .problems;
+    assert!(
+        view_problems
+            .iter()
+            .any(|p| p.path == "Docs/Inner" && p.problem == WriteBackProblem::Unlistable),
+        "sync_view must surface the unlistable folder"
+    );
+    assert_eq!(
+        warns_while_locked.len(),
+        1,
+        "unlistable folder warning must log once while steady: {warns_while_locked:?}"
+    );
+    assert!(
+        warns_while_locked[0].contains(&format!("drive={DRIVE}"))
+            && warns_while_locked[0].contains("folder=Docs/Inner")
+            && warns_while_locked[0].contains("deletions are held"),
+        "unexpected warn payload: {}",
+        warns_while_locked[0]
+    );
+    assert!(
+        sibling_live_while_locked,
+        "sibling deletion must be held while Docs/Inner cannot be read"
+    );
+    assert_eq!(
+        world
+            .server
+            .entry(&edited)
+            .expect("edited")
+            .content_id
+            .as_deref(),
+        Some(sha(b"after").as_str()),
+        "changed files still upload while Docs/Inner cannot be read"
+    );
+
+    // Once Docs/Inner can be read again, the line clears and the held deletion is sent.
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    assert!(
+        wb.card(DRIVE).expect("recovered card").problems.is_empty(),
+        "unlistable line must clear once readable"
+    );
+    assert_eq!(
+        world.server.entry(&sibling).expect("sibling").lifecycle,
+        Lifecycle::Deleted,
+        "held sibling deletion must be sent once Docs/Inner is readable"
+    );
+
+    // Re-locking after recovery logs a fresh warning.
+    chmod(&locked, 0o000);
+    let _ = pass(&a, &mut wb);
+    chmod(&locked, 0o755);
+    let warns_after_relock = captured
+        .lock()
+        .expect("logs")
+        .iter()
+        .filter(|(level, line)| {
+            *level == tracing::Level::WARN && line.contains("folder could not be listed")
+        })
+        .count();
+    assert_eq!(
+        warns_after_relock, 2,
+        "must warn again if the fault returns"
+    );
+}
+
+/// Story 0.8 (E00-REQ-16): a subfolder with mode `444` (readable, not searchable)
+/// opens and reads names but fails `statat` with `EACCES`; it is still named
+/// `Unlistable`, holds deletions, and recovers cleanly.
+#[cfg(unix)]
+#[test]
+fn an_unsearchable_subfolder_0444_is_named_unlistable_and_recovers() {
+    let world = World::new();
+    let noexec = world.server.mkdir("owner", &world.root, "NoExec");
+    let _kept = world.file(&noexec, "inside.txt", b"inside");
+    let sibling = world.file(&world.root, "sibling.txt", b"sibling");
+    let a = device(&world);
+    a.files.pin(&at(""), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    let dir = a.path("NoExec");
+    let _restore_dir = RestoreMode(dir.clone());
+    chmod(&dir, 0o444);
+    fs::remove_file(a.path("sibling.txt")).expect("delete sibling");
+    let _ = settle(&a, &mut wb);
+    let card = wb.card(DRIVE).expect("card");
+    let live_while_locked =
+        world.server.entry(&sibling).expect("sibling").lifecycle == Lifecycle::Live;
+    chmod(&dir, 0o755);
+
+    assert!(
+        card.problems
+            .iter()
+            .any(|line| line.path == "NoExec" && line.problem == WriteBackProblem::Unlistable),
+        "0444 subfolder must be named unlistable: {:?}",
+        card.problems
+    );
+    assert!(live_while_locked, "sibling deletion must be held");
+
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    assert!(wb.card(DRIVE).expect("clear").problems.is_empty());
+    assert_eq!(
+        world.server.entry(&sibling).expect("sibling").lifecycle,
+        Lifecycle::Deleted
+    );
+}
+
+/// The drive's own bound folder without open/search rights (`000` and `444`)
+/// reports `SHUT_SENTENCE` (not `PAUSED_SENTENCE` or `FOREIGN_SENTENCE`), logs
+/// once per shut episode, recovers cleanly, and unbinding removes its card.
+#[cfg(unix)]
+#[test]
+fn a_drive_root_without_permission_says_shut_and_unbind_drops_its_card() {
+    let world = World::new();
+    let _ = world.file(&world.root, "a.txt", b"alpha");
+    let a = device(&world);
+    let _restore_root = RestoreMode(a.folder.path().to_path_buf());
+    a.files.pin(&at(""), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(IntegrationWarnCapture(Arc::clone(&captured)));
+    let root_str = a.folder.path().display().to_string();
+
+    for (index, mode) in [0o000, 0o444].into_iter().enumerate() {
+        chmod(a.folder.path(), mode);
+        let first = a.files.write_back(&mut wb);
+        let second = a.files.write_back(&mut wb);
+        let card = wb.card(DRIVE).expect("card");
+        chmod(a.folder.path(), 0o755);
+        first.expect("first pass runs");
+        second.expect("second pass runs");
+        assert_eq!(
+            card.warning.as_deref(),
+            Some(SHUT_SENTENCE),
+            "mode {mode:o} must report SHUT_SENTENCE"
+        );
+        let warns: Vec<String> = captured
+            .lock()
+            .expect("logs")
+            .iter()
+            .filter(|(level, line)| {
+                *level == tracing::Level::WARN && line.contains("drive folder could not be opened")
+            })
+            .map(|(_, line)| line.clone())
+            .collect();
+        assert_eq!(
+            warns.len(),
+            index + 1,
+            "mode {mode:o} must log once across steady shut passes: {warns:?}"
+        );
+        assert!(
+            warns[index].contains(&format!("drive={DRIVE}"))
+                && warns[index].contains(&format!("folder={root_str}")),
+            "unexpected shut warn payload: {}",
+            warns[index]
+        );
+        let _ = settle(&a, &mut wb);
+        assert_eq!(wb.card(DRIVE).expect("recovered").warning, None);
+    }
+
+    a.files.local_store().unbind_folder(DRIVE).expect("unbind");
+    a.files.write_back(&mut wb).expect("pass after unbind");
+    assert!(wb.card(DRIVE).is_none(), "unbound drive drops its card");
+}
+
+/// A person may call a folder `lost+found`; unlike ext4's root-owned system
+/// folder at the top of a disk, it is walked and sent like any other folder.
+#[test]
+fn a_persons_folder_called_lost_and_found_is_sent() {
+    let world = World::new();
+    let a = device(&world);
+    a.files.pin(&at(""), &mut |_| {}).expect("pin");
+    let mut wb = wb();
+    fs::create_dir(a.path("lost+found")).expect("a folder");
+    fs::write(a.path("lost+found/key.txt"), b"found").expect("a file");
+    let _ = settle(&a, &mut wb);
+    let entries = world.server.entries();
+    assert!(entries.iter().any(|entry| entry.name == "key.txt"));
 }

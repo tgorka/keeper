@@ -6,6 +6,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { LeftPanel, LeftWhy } from "@/lib/core/gen/modules/a2ui";
 import { formatFileSize } from "@/lib/file-size";
+import { ownerNow } from "@/lib/keeperbook/session/principal";
 import { plainLine } from "@/lib/stores/a2ui/saved-names";
 import { removeKept } from "@/lib/stores/a2ui/state-acts";
 import { AskFirst } from "./ask-first";
@@ -55,10 +56,12 @@ export function LeftPanels({
     document.getElementById(`${id}-${surfaceId}`)?.focus();
   };
   const remove = async ({ surface_id: surfaceId, title }: LeftPanel) => {
+    const owner = ownerNow();
     const told = keptSentence(
       title ? quoted(title) : NAMELESS,
       await removeKept({ surface_id: surfaceId }),
     );
+    if (!owner.still()) return;
     void reload();
     if (!("done" in told)) {
       if (stands.current) setFailed(told.why);

@@ -112,6 +112,8 @@ export interface SavedHost {
   typists(surfaceId: string): readonly string[];
   /** Draws `saved` as `surfaceId`, a new document; answers its revision. */
   draw(surfaceId: string, saved: SavedPanel, beside: boolean, origins: Origins): number;
+  /** Called after `a2ui.state_keep` succeeds, so any standing save ask clears as in Rust. */
+  onKept?(surfaceId: string): void;
 }
 
 interface Kept {
@@ -436,6 +438,7 @@ export function createMemorySaved(host: SavedHost): MemorySaved {
       const own = () => kept.filter(({ why }) => why === "saved").length;
       const before = own();
       const kept_id = keep(surface_id, surface, "saved");
+      host.onKept?.(surface_id);
       const gave_way = before + 1 - own();
       return {
         surface_id,

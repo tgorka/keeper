@@ -9,10 +9,13 @@
 import {
   type FileEntry,
   FileRefusal,
+  type NodeOnMap,
   type PageFiles,
   type RefusalKind,
   refusalOf,
 } from "@/lib/keeperbook/session/page-files";
+import { nodeLink } from "@/lib/links/keeper-link";
+import { owedOf } from "@/lib/stores/a2ui/nodes-owed";
 import {
   fileName,
   folderName,
@@ -24,6 +27,7 @@ import {
 import type { DrivePlace } from "@/lib/stores/a2ui/saved-places";
 import { logSaved } from "@/lib/stores/a2ui/saved-states";
 import { fileKey, marksHeld, marksOf } from "@/lib/stores/a2ui/state-marks";
+import { heardState } from "@/lib/stores/a2ui/state-said";
 import A2UI_LIMITS from "../../../../syncular/limits.json";
 
 /** What is asked of a drive here. */
@@ -43,7 +47,21 @@ export interface FileState {
   readonly contentId: string | null;
   /** In bytes, where the drive says. */
   readonly size: number | null;
+  /** The link of the node that stands for it; `null` while it has none. */
+  readonly link: string | null;
+  /** The node that stands for it, where this device has one. */
+  readonly node: NodeOnMap | null;
+  /** It was saved here, and its node does not stand whole yet. */
+  readonly nodeFollows: boolean;
+  /** Whether the panel folder's node in the graph is no longer active (e.g. archived by the person). */
+  readonly folderArchived?: boolean;
 }
+
+/** The link of what `entry` is on the map; `null` where the drive has no graph, or the entry has no active node. */
+const linkOf = (
+  { domain, hasGraph }: DrivePlace,
+  { node }: Pick<FileEntry, "node">,
+): string | null => (hasGraph && node?.lifecycle === "active" ? nodeLink(domain, node.id) : null);
 
 /** Whether a listing says already that a file is too large to be a saved state: it is not fetched then. */
 export const isTooLarge = ({ size }: { readonly size: number | null }): boolean =>
@@ -73,11 +91,24 @@ const newestFirst = (a: FileEntry, b: FileEntry): number =>
 const statesIn = (entries: readonly FileEntry[]): FileEntry[] =>
   entries.filter(({ dir, name }) => !dir && isSavedPanel(name)).sort(newestFirst);
 
-const shown = (place: DrivePlace, entry: FileEntry): FileState => {
-  const { id, name, path, changedMs, revision, contentId, size } = entry;
+const shown = (place: DrivePlace, entry: FileEntry, folderArchived = false): FileState => {
+  const { id, name, path, changedMs, revision, contentId, size, node } = entry;
   const told = readFileName(name);
   const at = told.at ?? (changedMs > 0 ? new Date(changedMs) : null);
-  return { from: "drive", id, place, name: told.name, at, path, revision, contentId, size };
+  const link = linkOf(place, entry);
+  const owed = place.writable && place.hasGraph ? owedOf(id) : undefined;
+  const away = node !== null && node.lifecycle !== "active";
+  // Undo (revive: true) in an archived folder only revives an existing archived state node (never creates a new
+  // one or revives a merged one); ordinary saves never create or revive nodes in an archived folder or put-away state.
+  const nodeFollows =
+    owed !== undefined &&
+    (owed.revive
+      ? folderArchived
+        ? node?.lifecycle === "archived"
+        : node?.lifecycle !== "merged"
+      : !folderArchived && !away);
+  const file = { id, path, revision, contentId, size, link, node, nodeFollows, folderArchived };
+  return { from: "drive", place, name: told.name, at, ...file };
 };
 
 /** A saved state's text, brought to this device where it is not here yet. */
@@ -116,6 +147,7 @@ async function panelOf(
     if (nobodys.has(fileKey(entry))) continue;
     try {
       const file = jsonOf(await textOf(files, entry.id));
+      heardState(fileKey(entry), file);
       const found = panelIn(file);
       if (found === null) {
         nobodys.add(fileKey(entry));
@@ -142,6 +174,10 @@ export interface PanelFolder {
   readonly path: string;
   /** Newest first. */
   readonly states: readonly FileState[];
+  /** The panel's node, which its folder is (A2UI/AD-16); `null` while that has none. */
+  readonly link: string | null;
+  /** Whether the folder's node in the graph is no longer active (e.g. archived by the person). */
+  readonly folderArchived: boolean;
 }
 
 /**
@@ -173,7 +209,13 @@ export async function folderOf(
       failed = error;
       continue;
     }
-    return { path: folder.path, states: states.map((one) => shown(place, one)) };
+    const folderArchived = folder.node !== null && folder.node.lifecycle !== "active";
+    return {
+      path: folder.path,
+      states: states.map((one) => shown(place, one, folderArchived)),
+      link: linkOf(place, folder),
+      folderArchived,
+    };
   }
   // "None" is only said where every folder was read.
   if (failed !== null) throw failed;
@@ -189,9 +231,16 @@ export async function everyFolder(
   const found = await files.list({ drive, path: PANELS_FOLDER });
   const folders = (found ?? []).filter(({ dir }) => dir);
   const read = await Promise.all(
-    folders.map(async ({ path }) => {
+    folders.map(async (folder) => {
+      const { path, node } = folder;
       const states = statesIn((await files.list({ drive, path })) ?? []);
-      return { path, states: states.map((one) => shown(place, one)) };
+      const folderArchived = node !== null && node.lifecycle !== "active";
+      return {
+        path,
+        states: states.map((one) => shown(place, one, folderArchived)),
+        link: linkOf(place, folder),
+        folderArchived,
+      };
     }),
   );
   return read.filter(({ states }) => states.length > 0);
@@ -206,6 +255,8 @@ export interface NewState {
   readonly at: Date;
   /** The whole text, as `a2ui.state_export` made it. */
   readonly text: string;
+  /** The nodes the person was shown that the panel names, by id: its node is tied to them. */
+  readonly about?: readonly string[];
 }
 
 /** A file that was sent and of which nobody said yet what became of it: its place and its very bytes. */
@@ -216,17 +267,26 @@ export interface OpenSave {
   readonly name: string;
   readonly at: Date;
   readonly text: string;
+  readonly about: readonly string[];
 }
 
 export type SaveEnd =
   /** The drive has it. */
-  | { readonly kind: "saved"; readonly place: DrivePlace; readonly state: FileState }
+  | {
+      readonly kind: "saved";
+      readonly place: DrivePlace;
+      readonly state: FileState;
+      readonly about: readonly string[];
+    }
   /**
    * It is on its way: it lies in this device's queue, it was sent and is in no listing yet, or somebody of the
    * drive decides first (`proposed`).
    */
   | {
       readonly kind: "waiting";
+      /** The entry it will be; `null` where nobody said. */
+      readonly entry: string | null;
+      readonly about: readonly string[];
       readonly place: DrivePlace;
       readonly path: string;
       readonly name: string;
@@ -243,7 +303,7 @@ export type SaveEnd =
   | { readonly kind: "unknown"; readonly open: OpenSave; readonly taken: boolean };
 
 /** The list reads these of a file that was just sent. */
-const UNREAD = { revision: "", contentId: null, size: null };
+const UNREAD = { revision: "", contentId: null, size: null, link: null, node: null };
 
 const fold = (name: string) => name.normalize("NFC").toLowerCase();
 
@@ -310,14 +370,31 @@ async function attempt(
   open: OpenSave,
   sent: boolean,
 ): Promise<SaveEnd | Refused | "taken"> {
-  const { place, path, name, at, text } = open;
+  const { place, path, name, at, text, about } = open;
   const saved = (id: string, where: string): SaveEnd => ({
     kind: "saved",
     place,
-    state: { from: "drive", id, place, name, at, path: where, ...UNREAD },
+    about,
+    state: {
+      from: "drive",
+      id,
+      place,
+      name,
+      at,
+      path: where,
+      ...UNREAD,
+      nodeFollows: place.writable && place.hasGraph,
+    },
   });
-  const waiting = (how: { proposed?: boolean; queued?: boolean; refused?: string }): SaveEnd => ({
+  const waiting = (how: {
+    entryId?: string;
+    proposed?: boolean;
+    queued?: boolean;
+    refused?: string;
+  }): SaveEnd => ({
     kind: "waiting",
+    entry: how.entryId || null,
+    about,
     place,
     path,
     name,
@@ -402,8 +479,9 @@ export async function askAgain(
       at,
       path: own.path,
       ...UNREAD,
+      nodeFollows: place.writable && place.hasGraph,
     };
-    return { kind: "saved", place, state };
+    return { kind: "saved", place, state, about: open.about };
   }
   const unknown: SaveEnd = { kind: "unknown", open, taken: own === "taken" };
   if (!maySend || own === "taken") return unknown;
@@ -416,7 +494,7 @@ export async function askAgain(
  * where nothing of it is there or on its way; whatever else goes wrong is told as what is known of it.
  */
 export async function saveState(files: StateFiles, ask: NewState): Promise<SaveEnd> {
-  const { place, at, text } = ask;
+  const { place, at, text, about = [] } = ask;
   const { drive } = place;
   const folder =
     "path" in ask.folder
@@ -427,7 +505,7 @@ export async function saveState(files: StateFiles, ask: NewState): Promise<SaveE
   for (let again = 1; again <= MOST_OF_A_NAME; again += 1) {
     const file = fileName(at, ask.name, again);
     const { name } = readFileName(file);
-    const open: OpenSave = { place, folder, path: `${folder}/${file}`, name, at, text };
+    const open: OpenSave = { place, folder, path: `${folder}/${file}`, name, at, text, about };
     const end = await send(files, open, false);
     if (end !== "taken") return end;
   }

@@ -1494,6 +1494,7 @@ impl Store {
         live.doc = drawn.doc;
         live.deltas_held = 0;
         live.actions = actions;
+        live.save_ask = None;
         let turn = self.batch_turn(id, live.row.epoch);
         let batch = full_batch(live, drawn.state, self.catalogs, turn);
         let revision = live.row.revision;
@@ -1601,6 +1602,7 @@ impl Store {
             deltas_held: 0,
             actions: Vec::new(),
             told: AtomicU64::new(0),
+            save_ask: None,
         };
         let revision = live.row.revision;
         let turn = self.batch_turn(id, live.row.epoch);

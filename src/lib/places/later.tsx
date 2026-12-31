@@ -151,6 +151,13 @@ export const DRAFTS_SIGN = {
   cloth: "amber",
 } as const satisfies PlaceSign;
 
+export const AGENT_SURFACES_SIGN = {
+  id: "agent-surfaces",
+  title: "Agent surfaces",
+  icon: "agent",
+  cloth: "amber",
+} as const satisfies PlaceSign;
+
 export const CHANGES_SIGN = {
   id: "changes",
   title: "Changes",
@@ -186,7 +193,8 @@ export const loadingPlace = (sign: PlaceSign): PlaceVm => ({
   reading: { tone: "quiet", text: "Loading", unknown: "yet" },
 });
 
-const unloadedPlace = (sign: PlaceSign, again: () => null): PlaceVm => ({
+/** The place whose code did not come. */
+export const unloadedPlace = (sign: PlaceSign, again: () => null): PlaceVm => ({
   ...bare(sign),
   reading: { tone: "warn", text: "Not loaded", icon: "warning" },
   face: {

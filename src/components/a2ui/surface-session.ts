@@ -13,6 +13,11 @@
  *
  * What a person types lives under `/draft`, in the mirror's memory: every change is remembered
  * there, and a remount draws it again. A batch from Rust reaches only `/state`.
+ *
+ * A redraw takes the whole drawing away and puts another in its place. Both happen in one task, so
+ * nobody sees an empty panel, its scroll stands, and no key falls between them; `field-focus.ts` gives
+ * the focus and the caret back. While an
+ * input method composes a word nothing is redrawn; the mirror's last word is drawn once it is over.
  */
 import type { ReactCatalogComponent } from "@a2ui/react";
 import {
@@ -21,10 +26,13 @@ import {
   STRICT_VALIDATION,
   type SurfaceModel,
 } from "@a2ui/web_core";
-import { useEffect, useState } from "react";
+import { type RefObject, useEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { keeperA2uiCatalog } from "@/components/a2ui/catalog";
+import { heldFocus, watchComposing } from "@/components/a2ui/field-focus";
 import { keeperGraphCatalog } from "@/components/a2ui/graph-catalog";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import { pressRefused, unsentOf } from "@/lib/stores/a2ui/unsent";
 import {
   type A2uiListenMeta,
   type A2uiMirror,
@@ -32,7 +40,6 @@ import {
   isNumericDraftRoot,
   mixedDraftContainersOf,
   prepareSurfaceDraft,
-  useA2uiSurfaceEntry,
 } from "@/lib/stores/a2ui-mirror";
 import { A2UI_GRAPH_CATALOG_ID } from "@/lib/stores/a2ui-transport";
 
@@ -78,12 +85,17 @@ export function catalogFor(catalogId: string | undefined) {
   return catalogId === A2UI_GRAPH_CATALOG_ID ? keeperGraphCatalog : keeperA2uiCatalog;
 }
 
-export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): SurfaceSession {
+/** `place`: what the surface is drawn in, for as long as the session lives. */
+export function useSurfaceSession(
+  mirror: A2uiMirror,
+  surfaceId: string,
+  place?: RefObject<HTMLElement | null>,
+): SurfaceSession {
   const [held, setHeld] = useState<HeldSession>(() => ({ mirror, surfaceId, session: EMPTY }));
-  // A definition that moves the surface to another catalog builds a new processor.
-  const catalogId = useA2uiSurfaceEntry(mirror, surfaceId)?.catalogId;
 
   useEffect(() => {
+    // From before the first press on: it may fail once nothing of this panel is on the screen.
+    unsentOf(mirror);
     let disposed = false;
     let collecting: string[] | null = null;
     let refused: SurfaceRefusal | null = null;
@@ -96,53 +108,55 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       mirror.recordError(surfaceId, "CATALOG_REFUSED", message);
     };
 
-    const catalog = catalogFor(catalogId);
-    // The mirror moved the surface to another catalog than this processor holds (or the entry
-    // arrived after a mount that assumed v1): this effect does nothing more, and the next render's
-    // effect builds the right processor, so no message reaches the wrong catalog.
-    const stale = () =>
-      catalogFor(mirror.store.getState().surfaces[surfaceId]?.catalogId) !== catalog;
-
-    const processor = new MessageProcessor<ReactCatalogComponent>([catalog], undefined, {
-      version: "v1.0",
-      validationConfig: {
-        ...STRICT_VALIDATION,
-        targetVersion: "v1.0",
-        allowedMessages: ALLOWED_MESSAGES,
-      },
-      reportErrorsOnly: true,
-      unifiedOutbound: true,
-      outboundListener: (message: unknown) => {
-        if (disposed || !isRecord(message)) {
-          return;
+    const outboundListener = (message: unknown) => {
+      if (disposed || !isRecord(message)) {
+        return;
+      }
+      const action = message.action;
+      if (
+        isRecord(action) &&
+        action.surfaceId === surfaceId &&
+        typeof action.name === "string" &&
+        typeof action.sourceComponentId === "string"
+      ) {
+        const sent = mirror.emitAction(surfaceId, {
+          event: action.name,
+          sourceComponentId: action.sourceComponentId,
+          context: action.context,
+        });
+        // Another press is on its way, or nobody hears one: then no button could be pressed. Else the mirror let it
+        // go, as while it is not known whose the typed text in it is, and the person hears of it.
+        const { pendingActionId, unheard } = mirror.store.getState().surfaces[surfaceId] ?? {};
+        if (!sent && pendingActionId === null && unheard === false) pressRefused(mirror, surfaceId);
+        return;
+      }
+      const error = message.error;
+      if (isRecord(error)) {
+        const code = typeof error.code === "string" ? error.code : "A2UI_ERROR";
+        const text = typeof error.message === "string" ? error.message : "refused";
+        if (collecting !== null) {
+          collecting.push(`${code}: ${text}`);
+        } else {
+          refuse(`${code}: ${text}`);
+          publish(null);
         }
-        const action = message.action;
-        if (
-          isRecord(action) &&
-          action.surfaceId === surfaceId &&
-          typeof action.name === "string" &&
-          typeof action.sourceComponentId === "string"
-        ) {
-          mirror.emitAction(surfaceId, {
-            event: action.name,
-            sourceComponentId: action.sourceComponentId,
-            context: action.context,
-          });
-          return;
-        }
-        const error = message.error;
-        if (isRecord(error)) {
-          const code = typeof error.code === "string" ? error.code : "A2UI_ERROR";
-          const text = typeof error.message === "string" ? error.message : "refused";
-          if (collecting !== null) {
-            collecting.push(`${code}: ${text}`);
-          } else {
-            refuse(`${code}: ${text}`);
-            publish(null);
-          }
-        }
-      },
-    });
+      }
+    };
+    const processorOf = (catalog: ReturnType<typeof catalogFor>) =>
+      new MessageProcessor<ReactCatalogComponent>([catalog], undefined, {
+        version: "v1.0",
+        validationConfig: {
+          ...STRICT_VALIDATION,
+          targetVersion: "v1.0",
+          allowedMessages: ALLOWED_MESSAGES,
+        },
+        reportErrorsOnly: true,
+        unifiedOutbound: true,
+        outboundListener,
+      });
+    const catalogNow = () => catalogFor(mirror.store.getState().surfaces[surfaceId]?.catalogId);
+    let catalog = catalogNow();
+    let processor = processorOf(catalog);
 
     /** Processes messages; answers the refusals they raised. */
     const process = (messages: readonly A2uiMessage[]): string[] => {
@@ -173,26 +187,32 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       }
     };
 
+    /** The components on the screen. While a redraw waits the mirror has others already. */
+    let drawn: readonly Record<string, unknown>[] = [];
+    /** `draft` as the fields on the screen are bound to it. */
+    const shaped = (draft: unknown) =>
+      prepareSurfaceDraft(
+        draft,
+        mixedDraftContainersOf(drawn),
+        isNumericDraftRoot(drawn),
+        draftContainerKindsOf(drawn),
+      );
+
     /** Draws the surface as the mirror holds it, then the person's draft over it. */
     const build = (): string[] => {
       detachDraft();
-      if (processor.getSurface(surfaceId) !== undefined) {
+      if (catalogNow() !== catalog) {
+        // A definition may move the surface to another catalog, and no message reaches the wrong one.
+        processor.dispose();
+        catalog = catalogNow();
+        processor = processorOf(catalog);
+      } else if (processor.getSurface(surfaceId) !== undefined) {
         process([{ version: "1.0", deleteSurface: { surfaceId } }]);
       }
       const errors = process(mirror.replay(surfaceId));
-      const entry = mirror.store.getState().surfaces[surfaceId];
-      const mixed =
-        entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
-      const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
-      const containerKinds =
-        entry !== undefined ? draftContainerKindsOf(entry.components) : undefined;
+      drawn = mirror.store.getState().surfaces[surfaceId]?.components ?? [];
       appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? 0;
-      const draft = prepareSurfaceDraft(
-        mirror.draft(surfaceId),
-        mixed,
-        numericRoot,
-        containerKinds,
-      );
+      const draft = shaped(mirror.draft(surfaceId));
       if (draft !== undefined && processor.getSurface(surfaceId) !== undefined) {
         applyingHydratedDraft = true;
         try {
@@ -218,34 +238,53 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       }
     };
 
-    const publish = (painted: A2uiListenMeta | null) => {
+    /** `redrawn`: the drawing is another one. The renderer empties its place first, and fills it a step later. */
+    const publish = (painted: A2uiListenMeta | null, redrawn = false) => {
       if (disposed) {
         return;
       }
       const surface = processor.getSurface(surfaceId) ?? null;
       const current = refused;
-      setHeld((previous) => ({
-        mirror,
-        surfaceId,
-        session: {
-          surface,
-          refused: current,
-          painted:
-            painted ??
-            (previous.mirror === mirror && previous.surfaceId === surfaceId
-              ? previous.session.painted
-              : null),
-        },
-      }));
+      const say = () =>
+        setHeld((previous) => ({
+          mirror,
+          surfaceId,
+          session: {
+            surface,
+            refused: current,
+            painted:
+              painted ??
+              (previous.mirror === mirror && previous.surfaceId === surfaceId
+                ? previous.session.painted
+                : null),
+          },
+        }));
+      const giveBack = heldFocus(place?.current ?? null, surfaceId);
+      if (giveBack === null && !redrawn) {
+        say();
+        return;
+      }
+      flushSync(say);
+      giveBack?.();
     };
 
-    if (!stale()) {
-      settle(build(), true);
-    }
+    settle(build(), true);
     publish(null);
 
+    /** The last batch that was not drawn yet, for a word is composed over what stands there. */
+    let waits: A2uiListenMeta | null = null;
+    const composing = watchComposing(place?.current ?? null, () => {
+      if (disposed || waits === null) {
+        return;
+      }
+      const meta = waits;
+      waits = null;
+      settle(build(), true);
+      publish(meta, true);
+    });
+
     const unlisten = mirror.listen(surfaceId, (messages, meta) => {
-      if (disposed || stale()) {
+      if (disposed) {
         return;
       }
       // A definition is replaced whole (A2UI/AD-2), while the processor upserts components by id:
@@ -254,6 +293,13 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const definition = messages.some(
         (message) => "createSurface" in message || "updateComponents" in message,
       );
+      const deleted = messages.some((message) => "deleteSurface" in message);
+      // What waits is drawn from the mirror whole, so whatever comes meanwhile is in it.
+      if (!deleted && (waits !== null || (definition && composing.now()))) {
+        waits = meta;
+        return;
+      }
+      waits = null;
       if (!definition && processor.getSurface(surfaceId) === undefined) {
         // Nothing is drawn (a catalog this keeper does not know, or a deleted surface): a /state
         // batch has nothing to reach, and handing it over would only be refused.
@@ -261,26 +307,20 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
         return;
       }
       settle(definition ? build() : process(messages), definition);
-      if (messages.some((message) => "deleteSurface" in message)) {
+      if (deleted) {
         attachDraft();
       }
-      publish(meta);
+      publish(meta, definition);
     });
 
     const unlistenHydrated = mirror.onDraftHydrated(surfaceId, (hydrated) => {
-      if (disposed || stale() || processor.getSurface(surfaceId) === undefined) {
+      if (disposed || processor.getSurface(surfaceId) === undefined) {
         return;
       }
+      // Also while a redraw waits for a word: text that was kept has come, or what stands there is another
+      // person's by now. The mirror takes nothing more that is typed over a draft from before.
       appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? appliedDraftGen;
-      const entry = mirror.store.getState().surfaces[surfaceId];
-      const mixed =
-        entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
-      const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
-      const containerKinds =
-        entry !== undefined ? draftContainerKindsOf(entry.components) : undefined;
-      const nextDraft =
-        prepareSurfaceDraft(hydrated, mixed, numericRoot, containerKinds) ??
-        (numericRoot ? [] : {});
+      const nextDraft = shaped(hydrated) ?? (isNumericDraftRoot(drawn) ? [] : {});
       applyingHydratedDraft = true;
       try {
         process([
@@ -297,12 +337,13 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
 
     return () => {
       disposed = true;
+      composing.stop();
       unlisten();
       unlistenHydrated();
       detachDraft();
       processor.dispose();
     };
-  }, [mirror, surfaceId, catalogId]);
+  }, [mirror, surfaceId, place]);
 
   // Retargeted and not yet redrawn: nothing of the last surface, not even for one render.
   return held.mirror === mirror && held.surfaceId === surfaceId ? held.session : EMPTY;
