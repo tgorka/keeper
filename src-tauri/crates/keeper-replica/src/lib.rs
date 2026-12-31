@@ -24,7 +24,7 @@
 //! pins — through a third connection on the same file, used only on the
 //! owner thread, after an upload, an open and a round.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -38,6 +38,7 @@ use syncular_client::api::{
     CommitOutcomeStatus, ResolveCommitOutcomeInput, UnitStatus, WindowCoverage,
 };
 use syncular_client::native_transport::{HostTransport, Inbound};
+use syncular_client::ssp2::ControlMessage;
 use syncular_client::{
     BlobDownload, BlobUploadGrant, ClientLimits, FileQuerySnapshotReader, Mutation, RealtimeState,
     RemoteClientError, SegmentRequest, SyncClient, SyncIntent, SyncOutcome, SyncRemoteClient,
@@ -504,17 +505,25 @@ pub(crate) fn verdict(outcome: &SyncOutcome) -> RoundVerdict {
 const LONG_BEHIND: Duration = Duration::from_secs(1);
 
 /// Whether `text` says that the server has more, or may: not what somebody's presence is, nor that
-/// the socket lives.
+/// the socket lives, nor that its scopes changed, nor a greeting that says nothing is missing.
 fn is_of_rows(text: &str) -> bool {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
         return true;
     };
-    !matches!(
-        map.get("event")
-            .or_else(|| map.get("type"))
-            .and_then(Value::as_str),
-        Some("presence" | "heartbeat")
-    )
+    let event = map.get("event").or_else(|| map.get("type"));
+    let control = || syncular_client::ssp2::parse_control(text);
+    match event.and_then(Value::as_str) {
+        Some("presence" | "heartbeat") => false,
+        Some("scopes") => !matches!(control(), Ok(ControlMessage::Scopes { .. })),
+        Some("hello") => !matches!(
+            control(),
+            Ok(ControlMessage::Hello {
+                requires_sync: false,
+                ..
+            })
+        ),
+        _ => true,
+    }
 }
 
 /// Whether `error` ended the socket because the inbound buffer filled and dropped frames.
@@ -1423,6 +1432,13 @@ struct Owner {
     taken: u64,
     /// A unit with marks ([`keeper_ports::MARKED_BY`]) has rows still to come.
     is_filling: bool,
+    /// The last round was whole, and the marker for a restart was set only since
+    /// frames came while it ran ([`Self::forget_what_waited`]).
+    only_waits: bool,
+    /// When the server is asked again for what an answered round left behind.
+    left_over: Backoff,
+    /// The last answered round ended before the server had said all it has.
+    is_cut_short: bool,
     /// Lock-free atomic source-change generation shared with readers
     /// (`even` = idle, `odd` = SQLite write/apply commit in progress).
     source_write_gen: Arc<AtomicU64>,
@@ -1632,6 +1648,9 @@ impl Owner {
             arrears,
             taken: 0,
             is_filling: false,
+            only_waits: false,
+            left_over: Backoff::default(),
+            is_cut_short: false,
             source_write_gen,
             cache_max: BLOB_CACHE_MAX_BYTES,
             cache,
@@ -1769,11 +1788,7 @@ impl Owner {
                 // that is retried on its own backoff, online or not.
                 Some(settle.wait(Instant::now()))
             } else if self.online() {
-                self.schedule.next_wake(
-                    Instant::now(),
-                    self.dirty || self.client.sync_needed(),
-                    self.connected(),
-                )
+                self.next_wake(Instant::now())
             } else {
                 None
             };
@@ -1818,6 +1833,43 @@ impl Owner {
             }
         }
         self.stop();
+    }
+
+    /// Whether something is known to be missing that only another round brings. A
+    /// unit that fills is asked for in its own time ([`Self::ask_again`]), where
+    /// nothing else is missing. A client that is too old is brought nothing.
+    fn is_left_over(&self) -> bool {
+        self.client.has_arrears()
+            && (self.is_cut_short || !self.is_filling)
+            && !self.client.is_stopped()
+            && self.client.schema_floor().is_none()
+    }
+
+    /// How long the owner may sleep. What a round left over is asked for soon, and
+    /// not at the next heartbeat.
+    fn next_wake(&self, now: Instant) -> Option<Duration> {
+        let wanted = self.dirty || self.client.sync_needed();
+        let wake = self.schedule.next_wake(now, wanted, self.connected());
+        if !self.is_left_over() || self.schedule.refused {
+            return wake;
+        }
+        let wait = self.left_over.wait(now).max(self.schedule.http.wait(now));
+        Some(wake.map_or(wait, |wake| wake.min(wait)))
+    }
+
+    /// Say when what this answered round left over is asked for again, where
+    /// nothing else asks sooner: a second after one that was cut short and brought
+    /// something, and ever later after others.
+    fn see_what_is_left_over(&mut self, outcome: &SyncOutcome, now: Instant) {
+        self.is_cut_short = matches!(outcome, SyncOutcome::BudgetExhausted(_));
+        let brought = matches!(outcome, SyncOutcome::BudgetExhausted(report)
+            if report.commits_applied > 0 || report.segment_rows_applied > 0);
+        if brought || !self.is_left_over() {
+            self.left_over.reset();
+        }
+        if self.is_left_over() {
+            self.left_over.fail(now);
+        }
     }
 
     /// What the server has that is not here, as far as this owner knows. Where the
@@ -1898,11 +1950,20 @@ impl Owner {
 
     /// The server told of something that did not come with it.
     fn note_arrears(&mut self) {
+        let _ = self.note_for_a_restart();
+        self.only_waits = false;
+    }
+
+    /// Note that something is missing, and whether that is on the disk.
+    fn note_for_a_restart(&mut self) -> bool {
         self.arrears.begins();
-        if let Err(error) = self.client.note_arrears() {
+        let noted = self.client.note_arrears();
+        if let Err(error) = &noted {
             tracing::warn!(database = %self.database, %error, "that more is to come could not be kept for a restart");
         }
+        noted.is_ok()
     }
+
     /// One command; `false` to stop.
     fn handle(&mut self, command: Command) -> bool {
         let command = if self.pull_only {
@@ -2283,11 +2344,12 @@ impl Owner {
             .iter()
             .any(|intent| !matches!(intent, SyncIntent::None));
         self.absorb_changes();
-        let wanted = asked || self.dirty || self.client.sync_needed();
-        if self
-            .schedule
-            .round_due(Instant::now(), wanted, self.connected())
-        {
+        let now = Instant::now();
+        let wanted = asked
+            || self.dirty
+            || self.client.sync_needed()
+            || (self.is_left_over() && self.left_over.ready(now));
+        if self.schedule.round_due(now, wanted, self.connected()) {
             self.round();
         }
         self.ask_presence();
@@ -2341,13 +2403,59 @@ impl Owner {
     fn take_frames(&mut self) {
         let mut frames = self.take_inbound().into_iter();
         while let Some(frame) = frames.next() {
-            if !self.handle_inbound_frame(frame) {
+            // The marker goes only where each frame that may tell of rows was a change, and the
+            // client says that it is here now.
+            let is_to_be_here =
+                self.only_waits && !matches!(&frame, Inbound::Text(text) if !is_of_rows(text));
+            let taken = self.client.deltas_taken();
+            let is_handled = self.handle_inbound_frame(frame);
+            if is_to_be_here && self.client.deltas_taken() == taken {
+                self.only_waits = false;
+            }
+            if !is_handled {
                 if frames.any(|frame| tells_of_rows(&frame)) {
                     self.note_arrears();
                 }
                 break;
             }
         }
+        if self.only_waits {
+            self.forget_what_waited();
+        }
+    }
+
+    /// The last round was whole, and the marker was set for the frames alone that
+    /// came during it. They are taken now, and all they brought is here: nothing is
+    /// missing ([`Self::take_frames`]).
+    fn forget_what_waited(&mut self) {
+        self.see_what_fills();
+        if self.arrears.waits(self.taken) {
+            // Another came meanwhile: it is taken next, and then this is seen again.
+            return;
+        }
+        // Whatever else is owed is for the next round.
+        let is_whole = std::mem::take(&mut self.only_waits)
+            && !self.missed
+            && !self.is_filling
+            && !self.client.sync_needed()
+            && !self.client.is_stopped()
+            && !self.client.security_preflight()
+            && self.client.transport_enabled()
+            && self.client.schema_floor().is_none();
+        if !is_whole {
+            return;
+        }
+        if let Err(error) = self.client.clear_arrears() {
+            // The next round tries again.
+            tracing::warn!(database = %self.database, %error, "that nothing more is to come could not be kept");
+            return;
+        }
+        if self.arrears.waits(self.taken) {
+            // One came just now, and a round may run before it is taken.
+            self.only_waits = self.note_for_a_restart();
+            return;
+        }
+        self.left_over.reset();
     }
 
     /// Process one inbound WebSocket frame after checking protected-store lock
@@ -2473,6 +2581,7 @@ impl Owner {
     /// the cursor it never moved.
     fn release_socket(&mut self) {
         // A lost socket is released too; one already let go is left alone.
+        self.only_waits = false;
         self.client.disconnect_realtime(&mut self.transport);
         self.transport.inner.shutdown();
         let stale = self.take_inbound();
@@ -2598,8 +2707,9 @@ impl Owner {
             self.dirty = true;
             return false;
         }
-        self.ask_again(Instant::now());
+        let unasked = self.ask_again(Instant::now());
         self.dirty = false;
+        self.only_waits = false;
         self.transport.refused_uploads.clear();
         let mark = self
             .cache
@@ -2646,22 +2756,26 @@ impl Owner {
             self.rounds_on_socket = self.rounds_on_socket.saturating_add(1);
         }
         self.see_what_fills();
-        if self.client.schema_floor().is_some() || self.arrears.waits(self.taken) {
-            // To a client that is too old the server brings nothing more; and what came during the
-            // round is known to nobody after a restart.
-            self.note_arrears();
-        } else if is_whole && !self.is_filling {
+        let is_all_here = is_whole && !self.is_filling && self.client.schema_floor().is_none();
+        if is_all_here && !self.arrears.waits(self.taken) {
             if let Err(error) = self.client.clear_arrears() {
                 tracing::warn!(database = %self.database, %error, "that nothing more is to come could not be kept");
             }
-            if self.arrears.waits(self.taken) {
-                self.note_arrears();
-            }
+        }
+        if self.client.schema_floor().is_some() || self.arrears.waits(self.taken) {
+            // To a client that is too old the server brings nothing more; and what came during the
+            // round is known to nobody after a restart. Where all else is here, nothing is missing
+            // once those frames are taken.
+            let is_noted = self.note_for_a_restart();
+            self.only_waits = is_all_here && is_noted;
         }
         let now = Instant::now();
-        self.note_withdrawn(now);
+        self.note_withdrawn(&unasked, now);
         let verdict = verdict(&outcome);
         self.schedule.round_done(&verdict, now);
+        if verdict == RoundVerdict::Answered {
+            self.see_what_is_left_over(&outcome, now);
+        }
         for (blob, refusal) in std::mem::take(&mut self.transport.refused_uploads) {
             tracing::warn!(database = %self.database, code = %refusal.code, %blob, "the agents server refused an upload; the commits that reference it go without it");
             self.resolve_refused_upload(&blob, &refusal, mark);
@@ -2718,8 +2832,9 @@ impl Owner {
     /// [`ASK_AGAIN_FIRST`] from this round rather than a second heartbeat
     /// later), refreshes any stale deadline after an outage so an immediate
     /// follow-up round does not ask twice, and clears units that are now
-    /// served, failed, or no longer explicit.
-    fn note_withdrawn(&mut self, now: Instant) {
+    /// served, failed, or no longer explicit. The deadline of an `unasked` unit
+    /// stays also where it passed while the round ran: the next round asks.
+    fn note_withdrawn(&mut self, unasked: &BTreeSet<String>, now: Instant) {
         let units = match self.client.units() {
             Ok(units) => units,
             Err(error) => {
@@ -2741,7 +2856,7 @@ impl Owner {
                         self.withdrawn
                             .insert(unit.id, (now + ASK_AGAIN_FIRST, ASK_AGAIN_FIRST));
                     }
-                    Some((at, waited)) if *at <= now => {
+                    Some((at, waited)) if *at <= now && !unasked.contains(&unit.id) => {
                         *at = now + *waited;
                     }
                     Some(_) => {}
@@ -2756,12 +2871,14 @@ impl Owner {
     /// conversations' does once the memberships it is planned from are here again. (The workflow runner's sets
     /// the same value for as long as it runs, and waits for a restart with an empty window.) Each waits for
     /// itself, longer every time: most were withdrawn rightly, and those must not keep the others waiting.
-    fn ask_again(&mut self, now: Instant) {
+    /// Answers with those that are withdrawn and not asked about yet, since it is too soon.
+    fn ask_again(&mut self, now: Instant) -> BTreeSet<String> {
+        let mut unasked = BTreeSet::new();
         let units = match self.client.units() {
             Ok(units) => units,
             Err(error) => {
                 tracing::warn!(database = %self.database, %error, "the replica's units could not be read");
-                return;
+                return unasked;
             }
         };
         self.withdrawn
@@ -2781,16 +2898,18 @@ impl Owner {
                     .or_insert((now + ASK_AGAIN_FIRST, ASK_AGAIN_FIRST));
                 if now >= *at {
                     due.push((unit.id, unit.scopes));
+                } else {
+                    unasked.insert(unit.id);
                 }
             }
         }
         if due.is_empty() {
-            return;
+            return unasked;
         }
         let scopes: Vec<UnitScopes> = due.iter().map(|(_, scopes)| scopes.clone()).collect();
         if let Err(error) = self.client.subscribe_many(scopes) {
             tracing::warn!(database = %self.database, %error, "withdrawn units could not be asked for again");
-            return;
+            return unasked;
         }
         tracing::info!(database = %self.database, units = due.len(), "the server is asked again for what it withdrew");
         for (id, _) in due {
@@ -2799,6 +2918,7 @@ impl Owner {
                 *at = now + *waited;
             }
         }
+        unasked
     }
 
     /// Set the refusals of `commits` aside by `replacement`: those standing
@@ -3814,7 +3934,7 @@ impl Replica for SyncularReplica {
 
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         let declared = declared_variables(table)?;
-        let mut granted = std::collections::BTreeSet::new();
+        let mut granted = BTreeSet::new();
         for row in self.query(PULLED_UNITS, &[])? {
             let scopes = json_column::<std::collections::BTreeMap<String, String>>(&row, "scopes")?;
             if !scopes.keys().all(|held| declared.contains(held)) {
@@ -5677,11 +5797,491 @@ pub(crate) mod tests {
         let text = |text: &str| tells_of_rows(&Inbound::Text(text.to_owned()));
         assert!(text(r#"{"event":"wake","data":{}}"#));
         assert!(text(r#"{"event":"hello","data":{"requiresSync":true}}"#));
+        // A greeting and the scopes say nothing of rows, where they are what they should be.
+        let hello = |needs: bool| {
+            json!({"event": "hello", "data": {"protocolVersion": 1, "sessionId": "s1",
+                "actorId": "ana", "clientId": "ana.1", "cursor": 1, "latestCursor": 1,
+                "requiresSync": needs, "timestamp": 1}})
+        };
+        assert!(!text(&hello(false).to_string()) && text(&hello(true).to_string()));
+        assert!(!text(r#"{"event":"scopes","data":{"timestamp":1}}"#));
+        assert!(text(r#"{"event":"hello","data":{"requiresSync":false}}"#));
+        assert!(text(r#"{"event":"scopes"}"#) && text("cut"));
         assert!(!text(r#"{"event":"heartbeat"}"#));
         assert!(!text(
             r#"{"event":"presence","data":{"scopeKey":"dir:alpha"}}"#
         ));
         assert!(tells_of_rows(&Inbound::Binary(vec![1])));
+    }
+
+    /// A server that answers rounds over HTTP and over its socket, and sends `beside`, once, on the
+    /// socket just before the answer of a round there. `newest` is how far its log goes.
+    struct Beside {
+        port: u16,
+        newest: Arc<std::sync::atomic::AtomicI64>,
+        beside: Arc<Mutex<Option<tungstenite::Message>>>,
+        /// It ends the socket behind its next answer.
+        ends: Arc<AtomicBool>,
+        /// The socket, for what comes at a moment of its own.
+        stream: Arc<Mutex<Option<std::net::TcpStream>>>,
+        rounds: Arc<AtomicUsize>,
+    }
+
+    fn round_up_to(request: &[u8], newest: i64) -> Vec<u8> {
+        use syncular_client::ssp2::model::Frame;
+        use syncular_client::ssp2::{decode_message, encode_message};
+        let units = test_wire::decode_sync_request_progress_ids(request).expect("a round");
+        if !units.is_empty() {
+            return test_wire::encode_bootstrap_live_response("epoch-1", &units, newest)
+                .expect("the first");
+        }
+        let mut asked = decode_message(request).expect("a round").frames.into_iter();
+        let from = asked.find_map(|frame| match frame {
+            Frame::PullHeader { cursor, .. } => Some(cursor),
+            _ => None,
+        });
+        let nothing = test_wire::encode_empty_live_response("epoch-1", newest);
+        let mut told = decode_message(&nothing.expect("nothing new")).expect("a message");
+        let end = told.frames.pop().expect("its end");
+        for place in from.expect("a cursor") + 1..=newest {
+            let change = decode_message(&deleted_at(place)).expect("a change");
+            let commits = change.frames.into_iter();
+            told.frames
+                .extend(commits.filter(|frame| matches!(frame, Frame::Commit { .. })));
+        }
+        told.frames.push(end);
+        encode_message(&told)
+    }
+
+    /// Whether `owner` is behind once it has worked off what it took. The marker that a restart
+    /// would read says the same.
+    fn is_behind(owner: &Owner, dir: &std::path::Path) -> bool {
+        owner.arrears.worked_off(owner.taken, owner.owes());
+        let behind = owner.arrears.now().behind;
+        let file = rusqlite::Connection::open(dir.join("alpha.sqlite")).expect("opens");
+        let marker = "SELECT count(*) FROM _syncular_meta WHERE key = 'keeperArrears'";
+        let kept: i64 = file
+            .query_row(marker, [], |row| row.get(0))
+            .expect("the marker");
+        assert_eq!(behind, kept == 1, "kept for a restart");
+        behind
+    }
+
+    impl Beside {
+        fn serve() -> Self {
+            use tungstenite::Message as Ws;
+            let over_http = Arc::new(std::sync::atomic::AtomicI64::new(1));
+            let newest = Arc::clone(&over_http);
+            let http =
+                answering(move |request| Some(round_up_to(request, newest.load(Ordering::SeqCst))));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+            let server = Self {
+                port: listener.local_addr().expect("addr").port(),
+                newest: over_http,
+                beside: Arc::default(),
+                ends: Arc::default(),
+                stream: Arc::default(),
+                rounds: Arc::default(),
+            };
+            let (newest, beside) = (Arc::clone(&server.newest), Arc::clone(&server.beside));
+            let (ends, kept) = (Arc::clone(&server.ends), Arc::clone(&server.stream));
+            let rounds = Arc::clone(&server.rounds);
+            let on_socket = move |stream: std::net::TcpStream| {
+                *kept.lock().expect("the socket") = stream.try_clone().ok();
+                let Ok(mut ws) = tungstenite::accept(stream) else {
+                    return;
+                };
+                let mut request = syncular_client::MessageStreamScanner::new();
+                while let Ok(message) = ws.read() {
+                    let Ws::Binary(bytes) = message else { continue };
+                    let Some((&test_wire::REALTIME_TAG_ROUND, part)) = bytes.split_first() else {
+                        continue;
+                    };
+                    let Ok(Some(done)) = request.push(part) else {
+                        continue;
+                    };
+                    request = syncular_client::MessageStreamScanner::new();
+                    rounds.fetch_add(1, Ordering::SeqCst);
+                    let beside = beside.lock().expect("the frame").take();
+                    let is_last = ends.load(Ordering::SeqCst);
+                    let mut answer = vec![test_wire::REALTIME_TAG_ROUND];
+                    answer.extend(round_up_to(&done.message, newest.load(Ordering::SeqCst)));
+                    for message in beside.into_iter().chain([Ws::Binary(answer.into())]) {
+                        if ws.send(message).is_err() {
+                            return;
+                        }
+                    }
+                    if is_last {
+                        *kept.lock().expect("the socket") = None;
+                        return;
+                    }
+                }
+            };
+            let on_socket = Arc::new(on_socket);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().map_while(Result::ok) {
+                    let on_socket = Arc::clone(&on_socket);
+                    std::thread::spawn(move || {
+                        let mut head = [0u8; 1];
+                        let is_get = stream.peek(&mut head).is_ok_and(|_| head == *b"G");
+                        if is_get {
+                            on_socket(stream);
+                            return;
+                        }
+                        // The rounds before the socket stands.
+                        let Ok(to) = std::net::TcpStream::connect(("127.0.0.1", http)) else {
+                            return;
+                        };
+                        let (mut from, mut back) = (stream.try_clone().expect("a copy"), stream);
+                        let (mut sink, mut source) = (to.try_clone().expect("a copy"), to);
+                        std::thread::spawn(move || std::io::copy(&mut from, &mut sink));
+                        let _ = std::io::copy(&mut source, &mut back);
+                        let _ = back.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            });
+            server
+        }
+
+        /// One round during which `frame` comes: whether the owner is behind at its end, and
+        /// whether it still is once it has taken the frame.
+        fn round_beside(
+            &self,
+            owner: &mut Owner,
+            dir: &std::path::Path,
+            frame: tungstenite::Message,
+        ) -> (bool, bool) {
+            *self.beside.lock().expect("the frame") = Some(frame);
+            owner.round();
+            let before = is_behind(owner, dir);
+            owner.take_frames();
+            (before, is_behind(owner, dir))
+        }
+    }
+
+    /// A frame that comes while a round runs is waited for only until it is taken: where it brought
+    /// all it had, or nothing new, nobody waits for the next heartbeat, and no other round is asked
+    /// for. One that was lost is asked for at once.
+    #[test]
+    fn a_frame_that_comes_during_a_round_is_not_waited_for_longer_than_it_takes() {
+        use syncular_client::ssp2::model::Frame;
+        use syncular_client::ssp2::{decode_message, encode_message};
+        use tungstenite::Message as Ws;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = Beside::serve();
+        let (wake, woken) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut owner = Owner::open(&linked(dir.path(), server.port), gate, wake).expect("opens");
+        owner.round();
+        owner.new_socket().expect("a socket");
+        owner.round();
+        // What the opening itself asks for.
+        owner.drive();
+        assert!(owner.connected() && !is_behind(&owner, dir.path()));
+        let delta = |bytes: &[u8]| {
+            let tag = syncular_client::REALTIME_TAG_DELTA;
+            Ws::Binary([&[tag], bytes].concat().into())
+        };
+        let text = |text: &str| Ws::Text(text.to_owned().into());
+        let rounds = || server.rounds.load(Ordering::SeqCst);
+
+        let hello = r#"{"event":"hello","data":{"protocolVersion":1,"sessionId":"s1","actorId":"ana","clientId":"ana.1","cursor":1,"latestCursor":1,"requiresSync":false,"timestamp":1}}"#;
+        let scopes = r#"{"event":"scopes","data":{"timestamp":2}}"#;
+        for told in [hello, scopes] {
+            let is_behind = server.round_beside(&mut owner, dir.path(), text(told));
+            assert_eq!(is_behind, (false, false), "{told}");
+        }
+
+        for (what, place) in [("a change", 2), ("the same one again", 2)] {
+            let before = rounds();
+            let is_behind = server.round_beside(&mut owner, dir.path(), delta(&deleted_at(place)));
+            assert_eq!(is_behind, (true, false), "{what}");
+            owner.drive();
+            assert_eq!(rounds(), before + 1, "{what}: no other round for it");
+            server.newest.store(place, Ordering::SeqCst);
+        }
+
+        // Another that comes while the first is applied: seen again once that is taken too.
+        *server.beside.lock().expect("the frame") = Some(delta(&deleted_at(3)));
+        owner.round();
+        let next = [&[syncular_client::REALTIME_TAG_DELTA], &*deleted_at(4)].concat();
+        let (arrears, taken) = (Arc::clone(&owner.arrears), owner.taken + 1);
+        let (on_its_way, stream) = (Mutex::new(Some(next)), Arc::clone(&server.stream));
+        owner.client.set_before_rows(Arc::new(move || {
+            arrears.begins();
+            let Some(next) = on_its_way.lock().expect("the next").take() else {
+                return;
+            };
+            // As a server sends it: one binary message, not masked.
+            let long = u16::try_from(next.len()).expect("short").to_be_bytes();
+            let mut stream = stream.lock().expect("the socket");
+            let stream = stream.as_mut().expect("a socket");
+            stream
+                .write_all(&[&[0x82, 126], &long[..], &next[..]].concat())
+                .expect("sent");
+            let started = Instant::now();
+            while !arrears.waits(taken) && started.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+        owner.take_frames();
+        assert_eq!(owner.taken, taken);
+        assert!(owner.arrears.waits(taken) && is_behind(&owner, dir.path()));
+        owner.take_frames();
+        assert!(!is_behind(&owner, dir.path()));
+        assert_eq!(place_and_rows(dir.path()).0, "4");
+        server.newest.store(4, Ordering::SeqCst);
+
+        // One that cannot be read, of which the middle is lost, or with a part this client does not
+        // know, may have told of more: only the next round says.
+        let unread = r#"{"event":"sync","data":{"cursor":5,"requiresPull":true}}"#;
+        let mut hollow = decode_message(&deleted_at(5)).expect("a change");
+        hollow
+            .frames
+            .retain(|frame| matches!(frame, Frame::RespHeader { .. }));
+        let mut strange = decode_message(&deleted_at(4)).expect("a change");
+        let start = |frame: &Frame| matches!(frame, Frame::LiveStart { .. });
+        let at = strange.frames.iter().position(start).expect("its start") + 1;
+        let unknown = Frame::Unknown {
+            frame_type: 0x33,
+            payload: Vec::new(),
+        };
+        strange.frames.insert(at, unknown);
+        for told in [
+            text(unread),
+            delta(&encode_message(&hollow)),
+            delta(&encode_message(&strange)),
+        ] {
+            let is_still = server.round_beside(&mut owner, dir.path(), told);
+            assert_eq!(is_still, (true, true));
+            owner.round();
+            assert!(!is_behind(&owner, dir.path()));
+        }
+
+        // Cut on its way, or with a change past its own end: what it had comes with the round that
+        // is asked for at once.
+        let mut past = decode_message(&deleted_at(6)).expect("a change");
+        for frame in &mut past.frames {
+            if let Frame::LiveEnd { through_seq, .. } = frame {
+                *through_seq = 5;
+            }
+        }
+        for (lost, place) in [(b"cut".to_vec(), 5), (encode_message(&past), 6)] {
+            *server.beside.lock().expect("the frame") = Some(delta(&lost));
+            let before = rounds();
+            owner.round();
+            server.newest.store(place, Ordering::SeqCst);
+            owner.drive();
+            assert_eq!(
+                rounds(),
+                before + 3,
+                "it, what it lost, and that this was all"
+            );
+            assert!(!is_behind(&owner, dir.path()), "the round brought it");
+            assert_eq!(place_and_rows(dir.path()).0, place.to_string());
+        }
+
+        // The socket ends behind a change, and what else was on its way is lost with it.
+        *server.beside.lock().expect("the frame") = Some(delta(&deleted_at(7)));
+        server.ends.store(true, Ordering::SeqCst);
+        while woken.try_recv().is_ok() {}
+        owner.round();
+        for what in ["the change", "the end"] {
+            assert!(
+                woken.recv_timeout(Duration::from_secs(20)).is_ok(),
+                "{what}"
+            );
+        }
+        owner.take_frames();
+        assert!(!owner.connected() && is_behind(&owner, dir.path()));
+    }
+
+    type Asked = Arc<Mutex<Vec<Instant>>>;
+
+    /// A server of rounds that notes when it is asked, and tells `answer` how often it was before.
+    fn noting(answer: fn(&[u8], i64) -> Option<Vec<u8>>) -> (u16, Asked) {
+        let asked = Asked::default();
+        let notes = Arc::clone(&asked);
+        let port = answering(move |request| {
+            let mut asked = notes.lock().expect("the times");
+            asked.push(Instant::now());
+            answer(request, i64::try_from(asked.len()).expect("few") - 1)
+        });
+        (port, asked)
+    }
+
+    /// When `replica`, which is behind then, asked its server the first `times` times.
+    fn asked_at(replica: &SyncularReplica, asked: &Asked, times: usize) -> Vec<Instant> {
+        let started = Instant::now();
+        loop {
+            let at = asked.lock().expect("the times").clone();
+            if at.len() >= times {
+                assert!(replica.arrears().behind);
+                return at[..times].to_vec();
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "asked {} times",
+                at.len()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn stop(replica: SyncularReplica) {
+        replica.close();
+        replica.join();
+    }
+
+    fn between(at: &[Instant]) -> Duration {
+        at[at.len() - 1] - at[0]
+    }
+
+    /// What an answered round leaves behind is asked for again after a second, and not at the next
+    /// heartbeat, nor without a pause, of a server that always has more.
+    #[test]
+    fn what_a_round_leaves_behind_is_asked_for_soon_and_not_without_a_pause() {
+        asks_for_more(false);
+    }
+
+    #[test]
+    fn what_a_round_leaves_behind_is_asked_for_soon_where_the_graph_was_withdrawn() {
+        asks_for_more(true);
+    }
+
+    /// As long as rounds that are cut short bring something, the pause does not grow.
+    #[test]
+    fn the_pause_grows_only_where_nothing_comes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (wake, _woken) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut owner = Owner::open(&linked(dir.path(), 9), gate, wake).expect("opens");
+        owner.client.note_arrears().expect("behind");
+        let now = Instant::now();
+        let mut pause = |commits_applied| {
+            let report = SyncReport {
+                commits_applied,
+                ..SyncReport::default()
+            };
+            owner.see_what_is_left_over(&SyncOutcome::BudgetExhausted(report), now);
+            owner.left_over.wait(now).as_secs()
+        };
+        assert_eq!([1, 1, 0, 0, 1].map(&mut pause), [1, 1, 2, 4, 1]);
+    }
+
+    fn asks_for_more(is_withdrawn: bool) {
+        use syncular_client::ssp2::model::{Frame, SubStatus};
+        use syncular_client::ssp2::{decode_message, encode_message};
+        // One change more in each answer. A round takes twenty of them.
+        fn more(request: &[u8], before: i64) -> Option<Vec<u8>> {
+            Some(round_up_to(request, before + 1))
+        }
+        fn more_without_the_graph(request: &[u8], before: i64) -> Option<Vec<u8>> {
+            let units = test_wire::decode_sync_request_progress_ids(request).expect("a round");
+            let mut told = decode_message(&round_up_to(request, before + 1)).expect("an answer");
+            for frame in &mut told.frames {
+                match frame {
+                    Frame::SubStart {
+                        id,
+                        status,
+                        reason_code,
+                        bootstrap,
+                        ..
+                    } if units.get(1) == Some(id) => {
+                        *status = SubStatus::Revoked;
+                        *reason_code = "sync.scope_revoked".to_owned();
+                        *bootstrap = false;
+                    }
+                    _ => {}
+                }
+            }
+            Some(encode_message(&told))
+        }
+        let (port, asked) = noting(if is_withdrawn {
+            more_without_the_graph
+        } else {
+            more
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut spec = linked(dir.path(), port);
+        let graph = || Unit::of(keeper_ports::MARKED_BY, "alpha");
+        spec.units.extend(is_withdrawn.then(graph));
+        let replica = SyncularReplica::open(spec).expect("opens");
+        wait_for("the first round", || !replica.arrears().asking);
+        // The first round was whole. For the graph alone, which is asked for in its own time, no
+        // other follows by itself.
+        assert_eq!(replica.arrears().behind, is_withdrawn);
+        if is_withdrawn {
+            std::thread::sleep(Duration::from_millis(1_500));
+        }
+        assert_eq!(asked.lock().expect("the times").len(), 1);
+        replica.sync_now();
+        let at = asked_at(&replica, &asked, 42);
+        stop(replica);
+        for last in [20, 40] {
+            let pause = between(&at[last..last + 2]);
+            assert!(pause >= Duration::from_secs(1), "no pause: {at:?}");
+        }
+        for two in at[1..].windows(2) {
+            assert!(between(two) < HEARTBEAT, "not soon: {at:?}");
+        }
+    }
+
+    /// Where the marker cannot be deleted, and where the server then fails, the pauses grow.
+    #[test]
+    fn what_a_round_leaves_behind_is_asked_for_ever_later_where_nothing_comes() {
+        let second = Duration::from_secs(1);
+        // Whole rounds, and the marker does not go.
+        let (port, asked) = noting(|request, _| Some(round_up_to(request, 1)));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let replica = SyncularReplica::open(linked(dir.path(), port)).expect("opens");
+        wait_until_whole(&replica);
+        stop(replica);
+        let db = rusqlite::Connection::open(dir.path().join("alpha.sqlite")).expect("the copy");
+        db.execute_batch(
+            "INSERT INTO _syncular_meta(key, value) VALUES ('keeperArrears', '1'); \
+             CREATE TRIGGER stays BEFORE DELETE ON _syncular_meta WHEN old.key = 'keeperArrears' \
+             BEGIN SELECT RAISE(ABORT, 'stays'); END;",
+        )
+        .expect("a marker that stays");
+        drop(db);
+        asked.lock().expect("the times").clear();
+        let replica = SyncularReplica::open(linked(dir.path(), port)).expect("opens");
+        let at = asked_at(&replica, &asked, 3);
+        stop(replica);
+        assert!(
+            between(&at[..2]) >= second && between(&at[1..]) >= 2 * second,
+            "{at:?}"
+        );
+        assert!(
+            between(&at[..2]) < HEARTBEAT && between(&at[1..]) < HEARTBEAT,
+            "{at:?}"
+        );
+
+        // It answers with a failure.
+        let (port, asked) = noting(|_, _| None);
+        let replica = SyncularReplica::open(linked(dir.path(), port)).expect("opens");
+        let at = asked_at(&replica, &asked, 3);
+        stop(replica);
+        assert!(
+            between(&at[..2]) >= second && between(&at[1..]) >= 2 * second,
+            "{at:?}"
+        );
+    }
+
+    fn wait_until_whole(replica: &SyncularReplica) {
+        wait_for("a whole copy", || {
+            let now = replica.arrears();
+            !now.behind && !now.asking
+        });
+    }
+
+    fn wait_for(what: &str, is_so: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !is_so() {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
