@@ -181,6 +181,105 @@ describe("a redraw while a person types", () => {
     expect(field()).toHaveFocus();
     expect(field().selectionStart).toBe(1);
   });
+
+  /** Simulates WebKit zeroing `[data-a2ui-drawing]`'s scroll whenever a redraw empties its child box. */
+  function clampScrollOnEmpty(box: HTMLElement) {
+    const watch = new MutationObserver(() => {
+      if (box.firstElementChild?.firstElementChild === null) {
+        box.scrollTop = 0;
+        box.scrollLeft = 0;
+      }
+    });
+    watch.observe(box, { childList: true, subtree: true });
+    // Also intercept synchronous removal inside React's commit, as WebKit clamps before observers run.
+    const place = box.firstElementChild as HTMLElement;
+    const origRemove = place.removeChild.bind(place);
+    place.removeChild = (<T extends Node>(child: T): T => {
+      const removed = origRemove(child);
+      if (place.firstElementChild === null) {
+        box.scrollTop = 0;
+        box.scrollLeft = 0;
+      }
+      return removed;
+    }) as typeof place.removeChild;
+    return () => {
+      watch.disconnect();
+      place.removeChild = origRemove;
+    };
+  }
+
+  it("keeps the drawing's scroll across redraws when WebKit zeroes an emptied box (typing and reading)", async () => {
+    await open(drawing(NOTE, SEND));
+    const box = document.querySelector<HTMLElement>("[data-a2ui-drawing]");
+    expect(box).not.toBeNull();
+    if (box === null) return;
+    const stopClamp = clampScrollOnEmpty(box);
+    try {
+      // Typing while scrolled.
+      box.scrollTop = 90;
+      box.scrollLeft = 18;
+      typeIn("mid-edit", 4);
+      for (let i = 0; i < 4; i += 1) {
+        await draw(drawing(NOTE, SEND, { id: `t${i}`, component: "Text", text: `Line ${i}` }));
+      }
+      expect(box.scrollTop).toBe(90);
+      expect(box.scrollLeft).toBe(18);
+      expect(field()).toHaveFocus();
+      expect(field().selectionStart).toBe(4);
+
+      // Reading while scrolled (nothing focused inside the drawing).
+      (document.activeElement as HTMLElement | null)?.blur();
+      box.scrollTop = 140;
+      box.scrollLeft = 12;
+      await draw(drawing(NOTE, TICK));
+      expect(box.scrollTop).toBe(140);
+      expect(box.scrollLeft).toBe(12);
+      expect(document.body).toHaveFocus();
+    } finally {
+      stopClamp();
+    }
+  });
+
+  it("carries a waiting scroll offset across rapid redraws and drops it on user wheel", async () => {
+    await open(drawing(NOTE));
+    const box = document.querySelector<HTMLElement>("[data-a2ui-drawing]");
+    expect(box).not.toBeNull();
+    if (box === null) return;
+    // Clamp scrollTop to 0 until `unlocked` becomes true, simulating a delayed layout height.
+    let unlocked = true;
+    let storedTop = 0;
+    Object.defineProperty(box, "scrollTop", {
+      configurable: true,
+      get: () => storedTop,
+      set: (v: number) => {
+        storedTop = unlocked ? v : 0;
+      },
+    });
+    box.scrollTop = 110;
+    unlocked = false;
+    await draw(drawing(NOTE, TICK));
+    // First redraw could not apply 110 yet; a second redraw while clamped at 0 must still carry 110.
+    expect(box.scrollTop).toBe(0);
+    await draw(drawing(NOTE, SEND));
+    unlocked = true;
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(box.scrollTop).toBe(110);
+
+    // User wheel cancels a waiting restore so keeper never fights the person's scroll.
+    box.scrollTop = 130;
+    unlocked = false;
+    await draw(drawing(NOTE, PICK));
+    expect(box.scrollTop).toBe(0);
+    fireEvent.wheel(box);
+    unlocked = true;
+    box.scrollTop = 25;
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(box.scrollTop).toBe(25);
+  });
 });
 
 describe("no agent puts the focus anywhere", () => {
