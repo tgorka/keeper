@@ -1172,8 +1172,8 @@ impl Hq {
     }
 
     /// One anonymous slot for each domain this device works in, linked or not, and for what was
-    /// written here for no server; `None` in the slot of one that should be open and is not, or
-    /// whose copy does not open.
+    /// written here for no server; `None` in the slot of one that should be open and is not,
+    /// whose copy does not open, or whose omission is still doubted.
     /// Even the list is unknown during a restart, and while what says which domains are here does
     /// not read: then no copy of them is open. A domain the person left has no slot: nothing is
     /// sent from its copy, whether keeper runs or not.
@@ -1203,21 +1203,32 @@ impl Hq {
             .pairing
             .as_ref()
             .map(|pairing| pairing.actor_id.as_str());
-        let doubted = inner
+        let doubted: std::collections::BTreeSet<&str> = inner
             .withdrawal_doubt
             .keys()
             .filter(|key| actor == Some(key.actor_id.as_str()))
-            .map(|key| &key.database);
-        let expected = inner.authorization.open.iter();
-        let mut slots: BTreeMap<_, _> = expected
-            .chain(inner.domains.domains.iter().map(|domain| &domain.name))
-            // A held domain whose omission is still doubted has not departed yet.
-            .chain(doubted)
+            .map(|key| key.database.as_str())
+            .collect();
+        let expected = inner.authorization.open.iter().map(String::as_str);
+        let mut slots: BTreeMap<&str, Option<DomainQueues>> = expected
+            .chain(
+                inner
+                    .domains
+                    .domains
+                    .iter()
+                    .map(|domain| domain.name.as_str()),
+            )
+            // A held domain whose omission is still doubted has not departed yet,
+            // and its queue counts stay unknown (`None`) until doubt clears.
+            .chain(doubted.iter().copied())
             // What waits in a copy that does not open nobody knows.
-            .chain(inner.unopened.keys())
+            .chain(inner.unopened.keys().map(String::as_str))
             .map(|name| (name, None))
             .collect();
         for db in &inner.dbs {
+            if doubted.contains(db.name.as_str()) {
+                continue;
+            }
             let of = inner.holding.as_ref().zip(inner.pairing.as_ref());
             let held = of.and_then(|(server, pairing)| {
                 let actor = &pairing.actor_id;
@@ -1225,7 +1236,7 @@ impl Hq {
                 let graph = databases::graph_queue(&data, server, &db.name, actor);
                 queues(Some((&db.name, graph)), file, db.replica.state())
             });
-            slots.insert(&db.name, held);
+            slots.insert(db.name.as_str(), held);
         }
         let local = inner.local.as_ref();
         let local = local.map(|local| queues(None, databases::local_replica(&data), local.state()));

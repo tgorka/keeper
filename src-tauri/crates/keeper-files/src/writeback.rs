@@ -5523,6 +5523,7 @@ impl Files {
             }
             maybe_inside.extend(inside);
             if let Some(scan) = scans.get_mut(*index) {
+                scan.report.unlooked = true;
                 if !scan.report.problems.iter().any(|line| {
                     line.path == blind.rel && line.problem == WriteBackProblem::Unlistable
                 }) {
@@ -5566,6 +5567,7 @@ impl Files {
                     continue;
                 }
                 if maybe_inside.contains(id) {
+                    scan.report.unlooked = true;
                     continue;
                 }
                 let Some(entry) = self

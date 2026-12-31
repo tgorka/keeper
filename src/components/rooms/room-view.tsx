@@ -63,6 +63,7 @@ import {
   readRoomDraft,
   roomDraftHere,
   roomDraftKey,
+  unkeptRoomDrafts,
   writeRoomDraft,
 } from "./room-draft-storage";
 import { ambiguousDisplayNames, extractMentionIds } from "./room-mentions";
@@ -237,7 +238,9 @@ export const RoomView = forwardRef<RoomViewHandle, RoomViewProps>(function RoomV
   useEffect(
     () =>
       writesWhenAsked(
-        () => isRoomDraftKept(targetKeyRef.current, draftRef.current),
+        () =>
+          isRoomDraftKept(targetKeyRef.current, draftRef.current) &&
+          unkeptRoomDrafts().length === 0,
         () => roomDraftHere(targetKeyRef.current, draftRef.current),
       ),
     [],

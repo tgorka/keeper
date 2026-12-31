@@ -2642,6 +2642,56 @@ fn a_file_moved_into_an_unlistable_excluded_folder_is_kept_and_named() {
     );
 }
 
+/// When deletion analysis discovers an inaccessible excluded folder whose change time moved,
+/// the drive's `WriteBackVm` must be marked `unlooked` so `unsent()` returns `None` (unknown)
+/// rather than reporting zero folder changes while a missing file is held back.
+#[test]
+fn a_late_unlistable_excluded_folder_marks_the_card_unlooked() {
+    let world = World::new();
+    let moved = world.file(&world.root, "moved.txt", b"moved");
+    let a = device(&world);
+    fs::create_dir(a.path(".Trashes")).expect("trashes");
+    chmod(&a.path(".Trashes"), 0o333);
+    fetch_all(&a, &["moved.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    let before = wb.card(DRIVE).expect("card before move");
+    assert!(!before.unlooked);
+    assert_eq!(before.unsent(|_| true), Some(0));
+
+    fs::rename(a.path("moved.txt"), a.path(".Trashes/moved.txt")).expect("move in");
+    for _ in 0..3 {
+        let _ = settle(&a, &mut wb);
+    }
+    let held = !deleted(&world, &moved);
+    let card = wb.card(DRIVE).expect("card while unlistable");
+    chmod(&a.path(".Trashes"), 0o755);
+
+    assert!(held, "a file that may be inside is not deleted");
+    assert!(
+        card.problems
+            .iter()
+            .any(|line| line.path == ".Trashes" && line.problem == WriteBackProblem::Unlistable),
+        "the unlistable excluded folder is named on the card: {:?}",
+        card.problems
+    );
+    assert!(
+        card.unlooked,
+        "late unlistable excluded folder must mark WriteBackVm::unlooked"
+    );
+    assert_eq!(
+        card.unsent(|_| true),
+        None,
+        "safe-to-close must see unknown (`None`), not zero, while an unlistable folder holds a missing file"
+    );
+
+    let _ = settle(&a, &mut wb);
+    let after = wb.card(DRIVE).expect("card after chmod");
+    assert!(!after.unlooked);
+    assert_eq!(after.unsent(|_| true), Some(0));
+}
+
 /// A freed inode taken at once by a new excluded file of the same size is
 /// not the deleted file: its mtime differs. Only a filesystem that hands a
 /// freed inode out again can show it (ext4 does at once; APFS and tmpfs

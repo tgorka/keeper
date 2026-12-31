@@ -6,7 +6,8 @@ import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { keepBeside } from "@/components/approval/own-drafts";
 import { Composer } from "@/components/chat/composer";
-import { writeRoomDraft } from "@/components/rooms/room-draft-storage";
+import { clearChatDraft, writeChatDraft } from "@/components/companion-chat/draft-storage";
+import { clearRoomDraft, writeRoomDraft } from "@/components/rooms/room-draft-storage";
 import { saveNote } from "@/hooks/use-notes-body";
 import { editCounts } from "@/lib/close-edits";
 import * as ipc from "@/lib/ipc/client";
@@ -250,6 +251,7 @@ describe("the text of a file", () => {
 describe("what the browser stores", () => {
   const texts = [
     ["a room's message", () => writeRoomDraft("s\0harbor\0r1", "half a thought")],
+    ["a companion's message", () => writeChatDraft("t1", "half a thought")],
     [
       "a workflow's input",
       () => saveStartDraft("w", { workflow: "w", version: "1", jsonInput: "{}", schemaValues: {} }),
@@ -278,5 +280,56 @@ describe("what the browser stores", () => {
     vi.stubGlobal("localStorage", memory());
     saveStartDraft("w", { workflow: "w", version: "1", jsonInput: "{}", schemaValues: {} });
     await pauses(1_100);
+  });
+
+  it("counts a room's memory-only draft after the grace window until cleared or saved", async () => {
+    const key = "s\0harbor\0r-mem";
+    vi.stubGlobal("localStorage", {
+      ...memory(),
+      setItem: () => {
+        throw new Error("full");
+      },
+    });
+    await open();
+    writeRoomDraft(key, "half a thought");
+    await pauses(1_100);
+    expect(await counted()).toEqual(ONE);
+    clearRoomDraft(key);
+    expect(await counted()).toEqual(NOTHING);
+
+    writeRoomDraft(key, "still unsaved");
+    await pauses(1_100);
+    expect(await counted()).toEqual(ONE);
+    vi.stubGlobal("localStorage", memory());
+    writeRoomDraft(key, "saved now");
+    expect(await counted()).toEqual(ONE);
+    await pauses(1_100);
+    expect(await counted()).toEqual(NOTHING);
+    clearRoomDraft(key);
+  });
+
+  it("counts a companion's memory-only draft after the grace window until cleared or saved", async () => {
+    vi.stubGlobal("localStorage", {
+      ...memory(),
+      setItem: () => {
+        throw new Error("full");
+      },
+    });
+    await open();
+    writeChatDraft("t-mem", "half a thought");
+    await pauses(1_100);
+    expect(await counted()).toEqual(ONE);
+    clearChatDraft("t-mem");
+    expect(await counted()).toEqual(NOTHING);
+
+    writeChatDraft("t-mem", "still unsaved");
+    await pauses(1_100);
+    expect(await counted()).toEqual(ONE);
+    vi.stubGlobal("localStorage", memory());
+    writeChatDraft("t-mem", "saved now");
+    expect(await counted()).toEqual(ONE);
+    await pauses(1_100);
+    expect(await counted()).toEqual(NOTHING);
+    clearChatDraft("t-mem");
   });
 });

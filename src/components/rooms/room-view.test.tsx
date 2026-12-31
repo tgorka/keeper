@@ -19,10 +19,11 @@
  */
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { editCounts } from "@/lib/close-edits";
+import { countNow, editCounts } from "@/lib/close-edits";
 import type { CoreWatchHandlers } from "@/lib/core";
+import { writeAllNow } from "@/lib/draft-writes";
 import { CreateRoomForm } from "./create-room-form";
-import { clearAllRoomDraftsForTest } from "./room-draft-storage";
+import { clearAllRoomDraftsForTest, clearRoomDraft, roomDraftKey } from "./room-draft-storage";
 import { extractMentionIds, RoomView, type RoomViewModel } from "./room-view";
 
 const callMock = vi.fn();
@@ -1063,6 +1064,94 @@ describe("RoomView", () => {
     } finally {
       visSpy.mockRestore();
       focusSpy.mockRestore();
+    }
+  });
+
+  it("keeps a memory-only room draft counted after switching rooms or unmounting until cleared or saved", async () => {
+    const backing = new Map<string, string>();
+    let failWrites = true;
+    const flakyStorage: Storage = {
+      get length() {
+        return backing.size;
+      },
+      key: (index) => [...backing.keys()][index] ?? null,
+      getItem: (key) => backing.get(key) ?? null,
+      setItem: (key, value) => {
+        if (failWrites) throw new Error("full");
+        backing.set(key, value);
+      },
+      removeItem: (key) => {
+        backing.delete(key);
+      },
+      clear: () => {
+        backing.clear();
+      },
+    };
+    callMock.mockImplementation(async (op: string, input?: { room_id?: string }) => {
+      const id = input?.room_id ?? "room-a";
+      if (op === "rooms.read") return sampleView({ id });
+      if (op === "rooms.set_presence" || op === "rooms.mark_read") {
+        return { roomId: id, delivery: "confirmed" };
+      }
+      return {};
+    });
+
+    let now = performance.now() + 2_000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.stubGlobal("localStorage", flakyStorage);
+    try {
+      expect(countNow()).toEqual({ files: 0, drafts: 0 });
+
+      const first = render(<RoomView target={TARGET} roomId="room-a" />);
+      const composer = await screen.findByRole("textbox", { name: "Message" });
+      fireEvent.change(composer, { target: { value: "Unsent in room A" } });
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+
+      // Switching away and letting the 1s browser grace window pass must not drop room A's draft.
+      first.rerender(<RoomView target={TARGET} roomId="room-b" />);
+      await waitFor(() => expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(""));
+      now += 1_500;
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+      expect(await writeAllNow("quit")).toBe(false);
+
+      // Even after unmounting RoomView completely, the memory-only draft stays counted.
+      first.unmount();
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+
+      // Clearing it drops the count back to zero.
+      clearRoomDraft(roomDraftKey(TARGET, "room-a"));
+      expect(countNow()).toEqual({ files: 0, drafts: 0 });
+
+      // Once localStorage recovers and the draft is written, it drops after the grace window.
+      const second = render(<RoomView target={TARGET} roomId="room-a" />);
+      const composerAgain = await screen.findByRole("textbox", { name: "Message" });
+      fireEvent.change(composerAgain, { target: { value: "Retry later" } });
+      second.rerender(<RoomView target={TARGET} roomId="room-b" />);
+      await waitFor(() => expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(""));
+      now += 1_500;
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+
+      second.rerender(<RoomView target={TARGET} roomId="room-a" />);
+      await waitFor(() =>
+        expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("Retry later"),
+      );
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+
+      failWrites = false;
+      fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
+        target: { value: "Retry later!" },
+      });
+      expect(countNow()).toEqual({ files: 0, drafts: 1 });
+      now += 1_500;
+      expect(countNow()).toEqual({ files: 0, drafts: 0 });
+      expect(await writeAllNow("quit")).toBe(true);
+      second.unmount();
+    } finally {
+      clearAllRoomDraftsForTest();
+      now += 2_000;
+      countNow();
+      nowSpy.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 });

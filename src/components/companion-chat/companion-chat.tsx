@@ -83,6 +83,7 @@ import {
   type PendingSend,
   readChatDraft,
   readPendingSend,
+  unkeptChatDrafts,
   writeChatDraft,
   writePendingSend,
 } from "./draft-storage";
@@ -745,7 +746,9 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
     useEffect(
       () =>
         writesWhenAsked(
-          () => isChatDraftKept(threadIdRef.current, draftRef.current),
+          () =>
+            isChatDraftKept(threadIdRef.current, draftRef.current) &&
+            unkeptChatDrafts().length === 0,
           () => chatDraftHere(threadIdRef.current, draftRef.current),
         ),
       [],

@@ -7,7 +7,7 @@
  * was in flight.
  */
 
-import { justStored, type NotOnDisk } from "@/lib/work-at-close";
+import { justStored, type NotOnDisk, saysWhatItHolds } from "@/lib/work-at-close";
 
 const ROOM_DRAFT_PREFIX = "keeper:room-draft:";
 
@@ -45,22 +45,45 @@ function storage(): SimpleStorage {
   return fallbackStore;
 }
 
+/** Room drafts held in memory alone because the browser's store did not take them. */
+export function unkeptRoomDrafts(): NotOnDisk[] {
+  const here: NotOnDisk[] = [];
+  for (const [key, value] of memoryFallback) {
+    if (value.length > 0) here.push({ key });
+  }
+  return here;
+}
+
+saysWhatItHolds(unkeptRoomDrafts);
+
 export function roomDraftKey(target: { server: string; domain: string }, roomId: string): string {
   return `${target.server}\u0000${target.domain}\u0000${roomId}`;
 }
 
 export function readRoomDraft(key: string): string {
+  const fullKey = `${ROOM_DRAFT_PREFIX}${key}`;
+  if (memoryFallback.has(fullKey)) {
+    return memoryFallback.get(fullKey) ?? "";
+  }
   try {
-    return storage().getItem(`${ROOM_DRAFT_PREFIX}${key}`) ?? "";
+    return storage().getItem(fullKey) ?? "";
   } catch {
-    return memoryFallback.get(`${ROOM_DRAFT_PREFIX}${key}`) ?? "";
+    return memoryFallback.get(fullKey) ?? "";
   }
 }
 
 /** Whether the draft is on this device as `text`, and not in this page alone. */
 export function isRoomDraftKept(key: string, text: string): boolean {
   if (text === "") return true;
-  return storage() !== fallbackStore && readRoomDraft(key) === text;
+  const fullKey = `${ROOM_DRAFT_PREFIX}${key}`;
+  if (memoryFallback.has(fullKey)) return false;
+  const store = storage();
+  if (store === fallbackStore) return false;
+  try {
+    return store.getItem(fullKey) === text;
+  } catch {
+    return false;
+  }
 }
 
 /** The draft for as long as it is in this page alone. */
@@ -69,20 +92,29 @@ export const roomDraftHere = (key: string, text: string): NotOnDisk[] =>
 
 export function writeRoomDraft(key: string, text: string): void {
   const fullKey = `${ROOM_DRAFT_PREFIX}${key}`;
+  if (text.length === 0) {
+    memoryFallback.delete(fullKey);
+    try {
+      const store = storage();
+      if (store !== fallbackStore) {
+        store.removeItem(fullKey);
+      }
+    } catch {
+      // Best-effort cleanup.
+    }
+    return;
+  }
   try {
     const store = storage();
-    if (text.length === 0) {
-      store.removeItem(fullKey);
-    } else {
-      store.setItem(fullKey, text);
-      justStored(fullKey);
-    }
-  } catch {
-    if (text.length === 0) {
-      memoryFallback.delete(fullKey);
-    } else {
+    if (store === fallbackStore) {
       memoryFallback.set(fullKey, text);
+      return;
     }
+    store.setItem(fullKey, text);
+    memoryFallback.delete(fullKey);
+    justStored(fullKey);
+  } catch {
+    memoryFallback.set(fullKey, text);
   }
 }
 

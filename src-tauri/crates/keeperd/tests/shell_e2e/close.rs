@@ -4,6 +4,8 @@
 //!
 //! It needs a `keeper` that has its page in it, and `keeper-cli` beside it: `bun run build`, then
 //! `cargo build -p keeper --features tauri/custom-protocol` and `cargo build -p keeper-cli`.
+//! Like the other webview tests in `shell_e2e`, it stays un-ignored and gates on
+//! `KEEPER_SHELL_E2E=1` so the frontend-less CI job (`--run-ignored only`) does not select it.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -30,7 +32,7 @@ fn safe_to_close(home: &Home) -> (Option<i32>, Value) {
 fn safe_to_close_follows_what_is_typed_in_the_window() {
     let Some(keeper) = keeper() else { return };
     let home = Home::new();
-    home.settings(&[("daemon.mode", "daemon")]);
+    home.settings(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
     let script = page_script(
         &home,
         "close",
