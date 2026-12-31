@@ -280,6 +280,7 @@ describe("what the browser stores", () => {
     vi.stubGlobal("localStorage", memory());
     saveStartDraft("w", { workflow: "w", version: "1", jsonInput: "{}", schemaValues: {} });
     await pauses(1_100);
+    expect(await counted()).toEqual(NOTHING);
   });
 
   it("counts a room's memory-only draft after the grace window until cleared or saved", async () => {
