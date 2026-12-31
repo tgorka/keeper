@@ -13,6 +13,7 @@ import {
   deletedStillHereLabel,
   deletedStillHereOf,
   driveState,
+  listedDrives,
   longOffline,
   NOT_READ,
   OFFLINE_AFTER_MS,
@@ -334,5 +335,69 @@ describe("offline for long enough", () => {
     const back = at("offline", "offline");
     back.domains.push(domainFixture("makidrive"));
     expect(longOffline(runs, back, OFFLINE_AFTER_MS)).toEqual({ tgdrive: 0 });
+  });
+});
+
+describe("unreadable drafts and copies on Sync state", () => {
+  const damagedDraft = {
+    id: "cut.json",
+    domain: "tgdrive",
+    kind: "draft" as const,
+    drive: "main",
+    entryId: "e-1",
+    path: "diary.md",
+    byteLen: 90,
+    size: "90 B",
+    sentence: "keeper holds words for this file that it cannot read.",
+  };
+
+  const zeroCopy = {
+    id: "zeros.copy",
+    domain: "old",
+    kind: "copy" as const,
+    drive: null,
+    entryId: null,
+    path: null,
+    byteLen: 256,
+    size: "256 B",
+    sentence: "keeper holds a copy set aside in this domain that it cannot read.",
+  };
+
+  it("never calls a drive up to date while keeper holds words it cannot read", () => {
+    const drive = driveFixture("main");
+    drive.card.unreadableDrafts = [damagedDraft];
+    const domain = domainFixture("tgdrive", { drives: [drive] });
+    expect(said(domain)).toBe("Not checked. keeper holds words it cannot read.");
+    expect(reading(domain).tone).toBe("warn");
+  });
+
+  it("never calls a drive up to date when unsent live drafts could not be scanned", () => {
+    const warning = "keeper could not check its unsent live drafts here.";
+    const drive = driveFixture("main");
+    drive.card.warning = warning;
+    const domain = domainFixture("tgdrive", { drives: [drive] });
+    expect(driveState(domain, drive)).toEqual({ kind: "unread", sentence: warning });
+    expect(said(domain)).toBe(`Not checked. ${warning}`);
+    expect(reading(domain)).toMatchObject({ tone: "warn", icon: "warning", text: "Not checked" });
+  });
+
+  it("lists a left domain that still holds an unreadable copy even when it has no drives", () => {
+    const left = domainFixture("old", {
+      link: "stopped",
+      linkSentence: "You left this domain. keeper still holds words from it that it cannot read.",
+      drives: [],
+      unreadableDrafts: [zeroCopy],
+      left: true,
+    });
+    const read = { ...NOT_READ, vm: overviewFixture(left) };
+    const listed = listedDrives(read);
+    expect(listed).toHaveLength(1);
+    expect(listed[0].domain.domain).toBe("old");
+    expect(listed[0].drive).toBeNull();
+    expect(listed[0].state).toEqual({
+      kind: "unread",
+      sentence: "You left this domain. keeper still holds words from it that it cannot read.",
+    });
+    expect(reading(left).tone).toBe("warn");
   });
 });

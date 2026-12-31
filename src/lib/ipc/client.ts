@@ -104,6 +104,7 @@ import type { RecordingAudioSetupVm } from "./gen/RecordingAudioSetupVm";
 import type { RecordingAudioStartVm } from "./gen/RecordingAudioStartVm";
 import type { ReleaseCheckVm } from "./gen/ReleaseCheckVm";
 import type { ReleaseMode } from "./gen/ReleaseMode";
+import type { SavedUnreadableDraftVm } from "./gen/SavedUnreadableDraftVm";
 import type { SearchLeftOutChange } from "./gen/SearchLeftOutChange";
 import type { SearchLeftOutVm } from "./gen/SearchLeftOutVm";
 import type { SignInLinkVm } from "./gen/SignInLinkVm";
@@ -123,6 +124,8 @@ import type { TranscriptMediaVm } from "./gen/TranscriptMediaVm";
 import type { TranscriptVm } from "./gen/TranscriptVm";
 import type { TranscriptWrittenVm } from "./gen/TranscriptWrittenVm";
 import type { UnifiedPushVm } from "./gen/UnifiedPushVm";
+import type { UnreadableDraftKind } from "./gen/UnreadableDraftKind";
+import type { UnreadableDraftVm } from "./gen/UnreadableDraftVm";
 import type { UploadPlanVm } from "./gen/UploadPlanVm";
 import type { UploadProgressVm } from "./gen/UploadProgressVm";
 import type { UploadRunVm } from "./gen/UploadRunVm";
@@ -915,7 +918,13 @@ export type { WorkflowJobProposalVm } from "./gen/WorkflowJobProposalVm";
 export type { WorkflowJobQuestionVm } from "./gen/WorkflowJobQuestionVm";
 export type { WorkflowJobVm } from "./gen/WorkflowJobVm";
 // The Sync pane's drives (`keeper_files::sync_view`).
-export type { DrivesSyncVm, SyncNowVm };
+export type {
+  DrivesSyncVm,
+  SavedUnreadableDraftVm,
+  SyncNowVm,
+  UnreadableDraftKind,
+  UnreadableDraftVm,
+};
 
 import type { AccountSetupVm } from "./gen/AccountSetupVm";
 import type { AccountShareVm } from "./gen/AccountShareVm";
@@ -5505,6 +5514,45 @@ export async function filesSyncNow(domain: string): Promise<SyncNowVm> {
 /** Show a drive's folder on this device in the file manager; Rust reads the folder. */
 export async function filesSyncReveal(domain: string, drive: string): Promise<void> {
   await invoke<null>("files_sync_reveal", { domain, drive });
+}
+
+/**
+ * Damaged `.json` live drafts and `.copy` files keeper holds for `domain` and cannot read
+ * (optionally filtered to one live file `entryId`). Works even when the domain is offline,
+ * unopened, or left.
+ */
+export async function filesUnreadableDrafts(
+  domain: string,
+  entryId?: string,
+): Promise<UnreadableDraftVm[]> {
+  return await invoke<UnreadableDraftVm[]>("files_unreadable_drafts", {
+    domain,
+    entryId: entryId ?? null,
+  });
+}
+
+/**
+ * Save the exact raw bytes of one unreadable draft or `.copy` file (`id`) into the person's
+ * chosen `destination` folder (desktop) or the app's Documents folder (`null` on mobile, where
+ * iOS also opens the share sheet) without deleting the damaged file inside keeper's data.
+ */
+export async function filesUnreadableDraftSave(
+  domain: string,
+  id: string,
+  destination: string | null,
+): Promise<SavedUnreadableDraftVm> {
+  return await invoke<SavedUnreadableDraftVm>("files_unreadable_draft_save", {
+    domain,
+    id,
+    destination,
+  });
+}
+
+/**
+ * Delete one verified unreadable draft or `.copy` file (`id`) only on the person's word.
+ */
+export async function filesUnreadableDraftDelete(domain: string, id: string): Promise<boolean> {
+  return await invoke<boolean>("files_unreadable_draft_delete", { domain, id });
 }
 
 /**

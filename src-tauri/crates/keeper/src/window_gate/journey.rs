@@ -24,6 +24,7 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "files_readonly_get",
     "files_readonly_text",
     "files_readonly_bytes",
+    "files_unreadable_drafts",
     "settings_publish",
     "settings_publication",
     "journey_places_get",

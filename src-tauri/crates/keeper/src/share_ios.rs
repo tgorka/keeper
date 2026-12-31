@@ -168,7 +168,7 @@ pub async fn share_out(
 /// know what they chose.
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
-fn present(window: &tauri::WebviewWindow, path: &Path) -> Result<(), String> {
+pub(crate) fn present(window: &tauri::WebviewWindow, path: &Path) -> Result<(), String> {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, MainThreadOnly};

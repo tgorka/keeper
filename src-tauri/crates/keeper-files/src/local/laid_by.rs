@@ -587,6 +587,45 @@ impl<'l> LaidBy<'l> {
         is_real_dir(&self.from_state.join(LAID_BY)) && is_real_dir(&self.dir)
     }
 
+    /// Where laid-by live drafts and conflict copies lie for this domain.
+    pub(crate) fn live_drafts_dir(&self) -> PathBuf {
+        self.to.live_drafts_dir()
+    }
+
+    /// Inspect `laid-by/`, `laid-by/<hash>/`, and `laid-by/<hash>/live-drafts/` without following
+    /// symlinks: returns `Ok(true)` when the laid-by live-drafts folder exists as a chain of real
+    /// directories, `Ok(false)` only when one of those components is genuinely absent
+    /// (`NotFound`), and `Err(FilesError::Storage)` if any component is a symlink, a
+    /// non-directory, or cannot be inspected (for example `EACCES`).
+    pub(crate) fn check_live_drafts_dir(&self) -> Result<bool, FilesError> {
+        for (label, path) in [
+            ("laid-by root", self.from_state.join(LAID_BY)),
+            ("domain folder", self.dir.clone()),
+            ("live-drafts folder", self.to.live_drafts_dir()),
+        ] {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(FilesError::Storage(format!(
+                        "laid by: {label} is not a real directory"
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Remove empty directories left behind under `laid-by/` after an explicit cleanup.
+    pub(crate) fn prune_if_empty(&self) {
+        let _ = std::fs::remove_dir(self.to.live_drafts_dir());
+        let _ = std::fs::remove_dir(&self.dir);
+        if let Some(parent) = self.dir.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+
     /// Whether `laid-by/` or this domain's folder below it exists on disk at all, including if
     /// replaced with a symlink or unreadable entry that must not be silently skipped.
     pub(crate) fn path_exists(&self) -> bool {
