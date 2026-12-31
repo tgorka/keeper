@@ -102,12 +102,23 @@ export interface HeldScroll {
   readonly stop: () => void;
 }
 
-const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+const SCROLL_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+]);
 
-const isTypingTarget = (target: EventTarget | null) =>
+const isControlTarget = (target: EventTarget | null, key: string) =>
   target instanceof HTMLElement &&
   (target.isContentEditable ||
-    target.matches("textarea, select, input:not([type=checkbox]):not([type=radio])"));
+    target.matches("input, textarea, select") ||
+    (key === " " && target.closest("button, [role='button']") !== null));
 
 /**
  * Holds `[data-a2ui-drawing]`'s scroll across a redraw (D-125): `@a2ui/react` empties `place` for one commit
@@ -151,7 +162,7 @@ export function keepScroll(): HeldScroll {
 
       let frame: number | null = null;
       const onKey = (event: KeyboardEvent) => {
-        if (!isTypingTarget(event.target) && SCROLL_KEYS.has(event.key)) stop();
+        if (SCROLL_KEYS.has(event.key) && !isControlTarget(event.target, event.key)) stop();
       };
       const drop = () => {
         clearTimeout(timer);
@@ -166,7 +177,7 @@ export function keepScroll(): HeldScroll {
         if (frame !== null) return;
         frame = requestAnimationFrame(() => {
           frame = null;
-          if (waiting?.drawing === drawing && drawing.isConnected) apply();
+          if (waiting?.drop === drop && drawing.isConnected) apply();
           stop();
         });
       };

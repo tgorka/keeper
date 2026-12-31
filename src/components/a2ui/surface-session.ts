@@ -272,6 +272,9 @@ export function useSurfaceSession(
         return;
       }
       flushSync(say);
+      if (disposed) {
+        return;
+      }
       giveBack?.();
       restoreScroll?.();
     };
