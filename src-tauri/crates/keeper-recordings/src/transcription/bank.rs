@@ -41,6 +41,34 @@ pub const SOURCE_TOLERANCE_S: f64 = 0.01;
 
 const MAX_CANDIDATES: usize = 3;
 
+/// Confirmed link between a voices-bank person and a contact page inside the
+/// same drive (AD-4, INV-2, INV-3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactLink {
+    /// Drive-relative `/`-separated path to the contact page (e.g.
+    /// `messages/contacts/Ana Novak.md`).
+    pub path: String,
+    /// Optional graph node id for the contact when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// RFC 3339 UTC timestamp when a human confirmed this link.
+    pub confirmed_at: String,
+}
+
+/// Counts describing a voices bank's current state, including `OKR-2`
+/// (`linked_to_contact`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BankStats {
+    pub people: usize,
+    pub linked_to_contact: usize,
+    pub unlinked: usize,
+    pub clips: usize,
+    pub embeddings: usize,
+    pub tombstones: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Person {
@@ -53,6 +81,9 @@ pub struct Person {
     /// The person using this bank's drives: the microphone's voice.
     #[serde(rename = "self", default)]
     pub is_self: bool,
+    /// Confirmed link to a contact page inside the same drive (AD-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact: Option<ContactLink>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -217,6 +248,8 @@ pub enum BankError {
     Io { path: String, message: String },
     #[error("{0} was written by a newer keeper; it is left as it is.")]
     NewerFile(String),
+    #[error("\"{0}\" is not a valid drive-relative contact path.")]
+    InvalidContactPath(String),
 }
 
 /// The bank as read from disk.
@@ -437,6 +470,25 @@ impl Bank {
         self.people.iter().find(|person| person.is_self)
     }
 
+    /// Counts describing the bank's live state, including `OKR-2`
+    /// (`linked_to_contact`).
+    pub fn stats(&self) -> BankStats {
+        let people = self.people.len();
+        let linked_to_contact = self
+            .people
+            .iter()
+            .filter(|person| person.contact.is_some())
+            .count();
+        BankStats {
+            people,
+            linked_to_contact,
+            unlinked: people.saturating_sub(linked_to_contact),
+            clips: self.clips.len(),
+            embeddings: self.samples.len(),
+            tombstones: self.tombstones.len(),
+        }
+    }
+
     fn live_person(&self, id: &str) -> Result<&Person, BankError> {
         self.person(id)
             .ok_or_else(|| BankError::UnknownPerson(id.to_owned()))
@@ -542,6 +594,7 @@ impl Bank {
             name,
             aliases: Vec::new(),
             is_self: false,
+            contact: None,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -555,6 +608,47 @@ impl Bank {
     pub fn rename_person(&self, id: &str, name: &str) -> Result<BankPlan, BankError> {
         let mut person = self.live_person(id)?.clone();
         person.name = clean_name(name)?;
+        person.updated_at = now_stamp();
+        self.guarded(BankPlan {
+            writes: vec![person_write(&person)?],
+            deletes: Vec::new(),
+        })
+    }
+
+    /// Record a human-confirmed link between `id` and a contact page inside the
+    /// same drive (AD-4, INV-2, INV-3). Writes only `people/<id>.json`.
+    pub fn link_contact(
+        &self,
+        id: &str,
+        contact_path: &str,
+        node_id: Option<String>,
+    ) -> Result<BankPlan, BankError> {
+        let mut person = self.live_person(id)?.clone();
+        let path = validate_drive_rel_path(contact_path)?;
+        let node_id = node_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let now = now_stamp();
+        person.contact = Some(ContactLink {
+            path,
+            node_id,
+            confirmed_at: now.clone(),
+        });
+        person.updated_at = now;
+        self.guarded(BankPlan {
+            writes: vec![person_write(&person)?],
+            deletes: Vec::new(),
+        })
+    }
+
+    /// Clear a confirmed contact link on `id`. Idempotent when `id` has no link
+    /// (returns an empty plan).
+    pub fn unlink_contact(&self, id: &str) -> Result<BankPlan, BankError> {
+        let mut person = self.live_person(id)?.clone();
+        if person.contact.is_none() {
+            return Ok(BankPlan::default());
+        }
+        person.contact = None;
         person.updated_at = now_stamp();
         self.guarded(BankPlan {
             writes: vec![person_write(&person)?],
@@ -613,6 +707,171 @@ impl Bank {
         self.guarded(plan)
     }
 
+    /// Every person id belonging to `id` for forget/scrub purposes: `id` itself
+    /// plus every tombstoned id whose `merged_into` chain ends at `id`
+    /// (cycle-safe), so older transcripts and stray bank files under merged-away
+    /// ids are scrubbed too (`AD-9`, `E02-REQ-07`).
+    pub fn ids_for_forget(&self, id: &str) -> HashSet<String> {
+        let merged: HashMap<&str, &str> = self
+            .tombstones
+            .iter()
+            .filter_map(|t| Some((t.id.as_str(), t.merged_into.as_deref()?)))
+            .collect();
+        let mut out = HashSet::new();
+        out.insert(id.to_owned());
+        for tombstone in &self.tombstones {
+            let mut current = tombstone.id.as_str();
+            let mut seen = HashSet::new();
+            while let Some(&next) = merged.get(current) {
+                if next == id {
+                    out.insert(tombstone.id.clone());
+                    break;
+                }
+                if !seen.insert(current) {
+                    break;
+                }
+                current = next;
+            }
+        }
+        out
+    }
+
+    /// Idempotent biometric forget plan (`AD-9`, `E02-REQ-06`, `E02-REQ-07`):
+    /// works for a live person OR an already-tombstoned id (including breaking a
+    /// `merged_into` tombstone if forgotten directly), and sweeps both loaded
+    /// bank entries and any stray resurrected files on disk under `id` and any
+    /// id merged into `id` (never following symlinks).
+    pub fn forget_person(&self, id: &str) -> Result<BankPlan, BankError> {
+        if !is_plain_segment(id) {
+            return Err(BankError::UnknownPerson(id.to_owned()));
+        }
+        let is_live = self.person(id).is_some();
+        let existing_tombstone = self.tombstones.iter().find(|t| t.id == id);
+        if !is_live && existing_tombstone.is_none() {
+            return Err(BankError::UnknownPerson(id.to_owned()));
+        }
+
+        let ids = self.ids_for_forget(id);
+        let mut plan = BankPlan::default();
+        if is_live || existing_tombstone.is_some_and(|t| t.merged_into.is_some()) {
+            plan.writes.push(tombstone_write(id, None)?);
+        }
+
+        let mut delete_set: HashSet<String> = HashSet::new();
+        let mut add_delete = |rel: String| {
+            if delete_set.insert(rel.clone()) {
+                plan.deletes.push(BankDelete { rel_path: rel });
+            }
+        };
+
+        for fid in &ids {
+            if is_plain_segment(fid) {
+                add_delete(person_path(fid));
+            }
+        }
+        for clip in self.clips.iter().filter(|clip| ids.contains(&clip.person)) {
+            if let Some(rec) = record_file(clip) {
+                add_delete(rec);
+            }
+            add_delete(clip.rel_path.clone());
+        }
+        for sample in self
+            .samples
+            .iter()
+            .filter(|sample| ids.contains(&sample.person))
+        {
+            add_delete(self.sample_file(sample));
+        }
+        // Also sweep any stray files on disk under `clips/<fid>/` or
+        // `embeddings/<model>/<fid>/` (for instance files synced back after a
+        // prior tombstone that `Bank::load` ignored). Never follow symlinks and
+        // fail closed on non-NotFound I/O errors (`INV-5`).
+        for fid in &ids {
+            if !is_plain_segment(fid) {
+                continue;
+            }
+            for rel in list_plain_files_under(&self.root, &format!("{CLIPS_DIR}/{fid}"))? {
+                add_delete(rel);
+            }
+            let emb_root = self.root.join(EMBEDDINGS_DIR);
+            match std::fs::symlink_metadata(&emb_root) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    let models = std::fs::read_dir(&emb_root).map_err(|error| BankError::Io {
+                        path: EMBEDDINGS_DIR.to_owned(),
+                        message: error.to_string(),
+                    })?;
+                    for entry in models {
+                        let entry = entry.map_err(|error| BankError::Io {
+                            path: EMBEDDINGS_DIR.to_owned(),
+                            message: error.to_string(),
+                        })?;
+                        let model_name = match entry.file_name().into_string() {
+                            Ok(name) => name,
+                            Err(invalid) => {
+                                let lossy = invalid.to_string_lossy();
+                                if lossy.starts_with('.') {
+                                    continue;
+                                }
+                                let meta = match std::fs::symlink_metadata(entry.path()) {
+                                    Ok(meta) => meta,
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        return Err(BankError::Io {
+                                            path: format!("{EMBEDDINGS_DIR}/{lossy}"),
+                                            message: error.to_string(),
+                                        });
+                                    }
+                                };
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    continue;
+                                }
+                                return Err(BankError::Io {
+                                    path: format!("{EMBEDDINGS_DIR}/{lossy}"),
+                                    message: "non-UTF-8 model directory inside embeddings"
+                                        .to_owned(),
+                                });
+                            }
+                        };
+                        if !is_plain_segment(&model_name) || model_name.starts_with('.') {
+                            continue;
+                        }
+                        let meta = match std::fs::symlink_metadata(entry.path()) {
+                            Ok(meta) => meta,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => {
+                                return Err(BankError::Io {
+                                    path: format!("{EMBEDDINGS_DIR}/{model_name}"),
+                                    message: error.to_string(),
+                                });
+                            }
+                        };
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            continue;
+                        }
+                        for rel in list_plain_files_under(
+                            &self.root,
+                            &format!("{EMBEDDINGS_DIR}/{model_name}/{fid}"),
+                        )? {
+                            add_delete(rel);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(BankError::Io {
+                        path: EMBEDDINGS_DIR.to_owned(),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+
+        self.guarded(plan)
+    }
+
     /// Two people are one: `from`'s clips and embeddings move to `into`, its
     /// name becomes an alias, and `from` is tombstoned as merged into `into`
     /// — so what another device still files under `from` counts as `into`'s.
@@ -653,6 +912,9 @@ impl Bank {
             }
         }
         target.is_self |= source.is_self;
+        if target.contact.is_none() {
+            target.contact.clone_from(&source.contact);
+        }
         target.updated_at = now_stamp();
         plan.writes.push(person_write(&target)?);
         plan.writes
@@ -1108,6 +1370,173 @@ fn ulid_stamp(id: &str) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// Validate a relative `/`-separated path using `keeper-paths`' single
+/// containment rule (`plain_segments`), refusing empty paths, backslashes, and
+/// control characters.
+fn validate_plain_rel_path(path: &str) -> Result<Vec<String>, ()> {
+    if path.is_empty() || path.contains('\\') || path.chars().any(char::is_control) {
+        return Err(());
+    }
+    let segments = keeper_paths::plain_segments(path).map_err(|_| ())?;
+    if segments.is_empty() {
+        return Err(());
+    }
+    segments
+        .into_iter()
+        .map(|seg| seg.to_str().map(str::to_owned).ok_or(()))
+        .collect()
+}
+
+/// Validate a drive-relative `/`-separated contact path.
+pub(crate) fn validate_drive_rel_path(path: &str) -> Result<String, BankError> {
+    validate_plain_rel_path(path).map_err(|()| BankError::InvalidContactPath(path.to_owned()))?;
+    Ok(path.to_owned())
+}
+
+/// Execute a [`BankPlan`] inside `root` safely: validates every write and
+/// delete path lexically and checks for symlinks before mutating disk, writes
+/// atomically first, then deletes. Returns how many existing files were deleted.
+pub fn execute_bank_plan(root: &Path, plan: &BankPlan) -> Result<usize, BankError> {
+    // 1. Lexically validate every write and delete path before touching disk.
+    let write_segments: Vec<(&BankWrite, Vec<String>)> = plan
+        .writes
+        .iter()
+        .map(|write| {
+            let segments =
+                validate_plain_rel_path(&write.rel_path).map_err(|()| BankError::Io {
+                    path: write.rel_path.clone(),
+                    message: "bank path is not a plain relative path".to_owned(),
+                })?;
+            Ok((write, segments))
+        })
+        .collect::<Result<_, BankError>>()?;
+    let delete_segments: Vec<(&BankDelete, Vec<String>)> = plan
+        .deletes
+        .iter()
+        .map(|delete| {
+            let segments =
+                validate_plain_rel_path(&delete.rel_path).map_err(|()| BankError::Io {
+                    path: delete.rel_path.clone(),
+                    message: "bank path is not a plain relative path".to_owned(),
+                })?;
+            Ok((delete, segments))
+        })
+        .collect::<Result<_, BankError>>()?;
+
+    if write_segments.is_empty() && !root.exists() {
+        return Ok(0);
+    }
+
+    if !write_segments.is_empty() {
+        std::fs::create_dir_all(root).map_err(|error| BankError::Io {
+            path: root.display().to_string(),
+            message: error.to_string(),
+        })?;
+    }
+
+    let canonical_root = root.canonicalize().map_err(|error| BankError::Io {
+        path: root.display().to_string(),
+        message: error.to_string(),
+    })?;
+    if !canonical_root.is_dir() {
+        return Err(BankError::Io {
+            path: root.display().to_string(),
+            message: "bank root is not a directory".to_owned(),
+        });
+    }
+
+    // 2. Resolve and verify zero symlinks on every target before any write or delete.
+    let write_targets: Vec<(&BankWrite, PathBuf)> = write_segments
+        .into_iter()
+        .map(|(write, segments)| {
+            let target = resolve_no_symlink_target(&canonical_root, &write.rel_path, &segments)?;
+            Ok((write, target))
+        })
+        .collect::<Result<_, BankError>>()?;
+    let delete_targets: Vec<(&BankDelete, PathBuf)> = delete_segments
+        .into_iter()
+        .map(|(delete, segments)| {
+            let target = resolve_no_symlink_target(&canonical_root, &delete.rel_path, &segments)?;
+            Ok((delete, target))
+        })
+        .collect::<Result<_, BankError>>()?;
+
+    // 3. Writes first (atomic), then deletes.
+    for (write, target) in write_targets {
+        write_atomic_file(&target, &write.bytes).map_err(|error| BankError::Io {
+            path: write.rel_path.clone(),
+            message: error.to_string(),
+        })?;
+    }
+    let mut deleted = 0usize;
+    for (delete, target) in delete_targets {
+        match std::fs::remove_file(&target) {
+            Ok(()) => deleted += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(BankError::Io {
+                    path: delete.rel_path.clone(),
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    Ok(deleted)
+}
+
+/// Walk `segments` below `canonical_root`, refusing any existing symlink
+/// component (including internal symlinks inside the bank) and ensuring the
+/// target strictly lies beneath `canonical_root`.
+fn resolve_no_symlink_target(
+    canonical_root: &Path,
+    rel_path: &str,
+    segments: &[String],
+) -> Result<PathBuf, BankError> {
+    let mut current = canonical_root.to_path_buf();
+    for segment in segments {
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BankError::Io {
+                        path: rel_path.to_owned(),
+                        message: "refusing to follow symlink inside voices bank".to_owned(),
+                    });
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Remaining components do not exist yet; none can be symlinks.
+            }
+            Err(error) => {
+                return Err(BankError::Io {
+                    path: rel_path.to_owned(),
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    if current == canonical_root || !current.starts_with(canonical_root) {
+        return Err(BankError::Io {
+            path: rel_path.to_owned(),
+            message: "bank target must lie strictly inside bank root".to_owned(),
+        });
+    }
+    Ok(current)
+}
+
+/// Write `bytes` to a unique staging file beside `path` and rename it over, so
+/// a reader or sync sees either the old file or the new one, never a torn write.
+pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".keeper.{}.tmp", ulid::Ulid::new()));
+    if let Err(error) = std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, path)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn clean_name(name: &str) -> Result<String, BankError> {
     let name = name.trim();
     if name.is_empty() {
@@ -1157,12 +1586,25 @@ fn read_json_dir<T: DeserializeOwned>(
     warnings: &mut Vec<String>,
     newer: &mut HashSet<String>,
 ) -> Vec<(String, T)> {
-    let dir = root.join(rel_dir);
+    // Walk `rel_dir` segment by segment beneath `root` without following any symlink.
+    let mut dir = root.to_path_buf();
+    for segment in rel_dir.split('/') {
+        dir.push(segment);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(_) => return Vec::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                warnings.push(format!("{} could not be listed: {error}", dir.display()));
+                return Vec::new();
+            }
+        }
+    }
     list_files(&dir, "json", warnings)
         .into_iter()
         .filter_map(|(stem, file)| {
             let path = dir.join(&file);
-            let parsed = std::fs::read(&path)
+            let parsed = read_regular_bytes_nofollow(&path, MAX_BANK_JSON_BYTES)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| {
                     serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -1219,14 +1661,157 @@ fn list_dirs(dir: &Path, warnings: &mut Vec<String>) -> Vec<String> {
     dirs
 }
 
+/// List non-symlink, non-hidden regular files directly inside `<root>/<rel_dir>`
+/// as `root`-relative `/`-separated paths. Never follows symlinks and fails
+/// closed on non-NotFound I/O errors.
+fn list_plain_files_under(root: &Path, rel_dir: &str) -> Result<Vec<String>, BankError> {
+    let mut dir = root.to_path_buf();
+    for segment in rel_dir.split('/') {
+        dir.push(segment);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(_) => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(BankError::Io {
+                    path: rel_dir.to_owned(),
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(BankError::Io {
+                path: rel_dir.to_owned(),
+                message: error.to_string(),
+            });
+        }
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| BankError::Io {
+            path: rel_dir.to_owned(),
+            message: error.to_string(),
+        })?;
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(invalid) => {
+                let lossy = invalid.to_string_lossy();
+                if lossy.starts_with('.') {
+                    continue;
+                }
+                let meta = match std::fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(BankError::Io {
+                            path: format!("{rel_dir}/{lossy}"),
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                return Err(BankError::Io {
+                    path: format!("{rel_dir}/{lossy}"),
+                    message: "non-UTF-8 file inside forgotten person directory".to_owned(),
+                });
+            }
+        };
+        if !is_plain_segment(&name) || name.starts_with('.') {
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(BankError::Io {
+                    path: format!("{rel_dir}/{name}"),
+                    message: error.to_string(),
+                });
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        out.push(format!("{rel_dir}/{name}"));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Maximum bank JSON file size read from disk (16 MiB).
+pub(super) const MAX_BANK_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(super) fn read_regular_bytes_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let flags = i32::try_from(flags.bits())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        options.custom_flags(flags);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
 fn read_entries(dir: &Path, warnings: &mut Vec<String>) -> Vec<(String, bool)> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => return Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            warnings.push(format!("{} could not be listed: {error}", dir.display()));
+            return Vec::new();
+        }
+    }
     match std::fs::read_dir(dir) {
         Ok(entries) => entries
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
-                let is_dir = entry.file_type().ok()?.is_dir();
-                Some((name, is_dir))
+                let ft = entry.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                if ft.is_dir() {
+                    Some((name, true))
+                } else if ft.is_file() {
+                    Some((name, false))
+                } else {
+                    None
+                }
             })
             .collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -1343,6 +1928,7 @@ pub(crate) mod tests {
             name: name.to_owned(),
             aliases: Vec::new(),
             is_self,
+            contact: None,
             created_at: "2026-09-01T00:00:00Z".to_owned(),
             updated_at: updated_at.to_owned(),
         }
@@ -1936,5 +2522,240 @@ pub(crate) mod tests {
             Err(BankError::UnknownPerson(_))
         ));
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn contact_link_persists_validates_merges_and_counts_in_stats() {
+        let root = scratch();
+        seed(&root, "A", "Ada", vec![1.0, 0.0]);
+        seed(&root, "B", "Ada Lovelace", vec![0.9, 0.1]);
+        seed(&root, "C", "Charles", vec![0.0, 1.0]);
+
+        let bank = Bank::load(&root);
+        assert_eq!(
+            bank.stats(),
+            BankStats {
+                people: 3,
+                linked_to_contact: 0,
+                unlinked: 3,
+                clips: 3,
+                embeddings: 3,
+                tombstones: 0,
+            }
+        );
+
+        // Reject invalid paths and unknown people without writing anything.
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../escape.md",
+            "messages/../../escape.md",
+            "messages\\contacts\\ada.md",
+            "messages//contacts/ada.md",
+            "messages/contacts/",
+        ] {
+            assert!(
+                matches!(
+                    bank.link_contact("A", bad, None),
+                    Err(BankError::InvalidContactPath(_))
+                ),
+                "path must be refused: {bad:?}"
+            );
+        }
+        assert!(matches!(
+            bank.link_contact("NOPE", "messages/contacts/Ada.md", None),
+            Err(BankError::UnknownPerson(_))
+        ));
+
+        // Confirm link on A, verify reload & stats.
+        let plan = bank
+            .link_contact("A", "messages/contacts/Ada.md", Some("01NODE".to_owned()))
+            .expect("link");
+        assert_eq!(plan.writes.len(), 1);
+        assert_eq!(plan.writes[0].rel_path, person_path("A"));
+        assert!(plan.deletes.is_empty());
+        execute_bank_plan(&root, &plan).expect("execute");
+
+        let bank = Bank::load(&root);
+        let ada = bank.person("A").expect("A");
+        let link = ada.contact.as_ref().expect("contact linked");
+        assert_eq!(link.path, "messages/contacts/Ada.md");
+        assert_eq!(link.node_id.as_deref(), Some("01NODE"));
+        assert!(!link.confirmed_at.is_empty());
+        assert_eq!(bank.stats().linked_to_contact, 1);
+        assert_eq!(bank.stats().unlinked, 2);
+
+        // Merge A (linked) into B (unlinked): B adopts A's link.
+        let merge_plan = bank.merge_people("A", "B").expect("merge A->B");
+        execute_bank_plan(&root, &merge_plan).expect("execute merge");
+        let bank = Bank::load(&root);
+        assert_eq!(
+            bank.person("B")
+                .and_then(|p| p.contact.as_ref())
+                .map(|c| c.path.as_str()),
+            Some("messages/contacts/Ada.md")
+        );
+        assert_eq!(bank.stats().tombstones, 1);
+
+        // Linking a tombstoned id is refused.
+        assert!(matches!(
+            bank.link_contact("A", "messages/contacts/Other.md", None),
+            Err(BankError::UnknownPerson(_))
+        ));
+
+        // Link C, then merge B into C: C's existing link wins over B's.
+        execute_bank_plan(
+            &root,
+            &bank
+                .link_contact("C", "messages/contacts/Charles.md", None)
+                .expect("link C"),
+        )
+        .expect("exec link C");
+        let bank = Bank::load(&root);
+        execute_bank_plan(&root, &bank.merge_people("B", "C").expect("merge B->C"))
+            .expect("exec merge B->C");
+        let bank = Bank::load(&root);
+        assert_eq!(
+            bank.person("C")
+                .and_then(|p| p.contact.as_ref())
+                .map(|c| c.path.as_str()),
+            Some("messages/contacts/Charles.md")
+        );
+
+        // Unlink C clears the link; second unlink is an idempotent no-op.
+        let unlink = bank.unlink_contact("C").expect("unlink");
+        assert_eq!(unlink.writes.len(), 1);
+        execute_bank_plan(&root, &unlink).expect("exec unlink");
+        let bank = Bank::load(&root);
+        assert!(bank.person("C").expect("C").contact.is_none());
+        assert_eq!(bank.stats().linked_to_contact, 0);
+        assert!(bank.unlink_contact("C").expect("noop").writes.is_empty());
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn v1_person_without_contact_loads_and_newer_file_blocks_contact_edits() {
+        let root = scratch();
+        std::fs::create_dir_all(root.join(PEOPLE_DIR)).expect("mkdir");
+        // Legacy v1 person JSON without any `contact` field.
+        std::fs::write(
+            root.join(person_path("LEGACY")),
+            r#"{"version":1,"id":"LEGACY","name":"Legacy","aliases":[],"self":false,"createdAt":"2026-09-01T00:00:00Z","updatedAt":"2026-09-01T00:00:00Z"}"#,
+        )
+        .expect("write legacy");
+        // Future v2 person JSON: skipped on load and never rewritten.
+        std::fs::write(
+            root.join(person_path("FUTURE")),
+            r#"{"version":2,"id":"FUTURE","name":"Future","aliases":[],"self":false,"createdAt":"2026-09-01T00:00:00Z","updatedAt":"2026-09-01T00:00:00Z"}"#,
+        )
+        .expect("write future");
+
+        let bank = Bank::load(&root);
+        let legacy = bank.person("LEGACY").expect("legacy loads");
+        assert_eq!(legacy.contact, None);
+        assert!(bank.person("FUTURE").is_none());
+        assert!(matches!(
+            bank.link_contact("FUTURE", "messages/contacts/Future.md", None),
+            Err(BankError::UnknownPerson(_))
+        ));
+        assert!(matches!(
+            bank.unlink_contact("FUTURE"),
+            Err(BankError::UnknownPerson(_))
+        ));
+        // Even if a live person's path were marked newer, `guarded` refuses rewriting it.
+        let mut guarded_bank = bank.clone();
+        guarded_bank.newer.insert(person_path("LEGACY"));
+        assert!(matches!(
+            guarded_bank.link_contact("LEGACY", "messages/contacts/Legacy.md", None),
+            Err(BankError::NewerFile(_))
+        ));
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn execute_bank_plan_refuses_escapes_and_internal_symlinks_without_mutating() {
+        let absent = std::env::temp_dir().join(format!("keeper-bank-absent-{}", ulid::Ulid::new()));
+        // Escaping delete on an absent root must still fail, never silently succeed.
+        let escape_delete = BankPlan {
+            writes: Vec::new(),
+            deletes: vec![BankDelete {
+                rel_path: "../escape.json".to_owned(),
+            }],
+        };
+        assert!(execute_bank_plan(&absent, &escape_delete).is_err());
+        assert!(!absent.exists());
+
+        // Plan with one valid write followed by an invalid write must NOT create root or commit the first write.
+        let partial_bad = BankPlan {
+            writes: vec![
+                BankWrite {
+                    rel_path: person_path("OK"),
+                    bytes: b"{}".to_vec(),
+                },
+                BankWrite {
+                    rel_path: "../bad.json".to_owned(),
+                    bytes: b"{}".to_vec(),
+                },
+            ],
+            deletes: Vec::new(),
+        };
+        assert!(execute_bank_plan(&absent, &partial_bad).is_err());
+        assert!(!absent.exists());
+
+        #[cfg(unix)]
+        {
+            let root = scratch();
+            std::fs::create_dir_all(root.join(PEOPLE_DIR)).expect("mkdir people");
+            std::fs::create_dir_all(root.join(TOMBSTONES_DIR)).expect("mkdir tombstones");
+            let tomb = root.join(tombstone_path("DEAD"));
+            std::fs::write(
+                &tomb,
+                b"{\"id\":\"DEAD\",\"deletedAt\":\"2026-09-01T00:00:00Z\"}",
+            )
+            .expect("write tombstone");
+            // Internal symlink from `people/A.json` -> `../tombstones/DEAD.json`.
+            std::os::unix::fs::symlink("../tombstones/DEAD.json", root.join(person_path("A")))
+                .expect("symlink tombstone");
+            // Internal symlink pointing at bank root (`..`).
+            std::os::unix::fs::symlink("..", root.join(person_path("ROOTLINK")))
+                .expect("symlink root");
+
+            let clobber = BankPlan {
+                writes: vec![BankWrite {
+                    rel_path: person_path("A"),
+                    bytes: b"clobbered".to_vec(),
+                }],
+                deletes: Vec::new(),
+            };
+            assert!(execute_bank_plan(&root, &clobber).is_err());
+            assert!(
+                std::fs::read_to_string(&tomb)
+                    .expect("tomb intact")
+                    .contains("DEAD"),
+                "tombstone must not be overwritten through internal symlink"
+            );
+
+            let del_tomb = BankPlan {
+                writes: Vec::new(),
+                deletes: vec![BankDelete {
+                    rel_path: person_path("A"),
+                }],
+            };
+            assert!(execute_bank_plan(&root, &del_tomb).is_err());
+            assert!(tomb.exists(), "tombstone must not be deleted via symlink");
+
+            let root_write = BankPlan {
+                writes: vec![BankWrite {
+                    rel_path: person_path("ROOTLINK"),
+                    bytes: b"x".to_vec(),
+                }],
+                deletes: Vec::new(),
+            };
+            assert!(execute_bank_plan(&root, &root_write).is_err());
+
+            std::fs::remove_dir_all(&root).expect("cleanup");
+        }
     }
 }

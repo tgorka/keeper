@@ -5,12 +5,23 @@
 //! marks the transcript [`Transcript::corrected`], so a re-run never
 //! overwrites a person's work.
 
+use std::collections::HashSet;
+
 use super::assemble::refresh_clips;
 use super::bank::Person;
 use super::dictionary::{suggestions, DictionarySuggestion};
-use super::model::{MatchStatus, Speaker, Transcript, Utterance};
+use super::model::{MatchStatus, Speaker, Transcript, Utterance, SELF_SPEAKER_ID};
 use super::plan::TrackOrigin;
 use super::words::{join_words, Word};
+
+/// Counts of biometric & identity references scrubbed from one transcript when
+/// forgetting a person (`AD-9`, `INV-4`, `INV-5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TranscriptForgetCounts {
+    pub speakers_cleared: usize,
+    pub vectors_removed: usize,
+    pub candidates_removed: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CorrectionError {
@@ -340,6 +351,97 @@ fn next_utterance_id(t: &Transcript) -> String {
 fn settle(t: &mut Transcript) {
     t.corrected = true;
     refresh_clips(t);
+}
+
+/// Remove every biometric and identity reference to any id in `person_ids`
+/// from `t` (AD-9, INV-4, INV-5):
+/// - clears `person_id`, `name`, `score`, `embedding`, and `clip` on speakers
+///   assigned to a forgotten id, resetting `status` to `MatchStatus::Me` on
+///   `ME` or `MatchStatus::Unknown` on any other speaker;
+/// - strips every matching `Candidate` from every speaker's candidate list
+///   (resetting `Suggested` to `Unknown` when no candidates remain, or
+///   updating `score` to the top remaining candidate);
+/// - leaves all utterances, timings, `asrText`, and `source` media intact.
+///
+/// Returns `None` when `t` contains no reference to `person_ids`, so callers
+/// never rewrite unrelated transcripts.
+pub fn forget_person_in_transcript(
+    mut t: Transcript,
+    person_ids: &HashSet<&str>,
+) -> Option<(Transcript, TranscriptForgetCounts)> {
+    if person_ids.is_empty() {
+        return None;
+    }
+    let mut counts = TranscriptForgetCounts::default();
+    let mut changed = false;
+
+    for speaker in &mut t.speakers {
+        let was_top_candidate = speaker
+            .candidates
+            .first()
+            .is_some_and(|candidate| person_ids.contains(candidate.person_id.as_str()));
+        let before_candidates = speaker.candidates.len();
+        speaker
+            .candidates
+            .retain(|candidate| !person_ids.contains(candidate.person_id.as_str()));
+        let removed_candidates = before_candidates.saturating_sub(speaker.candidates.len());
+        if removed_candidates > 0 {
+            changed = true;
+            counts.candidates_removed += removed_candidates;
+        }
+
+        let assigned_forgotten = speaker
+            .person_id
+            .as_deref()
+            .is_some_and(|id| person_ids.contains(id));
+        if assigned_forgotten {
+            changed = true;
+            counts.speakers_cleared += 1;
+            if speaker.embedding.take().is_some() {
+                counts.vectors_removed += 1;
+            }
+            speaker.person_id = None;
+            speaker.name = None;
+            speaker.score = None;
+            speaker.clip = None;
+            speaker.candidates.clear();
+            speaker.status = if speaker.id == SELF_SPEAKER_ID {
+                MatchStatus::Me
+            } else {
+                MatchStatus::Unknown
+            };
+        } else if speaker.person_id.is_none() && removed_candidates > 0 {
+            // Unassigned speakers (including `keeper-transcribe` `propose_only` matches and
+            // `ME` suggestions) carry the speaker's biometric embedding and clip even when
+            // `person_id` is `None`. Scrub vector/clip/score whenever the forgotten person was
+            // the top candidate or no other candidate remains (`INV-5`).
+            if was_top_candidate || speaker.candidates.is_empty() {
+                if speaker.embedding.take().is_some() {
+                    counts.vectors_removed += 1;
+                }
+                speaker.name = None;
+                speaker.clip = None;
+                speaker.score = None;
+                speaker.candidates.clear();
+                speaker.status = if speaker.id == SELF_SPEAKER_ID {
+                    MatchStatus::Me
+                } else {
+                    MatchStatus::Unknown
+                };
+            } else if speaker.status == MatchStatus::Suggested {
+                speaker.score = speaker.candidates.first().map(|top| top.score);
+            }
+        }
+    }
+
+    if changed {
+        // Mark corrected so an automatic re-transcription pass never overwrites
+        // the scrubbed transcript and re-extracts the forgotten speaker's vector.
+        t.corrected = true;
+        Some((t, counts))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -791,5 +893,153 @@ mod tests {
             insert_utterance_after(t, "u99", "ME", "x"),
             Err(CorrectionError::UnknownUtterance("u99".to_owned()))
         );
+    }
+
+    #[test]
+    fn forgetting_a_person_scrubs_vectors_names_and_candidates_while_keeping_utterances() {
+        let mut t = call_and_mic();
+        let ada = person("A", "Ada", false, "");
+        let bo = person("B", "Bo", false, "");
+        let sample_clip = || {
+            Some(crate::transcription::model::ClipRef {
+                file: "audio.wav".to_owned(),
+                track: None,
+                start: 0.0,
+                end: 2.0,
+            })
+        };
+        t = assign_speaker(t, "S1", &ada).expect("assign S1");
+        // Simulate `keeper-transcribe` `propose_only` on `ME`: `person_id: None`, `status: Me`,
+        // `score: Some(0.95)`, `candidates: [Ada]`, with biometric embedding and clip present.
+        let me_mut = t.speakers.iter_mut().find(|s| s.id == "ME").expect("ME");
+        me_mut.person_id = None;
+        me_mut.name = None;
+        me_mut.status = MatchStatus::Me;
+        me_mut.score = Some(0.95);
+        me_mut.embedding = Some(vec![0.1, 0.9]);
+        me_mut.clip = sample_clip();
+        me_mut.candidates = vec![crate::transcription::model::Candidate {
+            person_id: "A".to_owned(),
+            name: "Ada".to_owned(),
+            score: 0.95,
+        }];
+
+        // S2: `propose_only` top-candidate Ada with runner-up Bo and manual speaker label
+        // (name, embedding & clip MUST all be wiped).
+        let (mut t, s2_id) = add_speaker(t, TrackOrigin::System, None);
+        let s2 = t.speakers.iter_mut().find(|s| s.id == s2_id).expect("S2");
+        s2.status = MatchStatus::Suggested;
+        s2.name = Some("Ada".to_owned());
+        s2.score = Some(0.88);
+        s2.embedding = Some(vec![0.2, 0.8]);
+        s2.clip = sample_clip();
+        s2.candidates = vec![
+            crate::transcription::model::Candidate {
+                person_id: "A".to_owned(),
+                name: "Ada".to_owned(),
+                score: 0.88,
+            },
+            crate::transcription::model::Candidate {
+                person_id: "B".to_owned(),
+                name: "Bo".to_owned(),
+                score: 0.55,
+            },
+        ];
+        // S3: sole-candidate Ada (embedding & clip MUST be wiped).
+        let (mut t, s3_id) = add_speaker(t, TrackOrigin::System, None);
+        let s3 = t.speakers.iter_mut().find(|s| s.id == s3_id).expect("S3");
+        s3.status = MatchStatus::Suggested;
+        s3.score = Some(0.62);
+        s3.embedding = Some(vec![0.3, 0.7]);
+        s3.clip = sample_clip();
+        s3.candidates = vec![crate::transcription::model::Candidate {
+            person_id: "A".to_owned(),
+            name: "Ada".to_owned(),
+            score: 0.62,
+        }];
+        // S4: top-candidate Bo with runner-up Ada (only Ada candidate removed; Bo's embedding kept).
+        let (mut t, s4_id) = add_speaker(t, TrackOrigin::System, None);
+        let s4 = t.speakers.iter_mut().find(|s| s.id == s4_id).expect("S4");
+        s4.status = MatchStatus::Suggested;
+        s4.score = Some(0.65);
+        s4.embedding = Some(vec![0.9, 0.1]);
+        s4.clip = sample_clip();
+        s4.candidates = vec![
+            crate::transcription::model::Candidate {
+                person_id: "B".to_owned(),
+                name: "Bo".to_owned(),
+                score: 0.65,
+            },
+            crate::transcription::model::Candidate {
+                person_id: "A".to_owned(),
+                name: "Ada".to_owned(),
+                score: 0.51,
+            },
+        ];
+
+        let utterances_before = t.utterances.clone();
+        let source_before = t.source.clone();
+
+        // Unrelated id returns None without mutating.
+        assert!(forget_person_in_transcript(t.clone(), &HashSet::from([bo.id.as_str()])).is_some());
+        assert!(forget_person_in_transcript(t.clone(), &HashSet::from(["Z"])).is_none());
+
+        let (scrubbed, counts) =
+            forget_person_in_transcript(t, &HashSet::from(["A"])).expect("scrubbed");
+        assert_eq!(counts.speakers_cleared, 1);
+        assert_eq!(counts.vectors_removed, 4, "S1 + ME + S2 + S3");
+        assert_eq!(counts.candidates_removed, 4, "ME + S2 + S3 + S4");
+
+        let s1 = scrubbed.speaker("S1").expect("S1");
+        assert_eq!(s1.status, MatchStatus::Unknown);
+        assert!(
+            s1.person_id.is_none()
+                && s1.name.is_none()
+                && s1.score.is_none()
+                && s1.embedding.is_none()
+                && s1.clip.is_none()
+        );
+        let me = scrubbed.speaker("ME").expect("ME");
+        assert_eq!(me.status, MatchStatus::Me);
+        assert!(
+            me.person_id.is_none()
+                && me.name.is_none()
+                && me.score.is_none()
+                && me.embedding.is_none()
+                && me.clip.is_none()
+                && me.candidates.is_empty()
+        );
+
+        let s2 = scrubbed.speaker(&s2_id).expect("S2");
+        assert_eq!(s2.status, MatchStatus::Unknown);
+        assert!(
+            s2.name.is_none()
+                && s2.candidates.is_empty()
+                && s2.score.is_none()
+                && s2.embedding.is_none()
+                && s2.clip.is_none()
+        );
+
+        let s3 = scrubbed.speaker(&s3_id).expect("S3");
+        assert_eq!(s3.status, MatchStatus::Unknown);
+        assert!(
+            s3.candidates.is_empty()
+                && s3.score.is_none()
+                && s3.embedding.is_none()
+                && s3.clip.is_none()
+        );
+
+        let s4 = scrubbed.speaker(&s4_id).expect("S4");
+        assert_eq!(s4.status, MatchStatus::Suggested);
+        assert_eq!(s4.candidates.len(), 1);
+        assert_eq!(s4.candidates[0].person_id, "B");
+        assert_eq!(s4.score, Some(0.65));
+        assert!(s4.embedding.is_some());
+
+        // Utterances & source media are completely untouched (INV-4), and the
+        // transcript is marked corrected so auto re-transcription cannot undo it.
+        assert!(scrubbed.corrected);
+        assert_eq!(scrubbed.utterances, utterances_before);
+        assert_eq!(scrubbed.source, source_before);
     }
 }

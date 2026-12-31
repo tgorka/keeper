@@ -28,32 +28,41 @@
 
 pub mod assemble;
 pub mod bank;
+pub mod contacts;
 pub mod corrections;
 pub mod dictionary;
 pub mod engine;
+pub mod forget;
 pub mod hear;
 pub mod media;
 pub use keeper_notes::transcription::{model, render, words};
 pub mod models;
 pub mod plan;
+pub mod profile;
 pub mod progress;
 pub mod vm;
 
 pub use assemble::{assemble, best_clip, AssembleContext, PartResult, LINK, SAME_VOICE};
 pub use bank::{
-    wav_bytes, wav_samples, Bank, BankDelete, BankError, BankPlan, BankWrite, Confirmation,
-    DictionaryTerm, EmbeddingSample, MatchResult, Naming, Person, SampleSource, Tombstone,
-    VoiceSample, AUTO_MATCH, SUGGEST,
+    execute_bank_plan, wav_bytes, wav_samples, Bank, BankDelete, BankError, BankPlan, BankStats,
+    BankWrite, Confirmation, ContactLink, DictionaryTerm, EmbeddingSample, MatchResult, Naming,
+    Person, SampleSource, Tombstone, VoiceSample, AUTO_MATCH, SUGGEST,
+};
+pub use contacts::{
+    load_contact_pages, parse_contact_page, propose_contact_matches, ContactLoadError,
+    ContactMatchKind, ContactPage, ContactProposal,
 };
 pub use corrections::{
-    add_speaker, assign_speaker, edit_utterance, insert_utterance_after, merge_speakers,
-    reassign_utterance, rename_speaker_label, split_utterance, CorrectionError,
+    add_speaker, assign_speaker, edit_utterance, forget_person_in_transcript,
+    insert_utterance_after, merge_speakers, reassign_utterance, rename_speaker_label,
+    split_utterance, CorrectionError, TranscriptForgetCounts,
 };
 pub use dictionary::DictionarySuggestion;
 pub use engine::{
     AsrOutput, AsrToken, AudioTrackInfo, DiarOutput, DiarSegment, DiarSpeaker, EngineError,
     EngineUnavailable, SpeechEngine, TrackSelect, TranscriptionLanguage,
 };
+pub use forget::{forget_person_in_drive, ForgetError, ForgetReport};
 pub use model::{
     AppliedTerm, Candidate, ClipRef, EngineStamp, MatchStatus, PartTrack, SourceKind, SourcePart,
     Speaker, Transcript, TranscriptSource, Utterance, TRANSCRIPT_VERSION,
@@ -62,5 +71,8 @@ pub use models::{ModelSet, CONFIG_MODELS_DIR};
 pub use plan::{
     plan_for_file, plan_for_session, transcript_source, PlanPart, PlanRefusal, TrackOrigin,
     TranscriptionPlan,
+};
+pub use profile::{
+    person_profile, PersonProfile, PersonVoiceSummary, ProfileError, RecordingAppearance,
 };
 pub use words::Word;

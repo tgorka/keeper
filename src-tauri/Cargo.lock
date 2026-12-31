@@ -4519,6 +4519,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ports",
  "keeper-private",
+ "keeper-recordings",
  "keeper-replica",
  "keeper-rooms-api",
  "keeper-runtime",
