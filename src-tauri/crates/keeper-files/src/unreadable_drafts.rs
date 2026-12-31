@@ -368,8 +368,7 @@ fn inspect_open_file(
 ) -> FileCheck {
     if stat_byte_len > max_verify_bytes {
         let mut prefix = Vec::new();
-        if let Err(error) = file
-            .by_ref()
+        if let Err(error) = std::io::Read::by_ref(file)
             .take(u64::try_from(PREFIX_SCAN_BYTES).unwrap_or(4096))
             .read_to_end(&mut prefix)
         {
@@ -382,7 +381,10 @@ fn inspect_open_file(
     }
     let mut bytes = Vec::new();
     let read_limit = max_verify_bytes.saturating_add(1);
-    if let Err(error) = file.by_ref().take(read_limit).read_to_end(&mut bytes) {
+    if let Err(error) = std::io::Read::by_ref(file)
+        .take(read_limit)
+        .read_to_end(&mut bytes)
+    {
         return FileCheck::UnreadableIo(error);
     }
     let read_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
