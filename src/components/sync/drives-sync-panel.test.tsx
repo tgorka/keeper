@@ -578,4 +578,51 @@ describe("DrivesSyncSection", () => {
     );
     await waitFor(() => expect(overview.mock.calls.length).toBeGreaterThan(reads));
   });
+
+  it("names an unlistable subfolder and an unmarkable disk on the drive card", async () => {
+    const unmarkable =
+      "/Volumes/Stick: keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.";
+    const unlistable =
+      "keeper cannot look inside this folder, and a file missing from this disk may have been moved into it. Files missing from this disk are not deleted from the drive until this folder can be read, or until you delete them in keeper.";
+    const unlooked: DomainSyncVm = {
+      ...CONNECTED,
+      drives: [
+        {
+          ...CONNECTED.drives[0],
+          drive: "notes",
+          upload: null,
+          card: {
+            ...card("tgdrive", "notes", "/Volumes/Stick/Drive"),
+            writeBack: {
+              domain: "tgdrive",
+              drive: "notes",
+              warning: unmarkable,
+              error: null,
+              problems: [
+                {
+                  path: "Docs/Private",
+                  escaped: null,
+                  problem: "unlistable",
+                  sentence: unlistable,
+                },
+              ],
+              settling: [],
+              uploading: null,
+              conflicts: [],
+            },
+          },
+        },
+      ],
+    };
+    overview.mockResolvedValue(view([unlooked]));
+    render(<DrivesSyncSection />);
+
+    const drive = await screen.findByRole("region", { name: "notes (Tgdrive)" });
+    expect(within(drive).getByRole("status")).toHaveTextContent(unmarkable);
+    const list = within(drive).getByRole("list", {
+      name: "Not sent from this folder: notes (Tgdrive)",
+    });
+    expect(within(list).getByText("Docs/Private")).toBeInTheDocument();
+    expect(within(list).getByText(unlistable)).toBeInTheDocument();
+  });
 });

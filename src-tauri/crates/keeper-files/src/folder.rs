@@ -161,6 +161,8 @@ pub(crate) enum Marker {
     },
     /// No marker: not a folder keeper bound (or one whose marker went).
     Missing,
+    /// Access to the marker or its folder was refused by the system.
+    Denied,
     /// A marker that cannot be read or parsed: never taken as either.
     Unreadable,
 }
@@ -345,15 +347,30 @@ impl DirHandle {
     /// This directory's entries, each stat'ed without following a link;
     /// `true` beside them when one could not be read.
     pub(crate) fn items(&self) -> io::Result<(Vec<Item>, bool)> {
+        let (items, incomplete, _) = self.items_detailed()?;
+        Ok((items, incomplete))
+    }
+
+    /// [`Self::items`] together with the first non-`NotFound` error that left
+    /// the listing partial, so a directory that opened without search rights
+    /// (`0444`) is distinguished from an entry that vanished mid-walk.
+    pub(crate) fn items_detailed(&self) -> io::Result<(Vec<Item>, bool, Option<io::Error>)> {
         use std::os::unix::ffi::OsStrExt as _;
 
         use rustix::fs::{statat, AtFlags, Dir};
         let mut items = Vec::new();
         let mut incomplete = false;
+        let mut fault: Option<io::Error> = None;
         for entry in Dir::read_from(&self.fd)? {
-            let Ok(entry) = entry else {
-                incomplete = true;
-                continue;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    incomplete = true;
+                    if error != rustix::io::Errno::NOENT {
+                        fault.get_or_insert_with(|| error.into());
+                    }
+                    continue;
+                }
             };
             let name = entry.file_name();
             if name == c"." || name == c".." {
@@ -373,10 +390,15 @@ impl DirHandle {
                     }
                     items.push(item);
                 }
-                Err(_) => incomplete = true,
+                Err(error) => {
+                    incomplete = true;
+                    if error != rustix::io::Errno::NOENT {
+                        fault.get_or_insert_with(|| error.into());
+                    }
+                }
             }
         }
-        Ok((items, incomplete))
+        Ok((items, incomplete, fault))
     }
 
     /// The device and identity of the regular file `name` in this
@@ -451,6 +473,27 @@ impl DirHandle {
             ),
             Err(Errno::ACCESS | Errno::PERM)
         )
+    }
+
+    /// Whether `name` here is the folder in which the system puts what a check of the disk finds:
+    /// at the top of a disk, and root's, who alone may look into it. A person's folder of that
+    /// name is a folder like any other.
+    pub(crate) fn is_lost_and_found(&self, name: &OsStr) -> bool {
+        use rustix::fs::{statat, AtFlags};
+        name == "lost+found"
+            && statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|found| found.st_uid == 0)
+            && self.is_top_of_a_disk()
+    }
+
+    /// Whether what lies above this directory is on another disk, or nothing is.
+    fn is_top_of_a_disk(&self) -> bool {
+        use rustix::fs::{fstat, statat, AtFlags};
+        let above = statat(&self.fd, "..", AtFlags::SYMLINK_NOFOLLOW);
+        let (Ok(here), Ok(above)) = (fstat(&self.fd), above) else {
+            return false;
+        };
+        here.st_dev != above.st_dev || here.st_ino == above.st_ino
     }
 
     /// The directory `name` here as its stamp; `None` when it is not one.
@@ -827,6 +870,7 @@ impl DirHandle {
         match opened {
             Ok(fd) => marker_of(std::fs::File::from(fd)),
             Err(rustix::io::Errno::NOENT) => Marker::Missing,
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => Marker::Denied,
             Err(_) => Marker::Unreadable,
         }
     }
@@ -919,16 +963,36 @@ impl DirHandle {
 
     /// This directory's entries; `true` beside them when one could not be read.
     pub(crate) fn items(&self) -> io::Result<(Vec<Item>, bool)> {
+        let (items, incomplete, _) = self.items_detailed()?;
+        Ok((items, incomplete))
+    }
+
+    /// [`Self::items`] together with the first non-`NotFound` error that left
+    /// the listing partial.
+    pub(crate) fn items_detailed(&self) -> io::Result<(Vec<Item>, bool, Option<io::Error>)> {
         let mut items = Vec::new();
         let mut incomplete = false;
+        let mut fault: Option<io::Error> = None;
         for entry in std::fs::read_dir(&self.path)? {
-            let Ok(entry) = entry else {
-                incomplete = true;
-                continue;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    incomplete = true;
+                    if error.kind() != io::ErrorKind::NotFound && fault.is_none() {
+                        fault = Some(error);
+                    }
+                    continue;
+                }
             };
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                incomplete = true;
-                continue;
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    incomplete = true;
+                    if error.kind() != io::ErrorKind::NotFound && fault.is_none() {
+                        fault = Some(error);
+                    }
+                    continue;
+                }
             };
             let kind = if meta.is_symlink() {
                 ItemKind::Symlink
@@ -948,7 +1012,7 @@ impl DirHandle {
                 ctime_ns: changed_ns(&meta),
             });
         }
-        Ok((items, incomplete))
+        Ok((items, incomplete, fault))
     }
 
     /// The device and identity of the regular file `name` in this
@@ -988,6 +1052,12 @@ impl DirHandle {
             std::fs::read_dir(self.path.join(name)),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied
         )
+    }
+
+    /// No disk has such a folder here.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn is_lost_and_found(&self, _name: &OsStr) -> bool {
+        false
     }
 
     /// The directory `name` here as its stamp; `None` when it is not one.
@@ -1205,10 +1275,12 @@ impl DirHandle {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => return Marker::Unreadable,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Marker::Missing,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Marker::Denied,
             Err(_) => return Marker::Unreadable,
         }
         match std::fs::File::open(&path) {
             Ok(file) => marker_of(file),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Marker::Denied,
             Err(_) => Marker::Unreadable,
         }
     }
@@ -1521,6 +1593,21 @@ mod tests {
     use super::ItemKind;
     use super::{marker_name, write_marker, DirHandle, Marker};
     use keeper_folder::volume::MARKER_DIR;
+
+    /// ext4's own `lost+found` lies at the top of a disk and is root's. One that a person made is
+    /// a folder like any other, wherever it lies.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_systems_lost_and_found_is_known_by_its_place_and_its_owner() {
+        let open = |path: &str| DirHandle::open(path.as_ref()).expect("opens");
+        assert!(open("/proc").is_top_of_a_disk() && open("/").is_top_of_a_disk());
+        assert!(!open("/proc/self").is_top_of_a_disk());
+        let folder = tempfile::TempDir::new().expect("folder");
+        std::fs::create_dir(folder.path().join("lost+found")).expect("a person's");
+        let dir = DirHandle::open(folder.path()).expect("opens");
+        assert!(!dir.is_top_of_a_disk());
+        assert!(!dir.is_lost_and_found("lost+found".as_ref()));
+    }
 
     /// Where a volume cannot link (exFAT with `RENAME_NOREPLACE`), the copy is
     /// written beside its name and takes it only whole: a crash mid-copy never

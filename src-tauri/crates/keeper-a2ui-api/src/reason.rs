@@ -134,6 +134,11 @@ pub const TYPED: &str = "a2ui_typed";
 /// agent that chose whether a saved state's text names its conversation.
 pub const ORIGIN: &str = "a2ui_origin";
 
+/// `INVALID_ARGUMENT`: a proposed saved-state name in `a2ui.save_ask` that is
+/// past the saved-state name bounds (60 characters / 224 UTF-8 bytes) or holds
+/// no usable name characters after cleaning (Story 3.1).
+pub const SAVE_ASK_NAME: &str = "a2ui_save_ask_name";
+
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
 /// `INVALID_ARGUMENT`.
@@ -188,6 +193,7 @@ pub const ALL: &[(&str, &str)] = &[
     (TYPED_BYTES, RESOURCE_EXHAUSTED),
     (TYPED, INVALID_ARGUMENT),
     (ORIGIN, INVALID_ARGUMENT),
+    (SAVE_ASK_NAME, INVALID_ARGUMENT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.

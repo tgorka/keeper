@@ -15,6 +15,8 @@ import type {
   KeptListOutput,
   KeptRemoveInput,
   KeptRemoveOutput,
+  SaveAskClearInput,
+  SaveAskClearOutput,
   StateCheckInput,
   StateCheckOutput,
   StateExportInput,
@@ -147,6 +149,7 @@ export interface A2uiCalls {
   "a2ui.state_keep": { input: StateKeepInput; output: StateKeepOutput };
   "a2ui.kept_list": { input: KeptListInput; output: KeptListOutput };
   "a2ui.kept_remove": { input: KeptRemoveInput; output: KeptRemoveOutput };
+  "a2ui.save_ask_clear": { input: SaveAskClearInput; output: SaveAskClearOutput };
 }
 
 /** Metadata passed with each batch delivered by {@link A2uiTransport.subscribe}. */

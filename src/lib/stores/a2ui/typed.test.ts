@@ -7,6 +7,7 @@ import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { type A2uiMirror, createA2uiMirror } from "@/lib/stores/a2ui-mirror";
 import type { A2uiCalls, A2uiTransport } from "@/lib/stores/a2ui-transport";
+import { unsentOf } from "./unsent";
 
 const ID = "typed_form";
 const READ = "a2ui.typed_get";
@@ -274,6 +275,7 @@ it("a click that waits for a save goes once the same person is confirmed, and ne
     const { store, mirror } = await setup({
       before: (operation, _panel, nth) => (operation === SAVE && nth === 1 ? slow.wait : undefined),
     });
+    unsentOf(mirror);
     mirror.rememberDraft(ID, { a: "sent" });
     void mirror.flushTyped(ID);
     expect(mirror.emitAction(ID, click("sent"))).toBe(true);
@@ -289,6 +291,9 @@ it("a click that waits for a save goes once the same person is confirmed, and ne
       back === "ana" ? [{ a: "sent" }] : [],
     );
     expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBeNull();
+    // Another person did not press on what stands there now: stays silent.
+    expect(mirror.store.getState().errors).toEqual([]);
+    expect(unsentOf(mirror).getState()[ID]).toBeUndefined();
     // The save that was forgotten lands only now.
     slow.release();
     await tick();
@@ -322,12 +327,13 @@ it("a click waits ten seconds for what is before it, and then the button is free
   expect(mirror.store.getState().errors).toHaveLength(1);
 });
 
-it("a click is not sent where the button says something else by the time it could go", async () => {
+it("a click is not sent where the button says something else by the time it could go, and says so", async () => {
   for (const label of ["Send", "Delete everything"]) {
     const slow = gate();
     const { store, mirror } = await setup({
       before: (operation, _panel, nth) => (operation === SAVE && nth === 1 ? slow.wait : undefined),
     });
+    unsentOf(mirror);
     mirror.rememberDraft(ID, { a: "sent" });
     void mirror.flushTyped(ID);
     expect(mirror.emitAction(ID, click("sent"))).toBe(true);
@@ -337,7 +343,41 @@ it("a click is not sent where the button says something else by the time it coul
     await tick();
     expect(store.actions).toHaveLength(label === "Send" ? 1 : 0);
     expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBeNull();
+    expect(mirror.store.getState().errors.map(({ code }) => code)).toEqual(
+      label === "Send" ? [] : ["ACTION_FAILED"],
+    );
+    expect(unsentOf(mirror).getState()[ID]).toEqual(
+      label === "Send" ? undefined : expect.any(Number),
+    );
   }
+});
+
+it("a typed click on a panel Rust no longer holds is said where the panel still stands", async () => {
+  const { store, mirror } = await setup();
+  unsentOf(mirror);
+  mirror.rememberDraft(ID, { a: "sent" });
+  store.dropNextBatch();
+  store.agent.remove(ID);
+  expect(mirror.store.getState().surfaces[ID]).toBeDefined();
+  expect(mirror.emitAction(ID, click("sent"))).toBe(true);
+  await tick();
+  expect(store.actions).toHaveLength(0);
+  expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBeNull();
+  expect(mirror.store.getState().errors.map(({ code }) => code)).toEqual(["ACTION_FAILED"]);
+  expect(unsentOf(mirror).getState()[ID]).toBeGreaterThan(0);
+});
+
+it("a typed click let go under a lock stays silent", async () => {
+  const { store, mirror } = await setup();
+  unsentOf(mirror);
+  mirror.rememberDraft(ID, { a: "sent" });
+  store.setLocked(true);
+  expect(mirror.emitAction(ID, click("sent"))).toBe(true);
+  await tick();
+  expect(store.actions).toHaveLength(0);
+  expect(mirror.store.getState().surfaces[ID]?.pendingActionId).toBeNull();
+  expect(mirror.store.getState().errors).toEqual([]);
+  expect(unsentOf(mirror).getState()[ID]).toBeUndefined();
 });
 
 it("a click that is refused for its turn takes the former person's words off the screen", async () => {

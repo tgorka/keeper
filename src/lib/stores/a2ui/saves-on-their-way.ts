@@ -25,11 +25,24 @@ interface OnItsWay {
 }
 
 const held = new Map<string, OnItsWay>();
+/** Which form currently owns telling the outcome of an in-flight save; a reopened form takes over cleanly. */
+const teller = new WeakMap<Saving, symbol>();
 let queued: readonly {
   readonly by: string | null;
   readonly surfaceId: string;
   readonly end: Waiting;
 }[] = [];
+
+/**
+ * Claims telling the resolved outcome of `save` for the calling form. Opening `Save state` again (in this bar
+ * or in another host) calls `watchSave(way.save)` and takes over, so the earlier form stays quiet and the save
+ * is told once.
+ */
+export function watchSave(save: Saving): () => boolean {
+  const mine = Symbol();
+  teller.set(save, mine);
+  return () => teller.get(save) === mine;
+}
 
 /** Follows `save` until its end is known. One it replaces is let go when this one arrives. */
 export function followSave(surfaceId: string, save: Saving): void {

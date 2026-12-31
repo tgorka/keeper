@@ -18,6 +18,24 @@ use ts_rs::TS;
 
 use crate::origin::A2uiPanelOrigin;
 
+/// An agent's request that the person save this panel (Story 3.1, A2UI/AD-17,
+/// AD-20). Lives in memory alone and reaches the person's window alone; never
+/// persisted, never replicated, and never delivered to an agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct A2uiSaveAsk {
+    /// Monotonic sequence number within this process, so the window tells a
+    /// new ask from an older one even when the proposed name is absent or equal.
+    #[ts(type = "number")]
+    pub seq: u64,
+    /// Optional proposed name from the agent, already cleaned to one plain line
+    /// within the saved-state name bounds. Absent when the agent proposed none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
+}
+
 /// One surface's step: the messages that take a renderer from the
 /// revision before to `revision`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -102,6 +120,15 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional)]
     pub from_saved: Option<bool>,
+    // What the panel's agent asked to save (Story 3.1, A2UI/AD-17, AD-20), on
+    // a definition batch and on an empty-messages batch emitted when an ask is
+    // set, replaced or cleared. Lives in memory alone, for the person's own
+    // window, and never delivered to an agent. Left out of the operation's
+    // schema, as `origin` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub save_ask: Option<A2uiSaveAsk>,
 }
 
 /// The A2UI protocol version every message names.
@@ -279,6 +306,7 @@ mod tests {
             turn: None,
             origin: None,
             from_saved: None,
+            save_ask: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -325,6 +353,7 @@ mod tests {
             turn: None,
             origin: None,
             from_saved: None,
+            save_ask: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert!(wire.get("title").is_none());
@@ -358,6 +387,7 @@ mod tests {
             turn: None,
             origin: None,
             from_saved: None,
+            save_ask: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -413,6 +443,7 @@ mod tests {
             turn: None,
             origin: None,
             from_saved: None,
+            save_ask: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["slot"], json!("graph/journey-finder-agent/v1"));
@@ -447,6 +478,7 @@ mod tests {
             turn: None,
             origin: None,
             from_saved: None,
+            save_ask: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["restored"], json!(true));
@@ -486,6 +518,7 @@ mod tests {
             turn: Some(42),
             origin: None,
             from_saved: None,
+            save_ask: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["turn"], json!(42));
@@ -525,6 +558,7 @@ mod tests {
                 t3_thread: Some("thread-1".to_owned()),
             }),
             from_saved: Some(true),
+            save_ask: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -544,5 +578,50 @@ mod tests {
         };
         let unknown = serde_json::to_value(&unknown).expect("json");
         assert!(unknown.get("origin").is_none() && unknown.get("fromSaved").is_none());
+    }
+
+    /// Story 3.1: an agent's ask to save rides on the batch alone, and a batch
+    /// without one serializes no key for it.
+    #[test]
+    fn a_save_ask_rides_on_the_batch_only() {
+        let batch = A2uiBatchVm {
+            surface_id: "orders".to_owned(),
+            title: None,
+            revision: 2,
+            messages: Vec::new(),
+            newer_catalog: None,
+            slot: None,
+            restored: None,
+            unheard: None,
+            turn: None,
+            origin: None,
+            from_saved: None,
+            save_ask: Some(A2uiSaveAsk {
+                seq: 3,
+                name: Some("Before review".to_owned()),
+            }),
+        };
+        let wire = serde_json::to_value(&batch).expect("json");
+        assert_eq!(
+            wire,
+            json!({
+                "surfaceId": "orders",
+                "revision": 2,
+                "messages": [],
+                "saveAsk": {"seq": 3, "name": "Before review"},
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
+            batch
+        );
+        let cleared = A2uiBatchVm {
+            save_ask: None,
+            ..batch
+        };
+        assert!(serde_json::to_value(&cleared)
+            .expect("json")
+            .get("saveAsk")
+            .is_none());
     }
 }

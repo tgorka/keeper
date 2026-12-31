@@ -4,6 +4,9 @@
  */
 import { coreClient } from "@/lib/core";
 import { A2UI_TYPED_OWNER_CHANGED_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
+import { type Owner, ownerNow, principalNow } from "@/lib/keeperbook/session/principal";
+import { oweNode } from "@/lib/stores/a2ui/nodes-owed";
+import { nodeChanged, panelFollows } from "@/lib/stores/a2ui/panel-nodes";
 import type { FileState } from "@/lib/stores/a2ui/saved-files";
 import { apart, nameSafe, readFileName } from "@/lib/stores/a2ui/saved-names";
 import { whoseNow } from "@/lib/stores/a2ui/saved-places";
@@ -46,6 +49,32 @@ export interface RowActs {
 
 /** A name within keeper's own sentence. */
 export const quoted = (name: string): string => `“${apart(name)}”`;
+
+/** How long the end of an act waits for the graph's word on its node; after that the edit goes on by itself. */
+const NODE_MS = 1_500;
+
+/** Changes the node of `row` with its file: whether the graph said no in that time. */
+async function nodeRefused(
+  row: FileState,
+  to: Parameters<typeof nodeChanged>[3],
+  owner: Owner,
+): Promise<boolean> {
+  if (owner.principal === null || !owner.still() || !row.place.hasGraph) return false;
+  if (row.node !== null && row.node.lifecycle !== "active") return false;
+  if (to !== "gone" && row.node?.title === to.title.trim()) return false;
+  const folder = row.path.slice(0, row.path.lastIndexOf("/"));
+  const changed = nodeChanged(
+    coreClient(),
+    row.place,
+    row.node?.id ?? null,
+    to,
+    { folder, entryId: row.id },
+    owner,
+  );
+  const late = new Promise<boolean>((resolve) => setTimeout(() => resolve(true), NODE_MS));
+  const ok = await Promise.race([changed, late]);
+  return owner.still() && !ok;
+}
 
 const LATER = " Its last traces leave the disk a little later.";
 const NOT_YOURS = "keeper could not delete it under the present sign-in.";
@@ -97,6 +126,14 @@ export function rowActs({
     void reload().then(() => {
       if (key !== undefined) goTo(key, "lost");
     });
+  /** The panel's page and, for what is `back`, its node; then the list is read again. */
+  const pageToo = (row: FileState, owner: Owner, back: readonly string[] = []) => {
+    if (owner.principal === null || !owner.still()) return;
+    const folder = row.path.slice(0, row.path.lastIndexOf("/"));
+    void panelFollows(coreClient(), row.place, folder, back, undefined, owner).then(() =>
+      owner.still() ? reload() : undefined,
+    );
+  };
   const driveOf = ({ place }: FileState) => stateDrive(coreClient(), place);
 
   /** Where the row is not what it was, or may not be, the list is read and the notice says why; else the row does. */
@@ -115,35 +152,50 @@ export function rowActs({
   };
 
   /** What `Undo` does; the notice runs it, in the gate as everything else. */
-  const back = async (row: FileState, event: string): Promise<void> => {
+  const back = async (row: FileState, event: string, by: string | null): Promise<void> => {
+    if (principalNow() !== by) return;
+    const owner = ownerNow();
+    // Never owe/ask for a node on Undo when the state was merged or had no node inside an archived folder.
+    const revives =
+      row.place.hasGraph &&
+      row.node?.lifecycle !== "merged" &&
+      (!row.folderArchived || row.node !== null);
     const outcome = await bringBack(driveOf(row), row, event);
+    if (outcome.kind === "done" && revives) {
+      oweNode(row.id, [], { principal: owner.principal, revive: true });
+    }
+    if (!owner.still()) return;
     // Where nobody can say whether it is back, the list shows what is read.
     if (outcome.kind !== "not") hide(rowKey(row), false);
-    follow(rowKey(row));
     if (outcome.kind === "done") {
+      follow(rowKey(row));
+      pageToo(row, owner, revives ? [row.id] : []);
       say({ text: `${quoted(row.name)} is back on ${row.place.label}.` });
       return;
     }
+    follow(rowKey(row));
     // It may do another time: with a connection, or once that other file has another name.
     const again =
       outcome.kind === "unknown" ||
       ["offline", "not_ready", "unread", "behind", "taken"].includes(outcome.why);
     say({
       text: outcomeSentence("back", outcome, quoted(row.name)),
-      ...(again && { undo: () => back(row, event), undoLabel: "Undo" }),
+      ...(again && { undo: () => back(row, event, by), undoLabel: "Undo" }),
     });
   };
 
   /** Whether a file that nobody was asked about may go at once: only from a drive that is the person's alone now. */
-  const goesAtOnce = async (row: FileState): Promise<RowEnd | "yes"> => {
+  const goesAtOnce = async (row: FileState, owner: Owner): Promise<RowEnd | "yes"> => {
     const whose = await whoseNow(coreClient(), row.place).catch((error: unknown) => {
       logSaved("a2ui.saved_places", error);
       return "unknown" as const;
     });
+    if (!owner.still()) return null;
     if (whose === "own") return "yes";
     if (whose === "unknown") {
       // Without a connection there is nothing to ask about.
       const not = await whyNotNow(driveOf(row), row);
+      if (!owner.still()) return null;
       if (not !== null) return undone("remove", row, not);
     }
     return "ask";
@@ -153,16 +205,22 @@ export function rowActs({
     busy: gate.busy,
     rename: (row, name) =>
       gate.alone(async () => {
+        const owner = ownerNow();
         if (nameSafe(name) === nameSafe(row.name)) {
           goTo(rowKey(row));
           return null;
         }
         const outcome = await renameState(driveOf(row), row, name);
+        if (!owner.still()) return null;
         if (outcome.kind !== "done") return undone("rename", row, outcome);
         // As the file has it: a long name is cut.
         const file = renamedFile(row.path.slice(row.path.lastIndexOf("/") + 1), name);
         const { name: next } = readFileName(file);
-        say({ text: `${quoted(row.name)} is now called ${quoted(next)}.` });
+        const refused = await nodeRefused(row, { title: next }, owner);
+        if (!owner.still()) return null;
+        const old = refused ? " The graph still has its old name." : "";
+        say({ text: `${quoted(row.name)} is now called ${quoted(next)}.${old}` });
+        pageToo(row, owner);
         renamed(row);
         goTo(rowKey(row));
         follow(rowKey(row));
@@ -170,8 +228,10 @@ export function rowActs({
       }),
     remove: (row, next, asked) =>
       gate.alone(async () => {
+        const owner = ownerNow();
         if (row.from === "device") {
           const told = keptSentence(quoted(row.name), await removeKept({ kept_id: row.id }));
+          if (!owner.still()) return null;
           follow();
           if (!("done" in told)) return told;
           forgetSaved(row.id);
@@ -180,14 +240,21 @@ export function rowActs({
           goTo(next);
           return null;
         }
-        const go = asked ? "yes" : await goesAtOnce(row);
+        const go = asked ? "yes" : await goesAtOnce(row, owner);
+        if (!owner.still()) return null;
         if (go !== "yes") return go;
         const outcome = await removeState(driveOf(row), row);
+        if (!owner.still()) return null;
         if (outcome.kind !== "done") return undone("remove", row, outcome);
         const { event } = outcome;
+        const refused = await nodeRefused(row, "gone", owner);
+        if (!owner.still()) return null;
+        const still = refused ? " The graph still shows it." : "";
+        pageToo(row, owner);
+        const by = owner.principal;
         say({
-          text: `${quoted(row.name)} is deleted from ${row.place.label}.`,
-          ...(event !== null && { undo: () => back(row, event), undoLabel: "Undo" }),
+          text: `${quoted(row.name)} is deleted from ${row.place.label}.${still}`,
+          ...(event !== null && { undo: () => back(row, event, by), undoLabel: "Undo" }),
         });
         hide(rowKey(row), true);
         goTo(next);

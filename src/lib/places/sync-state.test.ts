@@ -83,6 +83,18 @@ describe("the state of a drive", () => {
       { drives: [driveFixture("main", { problems: [problem("Private", "unlistable")] })] },
       "Not checked. why Private",
     ],
+    [
+      "a disk keeper could not mark",
+      {
+        drives: [
+          driveFixture("main", {
+            warning:
+              "/Volumes/Stick: keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.",
+          }),
+        ],
+      },
+      "Not checked. /Volumes/Stick: keeper could not mark this disk (it may be read-only). Files missing from this disk are not deleted from the drive until it can be marked, or until you delete them in keeper. Changed files are still sent.",
+    ],
   ])("says %s", (_, over, words) => {
     expect(said(domainFixture("tgdrive", over))).toBe(words);
   });
@@ -166,6 +178,26 @@ describe("the reading of every drive", () => {
     });
     const known = { ...NOT_READ, vm: overviewFixture(domainFixture("tgdrive")), failed };
     expect(syncReading(known)).toMatchObject({ tone: "warn", text: "Not checked" });
+    const unmarkable = domainFixture("tgdrive", {
+      drives: [
+        driveFixture("main", {
+          warning: "/Volumes/Stick: keeper could not mark this disk (it may be read-only).",
+        }),
+      ],
+    });
+    expect(reading(unmarkable)).toMatchObject({
+      tone: "warn",
+      icon: "warning",
+      text: "Not checked",
+    });
+    const unlistable = domainFixture("tgdrive", {
+      drives: [driveFixture("main", { problems: [problem("Private", "unlistable")] })],
+    });
+    expect(reading(unlistable)).toMatchObject({
+      tone: "warn",
+      icon: "warning",
+      text: "Not checked",
+    });
   });
 
   it("names the drive that is off while the others are not", () => {

@@ -1,6 +1,6 @@
 //! One real core of keeper for the Keeperbook trial (`src/lib/keeperbook/real/`): the files module with
-//! its live registry, over a replica and a cache of its own, linked to a keeper-hq server. The trial
-//! speaks the operations the page uses to it, one JSON object a line:
+//! its live registry and the graph beside it, over a replica and a cache of its own, linked to a keeper-hq
+//! server. The trial speaks the operations the page uses to it, one JSON object a line:
 //!
 //! - `{"id", "call", "input"}` is answered with `{"id", "value"}` or `{"id", "error"}`;
 //! - `{"id", "watch", "input"}` with any number of `{"id", "event"}` and one `{"id", "end"}`;
@@ -35,6 +35,7 @@ use keeper_files::live_draft::any_kept;
 use keeper_files::live_waiting::keep_what_waits;
 use keeper_files::module::{FilesBinding, FilesModule, LiveRegistry, Opener};
 use keeper_files::{units, Files, Layout};
+use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_ports::transfer::{ScopedFileTransfer, StoreSlot};
 use keeper_ports::{BeforeLink, Link, LinkState, Opener as _, Replica, ReplicaSpec, Source};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
@@ -210,7 +211,10 @@ fn open(args: &[String]) -> Result<Core, Failure> {
             token: token.clone(),
             store: StoreSlot::default(),
         }),
-        units: units(domain, actor, client),
+        units: units(domain, actor, client)
+            .into_iter()
+            .chain(keeper_graph::client::units(domain, actor, client))
+            .collect(),
         watch_presence: None,
     };
     let mut opener = SyncularOpener::with_exclusion_policy(Arc::new(Everything));
@@ -227,6 +231,25 @@ fn open(args: &[String]) -> Result<Core, Failure> {
         actor: actor.clone(),
         client: client.clone(),
     };
+    // The nodes of the drive's files, as keeper's own window edits them. It keeps the replica it began with.
+    let state = dir.join("graph");
+    std::fs::create_dir_all(&state)?;
+    let graph = GraphModule::new(
+        GraphConfig {
+            state,
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        },
+        vec![DomainBinding {
+            server: server.clone(),
+            database: domain.clone(),
+            actor: actor.clone(),
+            client: client.clone(),
+            source: Ok(source.clone()),
+        }],
+    );
     let pages = Arc::new(LiveRegistry::default());
     let held = Arc::new(Held {
         server: server.clone(),
@@ -270,7 +293,7 @@ fn open(args: &[String]) -> Result<Core, Failure> {
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     };
-    let (_, local) = Runtime::build(info, vec![Arc::new(module)])?;
+    let (_, local) = Runtime::build(info, vec![Arc::new(module), Arc::new(graph)])?;
     Ok(Core { local, held })
 }
 

@@ -90,16 +90,25 @@ function Theirs({ children }: { children: string }) {
   );
 }
 
-/** The line at a panel. */
-export default function PanelOrigin({ surfaceId }: { surfaceId: string }) {
+/** What was told of a panel; `null` where there is no such panel. The rest of the panel changes without it. */
+function useOrigin(surfaceId: string): Told | null {
   const { store } = a2uiApp();
-  // `undefined`: there is no such panel. The rest of the panel changes without this line.
   const origin = useStore(store, (state) => state.surfaces[surfaceId]?.origin);
   const fromSaved = useStore(store, (state) => state.surfaces[surfaceId]?.fromSaved === true);
   const title = useTitle(origin ?? null, fromSaved);
-  return origin === undefined ? null : (
-    <OriginLine origin={origin} fromSaved={fromSaved} title={title} />
-  );
+  return origin === undefined ? null : { origin, fromSaved, title };
+}
+
+/** The line at a panel. */
+export default function PanelOrigin({ surfaceId }: { surfaceId: string }) {
+  const told = useOrigin(surfaceId);
+  return told === null ? null : <OriginLine {...told} />;
+}
+
+/** The same words without a line of their own, for a row that names the panel. */
+export function SurfaceOriginWords({ surfaceId }: { surfaceId: string }) {
+  const told = useOrigin(surfaceId);
+  return told === null ? null : <OriginWords {...told} />;
 }
 
 /** The line at a saved state that is open to be read: whoever told it, it is that state's word now. */
@@ -107,15 +116,14 @@ export function SavedOrigin({ saved }: { saved: SavedPanel }) {
   return <OriginLine origin={saved.origin ?? null} fromSaved title={null} />;
 }
 
-function OriginLine({
-  origin,
-  fromSaved,
-  title,
-}: {
+interface Told {
   origin: A2uiPanelOrigin | NonNullable<SavedPanel["origin"]> | null;
   fromSaved: boolean;
   title: string | null;
-}) {
+}
+
+/** Whose word it is, what the agent calls itself, and whether a conversation was named. */
+function wordOf({ origin, fromSaved }: Told) {
   const name = inside(origin?.agent ?? "");
   const placed = origin?.t3_thread != null;
   const who =
@@ -124,13 +132,27 @@ function OriginLine({
       : fromSaved
         ? "saved"
         : origin.told_by;
-  const named = name !== null && <Theirs>{name}</Theirs>;
+  return { who, name, placed };
+}
+
+function OriginLine(told: Told) {
   return (
     <p
-      data-panel-origin={who}
+      data-panel-origin={wordOf(told).who}
       // A letter may carry marks that paint far above and below it: they end with the line's box.
       className="mx-3 my-1 shrink-0 overflow-hidden font-medium text-muted-foreground text-xs [overflow-wrap:anywhere]"
     >
+      <OriginWords {...told} />
+    </p>
+  );
+}
+
+function OriginWords(told: Told) {
+  const { title } = told;
+  const { who, name, placed } = wordOf(told);
+  const named = name !== null && <Theirs>{name}</Theirs>;
+  return (
+    <>
       {who === "unknown" && ORIGIN_UNKNOWN}
       {who === "saved" && (
         <>
@@ -159,6 +181,6 @@ function OriginLine({
           {placed && A_CONVERSATION}
         </>
       )}
-    </p>
+    </>
   );
 }

@@ -3,6 +3,7 @@
  * for a search. The store's own choice of a shelf is the map's, and stays as the person left it there.
  */
 import { useEffect, useState } from "react";
+import { useWindowInFront } from "@/hooks/use-in-front";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
@@ -79,9 +80,10 @@ export function useShelfRows(shelf: Exclude<Shelf, "active">, wanted: number): S
 
 const AGAIN_MS = 5_000;
 
-/** The workflows of this device's T3 Code, followed while the sidebar is on screen. */
+/** The workflows of this device's T3 Code, followed while the sidebar is on screen and focused. */
 export function useWorkflows(): { vm: CompanionWorkflowsVm | null; failed: string | null } {
   const connected = useCompanion((s) => s.status?.connected === true);
+  const inFront = useWindowInFront();
   const [vm, setVm] = useState<CompanionWorkflowsVm | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   useEffect(() => {
@@ -89,6 +91,7 @@ export function useWorkflows(): { vm: CompanionWorkflowsVm | null; failed: strin
       setVm(null);
       return;
     }
+    if (!inFront) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let revision: number | undefined;
@@ -118,17 +121,20 @@ export function useWorkflows(): { vm: CompanionWorkflowsVm | null; failed: strin
       live = false;
       clearTimeout(timer);
     };
-  }, [connected]);
+  }, [connected, inFront]);
   return { vm, failed };
 }
 
 const AGE_EVERY_MS = 30_000;
 
 export function useNow(): number {
+  const inFront = useWindowInFront();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (!inFront) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), AGE_EVERY_MS);
     return () => clearInterval(timer);
-  }, []);
+  }, [inFront]);
   return now;
 }

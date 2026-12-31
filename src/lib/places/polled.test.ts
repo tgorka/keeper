@@ -1,6 +1,8 @@
 /** What the map asks by itself, and when it holds its question back. */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { keepQuiet } from "@/lib/quiet";
+import { publishedStore, publishPlace } from "./published";
 import { polled } from "./signals";
 
 const EVERY = 5_000;
@@ -107,4 +109,24 @@ it("starts throttled when mounted while the window is already blurred", async ()
   window.dispatchEvent(new Event("focus"));
   await pass(2_000);
   expect(ask).toHaveBeenCalledTimes(2);
+});
+
+it("publishPlace skips store updates when publishing the same vm reference or removing an absent id", () => {
+  const vm = {
+    id: "companion",
+    title: "Companion",
+  } as unknown as PlaceVm;
+  const listener = vi.fn();
+  const unsub = publishedStore.subscribe(listener);
+  publishPlace("companion", null);
+  expect(listener).not.toHaveBeenCalled();
+  publishPlace("companion", vm);
+  expect(listener).toHaveBeenCalledTimes(1);
+  publishPlace("companion", vm);
+  expect(listener).toHaveBeenCalledTimes(1);
+  publishPlace("companion", null);
+  expect(listener).toHaveBeenCalledTimes(2);
+  publishPlace("companion", null);
+  expect(listener).toHaveBeenCalledTimes(2);
+  unsub();
 });

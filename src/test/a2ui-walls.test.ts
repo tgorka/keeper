@@ -255,8 +255,9 @@ function walled(file: string): boolean {
       /^src\/lib\/stores\/a2ui([^/]*$|\/)/.test(file) ||
       /^src\/hooks\/use-a2ui[^/]*$/.test(file) ||
       /^src\/lib\/ipc\/a2ui[^/]*$/.test(file) ||
-      // The journey's agent slots host agent surfaces outside the renderer (RJ/AD-7).
-      file === "src/components/graph-journey/agent-slot.tsx") &&
+      // The journey's agent slots host agent surfaces outside the renderer (RJ/AD-7), and a place of the map leads to them (D-125).
+      file === "src/components/graph-journey/agent-slot.tsx" ||
+      file === "src/lib/places/agent-surfaces.tsx") &&
     !/\.test\.(ts|tsx)$/.test(file)
   );
 }
@@ -636,6 +637,26 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
       mutated(host, 'import { agentSessionApprovalDecide } from "@/lib/ipc/client";'),
     );
     expect(violations).toHaveLength(1);
+  });
+
+  it("guards what stands on the river's stone: its face, its store and its place (story 2.4)", () => {
+    const seen = [...tree().keys()].filter(walled);
+    for (const file of [
+      "src/components/a2ui/stone-body.tsx",
+      "src/components/a2ui/saved/ask-about-this.tsx",
+      "src/lib/stores/a2ui-stone.ts",
+      "src/lib/places/agent-surfaces.tsx",
+    ]) {
+      expect(seen, file).toContain(file);
+      for (const line of [
+        'import { DraftsPlace } from "@/lib/places/drafts";',
+        'import { approveDraft } from "@/lib/ipc/client";',
+        'const all = () => import("@/components/settings/settings-dialog");',
+        'import { saveDraft } from "@/lib/draft-writes";',
+      ])
+        expect(approvalViolations(mutated(file, line)), `${file}: ${line}`).toHaveLength(1);
+    }
+    expect(seen).not.toContain("src/lib/places/agent-surfaces.test.tsx");
   });
 
   it("guards a module under src/lib/stores/a2ui/, and still not its tests", () => {

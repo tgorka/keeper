@@ -6,6 +6,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
 import { pageFiles } from "@/lib/keeperbook/session/page-files";
+import { ownerNow, principalNow, principalSettled } from "@/lib/keeperbook/session/principal";
+import { isUntold } from "@/lib/stores/a2ui/nodes-owed";
 import {
   everyFolder,
   type FileState,
@@ -21,6 +23,54 @@ import {
   logSaved,
 } from "@/lib/stores/a2ui/saved-states";
 
+/** How soon a folder is not looked after again by itself. */
+const AGAIN_MS = 30_000;
+/** How many folders are looked after at once; the list is read again after them, and the next ones follow. */
+const AT_ONCE = 5;
+const lookedAfter = new Map<string, number>();
+
+/** Test-only: every folder may be looked after at once again. */
+export function forgetFollowUpsForTest(): void {
+  lookedAfter.clear();
+}
+
+/** The folders in which a node is missing that this device owes, or that is the person's own to have. */
+function foldersToFollow(
+  who: string,
+  drives: readonly DriveGroup[],
+): (readonly [DrivePlace, string])[] {
+  const now = performance.now();
+  const found = new Map<string, readonly [DrivePlace, string]>();
+  for (const { place, states, folderArchived } of drives) {
+    if (!place.writable || !place.hasGraph) continue;
+    for (const state of states) {
+      const archived = folderArchived || state.folderArchived === true;
+      if (!state.nodeFollows && !(place.own && !archived && isUntold(state))) continue;
+      const folder = state.path.slice(0, state.path.lastIndexOf("/"));
+      const key = `${who} ${placeKey(place)} ${folder}`;
+      const before = lookedAfter.get(key);
+      const rests = before !== undefined && now - before < AGAIN_MS;
+      if (!rests && found.size < AT_ONCE) found.set(key, [place, folder]);
+    }
+  }
+  for (const key of found.keys()) lookedAfter.set(key, now);
+  return [...found.values()];
+}
+
+/** Makes the nodes that are missing, as an earlier save or a start left them; whether there was one to make. */
+async function followUp(client: CoreClient, drives: readonly DriveGroup[]): Promise<boolean> {
+  const owner = principalSettled() ? ownerNow() : null;
+  if (owner === null || owner.principal === null) return false;
+  const todo = foldersToFollow(owner.principal, drives);
+  if (todo.length === 0) return false;
+  const { panelFollows } = await import("@/lib/stores/a2ui/panel-nodes");
+  if (!owner.still()) return false;
+  await Promise.all(
+    todo.map(([place, folder]) => panelFollows(client, place, folder, [], undefined, owner)),
+  );
+  return owner.still();
+}
+
 export type SavedRow = DeviceState | FileState;
 
 export interface DeviceGroup {
@@ -34,6 +84,10 @@ export interface DriveGroup {
   readonly states: readonly FileState[];
   /** The panel's folder there; `null` where it has none yet. */
   readonly folder: string | null;
+  /** The link of that folder's node: what a conversation is asked about the panel by. */
+  readonly link: string | null;
+  /** Whether the panel's folder node in the graph is no longer active (e.g. archived by the person). */
+  readonly folderArchived: boolean;
   /** Why it could not be read. */
   readonly failed: string | null;
 }
@@ -44,6 +98,8 @@ export interface PanelStates {
   readonly device: DeviceGroup | "failed" | null;
   /** `null` while they are read. */
   readonly drives: readonly DriveGroup[] | null;
+  /** Who was signed in when `drives` was read; `null` while unread or signed out. */
+  readonly drivesBy: string | null;
   /** The drives themselves could not be asked for. */
   readonly drivesFailed: boolean;
   /** How many there are; `null` while that is not known for certain. */
@@ -57,6 +113,7 @@ const NOTHING_YET: PanelStates = {
   panelId: null,
   device: null,
   drives: null,
+  drivesBy: null,
   drivesFailed: false,
   count: null,
 };
@@ -77,13 +134,15 @@ async function driveGroup(
       const folders = await everyFolder(files, place);
       const states = folders.flatMap((folder) => folder.states);
       states.sort((a, b) => (b.at?.getTime() ?? 0) - (a.at?.getTime() ?? 0));
-      return { place, states, folder: null, failed: null };
+      return { place, states, folder: null, link: null, folderArchived: false, failed: null };
     }
     const found = await folderOf(files, place, panelId, title);
-    return { place, states: found?.states ?? [], folder: found?.path ?? null, failed: null };
+    const { states = [], path = null, link = null, folderArchived = false } = found ?? {};
+    return { place, states, folder: path, link, folderArchived, failed: null };
   } catch (error: unknown) {
     logSaved("a2ui.saved_files", error);
-    return { place, states: [], folder: null, failed: whyNotRead(error) };
+    const failed = whyNotRead(error);
+    return { place, states: [], folder: null, link: null, folderArchived: false, failed };
   }
 }
 
@@ -105,17 +164,23 @@ export function usePanelStates(
   revision: number,
 ): PanelStates & { reload: () => Promise<PanelStates> } {
   const [states, setStates] = useState<PanelStates>(NOTHING_YET);
-  // The last reading of each part counts, whichever answers first.
+  // The last reading of each part counts, whichever answers first; nothing runs after unmount.
   const asked = useRef({ device: 0, drives: 0 });
+  const mounted = useRef(false);
+  const surface = useRef(surfaceId);
+  surface.current = surfaceId;
   const name = useRef(title);
   name.current = title;
   const { readDevice, reload } = useMemo(() => {
-    const tell = (part: Partial<PanelStates>) =>
+    const tell = (part: Partial<PanelStates>) => {
+      if (!mounted.current) return;
       setStates((was) => {
         const next = { ...was, ...part };
         return { ...next, count: countOf(next) };
       });
+    };
     const readDevice = async (): Promise<Pick<PanelStates, "panelId" | "device">> => {
+      if (!mounted.current) return { panelId: null, device: null };
       asked.current.device += 1;
       const mine = asked.current.device;
       let read: Pick<PanelStates, "panelId" | "device">;
@@ -126,37 +191,54 @@ export function usePanelStates(
         logSaved("a2ui.kept_list", error);
         read = { panelId: null, device: "failed" };
       }
-      if (mine === asked.current.device) tell(read);
+      if (mounted.current && mine === asked.current.device) tell(read);
       return read;
     };
     const reload = async (): Promise<PanelStates> => {
+      if (!mounted.current) return NOTHING_YET;
+      const who = principalNow();
       asked.current.drives += 1;
       const mine = asked.current.drives;
       const here = await readDevice();
+      if (!mounted.current) return NOTHING_YET;
       let there: Pick<PanelStates, "drives" | "drivesFailed">;
-      try {
-        const client = coreClient();
-        // Without the panel's id no folder can be told for its own.
-        const known = surfaceId === null || here.panelId !== null;
-        const places = known ? await readPlaces(client) : [];
-        const drives = await Promise.all(
-          places.map((place) => driveGroup(client, place, here.panelId, name.current)),
-        );
-        there = { drives, drivesFailed: false };
-      } catch (error: unknown) {
-        logSaved("a2ui.saved_places", error);
-        there = { drives: [], drivesFailed: true };
+      if (who === null) {
+        // Nobody is signed in (or identity mirrors have not settled): read no drives; device states alone stay.
+        there = { drives: [], drivesFailed: false };
+      } else {
+        try {
+          const client = coreClient();
+          // Without the panel's id no folder can be told for its own.
+          const known = surfaceId === null || here.panelId !== null;
+          const places = known ? await readPlaces(client) : [];
+          const drives = await Promise.all(
+            places.map((place) => driveGroup(client, place, here.panelId, name.current)),
+          );
+          there = { drives, drivesFailed: false };
+        } catch (error: unknown) {
+          logSaved("a2ui.saved_places", error);
+          there = { drives: [], drivesFailed: true };
+        }
       }
-      if (mine === asked.current.drives) tell(there);
-      const read = { ...here, ...there };
+      if (mounted.current && mine === asked.current.drives && principalNow() === who) {
+        tell({ ...there, drivesBy: who });
+        if (who !== null) {
+          void followUp(coreClient(), there.drives ?? [])
+            .then((done) => (done && surface.current === surfaceId ? reload() : undefined))
+            .catch((error: unknown) => logSaved("a2ui.nodes", error));
+        }
+      }
+      const read = { ...here, ...there, drivesBy: who };
       return { ...read, count: countOf(read) };
     };
     return { readDevice, reload };
   }, [surfaceId]);
   useEffect(() => {
+    mounted.current = true;
     void reload();
     const mine = asked.current;
     return () => {
+      mounted.current = false;
       mine.device += 1;
       mine.drives += 1;
     };
@@ -186,3 +268,17 @@ export function usePanelStates(
 /** A row's own key: a kept state and a file never share one. */
 export const rowKey = (row: SavedRow): string =>
   row.from === "device" ? `device:${row.id}` : `${placeKey(row.place)}:${row.id}`;
+
+/** Live node link of a drive row from the latest signed-in `states.drives` reading; `null` while absent or signed out. */
+export function rowLink(
+  states: Pick<PanelStates, "drives" | "drivesBy">,
+  row: SavedRow,
+): string | null {
+  if (row.from !== "drive" || states.drives === null || states.drivesBy === null) return null;
+  const key = rowKey(row);
+  for (const group of states.drives) {
+    const found = group.states.find((one) => rowKey(one) === key);
+    if (found !== undefined) return found.link;
+  }
+  return null;
+}

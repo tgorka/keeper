@@ -67,11 +67,24 @@ impl Vad {
     /// # Errors
     /// The model's own, or non-finite probabilities/states from the model.
     pub fn regions(&mut self, samples: &[f32]) -> Result<Vec<Range<usize>>, EngineError> {
+        self.regions_with_count(samples).map(|(regions, _)| regions)
+    }
+
+    /// Sample ranges in `samples` that hold speech, sorted and non-overlapping, and how
+    /// many real samples of them the model itself takes for speech, without pauses and padding.
+    ///
+    /// # Errors
+    /// The model's own, or non-finite probabilities/states from the model.
+    pub(crate) fn regions_with_count(
+        &mut self,
+        samples: &[f32],
+    ) -> Result<(Vec<Range<usize>>, usize), EngineError> {
         if samples.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let probs = self.probabilities(samples)?;
-        regions_from_probs(&probs, samples.len())
+        let spoken = spoken_samples(&probs, samples.len());
+        Ok((regions_from_probs(&probs, samples.len())?, spoken))
     }
 
     fn probabilities(&mut self, samples: &[f32]) -> Result<Vec<f32>, EngineError> {
@@ -183,6 +196,27 @@ pub(crate) fn normalize_regions(regions: &[Range<usize>], max_len: usize) -> Vec
     merged
 }
 
+/// The regions where `speaks` says yes of the sample it is asked about, joined and padded
+/// as the detector's own.
+///
+/// # Errors
+/// None of its own: every answer is a finite probability.
+pub(crate) fn regions_where(
+    total_samples: usize,
+    speaks: impl Fn(usize) -> bool,
+) -> Result<Vec<Range<usize>>, EngineError> {
+    if total_samples == 0 {
+        return Ok(Vec::new());
+    }
+    let probs: Vec<f32> = (0..total_samples.div_ceil(WINDOW))
+        .map(|frame| {
+            let mid = (frame * WINDOW + WINDOW / 2).min(total_samples - 1);
+            f32::from(u8::from(speaks(mid)))
+        })
+        .collect();
+    regions_from_probs(&probs, total_samples)
+}
+
 /// Turns per-frame speech probabilities into sorted, padded, non-overlapping
 /// sample ranges bounded by `total_samples`.
 fn regions_from_probs(
@@ -254,6 +288,21 @@ fn regions_from_probs(
 
     speeches.retain(|r| r.start < r.end);
     Ok(speeches)
+}
+
+/// Actual sample count covered by frames at or above [`THRESHOLD`], counting
+/// only real samples in a partial trailing frame rather than its zero padding.
+fn spoken_samples(probs: &[f32], total_samples: usize) -> usize {
+    probs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| **p >= THRESHOLD)
+        .map(|(idx, _)| {
+            total_samples
+                .saturating_sub(idx.saturating_mul(WINDOW))
+                .min(WINDOW)
+        })
+        .sum()
 }
 
 fn vad_err(error: ort::Error) -> EngineError {
@@ -354,6 +403,27 @@ mod tests {
     }
 
     #[test]
+    fn a_yes_or_no_of_each_sample_gives_regions_joined_and_padded_as_the_detectors() {
+        let talk = |at: usize| {
+            (10 * RATE..12 * RATE).contains(&at) || (13 * RATE..14 * RATE).contains(&at)
+        };
+        let regions = regions_where(60 * RATE, talk).expect("ok");
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        assert!(regions[0].start.abs_diff(10 * RATE - PAD) <= WINDOW);
+        assert!(regions[0].end.abs_diff(14 * RATE + PAD) <= WINDOW);
+        assert!(regions_where(60 * RATE, |_| false).expect("ok").is_empty());
+        assert!(regions_where(0, |_| true).expect("ok").is_empty());
+        for total in [100, 10 * RATE] {
+            let regions = regions_where(total, |at| {
+                assert!(at < total, "queried sample {at} >= {total}");
+                true
+            })
+            .expect("ok");
+            assert_eq!(regions, vec![0..total]);
+        }
+    }
+
+    #[test]
     fn regions_are_clamped_to_exact_sample_length() {
         let probs = vec![0.9_f32; 10];
         let total = 9 * WINDOW + 123;
@@ -369,5 +439,23 @@ mod tests {
             500,
         );
         assert_eq!(out, vec![100..300, 400..500]);
+    }
+
+    #[test]
+    fn spoken_samples_counts_exact_partial_final_frame() {
+        // 2,880,001 samples = 5,625 full 512-sample frames + 1 trailing 1-sample frame.
+        // 56 full positive frames (28,672) + the 1-sample final frame = 28,673 (< 1%),
+        // whereas multiplying frame count by 512 would overcount to 29,184 (> 1%).
+        let total: usize = 2_880_001;
+        let frames = total.div_ceil(WINDOW);
+        let mut probs = vec![0.0_f32; frames];
+        probs[..56].fill(0.9);
+        probs[frames - 1] = 0.9;
+        let spoken = spoken_samples(&probs, total);
+        assert_eq!(spoken, 56 * WINDOW + 1);
+        assert!(spoken * 100 < total);
+
+        assert_eq!(spoken_samples(&[], 0), 0);
+        assert_eq!(spoken_samples(&[0.9, 0.9], WINDOW + 7), WINDOW + 7);
     }
 }

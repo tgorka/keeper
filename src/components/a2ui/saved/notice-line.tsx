@@ -1,6 +1,7 @@
 /** What was just done with a panel's states, said once, with the way back where there is one (D-125). */
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { principalNow } from "@/lib/keeperbook/session/principal";
 import { cn } from "@/lib/utils";
 import { type Gate, HELD, resting } from "./gate";
 import type { Notice } from "./panel-bar";
@@ -14,6 +15,7 @@ export type Say = (notice: Notice | null) => void;
  */
 export function useNotice(stands = true): readonly [Notice | null, Say] {
   const [notice, setNotice] = useState<Notice | null>(null);
+  const who = useRef(principalNow());
   const there = useRef(false);
   useLayoutEffect(() => {
     there.current = stands;
@@ -22,6 +24,8 @@ export function useNotice(stands = true): readonly [Notice | null, Say] {
     };
   }, [stands]);
   const say = useCallback<Say>((next) => {
+    // Never escalate a prior person's late notice to a window toast after a principal switch.
+    if (principalNow() !== who.current) return;
     if (there.current) setNotice(next);
     else if (next !== null) void sayOver(next);
   }, []);

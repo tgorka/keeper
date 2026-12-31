@@ -23,7 +23,9 @@ use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 use crate::local::Probes;
-use crate::writeback::{Hook, WriteBack, WriteBackProblem};
+use crate::writeback::{unmarkable_disk_warning, Hook, WriteBack, WriteBackProblem};
+#[cfg(unix)]
+use crate::writeback::{UNLISTABLE_SENTENCE, UNMARKABLE_DISK_SENTENCE};
 use crate::{Change, Files, FilesError, Layout, Target};
 
 mod held;
@@ -2713,4 +2715,253 @@ fn plan_and_conflict_copy_fail_closed_when_list_is_partial_or_revoked() {
         dev.files.plan_conflict_copy_among(&pending, None, &[]),
         Err(FilesError::NoFileList(_))
     ));
+}
+
+#[cfg(unix)]
+struct SeamWarnCapture(Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+#[cfg(unix)]
+struct SeamFieldVisitor(String);
+
+#[cfg(unix)]
+impl tracing::field::Visit for SeamFieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={value}", field.name());
+    }
+}
+
+#[cfg(unix)]
+impl tracing::Subscriber for SeamWarnCapture {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = SeamFieldVisitor(String::new());
+        event.record(&mut visitor);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((*event.metadata().level(), visitor.0));
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[cfg(unix)]
+struct RestoreMode(PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Story 0.8 (E00-REQ-16): a disk keeper cannot mark (e.g. a read-only stick
+/// root) is named on the drive card and logged once, holds deletions while
+/// changed files still upload, and once markable clears the warning and sends
+/// the held deletion.
+#[cfg(unix)]
+#[test]
+fn an_unmarkable_disk_is_named_logged_holds_deletions_sends_edits_and_recovers() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let disk = TempDir::new().expect("disk");
+    let _restore_disk = RestoreMode(disk.path().to_path_buf());
+    let folder = disk.path().join("Drive");
+    let mut dev = device(&world, &folder);
+    dev.files.seam.mount_root = Some(disk.path().to_path_buf());
+    fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o555)).expect("read-only");
+    let (a, b) = two_files(&world, &dev);
+    let events = world.server.events().len();
+
+    fs::remove_file(folder.join("a.txt")).expect("a deleted");
+    fs::write(folder.join("b.txt"), b"edited while read-only root").expect("b edited");
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(SeamWarnCapture(Arc::clone(&captured)));
+
+    let mut wb = wb();
+    for _ in 0..3 {
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    let card_while_unmarkable = wb.card(DRIVE).expect("card");
+    let expected_warning = unmarkable_disk_warning(disk.path());
+    let disk_str = disk.path().display().to_string();
+    let warns_during: Vec<String> = captured
+        .lock()
+        .expect("logs")
+        .iter()
+        .filter(|(level, line)| {
+            *level == tracing::Level::WARN && line.contains("disk could not be marked")
+        })
+        .map(|(_, line)| line.clone())
+        .collect();
+
+    // Restore permissions before assertions so TempDir always cleans up.
+    fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o755)).expect("restore");
+
+    assert_eq!(
+        card_while_unmarkable.warning.as_deref(),
+        Some(expected_warning.as_str()),
+        "drive card must name the unmarkable disk and explain held deletions"
+    );
+    assert!(
+        expected_warning.contains(&disk_str) && expected_warning.contains(UNMARKABLE_DISK_SENTENCE)
+    );
+    assert_eq!(
+        warns_during.len(),
+        1,
+        "unmarkable disk warning must log once across steady passes, got: {warns_during:?}"
+    );
+    assert!(
+        warns_during[0].contains(&format!("drive={DRIVE}"))
+            && warns_during[0].contains(&format!("disk={disk_str}"))
+            && warns_during[0].contains("deletions are held"),
+        "unexpected warn payload: {}",
+        warns_during[0]
+    );
+    assert!(
+        world.destructive_since(events).is_empty(),
+        "deletions must stay held while the disk cannot be marked"
+    );
+    assert!(world.live(&a), "a.txt stays live while disk is unmarkable");
+    assert_eq!(
+        world.server.entry(&b).expect("b").content_id.as_deref(),
+        Some(cid(b"edited while read-only root").as_str()),
+        "changed files still upload while the disk cannot be marked"
+    );
+
+    // Once the disk can be marked again, the warning clears and the held deletion goes.
+    for _ in 0..3 {
+        let _ = dev.files.write_back(&mut wb).expect("recovery pass");
+    }
+    assert_eq!(wb.card(DRIVE).expect("card").warning, None);
+    assert!(
+        dev.files
+            .local_store()
+            .volume(DRIVE)
+            .expect("volume")
+            .is_some(),
+        "volume is now marked"
+    );
+    assert!(
+        !world.live(&a),
+        "held deletion is sent once the disk is marked"
+    );
+}
+
+/// Story 0.8 (E00-REQ-16): when a drive has BOTH an unmarkable disk and an
+/// unlistable subfolder, the card names each, holds a deletion beside them,
+/// clears the subfolder line once it can be read, and sends the deletion once
+/// the disk can be marked too.
+#[cfg(unix)]
+#[test]
+fn an_unlistable_subfolder_and_unmarkable_disk_are_both_named_until_each_recovers() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let disk = TempDir::new().expect("disk");
+    let _restore_disk = RestoreMode(disk.path().to_path_buf());
+    let folder = disk.path().join("Drive");
+    let mut dev = device(&world, &folder);
+    dev.files.seam.mount_root = Some(disk.path().to_path_buf());
+    fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o555)).expect("read-only");
+    let (a, _) = two_files(&world, &dev);
+    let locked = folder.join("Private");
+    let _restore_locked = RestoreMode(locked.clone());
+    fs::create_dir(&locked).expect("private");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+    fs::remove_file(folder.join("a.txt")).expect("delete a");
+
+    let mut wb = wb();
+    let _ = dev.files.write_back(&mut wb).expect("both blocked");
+    let both_card = wb.card(DRIVE).expect("both card");
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock folder");
+    let _ = dev.files.write_back(&mut wb).expect("disk still blocked");
+    let disk_only_card = wb.card(DRIVE).expect("disk only card");
+    let still_live_while_unmarkable = world.live(&a);
+
+    fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o755)).expect("restore disk");
+    for _ in 0..3 {
+        let _ = dev.files.write_back(&mut wb).expect("all clear");
+    }
+    let clear_card = wb.card(DRIVE).expect("clear card");
+
+    assert_eq!(
+        both_card.warning.as_deref(),
+        Some(unmarkable_disk_warning(disk.path()).as_str())
+    );
+    let private_line = both_card
+        .problems
+        .iter()
+        .find(|line| line.path == "Private")
+        .expect("Private must be named alongside the unmarkable disk");
+    assert_eq!(private_line.problem, WriteBackProblem::Unlistable);
+    assert_eq!(private_line.sentence, UNLISTABLE_SENTENCE);
+
+    assert!(
+        disk_only_card.problems.is_empty(),
+        "Private clears once readable"
+    );
+    assert_eq!(
+        disk_only_card.warning.as_deref(),
+        Some(unmarkable_disk_warning(disk.path()).as_str()),
+        "unmarkable disk warning stays until markable"
+    );
+    assert!(
+        still_live_while_unmarkable,
+        "deletion stays held while disk is still unmarkable"
+    );
+
+    assert_eq!(clear_card.warning, None);
+    assert!(clear_card.problems.is_empty());
+    assert!(!world.live(&a), "deletion is sent once both recover");
+}
+
+/// An unreadable/corrupt volume marker on the disk also marks the volume
+/// unproven, names the disk on the card, holds deletions, and recovers once
+/// a valid marker can be written.
+#[test]
+fn an_unreadable_volume_marker_is_named_on_the_card_and_recovers() {
+    let world = World::new();
+    let disk = TempDir::new().expect("disk");
+    let folder = disk.path().join("Drive");
+    let mut dev = device(&world, &folder);
+    dev.files.seam.mount_root = Some(disk.path().to_path_buf());
+    let marker_file = keeper_folder::volume::marker_path(disk.path());
+    fs::create_dir_all(marker_file.parent().expect("marker dir")).expect("dir");
+    fs::write(&marker_file, b"{corrupt").expect("corrupt marker");
+
+    let (a, _) = two_files(&world, &dev);
+    fs::remove_file(folder.join("a.txt")).expect("delete a");
+    let mut wb = wb();
+    let _ = dev.files.write_back(&mut wb).expect("pass");
+    let card = wb.card(DRIVE).expect("card");
+    assert_eq!(
+        card.warning.as_deref(),
+        Some(unmarkable_disk_warning(disk.path()).as_str())
+    );
+    assert!(
+        world.live(&a),
+        "deletion held while volume marker is unreadable"
+    );
+
+    fs::remove_file(&marker_file).expect("clear corrupt marker");
+    for _ in 0..3 {
+        let _ = dev.files.write_back(&mut wb).expect("recovery");
+    }
+    assert_eq!(wb.card(DRIVE).expect("card").warning, None);
+    assert!(!world.live(&a), "deletion sent once volume marker succeeds");
 }

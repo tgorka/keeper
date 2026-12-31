@@ -12,6 +12,7 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { isWindowInFront, onWindowInFront } from "@/hooks/use-in-front";
 import { type Conversation, conversationKey } from "@/lib/conversation-key";
 import {
   type CoreCallId,
@@ -24,8 +25,10 @@ import { logFailure } from "@/lib/failure";
 import { wireSettingsGet } from "@/lib/ipc/client";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
+import type { LinkedMachineVm } from "@/lib/ipc/gen/LinkedMachineVm";
 import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
+import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 import { isIpcError } from "@/lib/panel-kinds";
 import { environmentOfProject } from "@/lib/places/conversation-ref";
@@ -110,11 +113,141 @@ export function companionLocalEnvironment(): string | null {
   return null;
 }
 
+/** Field-by-field status comparison so unchanged status polls do not churn React subscribers. */
+function sameStatus(a: CompanionStatusVm | null, b: CompanionStatusVm): boolean {
+  return (
+    a !== null &&
+    a.available === b.available &&
+    a.enabled === b.enabled &&
+    a.found === b.found &&
+    a.version === b.version &&
+    a.connected === b.connected &&
+    a.history === b.history &&
+    a.reason === b.reason &&
+    a.sentence === b.sentence
+  );
+}
+
+function sameMachine(a: LinkedMachineVm, b: LinkedMachineVm): boolean {
+  return (
+    a.environmentId === b.environmentId &&
+    a.label === b.label &&
+    a.state === b.state &&
+    a.heardAtMs === b.heardAtMs &&
+    a.complete === b.complete &&
+    a.sentence === b.sentence
+  );
+}
+
+function sameThreadRow(a: ThreadRowVm, b: ThreadRowVm): boolean {
+  if (
+    a.id !== b.id ||
+    a.updatedAtMs !== b.updatedAtMs ||
+    a.state !== b.state ||
+    a.working !== b.working ||
+    a.subagents !== b.subagents ||
+    a.title !== b.title ||
+    a.needs !== b.needs ||
+    a.pinned !== b.pinned ||
+    a.pinOrderKey !== b.pinOrderKey ||
+    a.snoozedUntilMs !== b.snoozedUntilMs ||
+    a.model !== b.model ||
+    a.saved !== b.saved ||
+    a.error !== b.error
+  ) {
+    return false;
+  }
+  if (
+    a.machine.environmentId !== b.machine.environmentId ||
+    a.machine.label !== b.machine.label ||
+    a.machine.here !== b.machine.here ||
+    a.machine.oldMs !== b.machine.oldMs
+  ) {
+    return false;
+  }
+  if (
+    a.project.id !== b.project.id ||
+    a.project.key !== b.project.key ||
+    a.project.title !== b.project.title ||
+    a.project.folder !== b.project.folder ||
+    a.project.pinnedAtMs !== b.project.pinnedAtMs
+  ) {
+    return false;
+  }
+  if (
+    (a.group === null) !== (b.group === null) ||
+    (a.group !== null &&
+      b.group !== null &&
+      (a.group.id !== b.group.id || a.group.name !== b.group.name))
+  ) {
+    return false;
+  }
+  if (a.tags.length !== b.tags.length) return false;
+  for (let i = 0; i < a.tags.length; i += 1) {
+    if (a.tags[i] !== b.tags[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Reconcile a newly fetched page against `prev`, reusing unchanged `ThreadRowVm` references and
+ * returning `prev` unchanged when every page metadata field and row is identical.
+ */
+function reconcilePage(prev: ThreadsPageVm | null, next: ThreadsPageVm): ThreadsPageVm {
+  if (prev === null) return next;
+  const byKey = new Map<string, ThreadRowVm>();
+  for (const row of prev.rows) byKey.set(conversationKey(row), row);
+  let rowsSame = prev.rows.length === next.rows.length;
+  const rows: ThreadRowVm[] = new Array(next.rows.length);
+  for (let i = 0; i < next.rows.length; i += 1) {
+    const incoming = next.rows[i];
+    const prior = byKey.get(conversationKey(incoming));
+    const kept = prior !== undefined && sameThreadRow(prior, incoming) ? prior : incoming;
+    rows[i] = kept;
+    if (rowsSame && kept !== prev.rows[i]) rowsSame = false;
+  }
+  const metaSame =
+    prev.revision === next.revision &&
+    prev.drivesRevision === next.drivesRevision &&
+    prev.environmentId === next.environmentId &&
+    prev.nextCursor === next.nextCursor &&
+    prev.asOfMs === next.asOfMs &&
+    prev.live === next.live &&
+    prev.counts.active === next.counts.active &&
+    prev.counts.settled === next.counts.settled &&
+    prev.counts.archived === next.counts.archived &&
+    prev.others.access === next.others.access &&
+    prev.others.sentence === next.others.sentence &&
+    prev.machines.length === next.machines.length &&
+    prev.machines.every((machine, idx) => sameMachine(machine, next.machines[idx]));
+  if (metaSame && rowsSame) return prev;
+  return { ...next, rows };
+}
+
 /** Rises whenever what was read is forgotten: an answer to an older question is then dropped. */
 let epoch = 0;
+/** Rises on background blur or a fresh `readActive()` so superseded long polls cannot paginate or overwrite newer state. */
+let waitGen = 0;
+/** Rises on background blur so a fresh foreground return never joins a pre-blur `looking` snapshot. */
+let lookGen = 0;
+/** Rises when Settings supplies authoritative status so older in-flight `companion.status` replies cannot overwrite it. */
+let statusGen = 0;
 let statusAtMs = 0;
+/** Earliest time the periodic status poll may retry (separates outage backoff from `statusAtMs`). */
+let statusNextAttemptAtMs = 0;
+let statusFailures = 0;
 /** When the active shelf was last heard of: a page's own time is that of its last change. */
 let heardAtMs = 0;
+/** Coalesced in-flight `companion.status` read. */
+let readingStatus: Promise<void> | null = null;
+/**
+ * Whether the window went to the background while watched, surviving even if the last watcher
+ * unsubscribed on blur (e.g. map-only `CompanionPlace` via `useSeen`) so the next foreground watch
+ * always refreshes both active and selected non-active shelves.
+ */
+let needsForegroundRefresh = false;
+
+const statusDueAtMs = () => Math.max(statusAtMs + STATUS_EVERY_MS, statusNextAttemptAtMs);
 
 /** The switch as it now stands. Off, what was read of the companion is forgotten here too. */
 export function companionSwitched(on: boolean): void {
@@ -123,10 +256,21 @@ export function companionSwitched(on: boolean): void {
     return;
   }
   epoch += 1;
+  waitGen += 1;
+  lookGen += 1;
+  statusGen += 1;
   statusAtMs = 0;
+  statusNextAttemptAtMs = 0;
+  statusFailures = 0;
   activeWanted = 0;
   looking = null;
+  lookingGen = 0;
+  readingStatus = null;
   waiting = null;
+  waitingApplied = null;
+  waitingRevision = null;
+  needsForegroundRefresh = false;
+  watcherSuspend?.(false);
   const { settingsSeq } = companionStore.getState();
   companionStore.setState({ on, settingsSeq: settingsSeq + 1, ...NOTHING });
 }
@@ -137,10 +281,15 @@ export function companionSaid(status: CompanionStatusVm): void {
     companionSwitched(false);
     return;
   }
+  statusGen += 1;
+  readingStatus = null;
+  statusFailures = 0;
   const { status: had, told } = companionStore.getState();
   statusAtMs = Date.now();
+  statusNextAttemptAtMs = statusAtMs + STATUS_EVERY_MS;
   const connected = status.connected && had?.connected !== true;
   companionStore.setState({ on: true, status, told: connected ? told + 1 : told });
+  watcherRescheduleStatus?.();
 }
 
 /**
@@ -152,8 +301,12 @@ export function companionSettingsSaid(settings: CompanionSettingsVm): void {
     companionSwitched(false);
     return;
   }
+  statusGen += 1;
+  readingStatus = null;
+  statusFailures = 0;
   const { status: had, told, settingsSeq } = companionStore.getState();
   statusAtMs = Date.now();
+  statusNextAttemptAtMs = statusAtMs + STATUS_EVERY_MS;
   const connected = settings.status.connected && had?.connected !== true;
   companionStore.setState({
     on: true,
@@ -162,6 +315,7 @@ export function companionSettingsSaid(settings: CompanionSettingsVm): void {
     settingsSeq: settingsSeq + 1,
     told: connected ? told + 1 : told,
   });
+  watcherRescheduleStatus?.();
 }
 
 /** Tell open chats that keeping choices changed so they refresh who can read the conversation. */
@@ -177,12 +331,15 @@ export function notifyCompanionKeepingChanged(): void {
 async function ask<K extends CoreCallId>(
   operation: K,
   input: CoreInput<K>,
+  isCurrent?: () => boolean,
 ): Promise<CoreOutput<K>> {
   const asked = epoch;
   try {
     return await coreClient().call(operation, input);
   } catch (raw: unknown) {
-    if (asked === epoch && isCoreError(raw) && raw.reason === "off") companionSwitched(false);
+    if (asked === epoch && (isCurrent?.() ?? true) && isCoreError(raw) && raw.reason === "off") {
+      companionSwitched(false);
+    }
     throw raw;
   }
 }
@@ -203,19 +360,41 @@ async function readSwitch(): Promise<boolean> {
   return companionStore.getState().on === true;
 }
 
-export async function readCompanionStatus(): Promise<void> {
-  if (companionStore.getState().on !== true) return;
+export function readCompanionStatus(): Promise<void> {
+  if (companionStore.getState().on !== true) return Promise.resolve();
+  if (readingStatus !== null) return readingStatus;
   const asked = epoch;
-  try {
-    const status = await ask("companion.status", {});
-    if (asked !== epoch) return;
-    statusAtMs = Date.now();
-    if (status.enabled) companionStore.setState({ status });
-    else companionSwitched(false);
-  } catch (raw: unknown) {
-    // What it said last stands.
-    logFailure("companion.status")(raw);
-  }
+  const askedStatus = statusGen;
+  const run = (async () => {
+    try {
+      const status = await ask("companion.status", {}, () => askedStatus === statusGen);
+      if (asked !== epoch || askedStatus !== statusGen) return;
+      statusFailures = 0;
+      statusAtMs = Date.now();
+      statusNextAttemptAtMs = statusAtMs + STATUS_EVERY_MS;
+      if (!status.enabled) {
+        companionSwitched(false);
+        return;
+      }
+      if (!sameStatus(companionStore.getState().status, status)) {
+        companionStore.setState({ status });
+      }
+      watcherRescheduleStatus?.();
+    } catch (raw: unknown) {
+      // What it said last stands, but back off retries so an outage cannot spin a 0 ms timer loop.
+      logFailure("companion.status")(raw);
+      if (asked === epoch && askedStatus === statusGen) {
+        const delay = AGAIN_MS[Math.min(statusFailures, AGAIN_MS.length - 1)];
+        statusFailures += 1;
+        statusNextAttemptAtMs = Date.now() + delay;
+        watcherRescheduleStatus?.();
+      }
+    }
+  })().finally(() => {
+    if (readingStatus === run) readingStatus = null;
+  });
+  readingStatus = run;
+  return run;
 }
 
 const NOT_READ = "These conversations could not be read.";
@@ -237,12 +416,16 @@ async function gathered(
   let failed: string | null = null;
   while (last.nextCursor !== null && rows.length < wanted && failed === null && current()) {
     try {
-      last = await ask("companion.threads", {
-        shelf,
-        cursor: last.nextCursor,
-        limit: Math.min(PAGE_MOST, wanted - rows.length),
-        ...everywhere(shelf),
-      });
+      last = await ask(
+        "companion.threads",
+        {
+          shelf,
+          cursor: last.nextCursor,
+          limit: Math.min(PAGE_MOST, wanted - rows.length),
+          ...everywhere(shelf),
+        },
+        current,
+      );
     } catch (raw: unknown) {
       logFailure("companion.page")(raw);
       failed = syncErrorMessage(raw, NOT_READ);
@@ -265,12 +448,16 @@ const archivedIn = (page: ThreadsPageVm, shelf: Shelf): Partial<CompanionState> 
 /** The active shelf is asked for with every machine's; the others are this device's alone. */
 const everywhere = (shelf: Shelf) => (shelf === "active" ? { machines: true } : {});
 
-const first = (shelf: Shelf, wanted: number) =>
-  ask("companion.threads", {
-    shelf,
-    limit: Math.min(PAGE_MOST, wanted),
-    ...everywhere(shelf),
-  });
+const first = (shelf: Shelf, wanted: number, isCurrent?: () => boolean) =>
+  ask(
+    "companion.threads",
+    {
+      shelf,
+      limit: Math.min(PAGE_MOST, wanted),
+      ...everywhere(shelf),
+    },
+    isCurrent,
+  );
 
 /** How many of the active ones the list beside the companion asked for, whatever shelf the map is on. */
 let activeWanted = 0;
@@ -284,15 +471,28 @@ let activeShown = 0;
  * page is as old as its question, but one that was waited for is as new as its answer: an open wait
  * holds nothing back, and takes nothing back that was read meanwhile.
  */
-async function keepActive(page: Promise<ThreadsPageVm>, waited = false): Promise<string | null> {
+async function keepActive(
+  page: Promise<ThreadsPageVm>,
+  waited = false,
+  stillWanted?: () => boolean,
+  preTurn?: number,
+): Promise<string | null> {
   const asked = epoch;
   const take = () => {
     activeTurn += 1;
     return activeTurn;
   };
   const shownBefore = activeShown;
-  const before = waited ? 0 : take();
-  const answer = await page;
+  const before = waited ? 0 : (preTurn ?? take());
+  let answer: ThreadsPageVm;
+  try {
+    answer = await page;
+  } catch (raw: unknown) {
+    // A superseded wait (replaced by a fresh foreground readActive() or background blur) must
+    // never propagate its rejection and mark fresh active state as lost.
+    if (asked !== epoch || (stillWanted !== undefined && !stillWanted())) return null;
+    throw raw;
+  }
   const turn = waited ? take() : before;
   const overtaken =
     waited &&
@@ -300,8 +500,10 @@ async function keepActive(page: Promise<ThreadsPageVm>, waited = false): Promise
     answer.revision < (companionStore.getState().active?.revision ?? 0);
   const atMs = Date.now();
   const { shelf, wanted } = companionStore.getState();
-  // A later answer may have come first.
-  const current = () => asked === epoch && !overtaken && turn > activeShown;
+  // A later answer may have come first, or a background blur / foreground refresh superseded this wait.
+  const current = () =>
+    asked === epoch && !overtaken && turn > activeShown && (stillWanted?.() ?? true);
+  if (!current()) return null;
   const { page: active, failed } = await gathered(
     answer,
     "active",
@@ -312,12 +514,32 @@ async function keepActive(page: Promise<ThreadsPageVm>, waited = false): Promise
   if (current()) {
     activeShown = turn;
     heardAtMs = atMs;
-    companionStore.setState({ active, ...archivedIn(active, "active") });
+    const prev = companionStore.getState();
+    const reconciled = reconcilePage(prev.active, active);
+    const archivedPatch = archivedIn(reconciled, "active");
+    const archivedChanged =
+      archivedPatch.archived !== undefined && archivedPatch.archived !== prev.archived;
+    if (reconciled !== prev.active || archivedChanged) {
+      companionStore.setState({ active: reconciled, ...archivedPatch });
+    }
   }
   return failed;
 }
 
-const readActive = () => keepActive(first("active", PAGE_MOST));
+const readActive = () => {
+  // Supersede any older open wait or earlier foreground snapshot, and bind this read to its own
+  // turn so a rejection arriving after a newer `companion.next` succeeded cannot disable the
+  // companion or mark fresh active state lost.
+  waitGen += 1;
+  const myGen = waitGen;
+  activeTurn += 1;
+  const myTurn = activeTurn;
+  const activeCurrent = () => myGen === waitGen && myTurn > activeShown;
+  waiting = null;
+  waitingApplied = null;
+  waitingRevision = null;
+  return keepActive(first("active", PAGE_MOST, activeCurrent), false, activeCurrent, myTurn);
+};
 
 /** The active shelf could not be read: the last list stays, and is not known to be how things are. */
 function activeLost(): void {
@@ -338,9 +560,27 @@ async function readOther(): Promise<void> {
   const current = () =>
     asked === epoch && turn === otherTurn && companionStore.getState().shelf === shelf;
   try {
-    const { page, failed } = await gathered(await first(shelf, wanted), shelf, wanted, current);
+    const { page, failed } = await gathered(
+      await first(shelf, wanted, current),
+      shelf,
+      wanted,
+      current,
+    );
     if (current()) {
-      companionStore.setState({ other: { shelf, page, failed }, ...archivedIn(page, shelf) });
+      const prev = companionStore.getState();
+      const prevOther = prev.other?.shelf === shelf ? prev.other : null;
+      const reconciled = reconcilePage(prevOther?.page ?? null, page);
+      const archivedPatch = archivedIn(reconciled, shelf);
+      const archivedChanged =
+        archivedPatch.archived !== undefined && archivedPatch.archived !== prev.archived;
+      if (
+        prevOther === null ||
+        reconciled !== prevOther.page ||
+        prevOther.failed !== failed ||
+        archivedChanged
+      ) {
+        companionStore.setState({ other: { shelf, page: reconciled, failed }, ...archivedPatch });
+      }
     }
   } catch (raw: unknown) {
     logFailure("companion.shelf")(raw);
@@ -362,19 +602,27 @@ async function readAgain(): Promise<void> {
 }
 
 let looking: Promise<void> | null = null;
+let lookingGen = 0;
 
 /**
  * What the companion is now: its switch and, while that is on, its own word and its conversations.
- * Whether there is a place at all follows from it. Asked while it is being read, it is one read.
+ * Whether there is a place at all follows from it. Asked while it is being read in the same
+ * foreground generation, it is one read; after a background blur (`lookGen` advanced), a fresh
+ * snapshot is started rather than joining the older pre-blur read.
  */
 export function lookAtCompanion(): Promise<void> {
-  if (looking === null) {
+  if (looking === null || lookingGen !== lookGen) {
+    const myLookGen = lookGen;
     const look = (async () => {
-      if (await readSwitch()) await Promise.all([readCompanionStatus(), readAgain()]);
+      if (await readSwitch()) {
+        if (myLookGen === lookGen && isWindowInFront()) needsForegroundRefresh = false;
+        await Promise.all([readCompanionStatus(), readAgain()]);
+      }
     })().finally(() => {
       if (looking === look) looking = null;
     });
     looking = look;
+    lookingGen = myLookGen;
   }
   return looking;
 }
@@ -383,6 +631,10 @@ export function lookAtCompanion(): Promise<void> {
 
 /** The one wait at a time: whoever looks again while it goes on hears the same answer. */
 let waiting: Promise<ThreadsPageVm> | null = null;
+/** Shared application (`keepActive`) of the open wait so pagination and store updates run once. */
+let waitingApplied: Promise<string | null> | null = null;
+/** Revision that `waiting` is waiting on, so a newer foreground refresh never reuses an old wait. */
+let waitingRevision: number | null = null;
 
 /**
  * Read the active shelf once it changed, or as it is when nothing did for a while; as it is at once where
@@ -391,40 +643,123 @@ let waiting: Promise<ThreadsPageVm> | null = null;
 function nextActive(failed: boolean): Promise<string | null> {
   const revision = companionStore.getState().active?.revision;
   if (revision === undefined || failed) return readActive();
-  if (waiting === null) {
-    const wait = ask("companion.next", {
-      revision,
-      shelf: "active",
-      limit: PAGE_MOST,
-      ...everywhere("active"),
-    }).finally(() => {
-      if (waiting === wait) waiting = null;
+  if (waiting === null || waitingApplied === null || waitingRevision !== revision) {
+    const myWaitGen = waitGen;
+    const waitCurrent = () => myWaitGen === waitGen && isWindowInFront();
+    const wait = ask(
+      "companion.next",
+      {
+        revision,
+        shelf: "active",
+        limit: PAGE_MOST,
+        ...everywhere("active"),
+      },
+      waitCurrent,
+    ).finally(() => {
+      if (waiting === wait) {
+        waiting = null;
+        waitingRevision = null;
+      }
     });
     waiting = wait;
+    waitingRevision = revision;
+    const applied = keepActive(wait, true, waitCurrent).finally(() => {
+      if (waitingApplied === applied) waitingApplied = null;
+    });
+    waitingApplied = applied;
   }
-  return keepActive(waiting, true);
+  return waitingApplied;
 }
 
-/**
- * Follow the companion until the answer is called. One long poll at a time; the chosen shelf is read
- * again when the list moved, and the companion's own word when it is old or something failed.
- */
-export function watchCompanion(): () => void {
-  let watched = true;
+/** Single-owner ref-counted watcher for this window. */
+let watcherCount = 0;
+let watcherStop: (() => void) | null = null;
+let watcherKick: ((refreshFirst: boolean) => void) | null = null;
+let watcherSuspend: ((backgrounded: boolean) => void) | null = null;
+let watcherRescheduleStatus: (() => void) | null = null;
+
+function startWatcher(): () => void {
+  let alive = true;
+  let runnerGen = 0;
+  let loopActive = false;
   let wake = () => {};
+  let statusTimer: ReturnType<typeof setTimeout> | null = null;
+  let wasInFront = isWindowInFront();
+
+  const clearStatusTimer = () => {
+    if (statusTimer !== null) {
+      clearTimeout(statusTimer);
+      statusTimer = null;
+    }
+  };
+
+  const armStatusTimer = () => {
+    clearStatusTimer();
+    if (!alive || !loopActive || !isWindowInFront() || companionStore.getState().on !== true)
+      return;
+    const remaining = Math.max(0, statusDueAtMs() - Date.now());
+    statusTimer = setTimeout(() => {
+      statusTimer = null;
+      if (!alive || !loopActive || !isWindowInFront() || companionStore.getState().on !== true) {
+        return;
+      }
+      if (Date.now() >= statusDueAtMs()) {
+        void readCompanionStatus().finally(() => armStatusTimer());
+      } else {
+        armStatusTimer();
+      }
+    }, remaining);
+  };
+
+  const cancelSleep = () => {
+    const fn = wake;
+    wake = () => {};
+    fn();
+  };
+
+  const suspend = (backgrounded: boolean) => {
+    runnerGen += 1;
+    loopActive = false;
+    cancelSleep();
+    clearStatusTimer();
+    if (backgrounded) {
+      needsForegroundRefresh = true;
+      lookGen += 1;
+      waitGen += 1;
+      otherTurn += 1;
+      statusGen += 1;
+      readingStatus = null;
+      waiting = null;
+      waitingApplied = null;
+      waitingRevision = null;
+    }
+  };
+
   const rest = (ms: number) =>
     new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, ms);
+      const timer = setTimeout(() => {
+        wake = () => {};
+        resolve();
+      }, ms);
       wake = () => {
         clearTimeout(timer);
         resolve();
       };
     });
-  const follow = async () => {
+
+  const run = async (gen: number, refreshFirst: boolean) => {
     let failures = 0;
-    await looking;
-    const follows = () => watched && companionStore.getState().on === true;
-    if (follows() && Date.now() - statusAtMs > STATUS_EVERY_MS) void readCompanionStatus();
+    const follows = () =>
+      alive && gen === runnerGen && companionStore.getState().on === true && isWindowInFront();
+
+    if (refreshFirst && follows()) {
+      await lookAtCompanion();
+    } else {
+      await looking;
+    }
+    if (!follows()) return;
+    if (Date.now() >= statusDueAtMs()) void readCompanionStatus();
+    armStatusTimer();
     while (follows()) {
       const before = companionStore.getState().active;
       let failed = false;
@@ -433,6 +768,7 @@ export function watchCompanion(): () => void {
       } catch (raw: unknown) {
         // Switched off meanwhile: there is nothing to say of it, and nothing more to ask.
         if (companionStore.getState().on !== true) return;
+        if (!follows()) return;
         failed = true;
         if (failures === 0) logFailure("companion.next")(raw);
         activeLost();
@@ -444,17 +780,88 @@ export function watchCompanion(): () => void {
       if (moved) await readOther();
       if (!follows()) return;
       const turned = active !== null && active.live !== before?.live;
-      if (failed || turned || moved || Date.now() - statusAtMs > STATUS_EVERY_MS) {
+      // Plain `moved` (busy agents streaming updates) does not warrant re-reading `companion.status`
+      // on every tick; the foreground status timer enforces `STATUS_EVERY_MS` (with backoff on
+      // failure) while `failed || turned` refreshes status immediately.
+      if (failed || turned || Date.now() >= statusDueAtMs()) {
         await readCompanionStatus();
       }
       if (!follows()) return;
       await rest(failed ? AGAIN_MS[Math.min(failures, AGAIN_MS.length) - 1] : BETWEEN_MS);
     }
   };
-  void follow();
+
+  const kick = (refreshFirst: boolean) => {
+    if (!alive || !isWindowInFront() || companionStore.getState().on !== true) return;
+    const shouldRefresh = refreshFirst || needsForegroundRefresh;
+    if (!shouldRefresh && loopActive) return;
+    const nextGen = ++runnerGen;
+    cancelSleep();
+    clearStatusTimer();
+    loopActive = true;
+    void run(nextGen, shouldRefresh).finally(() => {
+      if (nextGen === runnerGen) {
+        loopActive = false;
+        clearStatusTimer();
+      }
+    });
+  };
+
+  watcherKick = kick;
+  watcherSuspend = suspend;
+  watcherRescheduleStatus = armStatusTimer;
+
+  const unlistenFront = onWindowInFront(() => {
+    const nowInFront = isWindowInFront();
+    if (nowInFront === wasInFront) return;
+    wasInFront = nowInFront;
+    if (!nowInFront) {
+      // Suspend background polling while the top-level window is unfocused or hidden.
+      suspend(true);
+      return;
+    }
+    // Returning to foreground: coalesce one fresh snapshot immediately without waiting for any
+    // old 25s long-poll to expire, then resume following.
+    kick(true);
+  });
+
+  if (wasInFront) {
+    kick(needsForegroundRefresh);
+  } else {
+    needsForegroundRefresh = true;
+  }
+
   return () => {
-    watched = false;
-    wake();
+    alive = false;
+    suspend(!isWindowInFront());
+    unlistenFront();
+    if (watcherKick === kick) watcherKick = null;
+    if (watcherSuspend === suspend) watcherSuspend = null;
+    if (watcherRescheduleStatus === armStatusTimer) watcherRescheduleStatus = null;
+  };
+}
+
+/**
+ * Follow the companion until the answer is called. Ref-counted so multiple callers share one runner
+ * and one long poll at a time, paused while the top-level window is in the background and resumed
+ * with an immediate refresh on foreground return.
+ */
+export function watchCompanion(): () => void {
+  let released = false;
+  watcherCount += 1;
+  if (watcherStop === null) {
+    watcherStop = startWatcher();
+  } else {
+    watcherKick?.(false);
+  }
+  return () => {
+    if (released) return;
+    released = true;
+    watcherCount = Math.max(0, watcherCount - 1);
+    if (watcherCount === 0) {
+      watcherStop?.();
+      watcherStop = null;
+    }
   };
 }
 
@@ -530,6 +937,12 @@ export const saveConversation = (conversation: Conversation) =>
 
 /** Test-only: as a window that has read nothing. */
 export function resetCompanionForTest(on: boolean | null = null): void {
+  watcherStop?.();
+  watcherStop = null;
+  watcherKick = null;
+  watcherSuspend = null;
+  watcherRescheduleStatus = null;
+  watcherCount = 0;
   companionSwitched(false);
   companionStore.setState({ on, settings: null, settingsSeq: 0, keepSeq: 0, told: 0 });
 }

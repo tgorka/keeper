@@ -33,6 +33,7 @@ import {
   TextFieldApi,
 } from "@/components/a2ui/catalog-api";
 import { asBool, asStringList, asText } from "@/components/a2ui/coerce";
+import { fieldMark } from "@/components/a2ui/field-focus";
 import { AgentAnswer } from "@/components/agents/agent-answer";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -305,6 +306,7 @@ const KeeperTextField = createComponentImplementation(
         <Label htmlFor={inputId}>{asText(props.label)}</Label>
         <Input
           {...(isSaved && KEPT)}
+          {...fieldMark(context)}
           ref={accessibilityRef}
           id={inputId}
           type="text"
@@ -329,7 +331,7 @@ const KeeperTextField = createComponentImplementation(
 
 const KeeperCheckBox = createComponentImplementation(
   CheckBoxApi,
-  ({ props, accessibilityRef, validationErrorsRef }) => {
+  ({ props, context, accessibilityRef, validationErrorsRef }) => {
     const checkboxId = useId();
     const readOnly = useContext(A2uiReadOnlyContext);
     const errors = errorsOf(props.validationErrors);
@@ -340,6 +342,7 @@ const KeeperCheckBox = createComponentImplementation(
       <div className="flex flex-col gap-1">
         <div className="flex items-center gap-2">
           <Checkbox
+            {...fieldMark(context)}
             ref={accessibilityRef}
             id={checkboxId}
             checked={asBool(props.value)}
@@ -368,7 +371,7 @@ const KeeperCheckBox = createComponentImplementation(
  */
 const KeeperChoicePicker = createComponentImplementation(
   ChoicePickerApi,
-  ({ props, accessibilityRef, validationErrorsRef }) => {
+  ({ props, context, accessibilityRef, validationErrorsRef }) => {
     const groupId = useId();
     const readOnly = useContext(A2uiReadOnlyContext);
     const errors = errorsOf(props.validationErrors);
@@ -405,7 +408,11 @@ const KeeperChoicePicker = createComponentImplementation(
           >
             {options.map((option, index) => (
               <div key={option.value} className="flex items-center gap-2">
-                <RadioGroupItem id={`${groupId}-${index}`} value={option.value} />
+                <RadioGroupItem
+                  {...fieldMark(context, option.value)}
+                  id={`${groupId}-${index}`}
+                  value={option.value}
+                />
                 <Label htmlFor={`${groupId}-${index}`} className="cursor-pointer font-normal">
                   {option.label}
                 </Label>
@@ -421,6 +428,7 @@ const KeeperChoicePicker = createComponentImplementation(
             {options.map((option, index) => (
               <div key={option.value} className="flex items-center gap-2">
                 <Checkbox
+                  {...fieldMark(context, option.value)}
                   id={`${groupId}-${index}`}
                   checked={selected.includes(option.value)}
                   onCheckedChange={(checked) => {

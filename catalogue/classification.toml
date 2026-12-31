@@ -31,6 +31,20 @@ reason = "decide: removes one kept state, every one of a panel, or a stored pane
 sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
 
 [[classified]]
+id = "a2ui.save_ask"
+change = "added"
+reviewer = "a2ui-saved-states S3.1 (D-125, AD-17, AD-20), implementer; the review lane's check against the built code is owed"
+reason = "present (A2UI/AD-17): asks the person to save an agent's live surface with an optional bounded plain-line proposed name; lives in memory alone, writes nothing to a2ui.db, the replica or the action log, leaves revision untouched, and always answers asked (including after Not now); owner token required as state_patch; reached from the wire only while wire.surfaces is on; device-scoped; proposal \"none\", no wire rule"
+sha256 = "f657683b577bd6f6cea23ee64f758d025b0858753dc5e4398fff7d9f85afa539"
+
+[[classified]]
+id = "a2ui.save_ask_clear"
+change = "added"
+reviewer = "a2ui-saved-states S3.1 (D-125, AD-17, AD-20), implementer; the review lane's check against the built code is owed"
+reason = "decide: the person's response to an agent's standing ask to save a surface, clearing it (after saving, not_now=false) or silencing further asks for that surface id for the life of keeper (Not now, not_now=true, in a bounded in-memory set); touches nothing on disk or the replica and is never reachable from the wire; device-scoped; proposal \"none\", no wire rule"
+sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
+
+[[classified]]
 id = "a2ui.state_check"
 change = "added"
 reviewer = "a2ui-saved-states S1 (D-125), Opus 5.6 implementer; the review lane's check against the built code is owed"

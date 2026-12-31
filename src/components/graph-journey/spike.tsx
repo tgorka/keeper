@@ -59,11 +59,25 @@ export interface SpikeProps {
   ambient: AmbientState;
   /** Whether the person's Motion toggle is on (allows petting animation even on static pause). */
   motion: boolean;
+  /** Whether the River map is currently in Dusk light (dims Spike & birds in-canvas at 0.86). */
+  dusk?: boolean;
 }
 
 const CANVAS_W = 160;
 const CANVAS_H = 140;
 const CANVAS_DPR = 2;
+/** Dusk brightness dimming (`1 - 0.86`), applied in-canvas via `source-atop` instead of a layer CSS filter. */
+const DUSK_DIM_ALPHA = 0.14;
+
+function tintDusk(ctx: CanvasRenderingContext2D, width: number, height: number) {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = "source-atop";
+  ctx.globalAlpha = DUSK_DIM_ALPHA;
+  ctx.fillStyle = "black";
+  ctx.fillRect(0, 0, width, height);
+  ctx.restore();
+}
 
 function drawSwallow(
   ctx: CanvasRenderingContext2D,
@@ -154,6 +168,7 @@ export function Spike({
   env,
   ambient: around,
   motion,
+  dusk,
 }: SpikeProps) {
   const catRef = useRef<HTMLDivElement>(null);
   const furRef = useRef<HTMLCanvasElement>(null);
@@ -177,6 +192,8 @@ export function Spike({
   ambientRef.current = ambient;
   const motionRef = useRef(motion);
   motionRef.current = motion;
+  const duskRef = useRef(dusk);
+  duskRef.current = dusk;
 
   // Mutable animation engine state (no React re-renders per frame).
   const engine = useRef<{
@@ -436,7 +453,8 @@ export function Spike({
       const look = cell.eyes
         ? `${Math.round(st.gazeX * 16)},${Math.round(st.gazeY * 16)},${Math.round(blink * 16)}`
         : "";
-      const signature = `${m.sheet}-${m.pose}-${m.flip ? 1 : 0}-${look}-${scale.toFixed(3)}`;
+      const inDusk = duskRef.current ?? fur.closest('.journey-view[data-light="dusk"]') !== null;
+      const signature = `${m.sheet}-${m.pose}-${m.flip ? 1 : 0}-${look}-${scale.toFixed(3)}-${inDusk ? 1 : 0}`;
 
       if (signature !== st.drawKey) {
         st.drawKey = signature;
@@ -508,6 +526,7 @@ export function Spike({
           }
         }
         ctx.restore();
+        if (inDusk) tintDusk(ctx, fur.width, fur.height);
       }
 
       const hitW = Math.max(46, cell.w * scale * 0.92);
@@ -555,6 +574,7 @@ export function Spike({
                 ms * 0.02 + i,
               );
             }
+            if (inDusk) tintDusk(bctx, birdCanvas.width, birdCanvas.height);
           }
         }
       }
@@ -692,8 +712,8 @@ export function Spike({
     };
   }, []);
 
-  // Repaint on layout/resize changes.
-  const layoutKey = `${width}:${height}:${scene}:${bottomReserve}:${parentBox?.left ?? ""}:${parentBox?.top ?? ""}:${parentBox?.width ?? ""}:${parentBox?.height ?? ""}`;
+  // Repaint on layout/resize/light changes.
+  const layoutKey = `${width}:${height}:${scene}:${bottomReserve}:${parentBox?.left ?? ""}:${parentBox?.top ?? ""}:${parentBox?.width ?? ""}:${parentBox?.height ?? ""}:${dusk ? 1 : 0}`;
   useEffect(() => {
     void layoutKey;
     engine.current.drawKey = "";
@@ -748,19 +768,32 @@ export function Spike({
     st.paint();
   }, [focus, scene]);
 
-  // Passive window mouse gaze tracking.
+  // Passive window mouse gaze tracking, coalesced to one layout read per animation frame.
   useEffect(() => {
-    const onMove = (ev: PointerEvent) => {
-      if (ambientRef.current !== "running" || ev.pointerType !== "mouse") return;
+    let moveFrame = 0;
+    let pending: { x: number; y: number } | null = null;
+    const flushMove = () => {
+      moveFrame = 0;
+      const pos = pending;
+      pending = null;
+      if (pos === null || ambientRef.current !== "running") return;
       const cat = catRef.current;
       if (cat === null) return;
       const r = cat.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) return;
-      engine.current.aimX = clamp((ev.clientX - r.left - r.width * 0.5) / (r.width * 4), -1, 1);
-      engine.current.aimY = clamp((ev.clientY - r.top - r.height * 0.25) / (r.height * 4), -1, 1);
+      engine.current.aimX = clamp((pos.x - r.left - r.width * 0.5) / (r.width * 4), -1, 1);
+      engine.current.aimY = clamp((pos.y - r.top - r.height * 0.25) / (r.height * 4), -1, 1);
       engine.current.wake();
     };
+    const onMove = (ev: PointerEvent) => {
+      if (ambientRef.current !== "running" || ev.pointerType !== "mouse") return;
+      pending = { x: ev.clientX, y: ev.clientY };
+      if (moveFrame === 0) moveFrame = requestAnimationFrame(flushMove);
+    };
     const onLeave = () => {
+      pending = null;
+      cancelAnimationFrame(moveFrame);
+      moveFrame = 0;
       engine.current.aimX = 0;
       engine.current.aimY = 0;
       engine.current.wake();
@@ -768,6 +801,7 @@ export function Spike({
     window.addEventListener("pointermove", onMove, { passive: true });
     window.addEventListener("pointerleave", onLeave);
     return () => {
+      cancelAnimationFrame(moveFrame);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerleave", onLeave);
     };

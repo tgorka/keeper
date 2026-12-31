@@ -2604,13 +2604,17 @@ panel or in a folder of such a name.
   whatever globs that is given, so whoever asks it needs no second one. In `inbox` such a file is outside content
   with all four conditions below fulfilled. `untrusted[]` in `files-facts.vectors.json`, and `cases[]` and
   `outside_content[]` in `outside-content.vectors.json`, hold every name above.
-- **Its node.** Where keeper puts such a file on the map, the node has the file's name for a title, is marked
-  `okf:integrity` `untrusted`, and has no description, tag or link from the text. The node is keeper's to make at
-  the save, as the person's own change; the import goes on giving one that has no node its fixed title and no
-  links. Which title and links the page of a panel gives its node is settled by a later decision. A variant of such
-  a file has the mark, whatever it is called.
-- *Known limits.* A person who gives the file quite another name (`Trip.md`) takes the rule away. Until keeper
-  makes those nodes, whose mark stays through a rename, nothing else says whose text it is.
+- **Its node.** Where keeper puts such a file on the map, the node is marked `okf:integrity` `untrusted` and has no
+  description, tag or link from the text. After a save keeper makes the nodes of a panel's folder, its page and the
+  saved state, as the person's own change (D-125): the title is the name the person gave, `okf:type` is `Panel` for the
+  folder and the page and `Panel state` for a state, and `okf:links_to` leads from the page and the state to the
+  nodes the person was shown at the save, without a property. The import takes such a node over as it is, and goes on
+  giving a file that has none its fixed title and no links. A variant of such a file has the mark, whatever it is called.
+- **The second sign.** The node goes with its file through a rename, so a file whose node says both, `okf:integrity`
+  `untrusted` and one of these two types, is outside content under any name. The type alone is what a page may say of
+  itself: a person's note of the type `Panel` is theirs. Whoever goes by the mark alone, as keeper's own readers do, tells
+  more files so and none fewer, and takes the mark of a folder for all that lies in it.
+- *Known limits.* A person who gives the file quite another name (`Trip.md`) before its node stands takes the rule away.
 
 **In `inbox` trust follows the author (D-59).** `00-inbox/**` and `inbox/**` are one zone until every drive is
 reshaped. A file in it is **the person's own text** when all four hold. In every other case, and whenever
@@ -3089,7 +3093,9 @@ file; nothing about it is a row of these tables. It is one JSON object with thes
 **Where they lie.** keeper saves to `files/panels/<folder>/<time>-<name>.panel.json`: a folder for each panel, `<time>` as
 `2026-12-26-0415` by the clock of the device that saves, `<name>` as the person typed it with `-` for whatever is a space,
 a slash or a bracket, 80 characters at most before the ending, and a number after a name that is taken. No file is written
-over and none is changed. A folder is a panel's when its files hold that `panel_id`, whatever the folder is called. A client
+over and none is changed. A folder is a panel's when its files hold that `panel_id`, whatever the folder is called. Beside
+them keeper writes `<folder>.panel.md`, the panel's page, made of these files alone and written anew as they change; it
+names any other node by its link and never by its title or path, and has the tag `private` as soon as one of its states has it. A client
 saves only to a domain whose entry in `GET /databases` says `saved_panels_outside: true` in an answer of now (*Domains and
 the map*).
 

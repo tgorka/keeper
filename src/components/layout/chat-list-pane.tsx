@@ -719,7 +719,7 @@ function MatrixChatListPane() {
           // content widened every row past the pane's edge, cutting the time —
           // and an agent row's state word (story 101.6) — at the right.
           <ScrollArea fitWidth className="flex-1">
-            <ul aria-label="Conversations" className="flex flex-col">
+            <ul aria-label="Conversations" className="flex flex-col [contain:layout_paint]">
               {visibleRooms.map((room, index) => (
                 <li key={`${room.accountId}:${room.roomId}`}>
                   <ChatRow

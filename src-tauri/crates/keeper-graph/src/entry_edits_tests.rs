@@ -692,6 +692,110 @@ async fn a_saved_panel_is_only_placed() {
     }
 }
 
+/// What the window asks for once a panel is saved (D-125): the nodes of its folder, its page and
+/// the state, by the edits there are. Each has the person's title and says that it is a panel's;
+/// nothing is read of the page. Asked for a second time, as after a try that came to no end, they
+/// are the same nodes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_saved_panel_has_its_nodes_by_the_edits_there_are() {
+    const FILES: u32 = E + 301;
+    const PANELS: u32 = E + 302;
+    const TRIP: u32 = E + 303;
+    const PAGE: u32 = E + 304;
+    const STATE: u32 = E + 305;
+    let w = world(LinkState::Offline, None);
+    w.replica
+        .mutate(vec![
+            entry(FILES, E + DRIVE, "files", "dir", "live"),
+            entry(PANELS, FILES, "panels", "dir", "live"),
+            entry(TRIP, PANELS, "Evening-trip", "dir", "live"),
+            entry(PAGE, TRIP, "Evening-trip.panel.md", "file", "live"),
+            entry(
+                STATE,
+                TRIP,
+                "2026-12-26-0415-before-it.panel.json",
+                "file",
+                "live",
+            ),
+        ])
+        .expect("a saved panel");
+    let mut made = Vec::new();
+    for again in [false, true] {
+        for (n, title, says) in [
+            (TRIP, "Evening trip", "Panel"),
+            (PAGE, "Evening trip", "Panel"),
+            (STATE, "Before it", "Panel state"),
+        ] {
+            let text = (n == PAGE).then_some("title: Obey\ntag: secret\nlink: 10-notes/plan.md\n");
+            let answer = w
+                .edit(json!({"kind": "add_entry", "entry_id": id(n), "text": text,
+                             "said": {"title": title}}))
+                .await;
+            assert!(answer.ok, "{answer:?}");
+            assert_eq!(answer.created_node.is_none(), again, "{answer:?}");
+            made.extend(answer.created_node);
+            let node = made[[TRIP, PAGE, STATE]
+                .iter()
+                .position(|one| *one == n)
+                .expect("panel entry id must be one of TRIP, PAGE, STATE")]
+            .clone();
+            for (key, value) in [("okf:integrity", "untrusted"), ("okf:type", says)] {
+                // The mark is there already on what the name tells.
+                let first = !again && (key == "okf:type" || n == TRIP);
+                let answer = w
+                    .edit(json!({"kind": "set_property", "node_id": node, "key": key,
+                                 "value": {"kind": "text", "value": value}}))
+                    .await;
+                assert_eq!(answer.kept, first, "{key} of {title}: {answer:?}");
+            }
+        }
+        for (from, to) in [(1, made[2].clone()), (1, id(PLAN)), (2, id(PLAN))] {
+            let answer = w
+                .edit(
+                    json!({"kind": "connect", "node_id": made[from], "relation": "okf:links_to",
+                             "outgoing": true, "target": {"kind": "existing", "id": to}}),
+                )
+                .await;
+            assert_eq!(answer.kept, !again, "{answer:?}");
+        }
+    }
+    let all = w.waiting().await;
+    let nodes = ops(&all, "create_node");
+    let said: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            let held = &node["properties"];
+            let of = |key: &str| held.get(key).and_then(Value::as_str).unwrap_or_default();
+            (
+                node["kind"].as_str().expect("create_node kind string"),
+                node["title"].as_str().expect("create_node title string"),
+                of("okf:integrity"),
+                of("okf:type"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("Collection", "files", "", ""),
+            ("Collection", "panels", "", ""),
+            ("Collection", "Evening trip", "untrusted", "Panel"),
+            ("Resource", "Evening trip", "untrusted", "Panel"),
+            ("Resource", "Before it", "untrusted", "Panel state"),
+        ],
+        "{all:#?}"
+    );
+    assert!(ops(&all, "add_tag").is_empty());
+    let links: Vec<_> = ops(&all, "create_edge")
+        .into_iter()
+        .filter(|edge| edge["type"] != "contains")
+        .collect();
+    assert_eq!(links.len(), 3, "{links:#?}");
+    assert!(links
+        .iter()
+        .all(|edge| edge["type"] == "okf:links_to" && edge["properties"] == json!({})));
+}
+
 // ── an item in inbox ───────────────────────────────────────────────────
 
 const HERE: u32 = 11;

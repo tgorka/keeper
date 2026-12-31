@@ -4,7 +4,7 @@
  * Loaded lazily via `laterFeed` (`AFTER_MAP`) so only `ROOMS_SIGN` sits in the
  * map's first chunk (`check:journey-chunks`).
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PlaceReading, PlaceRow, PlaceVm } from "@/components/graph-journey/places/contract";
 import { type CoreOutput, type CoreWatch, coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
@@ -143,8 +143,10 @@ export function RoomsPlace() {
   const seen = useSeen(ID);
   const [domains, setDomains] = useState<DomainRooms[]>([]);
   const [loading, setLoading] = useState(true);
+  const loaded = useRef(false);
 
   useEffect(() => {
+    if (!seen && loaded.current) return;
     let active = true;
     const watches: CoreWatch[] = [];
 
@@ -165,6 +167,7 @@ export function RoomsPlace() {
           }),
         );
         if (!active) return;
+        loaded.current = true;
         setDomains(results);
         setLoading(false);
 
@@ -185,7 +188,10 @@ export function RoomsPlace() {
         }
       } catch (raw: unknown) {
         logFailure("places.rooms.load")(raw);
-        if (active) setLoading(false);
+        if (active) {
+          loaded.current = true;
+          setLoading(false);
+        }
       }
     };
 
