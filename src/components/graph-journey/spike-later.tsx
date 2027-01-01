@@ -45,7 +45,7 @@ export function LaterSpike(props: Omit<SpikeProps, "env">) {
             width: `${env.pineWidth}px`,
           }}
         >
-          <source type="image/avif" srcSet={bough.avif} sizes="25vw" />
+          {bough.avif !== "" && <source type="image/avif" srcSet={bough.avif} sizes="25vw" />}
           <source type="image/webp" srcSet={bough.webp} sizes="25vw" />
           <img src={bough.fallback} alt="" decoding="async" draggable={false} />
         </picture>

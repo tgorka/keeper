@@ -198,6 +198,49 @@ describe("reading", () => {
     expect(state().rooms[ROOM][0].name).toBe("Everybody");
     stop();
   });
+
+  it("keeps drafts and rooms references stable when an idle messages.next poll returns the same revision", async () => {
+    const stop = await followed();
+    const initialDrafts = state().drafts;
+    const initialRooms = state().rooms;
+    const looksBefore = looked.length;
+    const snapshot = (initialDrafts ?? []).map((item) => ({ ...item }));
+    // Simulate a server long-poll timeout returning cloned identical drafts at the same revision.
+    keeper.operations["messages.next"] = async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 27_000));
+      return { revision: 1, drafts: snapshot.map((item) => ({ ...item })) };
+    };
+    let notifications = 0;
+    const unsub = proposedDraftsStore.subscribe(() => {
+      notifications += 1;
+    });
+    // Advance across two full idle long-poll round trips so `heard()` actually runs twice.
+    await later(2 * (BETWEEN_MS + 27_000) + 1_000);
+    unsub();
+    expect(polls).toBeGreaterThanOrEqual(2);
+    expect(state().drafts).toBe(initialDrafts);
+    expect(state().rooms).toBe(initialRooms);
+    expect(looked).toHaveLength(looksBefore);
+    expect(notifications).toBe(0);
+    stop();
+  });
+
+  it("preserves the rooms reference when rooms_at returns identical room entries", async () => {
+    const stop = await followed();
+    const initialRooms = state().rooms;
+    const looksBefore = looked.length;
+    let notifications = 0;
+    const unsub = proposedDraftsStore.subscribe(() => {
+      notifications += 1;
+    });
+    accountsStore.setState({ accounts: [] });
+    await later();
+    unsub();
+    expect(looked.length).toBeGreaterThan(looksBefore);
+    expect(state().rooms).toBe(initialRooms);
+    expect(notifications).toBe(0);
+    stop();
+  });
 });
 
 describe("the rows under the pointer", () => {

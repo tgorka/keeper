@@ -95,9 +95,31 @@ const acting = new Set<string>();
 let looks = 0;
 const answered = new Map<string, number>();
 
+/** Whether two drafts carry the exact same fields. */
+function sameDraft(one: MessagesDraftVm, other: MessagesDraftVm): boolean {
+  return (
+    one.id === other.id &&
+    one.room === other.room &&
+    one.text === other.text &&
+    one.session === other.session &&
+    one.from === other.from &&
+    one.door === other.door &&
+    one.atMs === other.atMs &&
+    one.state === other.state
+  );
+}
+
+function sameDrafts(one: readonly MessagesDraftVm[], other: readonly MessagesDraftVm[]): boolean {
+  return one.length === other.length && one.every((draft, at) => sameDraft(draft, other[at]));
+}
+
 /** Show `drafts`, and forget what was held of those that are gone. */
 function show(drafts: readonly MessagesDraftVm[]): void {
   const { drafts: before } = proposedDraftsStore.getState();
+  if (before !== null && sameDrafts(before, drafts)) {
+    letGoOfGone();
+    return;
+  }
   // Where a draft stands is said in its card: a line comes or goes with it.
   const rows = (list: readonly MessagesDraftVm[]) =>
     list.map(({ id, state }) => `${id} ${state}`).join(" ");
@@ -161,6 +183,7 @@ async function lookUp(addresses: readonly string[]): Promise<void> {
   const { rooms, drafts } = proposedDraftsStore.getState();
   const named = new Set(drafts?.map(({ room }) => room));
   const next = Object.fromEntries(Object.entries(rooms).filter(([address]) => named.has(address)));
+  let changed = Object.keys(next).length !== Object.keys(rooms).length;
   for (const { address, rooms: found } of read) {
     if (!named.has(address) || turn < (answered.get(address) ?? 0)) continue;
     answered.set(address, turn);
@@ -169,11 +192,12 @@ async function lookUp(addresses: readonly string[]): Promise<void> {
       continue;
     }
     next[address] = found;
+    changed = true;
     // A card says more or less than before, and those under it move.
     movedAtMs = Date.now();
   }
   for (const address of answered.keys()) if (!named.has(address)) answered.delete(address);
-  proposedDraftsStore.setState({ rooms: next });
+  if (changed) proposedDraftsStore.setState({ rooms: next });
 }
 
 /** The rooms of every draft there is, looked up again. */
@@ -186,8 +210,11 @@ function lookAgain(): void {
 function heard({ revision, drafts }: MessagesDraftsVm, afresh: boolean): void {
   // A keeper that started anew may count from below what this window heard.
   if (!afresh && revision < newest) return;
+  const { drafts: before } = proposedDraftsStore.getState();
+  const unchanged = !afresh && revision === shown && before !== null && sameDrafts(before, drafts);
   [shown, newest] = [revision, revision];
   say(null);
+  if (unchanged) return;
   show(drafts);
   lookAgain();
 }

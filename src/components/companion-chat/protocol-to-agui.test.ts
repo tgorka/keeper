@@ -412,4 +412,40 @@ describe("Protocol2ToAgUiAdapter + reduceAgUiEvents (CV/AD-4, C2-REQ-11)", () =>
     expect(state.entries[0]).toMatchObject({ kind: "tool", status: "completed" });
     expect(state.pending?.requestId).toBe("req-9");
   });
+
+  it("preserves ChatViewState identity on idle incremental replies with unchanged metadata", () => {
+    const adapter = new Protocol2ToAgUiAdapter();
+    const pending = {
+      requestId: "req-1",
+      kind: "approval" as const,
+      label: "file",
+      prompt: "Write notes.md",
+      atMs: 50,
+    };
+    const state = reduceAgUiEvents(
+      INITIAL_CHAT_STATE,
+      adapter.adapt(
+        baseVm({
+          reset: true,
+          sequence: 5,
+          runId: "run-5",
+          runPhase: "waiting",
+          pending,
+        }),
+      ),
+    );
+
+    const idleEvents = adapter.adapt(
+      baseVm({
+        reset: false,
+        sequence: 5,
+        runId: "run-5",
+        runPhase: "waiting",
+        pending: { ...pending },
+        events: [],
+      }),
+    );
+    const next = reduceAgUiEvents(state, idleEvents);
+    expect(next).toBe(state);
+  });
 });
