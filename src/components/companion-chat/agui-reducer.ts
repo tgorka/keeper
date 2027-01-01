@@ -195,6 +195,18 @@ function entriesFromMessages(messages: readonly Message[]): ChatEntry[] {
   return entries;
 }
 
+function samePending(left: ChatPendingApproval | null, right: ChatPendingApproval | null): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  return (
+    left.requestId === right.requestId &&
+    left.kind === right.kind &&
+    left.label === right.label &&
+    left.prompt === right.prompt &&
+    left.atMs === right.atMs
+  );
+}
+
 /** Reduce a single `@ag-ui/core` event into the next immutable {@link ChatViewState}. */
 export function reduceAgUiEvent(state: ChatViewState, event: AgUiEvent): ChatViewState {
   switch (event.type) {
@@ -207,21 +219,37 @@ export function reduceAgUiEvent(state: ChatViewState, event: AgUiEvent): ChatVie
     case EventType.STATE_SNAPSHOT: {
       if (!isRecord(event.snapshot)) return state;
       const snap = event.snapshot;
-      const phase = asRunPhase(snap.runPhase) ?? state.runPhase;
+      const title = typeof snap.title === "string" ? snap.title : state.title;
+      const runId =
+        typeof snap.runId === "string" ? snap.runId : snap.runId === null ? null : state.runId;
+      const runPhase = asRunPhase(snap.runPhase) ?? state.runPhase;
+      const live = typeof snap.live === "boolean" ? snap.live : state.live;
+      const lastError =
+        typeof snap.lastError === "string"
+          ? snap.lastError
+          : snap.lastError === null
+            ? null
+            : state.lastError;
+      const pending = "pending" in snap ? parsePending(snap.pending) : state.pending;
+      const pendingUnchanged = samePending(pending, state.pending);
+      if (
+        title === state.title &&
+        runId === state.runId &&
+        runPhase === state.runPhase &&
+        live === state.live &&
+        lastError === state.lastError &&
+        pendingUnchanged
+      ) {
+        return state;
+      }
       return {
         ...state,
-        title: typeof snap.title === "string" ? snap.title : state.title,
-        runId:
-          typeof snap.runId === "string" ? snap.runId : snap.runId === null ? null : state.runId,
-        runPhase: phase,
-        live: typeof snap.live === "boolean" ? snap.live : state.live,
-        lastError:
-          typeof snap.lastError === "string"
-            ? snap.lastError
-            : snap.lastError === null
-              ? null
-              : state.lastError,
-        pending: "pending" in snap ? parsePending(snap.pending) : state.pending,
+        title,
+        runId,
+        runPhase,
+        live,
+        lastError,
+        pending: pendingUnchanged ? state.pending : pending,
       };
     }
 

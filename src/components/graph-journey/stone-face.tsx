@@ -74,7 +74,7 @@ export function Boulder({ cutout }: { cutout: string }) {
   if (sources === null) return null;
   return (
     <picture className="journey-expanded-boulder" aria-hidden>
-      <source type="image/avif" srcSet={sources.avif} sizes="44vw" />
+      {sources.avif !== "" && <source type="image/avif" srcSet={sources.avif} sizes="44vw" />}
       <source type="image/webp" srcSet={sources.webp} sizes="44vw" />
       <img src={sources.fallback} alt="" decoding="async" draggable={false} />
     </picture>

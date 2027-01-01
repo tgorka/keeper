@@ -297,7 +297,7 @@ function Landscape({ id }: { id: LandscapeId }) {
   if (sources === null) return null;
   return (
     <picture key={id} className="journey-landscape" aria-hidden>
-      <source type="image/avif" srcSet={sources.avif} sizes="100vw" />
+      {sources.avif !== "" && <source type="image/avif" srcSet={sources.avif} sizes="100vw" />}
       <source type="image/webp" srcSet={sources.webp} sizes="100vw" />
       <img src={sources.fallback} alt="" decoding="async" draggable={false} />
     </picture>

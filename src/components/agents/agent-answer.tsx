@@ -293,13 +293,14 @@ function BlockList({ blocks }: { blocks: MdBlock[] }) {
   );
 }
 
-export function AgentAnswer({ body }: { body: string }) {
-  // Deliberately not `useMemo`: the parse is a function of `body`, and `body`
-  // changes on every delta, so a memo would only add a cache that never hits.
-  // The saving that matters is per-block, and it is the memo above.
+export const AgentAnswer = memo(function AgentAnswer({ body }: { body: string }) {
+  // Memoized on `body` so completed assistant messages skip markdown re-parsing
+  // on unrelated parent re-renders or deltas to another message, while an active
+  // streaming message still relies on per-block `BotBlock` memoization above.
   return (
     <div className="min-w-0 text-sm" data-testid="bot-answer">
       <BlockList blocks={parseAnswer(body)} />
     </div>
   );
-}
+});
+AgentAnswer.displayName = "AgentAnswer";

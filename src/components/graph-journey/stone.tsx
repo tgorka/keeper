@@ -304,7 +304,7 @@ function Art({ name, className, sizes }: { name: string; className: string; size
   if (sources === null) return null;
   return (
     <picture className={className} aria-hidden>
-      <source type="image/avif" srcSet={sources.avif} sizes={sizes} />
+      {sources.avif !== "" && <source type="image/avif" srcSet={sources.avif} sizes={sizes} />}
       <source type="image/webp" srcSet={sources.webp} sizes={sizes} />
       <img src={sources.fallback} alt="" decoding="async" draggable={false} />
     </picture>
