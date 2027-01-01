@@ -1662,6 +1662,7 @@ pub fn run_with(mode: Mode) {
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
             close_work::gone(window.label());
+            #[cfg(target_os = "linux")]
             web_process_recovery::window_destroyed(window.label());
         }
         if window.label() == "main" {

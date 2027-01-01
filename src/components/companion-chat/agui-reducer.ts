@@ -231,13 +231,14 @@ export function reduceAgUiEvent(state: ChatViewState, event: AgUiEvent): ChatVie
             ? null
             : state.lastError;
       const pending = "pending" in snap ? parsePending(snap.pending) : state.pending;
+      const pendingUnchanged = samePending(pending, state.pending);
       if (
         title === state.title &&
         runId === state.runId &&
         runPhase === state.runPhase &&
         live === state.live &&
         lastError === state.lastError &&
-        samePending(pending, state.pending)
+        pendingUnchanged
       ) {
         return state;
       }
@@ -248,7 +249,7 @@ export function reduceAgUiEvent(state: ChatViewState, event: AgUiEvent): ChatVie
         runPhase,
         live,
         lastError,
-        pending,
+        pending: pendingUnchanged ? state.pending : pending,
       };
     }
 

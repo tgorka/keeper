@@ -87,3 +87,10 @@ pub(crate) fn window_event(label: &str, event: &tauri::WindowEvent) {
     #[cfg(not(target_os = "linux"))]
     let _ = (label, event);
 }
+
+/// A window's web renderer terminated unexpectedly: release any active Linux
+/// dictation microphone capture owned by that window.
+#[cfg(target_os = "linux")]
+pub(crate) fn renderer_terminated(label: &str) {
+    keeper_recorder::dictation_linux::dictation().window_gone(label);
+}

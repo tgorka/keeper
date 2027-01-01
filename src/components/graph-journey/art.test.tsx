@@ -36,6 +36,7 @@ function setDesktopChord(chord: DesktopVm["chord"] | null): void {
 describe("journey art format selection", () => {
   afterEach(() => {
     setDesktopChord(null);
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 

@@ -221,18 +221,22 @@ pub(crate) struct Totals {
 struct CloseState {
     pages: BTreeMap<String, Page>,
     /// Labels of desktop windows whose renderer process terminated unexpectedly
-    /// (e.g. WebKitGTK `web-process-terminated` with a non-API reason) and have
-    /// not yet registered a reloaded page via [`opened`]. Cleared on [`opened`]
-    /// and [`gone`].
+    /// (e.g. WebKitGTK `web-process-terminated` with a non-API reason).
+    ///
+    /// The boolean tracks `awaiting_reload`: while `true`, no post-termination
+    /// reload has begun yet, so an in-flight `window_edits_open` queued from the
+    /// dead renderer cannot clear dead state or install a zombie `Page`. Calling
+    /// [`renderer_reloading`] flips it to `false` once a reload begins so the
+    /// fresh page's [`opened`] clears the entry and restores normal tracking.
     #[cfg_attr(not(desktop), allow(dead_code))]
-    dead_renderers: BTreeSet<String>,
+    dead_renderers: BTreeMap<String, bool>,
 }
 
 impl CloseState {
     const fn new() -> Self {
         Self {
             pages: BTreeMap::new(),
-            dead_renderers: BTreeSet::new(),
+            dead_renderers: BTreeMap::new(),
         }
     }
 }
@@ -354,6 +358,11 @@ fn opened(label: &str, hears: Hears) -> (u32, Option<u32>) {
         hears,
     };
     let mut guard = state();
+    if guard.dead_renderers.get(label) == Some(&true) {
+        // An in-flight `window_edits_open` queued from a dead renderer before any
+        // reload started must not clear dead state or install a zombie page.
+        return (number, None);
+    }
     guard.dead_renderers.remove(label);
     let before = guard.pages.insert(label.to_owned(), page);
     (number, before.map(|page| page.number))
@@ -839,7 +848,6 @@ fn collect_flush_report(
                         unanswered_windows.push(label.clone());
                     }
                 }
-                _ if guard.dead_renderers.contains(label) => {}
                 _ if is_written_in(label) => {
                     unanswered_windows.push(label.clone());
                 }
@@ -981,7 +989,7 @@ pub(crate) fn recheck_open_windows(
                 (!page.all && page.failed.is_empty()) || page.edits.is_none()
             }
             Some(_) => true,
-            None => !guard.dead_renderers.contains(&label) && is_written_in(&label),
+            None => is_written_in(&label),
         };
         if unanswered {
             report.confirmed = false;
@@ -1009,7 +1017,7 @@ pub(crate) fn unsure<'a>(token: u32, mut labels: impl Iterator<Item = &'a String
         || labels.any(|label| match guard.pages.get(label) {
             Some(page) if page.told == token => !page.all || page.edits.is_none(),
             Some(_) => true,
-            None => !guard.dead_renderers.contains(label) && is_written_in(label),
+            None => !guard.dead_renderers.contains_key(label) && is_written_in(label),
         })
 }
 
@@ -1090,20 +1098,33 @@ pub(crate) fn gone(label: &str) {
 
 /// Window `label`'s web renderer process terminated unexpectedly (e.g. WebKitGTK
 /// `web-process-terminated` with a non-API reason). Removes its stale page and
-/// marks the window as dead until a reloaded page calls [`opened`] or the window
-/// itself is destroyed ([`gone`]), so Quit never waits on or blocks on a dead
-/// renderer while on-disk kept texts remain intact.
+/// marks the window as dead (with `awaiting_reload = true`) until a reload begins
+/// ([`renderer_reloading`]) and registers a new page ([`opened`]), or the window
+/// itself is destroyed ([`gone`]). Quit no longer stalls or blocks on the dead
+/// renderer while on-disk kept texts remain intact; `flush_for_lock` remains
+/// fail-closed for unconfirmed drafts.
 #[cfg(desktop)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn renderer_terminated(label: &str) {
     let page = {
         let mut guard = state();
-        guard.dead_renderers.insert(label.to_owned());
+        guard.dead_renderers.insert(label.to_owned(), true);
         guard.pages.remove(label)
     };
     ANSWERED.notify_all();
     if let Some(page) = page {
         let_go(vec![page.number]);
+    }
+}
+
+/// A post-termination reload or fresh navigation has begun for `label`, allowing
+/// the reloaded page's [`opened`] call to clear dead-renderer state.
+#[cfg(desktop)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn renderer_reloading(label: &str) {
+    let mut guard = state();
+    if let Some(awaiting_reload) = guard.dead_renderers.get_mut(label) {
+        *awaiting_reload = false;
     }
 }
 
@@ -1126,7 +1147,7 @@ pub(crate) fn totals<'a>(
         labels
             .filter(|label| {
                 is_written_in(label)
-                    && !guard.dead_renderers.contains(*label)
+                    && !guard.dead_renderers.contains_key(*label)
                     && !(locked && !guard.pages.contains_key(*label))
             })
             .collect()
@@ -1908,7 +1929,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dead_renderer_unblocks_quit_flush_and_rearms_after_reload() {
+    async fn dead_renderer_unblocks_quit_flush_guards_stale_open_and_fails_closed_for_lock() {
+        let dir = tempfile::tempdir().expect("temp data dir");
+        kept_texts::begin(dir.path());
         let label = "journey-00000000000000c1".to_owned();
         let _page = open(&label);
         assert!(unsure(42, [&label].into_iter()));
@@ -1926,8 +1949,45 @@ mod tests {
             "dead renderer must not mark Quit as unsure"
         );
 
-        // Once the reloaded page boots and calls `opened`, Quit checks it normally again.
+        // An in-flight `window_edits_open` queued from the dead renderer before reload begins
+        // must not install a zombie page or clear dead state.
+        let zombie = open(&label);
+        assert!(
+            !is_current(&label, zombie),
+            "stale open before reload must not become current"
+        );
+        assert!(
+            !unsure(42, [&label].into_iter()),
+            "stale open before reload must keep dead state intact"
+        );
+
+        // Lock flush still returns promptly (no stall) AND fails closed because the dead
+        // window never confirmed saving its drafts.
+        let lock_start = Instant::now();
+        let lock_label = label.clone();
+        let report_lock = flush_all(
+            FlushPurpose::Lock,
+            vec![label.clone()],
+            move || vec![lock_label.clone()],
+            9101,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Ok(dir.path().to_path_buf()),
+        )
+        .await;
+        assert!(
+            lock_start.elapsed() < Duration::from_secs(1),
+            "dead renderer must not stall flush_all"
+        );
+        assert!(
+            !report_lock.confirmed,
+            "flush_for_lock must fail closed when a writing window died unconfirmed"
+        );
+        assert!(report_lock.unanswered_windows.contains(&label));
+
+        // Once reload starts and the fresh page calls `opened`, Quit checks it normally again.
+        renderer_reloading(&label);
         let reloaded = open(&label);
+        assert!(is_current(&label, reloaded));
         assert!(
             unsure(43, [&label].into_iter()),
             "reloaded page must clear dead state until it reports"
@@ -1939,7 +1999,7 @@ mod tests {
         // Destroying a window while dead clears both page and dead-renderer state.
         renderer_terminated(&label);
         gone(&label);
-        assert!(!state().dead_renderers.contains(&label));
+        assert!(!state().dead_renderers.contains_key(&label));
         assert!(
             unsure(44, [&label].into_iter()),
             "destroyed label is no longer marked dead"

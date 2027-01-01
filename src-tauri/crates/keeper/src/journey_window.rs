@@ -241,6 +241,13 @@ impl Listening {
 /// The map windows whose pages hold their close, and are told of one instead.
 static HOLDING: Listening = Listening::new();
 
+/// The web renderer of `label` terminated unexpectedly: release any close hold
+/// so clicking the window's close button is never permanently swallowed.
+#[cfg(target_os = "linux")]
+pub(crate) fn renderer_terminated(label: &str) {
+    HOLDING.ends(label);
+}
+
 fn not_a_journey_link() -> CoreError {
     CoreError::from(&OpError::new(
         ErrorCode::InvalidArgument,
