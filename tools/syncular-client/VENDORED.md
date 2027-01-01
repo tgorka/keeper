@@ -109,8 +109,10 @@ In `src/client.rs` and `src/native_transport.rs`, each part marked `keeper:`.
   delta marks `keeperArrears` inside its coalesced transaction so a split across row batches never
   commits partial rows unmarked, clears it in the final commit when clean, and keeps it committed
   atomically with any applied rows on drop or error (rolling back only if writing the marker itself
-  fails); `HostTransport::set_on_frame` shows inbound frames to the host before they can be drained,
-  and the host notes any frame that it does not apply.
+  fails). A live delta with a commit past its own `LiveEnd` counts as dropped, and `deltas_taken`
+  counts those that were taken in whole or held nothing new, and had no unknown frame.
+- `HostTransport::set_on_frame` shows inbound frames to the host before they can be drained, and the
+  host notes any frame that it does not apply.
 - `is_catching_up` says whether a unit has rows still to come.
 
 Why: rows of one server commit can be readable here before those of the next, and upstream tells of
