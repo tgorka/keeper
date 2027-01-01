@@ -218,7 +218,26 @@ pub(crate) struct Totals {
     pub drafts: u32,
 }
 
-static PAGES: Mutex<BTreeMap<String, Page>> = Mutex::new(BTreeMap::new());
+struct CloseState {
+    pages: BTreeMap<String, Page>,
+    /// Labels of desktop windows whose renderer process terminated unexpectedly
+    /// (e.g. WebKitGTK `web-process-terminated` with a non-API reason) and have
+    /// not yet registered a reloaded page via [`opened`]. Cleared on [`opened`]
+    /// and [`gone`].
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    dead_renderers: BTreeSet<String>,
+}
+
+impl CloseState {
+    const fn new() -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            dead_renderers: BTreeSet::new(),
+        }
+    }
+}
+
+static STATE: Mutex<CloseState> = Mutex::new(CloseState::new());
 static NUMBERS: AtomicU32 = AtomicU32::new(0);
 /// The question every page was asked last.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -226,8 +245,8 @@ static QUESTIONS: AtomicU32 = AtomicU32::new(0);
 /// A page answered it, or is no more.
 static ANSWERED: Condvar = Condvar::new();
 
-fn pages() -> MutexGuard<'static, BTreeMap<String, Page>> {
-    PAGES.lock().unwrap_or_else(PoisonError::into_inner)
+fn state() -> MutexGuard<'static, CloseState> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whoever works here is known, or is another one now. In another turn the windows are
@@ -235,10 +254,10 @@ fn pages() -> MutexGuard<'static, BTreeMap<String, Page>> {
 pub(crate) fn works_here(data_dir: &std::path::Path, who: Who) {
     let change = {
         // One step: a window's first report of the new turn finds its old counts gone.
-        let mut pages = pages();
+        let mut guard = state();
         let change = kept_texts::works_here(who.clone());
         if change == Change::Another {
-            for page in pages.values_mut() {
+            for page in guard.pages.values_mut() {
                 page.edits = None;
                 page.confirmed_ids.clear();
                 page.failed.clear();
@@ -268,7 +287,7 @@ fn say(word: impl Fn(&Page) -> EditsWordVm) {
 /// [`say`] to the windows of these labels.
 fn say_to(whom: impl Fn(&str) -> bool, word: impl Fn(&Page) -> EditsWordVm) {
     let mut gone = Vec::new();
-    pages().retain(|label, page| {
+    state().pages.retain(|label, page| {
         let hears = !whom(label) || (page.hears)(word(page));
         if !hears {
             gone.push(page.number);
@@ -292,7 +311,7 @@ fn let_go(gone: Vec<u32>) {
 #[cfg(desktop)]
 fn say_flush_pending(purpose: FlushPurpose, token: u32) {
     let mut gone = Vec::new();
-    pages().retain(|_, page| {
+    state().pages.retain(|_, page| {
         if page.sent >= token {
             return true;
         }
@@ -334,17 +353,23 @@ fn opened(label: &str, hears: Hears) -> (u32, Option<u32>) {
         failed: Vec::new(),
         hears,
     };
-    let before = pages().insert(label.to_owned(), page);
+    let mut guard = state();
+    guard.dead_renderers.remove(label);
+    let before = guard.pages.insert(label.to_owned(), page);
     (number, before.map(|page| page.number))
 }
 
 fn is_current(label: &str, number: u32) -> bool {
-    pages().get(label).is_some_and(|page| page.number == number)
+    state()
+        .pages
+        .get(label)
+        .is_some_and(|page| page.number == number)
 }
 
 fn counted(label: &str, report: &EditReport) {
-    let mut pages = pages();
-    let Some(page) = pages
+    let mut guard = state();
+    let Some(page) = guard
+        .pages
         .get_mut(label)
         .filter(|page| page.number == report.page)
     else {
@@ -659,8 +684,12 @@ pub fn window_edits_counted(
 }
 
 fn answered(label: &str, number: u32, now: Counted) {
-    let mut pages = pages();
-    if let Some(page) = pages.get_mut(label).filter(|page| page.number == number) {
+    let mut guard = state();
+    if let Some(page) = guard
+        .pages
+        .get_mut(label)
+        .filter(|page| page.number == number)
+    {
         if page.counted.is_none_or(|last| last.token < now.token) {
             page.counted = Some(now);
         }
@@ -677,10 +706,14 @@ fn told(
     failed: Vec<FailedDraftVm>,
     turn: Option<Turn>,
 ) {
-    let mut pages = pages();
+    let mut guard = state();
     let current_turn = kept_texts::turn();
     let report_turn = turn.unwrap_or(current_turn);
-    if let Some(page) = pages.get_mut(label).filter(|page| page.number == number) {
+    if let Some(page) = guard
+        .pages
+        .get_mut(label)
+        .filter(|page| page.number == number)
+    {
         if token >= page.told {
             page.told = token;
             page.told_turn = report_turn;
@@ -711,7 +744,7 @@ pub(crate) async fn wait_all_written_until(
     let written = async {
         loop {
             say_flush_pending(purpose, token);
-            if pages().values().all(|page| page.told >= token) {
+            if state().pages.values().all(|page| page.told >= token) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -742,14 +775,15 @@ pub(crate) fn failed_drafts_for<'a>(
     turn: Turn,
     labels: impl Iterator<Item = &'a String>,
 ) -> Vec<String> {
-    let pages = pages();
+    let guard = state();
     if kept_texts::turn() != turn {
         return Vec::new();
     }
     let mut seen_ids = BTreeSet::new();
     let mut names = Vec::new();
     for label in labels {
-        if let Some(page) = pages
+        if let Some(page) = guard
+            .pages
             .get(label)
             .filter(|page| page.told == token && page.told_turn == turn)
         {
@@ -777,13 +811,13 @@ fn collect_flush_report(
     let mut unanswered_windows = Vec::new();
     let mut turn_unchanged = true;
     {
-        let pages = pages();
+        let guard = state();
         let current_turn = kept_texts::turn();
         if current_turn != flush_turn {
             turn_unchanged = false;
         }
         for label in labels {
-            match pages.get(label) {
+            match guard.pages.get(label) {
                 Some(page) if page.told == token => {
                     if page.told_turn == current_turn && turn_unchanged {
                         for id in &page.confirmed_ids {
@@ -805,6 +839,7 @@ fn collect_flush_report(
                         unanswered_windows.push(label.clone());
                     }
                 }
+                _ if guard.dead_renderers.contains(label) => {}
                 _ if is_written_in(label) => {
                     unanswered_windows.push(label.clone());
                 }
@@ -873,19 +908,19 @@ pub(crate) async fn flush_all(
     let mut all_labels: BTreeSet<String> = initial_labels.into_iter().collect();
     all_labels.extend(current_labels());
     {
-        let pages = pages();
-        all_labels.extend(pages.keys().cloned());
+        let guard = state();
+        all_labels.extend(guard.pages.keys().cloned());
     }
     let has_new_unanswered = {
-        let pages = pages();
+        let guard = state();
         all_labels
             .iter()
-            .any(|label| pages.get(label).is_some_and(|page| page.told < token))
+            .any(|label| guard.pages.get(label).is_some_and(|page| page.told < token))
     };
     if has_new_unanswered && tokio::time::Instant::now() < deadline {
         wait_all_written_until(purpose, token, deadline).await;
         all_labels.extend(current_labels());
-        all_labels.extend(pages().keys().cloned());
+        all_labels.extend(state().pages.keys().cloned());
     }
     let settled = match data_dir {
         Err(why) => Err(std::io::Error::other(why)),
@@ -916,7 +951,7 @@ pub(crate) async fn flush_all(
     // Final re-scan of open windows AFTER `settle_detailed` so a window that opened while
     // settling disk state never escapes confirmation.
     all_labels.extend(current_labels());
-    all_labels.extend(pages().keys().cloned());
+    all_labels.extend(state().pages.keys().cloned());
     collect_flush_report(token, flush_turn, &all_labels, settled)
 }
 
@@ -932,21 +967,21 @@ pub(crate) fn recheck_open_windows(
     flush_turn: Turn,
     open_labels: &[String],
 ) {
-    let pages = pages();
+    let guard = state();
     if kept_texts::turn() != flush_turn {
         report.confirmed = false;
         report.confirmed_ids.clear();
         report.failed.clear();
     }
     let mut labels: BTreeSet<String> = open_labels.iter().cloned().collect();
-    labels.extend(pages.keys().cloned());
+    labels.extend(guard.pages.keys().cloned());
     for label in labels {
-        let unanswered = match pages.get(&label) {
+        let unanswered = match guard.pages.get(&label) {
             Some(page) if page.told == token && page.told_turn == flush_turn => {
                 (!page.all && page.failed.is_empty()) || page.edits.is_none()
             }
             Some(_) => true,
-            None => is_written_in(&label),
+            None => !guard.dead_renderers.contains(&label) && is_written_in(&label),
         };
         if unanswered {
             report.confirmed = false;
@@ -968,12 +1003,13 @@ fn is_written_in(label: &str) -> bool {
 /// for what the disk refused of a window that is gone, or has not answered for.
 #[cfg(desktop)]
 pub(crate) fn unsure<'a>(token: u32, mut labels: impl Iterator<Item = &'a String>) -> bool {
-    let pages = pages();
-    is_left_under_way(&pages)
-        || refused_of_closed(&pages) > 0
-        || labels.any(|label| match pages.get(label) {
+    let guard = state();
+    is_left_under_way(&guard.pages)
+        || refused_of_closed(&guard.pages) > 0
+        || labels.any(|label| match guard.pages.get(label) {
             Some(page) if page.told == token => !page.all || page.edits.is_none(),
-            _ => is_written_in(label),
+            Some(_) => true,
+            None => !guard.dead_renderers.contains(label) && is_written_in(label),
         })
 }
 
@@ -994,8 +1030,8 @@ fn refused_of_closed(pages: &BTreeMap<String, Page>) -> u32 {
 #[cfg(desktop)]
 pub(crate) fn at_risk() -> Vec<&'static str> {
     let is_dictated = is_dictated(&crate::voice_ipc::voice_snapshot());
-    let pages = pages();
-    let edits = pages.values().filter_map(|page| page.edits.as_ref());
+    let guard = state();
+    let edits = guard.pages.values().filter_map(|page| page.edits.as_ref());
     named(edits.flatten().copied().collect(), is_dictated)
 }
 
@@ -1041,7 +1077,30 @@ fn is_dictated(voice: &VoiceStateVm) -> bool {
 /// or discarded, and are offered again.
 #[cfg(desktop)]
 pub(crate) fn gone(label: &str) {
-    let page = pages().remove(label);
+    let page = {
+        let mut guard = state();
+        guard.dead_renderers.remove(label);
+        guard.pages.remove(label)
+    };
+    ANSWERED.notify_all();
+    if let Some(page) = page {
+        let_go(vec![page.number]);
+    }
+}
+
+/// Window `label`'s web renderer process terminated unexpectedly (e.g. WebKitGTK
+/// `web-process-terminated` with a non-API reason). Removes its stale page and
+/// marks the window as dead until a reloaded page calls [`opened`] or the window
+/// itself is destroyed ([`gone`]), so Quit never waits on or blocks on a dead
+/// renderer while on-disk kept texts remain intact.
+#[cfg(desktop)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn renderer_terminated(label: &str) {
+    let page = {
+        let mut guard = state();
+        guard.dead_renderers.insert(label.to_owned());
+        guard.pages.remove(label)
+    };
     ANSWERED.notify_all();
     if let Some(page) = page {
         let_go(vec![page.number]);
@@ -1059,12 +1118,17 @@ pub(crate) fn totals<'a>(
 ) -> Option<Totals> {
     let by = Instant::now() + within;
     // Behind the lock a window without a page shows the lock page alone: nothing can be
-    // written there, and what was is on the disk.
+    // written there, and what was is on the disk. A window whose renderer died likewise
+    // has no live page to query.
     let locked = crate::window_lock::is_locked();
     let labels: Vec<_> = {
-        let pages = pages();
+        let guard = state();
         labels
-            .filter(|label| is_written_in(label) && !(locked && !pages.contains_key(*label)))
+            .filter(|label| {
+                is_written_in(label)
+                    && !guard.dead_renderers.contains(*label)
+                    && !(locked && !guard.pages.contains_key(*label))
+            })
             .collect()
     };
     // Behind the lock no page may say anything; before it, nobody is there yet to read the
@@ -1086,29 +1150,29 @@ pub(crate) fn totals<'a>(
             token,
         },
     );
-    let waits = |pages: &mut BTreeMap<String, Page>| {
+    let waits = |guard: &mut CloseState| {
         // One that is no more answers nothing: that is known at once.
-        labels.iter().all(|label| pages.contains_key(*label))
+        labels.iter().all(|label| guard.pages.contains_key(*label))
             && labels.iter().any(|label| {
-                let page = pages.get(*label);
+                let page = guard.pages.get(*label);
                 page.is_some_and(|page| page.counted.is_none_or(|now| now.token < token))
             })
     };
     let left = by.saturating_duration_since(Instant::now());
-    let (pages, _) = ANSWERED
-        .wait_timeout_while(pages(), left, waits)
+    let (guard, _) = ANSWERED
+        .wait_timeout_while(state(), left, waits)
         .unwrap_or_else(PoisonError::into_inner);
     // Before what it refused: a write that ends in between stands there by then.
-    if is_left_under_way(&pages) {
+    if is_left_under_way(&guard.pages) {
         return None;
     }
     let turn = kept_texts::turn();
     let none = Totals {
-        files: refused_of_closed(&pages),
+        files: refused_of_closed(&guard.pages),
         drafts: u32::from(is_dictated),
     };
     labels.into_iter().try_fold(none, |all, label| {
-        let now = pages.get(label)?.counted?;
+        let now = guard.pages.get(label)?.counted?;
         // Somebody else came to work here since: what was said is not of now.
         if now.token < token || now.turn != turn {
             return None;
@@ -1135,8 +1199,8 @@ mod tests {
     }
 
     fn reported(label: &str) -> Option<Vec<Kind>> {
-        let pages = pages();
-        let kinds = pages.get(label)?.edits.as_ref()?;
+        let guard = state();
+        let kinds = guard.pages.get(label)?.edits.as_ref()?;
         Some(kinds.iter().copied().collect())
     }
 
@@ -1169,17 +1233,17 @@ mod tests {
         assert_eq!(reported(label), None);
         counted(label, &report(after, 1, &[Kind::File]));
         assert_eq!(reported(label), Some(vec![Kind::File]));
-        pages().remove(label);
+        state().pages.remove(label);
         counted(label, &report(after, 2, &[]));
         assert_eq!(reported(label), None);
-        assert!(!pages().contains_key(label));
+        assert!(!state().pages.contains_key(label));
     }
 
     #[tokio::test]
     async fn a_stop_waits_for_every_page_and_not_for_ever() {
         let [quick, gone] = ["journey-00000000000000a3", "journey-00000000000000a4"];
         let page = open(quick);
-        pages().insert(
+        state().pages.insert(
             gone.to_owned(),
             Page {
                 number: 0,
@@ -1198,7 +1262,7 @@ mod tests {
         let waits = tokio::spawn(all_written(u32::MAX, Duration::from_secs(20)));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waits.is_finished());
-        assert!(!pages().contains_key(gone), "its page is no more");
+        assert!(!state().pages.contains_key(gone), "its page is no more");
         told(
             quick,
             page + 1,
@@ -1222,7 +1286,7 @@ mod tests {
         let silent = open("journey-00000000000000a5");
         all_written(u32::MAX, Duration::from_millis(200)).await;
         assert!(before.elapsed() < Duration::from_secs(5), "{silent}");
-        pages().remove("journey-00000000000000a5");
+        state().pages.remove("journey-00000000000000a5");
     }
 
     /// A window that says nothing, or that some of its writes were refused, may hold
@@ -1287,7 +1351,7 @@ mod tests {
             unsure(7, [&label].into_iter()),
             "it did not say what it holds"
         );
-        pages().remove(&label);
+        state().pages.remove(&label);
         let other = "voice".to_owned();
         assert!(!unsure(5, [&other].into_iter()));
     }
@@ -1448,7 +1512,7 @@ mod tests {
         assert!(!rep.confirmed);
         assert!(rep.unanswered_windows.contains(&silent_label));
         // Unregister `silent_label` before Case 5 so Case 5 settles promptly instead of timing out.
-        pages().remove(&silent_label);
+        state().pages.remove(&silent_label);
 
         // Case 5: Window appearing AFTER initial wait / during settle fails closed via final re-scan.
         let late_label = "journey-00000000000000b3".to_owned();
@@ -1567,7 +1631,7 @@ mod tests {
         );
         assert!(rep_other.failed.is_empty());
 
-        pages().remove(&ok_label);
+        state().pages.remove(&ok_label);
     }
 
     #[test]
@@ -1662,11 +1726,11 @@ mod tests {
         assert_eq!(both(), None, "a page behind the lock may say nothing");
         set_locked(false, None);
 
-        pages().remove(first);
+        state().pages.remove(first);
         let asked = Instant::now();
         assert_eq!(both(), None, "a window without a page");
         assert!(asked.elapsed() < Duration::from_secs(4), "and at once");
-        pages().remove(second);
+        state().pages.remove(second);
     }
 
     /// An answer of the person before, or to an earlier question, says nothing of now.
@@ -1699,7 +1763,7 @@ mod tests {
         assert_eq!(held(&[label], 100), None);
         late(0, 1);
         assert_eq!(held(&[label], 5_000), None);
-        pages().remove(label);
+        state().pages.remove(label);
     }
 
     /// The disk refuses a text, and its window is closed: it is in keeper's memory alone.
@@ -1743,7 +1807,7 @@ mod tests {
             Some((0, 0)),
             "its page is there, and says so itself"
         );
-        pages().remove(label);
+        state().pages.remove(label);
         kept_texts::let_go(&[page]);
         assert_eq!(held(&[], 0), Some((1, 0)));
         assert!(unsure(1, [].into_iter()), "nor does a quit pass over it");
@@ -1777,7 +1841,7 @@ mod tests {
         });
         comes.recv().expect("the disk has it");
         assert_eq!(held(&[label], 5_000), Some((1, 0)), "its page says so");
-        pages().remove(label);
+        state().pages.remove(label);
         assert_eq!(held(&[], 0), None);
         assert!(unsure(1, [].into_iter()), "nor does a quit pass over it");
         goes_on.send(()).expect("goes on");
@@ -1841,5 +1905,44 @@ mod tests {
             listening_for_wake: true,
             last_wait_ms: None,
         }));
+    }
+
+    #[tokio::test]
+    async fn dead_renderer_unblocks_quit_flush_and_rearms_after_reload() {
+        let label = "journey-00000000000000c1".to_owned();
+        let _page = open(&label);
+        assert!(unsure(42, [&label].into_iter()));
+
+        // Renderer dies unexpectedly: flush does not wait for timeout and Quit is not blocked.
+        renderer_terminated(&label);
+        let started = Instant::now();
+        all_written(42, Duration::from_secs(5)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dead renderer must not stall all_written"
+        );
+        assert!(
+            !unsure(42, [&label].into_iter()),
+            "dead renderer must not mark Quit as unsure"
+        );
+
+        // Once the reloaded page boots and calls `opened`, Quit checks it normally again.
+        let reloaded = open(&label);
+        assert!(
+            unsure(43, [&label].into_iter()),
+            "reloaded page must clear dead state until it reports"
+        );
+        counted(&label, &report(reloaded, 1, &[]));
+        told(&label, reloaded, 43, true, Vec::new(), Vec::new(), None);
+        assert!(!unsure(43, [&label].into_iter()));
+
+        // Destroying a window while dead clears both page and dead-renderer state.
+        renderer_terminated(&label);
+        gone(&label);
+        assert!(!state().dead_renderers.contains(&label));
+        assert!(
+            unsure(44, [&label].into_iter()),
+            "destroyed label is no longer marked dead"
+        );
     }
 }

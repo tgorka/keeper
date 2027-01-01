@@ -232,6 +232,11 @@ libc = "0.2"
 # `gtk::gio::AppInfo` for opening a source URI in the person's default handler
 # (`src/source_ipc.rs`). In the tree through Tauri; only the edge is new.
 gtk = { version = "0.18", features = ["v3_24"] }
+# WebKitGTK web-process crash recovery (`src/web_process_recovery.rs`): hooks
+# `web-process-terminated` on desktop WebViews so unexpected renderer deaths
+# recover cleanly and never leave a permanently dark window or hang Quit.
+# Already in the workspace lock via `keeper-companion-host` and Tauri/wry.
+webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
 # The leave a notice's press brings to bring a window up under Wayland
 # (`src/activation.rs`'s audited function). In the tree through Tauri; only the
 # edge is new.

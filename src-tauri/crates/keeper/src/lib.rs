@@ -69,6 +69,8 @@ mod kept_texts;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
 mod pdf_export;
+#[cfg(desktop)]
+mod web_process_recovery;
 mod window_launch;
 // The `keeper-file://` asset scheme (Story 45.7): it serves files out of a
 // `keeper-files` drive's folder (119.4), on every target.
@@ -938,6 +940,10 @@ pub fn run_with(mode: Mode) {
     // Says when one of keeper's windows opened, closed or took the focus.
     #[cfg(desktop)]
     let builder = builder.plugin(keeper_windows::plugin());
+    // Automatic reload + close_work cleanup when a Linux WebKitGTK renderer
+    // terminates unexpectedly (`web-process-terminated`).
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(web_process_recovery::plugin());
     // This build's platform facts — the URL spelling, the tablet, the
     // disclosure — written into the webview before the bundle runs (story
     // 98.3), so the front never renders a frame without them.
@@ -1656,6 +1662,7 @@ pub fn run_with(mode: Mode) {
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
             close_work::gone(window.label());
+            web_process_recovery::window_destroyed(window.label());
         }
         if window.label() == "main" {
             match event {

@@ -198,6 +198,25 @@ describe("reading", () => {
     expect(state().rooms[ROOM][0].name).toBe("Everybody");
     stop();
   });
+
+  it("keeps drafts and rooms references stable when an idle messages.next poll returns the same revision", async () => {
+    const stop = await followed();
+    const initialDrafts = state().drafts;
+    const initialRooms = state().rooms;
+    const looksBefore = looked.length;
+    let notifications = 0;
+    const unsub = proposedDraftsStore.subscribe(() => {
+      notifications += 1;
+    });
+    // Advance past a full idle long-poll timeout (same revision, same drafts).
+    await later(BETWEEN_MS + 35_000);
+    unsub();
+    expect(state().drafts).toBe(initialDrafts);
+    expect(state().rooms).toBe(initialRooms);
+    expect(looked).toHaveLength(looksBefore);
+    expect(notifications).toBe(0);
+    stop();
+  });
 });
 
 describe("the rows under the pointer", () => {

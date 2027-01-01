@@ -166,7 +166,7 @@ export function Calico({ at, pose }: { at: { x: number; y: number }; pose: Pose 
         if (sources === null) return null;
         return (
           <picture key={p} className="journey-calico-pose" data-of={p}>
-            <source type="image/avif" srcSet={sources.avif} sizes="4vw" />
+            {sources.avif !== "" && <source type="image/avif" srcSet={sources.avif} sizes="4vw" />}
             <source type="image/webp" srcSet={sources.webp} sizes="4vw" />
             <img src={sources.fallback} alt="" decoding="async" draggable={false} />
           </picture>

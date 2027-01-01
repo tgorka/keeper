@@ -4323,6 +4323,7 @@ dependencies = [
  "ts-rs",
  "ulid 1.2.1",
  "url",
+ "webkit2gtk",
  "wry",
  "zbus",
  "zeroize",
