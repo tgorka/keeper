@@ -1865,4 +1865,111 @@ describe("navigation and Alt+K IPC efficiency", () => {
     const recovered = await atlas.vocabulary(where);
     expect(recovered.tags.map((t) => t.text)).toContain(TEAM_DOMAIN.domain);
   });
+
+  it("preserves absent/unreadable state when setWatched(true) resolves concurrently with or after a failed river() read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const teamKey = driveKey(TEAM_DOMAIN);
+
+    // 1. Concurrent case: TEAM_DOMAIN fails and is already recorded in `absent` while RIVER_DOMAIN
+    //    is still in flight; `setWatched(true)` resolving mid-flight must preserve `absent`/`failed`.
+    let releaseHealthy = () => {};
+    const holdHealthy = new Promise<void>((resolve) => {
+      releaseHealthy = resolve;
+    });
+    const concurrentCall = async (operation: string, input: unknown) => {
+      const { domain } = (input as GraphRiverInput).target;
+      if (domain === TEAM_DOMAIN.domain) {
+        throw {
+          code: "UNAVAILABLE",
+          reason: "storage_unavailable",
+          message: "no",
+          retryable: true,
+        };
+      }
+      if (operation === "graph.river") {
+        await holdHealthy;
+        return riverFrame(input as GraphRiverInput);
+      }
+      return findNodes(input as GraphFindInput);
+    };
+    const atlas = new Atlas({ call: concurrentCall } as unknown as Pick<CoreClient, "call">, [
+      RIVER_DOMAIN,
+      TEAM_DOMAIN,
+    ]);
+
+    const pending = atlas.river(ASK);
+    await vi.waitFor(() => expect(atlas.absent.has(teamKey)).toBe(true));
+    atlas.setWatched(TEAM_DOMAIN, true);
+    atlas.setWatched(RIVER_DOMAIN, true);
+    expect(atlas.absent.has(teamKey)).toBe(true);
+    releaseHealthy();
+
+    const frame = await pending;
+    expect(frame.failed).toEqual([TEAM_DOMAIN.domain]);
+    expect(atlas.absent.has(teamKey)).toBe(true);
+
+    // 2. Post-river() case on a fresh Atlas (storage_unavailable): `setWatched(true)` after
+    //    `river()` completes must preserve `absent` and not re-query TEAM_DOMAIN.
+    let storageCalls = 0;
+    const postCall = async (operation: string, input: unknown) => {
+      const { domain } = (input as GraphRiverInput).target;
+      if (domain === TEAM_DOMAIN.domain) {
+        storageCalls += 1;
+        throw {
+          code: "UNAVAILABLE",
+          reason: "storage_unavailable",
+          message: "no",
+          retryable: true,
+        };
+      }
+      return operation === "graph.river"
+        ? riverFrame(input as GraphRiverInput)
+        : findNodes(input as GraphFindInput);
+    };
+    const atlas2 = new Atlas({ call: postCall } as unknown as Pick<CoreClient, "call">, [
+      RIVER_DOMAIN,
+      TEAM_DOMAIN,
+    ]);
+    const initial2 = await atlas2.river(ASK);
+    expect(initial2.failed).toEqual([TEAM_DOMAIN.domain]);
+    expect(atlas2.absent.has(teamKey)).toBe(true);
+    expect(storageCalls).toBe(1);
+    atlas2.setWatched(TEAM_DOMAIN, true);
+    expect(atlas2.absent.has(teamKey)).toBe(true);
+    const next2 = await atlas2.river(ASK);
+    expect(next2.failed).toEqual([TEAM_DOMAIN.domain]);
+    expect(storageCalls).toBe(1);
+
+    // 3. Missing-graph drive (`graph_unavailable`): `setWatched(true)` preserves `missing` and
+    //    keeps `failed` empty without re-querying TEAM_DOMAIN.
+    let missingCalls = 0;
+    const missingCall = async (operation: string, input: unknown) => {
+      const { domain } = (input as GraphRiverInput).target;
+      if (domain === TEAM_DOMAIN.domain) {
+        missingCalls += 1;
+        throw {
+          code: "UNAVAILABLE",
+          reason: "graph_unavailable",
+          message: "no",
+          retryable: true,
+        };
+      }
+      return operation === "graph.river"
+        ? riverFrame(input as GraphRiverInput)
+        : findNodes(input as GraphFindInput);
+    };
+    const atlas3 = new Atlas({ call: missingCall } as unknown as Pick<CoreClient, "call">, [
+      RIVER_DOMAIN,
+      TEAM_DOMAIN,
+    ]);
+    const initial3 = await atlas3.river(ASK);
+    expect(initial3.failed).toEqual([]);
+    expect(atlas3.missing.map((d) => d.domain)).toEqual([TEAM_DOMAIN.domain]);
+    expect(missingCalls).toBe(1);
+    atlas3.setWatched(TEAM_DOMAIN, true);
+    expect(atlas3.missing.map((d) => d.domain)).toEqual([TEAM_DOMAIN.domain]);
+    const next3 = await atlas3.river(ASK);
+    expect(next3.failed).toEqual([]);
+    expect(missingCalls).toBe(1);
+  });
 });

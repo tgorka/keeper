@@ -714,9 +714,18 @@ export class Atlas {
     if (active) {
       // Drop any entries cached before `graph.watch` took its baseline snapshot so a mutation
       // between an initial read and watch startup cannot stay stranded behind watched mode.
-      const prevRev = this.known.get(key)?.revision ?? null;
-      if (this.known.has(key)) this.forget(drive);
-      if (this.activeRivers > 0 && prevRev !== null) this.of(drive).revision = prevRev;
+      // Preserve any already-recorded absent/unreadable error (`watch.started` does not mean
+      // a storage-failed drive became readable; only explicit `forget()` clears `absent`).
+      const prev = this.known.get(key);
+      if (prev !== undefined) {
+        const hadAbsent = this.absent.has(key);
+        const prevAbsent = this.absent.get(key);
+        this.forget(drive);
+        if (hadAbsent) this.absent.set(key, prevAbsent);
+        else if (this.activeRivers > 0 && prev.revision !== null) {
+          this.of(drive).revision = prev.revision;
+        }
+      }
       this.watched.add(key);
     } else {
       this.watched.delete(key);
@@ -1327,7 +1336,13 @@ export class Atlas {
     const leadKey = driveKey(drive);
     const leadKnown = this.of(drive);
     const cachedLeadPath = likelyMulti && at !== undefined ? leadKnown.paths.get(at.id) : undefined;
-    const cachedPath = cachedLeadPath === undefined ? null : await cachedLeadPath.catch(() => null);
+    const cachedPath =
+      cachedLeadPath === undefined
+        ? null
+        : await cachedLeadPath.catch((error: unknown) => {
+            logPart(error);
+            return null;
+          });
     let lead: GraphRiverOutput | null = null;
     let fullLead = !likelyMulti;
     let leadPath: readonly GraphRiverNodeVm[];
