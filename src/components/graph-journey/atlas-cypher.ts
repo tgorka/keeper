@@ -235,23 +235,69 @@ async function asked(
   };
 }
 
+/** Merged Cypher vocabularies cached per `Atlas` instance and `forgotEpoch`. */
+const cypherVocabCache = new WeakMap<
+  Atlas,
+  { epoch: number; map: Map<string, Promise<CypherVocabulary>> }
+>();
+
+function cachedCypherVocabulary(
+  atlas: Atlas,
+  drivesKey: string,
+  full: boolean,
+  make: () => Promise<{ value: CypherVocabulary; partial: boolean }>,
+): Promise<CypherVocabulary> {
+  const epoch = atlas.forgotEpoch;
+  let slot = cypherVocabCache.get(atlas);
+  if (slot === undefined || slot.epoch !== epoch) {
+    slot = { epoch, map: new Map() };
+    cypherVocabCache.set(atlas, slot);
+  }
+  const fullKey = `${drivesKey}:full`;
+  const cachedFull = slot.map.get(fullKey);
+  if (cachedFull !== undefined) return cachedFull;
+  const key = full ? fullKey : `${drivesKey}:lite`;
+  const cached = slot.map.get(key);
+  if (cached !== undefined) return cached;
+  const map = slot.map;
+  const made = make().then(({ value, partial }) => {
+    if (partial && map.get(key) === made) map.delete(key);
+    return value;
+  });
+  map.set(key, made);
+  made.catch(() => {
+    if (map.get(key) === made) map.delete(key);
+  });
+  return made;
+}
+
 /** {@link Atlas.vocabulary}. */
-export async function vocabulary(atlas: Atlas, where: AskedWhere): Promise<CypherVocabulary> {
+export async function vocabulary(
+  atlas: Atlas,
+  where: AskedWhere,
+  options?: { readonly resolveProperties?: boolean },
+): Promise<CypherVocabulary> {
+  const resolveProperties = options?.resolveProperties ?? true;
   const [{ oneVocabulary }, { here }] = await Promise.all([
     import("./cypher/vocabulary"),
     asked(atlas, where),
   ]);
-  const drives = await each(
-    here.map((drive) => ({ drive })),
-    new Set(),
-    async ({ drive }) => ({
-      names: await atlas.client.call("graph.vocabulary", {
-        target: { server: drive.server, domain: drive.domain },
+  const drivesKey = here.map(driveKey).sort().join("|");
+  return cachedCypherVocabulary(atlas, drivesKey, resolveProperties, async () => {
+    const failed = new Set<string>();
+    const drives = await each(
+      here.map((drive) => ({ drive })),
+      failed,
+      async ({ drive }) => ({
+        names: await atlas.readVocabulary(drive),
+        read: (query: string) => names(atlas, drive, query),
       }),
-      read: (query: string) => names(atlas, drive, query),
-    }),
-  );
-  return oneVocabulary(drives);
+    );
+    return {
+      value: await oneVocabulary(drives, { resolveProperties }),
+      partial: failed.size > 0,
+    };
+  });
 }
 
 /** {@link Atlas.propertiesCalled}, of `drives`. */
@@ -475,11 +521,12 @@ export async function loadCypherHelp(
   where: AskedWhere,
   onVocabulary: (vocabulary: CypherVocabulary) => void,
   onQuestions: (questions: readonly Question[]) => void,
+  options?: { readonly full?: boolean },
 ): Promise<void> {
   let names = NO_WORDS;
   if (atlas.queries) {
     try {
-      names = await vocabulary(atlas, where);
+      names = await vocabulary(atlas, where, { resolveProperties: options?.full ?? true });
     } catch (error: unknown) {
       logHelp(error);
     }

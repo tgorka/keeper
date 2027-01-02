@@ -1683,3 +1683,293 @@ describe("a query of several drives", () => {
     expect(await told(noKind, goes, noKind)).toEqual(goes);
   });
 });
+
+describe("navigation and Alt+K IPC efficiency", () => {
+  it("avoids wasted graph.river/graph.find bursts across folder transitions and unrelated revision bumps", async () => {
+    let rev = 1;
+    const asked: { operation: string; input: Record<string, unknown> }[] = [];
+    const call = async (operation: string, input: unknown) => {
+      asked.push({ operation, input: input as Record<string, unknown> });
+      if (operation === "graph.river") {
+        return { ...riverFrame(input as GraphRiverInput), revision: String(rev) };
+      }
+      if (operation === "graph.find") {
+        return { ...findNodes(input as GraphFindInput), revision: String(rev) };
+      }
+      throw new Error(`unexpected ${operation}`);
+    };
+    const atlas = new Atlas({ call } as unknown as Pick<CoreClient, "call">, RIVER_DRIVES);
+    for (const drive of RIVER_DRIVES) atlas.setWatched(drive, true);
+
+    // Warm initial root frame.
+    const rootFrame = await atlas.river(ASK);
+    const agents = rootFrame.stones.find((s) => s.role === "child" && s.node.title === "Agents");
+    expect(agents).toBeDefined();
+
+    // Simulate an unrelated background write bumping `rows` without a `graph.watch` tick.
+    rev = 2;
+    const beforeMulti = asked.length;
+    const agentsFrame = await atlas.river({ ...ASK, focus: agents?.node.id ?? null });
+    const multiCalls = asked.slice(beforeMulti);
+    const multiRivers = multiCalls.filter((c) => c.operation === "graph.river");
+    const multiFinds = multiCalls.filter((c) => c.operation === "graph.find");
+    // Multi-drive stone navigation must NOT waste an extra budget:9 lead `graph.river` call or
+    // wipe root/parent caches on unrelated revision bumps.
+    expect(multiRivers.every((c) => c.input.budget === 1)).toBe(true);
+    expect(multiRivers.length).toBeLessThanOrEqual(4);
+    expect(multiFinds.length).toBeLessThanOrEqual(4);
+
+    // Listing `agents` with `atlas.search()` at a different minPriority reuses cached stoneOf
+    // without issuing extra `graph.river` calls.
+    const beforeSearch = asked.length;
+    await atlas.search({ collection: agentsFrame.focus, direct: true, limit: 100 });
+    const searchRivers = asked.slice(beforeSearch).filter((c) => c.operation === "graph.river");
+    expect(searchRivers).toHaveLength(0);
+
+    // Navigating into a single-drive child of a multi-drive parent costs only 1 `graph.river` and
+    // 0 `graph.find` calls (parent stone + children stay cached).
+    const singleChild = agentsFrame.stones.find(
+      (s) => s.role === "child" && atlas.drivesOf(s.node.id).length === 1,
+    );
+    expect(singleChild).toBeDefined();
+    rev = 3;
+    const beforeSingle = asked.length;
+    await atlas.river({ ...ASK, focus: singleChild?.node.id ?? null });
+    const singleCalls = asked.slice(beforeSingle);
+    expect(singleCalls.filter((c) => c.operation === "graph.river")).toHaveLength(1);
+    expect(singleCalls.filter((c) => c.operation === "graph.find")).toHaveLength(0);
+  });
+
+  it("shares per-drive graph.vocabulary across tags and Alt+K and issues zero graph.cypher calls on open", async () => {
+    const asked: string[] = [];
+    const call = async (operation: string, input: unknown) => {
+      asked.push(operation);
+      if (operation === "graph.vocabulary") {
+        const { domain } = (input as { target: { domain: string } }).target;
+        return {
+          ok: true,
+          domain,
+          revision: "1",
+          kinds: [{ name: "Resource", label: "file", count: 5 }],
+          relations: [{ name: "contains", label: "contains", count: 5 }],
+          joins: [],
+          properties: [
+            {
+              key: "priority",
+              label: "priority",
+              kinds: ["Resource"],
+              relations: [],
+              value: "text",
+              count: 5,
+              samples: ["'normal'"],
+            },
+            {
+              key: "`keeper:priority`",
+              label: "priority",
+              kinds: ["Resource"],
+              relations: [],
+              value: "number",
+              count: 2,
+              samples: ["20"],
+            },
+          ],
+          tags: [{ text: "work", count: 2 }],
+          functions: [],
+        };
+      }
+      if (operation === "graph.cypher") {
+        throw new Error("graph.cypher should not be called for priority vs keeper:priority");
+      }
+      return operation === "graph.river"
+        ? riverFrame(input as GraphRiverInput)
+        : findNodes(input as GraphFindInput);
+    };
+    const atlas = new Atlas({ call } as unknown as Pick<CoreClient, "call">, RIVER_DRIVES);
+    const where: AskedWhere = { drives: null, hidden: [], under: null };
+
+    // First Alt+K open reads each drive's vocabulary once and never calls `graph.cypher`.
+    const first = await atlas.vocabulary(where);
+    expect(first.properties.map((p) => p.key)).toEqual(["priority", "`keeper:priority`"]);
+    expect(asked.filter((op) => op === "graph.vocabulary")).toHaveLength(3);
+    expect(asked.filter((op) => op === "graph.cypher")).toHaveLength(0);
+
+    // Reopening Alt+K and opening the tag filter both hit cache with 0 extra IPC calls.
+    const second = await atlas.vocabulary(where);
+    expect(second).toBe(first);
+    const tags = await atlas.tags([]);
+    expect(tags).toEqual([{ text: "work", count: 6 }]);
+    expect(asked.filter((op) => op === "graph.vocabulary")).toHaveLength(3);
+    expect(asked.filter((op) => op === "graph.cypher")).toHaveLength(0);
+
+    // Forgetting one drive refreshes only that drive.
+    atlas.forget(TEAM_DOMAIN);
+    await atlas.vocabulary(where);
+    expect(asked.filter((op) => op === "graph.vocabulary")).toHaveLength(4);
+  });
+
+  it("pins known.revision while watched, flushes pre-watch cache on setWatched(true), and never caches partial vocabulary failures", async () => {
+    let rev = 1;
+    let failTeamVocab = true;
+    const asked: { operation: string; domain: string }[] = [];
+    const call = async (operation: string, input: unknown) => {
+      const domain = (input as { target: { domain: string } }).target.domain;
+      asked.push({ operation, domain });
+      if (operation === "graph.vocabulary") {
+        if (domain === TEAM_DOMAIN.domain && failTeamVocab) {
+          throw new Error("transient storage error");
+        }
+        return {
+          ok: true,
+          domain,
+          revision: String(rev),
+          kinds: [{ name: "Resource", label: "file", count: 5 }],
+          relations: [],
+          joins: [],
+          properties: [],
+          tags: [{ text: domain, count: 1 }],
+          functions: [],
+        };
+      }
+      if (operation === "graph.river") {
+        return { ...riverFrame(input as GraphRiverInput), revision: String(rev) };
+      }
+      return { ...findNodes(input as GraphFindInput), revision: String(rev) };
+    };
+    const atlas = new Atlas({ call } as unknown as Pick<CoreClient, "call">, RIVER_DRIVES);
+
+    // Pre-watch read caches rev "1". Enabling watch flushes pre-watch entries so a mutation
+    // between the initial read and watch startup cannot stay stranded.
+    await atlas.river(ASK);
+    const beforeWatch = asked.length;
+    for (const drive of RIVER_DRIVES) atlas.setWatched(drive, true);
+    rev = 2;
+    const postWatchRoot = await atlas.river(ASK);
+    expect(asked.length).toBeGreaterThan(beforeWatch);
+    expect(postWatchRoot.revisions[driveKey(RIVER_DOMAIN)]).toBe("2");
+
+    // While watched, an unrelated revision bump ("3") keeps known.revision pinned at "2" so a
+    // watch tick for "3" never sees `event.revision === read` and drops invalidation.
+    rev = 3;
+    const agents = postWatchRoot.stones.find(
+      (s) => s.role === "child" && s.node.title === "Agents",
+    );
+    const agentsFrame = await atlas.river({ ...ASK, focus: agents?.node.id ?? null });
+    expect(agentsFrame.revisions[driveKey(RIVER_DOMAIN)]).toBe("2");
+
+    // Partial vocabulary failure (one drive fails) must not be cached on the merged entry.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const where: AskedWhere = { drives: null, hidden: [], under: null };
+    const partial = await atlas.vocabulary(where);
+    expect(partial.tags.map((t) => t.text)).not.toContain(TEAM_DOMAIN.domain);
+    failTeamVocab = false;
+    const recovered = await atlas.vocabulary(where);
+    expect(recovered.tags.map((t) => t.text)).toContain(TEAM_DOMAIN.domain);
+  });
+
+  it("preserves absent/unreadable state when setWatched(true) resolves concurrently with or after a failed river() read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const teamKey = driveKey(TEAM_DOMAIN);
+
+    // 1. Concurrent case: TEAM_DOMAIN fails and is already recorded in `absent` while RIVER_DOMAIN
+    //    is still in flight; `setWatched(true)` resolving mid-flight must preserve `absent`/`failed`.
+    let releaseHealthy = () => {};
+    const holdHealthy = new Promise<void>((resolve) => {
+      releaseHealthy = resolve;
+    });
+    const concurrentCall = async (operation: string, input: unknown) => {
+      const { domain } = (input as GraphRiverInput).target;
+      if (domain === TEAM_DOMAIN.domain) {
+        throw {
+          code: "UNAVAILABLE",
+          reason: "storage_unavailable",
+          message: "no",
+          retryable: true,
+        };
+      }
+      if (operation === "graph.river") {
+        await holdHealthy;
+        return riverFrame(input as GraphRiverInput);
+      }
+      return findNodes(input as GraphFindInput);
+    };
+    const atlas = new Atlas({ call: concurrentCall } as unknown as Pick<CoreClient, "call">, [
+      RIVER_DOMAIN,
+      TEAM_DOMAIN,
+    ]);
+
+    const pending = atlas.river(ASK);
+    await vi.waitFor(() => expect(atlas.absent.has(teamKey)).toBe(true));
+    atlas.setWatched(TEAM_DOMAIN, true);
+    atlas.setWatched(RIVER_DOMAIN, true);
+    expect(atlas.absent.has(teamKey)).toBe(true);
+    releaseHealthy();
+
+    const frame = await pending;
+    expect(frame.failed).toEqual([TEAM_DOMAIN.domain]);
+    expect(atlas.absent.has(teamKey)).toBe(true);
+
+    // 2. Post-river() case on a fresh Atlas (storage_unavailable): `setWatched(true)` after
+    //    `river()` completes must preserve `absent` and not re-query TEAM_DOMAIN.
+    let storageCalls = 0;
+    const postCall = async (operation: string, input: unknown) => {
+      const { domain } = (input as GraphRiverInput).target;
+      if (domain === TEAM_DOMAIN.domain) {
+        storageCalls += 1;
+        throw {
+          code: "UNAVAILABLE",
+          reason: "storage_unavailable",
+          message: "no",
+          retryable: true,
+        };
+      }
+      return operation === "graph.river"
+        ? riverFrame(input as GraphRiverInput)
+        : findNodes(input as GraphFindInput);
+    };
+    const atlas2 = new Atlas({ call: postCall } as unknown as Pick<CoreClient, "call">, [
+      RIVER_DOMAIN,
+      TEAM_DOMAIN,
+    ]);
+    const initial2 = await atlas2.river(ASK);
+    expect(initial2.failed).toEqual([TEAM_DOMAIN.domain]);
+    expect(atlas2.absent.has(teamKey)).toBe(true);
+    expect(storageCalls).toBe(1);
+    atlas2.setWatched(TEAM_DOMAIN, true);
+    expect(atlas2.absent.has(teamKey)).toBe(true);
+    const next2 = await atlas2.river(ASK);
+    expect(next2.failed).toEqual([TEAM_DOMAIN.domain]);
+    expect(storageCalls).toBe(1);
+
+    // 3. Missing-graph drive (`graph_unavailable`): `setWatched(true)` preserves `missing` and
+    //    keeps `failed` empty without re-querying TEAM_DOMAIN.
+    let missingCalls = 0;
+    const missingCall = async (operation: string, input: unknown) => {
+      const { domain } = (input as GraphRiverInput).target;
+      if (domain === TEAM_DOMAIN.domain) {
+        missingCalls += 1;
+        throw {
+          code: "UNAVAILABLE",
+          reason: "graph_unavailable",
+          message: "no",
+          retryable: true,
+        };
+      }
+      return operation === "graph.river"
+        ? riverFrame(input as GraphRiverInput)
+        : findNodes(input as GraphFindInput);
+    };
+    const atlas3 = new Atlas({ call: missingCall } as unknown as Pick<CoreClient, "call">, [
+      RIVER_DOMAIN,
+      TEAM_DOMAIN,
+    ]);
+    const initial3 = await atlas3.river(ASK);
+    expect(initial3.failed).toEqual([]);
+    expect(atlas3.missing.map((d) => d.domain)).toEqual([TEAM_DOMAIN.domain]);
+    expect(missingCalls).toBe(1);
+    atlas3.setWatched(TEAM_DOMAIN, true);
+    expect(atlas3.missing.map((d) => d.domain)).toEqual([TEAM_DOMAIN.domain]);
+    const next3 = await atlas3.river(ASK);
+    expect(next3.failed).toEqual([]);
+    expect(missingCalls).toBe(1);
+  });
+});

@@ -389,6 +389,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     hidden ?? NO_HIDDEN,
     givenHelp === undefined && unfolded && (cypher || empty),
     question,
+    cypher,
   );
   const help = givenHelp ?? ownHelp;
   const standing = answer !== null || waiting;
@@ -538,13 +539,13 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     [search.unfold, search.fold, unfolded, cypher, fieldNow, focusField, focusPill],
   );
   useEffect(() => {
-    if (unfolded) void loadPanel().catch(logPanel);
-    else {
+    if (unfolded && cypher) void loadPanel().catch(logPanel);
+    if (!unfolded) {
       setNotice(null);
       // However it was left, the next visit does not lead back to before this one.
       from.current = null;
     }
-  }, [unfolded]);
+  }, [unfolded, cypher]);
   // A search goes without them; what refused them is said where they would stand.
   const chips = usePressed(FACE_FILTER, unfolded, { refuse: setNotice });
 

@@ -148,7 +148,28 @@ macro_rules! number_sql {
          THEN CAST(json_extract(n.properties, '$.\"keeper:priority\"') AS INTEGER) END)"
     };
 }
-const NUMBER: &str = number_sql!();
+pub(crate) const NUMBER: &str = number_sql!();
+
+/// The `files_entries.id` named by node `n` in the same domain (`file_ref::named`).
+/// Matches the expression indexed by `_keeper_kg_nodes_active_id` and
+/// `_keeper_kg_nodes_active_order` in `keeper-replica`.
+macro_rules! entry_id_sql {
+    () => {
+        "(CASE WHEN n.kind = 'Resource' \
+           AND json_extract(n.properties, '$.\"$locator\".kind') = 'internal' \
+           AND json_type(n.properties, '$.\"$locator\".locator') = 'text' \
+           AND substr(json_extract(n.properties, '$.\"$locator\".locator'), 1, length(n.graph) + 7) = 'files:' || n.graph || '/' \
+           AND length(json_extract(n.properties, '$.\"$locator\".locator')) = length(n.graph) + 33 \
+           THEN substr(json_extract(n.properties, '$.\"$locator\".locator'), length(n.graph) + 8) \
+         WHEN n.kind = 'Collection' \
+           AND json_type(n.properties, '$.\"okf:directory\"') = 'text' \
+           AND substr(json_extract(n.properties, '$.\"okf:directory\"'), 1, length(n.graph) + 7) = 'files:' || n.graph || '/' \
+           AND length(json_extract(n.properties, '$.\"okf:directory\"')) = length(n.graph) + 33 \
+           THEN substr(json_extract(n.properties, '$.\"okf:directory\"'), length(n.graph) + 8) \
+         END)"
+    };
+}
+pub(crate) const ENTRY_ID: &str = entry_id_sql!();
 
 /// What node `n`'s edges say of what it stands for ([`stands_for`]): `configures`
 /// where it configures something, `settings` where it lies directly in a folder of
@@ -190,6 +211,9 @@ macro_rules! ulid_ts_sql {
     };
 }
 
+pub(crate) const ULID_TS_NODE: &str = ulid_ts_sql!("n.updated_event_id");
+pub(crate) const ULID_TS_FILE: &str = ulid_ts_sql!("f.updated_event_id");
+
 /// The 10-character ULID timestamp prefix of the `files_entries` row named by
 /// node `n` in the same domain (`file_ref::named`), looked up by primary key
 /// `files_entries.id`.
@@ -198,19 +222,9 @@ macro_rules! file_updated_ts_sql {
         concat!(
             "(SELECT ",
             ulid_ts_sql!("f.updated_event_id"),
-            " FROM files_entries f WHERE f.domain = n.graph AND f.id = (\
-             CASE WHEN n.kind = 'Resource' \
-               AND json_extract(n.properties, '$.\"$locator\".kind') = 'internal' \
-               AND json_type(n.properties, '$.\"$locator\".locator') = 'text' \
-               AND substr(json_extract(n.properties, '$.\"$locator\".locator'), 1, length(n.graph) + 7) = 'files:' || n.graph || '/' \
-               AND length(json_extract(n.properties, '$.\"$locator\".locator')) = length(n.graph) + 33 \
-               THEN substr(json_extract(n.properties, '$.\"$locator\".locator'), length(n.graph) + 8) \
-             WHEN n.kind = 'Collection' \
-               AND json_type(n.properties, '$.\"okf:directory\"') = 'text' \
-               AND substr(json_extract(n.properties, '$.\"okf:directory\"'), 1, length(n.graph) + 7) = 'files:' || n.graph || '/' \
-               AND length(json_extract(n.properties, '$.\"okf:directory\"')) = length(n.graph) + 33 \
-               THEN substr(json_extract(n.properties, '$.\"okf:directory\"'), length(n.graph) + 8) \
-             END))"
+            " FROM files_entries f WHERE f.domain = n.graph AND f.id = ",
+            entry_id_sql!(),
+            ")"
         )
     };
 }
@@ -247,7 +261,7 @@ const NODE: &str = concat!(
 
 /// The SQL expression for `updated_ts` given which tables expose
 /// `updated_event_id` on this replica (D-126).
-fn updated_ts_sql(schema: UpdatedSchema) -> &'static str {
+pub(crate) fn updated_ts_sql(schema: UpdatedSchema) -> &'static str {
     match (schema.nodes, schema.files) {
         (true, true) => concat!(
             "NULLIF(MAX(COALESCE(",
@@ -884,20 +898,6 @@ struct Counts {
 }
 
 impl Counts {
-    /// The columns [`Counts::of`] reads, over a member `n`; they bind the
-    /// frame's threshold twice.
-    fn columns() -> String {
-        let band = band_sql();
-        format!(
-            "COUNT(DISTINCT CASE WHEN n.kind = 'Collection' THEN n.id END) AS collections, \
-             COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' THEN n.id END) AS entries, \
-             COUNT(DISTINCT CASE WHEN n.kind = 'Collection' AND {band} > ? THEN n.id END) \
-               AS collections_below, \
-             COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' AND {band} > ? THEN n.id END) \
-               AS entries_below"
-        )
-    }
-
     fn of(row: &Map<String, Value>) -> Self {
         Self {
             collections: count(row, "collections"),
@@ -1015,6 +1015,25 @@ impl Reader<'_> {
         Ok(topics)
     }
 
+    /// The domain's topics as `(id, normalised_tag)` without hydrating full
+    /// [`NODE`] columns or correlated subqueries.
+    pub(crate) fn topics_light(&self) -> Result<Vec<(String, String)>, ReadError> {
+        let sql = format!(
+            "SELECT n.id AS id, json_extract(n.properties, '$.\"{TAG}\"') AS tag \
+             FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+             AND {ACTIVE} AND json_type(n.properties, '$.\"{TAG}\"') = 'text'"
+        );
+        Ok(self
+            .query(&sql, &[json!(self.domain)])?
+            .iter()
+            .filter_map(|row| {
+                let id = text(row, "id")?;
+                let tag = text(row, "tag").and_then(|tag| defined_tag(&tag))?;
+                Some((id, tag))
+            })
+            .collect())
+    }
+
     /// The active collections holding each of `children`, as
     /// `(child, collection)`, each child's by the collection's title, id.
     pub(crate) fn parents(&self, children: &[String]) -> Result<Vec<(String, Item)>, ReadError> {
@@ -1022,7 +1041,7 @@ impl Reader<'_> {
         let mut out = Vec::new();
         for chunk in children.chunks(CHUNK) {
             let sql = format!(
-                "SELECT e.to_id AS child, {node} FROM kg_edges e JOIN kg_nodes n \
+                "SELECT e.to_id AS child, {node} FROM kg_edges e CROSS JOIN kg_nodes n \
                    ON n.graph = e.graph AND n.id = e.from_id \
                  WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
                  AND n.kind = 'Collection' AND {ACTIVE} AND e.to_id IN ({}) \
@@ -1182,17 +1201,187 @@ impl Reader<'_> {
         Ok(Some(chain))
     }
 
-    /// `owner`'s active members of `which` kind at or above `threshold`,
-    /// each once however it is held (the earliest order key of its `contains`
-    /// edges), in the owner's order: priority, `sort`, title, id.
-    ///
-    /// Two-phase execution: first selects only the winning `LIMIT` ids using
-    /// the minimal sort expressions, then hydrates full [`NODE`] columns
-    /// (including `place_sql` correlated subqueries and JSON fields) only for
-    /// the returned page rather than every discarded member of large folders.
+    /// [`Reader::path_until`] batched across multiple `targets`, sharing
+    /// ancestor queries level-by-level while preserving the exact shortest-path
+    /// and fallback-chain semantics of [`Reader::path_until`].
+    pub(crate) fn paths_until(
+        &self,
+        root: Option<&Item>,
+        targets: &[&Item],
+        until: Option<&Until>,
+    ) -> Result<Option<HashMap<String, Vec<Item>>>, ReadError> {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
+        let mut out: HashMap<String, Vec<Item>> = HashMap::with_capacity(targets.len());
+        let mut unique: Vec<&Item> = Vec::new();
+        let mut seen_targets: HashSet<&str> = HashSet::new();
+        let root_id = root.map(Item::id);
+        for target in targets {
+            if !seen_targets.insert(target.id()) {
+                continue;
+            }
+            if root_id == Some(target.id()) {
+                out.insert(target.node.id.clone(), vec![(*target).clone()]);
+            } else {
+                unique.push(*target);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Some(out));
+        }
+        if unique.len() == 1 {
+            let Some(path) = self.path_until(root, unique[0], until)? else {
+                return Ok(None);
+            };
+            out.insert(unique[0].node.id.clone(), path);
+            return Ok(Some(out));
+        }
+        // Pre-fetch ancestor parents level-by-level across all targets at once.
+        let mut above: HashMap<String, Vec<Item>> = HashMap::new();
+        let mut frontier: Vec<String> = unique.iter().map(|t| t.node.id.clone()).collect();
+        for _ in 0..MAX_DEPTH {
+            if frontier.is_empty() {
+                break;
+            }
+            if until.is_some_and(Until::over) {
+                return Ok(None);
+            }
+            for id in &frontier {
+                above.entry(id.clone()).or_default();
+            }
+            let mut next = Vec::new();
+            let mut queued: HashSet<String> = HashSet::new();
+            for (child, parent) in self.parents(&frontier)? {
+                let pid = parent.node.id.clone();
+                if root_id != Some(pid.as_str())
+                    && !above.contains_key(&pid)
+                    && queued.insert(pid.clone())
+                {
+                    next.push(pid);
+                }
+                above.entry(child).or_default().push(parent);
+            }
+            next.truncate(MAX_MEMBERS);
+            frontier = next;
+        }
+        for target in unique {
+            if until.is_some_and(Until::over) {
+                return Ok(None);
+            }
+            let Some(path) = self.path_until_cached(root, target, &mut above, until)? else {
+                return Ok(None);
+            };
+            out.insert(target.node.id.clone(), path);
+        }
+        Ok(Some(out))
+    }
+
+    fn path_until_cached(
+        &self,
+        root: Option<&Item>,
+        focus: &Item,
+        above: &mut HashMap<String, Vec<Item>>,
+        until: Option<&Until>,
+    ) -> Result<Option<Vec<Item>>, ReadError> {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
+        if let Some(root) = root {
+            if root.id() == focus.id() {
+                return Ok(Some(vec![focus.clone()]));
+            }
+            let mut toward: HashMap<String, (Item, String)> = HashMap::new();
+            let mut seen: HashSet<String> = HashSet::from([focus.node.id.clone()]);
+            let mut frontier = vec![focus.node.id.clone()];
+            for _ in 0..MAX_DEPTH {
+                if frontier.is_empty() {
+                    break;
+                }
+                if until.is_some_and(Until::over) {
+                    return Ok(None);
+                }
+                let missing: Vec<String> = frontier
+                    .iter()
+                    .filter(|id| !above.contains_key(id.as_str()))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    for id in &missing {
+                        above.entry(id.clone()).or_default();
+                    }
+                    for (child, parent) in self.parents(&missing)? {
+                        above.entry(child).or_default().push(parent);
+                    }
+                }
+                let mut next = Vec::new();
+                // Order matches `parents`: sorted by `(child_id, title, id)` across
+                // the frontier, so sort `frontier` by id before scanning `above`.
+                let mut ordered = frontier;
+                ordered.sort();
+                ordered.dedup();
+                for child in ordered {
+                    let Some(parents) = above.get(&child) else {
+                        continue;
+                    };
+                    for parent in parents {
+                        let id = parent.node.id.clone();
+                        if !seen.insert(id.clone()) {
+                            continue;
+                        }
+                        toward.insert(id.clone(), (parent.clone(), child.clone()));
+                        if id == root.node.id {
+                            let mut out = Vec::new();
+                            let mut at = id;
+                            while let Some((item, child)) = toward.get(&at) {
+                                out.push(item.clone());
+                                if child == &focus.node.id {
+                                    break;
+                                }
+                                at = child.clone();
+                            }
+                            out.push(focus.clone());
+                            return Ok(Some(out));
+                        }
+                        next.push(id);
+                    }
+                }
+                next.truncate(MAX_MEMBERS);
+                frontier = next;
+            }
+        }
+        let mut chain = vec![focus.clone()];
+        let mut seen: HashSet<String> = HashSet::from([focus.node.id.clone()]);
+        let mut at = focus.node.id.clone();
+        for _ in 0..MAX_DEPTH {
+            if until.is_some_and(Until::over) {
+                return Ok(None);
+            }
+            if !above.contains_key(&at) {
+                above.entry(at.clone()).or_default();
+                for (child, parent) in self.parents(std::slice::from_ref(&at))? {
+                    above.entry(child).or_default().push(parent);
+                }
+            }
+            let Some(parent) = above.get(&at).and_then(|list| list.first()).cloned() else {
+                break;
+            };
+            if !seen.insert(parent.node.id.clone()) {
+                break;
+            }
+            at = parent.node.id.clone();
+            chain.push(parent);
+        }
+        chain.reverse();
+        Ok(Some(chain))
+    }
+
     /// Hydrate [`Item`]s for `picked_ids` in one batched query (or chunked
     /// when over [`CHUNK`]), returning a map keyed by node id.
-    fn hydrate_ids(&self, picked_ids: &[String]) -> Result<HashMap<String, Item>, ReadError> {
+    pub(crate) fn hydrate_ids(
+        &self,
+        picked_ids: &[String],
+    ) -> Result<HashMap<String, Item>, ReadError> {
         if picked_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1200,7 +1389,7 @@ impl Reader<'_> {
         let mut by_id: HashMap<String, Item> = HashMap::with_capacity(picked_ids.len());
         for chunk in picked_ids.chunks(CHUNK) {
             let hydrate = format!(
-                "SELECT {node} FROM kg_nodes n WHERE n.graph = ? AND n.id IN ({})",
+                "SELECT {node} FROM kg_nodes n WHERE n.graph = ? AND {ACTIVE} AND n.id IN ({})",
                 placeholders(chunk.len())
             );
             let mut hparams = vec![json!(self.domain)];
@@ -1210,6 +1399,121 @@ impl Reader<'_> {
             }
         }
         Ok(by_id)
+    }
+
+    /// Resolve folded variant ids per owner in `owners` using the domain's
+    /// cached `keeper:variant_of` pairs, avoiding the 3-level correlated
+    /// `is_a_row` subquery per member. Returns `Ok(None)` when the domain has
+    /// more than the cached variant cap and callers should fall back to SQL.
+    pub(crate) fn folded_in_owners(
+        &self,
+        owners: &[&Item],
+    ) -> Result<Option<HashMap<String, HashSet<String>>>, ReadError> {
+        let Some(cache) = self.graph.variants()? else {
+            return Ok(None);
+        };
+        if cache.foldable.is_empty() || owners.is_empty() {
+            return Ok(Some(HashMap::new()));
+        }
+        let mut by_main: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (variant, main) in &cache.foldable {
+            by_main
+                .entry(main.as_str())
+                .or_default()
+                .push(variant.as_str());
+        }
+        let mains: Vec<String> = by_main.keys().map(|id| (*id).to_owned()).collect();
+        let owner_ids: Vec<String> = owners.iter().map(|o| o.node.id.clone()).collect();
+        let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+        // Drive from the few distinct variant main ids via `_keeper_kg_edges_to_cover`.
+        for main_chunk in mains.chunks(CHUNK) {
+            for owner_chunk in owner_ids.chunks(CHUNK) {
+                let sql = format!(
+                    "SELECT e.from_id AS owner, e.to_id AS main FROM kg_edges e \
+                     WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
+                       AND e.to_id IN ({}) AND +e.from_id IN ({})",
+                    placeholders(main_chunk.len()),
+                    placeholders(owner_chunk.len()),
+                );
+                let mut params = vec![json!(self.domain)];
+                params.extend(ids(main_chunk));
+                params.extend(ids(owner_chunk));
+                for row in self.query(&sql, &params)? {
+                    let (Some(owner), Some(main)) = (text(&row, "owner"), text(&row, "main"))
+                    else {
+                        continue;
+                    };
+                    if let Some(variants) = by_main.get(main.as_str()) {
+                        let set = out.entry(owner).or_default();
+                        for variant in variants {
+                            set.insert((*variant).to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        for owner in owners {
+            let Some(tag) = owner.node.tag.as_deref() else {
+                continue;
+            };
+            let escaped = ui::like(tag);
+            for main_chunk in mains.chunks(CHUNK) {
+                let sql = format!(
+                    "SELECT DISTINCT nt.node_id AS main \
+                     FROM kg_node_tags nt \
+                     CROSS JOIN kg_tags t ON t.graph = nt.graph AND t.id = nt.tag_id \
+                     WHERE nt.graph = ? AND nt.node_id IN ({}) AND {}",
+                    placeholders(main_chunk.len()),
+                    lies_under("?", "?"),
+                );
+                let mut params = vec![json!(self.domain)];
+                params.extend(ids(main_chunk));
+                params.push(json!(tag));
+                params.push(json!(escaped));
+                for row in self.query(&sql, &params)? {
+                    let Some(main) = text(&row, "main") else {
+                        continue;
+                    };
+                    if let Some(variants) = by_main.get(main.as_str()) {
+                        let set = out.entry(owner.node.id.clone()).or_default();
+                        for variant in variants {
+                            set.insert((*variant).to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// SQL filter excluding folded variants of `owner`'s list (matching
+    /// [`a_row_of`]), using [`Self::folded_in_owners`] when within the variant
+    /// cache cap and falling back to [`a_row_of`] otherwise.
+    pub(crate) fn folded_filter_for_owner(
+        &self,
+        owner: &Item,
+    ) -> Result<(String, Vec<Value>), ReadError> {
+        let Some(mut folded_map) = self.folded_in_owners(&[owner])? else {
+            return Ok(a_row_of(owner, self.domain));
+        };
+        let Some(folded) = folded_map.remove(owner.id()) else {
+            return Ok((String::new(), Vec::new()));
+        };
+        if folded.is_empty() {
+            return Ok((String::new(), Vec::new()));
+        }
+        let mut sorted: Vec<String> = folded.into_iter().collect();
+        sorted.sort();
+        if sorted.len() <= CHUNK {
+            let sql = format!(" AND n.id NOT IN ({})", placeholders(sorted.len()));
+            let params: Vec<Value> = ids(&sorted).collect();
+            Ok((sql, params))
+        } else {
+            Ok((
+                " AND n.id NOT IN (SELECT value FROM json_each(?))".to_owned(),
+                vec![json!(json!(sorted).to_string())],
+            ))
+        }
     }
 
     /// Phase 1 of [`Self::members`]: select only the ordered winning node ids
@@ -1228,87 +1532,119 @@ impl Reader<'_> {
         }
         let band = band_sql();
         let (held, bound) = self.held(owner);
-        let (row, of_rows) = if self.graph.has_variants()? {
-            a_row_of(owner, self.domain)
-        } else {
-            (String::new(), Vec::new())
-        };
-        let (sql, mut params) = match sort.sql() {
-            None => {
+        let (row, of_rows) = self.folded_filter_for_owner(owner)?;
+        let (sql, mut params) = match sort {
+            Sort::Updated => {
                 let schema = self.graph.updated_schema()?;
-                let updated = match (schema.nodes, schema.files) {
-                    (true, true) => concat!(
-                        "NULLIF(MAX(COALESCE(",
-                        ulid_ts_sql!("b.node_ev"),
-                        ", ''), COALESCE((SELECT ",
-                        ulid_ts_sql!("f.updated_event_id"),
-                        " FROM files_entries f WHERE f.domain = b.graph AND f.id = (\
-                         CASE WHEN b.raw_ref IS NOT NULL \
-                           AND substr(b.raw_ref, 1, length(b.graph) + 7) = 'files:' || b.graph || '/' \
-                           AND length(b.raw_ref) = length(b.graph) + 33 \
-                           THEN substr(b.raw_ref, length(b.graph) + 8) END)), '')), '')"
-                    ),
-                    (true, false) => ulid_ts_sql!("b.node_ev"),
-                    (false, true) => concat!(
-                        "(SELECT ",
-                        ulid_ts_sql!("f.updated_event_id"),
-                        " FROM files_entries f WHERE f.domain = b.graph AND f.id = (\
-                         CASE WHEN b.raw_ref IS NOT NULL \
-                           AND substr(b.raw_ref, 1, length(b.graph) + 7) = 'files:' || b.graph || '/' \
-                           AND length(b.raw_ref) = length(b.graph) + 33 \
-                           THEN substr(b.raw_ref, length(b.graph) + 8) END))"
-                    ),
-                    (false, false) => "NULL",
-                };
-                let node_ev_col = if schema.nodes {
-                    "n.updated_event_id"
-                } else {
-                    "NULL"
-                };
-                let raw_ref_col = if schema.files {
-                    "CASE WHEN n.kind = 'Resource' \
-                       AND (instr(n.properties, '$locator') > 0 OR instr(n.properties, '\\u') > 0) \
-                       AND json_extract(n.properties, '$.\"$locator\".kind') = 'internal' \
-                       AND json_type(n.properties, '$.\"$locator\".locator') = 'text' \
-                       THEN json_extract(n.properties, '$.\"$locator\".locator') \
-                     WHEN n.kind = 'Collection' \
-                       AND (instr(n.properties, 'okf:directory') > 0 OR instr(n.properties, '\\u') > 0) \
-                       AND json_type(n.properties, '$.\"okf:directory\"') = 'text' \
-                       THEN json_extract(n.properties, '$.\"okf:directory\"') END"
-                } else {
-                    "NULL"
-                };
-                (
-                    format!(
+                let sql = match (schema.nodes, schema.files) {
+                    (true, true) => format!(
                         "SELECT b.id AS id FROM ( \
-                           SELECT n.id AS id, n.graph AS graph, n.title AS title, \
-                             {NUMBER} AS number, {node_ev_col} AS node_ev, {raw_ref_col} AS raw_ref \
+                           SELECT DISTINCT n.id AS id, n.graph AS graph, n.title AS title, \
+                             {NUMBER} AS number, {ULID_TS_NODE} AS node_ts, {ENTRY_ID} AS entry_id \
                            FROM {held} e \
                              CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-                           WHERE {ACTIVE}{row}{} \
-                           GROUP BY n.id \
+                           WHERE {ACTIVE}{row}{} AND {band} <= ? \
                          ) b \
-                         WHERE (CASE WHEN b.number <= {HIGH_AT} THEN 0 WHEN b.number >= {LOW_AT} THEN 2 ELSE 1 END) <= ? \
-                         ORDER BY b.number IS NULL, b.number, {updated} DESC NULLS LAST, b.title, b.id \
+                         ORDER BY b.number IS NULL, b.number, \
+                           NULLIF(MAX(COALESCE(b.node_ts, ''), COALESCE( \
+                             (SELECT {ULID_TS_FILE} FROM files_entries f \
+                              WHERE f.domain = b.graph AND f.id = b.entry_id), \
+                             '' \
+                           )), '') DESC NULLS LAST, \
+                           b.title, b.id \
                          LIMIT ? OFFSET ?",
                         which.filter()
                     ),
-                    Vec::new(),
-                )
+                    (true, false) => format!(
+                        "SELECT b.id AS id FROM ( \
+                           SELECT DISTINCT n.id AS id, n.title AS title, \
+                             {NUMBER} AS number, {ULID_TS_NODE} AS node_ts \
+                           FROM {held} e \
+                             CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                           WHERE {ACTIVE}{row}{} AND {band} <= ? \
+                         ) b \
+                         ORDER BY b.number IS NULL, b.number, b.node_ts DESC NULLS LAST, b.title, b.id \
+                         LIMIT ? OFFSET ?",
+                        which.filter()
+                    ),
+                    (false, true) => format!(
+                        "SELECT b.id AS id FROM ( \
+                           SELECT DISTINCT n.id AS id, n.graph AS graph, n.title AS title, \
+                             {NUMBER} AS number, {ENTRY_ID} AS entry_id \
+                           FROM {held} e \
+                             CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                           WHERE {ACTIVE}{row}{} AND {band} <= ? \
+                         ) b \
+                         ORDER BY b.number IS NULL, b.number, \
+                           (SELECT {ULID_TS_FILE} FROM files_entries f \
+                            WHERE f.domain = b.graph AND f.id = b.entry_id) DESC NULLS LAST, \
+                           b.title, b.id \
+                         LIMIT ? OFFSET ?",
+                        which.filter()
+                    ),
+                    (false, false) => format!(
+                        "SELECT b.id AS id FROM ( \
+                           SELECT DISTINCT n.id AS id, n.title AS title, {NUMBER} AS number \
+                           FROM {held} e \
+                             CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                           WHERE {ACTIVE}{row}{} AND {band} <= ? \
+                         ) b \
+                         ORDER BY b.number IS NULL, b.number, b.title, b.id \
+                         LIMIT ? OFFSET ?",
+                        which.filter()
+                    ),
+                };
+                (sql, Vec::new())
             }
-            Some((key, direction, path)) => (
+            Sort::Title => (
                 format!(
-                    "SELECT n.id AS id, {NUMBER} AS number, MIN({key}) AS sort_key \
-                     FROM {held} e \
-                       CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-                     WHERE {ACTIVE}{row}{} AND {band} <= ? \
-                     GROUP BY n.id \
-                     ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, n.title, n.id \
+                    "SELECT b.id AS id FROM ( \
+                       SELECT DISTINCT n.id AS id, {NUMBER} AS number, n.title AS title \
+                       FROM {held} e \
+                         CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                       WHERE {ACTIVE}{row}{} AND {band} <= ? \
+                     ) b \
+                     ORDER BY b.number IS NULL, b.number, b.title IS NULL, b.title ASC, b.id \
                      LIMIT ? OFFSET ?",
                     which.filter()
                 ),
-                path.map(Value::String).into_iter().collect(),
+                Vec::new(),
             ),
+            Sort::Order => {
+                let (key, direction, path) = sort.sql().unwrap_or(("n.title", "ASC", None));
+                (
+                    format!(
+                        "SELECT n.id AS id, {NUMBER} AS number, MIN({key}) AS sort_key \
+                         FROM {held} e \
+                           CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                         WHERE {ACTIVE}{row}{} AND {band} <= ? \
+                         GROUP BY n.id \
+                         ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, n.title, n.id \
+                         LIMIT ? OFFSET ?",
+                        which.filter()
+                    ),
+                    path.map(Value::String).into_iter().collect(),
+                )
+            }
+            Sort::Date | Sort::Property(_) => {
+                let (key, direction, path) = sort.sql().unwrap_or(("n.title", "ASC", None));
+                (
+                    format!(
+                        "SELECT b.id AS id FROM ( \
+                           SELECT DISTINCT n.id AS id, {NUMBER} AS number, {key} AS sort_key, \
+                             n.title AS title \
+                           FROM {held} e \
+                             CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                           WHERE {ACTIVE}{row}{} AND {band} <= ? \
+                         ) b \
+                         ORDER BY b.number IS NULL, b.number, b.sort_key IS NULL, \
+                           b.sort_key {direction}, b.title, b.id \
+                         LIMIT ? OFFSET ?",
+                        which.filter()
+                    ),
+                    path.map(Value::String).into_iter().collect(),
+                )
+            }
         };
         params.extend(bound);
         params.extend(of_rows);
@@ -1392,8 +1728,10 @@ impl Reader<'_> {
     /// Whether `member`, of `owner`, is a variant that stands under its main file
     /// in that list.
     fn folded(&self, owner: &Item, member: &str) -> Result<bool, ReadError> {
-        if !self.graph.has_variants()? {
-            return Ok(false);
+        if let Some(folded_map) = self.folded_in_owners(&[owner])? {
+            return Ok(folded_map
+                .get(owner.id())
+                .is_some_and(|set| set.contains(member)));
         }
         let (row, of_rows) = a_row_of(owner, self.domain);
         let sql = format!("SELECT 1 AS one FROM kg_nodes n WHERE n.graph = ? AND n.id = ?{row}");
@@ -1404,11 +1742,43 @@ impl Reader<'_> {
 
     /// How many files on the map are a variant of each of `mains`, where any is.
     pub(crate) fn variants_of(&self, mains: &[String]) -> Result<HashMap<String, u32>, ReadError> {
+        if mains.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if let Some(cache) = self.graph.variants()? {
+            if cache.all.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let wanted: HashSet<&str> = mains.iter().map(String::as_str).collect();
+            let mut out: HashMap<String, u32> = HashMap::new();
+            for (_, main) in &cache.all {
+                if wanted.contains(main.as_str()) {
+                    *out.entry(main.clone()).or_default() += 1;
+                }
+            }
+            return Ok(out);
+        }
         self.varied("to_id", "from_id", mains)
     }
 
     /// How many files on the map each of `nodes` is a variant of, where of any.
     fn mains_of(&self, nodes: &[String]) -> Result<HashMap<String, u32>, ReadError> {
+        if nodes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if let Some(cache) = self.graph.variants()? {
+            if cache.all.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let wanted: HashSet<&str> = nodes.iter().map(String::as_str).collect();
+            let mut out: HashMap<String, u32> = HashMap::new();
+            for (variant, _) in &cache.all {
+                if wanted.contains(variant.as_str()) {
+                    *out.entry(variant.clone()).or_default() += 1;
+                }
+            }
+            return Ok(out);
+        }
         self.varied("from_id", "to_id", nodes)
     }
 
@@ -1534,35 +1904,64 @@ impl Reader<'_> {
         owners: &[&Item],
         threshold: i64,
     ) -> Result<HashMap<String, Counts>, ReadError> {
-        let columns = Counts::columns();
-        let has_variants = self.graph.has_variants()?;
         let mut out = HashMap::new();
+        if owners.is_empty() {
+            return Ok(out);
+        }
+        let folded_map = self.folded_in_owners(owners)?;
         let (topics, plain): (Vec<&Item>, Vec<&Item>) =
             owners.iter().partition(|owner| owner.node.tag.is_some());
         let plain: Vec<String> = plain.iter().map(|owner| owner.node.id.clone()).collect();
-        let (row, _) = if has_variants {
-            is_a_row(self.domain, "e.from_id", None)
-        } else {
-            (String::new(), Vec::new())
-        };
         let (left_out, outside) = ui::left_out("e.to_id", self.graph.texts_from_outside());
+        let band = band_sql();
         for chunk in plain.chunks(CHUNK) {
+            let (row_filter, row_params) = match &folded_map {
+                Some(map) => {
+                    let mut pairs: Vec<(&str, &str)> = Vec::new();
+                    for owner_id in chunk {
+                        if let Some(variants) = map.get(owner_id) {
+                            for variant in variants {
+                                pairs.push((owner_id.as_str(), variant.as_str()));
+                            }
+                        }
+                    }
+                    pairs.sort_unstable();
+                    if pairs.is_empty() {
+                        (String::new(), Vec::new())
+                    } else if pairs.len() <= 64 {
+                        let conds = vec!["(e.from_id = ? AND n.id = ?)"; pairs.len()].join(" OR ");
+                        let mut params = Vec::with_capacity(pairs.len() * 2);
+                        for (o, v) in pairs {
+                            params.push(json!(o));
+                            params.push(json!(v));
+                        }
+                        (format!(" AND NOT ({conds})"), params)
+                    } else {
+                        is_a_row(self.domain, "e.from_id", None)
+                    }
+                }
+                None => is_a_row(self.domain, "e.from_id", None),
+            };
+            // Deduplicate `(owner, id)` once in the inner `SELECT DISTINCT` (which
+            // reads `id`, `kind`, and `number` directly from `_keeper_kg_nodes_active_id`
+            // with zero `kg_nodes` table lookups), then sum counts in one pass
+            // instead of four `COUNT(DISTINCT ...)` temp B-trees.
             let sql = format!(
                 "SELECT owner, \
-                   COUNT(DISTINCT CASE WHEN kind = 'Collection' THEN id END) AS collections, \
-                   COUNT(DISTINCT CASE WHEN kind <> 'Collection' THEN id END) AS entries, \
-                   COUNT(DISTINCT CASE WHEN kind = 'Collection' AND band > ? THEN id END) AS collections_below, \
-                   COUNT(DISTINCT CASE WHEN kind <> 'Collection' AND band > ? THEN id END) AS entries_below \
+                   SUM(CASE WHEN kind = 'Collection' THEN 1 ELSE 0 END) AS collections, \
+                   SUM(CASE WHEN kind <> 'Collection' THEN 1 ELSE 0 END) AS entries, \
+                   SUM(CASE WHEN kind = 'Collection' AND band > ? THEN 1 ELSE 0 END) AS collections_below, \
+                   SUM(CASE WHEN kind <> 'Collection' AND band > ? THEN 1 ELSE 0 END) AS entries_below \
                  FROM ( \
-                   SELECT e.from_id AS owner, n.id AS id, n.kind AS kind, \
-                     (CASE WHEN {NUMBER} <= {HIGH_AT} THEN 0 WHEN {NUMBER} >= {LOW_AT} THEN 2 ELSE 1 END) AS band \
-                   FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                   SELECT DISTINCT e.from_id AS owner, n.id AS id, n.kind AS kind, {band} AS band \
+                   FROM kg_edges e CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
                    WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
-                   AND {ACTIVE}{row} AND e.from_id IN ({}){left_out} \
+                   AND {ACTIVE}{row_filter} AND e.from_id IN ({}){left_out} \
                  ) GROUP BY owner",
                 placeholders(chunk.len())
             );
             let mut params = vec![json!(threshold), json!(threshold), json!(self.domain)];
+            params.extend(row_params);
             params.extend(ids(chunk));
             params.extend(outside.clone());
             for row in self.query(&sql, &params)? {
@@ -1573,14 +1972,39 @@ impl Reader<'_> {
         }
         for topic in topics {
             let (held, bound) = self.held(topic);
-            let (row, of_rows) = if has_variants {
-                a_row_of(topic, self.domain)
-            } else {
-                (String::new(), Vec::new())
+            let (row_filter, of_rows) = match &folded_map {
+                Some(map) => match map.get(topic.id()) {
+                    Some(folded) if !folded.is_empty() => {
+                        let mut sorted: Vec<String> = folded.iter().cloned().collect();
+                        sorted.sort();
+                        if sorted.len() <= CHUNK {
+                            (
+                                format!(" AND n.id NOT IN ({})", placeholders(sorted.len())),
+                                ids(&sorted).collect(),
+                            )
+                        } else {
+                            (
+                                " AND n.id NOT IN (SELECT value FROM json_each(?))".to_owned(),
+                                vec![json!(json!(sorted).to_string())],
+                            )
+                        }
+                    }
+                    _ => (String::new(), Vec::new()),
+                },
+                None => a_row_of(topic, self.domain),
             };
             let sql = format!(
-                "SELECT {columns} FROM {held} e \
-                 CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id WHERE {ACTIVE}{row}"
+                "SELECT \
+                   COALESCE(SUM(CASE WHEN kind = 'Collection' THEN 1 ELSE 0 END), 0) AS collections, \
+                   COALESCE(SUM(CASE WHEN kind <> 'Collection' THEN 1 ELSE 0 END), 0) AS entries, \
+                   COALESCE(SUM(CASE WHEN kind = 'Collection' AND band > ? THEN 1 ELSE 0 END), 0) AS collections_below, \
+                   COALESCE(SUM(CASE WHEN kind <> 'Collection' AND band > ? THEN 1 ELSE 0 END), 0) AS entries_below \
+                 FROM ( \
+                   SELECT DISTINCT n.id AS id, n.kind AS kind, {band} AS band \
+                   FROM {held} e \
+                   CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                   WHERE {ACTIVE}{row_filter} \
+                 )"
             );
             let mut params = vec![json!(threshold), json!(threshold)];
             params.extend(bound);

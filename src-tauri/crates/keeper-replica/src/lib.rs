@@ -895,11 +895,12 @@ const ACTIVE_EXPLICIT_UNITS: &str =
     "SELECT scopes FROM _syncular_units WHERE status = 'active' AND explicit != 0";
 
 /// Local read-only SQLite covering indexes created on replica open for the
-/// hottest knowledge-graph and files read paths (`graph.river`, `graph.cypher`,
-/// `recordings_in_drives`, `graph.notes`). Every index leads with a
-/// high-selectivity column (never `graph`/`domain`, which has selectivity 1.0
-/// in a per-domain replica and can mislead SQLite's planner without ANALYZE),
-/// is guarded by table existence, and never changes syncular's synced schema.
+/// hottest knowledge-graph and files read paths (`graph.river`, `graph.find`,
+/// `graph.vocabulary`, `graph.cypher`, `recordings_in_drives`, `graph.notes`).
+/// Every index leads with a high-selectivity or opt-in expression key (never
+/// bare `graph`/`domain`, which has selectivity 1.0 in a per-domain replica and
+/// can mislead SQLite's planner without ANALYZE), is guarded by table
+/// existence, and never changes syncular's synced schema.
 const LOCAL_READ_INDEXES: &[(&str, &str)] = &[
     (
         "kg_edges",
@@ -918,9 +919,89 @@ const LOCAL_READ_INDEXES: &[(&str, &str)] = &[
          WHERE lifecycle = 'active' AND type IN ('keeper:variant_of', 'keeper:configures')",
     ),
     (
+        "kg_nodes",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_nodes_active_id \
+         ON kg_nodes (\
+           id, graph, kind, title, \
+           (CASE WHEN (instr(properties, 'keeper:priority') > 0 OR instr(properties, '\\u') > 0) \
+              AND json_type(properties, '$.\"keeper:priority\"') IN ('integer', 'real') \
+              AND json_extract(properties, '$.\"keeper:priority\"') BETWEEN 0 AND 99 \
+              AND json_extract(properties, '$.\"keeper:priority\"') \
+                = CAST(json_extract(properties, '$.\"keeper:priority\"') AS INTEGER) \
+            THEN CAST(json_extract(properties, '$.\"keeper:priority\"') AS INTEGER) END), \
+           (CASE WHEN length(updated_event_id) = 26 \
+              AND substr(upper(updated_event_id), 1, 1) BETWEEN '0' AND '7' \
+              AND upper(updated_event_id) NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*' \
+            THEN substr(upper(updated_event_id), 1, 10) END), \
+           (CASE WHEN kind = 'Resource' \
+              AND json_extract(properties, '$.\"$locator\".kind') = 'internal' \
+              AND json_type(properties, '$.\"$locator\".locator') = 'text' \
+              AND substr(json_extract(properties, '$.\"$locator\".locator'), 1, length(graph) + 7) = 'files:' || graph || '/' \
+              AND length(json_extract(properties, '$.\"$locator\".locator')) = length(graph) + 33 \
+              THEN substr(json_extract(properties, '$.\"$locator\".locator'), length(graph) + 8) \
+            WHEN kind = 'Collection' \
+              AND json_type(properties, '$.\"okf:directory\"') = 'text' \
+              AND substr(json_extract(properties, '$.\"okf:directory\"'), 1, length(graph) + 7) = 'files:' || graph || '/' \
+              AND length(json_extract(properties, '$.\"okf:directory\"')) = length(graph) + 33 \
+              THEN substr(json_extract(properties, '$.\"okf:directory\"'), length(graph) + 8) \
+            END)\
+         ) WHERE lifecycle = 'active' AND merged_into_id IS NULL",
+    ),
+    (
+        "kg_nodes",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_nodes_active_order \
+         ON kg_nodes (\
+           (length(id) >= 0), graph, \
+           ((CASE WHEN (instr(properties, 'keeper:priority') > 0 OR instr(properties, '\\u') > 0) \
+              AND json_type(properties, '$.\"keeper:priority\"') IN ('integer', 'real') \
+              AND json_extract(properties, '$.\"keeper:priority\"') BETWEEN 0 AND 99 \
+              AND json_extract(properties, '$.\"keeper:priority\"') \
+                = CAST(json_extract(properties, '$.\"keeper:priority\"') AS INTEGER) \
+            THEN CAST(json_extract(properties, '$.\"keeper:priority\"') AS INTEGER) END) IS NULL), \
+           (CASE WHEN (instr(properties, 'keeper:priority') > 0 OR instr(properties, '\\u') > 0) \
+              AND json_type(properties, '$.\"keeper:priority\"') IN ('integer', 'real') \
+              AND json_extract(properties, '$.\"keeper:priority\"') BETWEEN 0 AND 99 \
+              AND json_extract(properties, '$.\"keeper:priority\"') \
+                = CAST(json_extract(properties, '$.\"keeper:priority\"') AS INTEGER) \
+            THEN CAST(json_extract(properties, '$.\"keeper:priority\"') AS INTEGER) END), \
+           (CASE WHEN length(updated_event_id) = 26 \
+              AND substr(upper(updated_event_id), 1, 1) BETWEEN '0' AND '7' \
+              AND upper(updated_event_id) NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*' \
+            THEN substr(upper(updated_event_id), 1, 10) END) DESC, \
+           title, id, kind, \
+           (CASE WHEN kind = 'Resource' \
+              AND json_extract(properties, '$.\"$locator\".kind') = 'internal' \
+              AND json_type(properties, '$.\"$locator\".locator') = 'text' \
+              AND substr(json_extract(properties, '$.\"$locator\".locator'), 1, length(graph) + 7) = 'files:' || graph || '/' \
+              AND length(json_extract(properties, '$.\"$locator\".locator')) = length(graph) + 33 \
+              THEN substr(json_extract(properties, '$.\"$locator\".locator'), length(graph) + 8) \
+            WHEN kind = 'Collection' \
+              AND json_type(properties, '$.\"okf:directory\"') = 'text' \
+              AND substr(json_extract(properties, '$.\"okf:directory\"'), 1, length(graph) + 7) = 'files:' || graph || '/' \
+              AND length(json_extract(properties, '$.\"okf:directory\"')) = length(graph) + 33 \
+              THEN substr(json_extract(properties, '$.\"okf:directory\"'), length(graph) + 8) \
+            END)\
+         ) WHERE lifecycle = 'active' AND merged_into_id IS NULL",
+    ),
+    (
+        "kg_node_tags",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_node_tags_node_cover \
+         ON kg_node_tags (node_id, graph, tag_id)",
+    ),
+    (
+        "kg_node_tags",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_node_tags_tag_cover \
+         ON kg_node_tags (tag_id, graph, node_id, id)",
+    ),
+    (
+        "kg_file_refs",
+        "CREATE INDEX IF NOT EXISTS _keeper_kg_file_refs_node_cover \
+         ON kg_file_refs (node_id, graph, node_kind, entry_id)",
+    ),
+    (
         "files_entries",
-        "CREATE INDEX IF NOT EXISTS _keeper_files_entries_drive_domain \
-         ON files_entries (drive_key, domain, lifecycle)",
+        "CREATE INDEX IF NOT EXISTS _keeper_files_entries_drive_rev \
+         ON files_entries (drive_key, domain, lifecycle, revision)",
     ),
     (
         "files_entries",
@@ -937,6 +1018,8 @@ fn ensure_local_read_indexes(path: &Path) {
         return;
     };
     let _ = conn.busy_timeout(Duration::from_secs(5));
+    // `_keeper_files_entries_drive_rev` strictly covers the old prefix index.
+    let _ = conn.execute_batch("DROP INDEX IF EXISTS _keeper_files_entries_drive_domain");
     for (table, ddl) in LOCAL_READ_INDEXES {
         let exists = conn
             .query_row(
@@ -1442,6 +1525,12 @@ struct Owner {
     /// Lock-free atomic source-change generation shared with readers
     /// (`even` = idle, `odd` = SQLite write/apply commit in progress).
     source_write_gen: Arc<AtomicU64>,
+    /// Last even `source_write_gen` fully reflected in `kg_gen`/`files_gen`.
+    absorbed_write_gen: Arc<AtomicU64>,
+    /// Monotonic generation bumped when any `kg_*` table or broad state changes.
+    kg_gen: Arc<AtomicU64>,
+    /// Monotonic generation bumped when any `files_*` table or broad state changes.
+    files_gen: Arc<AtomicU64>,
     /// The most bytes of blob bodies kept beyond what the outbox pins.
     cache_max: u64,
     cache: BlobCache,
@@ -1652,6 +1741,9 @@ impl Owner {
             left_over: Backoff::default(),
             is_cut_short: false,
             source_write_gen,
+            absorbed_write_gen: Arc::new(AtomicU64::new(0)),
+            kg_gen: Arc::new(AtomicU64::new(0)),
+            files_gen: Arc::new(AtomicU64::new(0)),
             cache_max: BLOB_CACHE_MAX_BYTES,
             cache,
             upload_refusals: Arc::new(Mutex::new(refusals)),
@@ -1680,6 +1772,16 @@ impl Owner {
         // An outcome may have arrived before the last process ended.
         owner.settle_superseded();
         owner.see_what_fills();
+        // Drain any change batches emitted during startup reconciliation so the
+        // first `Owner::run` iteration does not bump `kg_gen`/`files_gen` while
+        // `source_write_gen` is unchanged.
+        let _ = owner.client.drain_change_batches();
+        let initial_gen = owner.source_write_gen.load(Ordering::Acquire);
+        if initial_gen.is_multiple_of(2) {
+            owner
+                .absorbed_write_gen
+                .store(initial_gen, Ordering::Release);
+        }
         Ok(owner)
     }
 
@@ -2600,40 +2702,73 @@ impl Owner {
     /// `rows`, and a change of `clients` bumps `directory` too.
     fn absorb_changes(&mut self) {
         let batches = self.client.drain_change_batches();
-        if batches.is_empty() {
-            return;
-        }
-        let mut non_claims = false;
-        let mut claims = false;
-        let mut directory = false;
-        for batch in &batches {
-            let claims_only = !batch.tables.is_empty()
-                && batch.tables.iter().all(|change| change.table == "claims")
-                && batch.windows.is_empty()
-                && !batch.conflicts_changed
-                && !batch.rejections_changed
-                && !batch.outcomes_changed;
-            if claims_only {
-                claims = true;
-            } else {
-                non_claims = true;
-                for change in &batch.tables {
-                    if change.table == "claims" {
-                        claims = true;
-                    } else if change.table == "clients" {
-                        directory = true;
+        if !batches.is_empty() {
+            let mut non_claims = false;
+            let mut claims = false;
+            let mut directory = false;
+            let mut kg_changed = false;
+            let mut files_changed = false;
+            for batch in &batches {
+                let claims_only = !batch.tables.is_empty()
+                    && batch.tables.iter().all(|change| change.table == "claims")
+                    && batch.windows.is_empty()
+                    && !batch.conflicts_changed
+                    && !batch.rejections_changed
+                    && !batch.outcomes_changed;
+                if claims_only {
+                    claims = true;
+                } else {
+                    non_claims = true;
+                    let broad = batch.tables.is_empty()
+                        || !batch.windows.is_empty()
+                        || batch.conflicts_changed
+                        || batch.rejections_changed
+                        || batch.outcomes_changed;
+                    if broad {
+                        kg_changed = true;
+                        files_changed = true;
+                    }
+                    for change in &batch.tables {
+                        if change.table == "claims" {
+                            claims = true;
+                        } else if change.table == "clients" {
+                            directory = true;
+                        }
+                        if matches!(
+                            change.table.as_str(),
+                            "kg_nodes"
+                                | "kg_edges"
+                                | "kg_tags"
+                                | "kg_node_tags"
+                                | "kg_file_refs"
+                                | "kg_contents"
+                        ) {
+                            kg_changed = true;
+                        } else if matches!(change.table.as_str(), "files_entries" | "files_head") {
+                            files_changed = true;
+                        }
                     }
                 }
             }
+            if kg_changed {
+                self.kg_gen.fetch_add(1, Ordering::Release);
+            }
+            if files_changed {
+                self.files_gen.fetch_add(1, Ordering::Release);
+            }
+            if non_claims {
+                self.rows += 1;
+            }
+            if claims {
+                self.claims += 1;
+            }
+            if directory {
+                self.directory += 1;
+            }
         }
-        if non_claims {
-            self.rows += 1;
-        }
-        if claims {
-            self.claims += 1;
-        }
-        if directory {
-            self.directory += 1;
+        let write_gen = self.source_write_gen.load(Ordering::Acquire);
+        if write_gen.is_multiple_of(2) {
+            self.absorbed_write_gen.store(write_gen, Ordering::Release);
         }
     }
 
@@ -3279,6 +3414,9 @@ pub struct SyncularReplica {
     state: watch::Receiver<ReplicaState>,
     arrears: Arc<Behind>,
     source_write_gen: Arc<AtomicU64>,
+    absorbed_write_gen: Arc<AtomicU64>,
+    kg_gen: Arc<AtomicU64>,
+    files_gen: Arc<AtomicU64>,
     remote: Option<Remote>,
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
     behind: Arc<AtomicBool>,
@@ -3426,6 +3564,11 @@ impl SyncularReplica {
                     .and_then(|mut owner| {
                         if only_pull {
                             owner.admit_pull_only()?;
+                            let _ = owner.client.drain_change_batches();
+                            let gen_now = owner.source_write_gen.load(Ordering::Acquire);
+                            if gen_now.is_multiple_of(2) {
+                                owner.absorbed_write_gen.store(gen_now, Ordering::Release);
+                            }
                         }
                         Ok(owner)
                     });
@@ -3442,6 +3585,9 @@ impl SyncularReplica {
                             owner.state.subscribe(),
                             Arc::clone(&owner.arrears),
                             Arc::clone(&owner.source_write_gen),
+                            Arc::clone(&owner.absorbed_write_gen),
+                            Arc::clone(&owner.kg_gen),
+                            Arc::clone(&owner.files_gen),
                             Arc::clone(&owner.upload_refusals),
                             Arc::clone(&owner.superseded_waiting),
                             Arc::clone(&owner.behind),
@@ -3461,6 +3607,9 @@ impl SyncularReplica {
             state,
             arrears,
             source_write_gen,
+            absorbed_write_gen,
+            kg_gen,
+            files_gen,
             upload_refusals,
             superseded_waiting,
             behind,
@@ -3476,6 +3625,9 @@ impl SyncularReplica {
             state,
             arrears,
             source_write_gen,
+            absorbed_write_gen,
+            kg_gen,
+            files_gen,
             remote,
             upload_refusals,
             superseded_waiting,
@@ -3642,6 +3794,22 @@ impl Replica for SyncularReplica {
             .with_reader(|reader| reader.query_snapshot(sql, params, &[]))?
             .map(|snapshot| (snapshot.rows, Some(snapshot.revision)))
             .map_err(|failure| ReplicaError::Client(failure.to_string()))
+    }
+
+    fn graph_table_generations(&self) -> Option<(u64, u64)> {
+        let w1 = self.source_write_gen.load(Ordering::Acquire);
+        if !w1.is_multiple_of(2) {
+            return None;
+        }
+        if self.absorbed_write_gen.load(Ordering::Acquire) != w1 {
+            return None;
+        }
+        let kg = self.kg_gen.load(Ordering::Acquire);
+        let files = self.files_gen.load(Ordering::Acquire);
+        if self.source_write_gen.load(Ordering::Acquire) != w1 {
+            return None;
+        }
+        Some((kg, files))
     }
 
     fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
@@ -5503,6 +5671,9 @@ pub(crate) mod tests {
             state: owner.state.subscribe(),
             arrears: Arc::clone(&owner.arrears),
             source_write_gen: Arc::clone(&owner.source_write_gen),
+            absorbed_write_gen: Arc::clone(&owner.absorbed_write_gen),
+            kg_gen: Arc::clone(&owner.kg_gen),
+            files_gen: Arc::clone(&owner.files_gen),
             remote: None,
             upload_refusals: Arc::clone(&owner.upload_refusals),
             superseded_waiting: Arc::clone(&owner.superseded_waiting),
@@ -8805,5 +8976,135 @@ pub(crate) mod tests {
             reopened2.has_arrears(),
             "keeperArrears from error-terminated live delta must persist across restart"
         );
+    }
+
+    #[test]
+    fn graph_table_generations_tracks_kg_and_files_independently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = local(dir.path().join("gens.sqlite"));
+        let replica = SyncularReplica::open(spec.clone()).expect("open");
+
+        // Verify local read indexes exist on the opened replica.
+        let idx_rows = replica
+            .query(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '_keeper_%'",
+                &[],
+            )
+            .expect("index query");
+        let idx_names: Vec<&str> = idx_rows
+            .iter()
+            .filter_map(|row| row.get("name").and_then(Value::as_str))
+            .collect();
+        for expected in [
+            "_keeper_kg_nodes_active_id",
+            "_keeper_kg_nodes_active_order",
+            "_keeper_kg_node_tags_node_cover",
+            "_keeper_kg_node_tags_tag_cover",
+            "_keeper_kg_file_refs_node_cover",
+            "_keeper_files_entries_drive_rev",
+        ] {
+            assert!(
+                idx_names.contains(&expected),
+                "missing local read index {expected}; got {idx_names:?}"
+            );
+        }
+
+        let wait_rows = |replica: &SyncularReplica, min_rows: u64| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if replica.state().rows >= min_rows && replica.graph_table_generations().is_some() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for rows >= {min_rows}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let g0 = replica.graph_table_generations().expect("initial gens");
+        let r0 = replica.state().rows;
+
+        // 1. Unrelated table (`instance_prefs`) bumps `rows` but neither `kg_gen` nor `files_gen`.
+        replica
+            .mutate(vec![prefs_row("ana/node-1")])
+            .expect("prefs write");
+        wait_rows(&replica, r0 + 1);
+        let g1 = replica.graph_table_generations().expect("after prefs");
+        assert_eq!(g1, g0, "unrelated write must not bump kg_gen or files_gen");
+
+        // 2. `files_entries` write bumps `files_gen` alone.
+        let r1 = replica.state().rows;
+        let Value::Object(file_vals) = json!({
+            "id": "01HF7YB4QR0000000000000001",
+            "domain": "alpha",
+            "drive_key": "alpha/main",
+            "parent_id": "01HF7YB4QR0000000000000000",
+            "name": "doc.md",
+            "name_fold": "doc.md",
+            "kind": "file",
+            "content_id": null,
+            "size": 10,
+            "media_type": "text/markdown",
+            "mtime_ms": 1_700_000_000_000_i64,
+            "mode": "0644",
+            "revision": "1",
+            "lifecycle": "live",
+            "created_event_id": "01HF7YB4QR0000000000000001",
+            "updated_event_id": "01HF7YB4QR0000000000000001",
+            "updated_seq": "1",
+            "author_actor": "ana",
+            "author_client": "dev1",
+        }) else {
+            unreachable!("literal object");
+        };
+        replica
+            .mutate(vec![RowOp::Upsert {
+                table: "files_entries".to_owned(),
+                values: file_vals,
+                base_version: None,
+            }])
+            .expect("files write");
+        wait_rows(&replica, r1 + 1);
+        let g2 = replica.graph_table_generations().expect("after files");
+        assert_eq!(g2.0, g1.0, "files write must not bump kg_gen");
+        assert!(g2.1 > g1.1, "files write must bump files_gen");
+
+        // 3. `kg_nodes` write bumps `kg_gen` alone.
+        let r2 = replica.state().rows;
+        let Value::Object(node_vals) = json!({
+            "id": "01HF7YB4QR0000000000000002",
+            "graph": "alpha",
+            "kind": "Resource",
+            "title": "Note",
+            "description": null,
+            "description_source_id": null,
+            "properties": "{}",
+            "lifecycle": "active",
+            "merged_into_id": null,
+            "revision": "1",
+            "lifecycle_revision": "1",
+            "created_event_id": "01HF7YB4QR0000000000000002",
+            "updated_event_id": "01HF7YB4QR0000000000000002",
+            "author_actor": "ana",
+            "author_client": "dev1",
+        }) else {
+            unreachable!("literal object");
+        };
+        replica
+            .mutate(vec![RowOp::Upsert {
+                table: "kg_nodes".to_owned(),
+                values: node_vals,
+                base_version: None,
+            }])
+            .expect("kg_nodes write");
+        wait_rows(&replica, r2 + 1);
+        let g3 = replica.graph_table_generations().expect("after kg_nodes");
+        assert!(g3.0 > g2.0, "kg_nodes write must bump kg_gen");
+        assert_eq!(g3.1, g2.1, "kg_nodes write must not bump files_gen");
+
+        replica.close();
+        assert!(replica.join());
     }
 }

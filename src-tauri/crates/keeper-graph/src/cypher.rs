@@ -549,11 +549,16 @@ struct Kept {
     replica: Weak<dyn Replica>,
     domain: String,
     revision: u64,
-    /// Graph-table fingerprint at `revision`: when unrelated replica tables
-    /// (logs, sessions, messages, unbound files) move `rows`, matching this
-    /// fingerprint avoids re-reading the entire graph into memory. `None` if
-    /// the fingerprint could not be read cleanly for the exact snapshot that
-    /// [`Drawn::read`] observed.
+    /// Per-table replica generations `(kg_gen, files_gen)` at `revision` when
+    /// the replica provides them, letting unrelated table writes reuse the
+    /// drawn graph with zero SQL queries and `files_*`-only writes check only
+    /// bound file rows instead of rescanning every `kg_*` table.
+    gens: Option<(u64, u64)>,
+    /// Fingerprint of `kg_file_refs` + bound `files_entries` + `extra_entries`,
+    /// used when `kg_gen` is unchanged and only `files_gen` moved.
+    files_fp: Option<FilesFingerprint>,
+    /// Full graph-table fingerprint at `revision` (fallback when the replica
+    /// does not expose `graph_table_generations()`). `None` if not computed.
     fingerprint: Option<GraphFingerprint>,
     /// Direct `$locator`/`okf:directory` entry ids not covered by `kg_file_refs`
     /// whose `files_entries` revision still affects `updated_ms`.
@@ -638,6 +643,12 @@ struct GraphFingerprint {
     extra: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FilesFingerprint {
+    bound: String,
+    extra: String,
+}
+
 fn query_fp_row(rows: &Rows<'_>, sql: &str, params: &[Json]) -> Result<String, RiverError> {
     match rows.query(sql, params) {
         Ok(list) => Ok(list
@@ -647,6 +658,94 @@ fn query_fp_row(rows: &Rows<'_>, sql: &str, params: &[Json]) -> Result<String, R
         Err(ReadError::NotHere) => Ok(String::new()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Fast SQL fingerprint of `kg_file_refs` + bound `files_entries` rows alone.
+/// Computes each column checksum once per row via a subquery rather than
+/// repeating the 8-char checksum expressions twice.
+fn bound_files_fingerprint(
+    rows: &Rows<'_>,
+    domain: &[Json],
+    files_schema: bool,
+) -> Result<String, RiverError> {
+    let file_ev = if files_schema {
+        ", MAX(updated_event_id) AS feu"
+    } else {
+        ""
+    };
+    let fr_c_entry = fp_checksum("r.entry_id", 0);
+    let fr_c_node = fp_checksum("r.node_id", 8);
+    let fr_c_kind = fp_checksum("COALESCE(r.node_kind, '')", 16);
+    let fr_c_name = fp_checksum("COALESCE(f.name, '')", 24);
+    let ev_col = if files_schema {
+        ", f.updated_event_id AS updated_event_id"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT count(*) AS n, \
+         SUM(CAST(revision AS INTEGER) % {FP_MODULUS}) AS fr, \
+         SUM(is_live) AS fl, \
+         SUM(name_len) AS fsz, \
+         MAX(entry_id) AS me, MAX(name) AS fn, \
+         SUM((((ce + cn + ck + cname) % {FP_MODULUS}) \
+              + (((ce % {FP_PAIR_MOD}) * ((cn + ck) % {FP_PAIR_MOD})) % {FP_MODULUS})) \
+             % {FP_MODULUS}) AS rc{file_ev} \
+         FROM ( \
+           SELECT r.entry_id AS entry_id, f.revision AS revision, \
+             (f.kind = 'file' AND f.lifecycle = 'live') AS is_live, \
+             length(COALESCE(f.name, '')) AS name_len, f.name AS name, \
+             {fr_c_entry} AS ce, {fr_c_node} AS cn, {fr_c_kind} AS ck, {fr_c_name} AS cname{ev_col} \
+           FROM kg_file_refs r \
+           LEFT JOIN files_entries f ON f.id = r.entry_id AND f.domain = r.graph \
+           WHERE r.graph = ?1 \
+         )"
+    );
+    query_fp_row(rows, &sql, domain)
+}
+
+/// Fast SQL fingerprint of bound `files_entries` rows when `kg_gen` is known
+/// unchanged (so `kg_file_refs` rows themselves cannot have changed and we do
+/// not need per-row character checksums over `kg_file_refs` columns).
+fn fast_bound_files_fingerprint(
+    rows: &Rows<'_>,
+    domain: &[Json],
+    files_schema: bool,
+) -> Result<String, RiverError> {
+    let file_ev = if files_schema {
+        ", MAX(f.updated_event_id) AS feu"
+    } else {
+        ""
+    };
+    let name_ck = fp_checksum("COALESCE(f.name, '')", 24);
+    let sql = format!(
+        "SELECT count(*) AS n, \
+         SUM(CAST(f.revision AS INTEGER) % {FP_MODULUS}) AS fr, \
+         SUM(f.kind = 'file' AND f.lifecycle = 'live') AS fl, \
+         SUM(length(COALESCE(f.name, ''))) AS fsz, \
+         SUM({name_ck}) AS fnc, \
+         MAX(f.name) AS fn{file_ev} \
+         FROM kg_file_refs r \
+         LEFT JOIN files_entries f ON f.id = r.entry_id AND f.domain = r.graph \
+         WHERE r.graph = ?1"
+    );
+    query_fp_row(rows, &sql, domain)
+}
+
+fn files_fingerprint(
+    source: &Source,
+    extra_entries: &[String],
+) -> Result<FilesFingerprint, RiverError> {
+    let rows = Rows::new(source.replica.as_ref(), &source.database);
+    let schema = rows.updated_schema()?;
+    let domain = [json!(source.database)];
+    let bound = fast_bound_files_fingerprint(&rows, &domain, schema.files)?;
+    let extra = if extra_entries.is_empty() {
+        String::new()
+    } else {
+        extra_graph_fingerprint(&rows, &source.database, schema.files, extra_entries)?
+    };
+    Ok(FilesFingerprint { bound, extra })
 }
 
 /// Fast SQL fingerprint of the core graph tables (`kg_nodes`, `kg_edges`,
@@ -661,20 +760,11 @@ fn base_graph_fingerprint(source: &Source) -> Result<String, RiverError> {
     } else {
         ""
     };
-    let file_ev = if schema.files {
-        ", MAX(f.updated_event_id) AS feu"
-    } else {
-        ""
-    };
     let tag_c_id = fp_checksum("id", 0);
     let tag_c_text = fp_checksum("COALESCE(text, '')", 8);
     let nt_c_id = fp_checksum("id", 0);
     let nt_c_node = fp_checksum("node_id", 8);
     let nt_c_tag = fp_checksum("tag_id", 16);
-    let fr_c_entry = fp_checksum("r.entry_id", 0);
-    let fr_c_node = fp_checksum("r.node_id", 8);
-    let fr_c_kind = fp_checksum("COALESCE(r.node_kind, '')", 16);
-    let fr_c_name = fp_checksum("COALESCE(f.name, '')", 24);
     let queries = [
         format!(
             "SELECT count(*) AS n, SUM(lifecycle = 'active') AS a, \
@@ -701,29 +791,21 @@ fn base_graph_fingerprint(source: &Source) -> Result<String, RiverError> {
         ),
         format!(
             "SELECT count(*) AS n, MIN(id) AS lo, MAX(id) AS hi, \
-             SUM(((({nt_c_id} + {nt_c_node} + {nt_c_tag}) % {FP_MODULUS}) \
-                  + ((({nt_c_node} % {FP_PAIR_MOD}) * ({nt_c_tag} % {FP_PAIR_MOD})) % {FP_MODULUS})) \
+             SUM((((ci + cn + ct) % {FP_MODULUS}) \
+                  + (((cn % {FP_PAIR_MOD}) * (ct % {FP_PAIR_MOD})) % {FP_MODULUS})) \
                  % {FP_MODULUS}) AS c \
-             FROM kg_node_tags WHERE graph = ?1"
-        ),
-        format!(
-            "SELECT count(*) AS n, \
-             SUM(CAST(f.revision AS INTEGER) % {FP_MODULUS}) AS fr, \
-             SUM(f.kind = 'file' AND f.lifecycle = 'live') AS fl, \
-             SUM(length(COALESCE(f.name, ''))) AS fsz, \
-             MAX(r.entry_id) AS me, MAX(f.name) AS fn, \
-             SUM(((({fr_c_entry} + {fr_c_node} + {fr_c_kind} + {fr_c_name}) % {FP_MODULUS}) \
-                  + ((({fr_c_entry} % {FP_PAIR_MOD}) * (({fr_c_node} + {fr_c_kind}) % {FP_PAIR_MOD})) % {FP_MODULUS})) \
-                 % {FP_MODULUS}) AS rc{file_ev} \
-             FROM kg_file_refs r \
-             LEFT JOIN files_entries f ON f.id = r.entry_id AND f.domain = r.graph \
-             WHERE r.graph = ?1"
+             FROM ( \
+               SELECT id, {nt_c_id} AS ci, {nt_c_node} AS cn, {nt_c_tag} AS ct \
+               FROM kg_node_tags WHERE graph = ?1 \
+             )"
         ),
     ];
     for sql in queries {
         out.push_str(&query_fp_row(&rows, &sql, &domain)?);
         out.push('|');
     }
+    out.push_str(&bound_files_fingerprint(&rows, &domain, schema.files)?);
+    out.push('|');
     Ok(out)
 }
 
@@ -779,10 +861,11 @@ fn graph_fingerprint(
 /// `source`'s graph at `revision` when it is kept. A graph whose replica is
 /// closed is let go of, whichever is asked for.
 fn kept(source: &Source, revision: u64) -> Option<Arc<Drawn>> {
+    let gens = source.replica.graph_table_generations();
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     kept.retain(|kept| kept.replica.strong_count() > 0);
     kept.iter()
-        .find(|kept| kept.revision == revision && kept.of(source))
+        .find(|kept| kept.revision == revision && kept.of(source) && kept.gens == gens)
         .map(|kept| Arc::clone(&kept.drawn))
 }
 
@@ -798,50 +881,110 @@ fn drawn(source: &Source, revision: u64) -> Result<Arc<Drawn>, RiverError> {
         return Ok(drawn);
     }
     // Check if an existing cached graph for this domain still matches the
-    // graph tables (when only unrelated replica tables moved `rows`).
+    // graph tables (when only unrelated replica tables or unbound files moved `rows`).
     let prior = {
         let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.iter().find(|k| k.of(source)).and_then(|k| {
-            k.fingerprint
-                .as_ref()
-                .map(|fp| (fp.clone(), k.extra_entries.clone(), Arc::clone(&k.drawn)))
+        kept.iter().find(|k| k.of(source)).map(|k| {
+            (
+                k.gens,
+                k.files_fp.clone(),
+                k.fingerprint.clone(),
+                k.extra_entries.clone(),
+                Arc::clone(&k.drawn),
+            )
         })
     };
-    if let Some((prior_fp, prior_extra, prior_drawn)) = prior {
-        let before_fp_rows = source.replica.state().rows;
-        if let Ok(now_fp) = graph_fingerprint(source, &prior_extra) {
-            let after_fp_rows = source.replica.state().rows;
-            if now_fp == prior_fp && before_fp_rows == revision && after_fp_rows == revision {
-                let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(entry) = kept.iter_mut().find(|k| k.of(source)) {
-                    entry.revision = revision;
+    if let Some((prior_gens, prior_files_fp, prior_fp, prior_extra, prior_drawn)) = prior {
+        let now_gens = source.replica.graph_table_generations();
+        if let (Some(now_g), Some(prior_g)) = (now_gens, prior_gens) {
+            if now_g == prior_g {
+                // Neither `kg_*` nor `files_*` changed: zero SQL needed.
+                if source.replica.state().rows == revision
+                    && source.replica.graph_table_generations() == Some(now_g)
+                {
+                    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = kept.iter_mut().find(|k| k.of(source)) {
+                        entry.revision = revision;
+                    }
+                    return Ok(prior_drawn);
                 }
-                return Ok(prior_drawn);
+            } else if now_g.0 == prior_g.0 {
+                // Only `files_*` moved; check bound file refs + extra entries only.
+                if let Some(prior_ffp) = prior_files_fp {
+                    let before_fp_rows = source.replica.state().rows;
+                    if let Ok(now_ffp) = files_fingerprint(source, &prior_extra) {
+                        let after_fp_rows = source.replica.state().rows;
+                        if now_ffp == prior_ffp
+                            && before_fp_rows == revision
+                            && after_fp_rows == revision
+                            && source.replica.graph_table_generations() == Some(now_g)
+                        {
+                            let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(entry) = kept.iter_mut().find(|k| k.of(source)) {
+                                entry.revision = revision;
+                                entry.gens = Some(now_g);
+                            }
+                            return Ok(prior_drawn);
+                        }
+                    }
+                }
+            }
+        } else if let Some(prior_fp) = prior_fp {
+            let before_fp_rows = source.replica.state().rows;
+            if let Ok(now_fp) = graph_fingerprint(source, &prior_extra) {
+                let after_fp_rows = source.replica.state().rows;
+                if now_fp == prior_fp && before_fp_rows == revision && after_fp_rows == revision {
+                    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = kept.iter_mut().find(|k| k.of(source)) {
+                        entry.revision = revision;
+                    }
+                    return Ok(prior_drawn);
+                }
             }
         }
     }
     let begun = Instant::now();
     let before_read_rows = source.replica.state().rows;
-    let base_before = base_graph_fingerprint(source).ok();
+    let gens_before = source.replica.graph_table_generations();
+    // When the replica tracks per-table generations cleanly, skip the full
+    // pre-read `base_graph_fingerprint` scan and verify snapshot stability via
+    // `(rows, gens)` across `Drawn::read`.
+    let base_before = if gens_before.is_some() {
+        None
+    } else {
+        base_graph_fingerprint(source).ok()
+    };
     let read = Drawn::read(source);
     asked::tell_if_slowly_read(&source.database, begun.elapsed(), read.is_ok());
     let (drawn_val, extra_entries, extra_before) = read?;
-    let fp_after = graph_fingerprint(source, &extra_entries).ok();
-    let after_read_rows = source.replica.state().rows;
-    // Cache the drawn graph and its fingerprint only when neither `rows`, the
-    // core graph tables, nor `extra_entries` moved across `Drawn::read` and
-    // `graph_fingerprint`, eliminating both TOCTOU stale-cache poisoning and
-    // caching a torn mid-sync snapshot.
-    let stable_snapshot = before_read_rows == revision
-        && after_read_rows == revision
-        && base_before
-            .as_ref()
-            .zip(fp_after.as_ref())
-            .is_some_and(|(before, after)| *before == after.base)
-        && extra_before
-            .as_ref()
-            .zip(fp_after.as_ref())
-            .is_some_and(|(before, after)| *before == after.extra);
+    let (stable_snapshot, cached_gens, cached_files_fp, cached_fp) =
+        if let Some(g_before) = gens_before {
+            let ffp = files_fingerprint(source, &extra_entries).ok();
+            let gens_after = source.replica.graph_table_generations();
+            let after_read_rows = source.replica.state().rows;
+            let stable = before_read_rows == revision
+                && after_read_rows == revision
+                && gens_after == Some(g_before)
+                && extra_before
+                    .as_ref()
+                    .zip(ffp.as_ref())
+                    .is_some_and(|(before, after)| *before == after.extra);
+            (stable, gens_after, ffp, None)
+        } else {
+            let fp_after = graph_fingerprint(source, &extra_entries).ok();
+            let after_read_rows = source.replica.state().rows;
+            let stable = before_read_rows == revision
+                && after_read_rows == revision
+                && base_before
+                    .as_ref()
+                    .zip(fp_after.as_ref())
+                    .is_some_and(|(before, after)| *before == after.base)
+                && extra_before
+                    .as_ref()
+                    .zip(fp_after.as_ref())
+                    .is_some_and(|(before, after)| *before == after.extra);
+            (stable, None, None, fp_after)
+        };
     let drawn = Arc::new(drawn_val);
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     kept.retain(|kept| !kept.of(source));
@@ -850,7 +993,9 @@ fn drawn(source: &Source, revision: u64) -> Result<Arc<Drawn>, RiverError> {
             replica: Arc::downgrade(&source.replica),
             domain: source.database.clone(),
             revision,
-            fingerprint: fp_after,
+            gens: cached_gens,
+            files_fp: cached_files_fp,
+            fingerprint: cached_fp,
             extra_entries,
             drawn: Arc::clone(&drawn),
         });

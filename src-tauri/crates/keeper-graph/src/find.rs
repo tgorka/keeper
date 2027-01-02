@@ -46,7 +46,10 @@ use serde_json::{json, Value};
 
 use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
-use crate::river::{self, Item, Reader, RiverError, Sort, ACTIVE, BY_NUMBER};
+use crate::river::{
+    self, Item, Reader, RiverError, Sort, ACTIVE, BY_NUMBER, ENTRY_ID, NUMBER, ULID_TS_FILE,
+    ULID_TS_NODE,
+};
 use crate::ui::{self, Graph};
 
 /// The longest text searched for, in characters, once trimmed.
@@ -253,11 +256,25 @@ pub(crate) struct Scope {
 /// and never at every node of the domain.
 fn under(reader: &Reader<'_>, collection: &Item) -> Result<String, RiverError> {
     // Each topic as its id, its tag and the tag as `LIKE` takes it.
-    let topics = reader.topics()?;
-    let topics = topics.iter().filter_map(|topic| {
-        let tag = topic.node.tag.as_deref()?;
-        Some(json!([topic.id(), tag, ui::like(tag)]))
-    });
+    let topics = reader.topics_light()?;
+    if topics.is_empty() {
+        let sql = "WITH RECURSIVE \
+             scope(id) AS (SELECT ?2 \
+               UNION SELECT c.to_id FROM scope s CROSS JOIN kg_edges c \
+                 ON c.from_id = s.id \
+               CROSS JOIN kg_nodes m ON m.graph = c.graph AND m.id = c.to_id \
+               WHERE c.graph = ?1 AND c.type = 'contains' AND c.lifecycle = 'active' \
+               AND m.lifecycle = 'active' AND m.merged_into_id IS NULL) \
+             SELECT json_group_array(id) AS ids FROM scope";
+        let rows = reader.query(sql, &[json!(reader.domain), json!(collection.id())])?;
+        return Ok(rows
+            .first()
+            .and_then(|row| river::text(row, "ids"))
+            .unwrap_or_else(|| "[]".to_owned()));
+    }
+    let topics = topics
+        .iter()
+        .map(|(id, tag)| json!([id, tag, ui::like(tag)]));
     let sql = format!(
         "WITH RECURSIVE \
          topics(id, tag, escaped) AS MATERIALIZED (SELECT json_extract(value, '$[0]'), \
@@ -296,11 +313,18 @@ fn under(reader: &Reader<'_>, collection: &Item) -> Result<String, RiverError> {
 }
 
 /// The scope, joins and filters of `parsed` over `domain`: the `FROM …
-/// WHERE …` every statement of the search shares, `n` the node and `e` a
-/// `contains` edge ending on it (the listed collection's when listing).
+/// WHERE …` every statement of the search shares, `n` the node and (when
+/// `need_edge` is true) `e` a `contains` edge ending on it (the listed
+/// collection's when listing).
 ///
 /// What stands for a text from outside is never among them ([`Graph::texts_from_outside`]).
-fn body(reader: &Reader<'_>, parsed: &Parsed, scope: Option<&Scope>) -> Sql {
+fn body(
+    reader: &Reader<'_>,
+    parsed: &Parsed,
+    scope: Option<&Scope>,
+    need_edge: bool,
+    use_order_index: bool,
+) -> Sql {
     let domain = reader.domain;
     let mut from = Sql::default();
     match scope {
@@ -315,22 +339,44 @@ fn body(reader: &Reader<'_>, parsed: &Parsed, scope: Option<&Scope>) -> Sql {
                 bound,
             );
         }
-        scope => {
+        Some(scope) => {
+            let edge_join = if need_edge {
+                " LEFT JOIN kg_edges e ON e.graph = n.graph \
+                  AND e.to_id = n.id AND e.type = 'contains' AND e.lifecycle = 'active'"
+            } else {
+                ""
+            };
+            // Drive from the `under()` id set into `_keeper_kg_nodes_active_id`
+            // via `CROSS JOIN`, avoiding table lookups on `kg_nodes` for Sort::Updated/Title.
             from.push(
                 &format!(
-                    " FROM kg_nodes n LEFT JOIN kg_edges e ON e.graph = n.graph \
-                     AND e.to_id = n.id AND e.type = 'contains' AND e.lifecycle = 'active' \
-                     WHERE n.graph = ? AND {ACTIVE}"
+                    " FROM json_each(?) sc CROSS JOIN kg_nodes n \
+                       ON n.graph = ? AND n.id = sc.value{edge_join} \
+                     WHERE {ACTIVE} AND n.id <> ?"
                 ),
+                [
+                    json!(scope.under),
+                    json!(domain),
+                    json!(scope.collection.id()),
+                ],
+            );
+        }
+        None => {
+            let edge_join = if need_edge {
+                " LEFT JOIN kg_edges e ON e.graph = n.graph \
+                  AND e.to_id = n.id AND e.type = 'contains' AND e.lifecycle = 'active'"
+            } else {
+                ""
+            };
+            let order_hint = if use_order_index {
+                "(length(n.id) >= 0) = 1 AND "
+            } else {
+                ""
+            };
+            from.push(
+                &format!(" FROM kg_nodes n{edge_join} WHERE {order_hint}n.graph = ? AND {ACTIVE}"),
                 [json!(domain)],
             );
-            // Never the collection itself, even where `contains` loops back.
-            if let Some(scope) = scope {
-                from.push(
-                    " AND n.id IN (SELECT value FROM json_each(?)) AND n.id <> ?",
-                    [json!(scope.under), json!(scope.collection.id())],
-                );
-            }
         }
     }
     let (left_out, outside) = ui::left_out("n.id", reader.graph.texts_from_outside());
@@ -442,11 +488,6 @@ pub(crate) fn find_until(
     if until.is_some_and(Until::over) {
         return Ok(None);
     }
-    let mut from = body(&reader, parsed, scope.as_ref());
-    if let Some(scope) = scope.as_ref().filter(|_| parsed.lists()) {
-        let (row, bound) = river::a_row_of(&scope.collection, &source.database);
-        from.push(&row, bound);
-    }
     let sort = match (&parsed.sort, &scope) {
         (Some(sort), _) => sort.clone(),
         (None, Some(scope)) if parsed.direct && parsed.text.is_none() => {
@@ -454,32 +495,129 @@ pub(crate) fn find_until(
         }
         (None, _) => Sort::Updated,
     };
+    let schema = reader.graph.updated_schema()?;
+    let direct_scope = scope.is_some() && parsed.direct;
+    let need_edge = direct_scope || matches!(sort, Sort::Order);
+    let use_order_index = scope.is_none()
+        && !need_edge
+        && schema.nodes
+        && matches!(sort, Sort::Updated | Sort::Title)
+        && parsed.kind.is_none()
+        && parsed.tags.is_empty()
+        && parsed.text.is_none()
+        && parsed.incoming.is_empty()
+        && parsed.outgoing.is_empty()
+        && parsed.properties.is_empty();
+    let mut from = body(&reader, parsed, scope.as_ref(), need_edge, use_order_index);
+    if let Some(scope) = scope.as_ref().filter(|_| parsed.lists()) {
+        let (row, bound) = reader.folded_filter_for_owner(&scope.collection)?;
+        from.push(&row, bound);
+    }
     if until.is_some_and(Until::over) {
         return Ok(None);
     }
-    let node_sql = reader.node_sql()?;
-    if until.is_some_and(Until::over) {
-        return Ok(None);
-    }
+    let page_limit = river::limit(parsed.limit.saturating_add(1));
+    let page_offset = river::limit(parsed.offset);
+    // Phase 1: select only the winning page's node ids without evaluating full
+    // `NODE` hydration (`place_sql` correlated subqueries, extra JSON extracts)
+    // on discarded rows. Both direct and subtree scopes use the covering-index
+    // `SELECT DISTINCT` subquery so SQLite reads `number`, `node_ts`, `entry_id`
+    // directly from `_keeper_kg_nodes_active_id` without touching `kg_nodes`.
+    let covering_subquery = scope.is_some();
     let mut page = Sql::default();
-    match sort.sql() {
-        None => {
-            page.push(&format!("SELECT {node_sql}"), []);
-            page.push(&from.text, from.params.iter().cloned());
-            page.push(
-                &format!(
-                    " GROUP BY n.id ORDER BY {BY_NUMBER}, updated_ts DESC NULLS LAST, \
-                     n.title, n.id LIMIT ? OFFSET ?"
-                ),
-                [
-                    river::limit(parsed.limit.saturating_add(1)),
-                    river::limit(parsed.offset),
-                ],
-            );
+    match &sort {
+        Sort::Updated => {
+            if covering_subquery {
+                match (schema.nodes, schema.files) {
+                    (true, true) => {
+                        page.push(
+                            &format!(
+                                "SELECT b.id AS id FROM (SELECT DISTINCT n.id AS id, \
+                                 n.graph AS graph, n.title AS title, {NUMBER} AS number, \
+                                 {ULID_TS_NODE} AS node_ts, {ENTRY_ID} AS entry_id"
+                            ),
+                            [],
+                        );
+                        page.push(&from.text, from.params.iter().cloned());
+                        page.push(
+                            &format!(
+                                ") b ORDER BY b.number IS NULL, b.number, \
+                                 NULLIF(MAX(COALESCE(b.node_ts, ''), COALESCE( \
+                                   (SELECT {ULID_TS_FILE} FROM files_entries f \
+                                    WHERE f.domain = b.graph AND f.id = b.entry_id), \
+                                   '' \
+                                 )), '') DESC NULLS LAST, b.title, b.id LIMIT ? OFFSET ?"
+                            ),
+                            [page_limit, page_offset],
+                        );
+                    }
+                    (true, false) => {
+                        page.push(
+                            &format!(
+                                "SELECT b.id AS id FROM (SELECT DISTINCT n.id AS id, \
+                                 n.title AS title, {NUMBER} AS number, {ULID_TS_NODE} AS node_ts"
+                            ),
+                            [],
+                        );
+                        page.push(&from.text, from.params.iter().cloned());
+                        page.push(
+                            ") b ORDER BY b.number IS NULL, b.number, b.node_ts DESC NULLS LAST, \
+                             b.title, b.id LIMIT ? OFFSET ?",
+                            [page_limit, page_offset],
+                        );
+                    }
+                    (false, true) => {
+                        page.push(
+                            &format!(
+                                "SELECT b.id AS id FROM (SELECT DISTINCT n.id AS id, \
+                                 n.graph AS graph, n.title AS title, {NUMBER} AS number, \
+                                 {ENTRY_ID} AS entry_id"
+                            ),
+                            [],
+                        );
+                        page.push(&from.text, from.params.iter().cloned());
+                        page.push(
+                            &format!(
+                                ") b ORDER BY b.number IS NULL, b.number, \
+                                 (SELECT {ULID_TS_FILE} FROM files_entries f \
+                                  WHERE f.domain = b.graph AND f.id = b.entry_id) DESC NULLS LAST, \
+                                 b.title, b.id LIMIT ? OFFSET ?"
+                            ),
+                            [page_limit, page_offset],
+                        );
+                    }
+                    (false, false) => {
+                        page.push(
+                            &format!(
+                                "SELECT b.id AS id FROM (SELECT DISTINCT n.id AS id, \
+                                 n.title AS title, {NUMBER} AS number"
+                            ),
+                            [],
+                        );
+                        page.push(&from.text, from.params.iter().cloned());
+                        page.push(
+                            ") b ORDER BY b.number IS NULL, b.number, b.title, b.id LIMIT ? OFFSET ?",
+                            [page_limit, page_offset],
+                        );
+                    }
+                }
+            } else {
+                let updated = river::updated_ts_sql(schema);
+                page.push("SELECT n.id AS id", []);
+                page.push(&from.text, from.params.iter().cloned());
+                page.push(
+                    &format!(
+                        " ORDER BY ({NUMBER} IS NULL), {NUMBER}, {updated} DESC NULLS LAST, \
+                         n.title, n.id LIMIT ? OFFSET ?"
+                    ),
+                    [page_limit, page_offset],
+                );
+            }
         }
-        Some((key, direction, path)) => {
+        Sort::Order => {
+            let (key, direction, path) = sort.sql().unwrap_or(("n.title", "ASC", None));
             page.push(
-                &format!("SELECT {node_sql}, MIN({key}) AS sort_key"),
+                &format!("SELECT n.id AS id, {NUMBER} AS number, MIN({key}) AS sort_key"),
                 path.map(Value::String),
             );
             page.push(&from.text, from.params.iter().cloned());
@@ -488,26 +626,126 @@ pub(crate) fn find_until(
                     " GROUP BY n.id ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, \
                      n.title, n.id LIMIT ? OFFSET ?"
                 ),
-                [
-                    river::limit(parsed.limit.saturating_add(1)),
-                    river::limit(parsed.offset),
-                ],
+                [page_limit, page_offset],
             );
         }
+        Sort::Title => {
+            if covering_subquery {
+                page.push(
+                    &format!(
+                        "SELECT b.id AS id FROM (SELECT DISTINCT n.id AS id, \
+                         {NUMBER} AS number, n.title AS title"
+                    ),
+                    [],
+                );
+                page.push(&from.text, from.params.iter().cloned());
+                page.push(
+                    ") b ORDER BY b.number IS NULL, b.number, b.title IS NULL, b.title ASC, \
+                     b.id LIMIT ? OFFSET ?",
+                    [page_limit, page_offset],
+                );
+            } else {
+                page.push("SELECT n.id AS id", []);
+                page.push(&from.text, from.params.iter().cloned());
+                page.push(
+                    &format!(
+                        " ORDER BY ({NUMBER} IS NULL), {NUMBER}, n.title IS NULL, n.title ASC, \
+                         n.id LIMIT ? OFFSET ?"
+                    ),
+                    [page_limit, page_offset],
+                );
+            }
+        }
+        Sort::Date | Sort::Property(_) => {
+            let (key, direction, path) = sort.sql().unwrap_or(("n.title", "ASC", None));
+            if covering_subquery {
+                page.push(
+                    &format!(
+                        "SELECT b.id AS id FROM (SELECT DISTINCT n.id AS id, \
+                         {NUMBER} AS number, {key} AS sort_key, n.title AS title"
+                    ),
+                    path.map(Value::String),
+                );
+                page.push(&from.text, from.params.iter().cloned());
+                page.push(
+                    &format!(
+                        ") b ORDER BY b.number IS NULL, b.number, b.sort_key IS NULL, \
+                         b.sort_key {direction}, b.title, b.id LIMIT ? OFFSET ?"
+                    ),
+                    [page_limit, page_offset],
+                );
+            } else {
+                page.push(
+                    &format!("SELECT n.id AS id, {key} AS sort_key"),
+                    path.map(Value::String),
+                );
+                page.push(&from.text, from.params.iter().cloned());
+                page.push(
+                    &format!(
+                        " ORDER BY ({NUMBER} IS NULL), {NUMBER}, sort_key IS NULL, \
+                         sort_key {direction}, n.title, n.id LIMIT ? OFFSET ?"
+                    ),
+                    [page_limit, page_offset],
+                );
+            }
+        }
     }
-    let mut hits = reader.items(&reader.query(&page.text, &page.params)?);
+    let mut picked_ids: Vec<String> = reader
+        .query(&page.text, &page.params)?
+        .iter()
+        .filter_map(|row| river::text(row, "id"))
+        .collect();
     if until.is_some_and(Until::over) {
         return Ok(None);
     }
-    let more = hits.len() > parsed.limit;
-    hits.truncate(parsed.limit);
-    let mut total = Sql::default();
-    total.push("SELECT COUNT(DISTINCT n.id) AS n", []);
-    total.push(&from.text, from.params);
-    let count = reader
-        .query(&total.text, &total.params)?
-        .first()
-        .map_or(0, |row| river::count(row, "n"));
+    let more = picked_ids.len() > parsed.limit;
+    picked_ids.truncate(parsed.limit);
+    let count = if !more && (parsed.offset == 0 || !picked_ids.is_empty()) {
+        river::len(parsed.offset.saturating_add(picked_ids.len()))
+    } else if direct_scope {
+        let mut total = Sql::default();
+        total.push("SELECT COUNT(DISTINCT n.id) AS n", []);
+        total.push(&from.text, from.params);
+        reader
+            .query(&total.text, &total.params)?
+            .first()
+            .map_or(0, |row| river::count(row, "n"))
+    } else if need_edge {
+        // `Sort::Order` joined `kg_edges`; drop that join for an exact `COUNT(*)`.
+        let count_use_order = scope.is_none()
+            && schema.nodes
+            && parsed.kind.is_none()
+            && parsed.tags.is_empty()
+            && parsed.text.is_none()
+            && parsed.incoming.is_empty()
+            && parsed.outgoing.is_empty()
+            && parsed.properties.is_empty();
+        let count_from = body(&reader, parsed, scope.as_ref(), false, count_use_order);
+        let mut total = Sql::default();
+        total.push("SELECT COUNT(*) AS n", []);
+        total.push(&count_from.text, count_from.params);
+        reader
+            .query(&total.text, &total.params)?
+            .first()
+            .map_or(0, |row| river::count(row, "n"))
+    } else {
+        let mut total = Sql::default();
+        total.push("SELECT COUNT(*) AS n", []);
+        total.push(&from.text, from.params);
+        reader
+            .query(&total.text, &total.params)?
+            .first()
+            .map_or(0, |row| river::count(row, "n"))
+    };
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
+    // Phase 2: hydrate only the returned page rows.
+    let mut hydrated = reader.hydrate_ids(&picked_ids)?;
+    let hits: Vec<Item> = picked_ids
+        .into_iter()
+        .filter_map(|id| hydrated.remove(&id))
+        .collect();
     if until.is_some_and(Until::over) {
         return Ok(None);
     }
@@ -543,6 +781,17 @@ pub(crate) fn find_until(
         return Ok(None);
     }
     let root = reader.root()?;
+    let distinct_holders: Vec<&Item> = {
+        let mut seen: HashSet<&str> = HashSet::new();
+        hits.iter()
+            .filter_map(|hit| holders.get(hit.id()))
+            .filter(|h| seen.insert(h.id()))
+            .collect()
+    };
+    let Some(mut holder_paths) = reader.paths_until(root.as_ref(), &distinct_holders, until)?
+    else {
+        return Ok(None);
+    };
     let mut groups: Vec<GraphFindGroupVm> = Vec::new();
     let mut at: HashMap<Option<String>, usize> = HashMap::new();
     for hit in hits {
@@ -555,12 +804,12 @@ pub(crate) fn find_until(
             Some(index) => *index,
             None => {
                 let path: Vec<GraphRiverNodeVm> = match holder {
-                    Some(holder) => {
-                        let Some(items) = reader.path_until(root.as_ref(), holder, until)? else {
-                            return Ok(None);
-                        };
-                        items.into_iter().map(|item| item.node).collect()
-                    }
+                    Some(holder) => holder_paths
+                        .remove(holder.id())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|item| item.node)
+                        .collect(),
                     None => Vec::new(),
                 };
                 groups.push(GraphFindGroupVm {
@@ -652,7 +901,7 @@ pub(crate) fn among(
     ids: &[String],
     until: Option<&Until>,
 ) -> Result<Option<HashSet<String>>, RiverError> {
-    let from = body(reader, parsed, scope);
+    let from = body(reader, parsed, scope, false, false);
     let mut through = HashSet::with_capacity(ids.len());
     for part in ids.chunks(AMONG) {
         if until.is_some_and(Until::over) {
@@ -714,22 +963,32 @@ pub(crate) fn placed(
         return Ok(None);
     }
     let root = reader.root()?;
-    let mut paths: HashMap<&str, Vec<GraphRiverNodeVm>> = HashMap::new();
+    let distinct_holders: Vec<&Item> = {
+        let mut seen: HashSet<&str> = HashSet::new();
+        nodes
+            .iter()
+            .filter_map(|item| holders.get(item.id()))
+            .filter(|h| seen.insert(h.id()))
+            .collect()
+    };
+    let Some(holder_paths) = reader.paths_until(root.as_ref(), &distinct_holders, until)? else {
+        return Ok(None);
+    };
+    let paths: HashMap<&str, Vec<GraphRiverNodeVm>> = holder_paths
+        .iter()
+        .map(|(id, items)| {
+            (
+                id.as_str(),
+                items.iter().map(|item| item.node.clone()).collect(),
+            )
+        })
+        .collect();
     let mut placed = HashMap::with_capacity(nodes.len());
     for item in nodes {
         if until.is_some_and(Until::over) {
             return Ok(None);
         }
         let holder = holders.get(item.id());
-        if let Some(holder) = holder.filter(|holder| !paths.contains_key(holder.id())) {
-            let Some(path) = reader.path_until(root.as_ref(), holder, until)? else {
-                return Ok(None);
-            };
-            paths.insert(
-                holder.id(),
-                path.into_iter().map(|item| item.node).collect(),
-            );
-        }
         placed.insert(
             item.node.id.clone(),
             GraphPlacedNodeVm {
@@ -815,10 +1074,10 @@ fn holders_in(
     let sql = format!(
         "SELECT e.to_id AS child, {node_sql}, \
            MIN(json_extract(e.properties, '$.order_key')) AS order_key \
-         FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.from_id \
+         FROM kg_edges e CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.from_id \
          WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
          AND n.kind = 'Collection' AND {ACTIVE} \
-         AND e.from_id IN (SELECT value FROM json_each(?)) AND e.to_id IN ({}) \
+         AND +e.from_id IN (SELECT value FROM json_each(?)) AND e.to_id IN ({}) \
          GROUP BY e.to_id, n.id \
          ORDER BY e.to_id, order_key IS NULL, order_key, n.title, n.id",
         river::placeholders(ids.len())

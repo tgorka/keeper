@@ -824,6 +824,7 @@ export function useCypherHelp(
   hidden: readonly string[],
   active: boolean,
   { drives, under }: Where = NO_QUESTION,
+  full = true,
 ) {
   // The same value says the same place: what is asked again is asked for another alone.
   const key = JSON.stringify([drives, under]);
@@ -845,13 +846,14 @@ export function useCypherHelp(
           (all) => {
             if (live) setQuestions(all);
           },
+          { full },
         ),
       )
       .catch(logHelp);
     return () => {
       live = false;
     };
-  }, [atlas, where, active]);
+  }, [atlas, where, active, full]);
   const check = useCallback(
     async (query: string) => (atlas?.queries ? atlas.checkCypher(query, where) : null),
     [atlas, where],

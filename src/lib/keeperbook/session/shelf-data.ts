@@ -419,37 +419,59 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
 
   /** The domains this device has no map of (a phone, a tablet): asked once. */
   const unmapped = new Set<string>();
+  /** Last `graph.notes` mark and notes per `(principal, server, domain, drive)` so unchanged polls short-circuit. */
+  const mappedCache = new Map<string, { mark: string; notes: OrdinaryNote[] }>();
 
   /** The drive's Markdown from the device's map; `null` where this device has none. */
-  async function mapped(place: ShelfPlace): Promise<OrdinaryNote[] | null> {
+  async function mapped(own: Own, place: ShelfPlace): Promise<OrdinaryNote[] | null> {
     if (unmapped.has(place.domain)) return null;
+    const cacheKey = `${own.principal}\0${place.server}\0${place.domain}\0${place.drive}`;
+    const cached = mappedCache.get(cacheKey);
     const found: OrdinaryNote[] = [];
     const target = { server: place.server, domain: place.domain };
     let after: string | null = null;
+    let firstMark: string | null = null;
     try {
       do {
-        const {
-          notes,
-          next,
-        }: {
+        const known: string | null =
+          after === null && cached !== undefined && cached.mark !== "" ? cached.mark : null;
+        const page: {
+          mark?: string;
+          unchanged?: boolean;
           notes: Pick<GraphNoteVm, "entry" | "path" | "changed_ms" | "node">[];
           next?: string | null;
         } = await client.call("graph.notes", {
           target,
           drive: place.drive,
           limit: 2000,
+          ...(known === null ? {} : { known }),
           ...(after === null ? {} : { after }),
         });
+        const { mark, unchanged, notes, next } = page;
+        if (after === null && unchanged === true && cached !== undefined) {
+          if (typeof mark === "string" && mark !== "") cached.mark = mark;
+          return [...cached.notes];
+        }
+        if (firstMark === null && typeof mark === "string" && mark !== "") firstMark = mark;
         for (const { entry, path, changed_ms, node } of notes) {
           found.push(noteOf(place, entry, path, changed_ms ?? 0, node));
         }
         after = next ?? null;
       } while (after !== null);
-      return found;
+      if (firstMark !== null) {
+        mappedCache.set(cacheKey, { mark: firstMark, notes: found });
+      } else {
+        mappedCache.delete(cacheKey);
+      }
+      return [...found];
     } catch (error: unknown) {
       const refusal = refusalOf(error);
-      if (refusal.kind === "not_held") unmapped.add(place.domain);
-      else logShelf(refusal);
+      if (refusal.kind === "not_held") {
+        unmapped.add(place.domain);
+        mappedCache.delete(cacheKey);
+      } else {
+        logShelf(refusal);
+      }
       return null;
     }
   }
@@ -470,7 +492,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
 
   async function notes(own: Own, place: ShelfPlace): Promise<readonly OrdinaryNote[]> {
     try {
-      const found = (await mapped(place)) ?? (await walked(own, place));
+      const found = (await mapped(own, place)) ?? (await walked(own, place));
       return latestFirst((await options.markPrivate?.(found, place)) ?? found);
     } catch (error: unknown) {
       throw failure(error);

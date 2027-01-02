@@ -29,6 +29,25 @@ const isWhole = (written: string): boolean => {
 };
 const ticked = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
 
+/**
+ * Built-in node and tag fields (`vocabulary.rs` `FIELDS` + `TAG_TEXT`): always written short even
+ * when a drive also carries a namespaced property with the same tail (e.g. `keeper:priority` beside
+ * `priority`, D-54). Never trigger a `graph.cypher` disambiguation query for them.
+ */
+const BUILTIN_NODE_KEYS = new Set([
+  "title",
+  "name",
+  "description",
+  "path",
+  "extension",
+  "priority",
+  "date",
+  "tags",
+  "id",
+  "kind",
+  "text",
+]);
+
 /** The names of every node's properties, whole. */
 export const KEYS_OF_NODES = "MATCH (n) UNWIND keys(n) AS key RETURN DISTINCT key";
 
@@ -48,6 +67,7 @@ function spelled(
   drives: readonly DriveNames[],
   sort: (names: GraphVocabularyOutput) => string[],
   query: string,
+  ignore?: ReadonlySet<string>,
 ): Promise<Spell[]> {
   const written = drives.map(({ names }) => sort(names));
   const shared = new Set(
@@ -58,7 +78,10 @@ function spelled(
   );
   return Promise.all(
     written.map(async (own, at) => {
-      const short = own.filter((name) => shared.has(fold(plainName(name))));
+      const short = own.filter((name) => {
+        const folded = fold(plainName(name));
+        return !ignore?.has(folded) && shared.has(folded);
+      });
       if (short.length === 0) return asIs;
       const all = await drives[at].read(query);
       const whole = new Map<string, string>();
@@ -116,7 +139,12 @@ const union = (a: readonly string[], b: readonly string[], key: Spell): string[]
 };
 
 /** Every drive's names, each once, as all the drives that have it read it. */
-export async function oneVocabulary(drives: readonly DriveNames[]): Promise<CypherVocabulary> {
+export async function oneVocabulary(
+  drives: readonly DriveNames[],
+  options?: { readonly resolveProperties?: boolean },
+): Promise<CypherVocabulary> {
+  const resolveProperties = options?.resolveProperties ?? true;
+  const identity = () => Promise.resolve(drives.map(() => asIs));
   const [kinds, relations, ofNodes, ofRelations] = await Promise.all([
     spelled(
       drives,
@@ -129,17 +157,23 @@ export async function oneVocabulary(drives: readonly DriveNames[]): Promise<Cyph
       "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",
     ),
     // A relation has a `type` of its own and a node has not, so one short name can be two keys, and
-    // `db.propertyKeys()` has both.
-    spelled(
-      drives,
-      (names) => names.properties.flatMap((one) => (one.kinds.length > 0 ? one.key : [])),
-      KEYS_OF_NODES,
-    ),
-    spelled(
-      drives,
-      (names) => names.properties.flatMap((one) => (one.kinds.length > 0 ? [] : one.key)),
-      "MATCH ()-[r]->() UNWIND keys(r) AS key RETURN DISTINCT key",
-    ),
+    // `db.propertyKeys()` has both. Built-in node fields (`priority`, `title`, etc.) are never
+    // short aliases for a namespaced property, so skip disambiguation queries for them.
+    resolveProperties
+      ? spelled(
+          drives,
+          (names) => names.properties.flatMap((one) => (one.kinds.length > 0 ? one.key : [])),
+          KEYS_OF_NODES,
+          BUILTIN_NODE_KEYS,
+        )
+      : identity(),
+    resolveProperties
+      ? spelled(
+          drives,
+          (names) => names.properties.flatMap((one) => (one.kinds.length > 0 ? [] : one.key)),
+          "MATCH ()-[r]->() UNWIND keys(r) AS key RETURN DISTINCT key",
+        )
+      : identity(),
   ]);
   const all = drives.map(({ names }, at) => ({
     ...names,

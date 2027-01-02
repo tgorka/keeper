@@ -176,7 +176,7 @@ describe("one vocabulary", () => {
     expect(a.read).not.toHaveBeenCalled();
   });
 
-  it("keeps `priority` the band's name beside a drive's `keeper:priority` (D-54)", async () => {
+  it("keeps `priority` the band's name beside a drive's `keeper:priority` (D-54) without Cypher queries", async () => {
     const number = property("`keeper:priority`", { value: "number", count: 2 });
     const a = drive({ properties: [property("priority", { count: 5 }), number] });
     const b = drive({ properties: [property("priority", { count: 4 })] }, ["priority", "title"]);
@@ -185,6 +185,19 @@ describe("one vocabulary", () => {
       ["priority", "text", 9],
       ["`keeper:priority`", "number", 2],
     ]);
+    expect(a.read).not.toHaveBeenCalled();
+    expect(b.read).not.toHaveBeenCalled();
+  });
+
+  it("skips property disambiguation queries when resolveProperties is false", async () => {
+    const a = drive({ properties: [property("status", { count: 9 })] }, ["okf:status"]);
+    const b = drive({
+      properties: [property("`okf:status`", { count: 4 }), property("`my:status`", { count: 2 })],
+    });
+    const lite = await oneVocabulary([a, b], { resolveProperties: false });
+    expect(lite.properties.map(({ key }) => key)).toContain("status");
+    expect(a.read).not.toHaveBeenCalled();
+    expect(b.read).not.toHaveBeenCalled();
   });
 
   it("leaves a name short that no drive can say in full", async () => {
