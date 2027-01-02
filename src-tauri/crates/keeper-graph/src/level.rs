@@ -379,10 +379,20 @@ pub(crate) fn on_stones(
     })
 }
 
-/// Whether the texts proposed below the collection `id` are decided with its
-/// own: it is an OKF directory, or a module, for what lies in one directly.
-/// A deeper folder's belong to the directory above it.
-pub(crate) fn gathers(reader: &Reader<'_>, id: &str) -> Result<bool, ReadError> {
+/// Which of the collection `ids` gather proposed texts below them: each is an
+/// OKF directory, or a module, for what lies in one directly. A deeper
+/// folder's belong to the directory above it.
+///
+/// Batched across all `ids`: resolves two parent hops, node images, drive
+/// roots, and domain root once for the entire batch rather than repeating six
+/// SQL queries per collection.
+pub(crate) fn gathers_many(
+    reader: &Reader<'_>,
+    ids: &[String],
+) -> Result<HashSet<String>, ReadError> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
     let levels = Levels {
         reader: Reader {
             graph: reader.graph,
@@ -392,8 +402,77 @@ pub(crate) fn gathers(reader: &Reader<'_>, id: &str) -> Result<bool, ReadError> 
         texts: None,
         live: None,
     };
-    let node = Row::from_iter([("id".to_owned(), json!(id))]);
-    Ok(levels.place(&node)? != Place::Folder)
+    let mut unique: Vec<String> = Vec::with_capacity(ids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            unique.push(id.clone());
+        }
+    }
+    let above_pairs = levels.reader.parents(&unique)?;
+    let mut above_by_child: HashMap<String, Vec<String>> = HashMap::new();
+    let mut above_ids: Vec<String> = Vec::new();
+    let mut seen_above: HashSet<String> = HashSet::new();
+    for (child, up) in &above_pairs {
+        let up_id = up.id().to_owned();
+        above_by_child
+            .entry(child.clone())
+            .or_default()
+            .push(up_id.clone());
+        if seen_above.insert(up_id.clone()) {
+            above_ids.push(up_id);
+        }
+    }
+    let above_them_pairs = if above_ids.is_empty() {
+        Vec::new()
+    } else {
+        levels.reader.parents(&above_ids)?
+    };
+    let mut above_them_by_child: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all_set: HashSet<String> = unique.iter().cloned().collect();
+    all_set.extend(above_ids.iter().cloned());
+    for (child, up) in &above_them_pairs {
+        let up_id = up.id().to_owned();
+        above_them_by_child
+            .entry(child.clone())
+            .or_default()
+            .push(up_id.clone());
+        all_set.insert(up_id);
+    }
+    let all: Vec<String> = all_set.into_iter().collect();
+    let images = levels.images(&all)?;
+    let tops = levels.tops(&images)?;
+    let marked = |id: &str| {
+        images
+            .get(id)
+            .and_then(|node| node.get("properties"))
+            .and_then(|p| p.get(MODULE))
+            .is_some_and(|module| !module.is_null())
+    };
+    let is_module = |id: &str, parents: &HashMap<String, Vec<String>>| {
+        tops.contains(id)
+            || marked(id)
+            || parents
+                .get(id)
+                .is_some_and(|ups| ups.iter().any(|up| tops.contains(up)))
+    };
+    let mut gathered = HashSet::new();
+    for id in &unique {
+        let place = if is_module(id, &above_by_child) {
+            Place::Module
+        } else if above_by_child
+            .get(id)
+            .is_some_and(|ups| ups.iter().any(|up| is_module(up, &above_them_by_child)))
+        {
+            Place::Directory
+        } else {
+            Place::Folder
+        };
+        if place != Place::Folder {
+            gathered.insert(id.clone());
+        }
+    }
+    Ok(gathered)
 }
 
 struct Levels<'a> {

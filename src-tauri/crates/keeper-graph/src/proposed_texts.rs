@@ -11,7 +11,7 @@
 //! reviewer reads here is a proposal of another kind, and stays where it is.
 //!
 //! **Which folder** a text belongs to: the nearest above it, or itself, that
-//! [`level::gathers`](crate::level) texts, an OKF directory or, for what lies in
+//! [`level::gathers_many`](crate::level) texts, an OKF directory or, for what lies in
 //! a module directly, the module.
 //!
 //! **The order** is from the bottom up: a folder's text was made from its
@@ -24,18 +24,18 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use keeper_graph_api::{
     ProposedFolderVm, ProposedFoldersVm, ProposedLevel, ProposedMemberVm, ProposedTextVm,
     ProposedTextsVm, ProposedWordsVm, TextDecidedVm, TextFate, TextPickVm,
 };
-use keeper_ports::Source;
+use keeper_ports::{Replica, Source};
 use keeper_runtime_api::{DomainRef, ErrorCode, OpError, Reply, WireHost};
 use serde_json::{json, Map, Value};
 
 use crate::client::{GraphClient, GraphClientError};
-use crate::level::gathers;
+use crate::level::gathers_many;
 use crate::protocol::change::{self, ChangeOp};
 use crate::protocol::generated::{
     read_node, revision_text, summary_ref, GENERATED_TITLE, GENERATOR, GENERATOR_NAME, SUMMARY,
@@ -255,12 +255,30 @@ impl Describe {
 /// `None` for a proposal of another kind.
 type Known = HashMap<String, Option<Arc<Describe>>>;
 
+/// Cached folder aggregation for one `(server, domain, actor)` while neither
+/// the open describe proposals nor the domain's knowledge-graph / file tables
+/// moved.
+struct FoldersCache {
+    replica: Weak<dyn Replica>,
+    /// `Some((kg_gen, files_gen))` when tracked via `graph_table_generations()`,
+    /// else `None` with `rows` holding `replica.state().rows`. Both `kg_*` and
+    /// `files_*` are tracked because [`level::gathers_many`] checks drive roots
+    /// in `files_entries`.
+    gens: Option<(u64, u64)>,
+    rows: u64,
+    /// `(proposal_id, revision)` of every waiting describe proposal in order.
+    waiting_key: Vec<(String, String)>,
+    folders: Vec<ProposedFolderVm>,
+    elsewhere: u32,
+}
+
 /// What waits, over the servers of the domains this device holds. It keeps the
 /// changes it read: a revision never moves, and only what the server lists now is
 /// ever answered.
 #[derive(Default)]
 pub struct ProposedTexts {
     known: Mutex<HashMap<(String, String, String), Known>>,
+    cached_folders: Mutex<HashMap<(String, String, String), FoldersCache>>,
 }
 
 impl ProposedTexts {
@@ -272,22 +290,61 @@ impl ProposedTexts {
     }
 
     /// The folders of every domain `host` holds that have texts waiting for
-    /// this person, by domain and title.
+    /// this person, by domain and title. Queries multiple domains concurrently
+    /// so wall time scales with the slowest domain rather than the sum.
     #[must_use]
     pub fn folders(&self, host: &GraphWireHost) -> ProposedFoldersVm {
+        let targets: Vec<(DomainRef, &Source)> = host
+            .held()
+            .into_iter()
+            .filter_map(|domain| {
+                let source = host.source(&domain)?;
+                Some((domain, source))
+            })
+            .collect();
+        let results: Vec<_> = if targets.len() <= 1 {
+            targets
+                .into_iter()
+                .map(|(domain, source)| {
+                    let res = self.folders_in(&domain, source);
+                    (domain.domain, Some(res))
+                })
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = targets
+                    .into_iter()
+                    .map(|(domain, source)| {
+                        let name = domain.domain.clone();
+                        let handle = scope.spawn(move || self.folders_in(&domain, source));
+                        (name, handle)
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(name, handle)| match handle.join() {
+                        Ok(outcome) => (name, Some(outcome)),
+                        Err(_) => {
+                            tracing::warn!(domain = %name, "proposed texts worker panicked");
+                            (name, None)
+                        }
+                    })
+                    .collect()
+            })
+        };
         let mut all = ProposedFoldersVm::default();
-        for domain in host.held() {
-            let Some(source) = host.source(&domain) else {
-                continue;
-            };
-            match self.folders_in(&domain, source) {
-                Ok((folders, elsewhere)) => {
+        for (domain, outcome) in results {
+            match outcome {
+                Some(Ok((folders, elsewhere))) => {
                     all.folders.extend(folders);
                     all.elsewhere = all.elsewhere.saturating_add(elsewhere);
                 }
-                Err(error) => {
-                    tracing::debug!(domain = domain.domain, %error, "proposed texts not read");
-                    all.unread.push(domain.domain);
+                Some(Err(error)) => {
+                    tracing::debug!(domain, %error, "proposed texts not read");
+                    all.unread.push(domain);
+                }
+                None => {
+                    all.unread.push(domain);
                 }
             }
         }
@@ -317,13 +374,62 @@ impl ProposedTexts {
         source: &Source,
     ) -> Result<(Vec<ProposedFolderVm>, u32), GraphClientError> {
         let waiting = self.waiting(domain, source)?;
+        if waiting.is_empty() {
+            let cache_key = (
+                domain.server.clone(),
+                domain.domain.clone(),
+                source.actor.clone(),
+            );
+            self.cached_folders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&cache_key);
+            return Ok((Vec::new(), 0));
+        }
+        let cache_key = (
+            domain.server.clone(),
+            domain.domain.clone(),
+            source.actor.clone(),
+        );
+        let waiting_key: Vec<(String, String)> = waiting
+            .iter()
+            .map(|text| (text.proposal_id.clone(), text.revision.clone()))
+            .collect();
+        let rows_before = source.replica.state().rows;
+        let gens_before = source.replica.graph_table_generations();
+        let replica_weak = Arc::downgrade(&source.replica);
+        {
+            let mut cache = self
+                .cached_folders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.retain(|_, entry| entry.replica.strong_count() > 0);
+            if let Some(entry) = cache.get(&cache_key) {
+                let same_replica = entry.replica.ptr_eq(&replica_weak);
+                let same_graph = match (entry.gens, gens_before) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => entry.rows == rows_before,
+                    _ => false,
+                };
+                if same_replica && same_graph && entry.waiting_key == waiting_key {
+                    return Ok((entry.folders.clone(), entry.elsewhere));
+                }
+            }
+        }
         let graph = Graph::new(source.replica.as_ref(), &source.database);
         let reader = Reader {
             graph: &graph,
             domain: &source.database,
         };
-        // A domain whose rows are not here has no map to stand on.
-        let ways = Ways::of(&reader, &waiting).unwrap_or_default();
+        // A domain whose rows are not here has no map to stand on; never cache
+        // transient read errors as an empty folder list.
+        let (ways, ways_ok) = match Ways::of(&reader, &waiting) {
+            Ok(ways) => (ways, true),
+            Err(error) => {
+                tracing::debug!(domain = %domain.domain, %error, "proposed texts ways unread");
+                (Ways::default(), false)
+            }
+        };
         let mut folders: HashMap<String, ProposedFolderVm> = HashMap::new();
         let mut elsewhere = 0;
         for text in &waiting {
@@ -351,6 +457,29 @@ impl ProposedTexts {
         }
         let mut folders: Vec<ProposedFolderVm> = folders.into_values().collect();
         folders.sort_by(|a, b| (&a.title, &a.id).cmp(&(&b.title, &b.id)));
+        let rows_after = source.replica.state().rows;
+        let gens_after = source.replica.graph_table_generations();
+        let stable = match (gens_before, gens_after) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => rows_before == rows_after,
+            _ => false,
+        };
+        if ways_ok && stable {
+            self.cached_folders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    cache_key,
+                    FoldersCache {
+                        replica: replica_weak,
+                        gens: gens_after,
+                        rows: rows_after,
+                        waiting_key,
+                        folders: folders.clone(),
+                        elsewhere,
+                    },
+                );
+        }
         Ok((folders, elsewhere))
     }
 
@@ -504,21 +633,34 @@ struct Ways {
 impl Ways {
     fn of(reader: &Reader<'_>, texts: &[Arc<Describe>]) -> Result<Self, ReadError> {
         let mut ways = Self::default();
-        let mut next = Vec::new();
+        if texts.is_empty() {
+            return Ok(ways);
+        }
+        let mut unique_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for text in texts {
-            if ways.items.contains_key(&text.node) {
-                continue;
+            if seen.insert(text.node.as_str()) {
+                unique_ids.push(text.node.clone());
             }
-            if let Some(item) = reader.node(&text.node)? {
-                next.push(item.id().to_owned());
-                ways.items.insert(text.node.clone(), item);
+        }
+        let mut hydrated = reader.hydrate_ids(&unique_ids)?;
+        let mut next = Vec::with_capacity(hydrated.len());
+        for id in unique_ids {
+            if let Some(item) = hydrated.remove(&id) {
+                next.push(id.clone());
+                ways.items.insert(id, item);
             }
         }
         for _ in 0..MOST_LEVELS {
+            let folder_ids: Vec<String> = next
+                .iter()
+                .filter(|id| ways.items.get(*id).is_some_and(Item::collection))
+                .cloned()
+                .collect();
+            let gathered = gathers_many(reader, &folder_ids)?;
             let mut up = Vec::new();
             for id in next {
-                let folder = ways.items.get(&id).is_some_and(Item::collection);
-                if folder && gathers(reader, &id)? {
+                if gathered.contains(&id) {
                     ways.gathers.insert(id);
                 } else {
                     up.push(id);
@@ -614,15 +756,7 @@ fn shown(
             .or_default()
             .push(member);
     }
-    let items: HashMap<String, Item> = {
-        let mut items = HashMap::new();
-        for id in &ids {
-            if let Some(item) = reader.node(id)? {
-                items.insert(id.clone(), item);
-            }
-        }
-        items
-    };
+    let items = reader.hydrate_ids(&ids)?;
     let ordered = members_first(&ids, &within);
     Ok(ordered
         .into_iter()

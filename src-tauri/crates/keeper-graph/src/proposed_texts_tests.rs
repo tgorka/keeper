@@ -836,3 +836,94 @@ fn no_operation_of_the_catalogue_approves_a_folder() {
     ];
     assert_eq!(deciding, known);
 }
+
+/// Repeated `folders()` polls reuse the cached folder grouping while neither
+/// the waiting proposals nor `kg_*` tables change, and invalidate cleanly when
+/// proposals or the graph move.
+#[test]
+fn folders_caches_unchanged_proposals_and_invalidates_on_change() {
+    let w = world();
+    // Empty waiting list returns immediately without touching SQLite.
+    assert!(w.folders().folders.is_empty());
+
+    w.twenty();
+    let first_read = w.folders();
+    assert_eq!(first_read.folders.len(), 1);
+    assert_eq!(
+        (
+            first_read.folders[0].title.as_str(),
+            first_read.folders[0].count
+        ),
+        ("Study", 20)
+    );
+
+    // Unchanged poll returns identical cached result.
+    let second_read = w.folders();
+    assert_eq!(second_read, first_read);
+
+    // Adding a proposal in another folder invalidates the cache immediately.
+    w.server.propose(&first(PACKING, "What to pack.", ""));
+    let third_read = w.folders();
+    assert_eq!(third_read.folders.len(), 2);
+    assert_eq!(third_read.folders[1].title, "Travel");
+    assert_eq!(third_read.folders[1].count, 1);
+
+    // Renaming the folder in `kg_nodes` invalidates the cache immediately.
+    let mut renamed = w
+        .replica
+        .query("SELECT * FROM kg_nodes WHERE id = ?1", &[json!(id(STUDY))])
+        .expect("read study")[0]
+        .clone();
+    renamed.insert("title".to_owned(), json!("Research"));
+    renamed.insert("revision".to_owned(), json!("2"));
+    let rows_before = w.replica.state().rows;
+    w.replica
+        .mutate(vec![upsert("kg_nodes", Value::Object(renamed))])
+        .expect("rename study");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while w.replica.state().rows == rows_before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let fourth_read = w.folders();
+    assert_eq!(fourth_read.folders[0].title, "Research");
+
+    // A `files_entries` write advances `files_gen`, which also invalidates the folder cache
+    // because `level::gathers_many` consults `files_entries` drive roots.
+    let g_before = w.replica.graph_table_generations().expect("gens");
+    let rows_before = w.replica.state().rows;
+    w.replica
+        .mutate(vec![upsert(
+            "files_entries",
+            json!({
+                "id": id(777),
+                "domain": DB,
+                "drive_key": format!("{DB}/main"),
+                "parent_id": id(777),
+                "name": "root",
+                "name_fold": "root",
+                "kind": "dir",
+                "content_id": null,
+                "size": 0,
+                "media_type": null,
+                "mtime_ms": 1_700_000_000_000_i64,
+                "mode": "0755",
+                "revision": "1",
+                "lifecycle": "live",
+                "created_event_id": id(777),
+                "updated_event_id": id(777),
+                "updated_seq": "1",
+                "author_actor": "ana",
+                "author_client": "dev1",
+            }),
+        )])
+        .expect("files_entries write");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while w.replica.state().rows == rows_before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let g_after = w.replica.graph_table_generations().expect("gens after");
+    assert_eq!(g_after.0, g_before.0, "kg_gen unchanged");
+    assert!(g_after.1 > g_before.1, "files_gen advanced");
+    let fifth_read = w.folders();
+    assert_eq!(fifth_read.folders[0].title, "Research");
+}
