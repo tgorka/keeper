@@ -551,10 +551,10 @@ export function useRiver(start?: RiverFocus, queries = true, asks = false): Rive
         held.set(key, [drive, held.has(key) ? { ...event, more: true } : event]);
         return;
       }
-      if (superseded) {
-        atlas.forget(drive);
-        owed.current = true;
-      }
+      // `graph.watch` only emits when a graph fingerprint moved; always drop `atlas`'s cached
+      // entries for `drive` so caches preserved across unrelated revision bumps cannot stay stale.
+      atlas.forget(drive);
+      if (superseded) owed.current = true;
       // The panels re-read on every tick, whatever the map does with it (journey E02 S3).
       pushTick(event);
       if (now.status !== "ready") return;
@@ -576,6 +576,7 @@ export function useRiver(start?: RiverFocus, queries = true, asks = false): Rive
     };
     const lost = (drive: DomainVm) => {
       if (stopped) return;
+      atlas.setWatched(drive, false);
       atlas.forget(drive);
       invalidateDrive(drive);
       pushTick({ domain: drive.domain, revision: "", changed: [], more: true });
@@ -594,17 +595,23 @@ export function useRiver(start?: RiverFocus, queries = true, asks = false): Rive
         },
       );
       watches.set(driveKey(drive), watch);
-      watch.started.catch((error: unknown) => {
-        if (!stopped) {
-          logFailure("journey.watch")(error);
-          lost(drive);
-        }
-      });
+      watch.started.then(
+        () => {
+          if (!stopped && watches.get(driveKey(drive)) === watch) atlas.setWatched(drive, true);
+        },
+        (error: unknown) => {
+          if (!stopped) {
+            logFailure("journey.watch")(error);
+            lost(drive);
+          }
+        },
+      );
     };
     for (const drive of atlas.drives) open(drive, false);
     return () => {
       stopped = true;
       offQuiet();
+      for (const drive of atlas.drives) atlas.setWatched(drive, false);
       for (const watch of watches.values()) watch.stop();
     };
   }, [client, atlas, load, watchEpoch]);
