@@ -102,6 +102,10 @@ impl Replica for UntilReplica {
         self.inner.query_at(sql, params)
     }
 
+    fn graph_table_generations(&self) -> Option<(u64, u64)> {
+        self.inner.graph_table_generations()
+    }
+
     fn query_covered(
         &self,
         sql: &str,

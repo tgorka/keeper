@@ -547,6 +547,15 @@ pub trait Replica: Send + Sync {
     fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
         Ok((self.query(sql, params)?, None))
     }
+    /// Monotonic generations `(kg_gen, files_gen)` for the local replica's
+    /// knowledge-graph tables (`kg_nodes`, `kg_edges`, `kg_tags`,
+    /// `kg_node_tags`, `kg_file_refs`, `kg_contents`) and files tables
+    /// (`files_entries`, `files_head`). Returns `None` while a SQLite write
+    /// commit or change-batch absorption is in flight, or from a replica that
+    /// does not track per-table generations.
+    fn graph_table_generations(&self) -> Option<(u64, u64)> {
+        None
+    }
     /// Whether `change`, which is in no row yet, may be told to whoever reads
     /// through this replica: always, but from one that leaves something out of
     /// the domain.

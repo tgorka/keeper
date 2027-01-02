@@ -614,6 +614,9 @@ impl Replica for GraphServer {
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Image>, ReplicaError> {
         self.inner.query(sql, params)
     }
+    fn graph_table_generations(&self) -> Option<(u64, u64)> {
+        self.inner.graph_table_generations()
+    }
     fn query_covered(
         &self,
         sql: &str,
