@@ -2,7 +2,7 @@
 import { Fragment, useId } from "react";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { namedFilters } from "./search-bar";
+import { namedFilters } from "./named-filters";
 import type { SearchQuestion } from "./search-question";
 import type { Question, SearchState } from "./use-search";
 

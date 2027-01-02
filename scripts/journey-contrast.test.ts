@@ -400,47 +400,98 @@ describe("the unfolded search over its veil (epic-journey-search, OKR-7)", () =>
     /** How much of the stones' own words shows under it: sunk, or an answer's whole. */
     through: number;
   }
+  const first = css.indexOf("\n.journey-search-veil {");
+  if (first < 0) throw new Error("no .journey-search-veil rule");
+  const baseRule = css.slice(first, css.indexOf("}", first));
+  const baseW = Number(/(?<![-\w])width:\s*(\d+)px;/.exec(baseRule)?.[1]);
+  const baseH = Number(/(?<![-\w])height:\s*(\d+)px;/.exec(baseRule)?.[1]);
+  const baseMargin = Number(/(?<![-\w])margin-left:\s*-(\d+)px;/.exec(baseRule)?.[1]);
+  if (
+    !Number.isFinite(baseW) ||
+    baseW <= 0 ||
+    !Number.isFinite(baseH) ||
+    baseH <= 0 ||
+    !Number.isFinite(baseMargin)
+  ) {
+    throw new Error("no base box size of the veil");
+  }
+  const scale =
+    /transform:\s*scale\(\s*calc\(var\(--bar-w, \d+\) \* ([\d.]+) \/ (\d+)\),\s*calc\(\(var\(--bar-h, 0\) \* ([\d.]+) \+ var\(--veil-pad, (\d+)\)\) \/ (\d+)\)\s*\);/.exec(
+      baseRule,
+    );
+  if (scale === null) throw new Error("no scale of the veil");
+  const [, widthMul, widthDiv, heightMul, heightPad, heightDiv] = scale.map(Number);
+  if (widthDiv <= 0 || heightDiv <= 0) throw new Error("invalid scale divisor of the veil");
+  const effectiveWidthFactor = (baseW * widthMul) / widthDiv;
+  const effectiveHeight = (bar: number) => (baseH * (bar * heightMul + heightPad)) / heightDiv;
+
   /** The veil as river-search.css draws it: `from` is where its rule begins. */
-  const veilOf = (from: number, half: number, low: boolean): Veil => {
+  const veilOf = (from: number, low: boolean): Veil => {
+    if (from < 0) throw new Error("no veil rule");
     const rule = css.slice(from, css.indexOf("}", from));
-    const size = /--bar-h, 0px\) \* ([\d.]+) \+ (\d+)px/.exec(css);
-    if (size === null) throw new Error("no height of the veil");
+    const ellipse = /radial-gradient\(\s*(\d+)% 100% at 50% (0|100%)/.exec(rule);
+    if (ellipse === null || ellipse[2] !== (low ? "100%" : "0")) {
+      throw new Error("no radial-gradient of the veil");
+    }
     const stops = [
       ...rule.matchAll(/var\(--river-pill\) (\d+)%, transparent\) (?:0 )?(\d+)%/g),
     ].map(([, part, at]): [number, number] => [Number(at) / 100, Number(part) / 100]);
     expect(stops).toHaveLength(3);
     return {
-      half,
-      height: (bar) => bar * Number(size[1]) + Number(size[2]),
+      half: (effectiveWidthFactor * Number(ellipse[1])) / 100,
+      height: effectiveHeight,
       stops: [[0, stops[0][1]], ...stops, [1, 0]],
       times: 1,
       low,
       through: SUNK,
     };
   };
-  const first = css.indexOf(".journey-search-veil {");
-  const wide = veilOf(first, 1.25, false);
+  const wide = veilOf(first, false);
   // The phone's is 62 % of the same width, and laid twice over an answer.
-  const phone = veilOf(css.indexOf("--veil: radial-gradient"), 2.5 * 0.62, true);
+  const phoneStart = css.indexOf("\n  .journey-search-veil {", first + 1);
+  if (phoneStart < 0) throw new Error("no phone .journey-search-veil rule");
+  const phoneRule = css.slice(phoneStart, css.indexOf("}", phoneStart));
+  const phone = veilOf(phoneStart, true);
   expect(css).toMatch(
     /\[data-over\] \.journey-search-veil \{\s*background: var\(--veil\), var\(--veil\);/,
   );
   // Over what words find it is the bar's own ground, as dark at every word of it, and what is read
   // on the stone ends where it begins. A query's panel stands over its answer still.
   const own = css.indexOf('.journey-search[data-over]:not([data-how="cypher"])');
+  if (own < 0) throw new Error("no phone answer veil rule");
   const ground = css.slice(own, css.indexOf("\n  }", own));
   const [, dense, fade] =
     /var\(--river-pill\) (\d+)%, transparent\) 0 calc\(100% - (\d+)px\)/.exec(ground) ?? [];
-  const spare = /height: calc\(var\(--bar-h, 0px\) \+ (\d+)px\);/.exec(ground)?.[1];
+  const groundHeight = /height: calc\(var\(--bar-h, 0\) \* ([\d.]+)px \+ (\d+)px\);/.exec(ground);
+  if (groundHeight === null) throw new Error("no height of the phone answer veil");
+  const [, groundBarScale, spare] = groundHeight;
   const answering: Veil = {
     ...phone,
     times: 2,
     through: 1,
-    height: (bar) => bar + Number(spare),
+    height: (bar) => bar * Number(groundBarScale) + Number(spare),
     stops: [[1, Number(dense) / 100]],
   };
   const query: Veil = { ...phone, times: 2, through: 1 };
+  it("scales its fixed base box to the exact bar-relative veil geometry", () => {
+    expect(baseRule).toContain("left: 50%;");
+    expect(baseMargin).toBe(baseW / 2);
+    expect(baseRule).toContain("top: -14px;");
+    expect(baseRule).toContain("transform-origin: 50% 0;");
+    expect(effectiveWidthFactor).toBeCloseTo(widthMul, 10);
+    expect(effectiveHeight(0)).toBeCloseTo(heightPad, 10);
+    expect(effectiveHeight(100)).toBeCloseTo(100 * heightMul + heightPad, 10);
+    expect(phoneRule).toContain("bottom: -14px;");
+    expect(phoneRule).toContain("transform-origin: 50% 100%;");
+    expect(phoneRule).not.toMatch(/(?<![-\w])(?:width|height|margin-left|transform):/);
+  });
   it("ends where the stone's own words do, on a phone", () => {
+    expect(ground).toContain("transform: none;");
+    const groundWidth = /width: calc\(var\(--bar-w, 0\) \* ([\d.]+)px\);/.exec(ground);
+    const groundMargin = /margin-left: calc\(var\(--bar-w, 0\) \* -([\d.]+)px\);/.exec(ground);
+    expect(Number(groundWidth?.[1])).toBeCloseTo(effectiveWidthFactor, 10);
+    expect(Number(groundMargin?.[1])).toBeCloseTo(effectiveWidthFactor / 2, 10);
+    expect(Number(groundBarScale)).toBe(1);
     expect(Number(fade)).toBe(BAR_FADE);
     // It hangs 14px under the bar.
     expect(Number(spare)).toBe(14 + BAR_FADE);

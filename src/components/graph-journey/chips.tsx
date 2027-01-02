@@ -3,7 +3,7 @@
  * stone share. Only what a press loads draws them. Every string a node supplies is React text (INV-12).
  */
 import { X } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { NOTHING_TO_KEEP } from "@/lib/field-marks";
 import { cn } from "@/lib/utils";
 
@@ -98,12 +98,17 @@ export function AddChip({
   label,
   placeholder,
   onAdd,
+  active = true,
 }: {
   label: string;
   placeholder: string;
   onAdd(value: string): boolean | Promise<boolean>;
+  active?: boolean;
 }) {
   const [value, setValue] = useState("");
+  useEffect(() => {
+    if (!active) setValue("");
+  }, [active]);
   return (
     <input
       {...NOTHING_TO_KEEP}

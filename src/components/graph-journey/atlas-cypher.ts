@@ -540,13 +540,25 @@ export async function loadCypherHelp(
   }
 }
 
+const questionsCache = new WeakMap<CypherVocabulary, Promise<readonly Question[]>>();
+
 /** The panel's questions that these names can ask. */
-export async function questionsOf(vocabulary: CypherVocabulary): Promise<Question[]> {
-  const { offeredTemplates, sentenceParts, writeTemplate } = await import("./cypher/templates");
-  const offered = offeredTemplates(vocabulary);
-  const first = FIRST_ASKED.flatMap((id) => offered.find((one) => one.id === id) ?? []);
-  return [...new Set([...first, ...offered])].slice(0, MOST_ASKED).flatMap((template) => {
-    const query = writeTemplate(template, vocabulary);
-    return query === null ? [] : [{ id: template.id, parts: sentenceParts(template), query }];
+export function questionsOf(vocabulary: CypherVocabulary): Promise<readonly Question[]> {
+  const cached = questionsCache.get(vocabulary);
+  if (cached !== undefined) return cached;
+  const made = import("./cypher/templates").then(
+    ({ offeredTemplates, sentenceParts, writeTemplate }) => {
+      const offered = offeredTemplates(vocabulary);
+      const first = FIRST_ASKED.flatMap((id) => offered.find((one) => one.id === id) ?? []);
+      return [...new Set([...first, ...offered])].slice(0, MOST_ASKED).flatMap((template) => {
+        const query = writeTemplate(template, vocabulary);
+        return query === null ? [] : [{ id: template.id, parts: sentenceParts(template), query }];
+      });
+    },
+  );
+  questionsCache.set(vocabulary, made);
+  made.catch(() => {
+    if (questionsCache.get(vocabulary) === made) questionsCache.delete(vocabulary);
   });
+  return made;
 }

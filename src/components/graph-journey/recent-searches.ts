@@ -76,11 +76,18 @@ function recentOf(value: unknown): RecentSearch | null {
   return { question: whole as unknown as SearchQuestion, found };
 }
 
-export function readRecent(): RecentSearch[] {
+let cachedRecent: { raw: string | null; items: readonly RecentSearch[] } | null = null;
+
+export function readRecent(): readonly RecentSearch[] {
   try {
-    const kept: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
-    if (!Array.isArray(kept)) return [];
-    return kept.flatMap((one) => recentOf(one) ?? []).slice(0, MOST_RECENT);
+    const raw = localStorage.getItem(RECENT_KEY);
+    if (cachedRecent !== null && cachedRecent.raw === raw) return cachedRecent.items;
+    const kept: unknown = JSON.parse(raw ?? "[]");
+    const items = Object.freeze(
+      Array.isArray(kept) ? kept.flatMap((one) => recentOf(one) ?? []).slice(0, MOST_RECENT) : [],
+    );
+    cachedRecent = { raw, items };
+    return items;
   } catch {
     return [];
   }
@@ -91,8 +98,10 @@ export function withRecent(
   recent: readonly RecentSearch[],
   question: SearchQuestion,
   found: number,
-): RecentSearch[] {
-  return [{ question, found }, ...recent.filter((one) => !same(one.question, question))].slice(
+): readonly RecentSearch[] {
+  const q = normalised(question);
+  if (recent[0]?.found === found && same(recent[0].question, q)) return recent;
+  return [{ question: q, found }, ...recent.filter((one) => !same(one.question, q))].slice(
     0,
     MOST_RECENT,
   );
@@ -117,10 +126,14 @@ export function keepQuery(query: SearchQuestion | null): void {
   }
 }
 
-export function keepRecent(recent: readonly RecentSearch[]): void {
+export function keepRecent(recent: readonly RecentSearch[]): readonly RecentSearch[] {
+  const items = Object.freeze(recent.flatMap((one) => recentOf(one) ?? []).slice(0, MOST_RECENT));
   try {
-    localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
+    const raw = JSON.stringify(items);
+    localStorage.setItem(RECENT_KEY, raw);
+    cachedRecent = { raw, items };
   } catch {
     // The person keeps their search; only its place under Recent is lost.
   }
+  return items;
 }

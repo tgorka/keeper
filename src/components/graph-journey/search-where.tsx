@@ -42,6 +42,7 @@ export function SearchWhere({
   onChange,
   propertiesCalled,
   loadTags,
+  active = true,
 }: {
   question: SearchQuestion;
   drives: readonly DomainVm[];
@@ -50,6 +51,7 @@ export function SearchWhere({
   onChange(part: Partial<SearchQuestion>): void;
   propertiesCalled(written: string): Promise<string[]>;
   loadTags?: () => Promise<readonly TagOption[]>;
+  active?: boolean;
 }) {
   const { under, kind, priorities, tags, properties } = question;
   const excludedTags = question.excludedTags ?? [];
@@ -186,11 +188,13 @@ export function SearchWhere({
             excludedTags={excludedTags}
             loadTags={loadTags}
             surface="search"
+            active={active}
             onAdd={add}
           />
           <AddChip
             label="Only with a property"
             placeholder="+ key=value"
+            active={active}
             onAdd={(raw) => {
               const take = ({ list, notice }: Added) => {
                 if (list !== latest.current) change({ properties: list });

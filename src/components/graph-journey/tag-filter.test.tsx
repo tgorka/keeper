@@ -25,12 +25,12 @@ import {
   removeTagFilter,
   toggleTagFilter,
 } from "./find-rules";
+import { namedFilters } from "./named-filters";
 import { searchId } from "./places/kept-search-stone";
 import { asks } from "./places/visits";
 import { FACE_FILTER } from "./pressed";
 import { keepRecent, readRecent, withRecent } from "./recent-searches";
 import RiverView from "./river-view";
-import { namedFilters } from "./search-bar";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import { filterTagOptions } from "./tag-input";
 

@@ -26,7 +26,7 @@
 
 /* Asked or answering, it is wide: its place in the row grows with it. */
 @container (min-width: 1021px) {
-  .journey-topline:has(.journey-search:not([data-state="folded"])) {
+  .journey-topline[data-search] {
     grid-template-columns: minmax(0, 1fr) min(760px, 100% - 420px) minmax(0, 1fr);
   }
 }
@@ -292,7 +292,7 @@
 }
 
 @container (min-width: 1021px) {
-  .journey-topline:has(> .journey-places):has(.journey-search:not([data-state="folded"])) {
+  .journey-topline[data-search]:has(> .journey-places) {
     --places-air: 0px;
     grid-template-columns: minmax(316px, 1fr) min(760px, 100% - 440px) minmax(98px, 1fr);
   }

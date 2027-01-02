@@ -37,6 +37,7 @@ import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { underWay } from "./heard";
 import type { KeyAction, Landscape, PlacedStone, Rect } from "./layout";
+import { namedFilters } from "./named-filters";
 import { openNodeWindow } from "./new-window";
 import type { FileOpenMode } from "./open-file-mode";
 import type { Pin, PlacesChange, SavedSearch } from "./places/contract";
@@ -46,25 +47,55 @@ import { newSearch } from "./places/kept-search-stone";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceMark, type Referring } from "./reference";
 import { FOUND_IN } from "./river-edges";
-import { namedFilters } from "./search-bar";
 import { answerTitle, type FoundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
-import type { SearchQuestion } from "./search-question";
+import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import type { JourneyShell } from "./shell-port";
 import { Lantern } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType } from "./stone-face";
-import {
-  type AnswerCut,
-  everywhere,
-  narrowedBy,
-  type SearchAnswer,
-  type SearchOrder,
-  SORTED_MOST,
-} from "./use-search";
+import { type AnswerCut, type SearchAnswer, type SearchOrder, SORTED_MOST } from "./use-search";
 
 /** What keeps the answer under a name stands on this stone alone: it comes with it. */
+export { limits } from "./named-filters";
 export { FreshSwitch } from "./places/fresh-switch";
 export { readOnStone } from "./places/kept-search-stone";
 export { KeepSearch };
+
+/** Whether a filter set on the bar narrows `question`. */
+function narrowedBy(question: SearchQuestion): boolean {
+  return (
+    question.drives !== null ||
+    question.under !== null ||
+    question.kind !== null ||
+    question.priorities.length > 0 ||
+    question.tags.length > 0 ||
+    (question.excludedTags?.length ?? 0) > 0 ||
+    question.properties.length > 0
+  );
+}
+
+/** `question` with no filter: everywhere. */
+const everywhere = ({ text, how, sentence }: SearchQuestion): SearchQuestion => ({
+  ...NO_QUESTION,
+  text,
+  how,
+  sentence,
+});
+
+/** Order search hits for non-default sort orders chosen on the search stone. */
+export function ordered(hits: readonly SearchHit[], order: SearchOrder): readonly SearchHit[] {
+  if (order === "best") return hits;
+  const date = (hit: SearchHit) => hit.placed?.node.date ?? "";
+  return [...hits].sort((a, b) =>
+    order === "newest"
+      ? // One with no date is the oldest.
+        date(a) < date(b)
+        ? 1
+        : date(a) > date(b)
+          ? -1
+          : 0
+      : hitTitle(a).localeCompare(hitTitle(b), undefined, { numeric: true, sensitivity: "base" }),
+  );
+}
 
 const isThere = (hit: SearchHit | null): hit is SearchHit => hit !== null;
 
