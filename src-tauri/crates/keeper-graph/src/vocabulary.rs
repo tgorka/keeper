@@ -32,7 +32,7 @@ use crate::cypher::SEARCHES;
 use crate::find::extension_of;
 use crate::module::river_error;
 use crate::protocol::okf::PRIORITY;
-use crate::river::{self, len, text, RiverError, ACTIVE};
+use crate::river::{self, len, RiverError, ACTIVE};
 use crate::ui::{Graph, ReadError};
 
 /// The kind a tag is read as, and the relation that joins a node to it.
@@ -87,6 +87,13 @@ struct Kept {
     replica: Weak<dyn Replica>,
     domain: String,
     revision: u64,
+    /// Per-table replica generations `(kg_gen, files_gen)` when the replica
+    /// tracks them cleanly, so non-graph writes reuse the answer with zero SQL
+    /// queries and `files_*`-only writes check only bound `Resource` file refs.
+    gens: Option<(u64, u64)>,
+    /// Fingerprint of `kg_file_refs` + bound `files_entries` for `Resource`
+    /// extensions, checked when `kg_gen` is unchanged and only `files_gen` moved.
+    files_fp: Option<String>,
     answer: Arc<GraphVocabularyVm>,
 }
 
@@ -100,34 +107,210 @@ impl Kept {
 /// source, so the answers are the process's.
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
-/// `source`'s names: the ones kept, while its rows are the same, else
-/// counted now and kept. The lock is never held over a read, and an error is
-/// never kept.
+/// Per-`(replica, domain)` serialization lock so concurrent vocabulary reads do
+/// not duplicate work or race while revalidating / updating [`KEPT`].
+struct VocabLock {
+    replica: Weak<dyn Replica>,
+    domain: String,
+    lock: Arc<Mutex<()>>,
+}
+
+static READING: Mutex<Vec<VocabLock>> = Mutex::new(Vec::new());
+
+fn vocab_lock(source: &Source) -> Arc<Mutex<()>> {
+    let mut locks = READING.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|entry| entry.replica.strong_count() > 0);
+    let weak = Arc::downgrade(&source.replica);
+    if let Some(found) = locks
+        .iter()
+        .find(|entry| entry.domain == source.database && entry.replica.ptr_eq(&weak))
+    {
+        return Arc::clone(&found.lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.push(VocabLock {
+        replica: weak,
+        domain: source.database.clone(),
+        lock: Arc::clone(&lock),
+    });
+    lock
+}
+
+const FP_MODULUS: i64 = 1_000_000_007;
+
+fn fp_checksum(column: &str, weight: u32) -> String {
+    let terms: Vec<String> = (1..=8u32)
+        .map(|k| {
+            format!(
+                "coalesce(unicode(substr({column}, -{k}, 1)), 0) * {}",
+                weight + k
+            )
+        })
+        .collect();
+    format!("(({}) % {FP_MODULUS})", terms.join(" + "))
+}
+
+/// Fast SQL fingerprint of `kg_file_refs` + `files_entries` rows that affect
+/// `Resource` file extensions in [`Rows::read`].
+fn vocab_files_fingerprint(source: &Source) -> Result<String, RiverError> {
+    let graph = Graph::new(source.replica.as_ref(), &source.database);
+    let schema = graph.updated_schema()?;
+    let file_ev = if schema.files {
+        ", MAX(f.updated_event_id) AS feu"
+    } else {
+        ""
+    };
+    let name_ck = fp_checksum("COALESCE(f.name, '')", 24);
+    let sql = format!(
+        "SELECT count(*) AS n, \
+         SUM(CAST(f.revision AS INTEGER) % {FP_MODULUS}) AS fr, \
+         SUM(f.kind = 'file' AND f.lifecycle = 'live') AS fl, \
+         SUM(length(COALESCE(f.name, ''))) AS fsz, \
+         SUM({name_ck}) AS fnc, \
+         MAX(r.entry_id) AS me, MAX(f.name) AS fn{file_ev} \
+         FROM kg_file_refs r \
+         LEFT JOIN files_entries f ON f.id = r.entry_id AND f.domain = r.graph \
+         WHERE r.graph = ?1 AND r.node_kind = 'Resource'"
+    );
+    match graph.query(&sql, &[json!(source.database)]) {
+        Ok(rows) => Ok(rows
+            .first()
+            .map(|row| Value::Object(row.clone()).to_string())
+            .unwrap_or_default()),
+        Err(ReadError::NotHere) => Ok(String::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn kept_fast(
+    source: &Source,
+    revision: u64,
+    gens: Option<(u64, u64)>,
+) -> Option<Arc<GraphVocabularyVm>> {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    // A closed replica's names go with the next question of any domain.
+    kept.retain(|kept| kept.replica.strong_count() > 0);
+    kept.iter()
+        .find(|kept| kept.of(source) && kept.revision == revision && kept.gens == gens)
+        .map(|kept| Arc::clone(&kept.answer))
+}
+
+/// `source`'s names: the ones kept, while its rows (or graph tables) are the
+/// same, else counted now and kept. The global cache lock is never held over a
+/// read, per-domain updates are serialized by [`vocab_lock`], and neither an
+/// error nor a mid-write torn snapshot is kept.
 fn answer(source: &Source) -> Result<Arc<GraphVocabularyVm>, RiverError> {
     // Read before the rows: rows that change meanwhile are counted again.
     let revision = source.replica.state().rows;
-    {
-        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        // A closed replica's names go with the next question of any domain.
-        kept.retain(|kept| kept.replica.strong_count() > 0);
-        if let Some(kept) = kept
-            .iter()
-            .find(|kept| kept.revision == revision && kept.of(source))
-        {
-            return Ok(Arc::clone(&kept.answer));
+    let gens = source.replica.graph_table_generations();
+    if let Some(hit) = kept_fast(source, revision, gens) {
+        return Ok(hit);
+    }
+    let lock = vocab_lock(source);
+    let _reading = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let revision = source.replica.state().rows;
+    let gens = source.replica.graph_table_generations();
+    if let Some(hit) = kept_fast(source, revision, gens) {
+        return Ok(hit);
+    }
+    let prior = {
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.iter().find(|kept| kept.of(source)).map(|entry| {
+            (
+                entry.gens,
+                entry.files_fp.clone(),
+                Arc::clone(&entry.answer),
+            )
+        })
+    };
+    let had_prior_gens = prior.as_ref().is_some_and(|(g, _, _)| g.is_some());
+    if let Some((Some(prior_g), prior_files_fp, prior_answer)) = prior {
+        if let Some(now_g) = gens {
+            if now_g == prior_g {
+                // Neither `kg_*` nor `files_*` changed: zero SQL queries.
+                if source.replica.state().rows == revision
+                    && source.replica.graph_table_generations() == Some(now_g)
+                {
+                    let updated = with_revision(&prior_answer, revision);
+                    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = kept.iter_mut().find(|k| k.of(source)) {
+                        entry.revision = revision;
+                        entry.answer = Arc::clone(&updated);
+                    }
+                    return Ok(updated);
+                }
+            } else if now_g.0 == prior_g.0 {
+                // Only `files_*` moved: check bound `Resource` file refs only.
+                if let Some(prior_ffp) = prior_files_fp {
+                    let before_rows = source.replica.state().rows;
+                    if let Ok(now_ffp) = vocab_files_fingerprint(source) {
+                        let after_rows = source.replica.state().rows;
+                        if now_ffp == prior_ffp
+                            && before_rows == revision
+                            && after_rows == revision
+                            && source.replica.graph_table_generations() == Some(now_g)
+                        {
+                            let updated = with_revision(&prior_answer, revision);
+                            let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(entry) = kept.iter_mut().find(|k| k.of(source)) {
+                                entry.revision = revision;
+                                entry.gens = Some(now_g);
+                                entry.answer = Arc::clone(&updated);
+                            }
+                            return Ok(updated);
+                        }
+                    }
+                }
+            }
         }
     }
+    let before_rows = source.replica.state().rows;
+    let gens_before = source.replica.graph_table_generations();
     let rows = Rows::read(source)?;
     let answer = Arc::new(rows.tally().print(&source.database, revision));
-    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    kept.retain(|kept| !kept.of(source));
-    kept.push(Kept {
-        replica: Arc::downgrade(&source.replica),
-        domain: source.database.clone(),
-        revision,
-        answer: Arc::clone(&answer),
-    });
+    let (stable_snapshot, cached_gens, cached_files_fp) = if let Some(g_before) = gens_before {
+        let ffp = vocab_files_fingerprint(source).ok();
+        let gens_after = source.replica.graph_table_generations();
+        let after_rows = source.replica.state().rows;
+        if before_rows == revision && after_rows == revision && gens_after == Some(g_before) {
+            (true, gens_after, ffp)
+        } else {
+            (false, None, None)
+        }
+    } else {
+        let after_rows = source.replica.state().rows;
+        (
+            before_rows == revision
+                && after_rows == revision
+                && source.replica.graph_table_generations().is_none()
+                && !had_prior_gens,
+            None,
+            None,
+        )
+    };
+    if stable_snapshot {
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|kept| !kept.of(source));
+        kept.push(Kept {
+            replica: Arc::downgrade(&source.replica),
+            domain: source.database.clone(),
+            revision,
+            gens: cached_gens,
+            files_fp: cached_files_fp,
+            answer: Arc::clone(&answer),
+        });
+    }
     Ok(answer)
+}
+
+fn with_revision(answer: &Arc<GraphVocabularyVm>, revision: u64) -> Arc<GraphVocabularyVm> {
+    let rev = revision.to_string();
+    if answer.revision == rev {
+        return Arc::clone(answer);
+    }
+    let mut cloned = GraphVocabularyVm::clone(answer);
+    cloned.revision = rev;
+    Arc::new(cloned)
 }
 
 // ── the rows ───────────────────────────────────────────────────────────
@@ -157,6 +340,22 @@ struct Rows {
     extensions: HashMap<String, String>,
 }
 
+fn take_str(row: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match row.remove(key)? {
+        Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn take_object(row: &mut Map<String, Value>, key: &str) -> Map<String, Value> {
+    match row.remove(key) {
+        Some(Value::Object(members)) => members,
+        Some(Value::String(raw)) if raw.is_empty() || raw == "{}" => Map::new(),
+        Some(Value::String(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Map::new(),
+    }
+}
+
 impl Rows {
     fn read(source: &Source) -> Result<Self, RiverError> {
         let graph = Graph::new(source.replica.as_ref(), &source.database);
@@ -180,86 +379,95 @@ impl Rows {
              FROM kg_edges e WHERE e.graph = ?1 AND e.lifecycle = 'active'",
             &domain,
         )?;
-        let held = graph.query(
-            "SELECT DISTINCT h.node_id AS node, t.text AS text \
-             FROM kg_node_tags h JOIN kg_tags t ON t.graph = h.graph AND t.id = h.tag_id \
-             WHERE h.graph = ?1",
+        let tags = graph.query("SELECT id, text FROM kg_tags WHERE graph = ?1", &domain)?;
+        let mut tag_text: HashMap<String, String> = HashMap::with_capacity(tags.len());
+        for mut row in tags {
+            if let (Some(id), Some(text)) = (take_str(&mut row, "id"), take_str(&mut row, "text")) {
+                tag_text.insert(id, text);
+            }
+        }
+        let held_rows = graph.query(
+            "SELECT node_id AS node, tag_id AS tag FROM kg_node_tags WHERE graph = ?1",
             &domain,
         )?;
+        let mut held = Vec::with_capacity(held_rows.len());
+        for mut row in held_rows {
+            if let (Some(node), Some(tag_id)) =
+                (take_str(&mut row, "node"), take_str(&mut row, "tag"))
+            {
+                if let Some(text) = tag_text.get(&tag_id) {
+                    held.push((node, text.clone()));
+                }
+            }
+        }
         Ok(Self {
             nodes: nodes
-                .iter()
-                .filter_map(|row| {
+                .into_iter()
+                .filter_map(|mut row| {
+                    let described = row.get("described").is_some_and(|there| !there.is_null());
                     Some(Node {
-                        id: text(row, "id")?,
-                        kind: text(row, "kind")?,
-                        described: row.get("described").is_some_and(|there| !there.is_null()),
-                        properties: object(row.get("properties")),
+                        id: take_str(&mut row, "id")?,
+                        kind: take_str(&mut row, "kind")?,
+                        described,
+                        properties: take_object(&mut row, "properties"),
                     })
                 })
                 .collect(),
             edges: edges
-                .iter()
-                .filter_map(|row| {
+                .into_iter()
+                .filter_map(|mut row| {
                     Some(Edge {
-                        relation: text(row, "type")?,
-                        from: text(row, "from_id")?,
-                        to: text(row, "to_id")?,
-                        properties: object(row.get("properties")),
+                        relation: take_str(&mut row, "type")?,
+                        from: take_str(&mut row, "from_id")?,
+                        to: take_str(&mut row, "to_id")?,
+                        properties: take_object(&mut row, "properties"),
                     })
                 })
                 .collect(),
-            held: held
-                .iter()
-                .filter_map(|row| Some((text(row, "node")?, text(row, "text")?)))
-                .collect(),
+            held,
             extensions: extensions(&graph, &domain)?,
         })
     }
 
     /// One pass over the rows.
     fn tally(&self) -> Tally<'_> {
-        let mut tally = Tally::default();
-        let kinds: HashMap<&str, &str> = self
-            .nodes
-            .iter()
-            .map(|node| (node.id.as_str(), node.kind.as_str()))
-            .collect();
+        let mut tally = Tally::with_capacity(self.nodes.len(), self.edges.len(), self.held.len());
+        let mut kinds: HashMap<&str, &str> = HashMap::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            kinds.insert(node.id.as_str(), node.kind.as_str());
+        }
         for node in &self.nodes {
             tally.node(node, self.extensions.get(&node.id));
         }
         for edge in &self.edges {
-            if let (Some(from), Some(to)) =
+            if let (Some(&from), Some(&to)) =
                 (kinds.get(edge.from.as_str()), kinds.get(edge.to.as_str()))
             {
                 tally.edge(edge, from, to);
             }
         }
-        let mut tagged = HashSet::new();
+        let mut tagged: HashSet<&str> =
+            HashSet::with_capacity(self.held.len().min(self.nodes.len()));
+        let mut seen_pair: HashSet<(&str, &str)> = HashSet::with_capacity(self.held.len());
         for (node, tag) in &self.held {
-            if let Some(kind) = kinds.get(node.as_str()) {
+            if !seen_pair.insert((node.as_str(), tag.as_str())) {
+                continue;
+            }
+            if let Some(&kind) = kinds.get(node.as_str()) {
                 tally.join(HAS_TAG, kind, TAG);
-                *tally.tags.entry(tag).or_default() += 1;
-                if tagged.insert(node) {
-                    tally.field("tags").add(kind, Type::List);
+                *tally.tags.entry(tag.as_str()).or_default() += 1;
+                if tagged.insert(node.as_str()) {
+                    tally.field_at(FIELD_TAGS).add(kind, Type::List);
                 }
             }
         }
-        for (tag, held) in tally.tags.clone() {
+        for (&tag, &held) in &tally.tags {
             *tally.kinds.entry(TAG).or_default() += 1;
-            tally.field(TAG_TEXT).sample(TAG, &json!(tag), held);
+            tally.fields[FIELD_TAG_TEXT]
+                .get_or_insert_with(Property::default)
+                .sample_str(TAG, tag, held);
         }
         tally
-    }
-}
-
-/// The members of a JSON column, which the replica hands over as an object
-/// or as its text.
-fn object(column: Option<&Value>) -> Map<String, Value> {
-    match column {
-        Some(Value::Object(members)) => members.clone(),
-        Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or_default(),
-        _ => Map::new(),
     }
 }
 
@@ -283,21 +491,31 @@ fn extensions(graph: &Graph<'_>, domain: &[Value]) -> Result<HashMap<String, Str
     };
     // The first file decides, even when it has no suffix.
     rows.dedup_by(|a, b| a.get("node") == b.get("node"));
-    Ok(rows
-        .iter()
-        .filter_map(|row| {
-            let extension = extension_of(row.get("name")?.as_str()?)?;
-            Some((text(row, "node")?, extension))
-        })
-        .collect())
+    let mut out = HashMap::with_capacity(rows.len());
+    for mut row in rows {
+        let Some(name) = row.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(extension) = extension_of(name) else {
+            continue;
+        };
+        if let Some(node) = take_str(&mut row, "node") {
+            out.insert(node, extension);
+        }
+    }
+    Ok(out)
 }
 
 /// A node's date as the river reads it (`river::NODE`): the text or number
-/// at `date` in its `okf:extra`, as text.
-fn date(properties: &Map<String, Value>) -> Option<Value> {
+/// at `date` in its `okf:extra`.
+fn date_type(properties: &Map<String, Value>) -> Option<Type> {
     match properties.get("okf:extra")?.get("date")? {
-        date @ Value::String(_) => Some(date.clone()),
-        Value::Number(date) => Some(json!(date.to_string())),
+        Value::String(text) => Some(if iso_date(text) {
+            Type::Date
+        } else {
+            Type::Text
+        }),
+        Value::Number(_) => Some(Type::Text),
         _ => None,
     }
 }
@@ -338,6 +556,45 @@ impl Type {
     }
 }
 
+/// Borrowed sample value key: avoids cloning JSON values or allocating
+/// temporary `Value::String`s on every node/property during [`Rows::tally`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SampleKey<'r> {
+    Str(&'r str),
+    Other(&'r Value),
+}
+
+impl<'r> SampleKey<'r> {
+    fn from_value(value: &'r Value) -> Self {
+        match value {
+            Value::String(text) => Self::Str(text.as_str()),
+            other => Self::Other(other),
+        }
+    }
+
+    fn is_long(&self) -> bool {
+        let length = match self {
+            Self::Str(text) => text.chars().count(),
+            Self::Other(other) => literal(other).chars().count(),
+        };
+        length > LONG
+    }
+
+    fn findable(&self) -> bool {
+        match self {
+            Self::Str(_) => true,
+            Self::Other(other) => findable(other),
+        }
+    }
+
+    fn literal(&self) -> String {
+        match self {
+            Self::Str(text) => quoted(text),
+            Self::Other(other) => literal(other),
+        }
+    }
+}
+
 /// One property: a field or a stored key.
 #[derive(Default)]
 struct Property<'r> {
@@ -345,9 +602,9 @@ struct Property<'r> {
     /// How many values are of each [`Type`].
     types: [usize; 6],
     /// How many values each kind, or each relation, has.
-    owners: BTreeMap<&'r str, usize>,
+    owners: HashMap<&'r str, usize>,
     /// How often each value occurs; empty where a list of them says nothing.
-    values: HashMap<Value, usize>,
+    values: HashMap<SampleKey<'r>, usize>,
 }
 
 impl<'r> Property<'r> {
@@ -358,15 +615,21 @@ impl<'r> Property<'r> {
         *self.owners.entry(owner).or_default() += 1;
     }
 
-    /// [`Self::add`], with `value` one of the values listed; `times` ranks it
-    /// among them.
-    fn sample(&mut self, owner: &'r str, value: &Value, times: usize) {
-        self.add(owner, Type::of(value));
-        if let Some(seen) = self.values.get_mut(value) {
-            *seen += times;
+    /// [`Self::add`], with a borrowed string `value` (`Type::Date` or `Type::Text`).
+    fn sample_str(&mut self, owner: &'r str, value: &'r str, times: usize) {
+        let of = if iso_date(value) {
+            Type::Date
         } else {
-            self.values.insert(value.clone(), times);
-        }
+            Type::Text
+        };
+        self.add(owner, of);
+        *self.values.entry(SampleKey::Str(value)).or_default() += times;
+    }
+
+    /// [`Self::add`], with a borrowed JSON `value`; `times` ranks it among them.
+    fn sample(&mut self, owner: &'r str, value: &'r Value, times: usize) {
+        self.add(owner, Type::of(value));
+        *self.values.entry(SampleKey::from_value(value)).or_default() += times;
     }
 
     /// The type of most values; of every value for a date.
@@ -393,21 +656,14 @@ impl<'r> Property<'r> {
     /// The most frequent values as a query writes them, equally frequent ones
     /// in their own order.
     fn samples(&self) -> Vec<String> {
-        let long = |value: &Value| {
-            let length = match value {
-                Value::String(text) => text.chars().count(),
-                other => literal(other).chars().count(),
-            };
-            length > LONG
-        };
-        if self.values.len() == self.count && self.values.keys().all(long) {
+        if self.values.len() == self.count && self.values.keys().all(SampleKey::is_long) {
             return Vec::new();
         }
         let literals: BTreeMap<String, usize> = self
             .values
             .iter()
-            .filter(|(value, _)| findable(value))
-            .map(|(value, times)| (literal(value), *times))
+            .filter(|(value, _)| value.findable())
+            .map(|(value, times)| (value.literal(), *times))
             // Left out, never cut: half a value would find nothing.
             .filter(|(literal, _)| literal.chars().count() <= MAX_SAMPLE)
             .collect();
@@ -417,27 +673,47 @@ impl<'r> Property<'r> {
     }
 }
 
-/// The counts of one domain, by stored name. The maps are ordered as names
-/// with the same count are listed.
-#[derive(Default)]
+const FIELD_TITLE: usize = 0;
+const FIELD_NAME: usize = 1;
+const FIELD_DESCRIPTION: usize = 2;
+const FIELD_PATH: usize = 3;
+const FIELD_EXTENSION: usize = 4;
+const FIELD_PRIORITY: usize = 5;
+const FIELD_DATE: usize = 6;
+const FIELD_TAGS: usize = 7;
+const FIELD_ID: usize = 8;
+const FIELD_KIND: usize = 9;
+const FIELD_TAG_TEXT: usize = FIELDS.len();
+const FIXED_FIELDS: usize = FIELDS.len() + 1;
+
+/// The counts of one domain, by stored name. Collected in hash maps during the
+/// scan and sorted into deterministic tie-break order once in [`Self::print`].
 struct Tally<'r> {
-    kinds: BTreeMap<&'r str, usize>,
-    relations: BTreeMap<&'r str, usize>,
+    kinds: HashMap<&'r str, usize>,
+    relations: HashMap<&'r str, usize>,
     /// By relation, the kind it starts from and the kind it ends on.
-    joins: BTreeMap<(&'r str, &'r str, &'r str), usize>,
-    /// By place (in [`FIELDS`], [`NODE_KEY`] or [`EDGE_KEY`]) and name.
-    properties: BTreeMap<(usize, &'r str), Property<'r>>,
-    tags: BTreeMap<&'r str, usize>,
+    joins: HashMap<(&'r str, &'r str, &'r str), usize>,
+    /// Built-in fields ([`FIELDS`] + [`TAG_TEXT`]), indexed directly for O(1) updates.
+    fields: [Option<Property<'r>>; FIXED_FIELDS],
+    /// Stored properties keyed by `(NODE_KEY | EDGE_KEY, key)`.
+    stored_props: HashMap<(usize, &'r str), Property<'r>>,
+    tags: HashMap<&'r str, usize>,
 }
 
 impl<'r> Tally<'r> {
-    /// A node's field `name`, or a tag's.
-    fn field(&mut self, name: &'static str) -> &mut Property<'r> {
-        let place = FIELDS
-            .iter()
-            .position(|field| *field == name)
-            .unwrap_or(FIELDS.len());
-        self.properties.entry((place, name)).or_default()
+    fn with_capacity(nodes: usize, edges: usize, held: usize) -> Self {
+        Self {
+            kinds: HashMap::with_capacity(16),
+            relations: HashMap::with_capacity(16),
+            joins: HashMap::with_capacity(32),
+            fields: std::array::from_fn(|_| None),
+            stored_props: HashMap::with_capacity(64.min(nodes + edges)),
+            tags: HashMap::with_capacity(held.min(512)),
+        }
+    }
+
+    fn field_at(&mut self, index: usize) -> &mut Property<'r> {
+        self.fields[index].get_or_insert_with(Property::default)
     }
 
     /// The members stored on a node or an edge, without the reserved ones
@@ -447,32 +723,33 @@ impl<'r> Tally<'r> {
             // A node's own field answers for a key spelt as it is.
             let shadowed = place == NODE_KEY && FIELDS.contains(&key.as_str());
             if !(key.starts_with('$') || value.is_null() || shadowed) {
-                self.properties
-                    .entry((place, key))
+                self.stored_props
+                    .entry((place, key.as_str()))
                     .or_default()
                     .sample(owner, value, 1);
             }
         }
     }
 
-    fn node(&mut self, node: &'r Node, extension: Option<&String>) {
+    fn node(&mut self, node: &'r Node, extension: Option<&'r String>) {
         let kind = node.kind.as_str();
         *self.kinds.entry(kind).or_default() += 1;
-        for name in ["title", "name", "path", "id"] {
-            self.field(name).add(kind, Type::Text);
+        for index in [FIELD_TITLE, FIELD_NAME, FIELD_PATH, FIELD_ID] {
+            self.field_at(index).add(kind, Type::Text);
         }
         if node.described {
-            self.field("description").add(kind, Type::Text);
+            self.field_at(FIELD_DESCRIPTION).add(kind, Type::Text);
         }
         if let Some(extension) = extension {
-            self.field("extension").sample(kind, &json!(extension), 1);
+            self.field_at(FIELD_EXTENSION)
+                .sample_str(kind, extension.as_str(), 1);
         }
-        self.field("priority")
-            .sample(kind, &json!(band(&node.properties)), 1);
-        if let Some(date) = date(&node.properties) {
-            self.field("date").add(kind, Type::of(&date));
+        self.field_at(FIELD_PRIORITY)
+            .sample_str(kind, band(&node.properties), 1);
+        if let Some(of) = date_type(&node.properties) {
+            self.field_at(FIELD_DATE).add(kind, of);
         }
-        self.field("kind").sample(kind, &json!(kind), 1);
+        self.field_at(FIELD_KIND).sample_str(kind, kind, 1);
         self.stored(NODE_KEY, kind, &node.properties);
     }
 
@@ -488,7 +765,24 @@ impl<'r> Tally<'r> {
 
     /// The counts as the answer gives them.
     fn print(self, domain: &str, revision: u64) -> GraphVocabularyVm {
-        let names = self.names();
+        let kinds_sorted: BTreeMap<&'r str, usize> = self.kinds.into_iter().collect();
+        let relations_sorted: BTreeMap<&'r str, usize> = self.relations.into_iter().collect();
+        let joins_sorted: BTreeMap<(&'r str, &'r str, &'r str), usize> =
+            self.joins.into_iter().collect();
+        let tags_sorted: BTreeMap<&'r str, usize> = self.tags.into_iter().collect();
+        let mut properties_sorted: BTreeMap<(usize, &'r str), Property<'r>> =
+            self.stored_props.into_iter().collect();
+        for (idx, prop) in self.fields.into_iter().enumerate() {
+            if let Some(prop) = prop {
+                let name = if idx < FIELDS.len() {
+                    FIELDS[idx]
+                } else {
+                    TAG_TEXT
+                };
+                properties_sorted.insert((idx, name), prop);
+            }
+        }
+        let names = names_for(&kinds_sorted, &relations_sorted, &properties_sorted);
         let named = |counts: BTreeMap<&str, usize>, of: NameOf| {
             most_used(counts)
                 .into_iter()
@@ -499,13 +793,14 @@ impl<'r> Tally<'r> {
                 })
                 .collect()
         };
-        let owners = |owners: &BTreeMap<&str, usize>, of: NameOf| {
-            most_used(owners.iter().map(|(name, count)| (*name, *count)))
+        let owners = |owners: &HashMap<&str, usize>, of: NameOf| {
+            let sorted: BTreeMap<&str, usize> = owners.iter().map(|(&k, &v)| (k, v)).collect();
+            most_used(sorted)
                 .into_iter()
                 .map(|(name, _)| names.written(of, name))
                 .collect()
         };
-        let joins = most_used(self.joins)
+        let joins = most_used(joins_sorted)
             .into_iter()
             .map(|((relation, from, to), count)| GraphVocabularyJoinVm {
                 relation: names.written(NameOf::Relation, relation),
@@ -514,7 +809,7 @@ impl<'r> Tally<'r> {
                 count: len(count),
             })
             .collect();
-        let properties = self.properties.into_iter().map(|(at, property)| {
+        let properties = properties_sorted.into_iter().map(|(at, property)| {
             let count = property.count;
             ((at, property), count)
         });
@@ -543,11 +838,11 @@ impl<'r> Tally<'r> {
             ok: true,
             domain: domain.to_owned(),
             revision: revision.to_string(),
-            kinds: named(self.kinds, NameOf::Kind),
-            relations: named(self.relations, NameOf::Relation),
+            kinds: named(kinds_sorted, NameOf::Kind),
+            relations: named(relations_sorted, NameOf::Relation),
             joins,
             properties,
-            tags: most_used(self.tags)
+            tags: most_used(tags_sorted)
                 .into_iter()
                 .take(MAX_TAGS)
                 .map(|(text, count)| GraphVocabularyTagVm {
@@ -558,26 +853,30 @@ impl<'r> Tally<'r> {
             functions: functions(),
         }
     }
+}
 
-    /// A graph of no nodes that knows every name a query of this domain finds:
-    /// the ones in use here, and the ones that always mean something.
-    fn names(&self) -> keeper_cypher::Graph {
-        let mut names = crate::cypher::vocabulary();
-        for kind in self.kinds.keys() {
-            names = names.knows_kind(kind);
-        }
-        for relation in self.relations.keys() {
-            names = names.knows_relation(relation);
-        }
-        for (place, key) in self.properties.keys() {
-            names = if *place == EDGE_KEY {
-                names.knows_relation_key(key)
-            } else {
-                names.knows_node_key(key)
-            };
-        }
-        names.build()
+/// A graph of no nodes that knows every name a query of this domain finds:
+/// the ones in use here, and the ones that always mean something.
+fn names_for(
+    kinds: &BTreeMap<&str, usize>,
+    relations: &BTreeMap<&str, usize>,
+    properties: &BTreeMap<(usize, &str), Property<'_>>,
+) -> keeper_cypher::Graph {
+    let mut names = crate::cypher::vocabulary();
+    for kind in kinds.keys() {
+        names = names.knows_kind(kind);
     }
+    for relation in relations.keys() {
+        names = names.knows_relation(relation);
+    }
+    for (place, key) in properties.keys() {
+        names = if *place == EDGE_KEY {
+            names.knows_relation_key(key)
+        } else {
+            names.knows_node_key(key)
+        };
+    }
+    names.build()
 }
 
 /// The greatest count first; equal ones stay in the order given.
