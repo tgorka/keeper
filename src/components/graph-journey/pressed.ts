@@ -104,10 +104,8 @@ export const OPEN_FILE = pressedPart("this file", () =>
 export const OPEN_MADE = pressedPart("this file", () =>
   import("./open-file/open-made").then((module) => module.openMade),
 );
-/** What opens a file the map has no node for, over its folder's stone or the one they stand on. */
-export const FOLLOW_FILE = pressedPart("this file", () =>
-  import("./open-file/follow-file").then((module) => module.followFile),
-);
+/** What opens a file the map has no node for, or follows a node link to its stone. */
+export const FOLLOW_FILE = pressedPart("this file", () => import("./open-file/follow-file"));
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
 );

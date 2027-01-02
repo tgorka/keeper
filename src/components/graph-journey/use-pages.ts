@@ -56,7 +56,7 @@ export interface PagesOptions<H> {
    */
   whole?: number;
   /** Lay incoming pages in via `startTransition` so typing stays uninterrupted. */
-  transition?: boolean;
+  transition?: boolean | (() => boolean);
   idOf(hit: H): string;
   /** What to say of a failure that carries no sentence of its own. */
   failure: string;
@@ -113,8 +113,12 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
       pending.current = true;
       const { idOf } = given.current;
       const apply = (update: (previous: Results<H, P>) => Results<H, P>) => {
-        if (given.current.transition === true) startTransition(() => setResults(update));
-        else setResults(update);
+        const defer = given.current.transition;
+        if (typeof defer === "function" ? defer() : defer === true) {
+          startTransition(() => setResults(update));
+        } else {
+          setResults(update);
+        }
       };
       const soFar = (part: P) => {
         if (generation.current !== page || !pending.current) return;

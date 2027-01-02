@@ -6,16 +6,19 @@
  */
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { bareLeaf, isOpenNow, linkOf } from "@/lib/bare-leaf";
-import type { DomainVm } from "@/lib/core/gen/operations";
-import type { BareFile, NamedFile } from "@/lib/leaf-key";
+import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { type BareFile, knownLeaf, type NamedFile } from "@/lib/leaf-key";
 import { parseKeeperLink } from "@/lib/links/keeper-link";
 import type { LocatedRiverNode, RequestRiverNodeOptions } from "@/lib/places/requested-place";
-import type { Atlas, AtlasFrame } from "../atlas";
+import { type Atlas, type AtlasFrame, driveKey } from "../atlas";
+import type { FileOpenMode } from "../open-file-mode";
 import type { Opened } from "../places/contract";
+import type { Places } from "../places/use-places";
 import { isStone, type Walk } from "../places/use-walk";
 import { came, OPEN_FILE } from "../pressed";
 import type { SearchQuestion } from "../search-question";
 import type { JourneyNotesShell } from "../shell-port";
+import type { FinderHit } from "../use-finder";
 import { noteEditorOf } from "./note-editor";
 import type { FileDoor, OpenLeaf } from "./use-open-file";
 
@@ -26,6 +29,14 @@ export type LeaveFor = (
   go: () => void,
   stays: () => void,
 ) => void;
+
+export interface AwaitingNodeArrival {
+  targetId: string;
+  driveKey: string;
+  ticket: number;
+  located: LocatedRiverNode;
+  resolve: (located: LocatedRiverNode | null) => void;
+}
 
 /** What the map lends it: what is so now, and its ways to go somewhere. */
 export interface FollowOnMap {
@@ -54,20 +65,110 @@ export interface FollowOnMap {
   }>;
   map: RefObject<HTMLElement | null>;
   walk: Pick<Walk, "leave" | "press" | "ticket">;
+  links: Places["links"];
+  astray: Readonly<Record<"gone" | "away" | "failed", string>>;
+  awaitingNodeArrival: RefObject<AwaitingNodeArrival | null>;
+  shownHidden: RefObject<readonly string[]>;
+  openedNow: RefObject<
+    (node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[], mode?: FileOpenMode) => void
+  >;
+  navigateToNode(state: { hit: FinderHit; drive?: DomainVm }): void;
   /** Whether an edit in the Inspector keeps what is picked, which the person is told. */
   holds(id: string): boolean;
   putFile(leaf: OpenLeaf): void;
   setOpened: Dispatch<SetStateAction<Opened | null>>;
   setSelection(selection: null): void;
-  followNodeLink(
-    link: string,
-    onMissing: () => void,
-    open: RequestRiverNodeOptions["open"],
-    leave: LeaveFor,
-  ): Promise<LocatedRiverNode | null>;
   leaveFor: LeaveFor;
   notes: JourneyNotesShell | undefined;
   refuse(sentence: string | null): void;
+}
+
+export async function followNodeLink(
+  on: FollowOnMap,
+  link: string,
+  onMissing?: () => void,
+  open?: RequestRiverNodeOptions["open"],
+  leave: LeaveFor = on.leaveFor,
+): Promise<LocatedRiverNode | null> {
+  const previous = on.awaitingNodeArrival.current;
+  if (previous !== null) {
+    on.awaitingNodeArrival.current = null;
+    previous.resolve(null);
+  }
+  const asked = on.walk.press();
+  const state = await on.links.read(link);
+  const may = () => typeof open !== "function" || open();
+  // Asked before anything of theirs is left, and again wherever time has passed.
+  if (asked !== on.walk.ticket() || !may()) return null;
+  if (typeof state === "string") {
+    if (onMissing === undefined) on.refuse(on.astray[state]);
+    else onMissing();
+    return null;
+  }
+  const { node, path } = state.hit;
+  // An address outside keeper is opened by a press alone, and here nobody pressed it.
+  const opens = Boolean(open) && node.kind !== "Collection" && node.source === undefined;
+  // Open before them already: there is nothing to leave for it.
+  const shownLeaf = on.now.current.filed ? on.now.current.openLeaf : null;
+  const leaf = shownLeaf && knownLeaf(shownLeaf);
+  if (
+    opens &&
+    leaf !== null &&
+    on.now.current.atlas?.idOf(leaf.place.drive, leaf.place.id) === node.id
+  ) {
+    on.setOpened(null);
+    return { ...state.drive, node: leaf.place.id, title: node.title };
+  }
+  return new Promise<LocatedRiverNode | null>((done) => {
+    const resolve = (located: LocatedRiverNode | null) => {
+      if (located !== null && opens && !may()) return done(null);
+      if (located !== null && opens) {
+        // What stands over the map, as a room's chat, would lie over the file.
+        on.setOpened(null);
+        on.openedNow.current(node, path, "inside");
+      }
+      done(located);
+    };
+    const stays = () => resolve(null);
+    const go = () => {
+      const liveFrame = on.now.current.frame;
+      if (liveFrame === null || asked !== on.walk.ticket()) return stays();
+      const { hit, drive } = state;
+      const targetDriveKey = driveKey(drive);
+      const hiddenBefore = on.shownHidden.current.includes(targetDriveKey);
+      const folder = hit.node.kind === "Collection";
+      const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
+      const there = isStone(on.now.current.atlas, liveFrame.focus, to);
+      const rawPlace = on.now.current.atlas
+        ?.placesOf(hit.node.id)
+        .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
+      const located: LocatedRiverNode = {
+        server: drive.server,
+        domain: drive.domain,
+        node: rawPlace?.id ?? hit.node.id,
+        title: hit.node.title,
+      };
+      on.navigateToNode(state);
+      // A file is opened once the map has drawn that the one before it is gone: Back leads by both.
+      const at =
+        there &&
+        !hiddenBefore &&
+        on.now.current.onPlace === null &&
+        on.now.current.answering === null;
+      if (at && !opens) {
+        resolve(located);
+      } else {
+        on.awaitingNodeArrival.current = {
+          targetId: to,
+          driveKey: targetDriveKey,
+          ticket: on.walk.ticket(),
+          located,
+          resolve,
+        };
+      }
+    };
+    leave(asked, may, go, stays);
+  });
 }
 
 export interface FileToFollow {
@@ -169,7 +270,7 @@ async function show(
   const astray = () => {
     missing = true;
   };
-  const at = await on.followNodeLink(link, astray, true, leave);
+  const at = await followNodeLink(on, link, astray, true, leave);
   return at ?? (missing ? itself() : null);
 }
 
@@ -211,7 +312,7 @@ async function follow(
     const astray = () => {
       here = true;
     };
-    const there = await on.followNodeLink(folder, astray, may, leave);
+    const there = await followNodeLink(on, folder, astray, may, leave);
     if (there === null && !here) return null;
     if (there !== null) bare.path = now.current.frame?.path ?? [];
   }
@@ -221,9 +322,10 @@ async function follow(
     if (onFolder) stay();
     // What stands over the map, as a room's chat, would lie over the file, and so would the bar and an
     // answer that comes only now.
+    const ends = answering === null && willAnswer(now.current);
     on.setOpened(null);
     foldSearch();
-    if (answering === null && willAnswer(now.current)) endSearch();
+    if (ends) endSearch();
     if (isOpen && filed) return;
     const step = map.current?.querySelector("[data-writing]") != null;
     // Off a feature's stone by the row that was pressed there: that one has the focus again on the way back. A row of

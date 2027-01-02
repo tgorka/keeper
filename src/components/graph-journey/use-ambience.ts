@@ -64,11 +64,16 @@ export type AmbientState = "off" | "paused" | "held" | "running";
 /** A person who has not typed for this long has stopped. */
 const TYPED_MS = 1_500;
 
+export interface ExternalHold {
+  get(): boolean;
+  subscribe(listener: () => void): () => void;
+}
+
 /**
  * Whether somebody types, in the map or beside it: each letter is to be on the screen before the next
  * leaf is.
  */
-function useTyping(active: boolean): boolean {
+function useTyping(active: boolean, held?: ExternalHold): boolean {
   const [typing, setTyping] = useState(false);
   useEffect(() => {
     if (!active) {
@@ -78,6 +83,7 @@ function useTyping(active: boolean): boolean {
     let began: number | undefined;
     let over: number | undefined;
     const onInput = () => {
+      if (held?.get()) return;
       window.clearTimeout(over);
       over = window.setTimeout(() => setTyping(false), TYPED_MS);
       // Never here: a state set by a listener of the page's own is drawn before React's hears of the
@@ -91,7 +97,7 @@ function useTyping(active: boolean): boolean {
       window.clearTimeout(over);
       document.removeEventListener("input", onInput, true);
     };
-  }, [active]);
+  }, [active, held]);
   return active && typing;
 }
 
@@ -112,50 +118,53 @@ const LIGHT_FRAME_MS = 8;
  * tells the page so; how long its frames hold it does. Asked once, when the ambience has run for a
  * while, and once more after `again`.
  */
-function useDrawsItself(running: boolean): { heavy: boolean; again(): void } {
+function useDrawsItself(running: boolean, held?: ExternalHold): { heavy: boolean; again(): void } {
   const [heavy, setHeavy] = useState<boolean | null>(null);
   const ask = running && heavy === null;
   useEffect(() => {
     if (!ask || typeof MessageChannel === "undefined") return;
     const { port1, port2 } = new MessageChannel();
-    const held: number[] = [];
+    const samples: number[] = [];
     let frame = 0;
     let began = 0;
+    const isPaused = () => isQuiet() || Boolean(held?.get());
     const time = () => {
       began = performance.now();
       // The first task after the frame: style, layout and paint are behind it.
       port2.postMessage(null);
     };
     port1.onmessage = () => {
-      if (isQuiet()) return;
-      held.push(performance.now() - began);
-      if (held.length < TIMED) {
+      if (isPaused()) return;
+      samples.push(performance.now() - began);
+      if (samples.length < TIMED) {
         frame = requestAnimationFrame(time);
         return;
       }
-      held.sort((a, b) => a - b);
-      setHeavy(held[1] > LIGHT_FRAME_MS);
+      samples.sort((a, b) => a - b);
+      setHeavy(samples[1] > LIGHT_FRAME_MS);
     };
     let settled: number | undefined;
     // Nothing moves while it is quiet, and what somebody else does then would be timed: it begins anew after it.
     const begin = () => {
       window.clearTimeout(settled);
       cancelAnimationFrame(frame);
-      held.length = 0;
-      if (isQuiet()) return;
+      samples.length = 0;
+      if (isPaused()) return;
       settled = window.setTimeout(() => {
         frame = requestAnimationFrame(time);
       }, SETTLED_MS);
     };
     begin();
     const leave = onQuiet(begin);
+    const leaveHeld = held?.subscribe(begin);
     return () => {
       leave();
+      leaveHeld?.();
       window.clearTimeout(settled);
       cancelAnimationFrame(frame);
       port1.close();
     };
-  }, [ask]);
+  }, [ask, held]);
   return { heavy: heavy === true, again: () => setHeavy(null) };
 }
 
@@ -199,6 +208,7 @@ export function useAmbience(
   scene: SceneId | null,
   focus: string | null,
   covered = false,
+  held?: ExternalHold,
 ): Ambience {
   const reduced = useReducedMotion();
   const kept = useRef<StoredAmbience | null>(null);
@@ -234,9 +244,9 @@ export function useAmbience(
     };
   }, []);
   const watched = motion && visible && focused;
-  const typing = useTyping(watched && !covered);
+  const typing = useTyping(watched && !covered, held);
   const moves = watched && !covered && !typing;
-  const drawn = useDrawsItself(moves);
+  const drawn = useDrawsItself(moves, held);
   const ambient: AmbientState = !motion
     ? "off"
     : !watched
@@ -320,16 +330,29 @@ export function useAmbience(
     },
     [measure],
   );
-  // While it is quiet it stands still, as it does for typing. Past React on purpose: a state here would draw all of the map at the
-  // very moment somebody asked for the frames. React writes the attribute at a change of its own, so this follows each of them.
+  // While it is quiet (or search is unfolded) it stands still, as it does for typing. Past React on
+  // purpose: a state here would draw all of the map at the very moment somebody asked for the
+  // frames. React writes the attribute at a change of its own, so this follows each of them.
+  const ambientRef = useRef(ambient);
+  ambientRef.current = ambient;
   useLayoutEffect(() => {
+    let lastView: HTMLElement | null = null;
     const show = () => {
-      const view = backdrop.current?.closest<HTMLElement>("[data-ambient]");
-      if (view) view.dataset.ambient = ambient === "running" && isQuiet() ? "held" : ambient;
+      const view =
+        scene === null ? null : (backdrop.current?.closest<HTMLElement>("[data-ambient]") ?? null);
+      if (view) {
+        lastView = view;
+        view.dataset.ambient =
+          ambient === "running" && (isQuiet() || Boolean(held?.get())) ? "held" : ambient;
+      }
     };
     show();
-    return onQuiet(show);
-  }, [ambient]);
+    const off = [onQuiet(show), held?.subscribe(show)];
+    return () => {
+      for (const stop of off) stop?.();
+      if (lastView) lastView.dataset.ambient = ambientRef.current;
+    };
+  }, [ambient, held, scene]);
   useEffect(() => {
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);

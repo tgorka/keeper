@@ -638,3 +638,33 @@ describe("scroll containment and bounded box-shadow radii", () => {
     }
   });
 });
+
+describe("search bar unfold compositor and style-recalc budget", () => {
+  it("scales a fixed-size GPU-composited veil instead of resizing a full-width radial gradient", () => {
+    const css = stripComments(readSrc("components/graph-journey/river-search.css"));
+    const veil = /(?:^|\n)\.journey-search-veil\s*\{([^}]*)\}/.exec(css)?.[1];
+    expect(veil).toBeDefined();
+    expect(veil).toMatch(/\bwidth:\s*320px;/);
+    expect(veil).toMatch(/\bheight:\s*160px;/);
+    expect(veil).toMatch(/\btransform:\s*scale\(/);
+    expect(veil).toMatch(/\bwill-change:\s*opacity;/);
+    expect(veil).not.toMatch(/\bbackdrop-filter\s*:/);
+  });
+
+  it("avoids universal descendant style recalcs on .journey-plane[data-sunk] and :has() on .journey-topline", () => {
+    const searchCss = stripComments(readSrc("components/graph-journey/river-search.css"));
+    expect(searchCss).not.toMatch(/\.journey-plane\[data-sunk\]\s*\*/);
+    const sunk = /\.journey-plane\[data-sunk\]\s*\{([^}]*)\}/.exec(searchCss)?.[1];
+    expect(sunk).toBeDefined();
+    expect(sunk).not.toMatch(/\bpointer-events\s*:/);
+    expect(searchCss).toMatch(
+      /\.journey-plane\[data-sunk\]::after\s*\{[^}]*pointer-events:\s*auto;/,
+    );
+
+    const controlsCss = stripComments(readSrc("components/graph-journey/river-controls.css"));
+    expect(controlsCss).not.toMatch(
+      /\.journey-topline:has\(\.journey-search:not\(\[data-state="folded"\]\)\)/,
+    );
+    expect(controlsCss).toMatch(/\.journey-topline\[data-search\]/);
+  });
+});

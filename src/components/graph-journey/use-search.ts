@@ -14,6 +14,7 @@
  *   behind what is shown, and only once what is being read has landed.
  */
 import {
+  type RefObject,
   startTransition,
   useCallback,
   useEffect,
@@ -41,6 +42,7 @@ import { CLAUSE, isCommandInput, isQuery } from "./commands/detect";
 export { isQuery };
 
 import type { CypherTitle, CypherVocabulary } from "./cypher/contract";
+import { SEARCH_ANSWER } from "./pressed";
 import {
   keepQuery,
   keepRecent,
@@ -167,11 +169,15 @@ export interface SearchState extends Search {
   answer: SearchAnswer | null;
   /** Something is asked and has not answered yet. */
   waiting: boolean;
+  /** Synchronous waiting reader, ahead of pending React commits after `ask`/`run`. */
+  isWaiting(): boolean;
   /** What that is. */
   asking: SearchQuestion | null;
   /** How often somebody asked, by Enter or from outside the bar: the same question twice is two. */
   presses: number;
   unfolded: boolean;
+  /** External store for unfolded/folded transitions without forcing parent re-renders. */
+  open: { get(): boolean; subscribe(listener: () => void): () => void };
   unfold(): void;
   fold(): void;
   /** Change some of the question, as typing or a press does; `whole` when that is not typing on. */
@@ -227,27 +233,6 @@ export function askable(question: SearchQuestion): SearchQuestion {
   };
 }
 
-/** Whether a filter set on the bar narrows `question`. */
-export function narrowedBy(question: SearchQuestion): boolean {
-  return (
-    question.drives !== null ||
-    question.under !== null ||
-    question.kind !== null ||
-    question.priorities.length > 0 ||
-    question.tags.length > 0 ||
-    (question.excludedTags?.length ?? 0) > 0 ||
-    question.properties.length > 0
-  );
-}
-
-/** `question` with no filter: everywhere. */
-export const everywhere = ({ text, how, sentence }: SearchQuestion): SearchQuestion => ({
-  ...NO_QUESTION,
-  text,
-  how,
-  sentence,
-});
-
 export interface Asked {
   question: SearchQuestion;
   hidden: readonly string[];
@@ -298,22 +283,10 @@ function recentNow(held: readonly RecentSearch[]): readonly RecentSearch[] {
 
 const NONE: readonly never[] = [];
 
-const titleOf = (hit: SearchHit) => hit.title.map((part) => part.text).join("");
-
-function ordered(hits: readonly SearchHit[], order: SearchOrder): readonly SearchHit[] {
-  if (order === "best") return hits;
-  const date = (hit: SearchHit) => hit.placed?.node.date ?? "";
-  return [...hits].sort((a, b) =>
-    order === "newest"
-      ? // One with no date is the oldest.
-        date(a) < date(b)
-        ? 1
-        : date(a) > date(b)
-          ? -1
-          : 0
-      : titleOf(a).localeCompare(titleOf(b), undefined, { numeric: true, sensitivity: "base" }),
-  );
-}
+const isBarCommand = (q: SearchQuestion) =>
+  q.how !== "cypher" &&
+  q.literal !== true &&
+  isCommandInput(q.text, shellRegistryStore.getState().registry?.commands ?? NONE);
 
 const PAGES = {
   // Words wait in the bar, before they are asked.
@@ -333,6 +306,7 @@ export function useSearch(
   tick: RiverTick,
   here = "",
   stone = true,
+  syncUnfolded?: RefObject<() => boolean>,
 ): SearchState {
   const [question, setShown] = useState<SearchQuestion>(NO_QUESTION);
   const [revision, setRevision] = useState(0);
@@ -340,7 +314,7 @@ export function useSearch(
   const [asked, setAsked] = useState<SearchQuestion | null>(null);
   const [again, setAgain] = useState(0);
   const [presses, setPresses] = useState(0);
-  const [unfolded, setUnfolded] = useState(false);
+  const [, bumpUnfolded] = useState(0);
   const [switched, setSwitched] = useState(false);
   const [order, setOrder] = useState<SearchOrder>("best");
   const [recent, setRecent] = useState<readonly RecentSearch[]>(readRecent);
@@ -349,6 +323,7 @@ export function useSearch(
    * person empties it, whatever ends the search or closes the River: it takes work to write.
    */
   const [stored] = useState(readQuery);
+  const savedQueryRef = useRef<SearchQuestion | null>(stored);
   const left = useRef<Partial<Record<"words" | "cypher", SearchQuestion>>>(
     stored === null ? {} : { cypher: stored },
   );
@@ -377,10 +352,23 @@ export function useSearch(
           },
     [atlas],
   );
+  const latest = useRef({
+    question,
+    asked,
+    answer: null as SearchAnswer | null,
+    recent,
+    unfolded: false,
+    waiting: false,
+  });
+  latest.current.asked = asked;
+  const pageTransition = useCallback(
+    () => latest.current.unfolded && latest.current.asked?.how !== "cypher",
+    [],
+  );
   const { results, loadMore, retry } = usePages(
     ask,
     asked === null ? null : ({ question: asked, hidden } satisfies Asked as Asked),
-    { ...PAGES, refresh: again, transition: unfolded && asked?.how !== "cypher" },
+    { ...PAGES, refresh: again, transition: pageTransition },
   );
 
   /** The collection a question named that is gone, by the question asked in its place. */
@@ -389,7 +377,10 @@ export function useSearch(
     if (!stone || asked === null) return null;
     if (results.status !== "ready" && results.status !== "failed") return null;
     const { first } = results;
-    const hits = ordered(results.hits, order);
+    const hits =
+      order === "best"
+        ? results.hits
+        : (SEARCH_ANSWER.get()?.ordered(results.hits, order) ?? results.hits);
     return {
       // Everywhere was asked when what it was under is gone: that is what this answers.
       question: first?.underGone ? { ...asked, under: null } : asked,
@@ -420,16 +411,38 @@ export function useSearch(
   useEffect(() => {
     if (asked === null) setStood(null);
     else if (landed !== null) {
-      if (unfolded && asked.how !== "cypher") startTransition(() => setStood(landed));
+      if (latest.current.unfolded && asked.how !== "cypher")
+        startTransition(() => setStood(landed));
       else setStood(landed);
     }
-  }, [asked, landed, unfolded]);
+  }, [asked, landed]);
   const answer = asked === null ? null : (landed ?? stood);
+  latest.current.waiting = asked !== null && landed === null;
 
-  const latest = useRef({ question, answer: landed, recent, unfolded });
   useLayoutEffect(() => {
     latest.current.answer = landed;
   }, [landed]);
+
+  const { open, setOpen } = useMemo(() => {
+    const subs = new Set<() => void>();
+    return {
+      open: {
+        get: () => latest.current.unfolded,
+        subscribe: (listener: () => void) => {
+          subs.add(listener);
+          return () => {
+            subs.delete(listener);
+          };
+        },
+      },
+      setOpen: (next: boolean) => {
+        if (latest.current.unfolded === next) return;
+        latest.current.unfolded = next;
+        if (syncUnfolded === undefined || syncUnfolded.current()) bumpUnfolded((n) => n + 1);
+        for (const listener of [...subs]) listener();
+      },
+    };
+  }, [syncUnfolded]);
 
   /** The question from now on, for what is done next in the same breath too. */
   const setQuestion = useCallback((next: SearchQuestion, external = false, deferred = false) => {
@@ -469,9 +482,10 @@ export function useSearch(
     if (answer.count === 0 && !ran) return;
     // As it is kept by now: another window may have asked something since.
     const next = withRecent(recentNow(latest.current.recent), answer.question, answer.count);
-    latest.current = { ...latest.current, recent: next };
-    keepRecent(next);
-    setRecent(next);
+    if (next === latest.current.recent) return;
+    const kept = keepRecent(next);
+    latest.current.recent = kept;
+    setRecent(kept);
   }, []);
 
   /** The query that is written, in the bar or where it was left; `null` when there is none. */
@@ -498,13 +512,14 @@ export function useSearch(
   const put = useCallback(
     (next: SearchQuestion, deferred = false) => {
       settle();
-      const commands = shellRegistryStore.getState().registry?.commands ?? [];
-      if (next.how !== "cypher" && next.literal !== true && isCommandInput(next.text, commands)) {
+      if (isBarCommand(next)) {
+        latest.current.waiting = false;
         setAsked(null);
         return;
       }
       const asking = askable(next);
       const target = asking.text === "" ? null : asking;
+      latest.current.waiting = target !== null;
       if (deferred && target !== null) startTransition(() => setAsked(target));
       else setAsked(target);
     },
@@ -514,16 +529,17 @@ export function useSearch(
   const setHow = useCallback(
     (how: SearchQuestion["how"]) => {
       const now = latest.current.question;
-      const [from, to] = [now.how, how].map((one) => (one === "cypher" ? "cypher" : "words"));
+      const from = now.how === "cypher" ? "cypher" : "words";
+      const to = how === "cypher" ? "cypher" : "words";
       if (from === to) {
         const next = { ...now, how };
         setQuestion(next, true);
         if (how !== "cypher") put(next);
         return;
       }
-      left.current[from as "words" | "cypher"] = now;
+      left.current[from] = now;
       const { drives, under } = now;
-      const before = left.current[to as "words" | "cypher"] ?? NO_QUESTION;
+      const before = left.current[to] ?? NO_QUESTION;
       const next = { ...before, how, drives, under };
       setQuestion(next, true);
       setSwitched(false);
@@ -548,6 +564,19 @@ export function useSearch(
     [displace, put, setQuestion],
   );
 
+  const mergeQuestion = useCallback(
+    (part: Partial<SearchQuestion>) => {
+      const current = latest.current.question;
+      const next = placed({ ...current, ...part });
+      const typed = part.text !== undefined && part.text !== current.text;
+      // Once the person edits text, any agent-supplied literal guard or sentence clears.
+      if (typed && part.literal === undefined) next.literal = undefined;
+      if (typed && part.sentence === undefined) next.sentence = null;
+      return { current, next, typed };
+    },
+    [placed],
+  );
+
   const change = useCallback(
     (part: Partial<SearchQuestion>, options: boolean | ChangeOptions = false) => {
       const {
@@ -556,13 +585,7 @@ export function useSearch(
         deferred = false,
         external = false,
       } = typeof options === "boolean" ? { whole: options } : options;
-      const current = latest.current.question;
-      const next = placed({ ...current, ...part });
-      const typed = part.text !== undefined && part.text !== current.text;
-      // Once the person edits text, any agent-supplied literal guard clears.
-      if (typed && part.literal === undefined) next.literal = undefined;
-      // A sentence says the query it came with, no other.
-      if (typed && part.sentence === undefined) next.sentence = null;
+      const { current, next, typed } = mergeQuestion(part);
       if (typed && next.text.trim() === "") read.current = false;
       const clause =
         typed &&
@@ -583,8 +606,7 @@ export function useSearch(
       }
       const defer = deferred && !external && next.how !== "cypher" && next.text.trim() !== "";
       setQuestion(next, external, defer);
-      const commands = shellRegistryStore.getState().registry?.commands ?? [];
-      if (next.how !== "cypher" && next.literal !== true && isCommandInput(next.text, commands)) {
+      if (isBarCommand(next)) {
         // Commands and unknown commands never reach `graph.search` (C3-REQ-05).
         settle();
         return;
@@ -601,40 +623,37 @@ export function useSearch(
       settle();
       timer.current = setTimeout(() => put(next, true), ASK_PAUSE_MS);
     },
-    [atlas, become, displace, placed, put, settle, setQuestion],
+    [atlas, become, displace, mergeQuestion, put, settle, setQuestion],
   );
 
-  const outside = useCallback(
-    (given: SearchQuestion) => {
+  const reset = useCallback(
+    (next: SearchQuestion, askNow: boolean) => {
       remember();
-      const next = placed({ ...NO_QUESTION, ...given });
       const query = written();
-      if (next.how === "cypher") displace(next.text);
-      left.current = query === null || next.how === "cypher" ? {} : { cypher: query };
-      read.current = next.how !== "cypher";
-      latest.current.unfolded = false;
-      setUnfolded(false);
+      const isCypher = next.how === "cypher";
+      if (isCypher) displace(next.text);
+      left.current = query === null || isCypher ? {} : { cypher: query };
+      read.current = askNow && !isCypher;
       setSwitched(false);
       setOrder("best");
       setQuestion(next, true);
       put(next);
-      setPresses((n) => n + 1);
-      // The same question asked again is read again.
-      setAgain((n) => n + 1);
+      if (askNow) {
+        setOpen(false);
+        setPresses((n) => n + 1);
+        // The same question asked again is read again.
+        setAgain((n) => n + 1);
+      }
     },
-    [displace, placed, put, remember, setQuestion, written],
+    [displace, put, remember, setOpen, setQuestion, written],
   );
 
-  const end = useCallback(() => {
-    remember();
-    const query = written();
-    left.current = query === null ? {} : { cypher: query };
-    read.current = false;
-    setSwitched(false);
-    setOrder("best");
-    setQuestion(NO_QUESTION, true);
-    put(NO_QUESTION);
-  }, [put, remember, setQuestion, written]);
+  const outside = useCallback(
+    (given: SearchQuestion) => reset(placed({ ...NO_QUESTION, ...given }), true),
+    [placed, reset],
+  );
+
+  const end = useCallback(() => reset(NO_QUESTION, false), [reset]);
 
   // The collection searched under is gone: the question says what was asked instead.
   const underGone = results.first?.underGone === true;
@@ -712,6 +731,7 @@ export function useSearch(
 
   const syncRevision = useCallback(() => revisionRef.current, []);
   const liveText = useCallback(() => latest.current.question.text, []);
+  const isWaiting = useCallback(() => latest.current.waiting, []);
 
   return {
     question,
@@ -723,29 +743,36 @@ export function useSearch(
     end,
     answer,
     waiting: standing && landed === null,
+    isWaiting,
     asking: landed === null ? asked : null,
     presses,
-    unfolded,
+    unfolded: latest.current.unfolded,
+    open,
     unfold: useCallback(() => {
       if (latest.current.unfolded) return;
-      latest.current.unfolded = true;
-      setUnfolded(true);
       const next = recentNow(latest.current.recent);
-      latest.current.recent = next;
-      setRecent(next);
-    }, []),
+      if (next !== latest.current.recent) {
+        latest.current.recent = next;
+        setRecent(next);
+      }
+      setOpen(true);
+    }, [setOpen]),
     fold: useCallback(() => {
-      latest.current.unfolded = false;
-      setUnfolded(false);
+      setOpen(false);
       remember();
-      keepQuery(written());
+      const query = written();
+      if (query !== savedQueryRef.current) {
+        savedQueryRef.current = query;
+        keepQuery(query);
+      }
       setDropped((held) => (held?.meant ? null : held));
       // An empty query is nothing to come back to: the bar asks for words again.
       const { how, text, drives, under } = latest.current.question;
-      if (how !== "cypher" || text.trim() !== "") return;
-      left.current = {};
-      setQuestion({ ...NO_QUESTION, drives, under }, true);
-    }, [remember, setQuestion, written]),
+      if (how === "cypher" && text.trim() === "") {
+        left.current = {};
+        setQuestion({ ...NO_QUESTION, drives, under }, true);
+      }
+    }, [remember, setOpen, setQuestion, written]),
     change,
     setHow,
     paste: useCallback(
@@ -773,16 +800,12 @@ export function useSearch(
     run: useCallback(
       (part: Partial<SearchQuestion> = {}, external = false) => {
         setPresses((n) => n + 1);
-        const current = latest.current.question;
-        const next = placed({ ...current, ...part });
-        const typed = part.text !== undefined && part.text !== current.text;
-        if (typed && part.literal === undefined) next.literal = undefined;
-        if (typed && part.sentence === undefined) next.sentence = null;
+        const { next } = mergeQuestion(part);
         setQuestion(next, external);
         put(next);
         setAgain((n) => n + 1);
       },
-      [placed, put, setQuestion],
+      [mergeQuestion, put, setQuestion],
     ),
     switched,
     asWords: useCallback(() => {
@@ -854,22 +877,17 @@ export function useCypherHelp(
       live = false;
     };
   }, [atlas, where, active, full]);
-  const check = useCallback(
-    async (query: string) => (atlas?.queries ? atlas.checkCypher(query, where) : null),
+  const helpers = useMemo(
+    () => ({
+      check: async (query: string) => (atlas?.queries ? atlas.checkCypher(query, where) : null),
+      /** Names that say `text`; with `collection`, of folders alone or of files alone. */
+      titles: async (text: string, collection?: boolean): Promise<CypherTitle[]> =>
+        atlas === null ? [] : (await byQuery()).cypherTitles(atlas, where, text, collection),
+      /** The properties `written` may be, whole. */
+      propertiesCalled: async (written: string) =>
+        (await atlas?.propertiesCalled(written, where.hidden).catch(logHelp)) ?? [],
+    }),
     [atlas, where],
   );
-  /** Names that say `text`; with `collection`, of folders alone or of files alone. */
-  const titles = useCallback(
-    async (text: string, collection?: boolean): Promise<CypherTitle[]> =>
-      atlas === null ? [] : (await byQuery()).cypherTitles(atlas, where, text, collection),
-    [atlas, where],
-  );
-  /** The properties `written` may be, whole. */
-  const propertiesCalled = useCallback(
-    async (written: string) =>
-      (await atlas?.propertiesCalled(written, where.hidden).catch(logHelp)) ?? [],
-    [atlas, where],
-  );
-  const queries = atlas?.queries !== false;
-  return { queries, vocabulary, questions, check, titles, propertiesCalled };
+  return { queries: atlas?.queries !== false, vocabulary, questions, ...helpers };
 }
