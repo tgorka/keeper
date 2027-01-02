@@ -66,6 +66,7 @@ export function TagInput({
   loadTags,
   onAdd,
   surface = "stone",
+  active = true,
 }: {
   label: string;
   placeholder: string;
@@ -74,6 +75,7 @@ export function TagInput({
   loadTags?: () => Promise<readonly TagOption[]>;
   onAdd(value: string, exclude?: boolean): boolean;
   surface?: "stone" | "search";
+  active?: boolean;
 }) {
   const [value, setValue] = useState("");
   const [open, setOpen] = useState(false);
@@ -155,14 +157,25 @@ export function TagInput({
     );
   }, []);
 
+  const effectiveOpen = active && open;
+
   useEffect(() => {
-    if (open) fetchTags();
-  }, [open, fetchTags]);
+    if (!active) {
+      reqId.current += 1;
+      setOpen(false);
+      setActiveIndex(-1);
+      setValue("");
+    }
+  }, [active]);
+
+  useEffect(() => {
+    if (effectiveOpen) fetchTags();
+  }, [effectiveOpen, fetchTags]);
 
   const layoutSig = `${value.length}:${selectedTags.length}:${excludedTags.length}`;
   const lastLayout = useRef("");
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!effectiveOpen) return;
     lastLayout.current = layoutSig;
     measure();
     const update = () => measure();
@@ -193,17 +206,18 @@ export function TagInput({
       window.removeEventListener("scroll", onScroll, { capture: true });
       ro?.disconnect();
     };
-  }, [open, measure, layoutSig]);
+  }, [effectiveOpen, measure, layoutSig]);
 
   useEffect(() => {
-    if (!open || boundedIndex < 0) return;
+    if (!effectiveOpen || boundedIndex < 0) return;
     const option = listRef.current?.querySelector<HTMLElement>(
       `[data-tag-index="${boundedIndex}"]`,
     );
     option?.scrollIntoView?.({ block: "nearest" });
-  }, [open, boundedIndex]);
+  }, [effectiveOpen, boundedIndex]);
 
   const openPopover = () => {
+    if (!active) return;
     if (!open) {
       setOpen(true);
       setActiveIndex(-1);
@@ -222,7 +236,7 @@ export function TagInput({
   };
 
   const hasPopover =
-    open &&
+    effectiveOpen &&
     loadTags !== undefined &&
     (options.length > 0 || loaded.status === "loading" || loaded.items.length > 0);
 

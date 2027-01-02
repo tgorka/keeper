@@ -158,17 +158,24 @@
 
 /*
  * The veil: `--river-pill`, densest at the top centre, nothing at its edges. It hangs on the bar, not
- * on the map, and is as large as what is unfolded asks (`--bar-w`, `--bar-h`), so the words stand on
- * its dark part in every window; what is past the map's edge is clipped by it.
+ * on the map, and scales a fixed-size compositor layer (`320×160`) to match what is unfolded
+ * (`--bar-w`, `--bar-h`), so opening or resizing never re-rasterizes a huge full-width radial
+ * gradient on HiDPI WebKitGTK; what is past the map's edge is clipped by it.
  */
 .journey-search-veil {
   position: absolute;
   z-index: -2;
   top: -14px;
   left: 50%;
-  width: calc(var(--bar-w, 100%) * 2.5);
-  height: calc(var(--bar-h, 0px) * 1.86 + 112px);
-  margin-left: calc(var(--bar-w, 100%) * -1.25);
+  width: 320px;
+  height: 160px;
+  margin-left: -160px;
+  transform-origin: 50% 0;
+  transform: scale(
+    calc(var(--bar-w, 128) * 2.5 / 320),
+    calc((var(--bar-h, 0) * 1.86 + var(--veil-pad, 112)) / 160)
+  );
+  will-change: opacity;
   pointer-events: none;
   opacity: 0;
   background: radial-gradient(
@@ -178,7 +185,7 @@
     color-mix(in srgb, var(--river-pill) 34%, transparent) 83%,
     transparent 100%
   );
-  transition: opacity 200ms ease-in-out;
+  transition: opacity 90ms ease-out;
 }
 
 .journey-search[data-state="open"] .journey-search-veil {
@@ -188,13 +195,13 @@
 /* What is under the field slides out of it. */
 .journey-search-how,
 .journey-search-sheet {
-  animation: journey-unfold 200ms ease-in-out;
+  animation: journey-unfold 90ms ease-out;
 }
 
 @keyframes journey-unfold {
   from {
     opacity: 0;
-    transform: translateY(var(--unfold-from, -12px));
+    transform: translateY(var(--unfold-from, -8px));
   }
 }
 
@@ -516,16 +523,21 @@
 /* ── The stones while the bar asks ───────────────────────────────────────────────────────── */
 
 .journey-plane {
-  transition: opacity 200ms ease-in-out;
+  transition: opacity 90ms ease-out;
 }
 
 .journey-plane[data-sunk] {
   opacity: 0.3;
-  pointer-events: none;
 }
 
-.journey-plane[data-sunk] * {
-  pointer-events: none;
+/* Intercept pointer events with one pseudo-element rather than toggling inherited `pointer-events`
+ * or `.journey-plane[data-sunk] *` across all ~800 stone/row descendants on every Alt+K. */
+.journey-plane[data-sunk]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 100;
+  pointer-events: auto;
 }
 
 /* ── The search stone ────────────────────────────────────────────────────────────────────── */
@@ -941,7 +953,7 @@
 @container (max-width: 630px) {
   .journey-topline .journey-search {
     flex-direction: column-reverse;
-    --unfold-from: 12px;
+    --unfold-from: 8px;
   }
 
   .journey-topline[data-search="open"] .journey-search {
@@ -962,6 +974,7 @@
   .journey-search-veil {
     top: auto;
     bottom: -14px;
+    transform-origin: 50% 100%;
     --veil: radial-gradient(
       62% 100% at 50% 100%,
       color-mix(in srgb, var(--river-pill) 96%, transparent) 0 56%,
@@ -980,7 +993,10 @@
   /* As words are typed what they find stands over the bar (`aboveBar`): the veil is the bar's own
    * ground and ends 32px above it, where the results do. */
   .journey-search[data-over]:not([data-how="cypher"]) .journey-search-veil {
-    height: calc(var(--bar-h, 0px) + 46px);
+    width: calc(var(--bar-w, 0) * 2.5px);
+    height: calc(var(--bar-h, 0) * 1px + 46px);
+    margin-left: calc(var(--bar-w, 0) * -1.25px);
+    transform: none;
     --veil: linear-gradient(
       0deg,
       color-mix(in srgb, var(--river-pill) 96%, transparent) 0 calc(100% - 32px),

@@ -91,7 +91,7 @@ export function useBarCommands(opts: UseBarCommandsOptions): BarCommandsState {
   const active = !cypher && isCommandInput(text, commands);
   const dismissed = dismissedFor === text;
   const snap =
-    cypher || rt === null
+    cypher || rt === null || (text === "" && feedback === null)
       ? null
       : rt.deriveCommands(text, commands, drivesOf, highlight, feedback, opts);
   const open = unfolded && !cypher && !dismissed && (active || (snap?.suggestions.length ?? 0) > 0);

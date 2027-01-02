@@ -30,7 +30,7 @@ export interface WaysBackProps {
   atlas: Atlas | null;
   walk: Walk;
   places: Pick<Places, "byId">;
-  search: Pick<SearchState, "waiting" | "unfolded">;
+  search: Pick<SearchState, "waiting" | "isWaiting" | "open">;
   menu: Pick<RiverMenuState, "label"> | null;
   openButtonMenu(button: HTMLButtonElement, label: string, entries: RiverMenuEntry[]): void;
   goTarget(target: PlaceTarget, through?: string | null): void;
@@ -94,7 +94,14 @@ function Keeping(ways: WaysBackProps) {
   const stands = (): Stood | null => {
     const here = walk.capture();
     // What is on its way does not stand yet, and an open file is written as it opens.
-    if (here === null || here.file != null || atlas === null || search.waiting) return null;
+    if (
+      here === null ||
+      here.file != null ||
+      atlas === null ||
+      search.waiting ||
+      search.isWaiting()
+    )
+      return null;
     const { stand, title } = here;
     if (stand.at === "room") return null;
     if (stand.at === "answer") return { at: "answer", question: stand.question, title };
@@ -108,16 +115,29 @@ function Keeping(ways: WaysBackProps) {
     if (focus === null || link === undefined) return null;
     return { at: "folder", focus, link, title, root: atlas.isRoot(focus) };
   };
+  const standsRef = useRef(stands);
+  standsRef.current = stands;
   // At every drawing: what stands is compared, not when it was made. After the map's own effects, one
   // of which says that an answer is somewhere new.
   useEffect(() => {
     const now = stands();
-    queueMicrotask(() => writer.stands(now, search.unfolded));
+    queueMicrotask(() => writer.stands(now, search.open.get()));
     fileOpened.current = (node) => {
       const [link = node.link] = atlas === null ? [] : linksOf(atlas, node.id);
       writer.opened(link, node.title);
     };
   });
+  useEffect(
+    () =>
+      search.open.subscribe(() => {
+        if (!search.open.get()) {
+          queueMicrotask(() => {
+            if (!search.open.get()) writer.stands(standsRef.current(), false);
+          });
+        }
+      }),
+    [search.open, writer],
+  );
   return null;
 }
 

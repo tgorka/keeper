@@ -3,7 +3,7 @@
  * It comes with the feature's stone (`FEATURE_STONE`): a flag and Options need their readings alone.
  */
 import { LIGHT_LABEL } from "../ambience.ts";
-import { namedFilters } from "../search-bar";
+import { namedFilters } from "../named-filters";
 import type { SearchQuestion } from "../search-question";
 import type { PlaceAct, PlaceFace, PlaceLink, PlaceRow, PlaceVm } from "./contract";
 import { keptOf, keptReading, UNREAD } from "./kept-search";

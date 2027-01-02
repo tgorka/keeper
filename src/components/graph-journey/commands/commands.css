@@ -142,5 +142,5 @@
 
 /* The veil is not the higher for that line: it would lie over the answer. */
 .journey-search:has(.journey-places-found) > .journey-search-veil {
-  height: calc(var(--bar-h, 0px) * 1.86 + 42px);
+  --veil-pad: 42;
 }

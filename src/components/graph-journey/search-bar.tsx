@@ -24,23 +24,24 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
-import { type Atlas, domainOf, driveKey, type TagOption } from "./atlas";
+import type { Atlas } from "./atlas";
 import { CLAUSE, isCommandInput } from "./commands/detect";
 import type { SavedInBar } from "./commands/saved";
 import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
-import { KINDS } from "./find-words";
-import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
+import { useSearchChordLabel } from "./layout";
 import { FACE_FILTER, SEARCH_ANSWER, usePressed } from "./pressed";
 import type { SearchQuestion } from "./search-question";
 import type { JourneyCommandsShell } from "./shell-port";
 import {
   ASK_PAUSE_MS,
+  type ChangeOptions,
   isQuery,
   MAX_ASKED,
   type SearchAnswer,
@@ -59,7 +60,7 @@ const TYPED_IN = "input, textarea, select, [contenteditable]:not([contenteditabl
 const CONTROL = `${TYPED_IN}, button, a[href], summary, [tabindex]`;
 
 /** How long the bar takes to unfold, and the stones to sink. */
-const UNFOLD_MS = 200;
+const UNFOLD_MS = 90;
 
 const HOW: { id: SearchQuestion["how"]; label: string }[] = [
   { id: "best", label: "Best match" },
@@ -67,84 +68,6 @@ const HOW: { id: SearchQuestion["how"]; label: string }[] = [
   { id: "meaning", label: "Meaning" },
   { id: "cypher", label: "Cypher" },
 ];
-
-/** One filter that is on: what it is called, and the question without it. */
-export interface NamedFilter {
-  key: string;
-  label: string;
-  excluded?: boolean;
-  without: SearchQuestion;
-}
-
-/** Every filter on `question`, each with its name (E05-REQ-02). */
-export function namedFilters(question: SearchQuestion, drives: readonly DomainVm[]): NamedFilter[] {
-  const { under, kind, priorities, tags, properties } = question;
-  const excludedTags = question.excludedTags ?? [];
-  const { drives: named } = question;
-  // Those of the map, all of them, narrow nothing.
-  const narrowing =
-    named !== null &&
-    (named.length !== drives.length || !drives.every((drive) => named.includes(driveKey(drive))));
-  return [
-    ...(!narrowing
-      ? []
-      : [
-          {
-            key: "drives",
-            label: `Only in ${named.map(domainOf).join(" and ")}`,
-            without: { ...question, drives: null },
-          },
-        ]),
-    ...(under === null
-      ? []
-      : [
-          {
-            key: "under",
-            label: `Only under ${under.title}`,
-            without: { ...question, under: null },
-          },
-        ]),
-    ...(kind === null
-      ? []
-      : [
-          {
-            key: kind,
-            label: KINDS.find(({ id }) => id === kind)?.label ?? kind,
-            without: { ...question, kind: null },
-          },
-        ]),
-    ...priorities.map((band) => ({
-      key: band,
-      label: PRIORITY_LABEL[band],
-      without: { ...question, priorities: priorities.filter((one) => one !== band) },
-    })),
-    ...tags.map((tag) => ({
-      key: `#${tag}`,
-      label: `#${tag}`,
-      without: { ...question, tags: tags.filter((one) => one !== tag) },
-    })),
-    ...excludedTags.map((tag) => ({
-      key: `-#${tag}`,
-      label: `−#${tag}`,
-      excluded: true,
-      without: {
-        ...question,
-        excludedTags: excludedTags.filter((one) => one !== tag),
-      },
-    })),
-    ...properties.map((pair) => ({
-      key: pair,
-      label: pair,
-      without: { ...question, properties: properties.filter((one) => one !== pair) },
-    })),
-  ];
-}
-
-/** What narrows `question`, in words that go on from “Search”; `null` when nothing does. */
-function limits(question: SearchQuestion, drives: readonly DomainVm[]): string | null {
-  const named = namedFilters(question, drives).map(({ label }) => label);
-  return named.length === 0 ? null : named.join(", ").replace(/^Only/, "only");
-}
 
 /** Whether two questions are asked of the same place. */
 const samePlace = (a: SearchQuestion, b: SearchQuestion): boolean =>
@@ -197,13 +120,22 @@ export function Mounted({ then }: { then(): void }) {
 }
 
 const NO_HIDDEN: readonly string[] = [];
+const HIDE = { display: "none" } as const;
 
 /**
- * What changed its place or size with `state` slides there from where it was: the pill's ground
- * scales, what is in it moves with its edge. Measured, so it holds in every window's width.
+ * Syncs the veil's bar dimensions directly on `veil` (zero React state re-render) and animates
+ * `[data-grow]` parts when `state` changes, batching every geometry read before any DOM/animation
+ * write so opening never triggers read-write-read layout thrashing.
  */
-function useGrowth(bar: RefObject<HTMLElement | null>, state: string, motion: boolean) {
-  const last = useRef<{ state: string; boxes: ReadonlyMap<string, DOMRect> } | null>(null);
+function useBarLayout(
+  bar: RefObject<HTMLElement | null>,
+  veil: RefObject<HTMLDivElement | null>,
+  state: string,
+  unfolded: boolean,
+  motion: boolean,
+) {
+  const last = useRef<{ state: string; boxes: Record<string, DOMRect> } | null>(null);
+  const lastVeil = useRef([0, 0]);
   useEffect(() => {
     if (!motion || typeof window === "undefined") return;
     const clear = () => {
@@ -213,56 +145,61 @@ function useGrowth(bar: RefObject<HTMLElement | null>, state: string, motion: bo
     return () => window.removeEventListener("resize", clear);
   }, [motion]);
   useLayoutEffect(() => {
-    if (!motion) {
-      last.current = null;
-      return;
-    }
-    const parts = [...(bar.current?.querySelectorAll<HTMLElement>("[data-grow]") ?? [])];
-    const boxes = new Map(
-      parts.map((part) => [part.dataset.grow ?? "", part.getBoundingClientRect()]),
-    );
-    const before = last.current;
-    last.current = { state, boxes };
-    if (before === null || before.state === state) return;
-    for (const part of parts) {
-      const kind = part.dataset.grow ?? "";
-      const [from, to] = [before.boxes.get(kind), boxes.get(kind)];
-      if (from === undefined || to === undefined || from.width === 0 || to.width === 0) continue;
-      if (typeof part.animate !== "function") continue;
-      const x = kind === "end" ? from.right - to.right : from.left - to.left;
-      const y = from.top - to.top;
-      const scale =
-        kind === "ground" ? ` scale(${from.width / to.width}, ${from.height / to.height})` : "";
-      part.animate([{ transform: `translate(${x}px, ${y}px)${scale}` }, { transform: "none" }], {
-        duration: UNFOLD_MS,
-        easing: "ease-in-out",
-      });
-    }
-  }, [bar, state, motion]);
-}
-
-/**
- * The veil's size: the bar's own, so the dark always reaches past the words. Kept when the bar
- * folds, so what melts away is the veil that was there.
- */
-function useVeil(bar: RefObject<HTMLElement | null>, unfolded: boolean) {
-  const [size, setSize] = useState({ width: 0, height: 0 });
-  useLayoutEffect(() => {
     const el = bar.current;
-    if (el === null || !unfolded) return;
-    const measure = () => {
-      const { offsetWidth: width, offsetHeight: height } = el;
-      setSize((held) =>
-        held.width === width && held.height === height ? held : { width, height },
-      );
+    const setVeil = (w: number, h: number) => {
+      const v = veil.current;
+      if (v === null || w <= 0) return;
+      const [pw, ph] = lastVeil.current;
+      if (pw === w && ph === h) return;
+      lastVeil.current = [w, h];
+      v.style.setProperty("--bar-w", `${w}`);
+      v.style.setProperty("--bar-h", `${h}`);
     };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
+    // 1. Read phase: batch every geometry read before any style or animation write.
+    const size = unfolded && el !== null ? ([el.offsetWidth, el.offsetHeight] as const) : null;
+    const parts = motion ? el?.querySelectorAll<HTMLElement>("[data-grow]") : undefined;
+    const boxes: Record<string, DOMRect> | null = parts ? {} : null;
+    if (parts && boxes) {
+      for (const part of parts) boxes[part.dataset.grow ?? ""] = part.getBoundingClientRect();
+    }
+
+    // 2. Write phase: update veil CSS variables directly via ref and run WAAPI transform animations.
+    if (size !== null) setVeil(size[0], size[1]);
+    if (!motion || !parts || !boxes) {
+      last.current = null;
+    } else {
+      const before = last.current;
+      last.current = { state, boxes };
+      if (before !== null && before.state !== state) {
+        for (const part of parts) {
+          const kind = part.dataset.grow ?? "";
+          const from = before.boxes[kind];
+          const to = boxes[kind];
+          if (!from?.width || !to?.width || typeof part.animate !== "function") continue;
+          const x = kind === "end" ? from.right - to.right : from.left - to.left;
+          const scale =
+            kind === "ground" ? ` scale(${from.width / to.width}, ${from.height / to.height})` : "";
+          part.animate(
+            [
+              { transform: `translate(${x}px, ${from.top - to.top}px)${scale}` },
+              { transform: "none" },
+            ],
+            { duration: UNFOLD_MS, easing: "ease-out" },
+          );
+        }
+      }
+    }
+    if (el === null || !unfolded || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const box = entries[0]?.borderBoxSize?.[0];
+      setVeil(
+        Math.round(box?.inlineSize ?? el.offsetWidth),
+        Math.round(box?.blockSize ?? el.offsetHeight),
+      );
+    });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [bar, unfolded]);
-  return size;
+  }, [bar, veil, state, unfolded, motion]);
 }
 
 export interface SearchBarHandle {
@@ -297,6 +234,8 @@ export interface SearchBarProps {
   onOpenPlace?(id: string): void;
   /** Called synchronously when the person begins typing in the bar, without re-rendering the map. */
   onTyping?(): void;
+  /** Called post-commit when the bar transitions from unfolded to folded (focus recovery). */
+  onFolded?(): void;
   /** Escape, or Down past the field: where focus goes next is the map's to say. */
   onLeave(to: "answer" | "bar"): void;
 }
@@ -315,12 +254,20 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     saved,
     onOpenPlace,
     onTyping,
+    onFolded,
     onLeave,
   },
   ref,
 ) {
-  const { question, answer, unfolded, waiting } = search;
+  const { question, answer, waiting } = search;
+  const unfolded = useSyncExternalStore(search.open.subscribe, search.open.get);
+  // Keep the search sheet mounted (hidden via `display: none`) after the first unfold so 2nd+ Alt+K
+  // avoids DOM insertion/removal and global `:has()` style invalidation across the map.
+  const everOpenedRef = useRef(false);
+  if (unfolded) everOpenedRef.current = true;
+  const keepSheet = unfolded || everOpenedRef.current;
   const bar = useRef<HTMLElement>(null);
+  const veilRef = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const tabs = useId();
   const sheet = useId();
@@ -393,33 +340,45 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   );
   const help = givenHelp ?? ownHelp;
   const standing = answer !== null || waiting;
-  /** What the words are searched for in, when that is not everything; the stone says it of an answer. */
-  const limited = cypher || !empty ? null : limits(question, drives);
   /** Where the panel's help stands. */
   const [below, setBelow] = useState<HTMLElement | null>(null);
   const state = unfolded ? "open" : standing ? "answer" : "folded";
   const [notice, setNotice] = useState<string | null>(null);
-  useGrowth(bar, `${state} ${cypher}`, motion);
-  const veil = useVeil(bar, unfolded);
+  // A search goes without them; what refused them is said where they would stand.
+  const chips = usePressed(FACE_FILTER, unfolded, { refuse: setNotice });
+  /** What the words are searched for in, when that is not everything; the stone says it of an answer. */
+  const limited =
+    cypher || !empty ? null : ((chips ?? SEARCH_ANSWER.get())?.limits(question, drives) ?? null);
+  useBarLayout(bar, veilRef, `${state} ${cypher}`, unfolded, motion);
+
+  const commitDraft = (options: ChangeOptions | false) => {
+    if (!dirtyRef.current) return;
+    if (search.syncRevision !== undefined && search.syncRevision() !== editBaseRevRef.current) {
+      dirtyRef.current = false;
+      return;
+    }
+    const text = draftRef.current;
+    const live = search.liveText?.() ?? question.text;
+    dirtyRef.current = false;
+    if (text !== live) search.change({ text }, options);
+  };
 
   /** Push any uncommitted words upward so Escape, blur, tabs and chips never lose them. */
-  const flushDraft = useCallback(
-    (now: boolean) => {
-      cancelDraftTimer();
-      if (cypher || !dirtyRef.current) return;
-      if (search.syncRevision !== undefined && search.syncRevision() !== editBaseRevRef.current) {
-        dirtyRef.current = false;
-        return;
-      }
-      const text = draftRef.current;
-      const live = search.liveText?.() ?? question.text;
-      dirtyRef.current = false;
-      if (text !== live) {
-        search.change({ text }, now ? { now: true } : false);
-      }
-    },
-    [cancelDraftTimer, cypher, question.text, search.change, search.liveText, search.syncRevision],
-  );
+  const flushDraft = (now: boolean) => {
+    cancelDraftTimer();
+    if (!cypher) commitDraft(now ? { now: true } : false);
+  };
+
+  const clearDraft = (text = "") => {
+    cancelDraftTimer();
+    resetComposition();
+    setLocalDraft(text, false);
+  };
+
+  const finishDraft = () => {
+    resetComposition();
+    flushDraft(false);
+  };
 
   const scheduleDraft = (nextText: string, prevText: string) => {
     cancelDraftTimer();
@@ -440,17 +399,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     }
     draftTimer.current = setTimeout(() => {
       draftTimer.current = null;
-      if (!dirtyRef.current) return;
-      if (search.syncRevision !== undefined && search.syncRevision() !== editBaseRevRef.current) {
-        dirtyRef.current = false;
-        return;
-      }
-      const currentText = draftRef.current;
-      const currentLive = search.liveText?.() ?? question.text;
-      dirtyRef.current = false;
-      if (currentText !== currentLive) {
-        search.change({ text: currentText }, { now: true, deferred: true });
-      }
+      commitDraft({ now: true, deferred: true });
     }, ASK_PAUSE_MS);
   };
 
@@ -492,7 +441,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   // What a press unmounts (a tab's field, a recent search) hands focus to the field that is there
   // next: the words', or the query's. `folded` waits for the bar to be.
   const wanted = useRef<{ query: boolean; select?: boolean; folded?: boolean } | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const { current } = wanted;
     if (current === null || current.query !== cypher) return;
     if (current.folded === true ? unfolded : fieldNow() === null) return;
@@ -520,34 +469,46 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
           ends?.();
         });
         // With nobody to give it to, an open file takes it back itself: from nobody, and not from a folded field.
-        fieldNow()?.blur();
+        const inBar = document.activeElement;
+        if (inBar instanceof HTMLElement && bar.current?.contains(inBar)) inBar.blur();
+        else fieldNow()?.blur();
         was?.focus({ preventScroll: true });
         return was !== document.body && was === document.activeElement;
       },
       open: () => {
-        if (!unfolded) from.current = document.activeElement as HTMLElement | null;
-        wanted.current = { query: cypher, select: true };
-        search.unfold();
-        // Already unfolded, nothing is drawn again.
-        if (unfolded) {
-          wanted.current = null;
-          focusField(true);
+        const isOpen = search.open.get();
+        if (!isOpen) from.current = document.activeElement as HTMLElement | null;
+        // Focus BEFORE `search.unfold()` mutates DOM attributes so focus() never forces a second
+        // style/layout recalculation on a dirtied tree.
+        if (!cypher && field.current !== null) {
+          field.current.focus();
+          if (document.activeElement === field.current) {
+            field.current.select();
+            wanted.current = null;
+            search.unfold();
+            return;
+          }
         }
+        search.unfold();
+        wanted.current = isOpen ? null : { query: cypher, select: true };
+        if (isOpen) focusField(true);
       },
       focus: focusPill,
     }),
-    [search.unfold, search.fold, unfolded, cypher, fieldNow, focusField, focusPill],
+    [search.unfold, search.fold, search.open, cypher, fieldNow, focusField, focusPill],
   );
+  const wasUnfolded = useRef(unfolded);
   useEffect(() => {
+    const prev = wasUnfolded.current;
+    wasUnfolded.current = unfolded;
     if (unfolded && cypher) void loadPanel().catch(logPanel);
     if (!unfolded) {
       setNotice(null);
       // However it was left, the next visit does not lead back to before this one.
       from.current = null;
+      if (prev) onFolded?.();
     }
-  }, [unfolded, cypher]);
-  // A search goes without them; what refused them is said where they would stand.
-  const chips = usePressed(FACE_FILTER, unfolded, { refuse: setNotice });
+  }, [unfolded, cypher, onFolded]);
 
   // What the pointer is down on, wherever it is: on a Mac a pressed button takes no focus, so a
   // blur alone does not say where the person went.
@@ -579,8 +540,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     if (event.relatedTarget !== null) {
       // The person has gone on: an answer still on its way does not call them back.
       ran.current = null;
-      resetComposition();
-      flushDraft(false);
+      finishDraft();
       search.fold();
       return;
     }
@@ -600,16 +560,14 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
         return;
       }
       if (nowhere && control === null) {
-        resetComposition();
-        flushDraft(false);
+        finishDraft();
         onLeave("bar");
         return;
       }
       if (!nowhere && (root.contains(active) || inPopover(active))) return;
       ran.current = null;
       if (nowhere) control?.focus({ preventScroll: true });
-      resetComposition();
-      flushDraft(false);
+      finishDraft();
       search.fold();
     });
   };
@@ -641,9 +599,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
       search.stop();
     },
     onOpenCypher: () => {
-      cancelDraftTimer();
-      resetComposition();
-      setLocalDraft("", false);
+      clearDraft();
       wanted.current = { query: true };
       search.change({ text: "" });
       search.setHow("cypher");
@@ -652,9 +608,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     onOpenPlace,
     onLeave,
     onDone: () => {
-      cancelDraftTimer();
-      resetComposition();
-      setLocalDraft("", false);
+      clearDraft();
       search.end();
       search.fold();
     },
@@ -683,12 +637,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     )
       return;
     if (barCommands.onKeyDown(event)) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      flushDraft(false);
-      onLeave("bar");
-    } else if (event.key === "Enter") {
+    if (event.key === "Enter") {
       event.preventDefault();
       if (!unfolded) search.unfold();
       run();
@@ -700,9 +649,16 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
       } else if (!unfolded) search.unfold();
     }
   };
-  // Escape anywhere else in the bar is the field's.
+  // Escape anywhere in the bar (including the words field) leaves the bar.
   const onBarKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      composingRef.current ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229
+    )
+      return;
     event.preventDefault();
     event.stopPropagation();
     flushDraft(false);
@@ -722,17 +678,14 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   // One asked before is asked as anything else outside the bar asks it: the bar folds, and the
   // answer has the cursor when it lands.
   const pick = (next: SearchQuestion) => {
-    cancelDraftTimer();
-    resetComposition();
-    setLocalDraft(next.text, false);
+    clearDraft(next.text);
     wanted.current = { query: next.how === "cypher", folded: true };
     ran.current = { before: answer, text: next.text, how: next.how, folded: true };
     search.ask(next);
   };
 
   const how = (id: SearchQuestion["how"], from: "press" | "arrow") => {
-    resetComposition();
-    flushDraft(false);
+    finishDraft();
     if (from === "press") wanted.current = { query: id === "cypher" };
     search.setHow(id);
   };
@@ -747,9 +700,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     setNotice(null);
     if (help.queries && isQuery(whole)) {
       event.preventDefault();
-      cancelDraftTimer();
-      resetComposition();
-      setLocalDraft(whole, false);
+      clearDraft(whole);
       wanted.current = { query: true };
       search.unfold();
       search.paste(whole);
@@ -758,42 +709,50 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     }
   };
 
-  const mistaken = answer?.question.how === "cypher" ? answer : null;
-  const panel: CypherPanelProps = {
-    query: question.text,
-    onChange: (text, whole) => search.change({ text }, whole),
-    onRun: (text, sentence) => {
-      const same = text === question.text;
-      ran.current = { before: answer, text, how: "cypher", folded: false };
-      search.run({ text, sentence: sentence ?? (same ? question.sentence : null) });
-    },
-    onEverywhere: () => {
-      ran.current = { before: answer, text: question.text, how: "cypher", folded: false };
-      search.run({ drives: null, under: null });
-    },
-    // The same text asked of another place is another query.
-    running:
-      search.asking?.how === "cypher" && samePlace(search.asking, question)
-        ? search.asking.text
-        : null,
-    problem:
-      mistaken?.question.text === question.text.trim() && samePlace(mistaken.question, question)
-        ? mistaken.problem
-        : null,
-    vocabulary: help.vocabulary,
-    check: help.check,
-    titles: help.titles,
-    onLeave,
-    below,
-  };
-
-  const loadSearchTags = useCallback(async (): Promise<readonly TagOption[]> => {
-    if (atlas != null) return atlas.tags(hidden ?? NO_HIDDEN, question.drives);
-    return help.vocabulary?.tags.map(({ text, count }) => ({ text, count })) ?? [];
-  }, [atlas, hidden, question.drives, help.vocabulary]);
-
   // Beside a query that is written it empties the field; anywhere else it ends the search.
   const writing = cypher && unfolded;
+  const mistaken = writing && answer?.question.how === "cypher" ? answer : null;
+  const runCypher = (part: Partial<SearchQuestion>, text = question.text) => {
+    ran.current = { before: answer, text, how: "cypher", folded: false };
+    search.run(part);
+  };
+  const panel: CypherPanelProps | null = writing
+    ? {
+        query: question.text,
+        onChange: (text, whole) => search.change({ text }, whole),
+        onRun: (text, sentence) =>
+          runCypher(
+            { text, sentence: sentence ?? (text === question.text ? question.sentence : null) },
+            text,
+          ),
+        onEverywhere: () => runCypher({ drives: null, under: null }),
+        // The same text asked of another place is another query.
+        running:
+          search.asking?.how === "cypher" && samePlace(search.asking, question)
+            ? search.asking.text
+            : null,
+        problem:
+          mistaken?.question.text === question.text.trim() && samePlace(mistaken.question, question)
+            ? mistaken.problem
+            : null,
+        vocabulary: help.vocabulary,
+        check: help.check,
+        titles: help.titles,
+        onLeave,
+        below,
+      }
+    : null;
+
+  const afterChips = (
+    <>
+      {unfolded && notice !== null && (
+        <p className="journey-search-notice" role="status">
+          {notice}
+        </p>
+      )}
+      {writing && <div ref={setBelow} className="journey-cypher" />}
+    </>
+  );
   const clear = (
     <button
       type="button"
@@ -801,9 +760,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
       aria-label={writing ? "Empty the query" : "Clear search"}
       title={writing ? "Empty the query" : undefined}
       onClick={() => {
-        cancelDraftTimer();
-        resetComposition();
-        setLocalDraft("", false);
+        clearDraft();
         if (writing) search.drop();
         else search.end();
         if (unfolded) wanted.current = { query: writing };
@@ -813,6 +770,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     </button>
   );
 
+  const hide = unfolded ? undefined : HIDE;
   return (
     <search
       ref={bar}
@@ -828,16 +786,8 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
       onMouseDown={onMouseDown}
       onKeyDown={onBarKeyDown}
     >
-      <div
-        className="journey-search-veil"
-        aria-hidden
-        style={
-          veil.width === 0
-            ? undefined
-            : ({ "--bar-w": `${veil.width}px`, "--bar-h": `${veil.height}px` } as object)
-        }
-      />
-      {writing ? (
+      <div ref={veilRef} className="journey-search-veil" aria-hidden />
+      {panel !== null ? (
         <>
           <SearchIcon className="journey-search-icon" aria-hidden />
           <Suspense fallback={<PlainQuery {...panel} />}>
@@ -934,93 +884,89 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
           </span>
         </div>
       )}
-      {unfolded && (
-        <div className="journey-search-how">
-          <Tabs id={tabs} controls={sheet} how={question.how} queries={help.queries} onPick={how} />
-          {search.switched && (
-            <button
-              type="button"
-              className="journey-search-offer"
-              onClick={() => {
-                wanted.current = { query: false };
-                search.asWords();
-              }}
-            >
-              Search for these words instead
-            </button>
-          )}
-          {cypher && search.dropped !== null && (
-            <button
-              type="button"
-              className="journey-search-offer"
-              title={search.dropped}
-              onClick={() => {
-                wanted.current = { query: true };
-                search.putBack();
-              }}
-            >
-              Put back what you wrote
-            </button>
-          )}
-        </div>
-      )}
-      {unfolded && (
-        <div
-          id={sheet}
-          role="tabpanel"
-          aria-labelledby={`${tabs}-${question.how}`}
-          className="journey-search-sheet"
-        >
-          {barCommands.dictation}
-          {barCommands.menu}
-          {chips === null ? (
-            <div className="journey-search-where" aria-hidden />
-          ) : (
-            <chips.SearchWhere
-              question={question}
-              drives={drives}
-              current={current}
-              onNotice={setNotice}
-              onChange={(part) => {
-                cancelDraftTimer();
-                if (!cypher && part.text === undefined && dirtyRef.current) {
-                  const text = draftRef.current;
-                  dirtyRef.current = false;
-                  search.change({ text, ...part }, { now: true });
-                } else {
-                  search.change(part);
-                }
-              }}
-              propertiesCalled={help.propertiesCalled}
-              loadTags={
-                (atlas != null ? atlas.queries : help.vocabulary != null)
-                  ? loadSearchTags
-                  : undefined
-              }
+      {keepSheet && (
+        <>
+          <div className="journey-search-how" style={hide}>
+            <Tabs
+              id={tabs}
+              controls={sheet}
+              how={question.how}
+              queries={help.queries}
+              onPick={how}
             />
-          )}
-          {notice !== null && (
-            <p className="journey-search-notice" role="status">
-              {notice}
-            </p>
-          )}
-          {cypher && <div ref={setBelow} className="journey-cypher" />}
-          {empty && !cypher && chips !== null && (
-            <chips.Before
-              recent={search.recent}
-              drives={drives}
-              questions={help.queries ? help.questions : []}
-              onPick={pick}
-              onAsk={({ query, parts }) => {
-                wanted.current = { query: true };
-                search.setHow("cypher");
-                const sentence = parts.map((part) => part.text).join("");
-                // The panel goes to its first blank when there is one.
-                search.change({ text: query, sentence });
-              }}
-            />
-          )}
-        </div>
+            {search.switched && (
+              <button
+                type="button"
+                className="journey-search-offer"
+                onClick={() => {
+                  wanted.current = { query: false };
+                  search.asWords();
+                }}
+              >
+                Search for these words instead
+              </button>
+            )}
+            {cypher && search.dropped !== null && (
+              <button
+                type="button"
+                className="journey-search-offer"
+                title={search.dropped}
+                onClick={() => {
+                  wanted.current = { query: true };
+                  search.putBack();
+                }}
+              >
+                Put back what you wrote
+              </button>
+            )}
+          </div>
+          <div
+            id={sheet}
+            role="tabpanel"
+            aria-labelledby={`${tabs}-${question.how}`}
+            className="journey-search-sheet"
+            style={hide}
+          >
+            {unfolded && barCommands.dictation}
+            {unfolded && barCommands.menu}
+            {chips === null ? (
+              <>
+                <div className="journey-search-where" aria-hidden />
+                {afterChips}
+              </>
+            ) : (
+              <chips.SearchSheet
+                search={search}
+                drives={drives}
+                current={current}
+                atlas={atlas}
+                hidden={hidden}
+                help={help}
+                empty={empty}
+                unfolded={unfolded}
+                onNotice={setNotice}
+                onFilterChange={(part) => {
+                  cancelDraftTimer();
+                  if (!cypher && part.text === undefined && dirtyRef.current) {
+                    const text = draftRef.current;
+                    dirtyRef.current = false;
+                    search.change({ text, ...part }, { now: true });
+                  } else {
+                    search.change(part);
+                  }
+                }}
+                onPick={pick}
+                onAsk={(query, sentence) => {
+                  wanted.current = { query: true };
+                  search.setHow("cypher");
+                  search.change({ text: query, sentence });
+                }}
+              >
+                {afterChips}
+              </chips.SearchSheet>
+            )}
+          </div>
+        </>
       )}
       <p className="sr-only" role="status" aria-live="polite">
         {waiting || answer === null ? "" : (SEARCH_ANSWER.get()?.announced(answer) ?? "")}

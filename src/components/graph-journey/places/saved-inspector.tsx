@@ -7,7 +7,7 @@ import { Info, X } from "lucide-react";
 import { useId } from "react";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { isTyping } from "../layout";
-import { namedFilters } from "../search-bar";
+import { namedFilters } from "../named-filters";
 import { CommandRow, type CommandRowProps } from "./command-row";
 import type { PlaceVm, SavedSearch } from "./contract";
 import { PlaceGlyph } from "./icons";
