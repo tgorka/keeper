@@ -224,8 +224,14 @@ impl Mark {
         source: &Source,
         input: &Notes,
     ) -> Result<(Self, bool), ReadError> {
-        // Read first: what moves from here on is another state.
-        let at = format!("{}.{}", *RUN, source.replica.state().rows);
+        // Read first: what moves from here on is another state. When the replica
+        // tracks per-table generations cleanly, unrelated table writes (messages,
+        // sessions, logs, settings) keep `at` unchanged and return immediately
+        // with zero SQL queries.
+        let at = match source.replica.graph_table_generations() {
+            Some((kg, files)) => format!("{}.g.{kg}.{files}", *RUN),
+            None => format!("{}.r.{}", *RUN, source.replica.state().rows),
+        };
         let waiting = overlay.pending.iter();
         let waiting: Vec<String> = waiting
             .map(|p| format!("{}={}", p.intent.request_id, p.intent.state.as_str()))

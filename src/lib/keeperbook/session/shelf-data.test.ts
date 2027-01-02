@@ -180,6 +180,70 @@ describe("what lies on the shelf", () => {
     index.privatePaths = () => Promise.reject(new Error("the index is broken"));
     await expect(shelf.notes(PLACE)).rejects.toThrow();
   });
+
+  it("sends the cached `known` mark on graph.notes refreshes and isolates caches per principal", async () => {
+    drive.graph = true;
+    const seenKnown: (string | undefined)[] = [];
+    let version = "mark-1";
+    let items = [{ entry: "n1", path: "wiki/One.md", changed_ms: 10, here: true, node: null }];
+    const client = {
+      ...drive.client,
+      call: async (operation: string, input: unknown) => {
+        if (operation === "app.domains") return { domains: [TARGET] };
+        if (operation === "graph.notes") {
+          const bag = input as { known?: string };
+          seenKnown.push(bag.known);
+          if (bag.known === version) {
+            return {
+              ok: true,
+              mark: version,
+              unchanged: true,
+              placed: true,
+              notes: [],
+              next: null,
+            };
+          }
+          return {
+            ok: true,
+            mark: version,
+            unchanged: false,
+            placed: true,
+            notes: items,
+            next: null,
+          };
+        }
+        return drive.client.call(operation as never, input as never);
+      },
+    } as typeof drive.client;
+    const shelf = createShelf(client, {
+      store: disk,
+      locks,
+      principal: () => principal,
+      reads: drive.reads,
+      roots: async () => [{ domain: "alpha", drive: "main", writable: true }],
+    });
+
+    // First call sends no `known` mark and caches mark-1.
+    expect((await shelf.notes(PLACE)).map((one) => one.title)).toEqual(["One"]);
+    // Second call sends `known: "mark-1"` and gets `unchanged: true`, returning cached notes.
+    expect((await shelf.notes(PLACE)).map((one) => one.title)).toEqual(["One"]);
+    expect(seenKnown).toEqual([undefined, "mark-1"]);
+
+    // When the map advances to mark-2, `unchanged: false` replaces the cache.
+    version = "mark-2";
+    items = [
+      ...items,
+      { entry: "n2", path: "wiki/Two.md", changed_ms: 20, here: true, node: null },
+    ];
+    expect((await shelf.notes(PLACE)).map((one) => one.title)).toEqual(["Two", "One"]);
+    expect((await shelf.notes(PLACE)).map((one) => one.title)).toEqual(["Two", "One"]);
+    expect(seenKnown).toEqual([undefined, "mark-1", "mark-1", "mark-2"]);
+
+    // Another principal does not reuse the first principal's cached mark or notes.
+    principal = "other";
+    expect((await shelf.notes(PLACE)).map((one) => one.title)).toEqual(["Two", "One"]);
+    expect(seenKnown[seenKnown.length - 1]).toBeUndefined();
+  });
 });
 
 describe("a new page", () => {

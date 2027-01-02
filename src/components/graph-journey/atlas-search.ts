@@ -368,15 +368,13 @@ export async function tags(
   if (asked.length === 0) return [];
   const perDrive = await Promise.allSettled(
     asked.map((drive) =>
-      atlas.cachedTags(drive, async () => {
-        const output = await atlas.client.call("graph.vocabulary", {
-          target: { server: drive.server, domain: drive.domain },
-        });
-        return {
-          revision: output.revision,
-          list: output.tags.map(({ text, count }) => ({ text, count })),
-        };
-      }),
+      atlas.readVocabulary(drive).then(
+        (output) => output.tags.map(({ text, count }) => ({ text, count })),
+        (error: unknown) => {
+          if (!notHere(error)) logPart(error);
+          return [] as readonly TagOption[];
+        },
+      ),
     ),
   );
   const merged = new Map<string, number>();

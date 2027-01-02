@@ -273,10 +273,12 @@ describe("where a query is asked", () => {
     run(query);
     await stands();
     expect(new Set(runs(t).map(({ target }) => target.domain))).toEqual(new Set([TG, NEURA]));
-    const checks = t.calls.filter(({ operation }) => operation === "graph.vocabulary").slice(-2);
-    expect(
-      checks.map(({ input }) => (input as { target: { domain: string } }).target.domain),
-    ).toEqual([TG, NEURA]);
+    // Per-drive `graph.vocabulary` is cached on `Atlas`, so toggling drive chips and switching to
+    // Cypher reuses the cached vocabularies without re-querying any drive.
+    const vocabDomains = t.calls
+      .filter(({ operation }) => operation === "graph.vocabulary")
+      .map(({ input }) => (input as { target: { domain: string } }).target.domain);
+    expect(vocabDomains).toEqual([TG, NEURA, HOME]);
     fireEvent.click(screen.getByRole("button", { name: /^Change the query/ }));
     await editor();
     tab("Best match");

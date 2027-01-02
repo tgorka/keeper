@@ -179,6 +179,21 @@ pub(crate) struct UpdatedSchema {
     pub(crate) files: bool,
 }
 
+/// Maximum active `keeper:variant_of` edges cached per [`Graph`]; above this
+/// threshold reads fall back to SQL `is_a_row` / `varied`.
+const MAX_CACHED_VARIANTS: usize = 500;
+
+/// Active `keeper:variant_of` edges between distinct active non-merged nodes.
+#[derive(Clone, Debug)]
+pub(crate) struct VariantCache {
+    /// All active `(variant_id, main_id)` pairs whose endpoints are distinct
+    /// active non-merged nodes.
+    pub(crate) all: Vec<(String, String)>,
+    /// Subset of `all` where `main_id` is not itself a variant of another
+    /// active non-merged node (`NO_VARIANT`).
+    pub(crate) foldable: Vec<(String, String)>,
+}
+
 /// One domain's graph rows on this device.
 pub struct Graph<'a> {
     pub(super) replica: &'a dyn Replica,
@@ -198,8 +213,8 @@ pub struct Graph<'a> {
     outside: OnceLock<Vec<String>>,
     /// Whether `kg_nodes` and `files_entries` expose `updated_event_id`.
     updated_schema: OnceLock<UpdatedSchema>,
-    /// Whether the domain holds any active `keeper:variant_of` edge.
-    has_variants: OnceLock<bool>,
+    /// Cached domain `keeper:variant_of` edges (`None` when over [`MAX_CACHED_VARIANTS`]).
+    variants: OnceLock<Option<VariantCache>>,
 }
 
 /// Why a read could not be made.
@@ -237,26 +252,60 @@ impl<'a> Graph<'a> {
             programs: false,
             outside: OnceLock::new(),
             updated_schema: OnceLock::new(),
-            has_variants: OnceLock::new(),
+            variants: OnceLock::new(),
         }
     }
 
-    /// Whether the domain holds any active `keeper:variant_of` edge. Cached
-    /// once per [`Graph`] so folders without file variants skip per-row
-    /// variant-folding subqueries and variant-count queries.
-    pub(crate) fn has_variants(&self) -> Result<bool, ReadError> {
-        if let Some(&has) = self.has_variants.get() {
-            return Ok(has);
+    /// Cached active `keeper:variant_of` pairs for this domain (`Ok(None)` when
+    /// more than [`MAX_CACHED_VARIANTS`] exist and callers should fall back to
+    /// SQL). Read once via `_keeper_kg_edges_special`.
+    pub(crate) fn variants(&self) -> Result<Option<&VariantCache>, ReadError> {
+        if let Some(cached) = self.variants.get() {
+            return Ok(cached.as_ref());
         }
-        let has = !self
-            .query(
-                "SELECT 1 AS one FROM kg_edges \
-                 WHERE graph = ?1 AND type = 'keeper:variant_of' AND lifecycle = 'active' LIMIT 1",
-                &[json!(self.domain)],
-            )?
-            .is_empty();
-        let _ = self.has_variants.set(has);
-        Ok(has)
+        let rows = self.query(
+            &format!(
+                "SELECT DISTINCT e.from_id AS variant, e.to_id AS main \
+                 FROM kg_edges e \
+                 CROSS JOIN kg_nodes v ON v.graph = e.graph AND v.id = e.from_id \
+                 CROSS JOIN kg_nodes m ON m.graph = e.graph AND m.id = e.to_id \
+                 WHERE e.type = 'keeper:variant_of' AND e.graph = ?1 AND e.lifecycle = 'active' \
+                   AND e.from_id <> e.to_id \
+                   AND v.lifecycle = 'active' AND v.merged_into_id IS NULL \
+                   AND m.lifecycle = 'active' AND m.merged_into_id IS NULL \
+                 LIMIT {}",
+                MAX_CACHED_VARIANTS + 1
+            ),
+            &[json!(self.domain)],
+        )?;
+        let cache = if rows.len() > MAX_CACHED_VARIANTS {
+            None
+        } else {
+            let mut all = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let (Some(variant), Some(main)) = (text(row, "variant"), text(row, "main")) {
+                    all.push((variant, main));
+                }
+            }
+            let variant_set: HashSet<&str> = all.iter().map(|(v, _)| v.as_str()).collect();
+            let foldable = all
+                .iter()
+                .filter(|(_, main)| !variant_set.contains(main.as_str()))
+                .cloned()
+                .collect();
+            Some(VariantCache { all, foldable })
+        };
+        let _ = self.variants.set(cache);
+        Ok(self.variants.get().and_then(Option::as_ref))
+    }
+
+    /// Whether the domain holds any active `keeper:variant_of` edge between
+    /// distinct active non-merged nodes.
+    pub(crate) fn has_variants(&self) -> Result<bool, ReadError> {
+        Ok(match self.variants()? {
+            Some(cache) => !cache.all.is_empty(),
+            None => true,
+        })
     }
 
     /// Which tables on this replica carry `updated_event_id` for `Sort::Updated`.

@@ -42,6 +42,7 @@ import type {
   GraphSearchPartVm,
   GraphSearchReason,
   GraphStoneViewVm,
+  GraphVocabularyOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { CypherVocabulary } from "./cypher/contract";
@@ -161,8 +162,8 @@ interface Known {
   stones: Map<string, Promise<GraphRiverStoneVm>>;
   /** The way from the root to a folder a topic tags. */
   paths: Map<string, Promise<GraphRiverNodeVm[]>>;
-  /** The domain's tags, read once per revision from `graph.vocabulary`. */
-  tags: Promise<readonly TagOption[]> | null;
+  /** Raw `graph.vocabulary` response, shared between `tags()` and Cypher vocabulary. */
+  vocabulary: Promise<GraphVocabularyOutput> | null;
 }
 
 /** One tag offered for filtering, with how many active nodes carry it across the read drives. */
@@ -700,12 +701,44 @@ export class Atlas {
     });
   }
 
+  /** Drives whose `graph.watch` stream is live: real graph changes call `forget(drive)` directly. */
+  private watched = new Set<string>();
+  /** Number of in-flight `river()` calls so `setWatched(true)` preserves observed frame revisions. */
+  private activeRivers = 0;
+  /** @internal Incremented on every `forget(...)` so lazy modules can invalidate derived caches. */
+  forgotEpoch = 0;
+
+  /** Mark whether `graph.watch` is live for `drive` so unrelated non-graph revision bumps do not wipe caches. */
+  setWatched(drive: DomainVm, active: boolean): void {
+    const key = driveKey(drive);
+    if (active) {
+      // Drop any entries cached before `graph.watch` took its baseline snapshot so a mutation
+      // between an initial read and watch startup cannot stay stranded behind watched mode.
+      // Preserve any already-recorded absent/unreadable error (`watch.started` does not mean
+      // a storage-failed drive became readable; only explicit `forget()` clears `absent`).
+      const prev = this.known.get(key);
+      if (prev !== undefined) {
+        const hadAbsent = this.absent.has(key);
+        const prevAbsent = this.absent.get(key);
+        this.forget(drive);
+        if (hadAbsent) this.absent.set(key, prevAbsent);
+        else if (this.activeRivers > 0 && prev.revision !== null) {
+          this.of(drive).revision = prev.revision;
+        }
+      }
+      this.watched.add(key);
+    } else {
+      this.watched.delete(key);
+    }
+  }
+
   /**
    * Drop what was read of `drive`, or of every drive, and which folders are one stone: those are
    * listed again. But at the top what other drives alone share stands, for nobody waits for a slow
    * drive to say it of them (`topFor` in `atlas-search.ts`), and the top is listed first whatever is asked.
    */
   forget(drive?: DomainVm): void {
+    this.forgotEpoch += 1;
     if (drive === undefined) {
       this.known.clear();
       this.absent.clear();
@@ -735,7 +768,7 @@ export class Atlas {
         children: new Map(),
         stones: new Map(),
         paths: new Map(),
-        tags: null,
+        vocabulary: null,
       };
       this.known.set(key, known);
     }
@@ -744,7 +777,15 @@ export class Atlas {
 
   /** An answer read at another revision than what is kept: that is out of date. */
   private noted(drive: DomainVm, revision: string): void {
+    const key = driveKey(drive);
     const known = this.of(drive);
+    // While `graph.watch` is live on `drive`, real graph changes call `forget(drive)` directly;
+    // keep `known.revision` pinned to the cached snapshot's revision until `forget(drive)` resets
+    // it so `use-river.ts` never mistakes an un-forgotten cache for a newer `event.revision`.
+    if (this.watched.has(key)) {
+      if (known.revision === null) known.revision = revision;
+      return;
+    }
     if (known.revision !== null && known.revision !== revision) this.forget(drive);
     this.of(drive).revision = revision;
   }
@@ -830,12 +871,34 @@ export class Atlas {
     minPriority: GraphRiverPriority,
     sort?: string,
   ): Promise<GraphRiverStoneVm> {
-    return this.keep(this.of(drive).stones, `${minPriority} ${sort} ${id}`, async () => {
+    const key = driveKey(drive);
+    const before = this.of(drive);
+    return this.keep(before.stones, `${minPriority} ${sort} ${id}`, async () => {
       const frame = await this.read(drive, { focus: id, budget: 1, minPriority, sort });
       const stone = frame.stones.find((one) => one.node.id === id);
       if (stone === undefined) throw new Error("graph.river framed another node");
+      if (this.known.get(key) === before && !before.paths.has(id)) {
+        before.paths.set(id, Promise.resolve(frame.path));
+      }
       return stone;
     });
+  }
+
+  /** Reuse any cached `stoneOf` regardless of `minPriority` when only priority-invariant fields (`view`, `collections`, `entries`) are needed. */
+  private stoneOfAnyPriority(
+    drive: DomainVm,
+    id: string,
+    preferred: GraphRiverPriority,
+    sort?: string,
+  ): Promise<GraphRiverStoneVm> {
+    const stones = this.of(drive).stones;
+    return (
+      stones.get(`${preferred} ${sort} ${id}`) ??
+      stones.get(`low ${sort} ${id}`) ??
+      stones.get(`normal ${sort} ${id}`) ??
+      stones.get(`high ${sort} ${id}`) ??
+      this.stoneOf(drive, id, preferred, sort)
+    );
   }
 
   /** The top of `drive`, from a frame of its graph root. */
@@ -1171,7 +1234,11 @@ export class Atlas {
     if (parts.some(({ stone }) => stone.view.sort !== view.sort)) {
       parts = await this.partsOf(group, ask, view.sort);
     }
-    const under = await this.seen(group, view, ask);
+    // Leaf multi-drive stones with zero member collections in every part have no sub-stones to merge.
+    const under =
+      !group.root && parts.every(({ stone }) => stone.collections === 0)
+        ? []
+        : await this.seen(group, view, ask);
     const entries = parts.reduce((sum, { stone }) => sum + stone.entries, 0);
     const files = parts.flatMap(({ drive, stone }) =>
       this.rowsOf(drive, stone.rows).filter((row) => row.node.kind !== "Collection"),
@@ -1227,7 +1294,13 @@ export class Atlas {
     // says the revision it began at.
     const before = this.revisions();
     const failed = new Set<string>();
-    const frame = await this.frame({ ...ask, failed });
+    this.activeRivers += 1;
+    let frame: Drawn;
+    try {
+      frame = await this.frame({ ...ask, failed });
+    } finally {
+      this.activeRivers -= 1;
+    }
     this.path = frame.path;
     for (const drive of this.drives) if (this.unreadable(drive)) failed.add(drive.domain);
     return {
@@ -1252,29 +1325,78 @@ export class Atlas {
       return this.across([await this.root()], ask);
 
     const drive = at?.drive ?? this.drives[0];
-    let lead = await look(drive, at?.id ?? null).catch((error: unknown) => {
-      // A merged stone stands while any drive still has its folder.
-      const rest = seen.slice(1).map((place) => place.id);
-      if (rest.length === 0) throw error;
-      return null;
-    });
-    if (lead === null) {
-      const rest = seen.slice(1).map((place) => this.idOf(place.drive, place.id));
-      return this.frame({ ...ask, focus: rest.join(JOIN) });
+    const knownGroup = ask.focus === null ? undefined : this.stones.get(ask.focus);
+    const likelyMulti =
+      this.several &&
+      at !== undefined &&
+      ((knownGroup !== undefined && knownGroup.members.length > 1) || seen.length > 1);
+    // When navigating to a known multi-drive stone, reuse its cached path from `stoneOf` if
+    // already loaded (zero lead `graph.river` call); otherwise probe with `budget: 1` and seed
+    // `known.stones` + `known.paths` so `across()` does not re-fetch it or waste child-stone work.
+    const leadKey = driveKey(drive);
+    const leadKnown = this.of(drive);
+    const cachedLeadPath = likelyMulti && at !== undefined ? leadKnown.paths.get(at.id) : undefined;
+    const cachedPath =
+      cachedLeadPath === undefined
+        ? null
+        : await cachedLeadPath.catch((error: unknown) => {
+            logPart(error);
+            return null;
+          });
+    let lead: GraphRiverOutput | null = null;
+    let fullLead = !likelyMulti;
+    let leadPath: readonly GraphRiverNodeVm[];
+    if (cachedPath !== null) {
+      leadPath = cachedPath;
+    } else {
+      const probe = (d: DomainVm, focus: string | null) =>
+        likelyMulti
+          ? this.read(d, { focus, budget: 1, minPriority: ask.minPriority })
+          : look(d, focus);
+      lead = await probe(drive, at?.id ?? null).catch((error: unknown) => {
+        // A merged stone stands while any drive still has its folder.
+        const rest = seen.slice(1).map((place) => place.id);
+        if (rest.length === 0) throw error;
+        return null;
+      });
+      if (lead === null) {
+        const rest = seen.slice(1).map((place) => this.idOf(place.drive, place.id));
+        return this.frame({ ...ask, focus: rest.join(JOIN) });
+      }
+      if (likelyMulti && at !== undefined && this.known.get(leadKey) === leadKnown) {
+        const current = lead.stones.find((one) => one.node.id === at.id);
+        if (current !== undefined) {
+          leadKnown.stones.set(`${ask.minPriority} undefined ${at.id}`, Promise.resolve(current));
+        }
+        if (!leadKnown.paths.has(at.id)) leadKnown.paths.set(at.id, Promise.resolve(lead.path));
+      }
+      leadPath = lead.path;
     }
-    const path = await this.locate(drive, lead.path, ask.failed);
+    const path = await this.locate(drive, leadPath, ask.failed);
     const focus = path[path.length - 1];
-    if (focus === undefined) return { ...lead, overviews: [] };
+    if (focus === undefined) {
+      const fallback = lead ?? (await look(drive, at?.id ?? null));
+      return { ...fallback, overviews: [] };
+    }
     if (focus.root) {
-      const trunk = this.several ? await this.trunkOf(drive) : await this.topOf(drive, lead);
+      const fallback = lead ?? (await look(drive, at?.id ?? null));
+      if (lead === null) fullLead = true;
+      const trunk = this.several ? await this.trunkOf(drive) : await this.topOf(drive, fallback);
       if (trunk.rest) return this.across(path, ask);
-      if (trunk.folder !== null && lead.focus === trunk.root.id) {
+      if (trunk.folder !== null && fallback.focus === trunk.root.id) {
         lead = await look(drive, trunk.folder.id);
+        fullLead = true;
+      } else {
+        lead = fallback;
       }
     }
-    return focus.members.length === 1
-      ? this.within(drive, lead, path, ask)
-      : this.across(path, ask);
+    if (focus.members.length === 1) {
+      if (lead === null || !fullLead) {
+        lead = await look(drive, at?.id ?? null);
+      }
+      return this.within(drive, lead, path, ask);
+    }
+    return this.across(path, ask);
   }
 
   /** The only drive's top; a frame of its graph root says it without another read. */
@@ -1596,12 +1718,17 @@ export class Atlas {
             input: { ...input, collection: id },
           }));
     if (asks.length === 0) return NOTHING;
-    if (group !== null && !group.root && group.members.length > 1) {
-      await this.under(group);
-    }
     const [only] = asks;
     const wrapped = this.trunks.get(driveKey(only.drive))?.folder != null;
     const listing = group !== null && input.direct === true && !narrowed(input);
+    if (
+      group !== null &&
+      !group.root &&
+      group.members.length > 1 &&
+      !(listing && asks.length > 1)
+    ) {
+      await this.under(group);
+    }
     // One drive's answer is the whole of it, in its own order.
     if (asks.length === 1 && (listing || (!this.several && !wrapped))) {
       const output = await this.find(only.drive, only.input);
@@ -1625,27 +1752,41 @@ export class Atlas {
       return found;
     }
     // All that a stone of several drives holds: its folders as the map has them, and their files.
+    // Reuse any cached `stoneOf` regardless of `minPriority` since `view`, `entries`, and
+    // `collections` are independent of priority filtering, and run `seen()` once.
     const failed = new Set<string>();
     const ask = { failed, hidden, minPriority: "normal" as const };
-    const at = await this.stone(group, "current", null, ask);
-    if (input.sort == null) view = (JSON.parse(input.after ?? "{}") as Cursor).view ?? at.view;
-    const under = await this.seen(group, view, ask);
-    const path = this.path[this.path.length - 1]?.id === group.id ? this.path : [at.node];
-    const folders = under.map(({ group: { members }, node }) => {
+    const parts = await each(this.feetOf(group, hidden), failed, async (foot) => ({
+      drive: foot.drive,
+      stone: await this.stoneOfAnyPriority(foot.drive, foot.id, "normal"),
+    }));
+    const [first] = parts;
+    const node = this.nodeOf(group, hidden);
+    const stoneView: GraphStoneViewVm = group.root
+      ? { mode: "names", rows: 2, sort: BY_UPDATED, sort_chosen: false, stored: false }
+      : { ...first.stone.view };
+    if (input.sort == null) view = (JSON.parse(input.after ?? "{}") as Cursor).view ?? stoneView;
+    const entries = parts.reduce((sum, { stone }) => sum + stone.entries, 0);
+    const under =
+      !group.root && parts.every(({ stone }) => stone.collections === 0)
+        ? []
+        : await this.seen(group, view, ask);
+    const path = this.path[this.path.length - 1]?.id === group.id ? this.path : [node];
+    const folders = under.map(({ group: { members }, node: childNode }) => {
       const [{ drive, hit }] = members.filter((one) => !hidden.includes(driveKey(one.drive)));
       return {
-        node,
+        node: childNode,
         incoming: 0,
         module: hit?.module && { drive, node: hit.module },
         tagged: hit?.tagged,
-        collection: at.node,
+        collection: node,
         path,
       };
     });
     const page = await this.mixed(asks, input, view, folders);
     return {
       ...page,
-      count: at.collections + at.entries,
+      count: under.length + entries,
       failed: [...new Set([...failed, ...page.failed])],
     };
   }
@@ -1892,30 +2033,30 @@ export class Atlas {
     return this.read(drive, { focus: null, minPriority: "low" });
   }
 
-  /** @internal Cache a drive's tags until its revision moves or `forget(drive)` drops it. */
-  cachedTags(
-    drive: DomainVm,
-    load: () => Promise<{ revision: string; list: readonly TagOption[] }>,
-  ): Promise<readonly TagOption[]> {
+  /** @internal Read and cache `graph.vocabulary` once per drive until `forget(drive)` drops it. */
+  readVocabulary(drive: DomainVm): Promise<GraphVocabularyOutput> {
     const key = driveKey(drive);
     const known = this.of(drive);
-    if (known.tags !== null) return known.tags;
-    const reading = load().then(
-      ({ revision, list }) => {
-        // If `forget(drive)` invalidated this entry while in flight, do not rewind `known`.
-        if (this.known.get(key) !== known) return list;
-        this.noted(drive, revision);
-        const current = this.of(drive);
-        if (current.tags === null) current.tags = Promise.resolve(list);
-        return list;
-      },
-      (error: unknown) => {
-        if (known.tags === reading) known.tags = null;
-        if (!notHere(error)) logPart(error);
-        return [] as readonly TagOption[];
-      },
-    );
-    known.tags = reading;
+    if (known.vocabulary !== null) return known.vocabulary;
+    const reading = this.client
+      .call("graph.vocabulary", {
+        target: { server: drive.server, domain: drive.domain },
+      })
+      .then(
+        (output) => {
+          // If `forget(drive)` invalidated this entry while in flight, do not rewind `known`.
+          if (this.known.get(key) !== known) return output;
+          this.noted(drive, output.revision);
+          const current = this.of(drive);
+          if (current.vocabulary === null) current.vocabulary = Promise.resolve(output);
+          return output;
+        },
+        (error: unknown) => {
+          if (known.vocabulary === reading) known.vocabulary = null;
+          throw error;
+        },
+      );
+    known.vocabulary = reading;
     return reading;
   }
 
